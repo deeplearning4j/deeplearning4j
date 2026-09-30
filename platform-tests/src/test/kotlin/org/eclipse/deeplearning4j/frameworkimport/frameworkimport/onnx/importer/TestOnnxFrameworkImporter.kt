@@ -123,6 +123,61 @@ class TestOnnxFrameworkImporter {
         }
     }
 
+    /**
+     * ORT parity for the transformer encoders Kompile stages. BERT-style exports build shapes
+     * out of 0-d constants (shape Gathers, Unsqueeze + Concat, scalar Mul/Div), so real encoders
+     * cover the rank-0 import of raw_data scalars. -Donnx.encoder.models takes comma-separated
+     * model paths; by default the staged Kompile encoders are used and missing files are skipped.
+     */
+    @Test
+    fun testEncodersMatchOnnxRuntime() {
+        val home = System.getProperty("user.home")
+        val candidates = System.getProperty("onnx.encoder.models")
+            ?.split(',')?.map { File(it.trim()) }
+            ?: listOf(
+                File(home, ".kompile/models/encoders/bge-base-en-v1.5/model.onnx"),
+                File(home, ".kompile/models/cross-encoders/ms-marco-MiniLM-L-6-v2/model.onnx")
+            )
+        val models = candidates.filter { it.isFile }
+        org.junit.jupiter.api.Assumptions.assumeTrue(models.isNotEmpty(), "No encoder model found in $candidates")
+
+        // [CLS] tokens [SEP], then padding, so the attention-mask path runs as well.
+        val tokens = longArrayOf(101, 7592, 2088, 2003, 1037, 3231, 102)
+        val seqLen = 16L
+        val ids = Nd4j.zeros(DataType.INT64, 1, seqLen)
+        val mask = Nd4j.zeros(DataType.INT64, 1, seqLen)
+        tokens.forEachIndexed { i, token ->
+            ids.putScalar(longArrayOf(0, i.toLong()), token)
+            mask.putScalar(longArrayOf(0, i.toLong()), 1L)
+        }
+        val inputsByName = mapOf(
+            "input_ids" to ids,
+            "attention_mask" to mask,
+            "token_type_ids" to Nd4j.zeros(DataType.INT64, 1, seqLen)
+        )
+
+        for (model in models) {
+            OnnxRuntimeRunner(model.absolutePath).use { runner ->
+                val inputs = runner.inputs.associate { info ->
+                    info.name to (inputsByName[info.name] ?: error("$model: unexpected input ${info.name}"))
+                }
+                val outputNames = runner.outputs.map { it.name }
+                Nd4j.getExecutioner().commit()
+                val expected = runner.exec(inputs, outputNames)
+                val actual = OnnxFrameworkImporter().runImport(model.absolutePath)
+                    .output(inputs, *outputNames.toTypedArray())
+                for (name in outputNames) {
+                    val exp = expected[name]!!.castTo(DataType.FLOAT)
+                    val act = actual[name]!!.castTo(DataType.FLOAT)
+                    assertArrayEquals(exp.shape(), act.shape(), "$model $name: shape")
+                    val relL2 = exp.sub(act).norm2Number().toDouble() / (exp.norm2Number().toDouble() + 1e-8)
+                    println("$model $name: relativeL2=$relL2")
+                    assertTrue(relL2 <= 1e-4, "$model $name: relative L2 error $relL2 vs ONNX Runtime")
+                }
+            }
+        }
+    }
+
     // Cross-Encoder Model Download and Import Tests
     // HuggingFace Source URLs:
     // - ms-marco-MiniLM-L-6-v2:      https://huggingface.co/cross-encoder/ms-marco-MiniLM-L6-v2

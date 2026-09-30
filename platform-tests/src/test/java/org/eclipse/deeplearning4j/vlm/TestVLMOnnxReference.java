@@ -41,6 +41,13 @@ public class TestVLMOnnxReference {
 
     private static final String REF_DIR = System.getProperty("vlm.ref.dir", "/tmp");
 
+    /**
+     * Largest accepted {@code ||expected - actual|| / ||expected||} against ONNX Runtime. FP32
+     * runs land near 1e-6 (vision encoder: 2.1e-6), while import bugs land near 1: 0-d
+     * constants imported as [1] broke the position ids and gave 1.71.
+     */
+    private static final double MAX_RELATIVE_L2 = 1e-4;
+
     @Test
     @DisplayName("embed_tokens: SameDiff vs ONNX Runtime")
     public void testEmbedTokens() throws Exception {
@@ -549,6 +556,7 @@ public class TestVLMOnnxReference {
         log.info("--- {} comparison ---", name);
         log.info("Expected: shape={}, dtype={}", Arrays.toString(expected.shape()), expected.dataType());
         log.info("Actual:   shape={}, dtype={}", Arrays.toString(actual.shape()), actual.dataType());
+        assertArrayEquals(expected.shape(), actual.shape(), name + ": shape differs from ONNX Runtime");
 
         // Cast to same type for comparison
         INDArray exp = expected.castTo(DataType.FLOAT);
@@ -567,5 +575,7 @@ public class TestVLMOnnxReference {
         float[] actFirst = act.dup().reshape(-1).get(NDArrayIndex.interval(0, Math.min(10, act.length()))).toFloatVector();
         log.info("First 10 expected: {}", Arrays.toString(expFirst));
         log.info("First 10 actual:   {}", Arrays.toString(actFirst));
+        assertTrue(relErr <= MAX_RELATIVE_L2, name + ": relative L2 error " + relErr
+                + " vs ONNX Runtime exceeds " + MAX_RELATIVE_L2);
     }
 }
