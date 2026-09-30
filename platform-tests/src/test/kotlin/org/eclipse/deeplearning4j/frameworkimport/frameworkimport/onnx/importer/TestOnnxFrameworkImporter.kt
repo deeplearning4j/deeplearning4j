@@ -144,12 +144,8 @@ class TestOnnxFrameworkImporter {
         // [CLS] tokens [SEP], then padding, so the attention-mask path runs as well.
         val tokens = longArrayOf(101, 7592, 2088, 2003, 1037, 3231, 102)
         val seqLen = 16L
-        val ids = Nd4j.zeros(DataType.INT64, 1, seqLen)
-        val mask = Nd4j.zeros(DataType.INT64, 1, seqLen)
-        tokens.forEachIndexed { i, token ->
-            ids.putScalar(longArrayOf(0, i.toLong()), token)
-            mask.putScalar(longArrayOf(0, i.toLong()), 1L)
-        }
+        val ids = Nd4j.createFromArray(*LongArray(seqLen.toInt()) { tokens.getOrElse(it) { 0L } }).reshape(1, seqLen)
+        val mask = Nd4j.createFromArray(*LongArray(seqLen.toInt()) { if (it < tokens.size) 1L else 0L }).reshape(1, seqLen)
         val inputsByName = mapOf(
             "input_ids" to ids,
             "attention_mask" to mask,

@@ -197,7 +197,12 @@ class TensorflowIRTensor(input: TensorProto): IRTensor<TensorProto, DataType> {
         (byteBuffer as Buffer).rewind()
 
         val rawDataBuffer = Nd4j.createBuffer(byteBuffer, dtype, totalLen.toInt())
-        return if (shape.isNotEmpty() && rawDataBuffer.length() > 0) {
+        // No dims means rank 0, not [1] (same rule as loadDataBufferFromRawData, which the
+        // mapping rules reach through toArgTensor()).
+        if (shape.isEmpty()) {
+            return Nd4j.create(rawDataBuffer as DataBuffer, longArrayOf(), longArrayOf(), 0L, 'c')
+        }
+        return if (rawDataBuffer.length() > 0) {
             Nd4j.create(rawDataBuffer as DataBuffer).reshape('c', *shape)
         } else {
             Nd4j.create(rawDataBuffer as DataBuffer)
