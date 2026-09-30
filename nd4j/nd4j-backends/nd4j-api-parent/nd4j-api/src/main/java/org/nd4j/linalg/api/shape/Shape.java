@@ -3680,12 +3680,16 @@ public class Shape {
     /**
      * Calculate the shape of the returned array, for a reduction along dimension
      * @param x            Input array to reduce
-     * @param dimension    Dimensions/axis to reduce on
+     * @param dimension    Dimensions/axis to reduce on; null or empty reduces all dimensions
      * @param newFormat    If new format (almost always true; will be removed eventually)
      * @param keepDims     If reduced dimensions should be kept as size 1 dimensions
      * @return             Shape of the output array for the reduction
      */
     public static long[] reductionShape(INDArray x, long[] dimension, boolean newFormat, boolean keepDims) {
+        // null means "reduce all", like empty (see wholeArrayDimension); BaseOp stores a
+        // whole-array reduction as null dimensions.
+        if (dimension == null)
+            dimension = new long[0];
         // Normalize negative axes BEFORE checking wholeArrayDimension,
         // so that dimension={-1} (meaning "last axis") is converted to
         // dimension={rank-1} and NOT misinterpreted as "reduce all" sentinel.

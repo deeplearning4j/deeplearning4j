@@ -102,6 +102,36 @@ public class OnnxRawScalarConstantImportTest {
         assertEquals(Nd4j.createFromArray(6L, 22L, 38L), out);
     }
 
+    /** SameDiff stores reduce-all as null dimensions; the import shape-infers it eagerly. */
+    @Test
+    public void testReduceSumWithoutAxesReducesAll() throws Exception {
+        Map<String, INDArray> inputs = Map.of("data",
+                Nd4j.createFromArray(0f, 1f, 2f, 3f, 4f, 5f, 6f, 7f, 8f, 9f, 10f, 11f).reshape(3, 4));
+
+        INDArray scalar = assertMatchesOrt(reduceSumWithoutAxes(0), inputs, "output");
+        assertEquals(0, scalar.rank());
+        assertEquals(66f, scalar.getFloat(0), 0f);
+
+        INDArray kept = assertMatchesOrt(reduceSumWithoutAxes(1), inputs, "output");
+        assertArrayEquals(new long[]{1, 1}, kept.shape());
+    }
+
+    /** ReduceSum with no axes input, so it reduces every axis (noop_with_empty_axes defaults to 0). */
+    private static Onnx.ModelProto reduceSumWithoutAxes(int keepdims) {
+        Onnx.NodeProto reduce = Onnx.NodeProto.newBuilder()
+                .setOpType("ReduceSum").setName("reduce")
+                .addInput("data").addOutput("output")
+                .addAttribute(intAttr("keepdims", keepdims))
+                .build();
+        Onnx.GraphProto graph = Onnx.GraphProto.newBuilder()
+                .setName("reduce_sum_all")
+                .addNode(reduce)
+                .addInput(makeValueInfo("data", DataType.FLOAT, new long[]{3, 4}))
+                .addOutput(makeValueInfo("output", DataType.FLOAT, null))
+                .build();
+        return model(graph);
+    }
+
     /** Gather along axis 2 of a [2,3,4] input, with the index produced by a Constant node. */
     private static Onnx.ModelProto gatherOnConstantIndex(long[] indexShape) {
         Onnx.NodeProto constant = Onnx.NodeProto.newBuilder()

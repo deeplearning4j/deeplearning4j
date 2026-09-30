@@ -231,6 +231,19 @@ public class ShapeTest extends BaseNd4jTestWithBackends {
         assertEquals('f', order);
     }
 
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testReductionShapeNullDimensionReducesAll(Nd4jBackend backend) {
+        // BaseOp stores a reduce-all as null dimensions, and SameDiff infers reduce output shapes from it.
+        INDArray x = Nd4j.create(DataType.FLOAT, 3, 4);
+        assertArrayEquals(new long[0], Shape.reductionShape(x, null, true, false));
+        assertArrayEquals(new long[]{1, 1}, Shape.reductionShape(x, null, true, true));
+        assertArrayEquals(new long[]{1, 1}, Shape.reductionShape(x, null, false, false));
+        assertArrayEquals(new long[0], Shape.reductionShape(x, new long[0], true, false));
+        // -1 is the last axis, not a reduce-all sentinel
+        assertArrayEquals(new long[]{3}, Shape.reductionShape(x, new long[]{-1}, true, false));
+    }
+
     @Override
     public char ordering() {
         return 'f';
