@@ -66,21 +66,8 @@ class Gather : PreImportHook {
             indicesVariable = sd.castTo("${outputNames[0]}_indices_int", indicesVariable, DataType.INT64)
         }
 
-        // Handle scalar-like CONSTANT indices. ONNX models exported from PyTorch often have
-        // scalar indices wrapped as [1] or [1,1]. Per ONNX Gather spec, output rank =
-        // indices_rank + data_rank - 1, so extra dimensions in indices propagate to output.
-        //
-        // For CONSTANT indices with exactly one element, squeeze to scalar to match PyTorch behavior.
-        // Uses sd.getArrForVarName() for constants (same pattern as ReduceSum.kt) - this is
-        // different from accessing .arr property directly.
-        val indicesVarType = indicesVariable.variableType
-        if (indicesVarType == org.nd4j.autodiff.samediff.VariableType.CONSTANT) {
-            val indicesArr = sd.getArrForVarName(indicesVariable.name())
-            if (indicesArr != null && indicesArr.length() == 1L) {
-                // Single-element constant - squeeze to scalar for PyTorch compatibility
-                indicesVariable = sd.squeezeAll("${outputNames[0]}_indices_squeezed", indicesVariable)
-            }
-        }
+        // Indices are used exactly as imported: a [1] index keeps the gathered axis and a
+        // 0-d index drops it, so single-element indices must not be squeezed.
 
         // Handle negative axis per ONNX spec: axis can be negative,
         // meaning it counts from the last dimension. We resolve it using

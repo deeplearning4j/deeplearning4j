@@ -45,6 +45,19 @@ class OnnxFrameworkImporter: FrameworkImporter {
 
     companion object {
         private val log = LoggerFactory.getLogger(OnnxFrameworkImporter::class.java)
+
+        /**
+         * Version of the graph this importer produces for a given ONNX model. Caches of
+         * imported graphs (samediff-vlm's `.sdz` files) fold it into their fingerprint, so
+         * bump it whenever an import change alters the imported graph.
+         *
+         * 2: 0-d raw_data tensors import as rank 0 instead of [1].
+         *
+         * Not `const`: javac inlines constants into callers, so a cache module built
+         * against an older import jar would keep the old version.
+         */
+        @JvmField
+        val IMPORT_SEMANTICS_VERSION = "onnx-import-2"
     }
 
     val onnxImporter = OnnxImportGraph()

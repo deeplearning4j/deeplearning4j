@@ -111,13 +111,6 @@ class ReduceSum : PreImportHook {
         }
 
         // Handle reduction
-        // For robustness with dynamic shapes (e.g., when Gather squeezes indices and changes
-        // downstream ranks), use reduce-all as fallback for integer-type inputs with axis > 0.
-        // Integer-type inputs to ReduceSum typically indicate shape tensor computations where
-        // reducing all dimensions is safe when the original axis might be out of bounds.
-        val isIntegerInput = data.dataType().isIntType
-        val hasPositiveAxis = axes != null && axes.isNotEmpty() && axes.any { it > 0 }
-
         val output = when {
             axes == null || axes.isEmpty() -> {
                 if (noopWithEmptyAxes) {
@@ -127,11 +120,6 @@ class ReduceSum : PreImportHook {
                     // Reduce all axes
                     sd.sum(outputNames[0], data, keepDims)
                 }
-            }
-            isIntegerInput && hasPositiveAxis -> {
-                // For integer inputs (shape tensors) with positive axes, reduce all to be safe
-                // This handles cases where shape changes due to Gather squeeze make axis invalid
-                sd.sum(outputNames[0], data, keepDims)
             }
             else -> {
                 sd.sum(outputNames[0], data, keepDims, *axes)

@@ -18,6 +18,7 @@ import org.nd4j.autodiff.samediff.optimize.GraphOptimizer;
 import org.nd4j.autodiff.samediff.serde.SDZSerializer;
 import org.nd4j.common.config.ND4JInferenceWeightDataType;
 import org.nd4j.nativeblas.NativeOpsHolder;
+import org.nd4j.samediff.frameworkimport.onnx.importer.OnnxFrameworkImporter;
 
 import java.io.*;
 import java.nio.charset.StandardCharsets;
@@ -63,9 +64,14 @@ public class SameDiffOptimizationCache {
      */
     private static final String META_KEY_FINGERPRINT = "optimizerFingerprint";
 
-    /** Java graph-rewrite schema. Bump whenever a pre-optimization canonicalization changes. */
+    /**
+     * Versions of the code that produces the graph before optimization: the Java graph-rewrite
+     * schema (bump whenever a pre-optimization canonicalization changes) and the ONNX import
+     * semantics (a graph imported under older semantics is stale for the same ONNX file).
+     */
     private static final String GRAPH_REWRITE_SCHEMA =
-            SmolDoclingExternalKvToInPlacePatch.SCHEMA_VERSION;
+            SmolDoclingExternalKvToInPlacePatch.SCHEMA_VERSION
+                    + "+" + OnnxFrameworkImporter.IMPORT_SEMANTICS_VERSION;
 
     /**
      * Per-JVM cached optimizer fingerprint.  Computed once from buildInfo() on first

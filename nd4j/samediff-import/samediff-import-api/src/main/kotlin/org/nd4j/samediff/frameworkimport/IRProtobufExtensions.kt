@@ -506,12 +506,16 @@ fun loadDataBufferFromRawData(inputTensor: TensorNamespace.TensorProto): INDArra
             }
         }
 
-        val resultShape = if(shape.isNotEmpty() && totalLen > 0) shape else longArrayOf(rawDataBuffer.length())
         if(rawDataBuffer.length() <= 0 && shape.isNotEmpty()) {
             return Nd4j.empty(dtype)
         }
-        val strides = Nd4j.getStrides(resultShape, 'c')
-        return Nd4j.create(rawDataBuffer, resultShape, strides, 0L, 'c')
+        // No dims means rank 0, not [1]. PyTorch exports every 0-d constant (Gather
+        // indices, Range bounds, scalar operands) as raw_data, and a [1] there changes
+        // downstream ranks: Gather's output rank is indices rank + data rank - 1.
+        if(shape.isEmpty()) {
+            return Nd4j.create(rawDataBuffer, longArrayOf(), longArrayOf(), 0L, 'c')
+        }
+        return Nd4j.create(rawDataBuffer, shape, Nd4j.getStrides(shape, 'c'), 0L, 'c')
     }
 
 

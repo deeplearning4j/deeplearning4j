@@ -183,10 +183,11 @@ class OnnxIRTensor(input: Onnx.TensorProto): IRTensor<Onnx.TensorProto, Onnx.Ten
             }
         }
 
-        return if (shape.isNotEmpty() && dataBuffer.length() > 0) {
-            Nd4j.create(dataBuffer).reshape('c', *shape)
+        // No dims means rank 0, not [1] (same rule as loadDataBufferFromRawData).
+        return if (shape.isEmpty()) {
+            Nd4j.create(dataBuffer, longArrayOf(), longArrayOf(), 0L, 'c')
         } else {
-            Nd4j.create(dataBuffer)
+            Nd4j.create(dataBuffer).reshape('c', *shape)
         }
     }
 

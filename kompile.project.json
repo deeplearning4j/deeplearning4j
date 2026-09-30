@@ -39,8 +39,8 @@
       "knowledgeBaseId" : "deeplearning4j-knowledge",
       "graphPath" : "data/crawls/deeplearning4j-knowledge/graph.kgraph",
       "codeProjectionVersion" : "4",
-      "codeProjectedAt" : "2026-09-30T12:44:05.824207722Z",
-      "codeIndexGeneration" : "2026-09-30T12:33:45.425946087Z",
+      "codeProjectedAt" : "2026-09-30T12:55:35.720559715Z",
+      "codeIndexGeneration" : "2026-09-30T12:44:08.307229286Z",
       "codeProjectionEntities" : "260140",
       "codeProjectionRelations" : "996082",
       "codeProjectionCodeEntities" : "358360",
@@ -50,7 +50,7 @@
       "codeProjectionExcludes" : ""
     },
     "createdAt" : "2026-08-21T20:06:29.082576947Z",
-    "updatedAt" : "2026-09-30T12:44:05.833212604Z"
+    "updatedAt" : "2026-09-30T12:55:35.721210580Z"
   }, {
     "id" : "dl4j-mobile-tooling-final",
     "codeProjectId" : "dl4j-mobile-tooling-final",
@@ -344,5 +344,5 @@
   "workflows" : [ ],
   "metadata" : { },
   "createdAt" : "2026-08-21T20:06:29.083137933Z",
-  "updatedAt" : "2026-09-30T12:44:05.846410008Z"
+  "updatedAt" : "2026-09-30T12:55:35.722308577Z"
 }
