@@ -190,9 +190,11 @@ public class TestVLMOnnxReference {
                 INDArray pyOut = Nd4j.createFromNpyFile(refFile);
                 compareOutputs(node, pyOut, sdOut);
             } else {
-                log.info("  {} (no ref): shape={}, min={}, max={}, mean={}",
-                        node, Arrays.toString(sdOut.shape()),
-                        sdOut.minNumber(), sdOut.maxNumber(), sdOut.meanNumber());
+                // BOOL masks have no min/max, so they are summarized as 0/1.
+                INDArray stats = sdOut.dataType().isNumerical() ? sdOut : sdOut.castTo(DataType.INT);
+                log.info("  {} (no ref): shape={}, dtype={}, min={}, max={}, mean={}",
+                        node, Arrays.toString(sdOut.shape()), sdOut.dataType(),
+                        stats.minNumber(), stats.maxNumber(), stats.meanNumber());
             }
         }
 
