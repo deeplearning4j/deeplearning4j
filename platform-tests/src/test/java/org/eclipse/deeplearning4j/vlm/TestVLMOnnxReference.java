@@ -1,6 +1,7 @@
 package org.eclipse.deeplearning4j.vlm;
 
 import lombok.extern.slf4j.Slf4j;
+import org.eclipse.deeplearning4j.vlm.model.loading.OnnxModelCache;
 import org.junit.jupiter.api.*;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
@@ -86,6 +87,78 @@ public class TestVLMOnnxReference {
 
         assertNotNull(actual);
         compareOutputs("embed_tokens", expectedOutput, actual);
+    }
+
+    @Test
+    @DisplayName("optimized DSP vision encoder: changing frames vs ONNX Runtime")
+    public void testVisionEncoderDspFrames() throws Exception {
+        File refPixels = new File(REF_DIR, "ref_vision_input_pixels.npy");
+        File refMask = new File(REF_DIR, "ref_vision_input_mask.npy");
+        File refOutput = new File(REF_DIR, "ref_vision_output.npy");
+        File encoder = new File(MODEL_DIR, "vision_encoder.onnx");
+        if (!encoder.exists()) {
+            encoder = new File(MODEL_DIR, "smoldocling-vision-encoder.onnx");
+        }
+        assumeTrue(encoder.exists() && refPixels.exists() && refMask.exists() && refOutput.exists(),
+                "Requires the SmolDocling ONNX encoder and ORT reference tensors");
+
+        // Match production loading, workspace and DSP activation; never use the raw interpreter.
+        try (INDArray pixels = Nd4j.createFromNpyFile(refPixels);
+             INDArray masks = Nd4j.createFromNpyFile(refMask);
+             INDArray expected = Nd4j.createFromNpyFile(refOutput);
+             SameDiff model = OnnxModelCache.importWithCache(encoder.getAbsolutePath())) {
+            model.enableWorkspaceMode(8 * 1024 * 1024);
+            model.setDspAutoCompileEnabled(true);
+            model.setDspNativeAutoCompileEnabled(true);
+            assertEquals(5, pixels.rank());
+            assertEquals(4, masks.rank());
+            assertEquals(3, expected.rank());
+            int frames = Math.toIntExact(pixels.size(1));
+            assertTrue(frames > 1, "Changing-frame replay requires at least two reference frames");
+            assertEquals(frames, expected.size(0));
+            assertEquals(frames, masks.size(1));
+            String outputName = model.outputs().get(0);
+
+            // New caller-owned buffers each frame mirror encodeTiledFrame. A second pass checks
+            // the frozen plan after all frames have changed, not just initial graph execution.
+            for (int pass = 0; pass < 2; pass++) {
+                for (int frame = 0; frame < frames; frame++) {
+                    try (INDArray framePixels = pixels.get(NDArrayIndex.all(),
+                                 NDArrayIndex.interval(frame, frame + 1), NDArrayIndex.all(),
+                                 NDArrayIndex.all(), NDArrayIndex.all()).dup();
+                         INDArray frameMask = masks.get(NDArrayIndex.all(),
+                                 NDArrayIndex.interval(frame, frame + 1), NDArrayIndex.all(),
+                                 NDArrayIndex.all()).dup();
+                         INDArray frameExpected = expected.get(NDArrayIndex.interval(frame, frame + 1),
+                                 NDArrayIndex.all(), NDArrayIndex.all()).dup()) {
+                        INDArray borrowed = model.output(Map.of("pixel_values", framePixels,
+                                "pixel_attention_mask", frameMask), outputName).get(outputName);
+                        assertNotNull(borrowed);
+                        assertTrue(model.dsp().isCompiled(), "Native DSP must execute this regression");
+                        try (INDArray actual = borrowed.dup()) {
+                            assertArrayEquals(frameExpected.shape(), actual.shape());
+                            float[] ref = frameExpected.data().asFloat();
+                            float[] values = actual.data().asFloat();
+                            double squaredError = 0;
+                            double squaredReference = 0;
+                            for (int i = 0; i < ref.length; i++) {
+                                double delta = values[i] - ref[i];
+                                squaredError += delta * delta;
+                                squaredReference += (double) ref[i] * ref[i];
+                            }
+                            double relativeL2 = Math.sqrt(squaredError / (squaredReference + 1e-16));
+                            log.info("DSP vision pass={} frame={} executions={} relativeL2={}",
+                                    pass, frame, model.dsp().executeCount(), relativeL2);
+                            assertTrue(relativeL2 <= MAX_RELATIVE_L2,
+                                    "DSP vision pass=" + pass + " frame=" + frame
+                                            + " relativeL2=" + relativeL2 + " exceeds " + MAX_RELATIVE_L2);
+                        }
+                    }
+                }
+            }
+            assertTrue(model.dsp().executeCount() >= 2 * frames,
+                    "The changing-frame checks must reuse the native DSP plan");
+        }
     }
 
     @Test
