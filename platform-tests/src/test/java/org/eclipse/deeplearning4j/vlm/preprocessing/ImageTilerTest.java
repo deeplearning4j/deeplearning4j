@@ -21,6 +21,7 @@
 package org.eclipse.deeplearning4j.vlm.preprocessing;
 
 import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.nd4j.common.tests.tags.NativeTag;
@@ -102,7 +103,7 @@ public class ImageTilerTest extends BaseNd4jTestWithBackends {
 
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
-    public void testSplitRectangularImageUsesAspectPreservingPadding(Nd4jBackend backend) {
+    public void testSplitRectangularImageUsesFullSquareFrames(Nd4jBackend backend) {
         BufferedImage rectangular = new BufferedImage(800, 400, BufferedImage.TYPE_INT_RGB);
         ImageTiler.SplitImageResult result = ImageTiler.splitImageForVLM(rectangular, 512);
 
@@ -115,12 +116,44 @@ public class ImageTilerTest extends BaseNd4jTestWithBackends {
             assertEquals(512, frame.getHeight());
         }
 
-        assertEquals(400, result.contentRegions.get(0).width);
-        assertEquals(400, result.contentRegions.get(0).height);
-        assertEquals(400, result.contentRegions.get(1).width);
-        assertEquals(400, result.contentRegions.get(1).height);
-        assertEquals(512, result.contentRegions.get(2).width);
-        assertEquals(256, result.contentRegions.get(2).height);
+        for (ImageTiler.ContentRegion region : result.contentRegions) {
+            assertEquals(512, region.width);
+            assertEquals(512, region.height);
+        }
+    }
+
+    @Test
+    public void testIdeficsGlobalFrameOccupiesFullSquare() {
+        // Idefics3 split_image stretches the global frame; it does not letterbox it.
+        // Black content makes accidental white padding observable independently of metadata.
+        for (int[] size : new int[][]{{800, 400}, {400, 800}, {256, 128}}) {
+            BufferedImage image = new BufferedImage(size[0], size[1], BufferedImage.TYPE_INT_RGB);
+            for (int maxTiles : new int[]{-1, 1}) {
+                ImageTiler.SplitImageResult result = ImageTiler.splitImageForVLM(image, 512, maxTiles);
+                int globalIndex = result.getTotalFrames() - 1;
+                ImageTiler.ContentRegion region = result.contentRegions.get(globalIndex);
+                assertEquals(512, region.width, "global content width");
+                assertEquals(512, region.height, "global content height");
+                assertEquals(0, result.frames.get(globalIndex).getRGB(511, 511) & 0xffffff,
+                        "global frame must contain resized content, not white padding");
+                try (INDArray mask = ImageTiler.createPixelAttentionMask(region.width, region.height, 512);
+                     INDArray numericMask = mask.castTo(DataType.INT32)) {
+                    assertEquals(512L * 512L, numericMask.sumNumber().longValue());
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testIdeficsLongestEdgeTruncatesAndRoundsShortEdgeToEven() {
+        BufferedImage landscape = new BufferedImage(800, 405, BufferedImage.TYPE_INT_RGB);
+        BufferedImage portrait = new BufferedImage(405, 800, BufferedImage.TYPE_INT_RGB);
+        BufferedImage resizedLandscape = ImageTiler.resizeLongestEdge(landscape, 200);
+        BufferedImage resizedPortrait = ImageTiler.resizeLongestEdge(portrait, 200);
+        assertEquals(200, resizedLandscape.getWidth());
+        assertEquals(102, resizedLandscape.getHeight());
+        assertEquals(102, resizedPortrait.getWidth());
+        assertEquals(200, resizedPortrait.getHeight());
     }
 
     @ParameterizedTest

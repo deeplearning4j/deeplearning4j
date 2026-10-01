@@ -42,11 +42,11 @@ import java.util.concurrent.Future;
  *
  * Splits an image into a grid of tiles plus a global frame for VLM processing.
  *
- * <p>Each cropped tile is resized to fit within {@code maxSize x maxSize} while preserving
- * aspect ratio, then padded out to the model's square input size. The returned
- * {@link ContentRegion} values capture the unpadded content size for each frame so downstream
- * pixel-attention masks reflect the true occupied area instead of treating every frame as a
- * fully populated square.</p>
+ * <p>The standard Idefics3 path aligns the source to a tile grid and stretches the global
+ * frame to {@code maxSize x maxSize}, as required by the model's preprocessing contract.
+ * The explicit scale-preserving OCR path instead fits and pads frames. Returned
+ * {@link ContentRegion} values distinguish full-square content from padding for downstream
+ * pixel-attention masks.</p>
  */
 @Slf4j
 public class ImageTiler {
@@ -99,10 +99,10 @@ public class ImageTiler {
      * Split an image into tiles for VLM processing (e.g. SmolDocling/Idefics3).
      *
      * The algorithm:
-     * 1. Choose a tile grid from the source image dimensions, respecting {@code maxTiles}
-     * 2. Crop each tile from the original aspect-ratio image
-     * 3. Resize each tile to fit within {@code maxSize x maxSize}, then pad to square
-     * 4. Add a global image frame using the same resize-to-fit + pad behavior
+     * 1. Resize the source to dimensions aligned to {@code maxSize}, then choose a tile grid
+     * 2. Crop tiles in row-major order, respecting {@code maxTiles}
+     * 3. Fit and pad tiles if the grid was capped below the natural tile count
+     * 4. Add a global image stretched to {@code maxSize x maxSize}, with no masked padding
      *
      * @param image The input image
      * @param maxSize The maximum tile size (e.g. 512 for SmolDocling)
@@ -187,10 +187,11 @@ public class ImageTiler {
             }
         }
 
-        PreparedFrame globalFrame = prepareFrame(image, maxSize);
+        PreparedFrame globalFrame = alignSourceToTileGrid
+                ? prepareSquareFrame(image, maxSize) : prepareFrame(image, maxSize);
         frames.add(globalFrame.image);
         contentRegions.add(globalFrame.contentRegion);
-        log.debug("  Added global padded image with content {}x{}",
+        log.debug("  Added global image with content {}x{}",
                 globalFrame.contentRegion.width, globalFrame.contentRegion.height);
 
         log.info("Total frames: {} ({} tiles + 1 global)", frames.size(), frames.size() - 1);
@@ -223,7 +224,7 @@ public class ImageTiler {
         List<ContentRegion> contentRegions = new ArrayList<>(totalFrames);
 
         if (totalTiles == 0) {
-            PreparedFrame globalFrame = prepareFrame(image, maxSize);
+            PreparedFrame globalFrame = prepareSquareFrame(image, maxSize);
             frames.add(globalFrame.image);
             contentRegions.add(globalFrame.contentRegion);
             return new SplitImageResult(frames, contentRegions, 0, 0);
@@ -260,7 +261,7 @@ public class ImageTiler {
                     contentRegions.set(idx, prepared.contentRegion);
                 }
             }
-            PreparedFrame globalFrame = prepareFrame(sourceImage, maxSize);
+            PreparedFrame globalFrame = prepareSquareFrame(sourceImage, maxSize);
             frames.set(totalTiles, globalFrame.image);
             contentRegions.set(totalTiles, globalFrame.contentRegion);
         } else {
@@ -289,7 +290,7 @@ public class ImageTiler {
                 }
                 // Global image as last frame
                 futures.add(pool.submit(() -> {
-                    PreparedFrame globalFrame = prepareFrame(sourceImage, maxSize);
+                    PreparedFrame globalFrame = prepareSquareFrame(sourceImage, maxSize);
                     frames.set(totalTiles, globalFrame.image);
                     contentRegions.set(totalTiles, globalFrame.contentRegion);
                 }));
@@ -312,9 +313,6 @@ public class ImageTiler {
     private static BufferedImage resizeForVisionEncoder(BufferedImage image, int maxSize) {
         int width = image.getWidth();
         int height = image.getHeight();
-        if (height <= maxSize && width <= maxSize) {
-            return image;
-        }
 
         double aspectRatio = (double) width / height;
         int newWidth;
@@ -396,6 +394,12 @@ public class ImageTiler {
         return new int[]{numSplitsH, numSplitsW};
     }
 
+    private static PreparedFrame prepareSquareFrame(BufferedImage source, int maxSize) {
+        BufferedImage square = source.getWidth() == maxSize && source.getHeight() == maxSize
+                ? source : resizeImage(source, maxSize, maxSize);
+        return new PreparedFrame(square, new ContentRegion(maxSize, maxSize));
+    }
+
     private static PreparedFrame prepareFrame(BufferedImage source, int maxSize) {
         ResizeResult resized = resizeToFit(source, maxSize, maxSize);
         BufferedImage padded = padToSize(resized.image, maxSize, maxSize);
@@ -418,13 +422,18 @@ public class ImageTiler {
     public static BufferedImage resizeLongestEdge(BufferedImage image, int longestEdge) {
         int width = image.getWidth();
         int height = image.getHeight();
-        int maxDim = Math.max(width, height);
-        if (maxDim == longestEdge) {
+        double scale = (double) longestEdge / Math.max(width, height);
+        // Idefics3 truncates the scaled short edge, then rounds odd dimensions up to even.
+        int shortEdge = (int) (Math.min(width, height) * scale);
+        if ((shortEdge & 1) != 0) {
+            shortEdge++;
+        }
+        shortEdge = Math.max(1, shortEdge);
+        int newW = width >= height ? longestEdge : shortEdge;
+        int newH = width >= height ? shortEdge : longestEdge;
+        if (newW == width && newH == height) {
             return image;
         }
-        double scale = (double) longestEdge / (double) maxDim;
-        int newW = Math.max(1, (int) Math.round(width * scale));
-        int newH = Math.max(1, (int) Math.round(height * scale));
         return resizeImage(image, newW, newH);
     }
 

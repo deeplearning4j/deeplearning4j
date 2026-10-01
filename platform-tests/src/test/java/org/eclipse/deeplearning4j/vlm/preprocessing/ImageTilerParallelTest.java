@@ -22,6 +22,7 @@ package org.eclipse.deeplearning4j.vlm.preprocessing;
 
 import org.eclipse.deeplearning4j.vlm.preprocessing.ImageTiler;
 import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.nd4j.common.tests.tags.NativeTag;
@@ -159,15 +160,35 @@ public class ImageTilerParallelTest extends BaseNd4jTestWithBackends {
         assertEquals(seqGlobal.width, parGlobal.width, "global content width mismatch");
         assertEquals(seqGlobal.height, parGlobal.height, "global content height mismatch");
 
-        // Tile content regions may differ because parallel pre-resizes the source
-        // to exact tile multiples while sequential crops at original resolution.
-        // Just verify all content regions are valid (positive dimensions, <= maxSize).
-        for (int i = 0; i < lastIdx; i++) {
-            ImageTiler.ContentRegion region = parallel.contentRegions.get(i);
-            assertTrue(region.width > 0, "tile " + i + " content width must be positive");
-            assertTrue(region.height > 0, "tile " + i + " content height must be positive");
-            assertTrue(region.width <= 512, "tile " + i + " content width must be <= maxSize");
-            assertTrue(region.height <= 512, "tile " + i + " content height must be <= maxSize");
+        for (int i = 0; i <= lastIdx; i++) {
+            assertEquals(512, sequential.contentRegions.get(i).width, "sequential frame " + i);
+            assertEquals(512, sequential.contentRegions.get(i).height, "sequential frame " + i);
+            assertEquals(512, parallel.contentRegions.get(i).width, "parallel frame " + i);
+            assertEquals(512, parallel.contentRegions.get(i).height, "parallel frame " + i);
+        }
+    }
+
+    @Test
+    public void testIdeficsGlobalSquareInEveryParallelBranch() {
+        for (int[] size : new int[][]{{800, 400}, {400, 800}, {256, 128}}) {
+            BufferedImage image = createTestImage(size[0], size[1]);
+            for (int maxTiles : new int[]{-1, 1}) {
+                ImageTiler.SplitImageResult sequential = ImageTiler.splitImageForVLM(image, 512, maxTiles);
+                for (int threads : new int[]{1, 4}) {
+                    ImageTiler.SplitImageResult parallel =
+                            ImageTiler.splitImageForVLMParallel(image, 512, maxTiles, threads);
+                    assertEquals(sequential.getTotalFrames(), parallel.getTotalFrames());
+                    ImageTiler.ContentRegion global = parallel.contentRegions.get(parallel.getTotalFrames() - 1);
+                    assertEquals(512, global.width);
+                    assertEquals(512, global.height);
+                    for (int i = 0; i < parallel.getTotalFrames(); i++) {
+                        BufferedImage expected = sequential.frames.get(i);
+                        BufferedImage actual = parallel.frames.get(i);
+                        assertArrayEquals(expected.getRGB(0, 0, 512, 512, null, 0, 512),
+                                actual.getRGB(0, 0, 512, 512, null, 0, 512), "frame " + i);
+                    }
+                }
+            }
         }
     }
 }
