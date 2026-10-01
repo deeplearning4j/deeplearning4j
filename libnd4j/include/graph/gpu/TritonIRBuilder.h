@@ -34,6 +34,7 @@
 #include <graph/gpu/TritonIRBuilder_types.h>
 #include <system/common.h>
 
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -504,6 +505,11 @@ class TritonIRBuilder {
                                    mlir::Value vPtr, mlir::Value outPtr);
 
   // ── Data movement section emitters ──
+  //
+  // Each emitter walks the logical row-major index space of its output and
+  // addresses every pointer operand through that operand's own element
+  // strides (empty strides = dense row-major). A permuted, sliced or stepped
+  // view shares its parent's buffer, so its logical index is not an offset.
 
   // Gather: idx = load(indices + offsets); result = load(data + idx * stride)
   static void emitGatherSection(mlir::OpBuilder& builder, mlir::Location loc,
@@ -511,7 +517,11 @@ class TritonIRBuilder {
                                 mlir::Value dataPtr, mlir::Value indicesPtr,
                                 mlir::Value outputPtr, int axis,
                                 const std::vector<LongType>& dataShape,
+                                const std::vector<LongType>& dataStrides,
                                 const std::vector<LongType>& indicesShape,
+                                const std::vector<LongType>& indicesStrides,
+                                const std::vector<LongType>& outputShape,
+                                const std::vector<LongType>& outputStrides,
                                 int nElements, bool gatherNd = false);
 
   // Concat: cascading select over N inputs based on position ranges
@@ -521,6 +531,8 @@ class TritonIRBuilder {
                                 mlir::Value outputPtr, int axis,
                                 const std::vector<std::vector<LongType>>& inputShapes,
                                 const std::vector<std::vector<LongType>>& inputStrides,
+                                const std::vector<LongType>& outputShape,
+                                const std::vector<LongType>& outputStrides,
                                 int nElements);
 
   // Slice: result = load(input + start + offsets * stride)
@@ -531,6 +543,9 @@ class TritonIRBuilder {
                                const std::vector<int>& ends,
                                const std::vector<int>& strides,
                                const std::vector<LongType>& inputShape,
+                               const std::vector<LongType>& inputStrides,
+                               const std::vector<LongType>& outputShape,
+                               const std::vector<LongType>& outputStrides,
                                int nElements);
 
   // Split: each output gets a portion of the input
@@ -540,6 +555,9 @@ class TritonIRBuilder {
                                const std::vector<mlir::Value>& outputPtrs,
                                int axis, int numSplits,
                                const std::vector<LongType>& inputShape,
+                               const std::vector<LongType>& inputStrides,
+                               const std::vector<std::vector<LongType>>& outputShapes,
+                               const std::vector<std::vector<LongType>>& outputStrides,
                                int nElements);
 
   // Tile: result = load(input + (offsets % input_size))
@@ -547,15 +565,28 @@ class TritonIRBuilder {
                               mlir::Value pid, int blockSize,
                               mlir::Value inputPtr, mlir::Value outputPtr,
                               const std::vector<LongType>& inputShape,
+                              const std::vector<LongType>& inputStrides,
                               const std::vector<int>& repeats,
+                              const std::vector<LongType>& outputShape,
+                              const std::vector<LongType>& outputStrides,
                               int nElements);
 
-  // ScatterNd: store(output + load(indices + offsets), load(updates + offsets))
+  // ScatterNd: each output element folds in every update whose index tuple
+  // names it. accumulate = scatter_nd (zeros, updates added, no data input);
+  // otherwise scatter_nd_update (data, last update wins).
   static void emitScatterNdSection(mlir::OpBuilder& builder, mlir::Location loc,
                                    mlir::Value pid, int blockSize,
                                    mlir::Value dataPtr, mlir::Value indicesPtr,
                                    mlir::Value updatesPtr, mlir::Value outputPtr,
                                    const std::vector<LongType>& dataShape,
+                                   const std::vector<LongType>& dataStrides,
+                                   const std::vector<LongType>& indicesShape,
+                                   const std::vector<LongType>& indicesStrides,
+                                   const std::vector<LongType>& updatesShape,
+                                   const std::vector<LongType>& updatesStrides,
+                                   const std::vector<LongType>& outputShape,
+                                   const std::vector<LongType>& outputStrides,
+                                   bool accumulate,
                                    int nElements);
 
   // Shape manipulation: proper stride/offset recomputation for non-contiguous views
@@ -564,54 +595,55 @@ class TritonIRBuilder {
                                            mlir::Value inputPtr, mlir::Value outputPtr,
                                            const std::string& opName,
                                            const std::vector<LongType>& inputShape,
+                                           const std::vector<LongType>& inputStrides,
                                            const std::vector<LongType>& outputShape,
+                                           const std::vector<LongType>& outputStrides,
                                            const std::vector<int>& permutation,
                                            int nElements);
 
-  // RoPE: paired elementwise rotation using precomputed cos/sin caches
-  static void emitRoPESection(mlir::OpBuilder& builder, mlir::Location loc,
-                              mlir::Value pid, int blockSize,
-                              mlir::Value inputPtr, mlir::Value cosPtr, mlir::Value sinPtr,
-                              mlir::Value outputPtr,
-                              const std::vector<LongType>& inputShape,
-                              const std::vector<LongType>& cosShape,
-                              int ropeType, int nElements);
-
-  // RoPE SSA: register-level rotation using tt.reshape/tt.trans/tt.split/tt.join.
-  // Operates on SSA tensors directly — no store/reload round-trip to global memory.
-  // Only cos/sin require pointer loads (2 memory ops vs 7 in pointer-based path).
-  // Preconditions: blockSize % headDim == 0 AND blockSize <= numHeads * headDim.
-  static mlir::Value emitRoPESSA(mlir::OpBuilder& builder, mlir::Location loc,
-                                  mlir::Value inputSSA,
-                                  mlir::Value cosPtr, mlir::Value sinPtr,
-                                  mlir::Value pid, int blockSize,
-                                  int headDim, int numHeads,
-                                  const std::vector<LongType>& cosShape,
-                                  int nElements);
-
-  // RoPE SSA with position-offset: computes cos/sin inline from position scalar.
-  // Handles full and partial rotary prefixes plus both split-half and NeoX layouts,
-  // gathering each pair directly from the register tensor. posPtr addresses the
-  // scalar position offset; the data input remains an SSA value.
-  static mlir::Value emitRoPEPositionSSA(mlir::OpBuilder& builder, mlir::Location loc,
-                                          mlir::Value inputSSA,
-                                          mlir::Value posPtr,
-                                          mlir::Value pid, int blockSize,
-                                          int headDim, int numHeads,
-                                          float freqBase, float freqScale,
-                                          int ropeType, int rotateDims,
-                                          int nElements);
-
-  // Pointer-based RoPE with position-offset: store/reload path for when SSA constraints fail
-  // or only a prefix of each head is rotary. Preserves dimensions [rotateDims, headDim).
-  static void emitRoPEPositionSection(mlir::OpBuilder& builder, mlir::Location loc,
-                                       mlir::Value pid, int blockSize,
-                                       mlir::Value inPtr, mlir::Value posPtr,
-                                       mlir::Value outPtr,
-                                       const std::vector<LongType>& inShape,
-                                       int ropeType, int rotateDims,
-                                       float freqBase, float freqScale,
-                                       int nElements);
+  // RoPE: the forward rope and fused_rope ops (helpers::fusedRoPE and
+  // helpers::fusedRoPECached). resolveRoPE validates a slot against the native
+  // op contract and fails the compile for anything else; emitRoPE evaluates
+  // the op for every lane of a section, addressing each operand through its
+  // own strides.
+  struct RoPEOperand {
+    bool known = false;               // shape and dtype are resolved
+    std::vector<LongType> shape;
+    std::vector<LongType> strides;    // physical element strides; empty means row-major
+    DataType dtype = DataType::UNKNOWN;
+    mlir::Value ptr;                  // kernel argument, when one is bound
+    bool readable = false;            // the argument holds the operand's value at kernel start
+    bool empty = false;
+  };
+  struct RoPEEmission {
+    int batch = 0;
+    int seqLen = 0;
+    int numHeads = 1;
+    int headDim = 0;
+    int rotateDims = 0;               // leading rotary elements of every head
+    bool interleaved = false;         // ropeType 1 pairs (2i, 2i+1); otherwise (i, i + rotateDims/2)
+    bool cached = false;              // cos/sin tables are inputs 1 and 2
+    RoPEOperand input;
+    RoPEOperand cos;
+    RoPEOperand sin;
+    LongType cosStrides[3] = {0, 0, 0};  // (batch, sequence, pair) element strides
+    LongType sinStrides[3] = {0, 0, 0};
+    float freqBase = 10000.0f;
+    float freqScale = 1.0f;
+    RoPEOperand position;             // rank-0 position input; no ptr means positionOffset
+    LongType positionOffset = 0;
+  };
+  static RoPEEmission resolveRoPE(const NativeSlot& slot, int slotIndex,
+                                  const std::function<RoPEOperand(int)>& operand);
+  // Returns the output as f32 rounded through the storage dtype. logicalOffsets
+  // are the lanes' row-major output indices and laneMask their validity.
+  // inputSSA, when present, holds the input at those lanes. gatherPartner reads
+  // each pair partner from inputSSA, which requires lanes to cover whole
+  // rotary pairs contiguously (hasBlockLocalRoPEPairs); otherwise the partner
+  // is loaded from the input argument.
+  static mlir::Value emitRoPE(mlir::OpBuilder& builder, mlir::Location loc, const RoPEEmission& rope,
+                              mlir::Value logicalOffsets, mlir::Value laneMask,
+                              mlir::Value inputSSA, bool gatherPartner, int blockSize);
 
   // Per-element matmul K-loop (no tt.dot). An explicit serialSlot selects the
   // SERIAL_FMA recurrence and stride/batch/transpose projection, independently
@@ -624,41 +656,57 @@ class TritonIRBuilder {
                                    NDArray* aArray = nullptr, NDArray* bArray = nullptr,
                                    NDArray* cArray = nullptr);
 
-  // Convolution: nested spatial loops (scf.for over kH, kW) with accumulation
+  // conv2d with the contract of generic/nn/convo/conv2d.cpp: NCHW or NHWC
+  // input/output, weights in wFormat 0 [kH,kW,iC,oC], 1 [oC,iC,kH,kW] or
+  // 2 [oC,kH,kW,iC], optional bias (null biasPtr for none), dilation, and
+  // padding already resolved to pad-before values. Every operand is addressed
+  // through its own strides.
   static void emitConvolutionSection(mlir::OpBuilder& builder, mlir::Location loc,
                                      mlir::Value pid, int blockSize,
                                      mlir::Value inputPtr, mlir::Value filterPtr,
-                                     mlir::Value outputPtr,
+                                     mlir::Value biasPtr, mlir::Value outputPtr,
                                      const std::vector<LongType>& inputShape,
+                                     const std::vector<LongType>& inputStrides,
                                      const std::vector<LongType>& filterShape,
+                                     const std::vector<LongType>& filterStrides,
+                                     const std::vector<LongType>& biasShape,
+                                     const std::vector<LongType>& biasStrides,
                                      const std::vector<LongType>& outputShape,
+                                     const std::vector<LongType>& outputStrides,
+                                     bool nchw, int wFormat,
                                      int strideH, int strideW,
                                      int padH, int padW,
-                                     int nElements, int wFormat = 1);
+                                     int dilationH, int dilationW,
+                                     int nElements);
 
   // im2col: rearrange image patches to columns
   // Input: [bS, iC, iH, iW] (4D) → Output: [bS, iC, kH, kW, oH, oW] (6D)
-  // Each output element maps to one input element (or zero-pad if out of bounds)
+  // Each output element copies one input element, or padValue where the patch
+  // leaves the image. kH/kW are the output's own dimensions 2 and 3.
   static void emitIm2colSection(mlir::OpBuilder& builder, mlir::Location loc,
                                 mlir::Value pid, int blockSize,
                                 mlir::Value inputPtr, mlir::Value outputPtr,
                                 const std::vector<LongType>& inputShape,
+                                const std::vector<LongType>& inputStrides,
                                 const std::vector<LongType>& outputShape,
-                                int kH, int kW,
+                                const std::vector<LongType>& outputStrides,
                                 int sH, int sW,
                                 int pH, int pW,
                                 int dH, int dW,
+                                double padValue,
                                 int nElements);
 
   // col2im: rearrange columns back to image (inverse of im2col)
   // Input: [bS, iC, kH, kW, oH, oW] (6D) → Output: [bS, iC, iH, iW] (4D)
-  // Each output pixel accumulates contributions from all overlapping column positions
+  // Each output pixel sums every column position that lands on it. kH/kW are
+  // the input's own dimensions 2 and 3.
   static void emitCol2imSection(mlir::OpBuilder& builder, mlir::Location loc,
                                 mlir::Value pid, int blockSize,
                                 mlir::Value inputPtr, mlir::Value outputPtr,
                                 const std::vector<LongType>& inputShape,
+                                const std::vector<LongType>& inputStrides,
                                 const std::vector<LongType>& outputShape,
-                                int kH, int kW,
+                                const std::vector<LongType>& outputStrides,
                                 int sH, int sW,
                                 int pH, int pW,
                                 int dH, int dW,

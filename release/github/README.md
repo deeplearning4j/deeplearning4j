@@ -1,14 +1,14 @@
 # GitHub release worker
 
-`build-deploy-cross-platform.yml` is the single registered GitHub release dispatcher. Its `workflow` input selects a logical matrix ID from `release/github/workflow-matrix.json`; those IDs retain the historical `build-deploy-*.yml` names but do not require matching physical workflow files. The dispatcher calls `.github/workflows/_release-worker.yml`, which obtains its classifiers from `release/aws/release-plan.json` through the matrix and executes the same `release/aws/build-platform.py` worker used by the cloud release controllers.
+`build-deploy-cross-platform.yml` is the general GitHub release dispatcher. Its `workflow` input selects a logical matrix ID from `release/github/workflow-matrix.json`; those IDs retain the historical `build-deploy-*.yml` names but do not require matching physical workflow files. Dedicated compatibility and Linux ARM64 CUDA dispatchers select a fixed matrix through the same `.github/workflows/_release-worker.yml`. The shared worker obtains its classifiers from `release/aws/release-plan.json` through the matrix and executes `release/aws/build-platform.py` locally on GitHub Actions; the historical directory name does not select an AWS farm.
 
-Linux jobs run in the container image declared for their canonical shard. Windows and macOS jobs run directly on the matching GitHub-hosted runner. `bootstrap-worker.sh` and `bootstrap-worker.ps1` install host prerequisites that are not supplied by those images.
+Linux jobs run in the container image declared for their canonical shard. Windows and macOS jobs run directly on the matching GitHub-hosted runner. Every shared-worker job rejects a non-GitHub-hosted runner before checkout or build; runner overrides must also select GitHub-hosted runners. `bootstrap-worker.sh` and `bootstrap-worker.ps1` install host prerequisites that are not supplied by those images.
 
 ## Compiler cache
 
-For access to the existing Azure Blob sccache, define the optional repository or organization secret `AZURE_SCCACHE_CONNECTION_STRING`. The connection string is passed to the worker as `SCCACHE_AZURE_CONNECTION_STRING`; it is never written to the generated worker configuration. The cache uses container `releases` and key prefix `deeplearning4j/releases/compiler-cache/v1`.
+The shared GitHub worker uses Cloudflare R2 for compiler, toolchain, and dependency caches. It requires `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`; credentials are passed through environment variables, not written into generated worker configurations. The private bucket is `dl4j-cache` at `https://318204901782458555a243ad96f80e3f.r2.cloudflarestorage.com`, using the S3 API with region `auto`. Compiler objects retain prefix `deeplearning4j/releases/compiler-cache/v1`.
 
-When that secret is unavailable, such as on an untrusted fork, the existing GitHub Actions sccache setup is used as the fallback.
+`run-release-worker` selects `--r2-cache` and installs S3-enabled sccache binaries. Cache object paths and snapshot identities are preserved during the transport cutover. The generated `snapshotIdentityBackend: azure` value preserves the historical snapshot naming scheme; it does not select Azure transport. The normal worker does not require `AZURE_SCCACHE_CONNECTION_STRING` or silently fall back when R2 secrets are absent.
 
 ## Existing Azure cache migration to R2
 
@@ -40,15 +40,16 @@ skips all build and publication jobs; ordinary dispatches remain unchanged.
 Kompile's native AOT image cache (`deeplearning4j/releases/kompile-native-cache/v1`)
 is not part of `all`; add `-f cacheNamespace=kompile` to copy it.
 
-This is the **data-copy stage only**: it leaves existing build workers and Azure
-support unchanged. Backend selection, S3-enabled sccache binaries, R2 endpoint
-configuration, archive transports, and any Azure URLs embedded in manifests
-must be qualified separately before switching workers. A verified copy alone
-does not establish compiler-cache hits or complete the cutover.
+The migration command is the **data-copy stage only**: it does not itself
+change worker configuration or remove legacy Azure support. The shared GitHub
+worker already selects R2 transport as described above. A verified copy alone
+does not establish compiler-cache hits, qualify all classifier builds, or
+migrate public Maven/resource URLs. Inspect worker cache-hit and transport
+evidence separately; public repository cutover is a distinct operation.
 
 ## Sonatype publication
 
-The one dispatcher retains the historical snapshot-versus-release switch:
+The dispatchers retain the historical snapshot-versus-release switch:
 
 - `deployToReleaseStaging=0` builds `snapshotVersion`, merges the selected logical matrix once, and publishes it to `https://central.sonatype.com/repository/maven-snapshots/`.
 - `deployToReleaseStaging=1` rewrites the same source snapshot to `releaseVersion`, builds and merges the selected logical matrix, signs the merged repository with `GPG_PRIVATE_KEY`, and uploads it to Central Portal as a user-managed deployment. It stops after validation for manual review; it never requests automatic publication.
@@ -77,7 +78,7 @@ gh workflow run build-deploy-cross-platform.yml \
 
 ## Full-release readiness gate
 
-`workflow=all` derives every native variant from the canonical release plan (currently 66 variants), rejects partial classifier filters, and runs the Python release contract suites before any native jobs start. A successful contract check is not a successful native build.
+`workflow=all` derives every native variant from the canonical release plan, rejects partial classifier filters, and runs the Python release contract suites before any native jobs start. A successful contract check is not a successful native build. The current plan enumerates 69 variants; the full-repository tests still pin 66 and require reconciliation with the added ARM64 CUDA matrix, separately from the CUDA identity conflicts below.
 
 After all workers succeed, `full-repository.py`:
 
@@ -107,6 +108,10 @@ Release approval still requires a completed full run and inspection of its manif
 ## Matrix maintenance
 
 Add or change classifiers in the provider release plans first. Keep `release/github/workflow-matrix.json` limited to workflow-to-shard and shard-to-runtime mappings. `release/github/test_worker.py` rejects workflow rows that do not resolve to an explicit release-plan variant and checks the historically distinct Linux compile ISA classifiers.
+
+### Current qualification blocker
+
+The CUDA 13.1 shard IDs and Linux container images currently disagree with their 12.9 build settings, versioned module/artifact identities, and classifier suffixes in the provider plans. `test_linux_and_windows_x86_cuda_13_1_are_complete_matrices` correctly fails on this mismatch; `workflow=all` is **not qualified**. The 12.6-labelled lanes also require an identity audit. Do not publish a 12.9 build under a 13.1 or 12.6 label, relax the version assertion, or infer release availability from a local CUDA default. Repair the complete versioned shard contract or explicitly declare the unsupported lanes blocked before qualifying the full release.
 
 A normal dispatch sets `workflow` to the desired logical matrix ID and runs that complete canonical matrix. Partial reruns must set `targetedRetry=1` and provide one or more exact published classifier IDs in `classifiers`; filters are rejected otherwise. This keeps recovery of a failed classifier explicit without allowing an intended complete release run to silently omit base or another variant.
 

@@ -45,6 +45,23 @@ class WorkflowMatrixTests(unittest.TestCase):
         self.assertIn("workflow:\n        description: Canonical release workflow matrix to execute.", workflow)
         self.assertIn("workflow: ${{ inputs.workflow }}", workflow)
 
+    def test_every_release_job_requires_a_github_hosted_runner_before_checkout(self):
+        workflow = (ROOT / ".github/workflows/_release-worker.yml").read_text()
+        guard = (
+            "      - name: Require a GitHub-hosted runner\n"
+            "        if: runner.environment != 'github-hosted'\n"
+            "        shell: bash\n"
+            "        run: |\n"
+            "          echo \"::error::Release jobs run on GitHub-hosted runners only; "
+            "this runner reports '${{ runner.environment }}'.\"\n"
+            "          exit 1\n"
+        )
+        self.assertEqual(4, workflow.count(guard))
+        for job in ("matrix", "linux", "host", "publish"):
+            with self.subTest(job=job):
+                body = workflow.split(f"\n  {job}:\n", 1)[1]
+                self.assertTrue(body.split("    steps:\n", 1)[1].startswith(guard))
+
     def test_reusable_worker_resolves_abbreviated_source_refs_once(self):
         workflow = (ROOT / ".github/workflows/_release-worker.yml").read_text()
         self.assertIn("const ref = process.env.SOURCE_REF || context.sha;", workflow)
@@ -61,21 +78,29 @@ class WorkflowMatrixTests(unittest.TestCase):
         self.assertIn("ref: ${{ github.workflow_sha }}", workflow.split("\n  publish:", 1)[1])
         self.assertNotIn("ref: ${{ inputs.sourceRef }}", workflow)
 
-    def test_single_dispatcher_supports_every_logical_release_matrix(self):
+    def test_dispatchers_share_one_worker_and_cover_every_logical_release_matrix(self):
+        primary = ROOT / ".github/workflows/build-deploy-cross-platform.yml"
         callers = sorted((ROOT / ".github/workflows").glob("build-deploy-*"))
-        self.assertEqual(
-            [ROOT / ".github/workflows/build-deploy-cross-platform.yml"], callers
-        )
-        workflow = callers[0].read_text()
+        self.assertIn(primary, callers)
+        for caller in callers:
+            with self.subTest(caller=caller.name):
+                text = caller.read_text()
+                self.assertIn("uses: ./.github/workflows/_release-worker.yml", text)
+                self.assertIn("runnerOverride: ${{ inputs.runsOn }}", text)
+                self.assertIn("secrets: inherit", text)
+                if caller != primary:
+                    self.assertIn(caller.name, self.matrix["workflows"])
+                    self.assertIn(f"workflow: {caller.name}", text)
+        workflow = primary.read_text()
         self.assertIn("      workflow:\n", workflow)
         self.assertIn("      classifiers:\n", workflow)
         self.assertIn("      targetedRetry:\n", workflow)
         self.assertIn("      workflow: ${{ inputs.workflow }}", workflow)
         self.assertIn("      targetedRetry: ${{ inputs.targetedRetry }}", workflow)
 
-        # The remaining names are logical matrix IDs, not physical workflow
-        # files. The registered cross-platform dispatcher passes any of them
-        # to prepare-worker.py through the reusable release worker.
+        # Most names are logical matrix IDs, not physical workflow files.
+        # Dedicated dispatchers reuse the same worker; the cross-platform
+        # dispatcher can select every matrix through prepare-worker.py.
         self.assertGreater(len(self.matrix["workflows"]), 1)
 
         reusable = (ROOT / ".github/workflows/_release-worker.yml").read_text()

@@ -35,7 +35,9 @@
 #include <graph/gpu/TritonIRBuilder.h>
 #include <graph/gpu/TritonIRBuilder_internal.h>
 #include <graph/gpu/TritonMatmulContract.h>
+#include <graph/gpu/SectionTypeConfig.h>
 #include <array/ArrayOptions.h>
+#include <array/DataTypeUtils.h>
 #include <graph/DspDiagnostics.h>
 #include <helpers/logger.h>
 #include <helpers/shape.h>
@@ -45,6 +47,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
+#include <functional>
+#include <limits>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
@@ -121,68 +126,67 @@ std::vector<KernelSection> TritonIRBuilder::identifySections(
     return (resolveSlotTraits(slot) & traits) != 0;
   };
 
+  // Each data-movement section emitter implements exactly one native op, so the
+  // section is chosen by op name. Traits are shared by ops with other contracts
+  // (embedding_lookup carries GATHER, unstack and dynamic_partition SPLIT,
+  // scatter_nd_add SCATTER_ND, parallel_stack STACK), and the DATA_MOVEMENT
+  // category also holds ops no section emitter implements (pad, reverse,
+  // resize_*, top_k, unique, repeat, kv_cache_update, token_sample, ...).
+  // Those stay native ordered ranges instead of being compiled as a gather.
+  auto sliceSectionType = [&](const NativeSlot& slot) -> KernelSectionType {
+    // emitSliceSection() bakes the normalized slice geometry into IR. Dynamic
+    // tensor parameters therefore remain native ordered ranges. Static slices
+    // are compiled only when their mask/stride contract is representable by the
+    // rank-preserving positive-stride emitter.
+    if (slot.wiring.numInputs != 1 || slot.flags.outputShapeDependsOnInputValues) {
+      return KernelSectionType::SHAPE_MANIPULATION;
+    }
+
+    if (isTritonStridedSliceOp(slot)) {
+      if (!isTritonStaticStridedSliceSupported(slot)) {
+        return KernelSectionType::SHAPE_MANIPULATION;
+      }
+      const int specRank = (slot.args.numIArgs - 5) / 3;
+      NDArray* input = slot.wiring.inputSourceIndices != nullptr
+                           ? resolveArray(slot.wiring.inputSourceIndices[0])
+                           : nullptr;
+      if (input == nullptr || specRank > input->rankOf()) {
+        return KernelSectionType::SHAPE_MANIPULATION;
+      }
+    }
+    return KernelSectionType::STRIDED_SLICE;
+  };
+
   auto dataMovementSectionType = [&](const NativeSlot& slot) -> KernelSectionType {
-    uint64_t resolvedTraits = resolveSlotTraits(slot);
-    DSP_DIAG(COMPILE, "dataMovementSectionType: op='%s' traits=0x%llx GATHER=0x%x STACK=0x%x hasGather=%d hasStack=%d",
-             slot.ident.opName.c_str(),
-             static_cast<unsigned long long>(resolvedTraits),
-             sd::ops::OP_TRAIT_GATHER, sd::ops::OP_TRAIT_STACK,
-             (resolvedTraits & sd::ops::OP_TRAIT_GATHER) ? 1 : 0,
-             (resolvedTraits & sd::ops::OP_TRAIT_STACK) ? 1 : 0);
-    if (slotHasTrait(slot, sd::ops::OP_TRAIT_GATHER_ND)) {
-      return KernelSectionType::GATHER_ND;
-    }
-    if (slotHasTrait(slot, sd::ops::OP_TRAIT_GATHER)) {
-      return KernelSectionType::GATHER;
-    }
-    if (slotHasTrait(slot, sd::ops::OP_TRAIT_CONCAT)) {
-      return KernelSectionType::CONCAT;
-    }
-    if (slotHasTrait(slot, sd::ops::OP_TRAIT_SPLIT_V)) {
-      return KernelSectionType::SPLIT_V;
-    }
-    if (slotHasTrait(slot, sd::ops::OP_TRAIT_SPLIT)) {
-      return KernelSectionType::SPLIT;
-    }
-    if (slotHasTrait(slot, sd::ops::OP_TRAIT_STACK)) {
-      return KernelSectionType::STACK;
-    }
-    if (slotHasTrait(slot, sd::ops::OP_TRAIT_TILE)) {
-      return KernelSectionType::TILE;
+    const std::string op = normalizeOpToken(slot.ident.opName);
+    KernelSectionType type = KernelSectionType::SHAPE_MANIPULATION;
+    if (op == "gathernd") {
+      type = KernelSectionType::GATHER_ND;
+    } else if (op == "gather") {
+      type = KernelSectionType::GATHER;
+    } else if (op == "concat") {
+      type = KernelSectionType::CONCAT;
+    } else if (op == "splitv") {
+      type = KernelSectionType::SPLIT_V;
+    } else if (op == "split") {
+      type = KernelSectionType::SPLIT;
+    } else if (op == "stack") {
+      type = KernelSectionType::STACK;
+    } else if (op == "tile") {
+      type = KernelSectionType::TILE;
+    } else if (op == "scatterndupdate") {
+      type = KernelSectionType::SCATTER_ND_UPDATE;
+    } else if (op == "scatternd") {
+      type = KernelSectionType::SCATTER_ND;
+    } else if (op == "slice" || op == "stridedslice") {
+      type = sliceSectionType(slot);
     }
     // broadcast_to is handled via the op table as IDENTITY category, which maps to
     // ELEMENTWISE section type via categoryToSectionType(). The elementwise preloader
     // uses per-dimension broadcast indexing (unravel→mod→ravel) for correct N-D broadcasting.
-    if (slotHasTrait(slot, sd::ops::OP_TRAIT_SCATTER_ND_UPDATE)) {
-      return KernelSectionType::SCATTER_ND_UPDATE;
-    }
-    if (slotHasTrait(slot, sd::ops::OP_TRAIT_SCATTER_ND)) {
-      return KernelSectionType::SCATTER_ND;
-    }
-    if (slotHasTrait(slot, sd::ops::OP_TRAIT_SLICE)) {
-      // emitSliceSection() bakes the normalized slice geometry into IR. Dynamic
-      // tensor parameters therefore remain native ordered ranges. Static slices
-      // are compiled only when their mask/stride contract is representable by the
-      // rank-preserving positive-stride emitter.
-      if (slot.wiring.numInputs >= 3 || slot.flags.outputShapeDependsOnInputValues) {
-        return KernelSectionType::SHAPE_MANIPULATION;
-      }
-
-      if (isTritonStridedSliceOp(slot)) {
-        if (!isTritonStaticStridedSliceSupported(slot)) {
-          return KernelSectionType::SHAPE_MANIPULATION;
-        }
-        const int specRank = (slot.args.numIArgs - 5) / 3;
-        NDArray* input = slot.wiring.inputSourceIndices != nullptr
-                             ? resolveArray(slot.wiring.inputSourceIndices[0])
-                             : nullptr;
-        if (input == nullptr || specRank > input->rankOf()) {
-          return KernelSectionType::SHAPE_MANIPULATION;
-        }
-      }
-      return KernelSectionType::STRIDED_SLICE;
-    }
-    return KernelSectionType::GATHER;
+    DSP_DIAG(COMPILE, "dataMovementSectionType: op='%s' -> %s",
+             slot.ident.opName.c_str(), sectionTypeName(type));
+    return type;
   };
 
   auto isGatherLikeSectionType = [](KernelSectionType type) -> bool {
@@ -401,6 +405,15 @@ std::vector<KernelSection> TritonIRBuilder::identifySections(
                                          const NativeSlot& nextSlot) -> bool {
     if (current.type != nextType) {
       return false;
+    }
+    // Section emitters read their inputs from global memory, and nothing
+    // orders the lanes of one section: a slot reading another slot's output
+    // in the same section would race with that slot's stores. It starts a
+    // new section, which gets the grid barrier its type requires.
+    for (int input = 0; input < nextSlot.wiring.numInputs; input++) {
+      if (currentSectionOutputSlots.count(nextSlot.wiring.inputSourceIndices[input]) > 0) {
+        return false;
+      }
     }
     if (nextType == KernelSectionType::CONCAT) {
       return current.concatAxis == normalizedAxisForSectionType(nextType, nextSlot);
@@ -1222,7 +1235,11 @@ void TritonIRBuilder::emitGatherSection(mlir::OpBuilder& builder, mlir::Location
                                          mlir::Value dataPtr, mlir::Value indicesPtr,
                                          mlir::Value outputPtr, int axis,
                                          const std::vector<LongType>& dataShape,
+                                         const std::vector<LongType>& dataStrides,
                                          const std::vector<LongType>& indicesShape,
+                                         const std::vector<LongType>& indicesStrides,
+                                         const std::vector<LongType>& outputShape,
+                                         const std::vector<LongType>& outputStrides,
                                          int nElements, bool gatherNd) {
   DSP_DIAG(JIT, "emitGatherSection: axis=%d nElements=%d gatherNd=%d dataRank=%d idxRank=%d blockSize=%d",
            axis, nElements, gatherNd ? 1 : 0, (int)dataShape.size(), (int)indicesShape.size(), blockSize);
@@ -1254,13 +1271,30 @@ void TritonIRBuilder::emitGatherSection(mlir::OpBuilder& builder, mlir::Location
       loc, mlir::arith::CmpIPredicate::slt, offsets, splatN);
   auto zeroI32 = splatConstantI32(builder, loc, i32TensorType, 0);
 
-  if (gatherNd && !dataShape.empty() && !indicesShape.empty()) {
+  auto fail = [&](const std::string& why) {
+    std::string msg = "emitGatherSection: " + why;
+    THROW_EXCEPTION(msg.c_str());
+  };
+  if (dataShape.empty()) fail("data must have rank >= 1");
+  // Output layout, per generic/transforms/gather{,Nd}.cpp:
+  //   gather:    data[:axis] ++ indices ++ data[axis+1:]
+  //   gather_nd: indices[:-1] ++ data[indexDepth:]
+  LongType expectedElements = 1;
+
+  if (gatherNd) {
     // gather_nd semantics:
     // output = data[indices[..., 0:indexDepth], ...]
+    if (indicesShape.empty()) fail("gather_nd indices must have rank >= 1");
     int dataRank = static_cast<int>(dataShape.size());
-    int indexDepth = clampI32(indicesShape.back());
-    if (indexDepth <= 0) indexDepth = 1;
-    if (indexDepth > dataRank) indexDepth = dataRank;
+    if (indicesShape.back() < 1 || indicesShape.back() > dataRank)
+      fail("gather_nd index depth " + std::to_string(indicesShape.back()) + " outside [1, " +
+           std::to_string(dataRank) + "]");
+    int indexDepth = static_cast<int>(indicesShape.back());
+    for (size_t d = 0; d + 1 < indicesShape.size(); d++) expectedElements *= indicesShape[d];
+    for (int d = indexDepth; d < dataRank; d++) expectedElements *= dataShape[d];
+    if (expectedElements != nElements || shapeElements(outputShape) != nElements)
+      fail("gather_nd output has " + std::to_string(shapeElements(outputShape)) + " elements, expected " +
+           std::to_string(expectedElements));
 
     LongType tupleCount64 = 1;
     for (size_t d = 0; d + 1 < indicesShape.size(); d++) {
@@ -1276,12 +1310,12 @@ void TritonIRBuilder::emitGatherSection(mlir::OpBuilder& builder, mlir::Location
     if (sliceSize64 <= 0) sliceSize64 = 1;
     int sliceSize = clampI32(sliceSize64);
 
-    std::vector<int> dataStrides(indexDepth, 1);
-    LongType runningStride = 1;
-    for (int d = dataRank - 1; d >= 0; d--) {
-      if (d < indexDepth) dataStrides[d] = clampI32(runningStride);
-      runningStride *= std::max<LongType>(1, dataShape[d]);
-    }
+    // Indexed dimensions address the data through its own strides; the
+    // trailing slice is re-linearized below the same way.
+    auto dataAddress = operandAddressStrides(dataShape, dataStrides);
+    std::vector<LongType> sliceShape(dataShape.begin() + indexDepth, dataShape.end());
+    std::vector<LongType> sliceStrides;
+    if (!dataStrides.empty()) sliceStrides.assign(dataStrides.begin() + indexDepth, dataStrides.end());
 
     auto tupleCountSplat = splatConstantI32(builder, loc, i32TensorType, tupleCount);
     auto sliceSizeSplat = splatConstantI32(builder, loc, i32TensorType, sliceSize);
@@ -1306,7 +1340,8 @@ void TritonIRBuilder::emitGatherSection(mlir::OpBuilder& builder, mlir::Location
 
       auto idxPtrTensorType = mlir::RankedTensorType::get({blockSize}, idxPtrType);
       auto splatIdxPtr = builder.create<mlir::triton::SplatOp>(loc, idxPtrTensorType, indicesPtr);
-      auto idxPtrs = builder.create<mlir::triton::AddPtrOp>(loc, idxPtrTensorType, splatIdxPtr, flatIdx);
+      auto idxAddr = emitOperandOffset(builder, loc, flatIdx, indicesShape, indicesStrides);
+      auto idxPtrs = builder.create<mlir::triton::AddPtrOp>(loc, idxPtrTensorType, splatIdxPtr, idxAddr);
       auto rawCoord = builder.create<mlir::triton::LoadOp>(loc,
           idxPtrs.getResult(), mask.getResult(), mlir::Value(),
           mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
@@ -1327,11 +1362,12 @@ void TritonIRBuilder::emitGatherSection(mlir::OpBuilder& builder, mlir::Location
       inBounds = builder.create<mlir::arith::AndIOp>(loc, inBounds, coordInRange);
 
       auto safeCoord = builder.create<mlir::arith::SelectOp>(loc, coordInRange, coordNorm, zeroI32);
-      auto strideSplat = splatConstantI32(builder, loc, i32TensorType, dataStrides[d]);
+      auto strideSplat = splatConstantI32(builder, loc, i32TensorType, clampI32(dataAddress[d]));
       auto coordContrib = builder.create<mlir::arith::MulIOp>(loc, safeCoord, strideSplat);
       baseOffset = builder.create<mlir::arith::AddIOp>(loc, baseOffset, coordContrib);
     }
-    auto dataOffset = builder.create<mlir::arith::AddIOp>(loc, baseOffset, slicePos);
+    auto sliceOffset = emitOperandOffset(builder, loc, slicePos, sliceShape, sliceStrides);
+    auto dataOffset = builder.create<mlir::arith::AddIOp>(loc, baseOffset, sliceOffset);
     auto safeDataOffset = builder.create<mlir::arith::SelectOp>(loc, inBounds, dataOffset, zeroI32);
 
     auto dataPtrTensorType = mlir::RankedTensorType::get({blockSize}, dataPtrType);
@@ -1343,7 +1379,8 @@ void TritonIRBuilder::emitGatherSection(mlir::OpBuilder& builder, mlir::Location
 
     auto outPtrTensorType = mlir::RankedTensorType::get({blockSize}, outPtrType);
     auto splatOutPtr = builder.create<mlir::triton::SplatOp>(loc, outPtrTensorType, outputPtr);
-    auto outPtrs = builder.create<mlir::triton::AddPtrOp>(loc, outPtrTensorType, splatOutPtr, offsets);
+    auto outAddr = emitOperandOffset(builder, loc, offsets, outputShape, outputStrides);
+    auto outPtrs = builder.create<mlir::triton::AddPtrOp>(loc, outPtrTensorType, splatOutPtr, outAddr);
     mlir::Value storeVal = castTo(builder, loc, gathered, outElemType);
     mlir::Value outZero = castTo(builder, loc, zeroI32, outElemType);
     storeVal = builder.create<mlir::arith::SelectOp>(loc, inBounds, storeVal, outZero);
@@ -1356,7 +1393,18 @@ void TritonIRBuilder::emitGatherSection(mlir::OpBuilder& builder, mlir::Location
   int dataRank = static_cast<int>(dataShape.size());
   int axisNorm = axis;
   if (axisNorm < 0) axisNorm += dataRank;
-  if (axisNorm < 0 || axisNorm >= dataRank) axisNorm = 0;
+  if (axisNorm < 0 || axisNorm >= dataRank)
+    fail("axis " + std::to_string(axis) + " outside data rank " + std::to_string(dataRank));
+
+  // Rank-0 indices select one slice and drop the axis; the element count is
+  // the same either way.
+  for (int d = 0; d < dataRank; d++) {
+    if (d != axisNorm) expectedElements *= dataShape[d];
+  }
+  for (auto s : indicesShape) expectedElements *= s;
+  if (expectedElements != nElements || shapeElements(outputShape) != nElements)
+    fail("gather output has " + std::to_string(shapeElements(outputShape)) + " elements, expected " +
+         std::to_string(expectedElements));
 
   LongType innerDim64 = 1;
   for (int d = axisNorm + 1; d < dataRank; d++) {
@@ -1366,12 +1414,7 @@ void TritonIRBuilder::emitGatherSection(mlir::OpBuilder& builder, mlir::Location
   int innerDim = clampI32(innerDim64);
 
   LongType numIndices64 = 1;
-  if (!indicesShape.empty()) {
-    for (auto s : indicesShape) numIndices64 *= std::max<LongType>(1, s);
-  } else {
-    numIndices64 = std::max<LongType>(1, nElements);
-  }
-  if (numIndices64 <= 0) numIndices64 = 1;
+  for (auto s : indicesShape) numIndices64 *= std::max<LongType>(1, s);
   int numIndices = clampI32(numIndices64);
 
   LongType axisDim64 = (axisNorm < dataRank) ? std::max<LongType>(1, dataShape[axisNorm]) : 1;
@@ -1403,7 +1446,8 @@ void TritonIRBuilder::emitGatherSection(mlir::OpBuilder& builder, mlir::Location
 
   auto idxPtrTensorType = mlir::RankedTensorType::get({blockSize}, idxPtrType);
   auto splatIdxPtr = builder.create<mlir::triton::SplatOp>(loc, idxPtrTensorType, indicesPtr);
-  auto idxPtrs = builder.create<mlir::triton::AddPtrOp>(loc, idxPtrTensorType, splatIdxPtr, safeIdxPos);
+  auto idxAddr = emitOperandOffset(builder, loc, safeIdxPos, indicesShape, indicesStrides);
+  auto idxPtrs = builder.create<mlir::triton::AddPtrOp>(loc, idxPtrTensorType, splatIdxPtr, idxAddr);
   auto rawIndices = builder.create<mlir::triton::LoadOp>(loc,
       idxPtrs.getResult(), mask.getResult(), mlir::Value(),
       mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
@@ -1424,7 +1468,8 @@ void TritonIRBuilder::emitGatherSection(mlir::OpBuilder& builder, mlir::Location
 
   auto scaledIdx = builder.create<mlir::arith::MulIOp>(loc, safeAxisIdx, innerDimSplat);
   auto partialOffset = builder.create<mlir::arith::AddIOp>(loc, outerContrib, scaledIdx);
-  auto dataOffset = builder.create<mlir::arith::AddIOp>(loc, partialOffset, innerIdx);
+  auto logicalDataOffset = builder.create<mlir::arith::AddIOp>(loc, partialOffset, innerIdx);
+  auto dataOffset = emitOperandOffset(builder, loc, logicalDataOffset, dataShape, dataStrides);
   auto safeDataOffset = builder.create<mlir::arith::SelectOp>(loc, inBounds, dataOffset, zeroI32);
 
   auto dataPtrTensorType = mlir::RankedTensorType::get({blockSize}, dataPtrType);
@@ -1436,7 +1481,8 @@ void TritonIRBuilder::emitGatherSection(mlir::OpBuilder& builder, mlir::Location
 
   auto outPtrTensorType = mlir::RankedTensorType::get({blockSize}, outPtrType);
   auto splatOutPtr = builder.create<mlir::triton::SplatOp>(loc, outPtrTensorType, outputPtr);
-  auto outPtrs = builder.create<mlir::triton::AddPtrOp>(loc, outPtrTensorType, splatOutPtr, offsets);
+  auto outAddr = emitOperandOffset(builder, loc, offsets, outputShape, outputStrides);
+  auto outPtrs = builder.create<mlir::triton::AddPtrOp>(loc, outPtrTensorType, splatOutPtr, outAddr);
   mlir::Value storeVal = castTo(builder, loc, gathered, outElemType);
   mlir::Value outZero = castTo(builder, loc, zeroI32, outElemType);
   storeVal = builder.create<mlir::arith::SelectOp>(loc, inBounds, storeVal, outZero);
@@ -1462,10 +1508,18 @@ void TritonIRBuilder::emitConcatSection(mlir::OpBuilder& builder, mlir::Location
                                          mlir::Value outputPtr, int axis,
                                          const std::vector<std::vector<LongType>>& inputShapes,
                                          const std::vector<std::vector<LongType>>& inputStrides,
+                                         const std::vector<LongType>& outputShape,
+                                         const std::vector<LongType>& outputStrides,
                                          int nElements) {
   DSP_DIAG(JIT, "emitConcatSection: axis=%d nElements=%d numInputs=%d blockSize=%d",
            axis, nElements, (int)inputPtrs.size(), blockSize);
-  if (inputPtrs.empty() || inputShapes.empty()) return;
+
+  auto fail = [&](const std::string& why) {
+    std::string msg = "emitConcatSection: " + why;
+    THROW_EXCEPTION(msg.c_str());
+  };
+  if (inputPtrs.size() != inputShapes.size() || inputStrides.size() != inputShapes.size())
+    fail("operand pointer/shape/stride counts differ");
 
   // Match the declarable concat contract: empty inputs do not participate in
   // either the output extent or the copy. In particular, decoder prefill uses
@@ -1473,20 +1527,24 @@ void TritonIRBuilder::emitConcatSection(mlir::OpBuilder& builder, mlir::Location
   // keeps a semantically absent dummy pointer in the compiled kernel argument
   // table and can expose stale/different dummy storage on later executions.
   // Native concat filters these arrays before dispatch, so filter them here too.
+  // It also concatenates a rank-0 input as a length-1 vector.
   std::vector<size_t> nonEmptyInputs;
-  const size_t pairedInputs = std::min(inputPtrs.size(), inputShapes.size());
-  nonEmptyInputs.reserve(pairedInputs);
-  for (size_t inp = 0; inp < pairedInputs; inp++) {
-    bool empty = false;
-    for (LongType dimension : inputShapes[inp]) {
-      if (dimension == 0) {
-        empty = true;
-        break;
-      }
+  std::vector<std::vector<LongType>> shapes(inputShapes.size());
+  std::vector<std::vector<LongType>> strides(inputShapes.size());
+  nonEmptyInputs.reserve(inputShapes.size());
+  for (size_t inp = 0; inp < inputShapes.size(); inp++) {
+    shapes[inp] = inputShapes[inp];
+    strides[inp] = inputStrides[inp];
+    if (shapes[inp].empty()) {
+      shapes[inp] = {1};
+      strides[inp] = {1};
     }
-    if (!empty) nonEmptyInputs.push_back(inp);
+    if (shapeElements(shapes[inp]) != 0) nonEmptyInputs.push_back(inp);
   }
-  if (nonEmptyInputs.empty()) return;
+  if (nonEmptyInputs.empty()) {
+    if (nElements != 0) fail("every input is empty but the output is not");
+    return;
+  }
 
   auto i32Type = builder.getI32Type();
   auto i32TensorType = mlir::RankedTensorType::get({blockSize}, i32Type);
@@ -1508,20 +1566,27 @@ void TritonIRBuilder::emitConcatSection(mlir::OpBuilder& builder, mlir::Location
       loc, mlir::arith::CmpIPredicate::slt, offsets, splatN);
 
   // Compute output shape from input shapes
-  int ndim = static_cast<int>(inputShapes[nonEmptyInputs[0]].size());
-  // Normalize axis to positive
+  const auto& firstShape = shapes[nonEmptyInputs[0]];
+  int ndim = static_cast<int>(firstShape.size());
+  // Normalize axis to positive, by the first non-empty input's rank like native
   int normAxis = (axis < 0) ? (ndim + axis) : axis;
-  if (normAxis < 0 || normAxis >= ndim) normAxis = 0;  // fallback
+  if (normAxis < 0 || normAxis >= ndim)
+    fail("axis " + std::to_string(axis) + " outside rank " + std::to_string(ndim));
 
   // Compute output shape
-  std::vector<int> outShape(ndim);
-  for (int d = 0; d < ndim; d++) {
-    outShape[d] = static_cast<int>(inputShapes[nonEmptyInputs[0]][d]);
-  }
+  std::vector<LongType> outShape64(firstShape);
   for (size_t active = 1; active < nonEmptyInputs.size(); active++) {
-    outShape[normAxis] +=
-        static_cast<int>(inputShapes[nonEmptyInputs[active]][normAxis]);
+    const auto& shape = shapes[nonEmptyInputs[active]];
+    if (static_cast<int>(shape.size()) != ndim) fail("inputs differ in rank");
+    for (int d = 0; d < ndim; d++) {
+      if (d != normAxis && shape[d] != firstShape[d]) fail("inputs differ outside the concat axis");
+    }
+    outShape64[normAxis] += shape[normAxis];
   }
+  if (outputShape != outShape64 || shapeElements(outShape64) != nElements)
+    fail("output shape does not match the concatenated inputs (" + std::to_string(shapeElements(outputShape)) +
+         " vs " + std::to_string(shapeElements(outShape64)) + " elements)");
+  std::vector<int> outShape(outShape64.begin(), outShape64.end());
 
   // Compute output strides (C-order: stride[d] = product(outShape[d+1..ndim-1]))
   std::vector<int> outStrides(ndim, 1);
@@ -1557,22 +1622,14 @@ void TritonIRBuilder::emitConcatSection(mlir::OpBuilder& builder, mlir::Location
   int cumAxisOffset = 0;
   for (size_t active = 0; active < nonEmptyInputs.size(); active++) {
     const size_t inp = nonEmptyInputs[active];
-    const auto& inShape = inputShapes[inp];
+    const auto& inShape = shapes[inp];
     int inAxisSize = static_cast<int>(inShape[normAxis]);
 
-    // Use the concrete NDArray strides whenever available. Concat commonly
-    // consumes permute/transpose views (for example [B,S,H,D] -> [B,H,S,D]
-    // current KV); treating those buffers as contiguous reads the wrong heads.
-    std::vector<int> inStrides(ndim, 1);
-    if (inp < inputStrides.size() && inputStrides[inp].size() == inShape.size()) {
-      for (int d = 0; d < ndim; d++) {
-        inStrides[d] = static_cast<int>(inputStrides[inp][d]);
-      }
-    } else {
-      for (int d = ndim - 2; d >= 0; d--) {
-        inStrides[d] = inStrides[d + 1] * static_cast<int>(inShape[d + 1]);
-      }
-    }
+    // Concat commonly consumes permute/transpose views (for example
+    // [B,S,H,D] -> [B,H,S,D] current KV); treating those buffers as
+    // contiguous reads the wrong heads.
+    auto address = operandAddressStrides(inShape, strides[inp]);
+    std::vector<int> inStrides(address.begin(), address.end());
 
     // Determine if this element belongs to input[inp]:
     // cumAxisOffset <= coord[normAxis] < cumAxisOffset + inAxisSize
@@ -1640,10 +1697,11 @@ void TritonIRBuilder::emitConcatSection(mlir::OpBuilder& builder, mlir::Location
     cumAxisOffset += inAxisSize;
   }
 
-  // Store result
+  // Store result through the output's own strides
+  auto outAddr = emitOperandOffset(builder, loc, offsets, outputShape, outputStrides);
   auto outPtrTensorType = mlir::RankedTensorType::get({blockSize}, outPtrType);
   auto splatOutPtr = builder.create<mlir::triton::SplatOp>(loc, outPtrTensorType, outputPtr);
-  auto outPtrs = builder.create<mlir::triton::AddPtrOp>(loc, outPtrTensorType, splatOutPtr, offsets);
+  auto outPtrs = builder.create<mlir::triton::AddPtrOp>(loc, outPtrTensorType, splatOutPtr, outAddr);
   builder.create<mlir::triton::StoreOp>(loc, outPtrs, result, mask,
                                          mlir::triton::CacheModifier::NONE,
                                          mlir::triton::EvictionPolicy::NORMAL);
@@ -1658,7 +1716,50 @@ void TritonIRBuilder::emitSliceSection(mlir::OpBuilder& builder, mlir::Location 
                                         const std::vector<int>& ends,
                                         const std::vector<int>& strides,
                                         const std::vector<LongType>& inputShape,
+                                        const std::vector<LongType>& inputStrides,
+                                        const std::vector<LongType>& outputShape,
+                                        const std::vector<LongType>& outputStrides,
                                         int nElements) {
+  auto fail = [&](const std::string& why) {
+    std::string msg = "emitSliceSection: " + why;
+    THROW_EXCEPTION(msg.c_str());
+  };
+  // ND strided slice: for each output flat index, unravel to output ND coords,
+  // compute input ND coords as: in_coord[d] = begin[d] + out_coord[d] * stride[d],
+  // then ravel to input flat offset.
+  int rank = static_cast<int>(inputShape.size());
+  if (static_cast<int>(begins.size()) != rank || static_cast<int>(ends.size()) != rank ||
+      static_cast<int>(strides.size()) != rank)
+    fail("begin/end/stride ranks differ from input rank " + std::to_string(rank));
+
+  // Output extent per dimension: ceil((end - begin) / stride) for either stride
+  // sign; every coordinate the slice reads must lie inside the input.
+  std::vector<int> outShape(rank);
+  std::vector<LongType> outShape64(rank);
+  for (int d = 0; d < rank; d++) {
+    const LongType b = begins[d], e = ends[d], s = strides[d];
+    if (s == 0) fail("stride of axis " + std::to_string(d) + " is zero");
+    const LongType span = e - b;
+    const LongType extent = (s > 0) ? (span > 0 ? (span + s - 1) / s : 0) : (span < 0 ? (span + s + 1) / s : 0);
+    if (extent > 0) {
+      const LongType last = b + (extent - 1) * s;
+      if (b < 0 || b >= inputShape[d] || last < 0 || last >= inputShape[d])
+        fail("axis " + std::to_string(d) + " reads [" + std::to_string(b) + ", " + std::to_string(last) +
+             "] outside extent " + std::to_string(inputShape[d]));
+    }
+    outShape64[d] = extent;
+    outShape[d] = static_cast<int>(extent);
+  }
+  // strided_slice may add or drop size-1 axes; row-major order is invariant
+  // under those, so the output must hold the same extents in the same order.
+  std::vector<LongType> sliceExtents, outputExtents;
+  for (auto v : outShape64) if (v != 1) sliceExtents.push_back(v);
+  for (auto v : outputShape) if (v != 1) outputExtents.push_back(v);
+  if (shapeElements(outShape64) != nElements || sliceExtents != outputExtents)
+    fail("output shape does not match the slice geometry (" + std::to_string(shapeElements(outShape64)) +
+         " vs " + std::to_string(shapeElements(outputShape)) + " elements)");
+  if (nElements == 0) return;
+
   auto i32Type = builder.getI32Type();
   auto i32TensorType = mlir::RankedTensorType::get({blockSize}, i32Type);
 
@@ -1673,31 +1774,14 @@ void TritonIRBuilder::emitSliceSection(mlir::OpBuilder& builder, mlir::Location 
   auto mask = builder.create<mlir::arith::CmpIOp>(
       loc, mlir::arith::CmpIPredicate::slt, offsets, splatN);
 
-  // ND strided slice: for each output flat index, unravel to output ND coords,
-  // compute input ND coords as: in_coord[d] = begin[d] + out_coord[d] * stride[d],
-  // then ravel to input flat offset.
-  int rank = static_cast<int>(inputShape.size());
-
-  // Compute output shape per dimension: ceil((end[d] - begin[d]) / stride[d])
-  std::vector<int> outShape(rank);
-  for (int d = 0; d < rank; d++) {
-    int b = (d < static_cast<int>(begins.size())) ? begins[d] : 0;
-    int e = (d < static_cast<int>(ends.size())) ? ends[d] : static_cast<int>(inputShape[d]);
-    int s = (d < static_cast<int>(strides.size())) ? strides[d] : 1;
-    if (s == 0) s = 1;
-    outShape[d] = (e - b + s - 1) / s;  // ceil division
-    if (outShape[d] <= 0) outShape[d] = 1;
-  }
-
   // Compute output strides (row-major)
   std::vector<int> outStrides(rank, 1);
   for (int d = rank - 2; d >= 0; d--)
     outStrides[d] = outStrides[d + 1] * outShape[d + 1];
 
-  // Compute input strides (row-major)
-  std::vector<int> inStrides(rank, 1);
-  for (int d = rank - 2; d >= 0; d--)
-    inStrides[d] = inStrides[d + 1] * static_cast<int>(inputShape[d + 1]);
+  // The input's own element strides: a split of a permuted activation reads
+  // the parent buffer of the permute view, not a dense copy of it.
+  auto inStrides = operandAddressStrides(inputShape, inputStrides);
 
   // Unravel output flat offset to ND coords, apply begin+stride, ravel to input offset
   mlir::Value srcOffsets = splatConstantI32(builder, loc, i32TensorType, 0);
@@ -1708,8 +1792,8 @@ void TritonIRBuilder::emitSliceSection(mlir::OpBuilder& builder, mlir::Location 
     if (d < rank - 1)
       remaining = builder.create<mlir::arith::RemSIOp>(loc, remaining, oStrideConst);
     // input_coord = begin[d] + coord * stride[d]
-    int b = (d < static_cast<int>(begins.size())) ? begins[d] : 0;
-    int s = (d < static_cast<int>(strides.size())) ? strides[d] : 1;
+    int b = begins[d];
+    int s = strides[d];
     mlir::Value inCoord;
     if (s == 1) {
       auto beginSplat = splatConstantI32(builder, loc, i32TensorType, b);
@@ -1720,7 +1804,7 @@ void TritonIRBuilder::emitSliceSection(mlir::OpBuilder& builder, mlir::Location 
       auto beginSplat = splatConstantI32(builder, loc, i32TensorType, b);
       inCoord = builder.create<mlir::arith::AddIOp>(loc, scaled, beginSplat);
     }
-    auto inStrideSplat = splatConstantI32(builder, loc, i32TensorType, inStrides[d]);
+    auto inStrideSplat = splatConstantI32(builder, loc, i32TensorType, static_cast<int>(inStrides[d]));
     auto contrib = builder.create<mlir::arith::MulIOp>(loc, inCoord, inStrideSplat);
     srcOffsets = builder.create<mlir::arith::AddIOp>(loc, srcOffsets, contrib);
   }
@@ -1737,10 +1821,13 @@ void TritonIRBuilder::emitSliceSection(mlir::OpBuilder& builder, mlir::Location 
       inPtrs.getResult(), mask.getResult(), mlir::Value(),
       mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
 
-  // Cast loaded data to output element type if needed
+  // Cast loaded data to output element type if needed. The output index space
+  // is row-major, which is invariant under the size-1 axes strided_slice masks
+  // add or remove, so the caller's output shape addresses the same elements.
   mlir::Value storeVal = castTo(builder, loc, loaded, outPtrType.getPointeeType());
+  auto outAddr = emitOperandOffset(builder, loc, offsets, outputShape, outputStrides);
   auto splatOutPtr = builder.create<mlir::triton::SplatOp>(loc, outPtrTensorType, outputPtr);
-  auto outPtrs = builder.create<mlir::triton::AddPtrOp>(loc, outPtrTensorType, splatOutPtr, offsets);
+  auto outPtrs = builder.create<mlir::triton::AddPtrOp>(loc, outPtrTensorType, splatOutPtr, outAddr);
   builder.create<mlir::triton::StoreOp>(loc, outPtrs, storeVal, mask,
                                          mlir::triton::CacheModifier::NONE,
                                          mlir::triton::EvictionPolicy::NORMAL);
@@ -1752,8 +1839,25 @@ void TritonIRBuilder::emitTileSection(mlir::OpBuilder& builder, mlir::Location l
                                        mlir::Value pid, int blockSize,
                                        mlir::Value inputPtr, mlir::Value outputPtr,
                                        const std::vector<LongType>& inputShape,
+                                       const std::vector<LongType>& inputStrides,
                                        const std::vector<int>& repeats,
+                                       const std::vector<LongType>& outputShape,
+                                       const std::vector<LongType>& outputStrides,
                                        int nElements) {
+  // Tile: for each output flat index, unravel to ND output coords,
+  // apply modulo per-dimension (coord_d % inputShape[d]) to get input coords,
+  // then ravel to input flat offset.
+  // outputShape[d] = inputShape[d] * repeats[d]
+  int rank = static_cast<int>(inputShape.size());
+  bool shapesAgree = static_cast<int>(repeats.size()) == rank && static_cast<int>(outputShape.size()) == rank;
+  for (int d = 0; shapesAgree && d < rank; d++)
+    shapesAgree = repeats[d] >= 0 && outputShape[d] == inputShape[d] * repeats[d];
+  if (!shapesAgree || shapeElements(outputShape) != nElements) {
+    std::string msg = "emitTileSection: output shape is not the input shape times the repeats";
+    THROW_EXCEPTION(msg.c_str());
+  }
+  if (nElements == 0) return;
+
   auto i32Type = builder.getI32Type();
   auto i32TensorType = mlir::RankedTensorType::get({blockSize}, i32Type);
 
@@ -1768,34 +1872,21 @@ void TritonIRBuilder::emitTileSection(mlir::OpBuilder& builder, mlir::Location l
   auto mask = builder.create<mlir::arith::CmpIOp>(
       loc, mlir::arith::CmpIPredicate::slt, offsets, splatN);
 
-  // Tile: for each output flat index, unravel to ND output coords,
-  // apply modulo per-dimension (coord_d % inputShape[d]) to get input coords,
-  // then ravel to input flat offset.
-  // outputShape[d] = inputShape[d] * repeats[d]
-  int rank = static_cast<int>(inputShape.size());
-
   // Derive pointer types from actual arguments (NOT hardcoded f32)
   auto inPtrType = mlir::cast<mlir::triton::PointerType>(inputPtr.getType());
   auto outPtrType = mlir::cast<mlir::triton::PointerType>(outputPtr.getType());
   auto inPtrTensorType = mlir::RankedTensorType::get({blockSize}, inPtrType);
   auto outPtrTensorType = mlir::RankedTensorType::get({blockSize}, outPtrType);
 
-  // Compute output shape = inputShape * repeats
-  std::vector<int> outShape(rank);
-  for (int d = 0; d < rank; d++) {
-    int rep = (d < static_cast<int>(repeats.size())) ? repeats[d] : 1;
-    outShape[d] = static_cast<int>(inputShape[d]) * rep;
-  }
+  std::vector<int> outShape(outputShape.begin(), outputShape.end());
 
   // Compute output strides (row-major)
   std::vector<int> outStrides(rank, 1);
   for (int d = rank - 2; d >= 0; d--)
     outStrides[d] = outStrides[d + 1] * outShape[d + 1];
 
-  // Compute input strides (row-major)
-  std::vector<int> inStrides(rank, 1);
-  for (int d = rank - 2; d >= 0; d--)
-    inStrides[d] = inStrides[d + 1] * static_cast<int>(inputShape[d + 1]);
+  // The input's own element strides (a broadcast source is often a view).
+  auto inStrides = operandAddressStrides(inputShape, inputStrides);
 
   // Unravel output flat offset, mod each coord by inputShape[d], ravel to input offset
   mlir::Value srcOffsets = splatConstantI32(builder, loc, i32TensorType, 0);
@@ -1808,7 +1899,7 @@ void TritonIRBuilder::emitTileSection(mlir::OpBuilder& builder, mlir::Location l
     // Wrap to input dimension
     auto inDimConst = splatConstantI32(builder, loc, i32TensorType, static_cast<int>(inputShape[d]));
     auto wrappedCoord = builder.create<mlir::arith::RemSIOp>(loc, coord, inDimConst);
-    auto inStrideConst = splatConstantI32(builder, loc, i32TensorType, inStrides[d]);
+    auto inStrideConst = splatConstantI32(builder, loc, i32TensorType, static_cast<int>(inStrides[d]));
     auto contrib = builder.create<mlir::arith::MulIOp>(loc, wrappedCoord, inStrideConst);
     srcOffsets = builder.create<mlir::arith::AddIOp>(loc, srcOffsets, contrib);
   }
@@ -1820,25 +1911,39 @@ void TritonIRBuilder::emitTileSection(mlir::OpBuilder& builder, mlir::Location l
       mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
 
   mlir::Value storeVal = castTo(builder, loc, loaded, outPtrType.getPointeeType());
+  auto outAddr = emitOperandOffset(builder, loc, offsets, outputShape, outputStrides);
   auto splatOutPtr = builder.create<mlir::triton::SplatOp>(loc, outPtrTensorType, outputPtr);
-  auto outPtrs = builder.create<mlir::triton::AddPtrOp>(loc, outPtrTensorType, splatOutPtr, offsets);
+  auto outPtrs = builder.create<mlir::triton::AddPtrOp>(loc, outPtrTensorType, splatOutPtr, outAddr);
   builder.create<mlir::triton::StoreOp>(loc, outPtrs, storeVal, mask,
                                          mlir::triton::CacheModifier::NONE,
                                          mlir::triton::EvictionPolicy::NORMAL);
 }
 
 // ─── Shape manipulation section emitter ─────────────────────────────────────
-// For contiguous data, reshape/flatten/expand_dims/squeeze are just copies.
-// Permute/transpose requires stride recomputation.
+// reshape/flatten/expand_dims/squeeze preserve row-major element order, so they
+// copy logical index i of the input to logical index i of the output.
+// Permute/transpose requires stride recomputation. Both sides are addressed
+// through their own strides, so either may be a view.
 
 void TritonIRBuilder::emitShapeManipulationSection(mlir::OpBuilder& builder, mlir::Location loc,
                                                     mlir::Value pid, int blockSize,
                                                     mlir::Value inputPtr, mlir::Value outputPtr,
                                                     const std::string& opName,
                                                     const std::vector<LongType>& inputShape,
+                                                    const std::vector<LongType>& inputStrides,
                                                     const std::vector<LongType>& outputShape,
+                                                    const std::vector<LongType>& outputStrides,
                                                     const std::vector<int>& permutation,
                                                     int nElements) {
+  // Both paths move every input element to exactly one output element.
+  if (shapeElements(inputShape) != nElements || shapeElements(outputShape) != nElements) {
+    std::string msg = "TritonIRBuilder: " + opName + " moves " + std::to_string(shapeElements(inputShape)) +
+                      " elements into " + std::to_string(shapeElements(outputShape)) + ", section has " +
+                      std::to_string(nElements);
+    THROW_EXCEPTION(msg.c_str());
+  }
+  if (nElements == 0) return;
+
   auto i32Type = builder.getI32Type();
   auto i32TensorType = mlir::RankedTensorType::get({blockSize}, i32Type);
 
@@ -1864,23 +1969,42 @@ void TritonIRBuilder::emitShapeManipulationSection(mlir::OpBuilder& builder, mli
 
   bool isPermute = (opLower == "permute" || opLower == "transpose");
 
-  if (isPermute && !permutation.empty() && inputShape.size() >= 2) {
+  if (isPermute && inputShape.size() >= 2) {
     // General ND permute: for each output flat offset, unravel to output coords,
     // apply inverse permutation to get input coords, ravel to input flat offset.
     // output[d0,d1,...] = input[d_perm[0], d_perm[1], ...]
     // For output flat index: unravel with outputShape strides, then
     // srcOffset = sum(coord[perm[i]] * inputStride[i])
     int rank = static_cast<int>(inputShape.size());
+    if (static_cast<int>(permutation.size()) != rank || static_cast<int>(outputShape.size()) != rank) {
+      std::string msg = "TritonIRBuilder: " + opName + " permutation rank " +
+                        std::to_string(permutation.size()) + " / output rank " +
+                        std::to_string(outputShape.size()) + " does not match input rank " +
+                        std::to_string(rank);
+      THROW_EXCEPTION(msg.c_str());
+    }
+    for (int d = 0; d < rank; d++) {
+      const int axis = permutation[d];
+      if (axis < 0 || axis >= rank) {
+        std::string msg = "TritonIRBuilder: " + opName + " permutation axis " + std::to_string(axis) +
+                          " is outside input rank " + std::to_string(rank);
+        THROW_EXCEPTION(msg.c_str());
+      }
+      if (outputShape[d] != inputShape[axis]) {
+        std::string msg = "TritonIRBuilder: " + opName + " output axis " + std::to_string(d) + " has extent " +
+                          std::to_string(outputShape[d]) + ", permuted input has " +
+                          std::to_string(inputShape[axis]);
+        THROW_EXCEPTION(msg.c_str());
+      }
+    }
 
     // Compute output strides (row-major): stride[i] = product of outputShape[i+1..rank-1]
     std::vector<int> outStrides(rank, 1);
     for (int d = rank - 2; d >= 0; d--)
       outStrides[d] = outStrides[d + 1] * static_cast<int>(outputShape[d + 1]);
 
-    // Compute input strides (row-major): stride[i] = product of inputShape[i+1..rank-1]
-    std::vector<int> inStrides(rank, 1);
-    for (int d = rank - 2; d >= 0; d--)
-      inStrides[d] = inStrides[d + 1] * static_cast<int>(inputShape[d + 1]);
+    // The input's own element strides: the permute source is often itself a view.
+    auto inStrides = operandAddressStrides(inputShape, inputStrides);
 
     // Unravel output flat offset into ND coords, then compute input flat offset
     // srcOffset = 0
@@ -1898,7 +2022,7 @@ void TritonIRBuilder::emitShapeManipulationSection(mlir::OpBuilder& builder, mli
       }
       // coord_d in output corresponds to perm[d] in input
       int inputDim = permutation[d];
-      auto inStrideConst = splatConstantI32(builder, loc, i32TensorType, inStrides[inputDim]);
+      auto inStrideConst = splatConstantI32(builder, loc, i32TensorType, static_cast<int>(inStrides[inputDim]));
       auto contrib = builder.create<mlir::arith::MulIOp>(loc, coord, inStrideConst);
       srcOffsets = builder.create<mlir::arith::AddIOp>(loc, srcOffsets, contrib);
     }
@@ -1909,25 +2033,31 @@ void TritonIRBuilder::emitShapeManipulationSection(mlir::OpBuilder& builder, mli
         inPtrs.getResult(), mask.getResult(), mlir::Value(),
         mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
 
+    // A permute output that aliases its input as a view carries the permuted
+    // strides, so the strided store writes every element back onto itself.
     mlir::Value storeVal = castTo(builder, loc, loaded, outPtrType.getPointeeType());
+    auto outAddr = emitOperandOffset(builder, loc, offsets, outputShape, outputStrides);
     auto splatOutPtr = builder.create<mlir::triton::SplatOp>(loc, outPtrTensorType, outputPtr);
-    auto outPtrs = builder.create<mlir::triton::AddPtrOp>(loc, outPtrTensorType, splatOutPtr, offsets);
+    auto outPtrs = builder.create<mlir::triton::AddPtrOp>(loc, outPtrTensorType, splatOutPtr, outAddr);
     builder.create<mlir::triton::StoreOp>(loc, outPtrs, storeVal, mask,
                                            mlir::triton::CacheModifier::NONE,
                                            mlir::triton::EvictionPolicy::NORMAL);
     return;
   }
 
-  // Default: straight copy (reshape, flatten, expand_dims, squeeze, or general permute path)
+  // Default: row-major order preserving copy (reshape, flatten, expand_dims,
+  // squeeze, and permutes of rank < 2).
+  auto inAddr = emitOperandOffset(builder, loc, offsets, inputShape, inputStrides);
   auto splatInPtr = builder.create<mlir::triton::SplatOp>(loc, inPtrTensorType, inputPtr);
-  auto inPtrs = builder.create<mlir::triton::AddPtrOp>(loc, inPtrTensorType, splatInPtr, offsets);
+  auto inPtrs = builder.create<mlir::triton::AddPtrOp>(loc, inPtrTensorType, splatInPtr, inAddr);
   auto loaded = builder.create<mlir::triton::LoadOp>(loc,
       inPtrs.getResult(), mask.getResult(), mlir::Value(),
       mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
 
   mlir::Value storeVal = castTo(builder, loc, loaded, outPtrType.getPointeeType());
+  auto outAddr = emitOperandOffset(builder, loc, offsets, outputShape, outputStrides);
   auto splatOutPtr = builder.create<mlir::triton::SplatOp>(loc, outPtrTensorType, outputPtr);
-  auto outPtrs = builder.create<mlir::triton::AddPtrOp>(loc, outPtrTensorType, splatOutPtr, offsets);
+  auto outPtrs = builder.create<mlir::triton::AddPtrOp>(loc, outPtrTensorType, splatOutPtr, outAddr);
   builder.create<mlir::triton::StoreOp>(loc, outPtrs, storeVal, mask,
                                          mlir::triton::CacheModifier::NONE,
                                          mlir::triton::EvictionPolicy::NORMAL);
@@ -2493,17 +2623,30 @@ void TritonIRBuilder::emitSplitSection(mlir::OpBuilder& builder, mlir::Location 
                                         const std::vector<mlir::Value>& outputPtrs,
                                         int axis, int numSplits,
                                         const std::vector<LongType>& inputShape,
+                                        const std::vector<LongType>& inputStrides,
+                                        const std::vector<std::vector<LongType>>& outputShapes,
+                                        const std::vector<std::vector<LongType>>& outputStrides,
                                         int nElements) {
-  // Split input along `axis` into numSplits equal chunks.
+  // Split input along `axis` into numSplits equal chunks, as
+  // generic/transforms/split.cpp requires (the axis extent divides evenly).
   // Each chunk s gets a slice: begin[axis]=s*chunkAlongAxis, end[axis]=(s+1)*chunkAlongAxis.
-  if (numSplits <= 0 || inputShape.empty()) return;
+  auto fail = [&](const std::string& why) {
+    std::string msg = "emitSplitSection: " + why;
+    THROW_EXCEPTION(msg.c_str());
+  };
   int rank = static_cast<int>(inputShape.size());
+  if (numSplits <= 0 || rank == 0) fail("needs a positive split count and an input of rank >= 1");
+  if (static_cast<int>(outputPtrs.size()) != numSplits || static_cast<int>(outputShapes.size()) != numSplits ||
+      static_cast<int>(outputStrides.size()) != numSplits)
+    fail("has " + std::to_string(outputPtrs.size()) + " outputs for " + std::to_string(numSplits) + " splits");
   if (axis < 0) axis += rank;
-  if (axis < 0 || axis >= rank) axis = 0;
+  if (axis < 0 || axis >= rank) fail("axis " + std::to_string(axis) + " outside rank " + std::to_string(rank));
+  if (shapeElements(inputShape) != nElements) fail("section length differs from the input length");
 
   int axisSize = static_cast<int>(inputShape[axis]);
+  if (axisSize % numSplits != 0)
+    fail("axis extent " + std::to_string(axisSize) + " is not divisible by " + std::to_string(numSplits));
   int chunkAlongAxis = axisSize / numSplits;
-  if (chunkAlongAxis <= 0) chunkAlongAxis = 1;
 
   // Compute per-chunk output size
   int chunkTotalElements = 1;
@@ -2511,7 +2654,7 @@ void TritonIRBuilder::emitSplitSection(mlir::OpBuilder& builder, mlir::Location 
     chunkTotalElements *= (d == axis) ? chunkAlongAxis : static_cast<int>(inputShape[d]);
   }
 
-  for (int s = 0; s < numSplits && s < static_cast<int>(outputPtrs.size()); s++) {
+  for (int s = 0; s < numSplits; s++) {
     // Build begins/ends: only the axis dimension differs
     std::vector<int> begins(rank, 0);
     std::vector<int> ends;
@@ -2520,1524 +2663,1013 @@ void TritonIRBuilder::emitSplitSection(mlir::OpBuilder& builder, mlir::Location 
     ends[axis] = (s + 1) * chunkAlongAxis;
     std::vector<int> strides(rank, 1);
     emitSliceSection(builder, loc, pid, blockSize, inputPtr, outputPtrs[s],
-                     begins, ends, strides, inputShape, chunkTotalElements);
+                     begins, ends, strides, inputShape, inputStrides,
+                     outputShapes[s], outputStrides[s], chunkTotalElements);
   }
 }
 
-// ─── RoPE section emitter ────────────────────────────────────────────────────
+// ─── RoPE ────────────────────────────────────────────────────────────────────
 //
-// Rotary Position Embedding: paired elementwise rotation using precomputed cos/sin.
-// Input shape: [B, S, H, D] (or any shape where the last dim is headDim).
-// Cos/Sin shape: [B, S, D] or [1, S, D] or [S, D] — no head dimension.
-//
-// For each pair (i, i+halfDim) within a head:
-//   output[i]          = x[i] * cos[i%halfDim] - x[i+halfDim] * sin[i%halfDim]
-//   output[i+halfDim]  = x[i+halfDim] * cos[i%halfDim] + x[i] * sin[i%halfDim]
-//
-void TritonIRBuilder::emitRoPESection(mlir::OpBuilder& builder, mlir::Location loc,
-                                       mlir::Value pid, int blockSize,
-                                       mlir::Value inputPtr, mlir::Value cosPtr, mlir::Value sinPtr,
-                                       mlir::Value outputPtr,
-                                       const std::vector<LongType>& inputShape,
-                                       const std::vector<LongType>& cosShape,
-                                       int ropeType, int nElements) {
-  DSP_DIAG(JIT, "emitRoPESection: ropeType=%d nElements=%d inputRank=%d cosRank=%d blockSize=%d",
-           ropeType, nElements, (int)inputShape.size(), (int)cosShape.size(), blockSize);
-  auto i32Type = builder.getI32Type();
-  auto i32TensorType = mlir::RankedTensorType::get({blockSize}, i32Type);
-  auto f32Type = builder.getF32Type();
-  auto f32TensorType = mlir::RankedTensorType::get({blockSize}, f32Type);
+// rope and fused_rope (helpers::fusedRoPE and helpers::fusedRoPECached) rotate
+// pairs of elements in the leading rotary part of every head:
+//   out1 = x1*cos(theta) - x2*sin(theta)    out2 = x1*sin(theta) + x2*cos(theta)
+// The input and output are [B, S, H, D] or [B, S, D]. ropeType 1 pairs
+// (2i, 2i+1); every other ropeType pairs (i, i + rotateDims/2). cos/sin come
+// either from tables indexed by (batch, sequence, pair) or from
+//   theta = (pos + s)*freqScale / freqBase^(2*pair/rotateDims)
+// with pos read from a rank-0 input or taken from the positionOffset iArg.
 
-  // Derive element types from pointer args
-  auto inPtrType = mlir::cast<mlir::triton::PointerType>(inputPtr.getType());
-  auto cosPtrType = mlir::cast<mlir::triton::PointerType>(cosPtr.getType());
-  auto sinPtrType = mlir::cast<mlir::triton::PointerType>(sinPtr.getType());
-  auto outPtrType = mlir::cast<mlir::triton::PointerType>(outputPtr.getType());
-  auto outElemType = outPtrType.getPointeeType();
+namespace {
 
-  // Extract dimensions from input shape [B, S, H, D]
-  int inputRank = static_cast<int>(inputShape.size());
-  int headDim = (inputRank > 0) ? static_cast<int>(inputShape[inputRank - 1]) : 64;
-  int halfDim = headDim / 2;
-  int numHeads = (inputRank >= 3) ? static_cast<int>(inputShape[inputRank - 2]) : 1;
-
-  // Compute cos/sin stride for the "no head" dimension mapping
-  // Cos shape is typically [B, S, D] while input is [B, S, H, D]
-  // cosStride = product of dims after seqLen in cos = D (last dim of cos)
-  int cosDim = 1;
-  if (!cosShape.empty()) {
-    cosDim = static_cast<int>(cosShape.back());
+bool ropePositionDtypeSupported(DataType dtype) {
+  switch (dtype) {
+    case DataType::INT8:
+    case DataType::INT16:
+    case DataType::INT32:
+    case DataType::INT64:
+    case DataType::UINT8:
+    case DataType::UINT16:
+    case DataType::UINT32:
+    case DataType::UINT64:
+    case DataType::HALF:
+    case DataType::BFLOAT16:
+    case DataType::FLOAT32:
+    case DataType::DOUBLE:
+      return true;
+    default:
+      return false;
   }
-
-  // Compute flat offsets: pid * blockSize + make_range(0, blockSize)
-  auto blockSizeConst = builder.create<mlir::arith::ConstantIntOp>(loc, blockSize, 32);
-  auto offsetBase = builder.create<mlir::arith::MulIOp>(loc, pid, blockSizeConst);
-  auto range = builder.create<mlir::triton::MakeRangeOp>(loc, i32TensorType, 0, blockSize);
-  auto splatBase = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, offsetBase);
-  auto offsets = builder.create<mlir::arith::AddIOp>(loc, splatBase, range);
-
-  // Bounds mask
-  auto nElemConst = builder.create<mlir::arith::ConstantIntOp>(loc, nElements, 32);
-  auto splatN = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, nElemConst);
-  auto mask = builder.create<mlir::arith::CmpIOp>(
-      loc, mlir::arith::CmpIPredicate::slt, offsets, splatN);
-
-  // Compute d = offsets % headDim (position within head)
-  auto headDimConst = splatConstantI32(builder, loc, i32TensorType, headDim);
-  auto d = builder.create<mlir::arith::RemSIOp>(loc, offsets, headDimConst);
-
-  // Compute halfDimConst and isFirstHalf = (d < halfDim)
-  auto halfDimConst = splatConstantI32(builder, loc, i32TensorType, halfDim);
-  auto isFirstHalf = builder.create<mlir::arith::CmpIOp>(
-      loc, mlir::arith::CmpIPredicate::slt, d, halfDimConst);
-
-  // Compute paired offset: firstHalf -> offset + halfDim, secondHalf -> offset - halfDim
-  auto halfDimSplat = splatConstantI32(builder, loc, i32TensorType, halfDim);
-  auto offsetPlusHalf = builder.create<mlir::arith::AddIOp>(loc, offsets, halfDimSplat);
-  auto offsetMinusHalf = builder.create<mlir::arith::SubIOp>(loc, offsets, halfDimSplat);
-  auto pairedOffsets = builder.create<mlir::arith::SelectOp>(
-      loc, isFirstHalf, offsetPlusHalf, offsetMinusHalf);
-
-  // Compute pairIdx = d % halfDim (index into cos/sin within the pair)
-  auto pairIdx = builder.create<mlir::arith::RemSIOp>(loc, d, halfDimConst);
-
-  // Compute cos/sin flat index.
-  // Input is [B, S, H, D], cos is [B, S, D] (no head dimension).
-  // For input flat position `pos`:
-  //   head_stride = headDim
-  //   seq_head_stride = numHeads * headDim
-  //   seq_idx = (pos / seq_head_stride) (position in B*S space)
-  //   cos_flat = seq_idx * cosDim + pairIdx
-  auto seqHeadStride = splatConstantI32(builder, loc, i32TensorType, numHeads * headDim);
-  auto seqIdx = builder.create<mlir::arith::DivSIOp>(loc, offsets, seqHeadStride);
-  auto cosDimConst = splatConstantI32(builder, loc, i32TensorType, cosDim);
-  auto cosBase = builder.create<mlir::arith::MulIOp>(loc, seqIdx, cosDimConst);
-  auto cosIdx = builder.create<mlir::arith::AddIOp>(loc, cosBase, pairIdx);
-
-  // Load input[offsets] and input[pairedOffsets]
-  auto inPtrTensorType = mlir::RankedTensorType::get({blockSize}, inPtrType);
-  auto splatInPtr = builder.create<mlir::triton::SplatOp>(loc, inPtrTensorType, inputPtr);
-  auto inPtrs = builder.create<mlir::triton::AddPtrOp>(loc, inPtrTensorType, splatInPtr, offsets);
-  auto inPairedPtrs = builder.create<mlir::triton::AddPtrOp>(loc, inPtrTensorType, splatInPtr, pairedOffsets);
-
-  auto xVal = builder.create<mlir::triton::LoadOp>(loc,
-      inPtrs.getResult(), mask.getResult(), mlir::Value(),
-      mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
-  auto xPaired = builder.create<mlir::triton::LoadOp>(loc,
-      inPairedPtrs.getResult(), mask.getResult(), mlir::Value(),
-      mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
-
-  // Load cos[cosIdx] and sin[cosIdx]
-  auto cosPtrTensorType = mlir::RankedTensorType::get({blockSize}, cosPtrType);
-  auto sinPtrTensorType = mlir::RankedTensorType::get({blockSize}, sinPtrType);
-  auto splatCosPtr = builder.create<mlir::triton::SplatOp>(loc, cosPtrTensorType, cosPtr);
-  auto splatSinPtr = builder.create<mlir::triton::SplatOp>(loc, sinPtrTensorType, sinPtr);
-  auto cosPtrs = builder.create<mlir::triton::AddPtrOp>(loc, cosPtrTensorType, splatCosPtr, cosIdx);
-  auto sinPtrs = builder.create<mlir::triton::AddPtrOp>(loc, sinPtrTensorType, splatSinPtr, cosIdx);
-
-  auto cosVal = builder.create<mlir::triton::LoadOp>(loc,
-      cosPtrs.getResult(), mask.getResult(), mlir::Value(),
-      mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
-  auto sinVal = builder.create<mlir::triton::LoadOp>(loc,
-      sinPtrs.getResult(), mask.getResult(), mlir::Value(),
-      mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
-
-  // Promote all to f32 for computation
-  auto x = castTo(builder, loc, xVal, f32Type);
-  auto xp = castTo(builder, loc, xPaired, f32Type);
-  auto cv = castTo(builder, loc, cosVal, f32Type);
-  auto sv = castTo(builder, loc, sinVal, f32Type);
-
-  // Compute rotation:
-  //   firstHalf:  output = x * cos - xPaired * sin
-  //   secondHalf: output = xPaired * sin + x * cos
-  // Unified: output = x * cos + signFactor * xPaired * sin
-  //   where signFactor = isFirstHalf ? -1.0 : 1.0
-  auto negOne = splatConstantF32(builder, loc, f32TensorType, -1.0f);
-  auto posOne = splatConstantF32(builder, loc, f32TensorType, 1.0f);
-  auto signFactor = builder.create<mlir::arith::SelectOp>(loc, isFirstHalf, negOne, posOne);
-
-  auto xTimesCos = builder.create<mlir::arith::MulFOp>(loc, x, cv);
-  auto xpTimesSin = builder.create<mlir::arith::MulFOp>(loc, xp, sv);
-  auto signedXpSin = builder.create<mlir::arith::MulFOp>(loc, signFactor, xpTimesSin);
-  auto result = builder.create<mlir::arith::AddFOp>(loc, xTimesCos, signedXpSin);
-
-  // Cast back to output element type and store
-  mlir::Value storeVal = castTo(builder, loc, result, outElemType);
-  auto outPtrTensorType = mlir::RankedTensorType::get({blockSize}, outPtrType);
-  auto splatOutPtr = builder.create<mlir::triton::SplatOp>(loc, outPtrTensorType, outputPtr);
-  auto outPtrs = builder.create<mlir::triton::AddPtrOp>(loc, outPtrTensorType, splatOutPtr, offsets);
-  builder.create<mlir::triton::StoreOp>(loc, outPtrs, storeVal, mask,
-                                        mlir::triton::CacheModifier::NONE,
-                                        mlir::triton::EvictionPolicy::NORMAL);
 }
 
-// ─── RoPE SSA emitter ────────────────────────────────────────────────────────
-//
-// Register-level RoPE using tt.reshape/tt.trans/tt.split/tt.join.
-// Eliminates the store→reload round-trip by operating directly on the SSA tensor.
-//
-// Algorithm:
-//   1D SSA: tensor<blockSize x f32>
-//     → tt.reshape → tensor<numHeadsInBlock x 2 x halfDim>
-//     → tt.trans {0,2,1} → tensor<numHeadsInBlock x halfDim x 2>
-//     → tt.split → x_first, x_second : tensor<numHeadsInBlock x halfDim>
-//     → rotation: out_first = x1*cos - x2*sin, out_second = x2*cos + x1*sin
-//     → tt.join → tt.trans {0,2,1} → tt.reshape → tensor<blockSize x f32>
-//
-// Cos/sin are loaded from pointers (different shape, unavoidable): 2 memory ops.
-// Pointer-based emitter uses 7 memory ops. This saves 5 memory ops per element.
-//
-// Preconditions (checked by caller):
-//   - blockSize % headDim == 0
-//   - blockSize <= numHeads * headDim (all elements in block from same seq position)
-//
-mlir::Value TritonIRBuilder::emitRoPESSA(mlir::OpBuilder& builder, mlir::Location loc,
-                                          mlir::Value inputSSA,
-                                          mlir::Value cosPtr, mlir::Value sinPtr,
-                                          mlir::Value pid, int blockSize,
-                                          int headDim, int numHeads,
-                                          const std::vector<LongType>& cosShape,
-                                          int nElements) {
-  auto f32Type = builder.getF32Type();
-  auto i32Type = builder.getI32Type();
-  int halfDim = headDim / 2;
-  int numHeadsInBlock = blockSize / headDim;
+}  // namespace
 
-  // ── 1. Cast input to f32 for computation ──
-  auto inputF32 = castTo(builder, loc, inputSSA, f32Type);
+TritonIRBuilder::RoPEEmission TritonIRBuilder::resolveRoPE(
+    const NativeSlot& slot, int slotIndex, const std::function<RoPEOperand(int)>& operand) {
+  auto describe = [](const std::vector<LongType>& shape) {
+    std::string text = "[";
+    for (size_t d = 0; d < shape.size(); d++) {
+      if (d > 0) text += ",";
+      text += std::to_string(shape[d]);
+    }
+    return text + "]";
+  };
+  auto reject = [&](const std::string& why) {
+    std::string msg = "TritonIRBuilder: " + slot.ident.opName + " at slot " + std::to_string(slotIndex) + " " + why;
+    THROW_EXCEPTION(msg.c_str());
+  };
 
-  // ── 2. Reshape: tensor<blockSize x f32> → tensor<numHeadsInBlock x 2 x halfDim x f32> ──
-  auto reshapedType = mlir::RankedTensorType::get(
-      {(int64_t)numHeadsInBlock, 2, (int64_t)halfDim}, f32Type);
-  auto reshaped = builder.create<mlir::triton::ReshapeOp>(
-      loc, reshapedType, inputF32, /*allowReorder=*/false);
+  // rope_bp and fused_rope_bp apply the inverse rotation to a gradient; they
+  // are not this op.
+  const std::string op = normalizeOpToken(slot.ident.opName);
+  const bool fused = op == "fusedrope";
+  if (!fused && op != "rope") reject("is not a forward rope or fused_rope");
+  if (slot.wiring.numInputs < 1 || slot.wiring.numOutputs != 1) {
+    reject("has " + std::to_string(slot.wiring.numInputs) + " inputs and " +
+           std::to_string(slot.wiring.numOutputs) + " outputs");
+  }
 
-  // ── 3. Transpose: [N, 2, H] → [N, H, 2] (move halves-dim to last for split) ──
-  auto transOrder = builder.getDenseI32ArrayAttr({0, 2, 1});
-  auto transposed = builder.create<mlir::triton::TransOp>(loc, reshaped, transOrder);
+  RoPEEmission rope;
+  rope.input = operand(slot.wiring.inputSourceIndices[0]);
+  const RoPEOperand output = operand(slot.wiring.outputSlotIndices[0]);
+  if (!rope.input.known || !output.known) reject("has an unresolved input or output");
+  const auto& shape = rope.input.shape;
+  const int rank = static_cast<int>(shape.size());
+  if (rank != 3 && rank != 4) reject("input " + describe(shape) + " is not [B, S, D] or [B, S, H, D]");
+  if (output.shape != shape || output.dtype != rope.input.dtype) {
+    reject("output " + describe(output.shape) + " " + DataTypeUtils::asString(output.dtype) +
+           " does not match input " + describe(shape) + " " + DataTypeUtils::asString(rope.input.dtype));
+  }
+  const LongType total = shapeElements(shape);
+  if (rope.input.empty || total <= 0 || total > static_cast<LongType>(std::numeric_limits<int32_t>::max())) {
+    reject("has " + std::to_string(total) + " elements, outside i32 lane addressing");
+  }
+  rope.batch = static_cast<int>(shape[0]);
+  rope.seqLen = static_cast<int>(shape[1]);
+  rope.numHeads = rank == 4 ? static_cast<int>(shape[2]) : 1;
+  rope.headDim = static_cast<int>(shape[rank - 1]);
 
-  // ── 4. Split along last dim (size 2) → x_first, x_second : tensor<N x halfDim> ──
-  auto splitOp = builder.create<mlir::triton::SplitOp>(loc, transposed);
-  auto xFirst = splitOp.getResult(0);   // tensor<numHeadsInBlock x halfDim x f32>
-  auto xSecond = splitOp.getResult(1);  // tensor<numHeadsInBlock x halfDim x f32>
+  auto iArg = [&](int i, LongType fallback) -> LongType {
+    return (slot.args.iArgs != nullptr && i < slot.args.numIArgs) ? slot.args.iArgs[i] : fallback;
+  };
+  auto tArg = [&](int i, double fallback) -> float {
+    return static_cast<float>((slot.args.tArgs != nullptr && i < slot.args.numTArgs) ? slot.args.tArgs[i] : fallback);
+  };
+  rope.interleaved = static_cast<int>(iArg(0, 0)) == 1;
 
-  // ── 5. Load cos/sin from pointers ──
-  // Compute seq index for this block: seqIdx = (pid * blockSize) / (numHeads * headDim)
-  int seqHeadStride = numHeads * headDim;
-  auto blockSizeConst = builder.create<mlir::arith::ConstantIntOp>(loc, blockSize, 32);
-  auto pidTimesBlock = builder.create<mlir::arith::MulIOp>(loc, pid, blockSizeConst);
-  auto seqHeadStrideConst = builder.create<mlir::arith::ConstantIntOp>(loc, seqHeadStride, 32);
-  auto seqIdxScalar = builder.create<mlir::arith::DivSIOp>(loc, pidTimesBlock, seqHeadStrideConst);
+  if (fused && slot.wiring.numInputs >= 3) {
+    // fusedRoPECached rotates the whole head with halfDim = D/2 pairs; an odd
+    // head leaves its last element unwritten there.
+    rope.cached = true;
+    if (rope.input.dtype != DataType::FLOAT32 && rope.input.dtype != DataType::HALF) {
+      reject("has a " + DataTypeUtils::asString(rope.input.dtype) + " input; cached tables rotate FLOAT32 or HALF");
+    }
+    if (rope.headDim % 2 != 0) reject("has an odd head dimension " + std::to_string(rope.headDim));
+    rope.rotateDims = rope.headDim;
+    const LongType half = rope.headDim / 2;
+    auto resolveTable = [&](int inputIndex, const char* name, RoPEOperand& table, LongType (&strides)[3]) {
+      table = operand(slot.wiring.inputSourceIndices[inputIndex]);
+      if (!table.known || !table.ptr || !table.readable || table.empty) {
+        reject(std::string(name) + " table is not a readable kernel input");
+      }
+      if (table.dtype != DataType::FLOAT32 && table.dtype != DataType::HALF) {
+        reject(std::string(name) + " table is " + DataTypeUtils::asString(table.dtype) + ", not FLOAT32 or HALF");
+      }
+      const auto& tableShape = table.shape;
+      const auto physical = table.strides.empty() ? rowMajorStrides(tableShape) : table.strides;
+      if (physical.size() != tableShape.size()) reject(std::string(name) + " table strides do not match its rank");
+      // The native kernel addresses table[b*st0 + s*st1 + pair*st2] with these
+      // strides per table rank.
+      std::vector<LongType> required;
+      switch (tableShape.size()) {
+        case 2:
+          strides[0] = 0; strides[1] = physical[0]; strides[2] = physical[1];
+          required = {rope.seqLen, half};
+          break;
+        case 3:
+          strides[0] = physical[0]; strides[1] = physical[1]; strides[2] = physical[2];
+          required = {rope.batch, rope.seqLen, half};
+          break;
+        case 4:
+          strides[0] = physical[0]; strides[1] = physical[1]; strides[2] = physical[3];
+          required = {rope.batch, rope.seqLen, 1, half};
+          break;
+        default:
+          reject(std::string(name) + " table " + describe(tableShape) + " is not rank 2, 3 or 4");
+      }
+      for (size_t d = 0; d < required.size(); d++) {
+        if (tableShape[d] < required[d]) {
+          reject(std::string(name) + " table " + describe(tableShape) + " does not cover " + describe(required));
+        }
+      }
+      const LongType span = (rope.batch - 1) * std::abs(strides[0]) + (rope.seqLen - 1) * std::abs(strides[1]) +
+                            (half - 1) * std::abs(strides[2]);
+      if (span > static_cast<LongType>(std::numeric_limits<int32_t>::max())) {
+        reject(std::string(name) + " table spans " + std::to_string(span) + " elements, beyond i32 addressing");
+      }
+    };
+    resolveTable(1, "cos", rope.cos, rope.cosStrides);
+    resolveTable(2, "sin", rope.sin, rope.sinStrides);
+    if (rope.sin.dtype != rope.cos.dtype) reject("has cos and sin tables of different dtypes");
+    return rope;
+  }
 
-  // cosDim = last dim of cosShape (typically headDim)
-  int cosDim = cosShape.empty() ? halfDim : static_cast<int>(cosShape.back());
-  auto cosDimConst = builder.create<mlir::arith::ConstantIntOp>(loc, cosDim, 32);
-  auto cosBaseOffset = builder.create<mlir::arith::MulIOp>(loc, seqIdxScalar, cosDimConst);
+  if (rope.input.dtype != DataType::FLOAT32 && rope.input.dtype != DataType::HALF &&
+      rope.input.dtype != DataType::BFLOAT16) {
+    reject("has a " + DataTypeUtils::asString(rope.input.dtype) + " input; RoPE rotates FLOAT32, HALF or BFLOAT16");
+  }
+  const int requestedDims = static_cast<int>(iArg(2, 0));
+  rope.rotateDims = (requestedDims > 0 && requestedDims < rope.headDim) ? requestedDims : rope.headDim;
+  // A fully rotated odd head leaves the native kernel's last element unwritten.
+  if (rope.rotateDims == rope.headDim && rope.headDim % 2 != 0 && rope.headDim >= 3) {
+    reject("fully rotates an odd head dimension " + std::to_string(rope.headDim));
+  }
+  rope.freqBase = tArg(0, 10000.0);
+  rope.freqScale = tArg(1, 1.0);
 
-  // Create index range [0, halfDim) + cosBaseOffset
-  auto halfDimI32Type = mlir::RankedTensorType::get({(int64_t)halfDim}, i32Type);
-  auto halfRange = builder.create<mlir::triton::MakeRangeOp>(loc, halfDimI32Type, 0, halfDim);
-  auto baseSplat = builder.create<mlir::triton::SplatOp>(loc, halfDimI32Type, cosBaseOffset);
-  auto cosIndices = builder.create<mlir::arith::AddIOp>(loc, baseSplat, halfRange);
-
-  // Create all-true mask for cos/sin loads (in-bounds guaranteed)
-  auto i1Type = builder.getI1Type();
-  auto halfDimI1Type = mlir::RankedTensorType::get({(int64_t)halfDim}, i1Type);
-  auto trueConst = builder.create<mlir::arith::ConstantOp>(loc, builder.getIntegerAttr(i1Type, 1));
-  auto cosMask = builder.create<mlir::triton::SplatOp>(loc, halfDimI1Type, trueConst);
-
-  // Load cos: tensor<halfDim x cosElemType>
-  auto cosPtrType = mlir::cast<mlir::triton::PointerType>(cosPtr.getType());
-  auto halfDimCosPtrType = mlir::RankedTensorType::get({(int64_t)halfDim}, cosPtrType);
-  auto cosPtrSplat = builder.create<mlir::triton::SplatOp>(loc, halfDimCosPtrType, cosPtr);
-  auto cosLoadPtrs = builder.create<mlir::triton::AddPtrOp>(loc, halfDimCosPtrType, cosPtrSplat, cosIndices);
-  auto cosLoaded1D = builder.create<mlir::triton::LoadOp>(loc,
-      cosLoadPtrs.getResult(), cosMask.getResult(), mlir::Value(),
-      mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
-
-  // Load sin: tensor<halfDim x sinElemType>
-  auto sinPtrType = mlir::cast<mlir::triton::PointerType>(sinPtr.getType());
-  auto halfDimSinPtrType = mlir::RankedTensorType::get({(int64_t)halfDim}, sinPtrType);
-  auto sinPtrSplat = builder.create<mlir::triton::SplatOp>(loc, halfDimSinPtrType, sinPtr);
-  auto sinLoadPtrs = builder.create<mlir::triton::AddPtrOp>(loc, halfDimSinPtrType, sinPtrSplat, cosIndices);
-  auto sinLoaded1D = builder.create<mlir::triton::LoadOp>(loc,
-      sinLoadPtrs.getResult(), cosMask.getResult(), mlir::Value(),
-      mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
-
-  // Cast cos/sin to f32
-  auto cosF32 = castTo(builder, loc, cosLoaded1D, f32Type);
-  auto sinF32 = castTo(builder, loc, sinLoaded1D, f32Type);
-
-  // Broadcast cos/sin from tensor<halfDim> to tensor<numHeadsInBlock x halfDim>
-  auto nhHdF32Type = mlir::RankedTensorType::get(
-      {(int64_t)numHeadsInBlock, (int64_t)halfDim}, f32Type);
-  auto cosExpanded = builder.create<mlir::triton::ExpandDimsOp>(loc, cosF32, 0);
-  auto sinExpanded = builder.create<mlir::triton::ExpandDimsOp>(loc, sinF32, 0);
-  auto cos2D = builder.create<mlir::triton::BroadcastOp>(loc, nhHdF32Type, cosExpanded);
-  auto sin2D = builder.create<mlir::triton::BroadcastOp>(loc, nhHdF32Type, sinExpanded);
-
-  // ── 6. Rotation computation ──
-  // out_first  = x_first * cos - x_second * sin
-  // out_second = x_second * cos + x_first * sin
-  auto firstTimesCos = builder.create<mlir::arith::MulFOp>(loc, xFirst, cos2D);
-  auto secondTimesSin = builder.create<mlir::arith::MulFOp>(loc, xSecond, sin2D);
-  auto outFirst = builder.create<mlir::arith::SubFOp>(loc, firstTimesCos, secondTimesSin);
-
-  auto secondTimesCos = builder.create<mlir::arith::MulFOp>(loc, xSecond, cos2D);
-  auto firstTimesSin = builder.create<mlir::arith::MulFOp>(loc, xFirst, sin2D);
-  auto outSecond = builder.create<mlir::arith::AddFOp>(loc, secondTimesCos, firstTimesSin);
-
-  // ── 7. Reassemble: join → trans → reshape back to 1D ──
-  // tt.join: tensor<N x halfDim> × 2 → tensor<N x halfDim x 2>
-  auto joined = builder.create<mlir::triton::JoinOp>(loc, outFirst, outSecond);
-
-  // tt.trans {0,2,1}: tensor<N x halfDim x 2> → tensor<N x 2 x halfDim>
-  auto invTransOrder = builder.getDenseI32ArrayAttr({0, 2, 1});
-  auto invTransposed = builder.create<mlir::triton::TransOp>(loc, joined, invTransOrder);
-
-  // tt.reshape: tensor<N x 2 x halfDim> → tensor<blockSize>
-  auto result1DType = mlir::RankedTensorType::get({(int64_t)blockSize}, f32Type);
-  auto result1D = builder.create<mlir::triton::ReshapeOp>(
-      loc, result1DType, invTransposed, /*allowReorder=*/false);
-
-  // ── 8. Cast back to original element type ──
-  auto inputElemType = mlir::cast<mlir::RankedTensorType>(inputSSA.getType()).getElementType();
-  return castTo(builder, loc, result1D, inputElemType);
+  // fused_rope reads a rank-0 second input as the position. Any other second
+  // input is a cache tensor it ignores in favour of the positionOffset iArg,
+  // which is also what rope always uses.
+  if (fused && slot.wiring.numInputs == 2) {
+    RoPEOperand position = operand(slot.wiring.inputSourceIndices[1]);
+    if (!position.known) reject("has an unresolved second input");
+    if (position.shape.empty()) {
+      if (position.empty || !position.ptr || !position.readable) {
+        reject("position is not a readable kernel input");
+      }
+      if (!ropePositionDtypeSupported(position.dtype)) {
+        reject("position is " + DataTypeUtils::asString(position.dtype));
+      }
+      rope.position = position;
+      return rope;
+    }
+  }
+  rope.positionOffset = iArg(1, 0);
+  return rope;
 }
 
-mlir::Value TritonIRBuilder::emitRoPEPositionSSA(mlir::OpBuilder& builder, mlir::Location loc,
-                                                   mlir::Value inputSSA,
-                                                   mlir::Value posPtr,
-                                                   mlir::Value pid, int blockSize,
-                                                   int headDim, int numHeads,
-                                                   float freqBase, float freqScale,
-                                                   int ropeType, int rotateDims,
-                                                   int nElements) {
+mlir::Value TritonIRBuilder::emitRoPE(mlir::OpBuilder& builder, mlir::Location loc, const RoPEEmission& rope,
+                                      mlir::Value logicalOffsets, mlir::Value laneMask,
+                                      mlir::Value inputSSA, bool gatherPartner, int blockSize) {
   auto f32Type = builder.getF32Type();
-  auto i32Type = builder.getI32Type();
-  auto inputElemType =
-      mlir::cast<mlir::RankedTensorType>(inputSSA.getType()).getElementType();
-  auto inputF32 = castTo(builder, loc, inputSSA, f32Type);
+  auto i64Type = builder.getI64Type();
+  auto f32Tensor = mlir::RankedTensorType::get({blockSize}, f32Type);
+  auto i32Tensor = mlir::RankedTensorType::get({blockSize}, builder.getI32Type());
+  auto i64Tensor = mlir::RankedTensorType::get({blockSize}, i64Type);
+  auto storageType = getMLIRType(builder, rope.input.dtype);
 
-  rotateDims = (rotateDims > 0 && rotateDims < headDim) ? rotateDims : headDim;
-  int halfRotate = rotateDims / 2;
-  if (halfRotate <= 0) {
-    return castTo(builder, loc, inputF32, inputElemType);
-  }
-  int rotaryElements = halfRotate * 2;
+  auto splatI32 = [&](LongType value) {
+    return splatConstantI32(builder, loc, i32Tensor, static_cast<int>(value));
+  };
+  auto splatF32 = [&](float value) { return splatConstantF32(builder, loc, f32Tensor, value); };
+  // The native kernel reads its input from and writes its output to memory of
+  // the storage dtype and computes in f32.
+  auto roundToStorage = [&](mlir::Value value) -> mlir::Value {
+    if (storageType == f32Type) return value;
+    return castTo(builder, loc, castTo(builder, loc, value, storageType), f32Type);
+  };
+  auto loadOperand = [&](const RoPEOperand& operand, mlir::Value elementOffsets,
+                         mlir::Value loadMask) -> mlir::Value {
+    auto ptrType = mlir::cast<mlir::triton::PointerType>(operand.ptr.getType());
+    if (ptrType.getPointeeType() != getMLIRType(builder, operand.dtype)) {
+      THROW_EXCEPTION("TritonIRBuilder: RoPE operand argument does not hold the operand's dtype");
+    }
+    auto ptrTensor = mlir::RankedTensorType::get({blockSize}, ptrType);
+    auto base = builder.create<mlir::triton::SplatOp>(loc, ptrTensor, operand.ptr);
+    auto ptrs = builder.create<mlir::triton::AddPtrOp>(loc, ptrTensor, base, elementOffsets);
+    mlir::Value loaded = builder.create<mlir::triton::LoadOp>(
+        loc, ptrs.getResult(), loadMask, mlir::Value(), mlir::triton::CacheModifier::NONE,
+        mlir::triton::EvictionPolicy::NORMAL, false);
+    return castTo(builder, loc, loaded, f32Type);
+  };
 
-  // Pair gathers are block-local. The caller admits either whole-head tiles or
-  // head-aligned sub-tiles whose rotary pairs all remain in this SSA tensor.
-  auto blockRangeType =
-      mlir::RankedTensorType::get({static_cast<int64_t>(blockSize)}, i32Type);
-  auto dataF32Type =
-      mlir::RankedTensorType::get({static_cast<int64_t>(blockSize)}, f32Type);
-  auto blockRange = builder.create<mlir::triton::MakeRangeOp>(
-      loc, blockRangeType, 0, blockSize);
-  auto blockSizeConst =
-      builder.create<mlir::arith::ConstantIntOp>(loc, blockSize, 32);
-  auto blockStart =
-      builder.create<mlir::arith::MulIOp>(loc, pid, blockSizeConst);
-  auto blockStartSplat =
-      builder.create<mlir::triton::SplatOp>(loc, blockRangeType, blockStart);
-  auto globalIdx =
-      builder.create<mlir::arith::AddIOp>(loc, blockStartSplat, blockRange);
-
-  auto headDimConst =
-      builder.create<mlir::arith::ConstantIntOp>(loc, headDim, 32);
-  auto headDimSplat =
-      builder.create<mlir::triton::SplatOp>(loc, blockRangeType, headDimConst);
-  auto localIdx =
-      builder.create<mlir::arith::RemSIOp>(loc, globalIdx, headDimSplat);
-
-  auto i1Type = builder.getI1Type();
-  auto maskType = mlir::RankedTensorType::get(
-      {static_cast<int64_t>(blockSize)}, i1Type);
-  auto rotaryElementsConst =
-      builder.create<mlir::arith::ConstantIntOp>(loc, rotaryElements, 32);
-  auto rotaryElementsSplat = builder.create<mlir::triton::SplatOp>(
-      loc, blockRangeType, rotaryElementsConst);
-  auto inRotaryRange = builder.create<mlir::arith::CmpIOp>(
-      loc, maskType, mlir::arith::CmpIPredicate::slt,
-      localIdx, rotaryElementsSplat);
-  auto nElementsConst =
-      builder.create<mlir::arith::ConstantIntOp>(loc, nElements, 32);
-  auto nElementsSplat =
-      builder.create<mlir::triton::SplatOp>(loc, blockRangeType, nElementsConst);
-  auto inBounds = builder.create<mlir::arith::CmpIOp>(
-      loc, maskType, mlir::arith::CmpIPredicate::slt,
-      globalIdx, nElementsSplat);
-  auto activeRotary =
-      builder.create<mlir::arith::AndIOp>(loc, inRotaryRange, inBounds);
-
-  mlir::Value isSecondHalf;
-  mlir::Value pairIdx;
-  mlir::Value rotaryPairOffset;
-  if (ropeType == 1) {
-    // NeoX layout uses adjacent pairs: (0,1), (2,3), ...
-    auto twoConst = builder.create<mlir::arith::ConstantIntOp>(loc, 2, 32);
-    auto twoSplat =
-        builder.create<mlir::triton::SplatOp>(loc, blockRangeType, twoConst);
-    auto oneConst = builder.create<mlir::arith::ConstantIntOp>(loc, 1, 32);
-    auto oneSplat =
-        builder.create<mlir::triton::SplatOp>(loc, blockRangeType, oneConst);
-    auto negOneConst = builder.create<mlir::arith::ConstantIntOp>(loc, -1, 32);
-    auto negOneSplat = builder.create<mlir::triton::SplatOp>(
-        loc, blockRangeType, negOneConst);
-    pairIdx =
-        builder.create<mlir::arith::DivSIOp>(loc, localIdx, twoSplat).getResult();
-    auto parity = builder.create<mlir::arith::RemSIOp>(loc, localIdx, twoSplat);
-    isSecondHalf = builder.create<mlir::arith::CmpIOp>(
-        loc, maskType, mlir::arith::CmpIPredicate::eq,
-        parity, oneSplat).getResult();
-    rotaryPairOffset = builder.create<mlir::arith::SelectOp>(
-        loc, isSecondHalf, negOneSplat.getResult(),
-        oneSplat.getResult()).getResult();
+  mlir::Value data;
+  if (inputSSA) {
+    data = castTo(builder, loc, inputSSA, f32Type);
   } else {
-    // LLaMA/GPT-J layout splits the rotary prefix into two equal halves.
-    auto halfRotateConst =
-        builder.create<mlir::arith::ConstantIntOp>(loc, halfRotate, 32);
-    auto halfRotateSplat = builder.create<mlir::triton::SplatOp>(
-        loc, blockRangeType, halfRotateConst);
-    auto negHalfRotateConst =
-        builder.create<mlir::arith::ConstantIntOp>(loc, -halfRotate, 32);
-    auto negHalfRotateSplat = builder.create<mlir::triton::SplatOp>(
-        loc, blockRangeType, negHalfRotateConst);
-    pairIdx = builder.create<mlir::arith::RemSIOp>(
-        loc, localIdx, halfRotateSplat).getResult();
-    isSecondHalf = builder.create<mlir::arith::CmpIOp>(
-        loc, maskType, mlir::arith::CmpIPredicate::sge,
-        localIdx, halfRotateSplat).getResult();
-    rotaryPairOffset = builder.create<mlir::arith::SelectOp>(
-        loc, isSecondHalf, negHalfRotateSplat.getResult(),
-        halfRotateSplat.getResult()).getResult();
+    if (!rope.input.readable || !rope.input.ptr) {
+      THROW_EXCEPTION("TritonIRBuilder: RoPE input is neither in SSA nor readable");
+    }
+    data = loadOperand(rope.input,
+                       emitOperandOffset(builder, loc, logicalOffsets, rope.input.shape, rope.input.strides),
+                       laneMask);
   }
+  data = roundToStorage(data);
 
-  auto zeroConst = builder.create<mlir::arith::ConstantIntOp>(loc, 0, 32);
-  auto zeroSplat =
-      builder.create<mlir::triton::SplatOp>(loc, blockRangeType, zeroConst);
-  auto pairOffset = builder.create<mlir::arith::SelectOp>(
-      loc, activeRotary, rotaryPairOffset, zeroSplat.getResult());
-  auto pairedLocalIdx =
-      builder.create<mlir::arith::AddIOp>(loc, blockRange, pairOffset);
-  auto pairedF32 = builder.create<mlir::triton::GatherOp>(
-      loc, inputF32, pairedLocalIdx, static_cast<uint32_t>(0)).getResult();
+  const int halfRotate = rope.rotateDims / 2;
+  if (halfRotate == 0) return data;
 
-  // Position is a scalar input plus the flattened sequence index.
-  auto posScalarLoaded = builder.create<mlir::triton::LoadOp>(
-      loc, posPtr, mlir::triton::CacheModifier::NONE,
-      mlir::triton::EvictionPolicy::NORMAL, /*isVolatile=*/false);
-  auto posF32 = castTo(builder, loc, posScalarLoaded, f32Type);
-  int seqHeadStride = numHeads * headDim;
-  auto seqStrideConst =
-      builder.create<mlir::arith::ConstantIntOp>(loc, seqHeadStride, 32);
-  auto seqStrideSplat = builder.create<mlir::triton::SplatOp>(
-      loc, blockRangeType, seqStrideConst);
-  auto seqIdx =
-      builder.create<mlir::arith::DivSIOp>(loc, globalIdx, seqStrideSplat);
-  auto seqIdxF32 =
-      builder.create<mlir::arith::SIToFPOp>(loc, dataF32Type, seqIdx);
-  auto posF32Splat =
-      builder.create<mlir::triton::SplatOp>(loc, dataF32Type, posF32);
-  auto posWithSeq =
-      builder.create<mlir::arith::AddFOp>(loc, posF32Splat, seqIdxF32);
+  // Coordinates of every lane's logical row-major index in [B, S, H, D].
+  mlir::Value d = builder.create<mlir::arith::RemUIOp>(loc, logicalOffsets, splatI32(rope.headDim));
+  mlir::Value row = builder.create<mlir::arith::DivUIOp>(loc, logicalOffsets, splatI32(rope.headDim));
+  mlir::Value seqRow = row;
+  if (rope.numHeads > 1) seqRow = builder.create<mlir::arith::DivUIOp>(loc, row, splatI32(rope.numHeads));
+  mlir::Value s = builder.create<mlir::arith::RemUIOp>(loc, seqRow, splatI32(rope.seqLen));
+  mlir::Value b = builder.create<mlir::arith::DivUIOp>(loc, seqRow, splatI32(rope.seqLen));
 
-  // Match the native CUDA operation order exactly:
-  // theta = (pos * freqScale) / powf(freqBase, (2 * pairIdx) / rotateDims)
-  auto freqScaleConst = builder.create<mlir::arith::ConstantOp>(
-      loc, builder.getFloatAttr(f32Type, freqScale));
-  auto freqScaleSplat = builder.create<mlir::triton::SplatOp>(
-      loc, dataF32Type, freqScaleConst);
-  auto posTimesScale =
-      builder.create<mlir::arith::MulFOp>(loc, posWithSeq, freqScaleSplat);
-  auto pairIdxF32 =
-      builder.create<mlir::arith::SIToFPOp>(loc, dataF32Type, pairIdx);
-  auto twoConst = builder.create<mlir::arith::ConstantOp>(
-      loc, builder.getFloatAttr(f32Type, 2.0f));
-  auto twoSplat =
-      builder.create<mlir::triton::SplatOp>(loc, dataF32Type, twoConst);
-  auto exponentNumerator =
-      builder.create<mlir::arith::MulFOp>(loc, pairIdxF32, twoSplat);
-  auto rotateDimsConst = builder.create<mlir::arith::ConstantOp>(
-      loc, builder.getFloatAttr(f32Type, static_cast<float>(rotateDims)));
-  auto rotateDimsSplat = builder.create<mlir::triton::SplatOp>(
-      loc, dataF32Type, rotateDimsConst);
-  auto exponent =
-      emitNativeCudaDiv(builder, loc, exponentNumerator, rotateDimsSplat);
-  auto freqBaseConst = builder.create<mlir::arith::ConstantOp>(
-      loc, builder.getFloatAttr(f32Type, freqBase));
-  auto freqBaseSplat = builder.create<mlir::triton::SplatOp>(
-      loc, dataF32Type, freqBaseConst);
-  auto denominator = emitNativeCudaPow(builder, loc, freqBaseSplat, exponent);
-  auto theta = emitNativeCudaDiv(builder, loc, posTimesScale, denominator);
-  auto cosTheta = emitNativeCudaCos(builder, loc, theta);
-  auto sinTheta = emitNativeCudaSin(builder, loc, theta);
+  mlir::Value inRotary = builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::ult, d,
+                                                             splatI32(2 * halfRotate));
+  mlir::Value active = builder.create<mlir::arith::AndIOp>(loc, inRotary, laneMask);
 
-  auto xFirst = builder.create<mlir::arith::SelectOp>(
-      loc, isSecondHalf, pairedF32, inputF32);
-  auto xSecond = builder.create<mlir::arith::SelectOp>(
-      loc, isSecondHalf, inputF32, pairedF32);
-  auto roundedSecondSin =
-      emitNativeCudaMulRn(builder, loc, xSecond, sinTheta);
-  auto negativeSecondSin =
-      builder.create<mlir::arith::NegFOp>(loc, roundedSecondSin);
-  auto firstHalfResult = emitNativeCudaFmaRn(
-      builder, loc, xFirst, cosTheta, negativeSecondSin);
-  auto roundedSecondCos =
-      emitNativeCudaMulRn(builder, loc, xSecond, cosTheta);
-  auto secondHalfResult = emitNativeCudaFmaRn(
-      builder, loc, xFirst, sinTheta, roundedSecondCos);
-  auto rotatedF32 = builder.create<mlir::arith::SelectOp>(
-      loc, isSecondHalf, secondHalfResult, firstHalfResult);
-  auto resultF32 = builder.create<mlir::arith::SelectOp>(
-      loc, activeRotary, rotatedF32.getResult(), inputF32);
-  return castTo(builder, loc, resultF32, inputElemType);
-}
-
-void TritonIRBuilder::emitRoPEPositionSection(mlir::OpBuilder& builder, mlir::Location loc,
-                                                mlir::Value pid, int blockSize,
-                                                mlir::Value inPtr, mlir::Value posPtr,
-                                                mlir::Value outPtr,
-                                                const std::vector<LongType>& inShape,
-                                                int ropeType, int rotateDims,
-                                                float freqBase, float freqScale,
-                                                int nElements) {
-  // Pointer-based position-offset RoPE: loads data from inPtr, computes cos/sin
-  // from position (posPtr), applies rotation, writes to outPtr, and preserves
-  // the non-rotary tail of every head.
-  // Handles arbitrary blockSize (may exceed numHeads*headDim).
-  auto f32Type = builder.getF32Type();
-  auto i32Type = builder.getI32Type();
-
-  int inputRank = static_cast<int>(inShape.size());
-  int headDim = (inputRank > 0) ? static_cast<int>(inShape[inputRank - 1]) : 0;
-  int numHeads = (inputRank >= 3) ? static_cast<int>(inShape[inputRank - 2]) : 1;
-  if (headDim <= 0) return;
-  rotateDims = (rotateDims > 0 && rotateDims < headDim) ? rotateDims : headDim;
-  int halfRotate = rotateDims / 2;
-  int rotaryElements = halfRotate * 2;
-
-  // Load position offset from scalar pointer
-  auto posScalarLoaded = builder.create<mlir::triton::LoadOp>(loc,
-      posPtr, mlir::triton::CacheModifier::NONE,
-      mlir::triton::EvictionPolicy::NORMAL, /*isVolatile=*/false);
-  auto posF32 = castTo(builder, loc, posScalarLoaded, f32Type);
-
-  // Compute global element offsets for this block
-  auto nElemConst = builder.create<mlir::arith::ConstantIntOp>(loc, nElements, 32);
-  auto blockSizeConst = builder.create<mlir::arith::ConstantIntOp>(loc, blockSize, 32);
-  auto blockStart = builder.create<mlir::arith::MulIOp>(loc, pid, blockSizeConst);
-
-  auto blockRangeType = mlir::RankedTensorType::get({(int64_t)blockSize}, i32Type);
-  auto blockRange = builder.create<mlir::triton::MakeRangeOp>(loc, blockRangeType, 0, blockSize);
-  auto blockStartSplat = builder.create<mlir::triton::SplatOp>(loc, blockRangeType, blockStart);
-  auto globalIdx = builder.create<mlir::arith::AddIOp>(loc, blockStartSplat, blockRange);
-
-  // Mask for in-bounds elements
-  auto nElemSplat = builder.create<mlir::triton::SplatOp>(loc, blockRangeType, nElemConst);
-  auto i1Type = builder.getI1Type();
-  auto maskType = mlir::RankedTensorType::get({(int64_t)blockSize}, i1Type);
-  auto inBounds = builder.create<mlir::arith::CmpIOp>(loc, maskType,
-      mlir::arith::CmpIPredicate::slt, globalIdx, nElemSplat);
-
-  // Load input data
-  auto inPtrType = mlir::cast<mlir::triton::PointerType>(inPtr.getType());
-  auto blockPtrType = mlir::RankedTensorType::get({(int64_t)blockSize}, inPtrType);
-  auto inPtrSplat = builder.create<mlir::triton::SplatOp>(loc, blockPtrType, inPtr);
-  auto inPtrs = builder.create<mlir::triton::AddPtrOp>(loc, blockPtrType, inPtrSplat, globalIdx);
-  auto inputData = builder.create<mlir::triton::LoadOp>(loc,
-      inPtrs.getResult(), inBounds.getResult(), mlir::Value(),
-      mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
-  auto dataF32Type = mlir::RankedTensorType::get({(int64_t)blockSize}, f32Type);
-  auto dataF32 = castTo(builder, loc, inputData, f32Type);
-
-  // Native fusedRoPE treats fewer than two rotary dimensions as a copy.
-  if (halfRotate <= 0) {
-    auto outPtrType = mlir::cast<mlir::triton::PointerType>(outPtr.getType());
-    auto outElemType = outPtrType.getPointeeType();
-    auto copied = castTo(builder, loc, dataF32, outElemType);
-    auto outBlockPtrType = mlir::RankedTensorType::get({(int64_t)blockSize}, outPtrType);
-    auto outPtrSplat = builder.create<mlir::triton::SplatOp>(loc, outBlockPtrType, outPtr);
-    auto outPtrs = builder.create<mlir::triton::AddPtrOp>(
-        loc, outBlockPtrType, outPtrSplat, globalIdx);
-    builder.create<mlir::triton::StoreOp>(loc, outPtrs, copied, inBounds,
-        mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL);
-    return;
-  }
-
-  // For each element, compute its native RoPE pair and apply rotation.
-  // Any unpaired or non-rotary tail elements are copied unchanged.
-  // Sequence index: seqIdx = globalIdx / (numHeads * headDim)
-  // pos = positionOffset + seqIdx
-  auto headDimConst = builder.create<mlir::arith::ConstantIntOp>(loc, headDim, 32);
-  auto headDimSplat = builder.create<mlir::triton::SplatOp>(loc, blockRangeType, headDimConst);
-  auto localIdx = builder.create<mlir::arith::RemSIOp>(loc, globalIdx, headDimSplat);
-
-  auto rotaryElementsConst =
-      builder.create<mlir::arith::ConstantIntOp>(loc, rotaryElements, 32);
-  auto rotaryElementsSplat =
-      builder.create<mlir::triton::SplatOp>(loc, blockRangeType, rotaryElementsConst);
-  auto inRotaryRange = builder.create<mlir::arith::CmpIOp>(
-      loc, maskType, mlir::arith::CmpIPredicate::slt, localIdx, rotaryElementsSplat);
-
-  mlir::Value isSecondHalf;
+  // Pair index and the lane offset of each element's partner.
+  mlir::Value isSecond;
   mlir::Value pairIdx;
-  mlir::Value rotaryPairOffset;
-  if (ropeType == 1) {
-    // NeoX uses adjacent pairs: (0,1), (2,3), ...
-    auto twoConst = builder.create<mlir::arith::ConstantIntOp>(loc, 2, 32);
-    auto twoSplat = builder.create<mlir::triton::SplatOp>(loc, blockRangeType, twoConst);
-    auto oneConst = builder.create<mlir::arith::ConstantIntOp>(loc, 1, 32);
-    auto oneSplat = builder.create<mlir::triton::SplatOp>(loc, blockRangeType, oneConst);
-    auto negOneConst = builder.create<mlir::arith::ConstantIntOp>(loc, -1, 32);
-    auto negOneSplat =
-        builder.create<mlir::triton::SplatOp>(loc, blockRangeType, negOneConst);
-
-    pairIdx = builder.create<mlir::arith::DivSIOp>(loc, localIdx, twoSplat).getResult();
-    auto parity = builder.create<mlir::arith::RemSIOp>(loc, localIdx, twoSplat);
-    isSecondHalf = builder.create<mlir::arith::CmpIOp>(
-        loc, maskType, mlir::arith::CmpIPredicate::eq, parity, oneSplat).getResult();
-    rotaryPairOffset = builder.create<mlir::arith::SelectOp>(
-        loc, isSecondHalf, negOneSplat.getResult(), oneSplat.getResult()).getResult();
+  mlir::Value delta;
+  if (rope.interleaved) {
+    auto two = splatI32(2);
+    pairIdx = builder.create<mlir::arith::DivUIOp>(loc, d, two);
+    isSecond = builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::eq,
+                                                   builder.create<mlir::arith::RemUIOp>(loc, d, two), splatI32(1));
+    delta = builder.create<mlir::arith::SelectOp>(loc, isSecond, splatI32(-1), splatI32(1));
   } else {
-    // Standard LLaMA/GPT-J layout splits the rotary prefix into two halves.
-    auto halfRotateConst =
-        builder.create<mlir::arith::ConstantIntOp>(loc, halfRotate, 32);
-    auto halfRotateSplat =
-        builder.create<mlir::triton::SplatOp>(loc, blockRangeType, halfRotateConst);
-    auto negHalfRotateConst =
-        builder.create<mlir::arith::ConstantIntOp>(loc, -halfRotate, 32);
-    auto negHalfRotateSplat =
-        builder.create<mlir::triton::SplatOp>(loc, blockRangeType, negHalfRotateConst);
+    auto half = splatI32(halfRotate);
+    isSecond = builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::uge, d, half);
+    pairIdx = builder.create<mlir::arith::SelectOp>(loc, isSecond,
+                                                    builder.create<mlir::arith::SubIOp>(loc, d, half), d);
+    delta = builder.create<mlir::arith::SelectOp>(loc, isSecond, splatI32(-halfRotate), half);
+  }
+  mlir::Value partnerDelta = builder.create<mlir::arith::SelectOp>(loc, active, delta, splatI32(0));
 
-    pairIdx =
-        builder.create<mlir::arith::RemSIOp>(loc, localIdx, halfRotateSplat).getResult();
-    isSecondHalf = builder.create<mlir::arith::CmpIOp>(
-        loc, maskType, mlir::arith::CmpIPredicate::sge,
-        localIdx, halfRotateSplat).getResult();
-    rotaryPairOffset = builder.create<mlir::arith::SelectOp>(
-        loc, isSecondHalf, negHalfRotateSplat.getResult(),
-        halfRotateSplat.getResult()).getResult();
+  mlir::Value partner;
+  if (gatherPartner) {
+    if (!inputSSA) THROW_EXCEPTION("TritonIRBuilder: RoPE partner gather needs the input in SSA");
+    auto range = builder.create<mlir::triton::MakeRangeOp>(loc, i32Tensor, 0, blockSize);
+    auto partnerLane = builder.create<mlir::arith::AddIOp>(loc, range, partnerDelta);
+    partner = builder.create<mlir::triton::GatherOp>(loc, data, partnerLane, static_cast<uint32_t>(0)).getResult();
+  } else {
+    if (!rope.input.readable || !rope.input.ptr) {
+      THROW_EXCEPTION("TritonIRBuilder: RoPE partner load needs a readable input");
+    }
+    auto partnerLogical = builder.create<mlir::arith::AddIOp>(loc, logicalOffsets, partnerDelta);
+    partner = roundToStorage(loadOperand(
+        rope.input, emitOperandOffset(builder, loc, partnerLogical, rope.input.shape, rope.input.strides), active));
   }
 
-  // Keep paired loads inside the same element for the non-rotary tail.
-  auto zeroConst = builder.create<mlir::arith::ConstantIntOp>(loc, 0, 32);
-  auto zeroSplat = builder.create<mlir::triton::SplatOp>(loc, blockRangeType, zeroConst);
-  auto pairOffset = builder.create<mlir::arith::SelectOp>(
-      loc, inRotaryRange, rotaryPairOffset, zeroSplat.getResult());
+  mlir::Value cosTheta;
+  mlir::Value sinTheta;
+  if (rope.cached) {
+    auto tableOffsets = [&](const LongType (&strides)[3]) -> mlir::Value {
+      mlir::Value offset;
+      auto addTerm = [&](mlir::Value coord, LongType extent, LongType stride) {
+        if (extent <= 1 || stride == 0) return;
+        mlir::Value term = coord;
+        if (stride != 1) term = builder.create<mlir::arith::MulIOp>(loc, coord, splatI32(stride));
+        offset = offset ? builder.create<mlir::arith::AddIOp>(loc, offset, term).getResult() : term;
+      };
+      addTerm(pairIdx, halfRotate, strides[2]);
+      addTerm(s, rope.seqLen, strides[1]);
+      addTerm(b, rope.batch, strides[0]);
+      return offset ? offset : splatI32(0);
+    };
+    cosTheta = loadOperand(rope.cos, tableOffsets(rope.cosStrides), active);
+    sinTheta = loadOperand(rope.sin, tableOffsets(rope.sinStrides), active);
+  } else {
+    mlir::Value base;
+    if (rope.position.ptr) {
+      // positionPtr[0] converted to LongType, as the native kernel does.
+      auto positionPtrType = mlir::cast<mlir::triton::PointerType>(rope.position.ptr.getType());
+      if (positionPtrType.getPointeeType() != getMLIRType(builder, rope.position.dtype)) {
+        THROW_EXCEPTION("TritonIRBuilder: RoPE position argument does not hold the position's dtype");
+      }
+      mlir::Value loaded = builder.create<mlir::triton::LoadOp>(
+          loc, rope.position.ptr, mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
+      switch (rope.position.dtype) {
+        case DataType::HALF:
+        case DataType::BFLOAT16:
+          loaded = castTo(builder, loc, loaded, f32Type);
+          [[fallthrough]];
+        case DataType::FLOAT32:
+        case DataType::DOUBLE:
+          base = builder.create<mlir::arith::FPToSIOp>(loc, i64Type, loaded);
+          break;
+        case DataType::UINT8:
+        case DataType::UINT16:
+        case DataType::UINT32:
+          base = builder.create<mlir::arith::ExtUIOp>(loc, i64Type, loaded);
+          break;
+        case DataType::INT8:
+        case DataType::INT16:
+        case DataType::INT32:
+          base = builder.create<mlir::arith::ExtSIOp>(loc, i64Type, loaded);
+          break;
+        default:
+          base = loaded;
+          break;
+      }
+    } else {
+      base = builder.create<mlir::arith::ConstantIntOp>(loc, rope.positionOffset, 64);
+    }
+    // pos = position + s in i64, converted once to f32 like static_cast<AccT>(pos).
+    auto baseSplat = builder.create<mlir::triton::SplatOp>(loc, i64Tensor, base);
+    auto s64 = builder.create<mlir::arith::ExtUIOp>(loc, i64Tensor, s);
+    auto pos = builder.create<mlir::arith::AddIOp>(loc, baseSplat, s64);
+    mlir::Value posF32 = builder.create<mlir::arith::SIToFPOp>(loc, f32Tensor, pos);
 
-  // seqIdx = globalIdx / (numHeads * headDim)
-  int seqHeadStride = numHeads * headDim;
-  auto seqStrideConst = builder.create<mlir::arith::ConstantIntOp>(loc, seqHeadStride, 32);
-  auto seqStrideSplat = builder.create<mlir::triton::SplatOp>(loc, blockRangeType, seqStrideConst);
-  auto seqIdx = builder.create<mlir::arith::DivSIOp>(loc, globalIdx, seqStrideSplat);
-  auto seqIdxF32 = builder.create<mlir::arith::SIToFPOp>(loc, dataF32Type, seqIdx);
+    // theta = (pos * freqScale) / powf(freqBase, (2 * pair) / rotateDims), in
+    // the native CUDA kernel's operation order and rounding.
+    auto posTimesScale = builder.create<mlir::arith::MulFOp>(loc, posF32, splatF32(rope.freqScale));
+    auto pairF32 = builder.create<mlir::arith::SIToFPOp>(loc, f32Tensor, pairIdx);
+    auto exponentNumerator = builder.create<mlir::arith::MulFOp>(loc, pairF32, splatF32(2.0f));
+    auto exponent = emitNativeCudaDiv(builder, loc, exponentNumerator,
+                                      splatF32(static_cast<float>(rope.rotateDims)));
+    auto denominator = emitNativeCudaPow(builder, loc, splatF32(rope.freqBase), exponent);
+    auto theta = emitNativeCudaDiv(builder, loc, posTimesScale, denominator);
+    cosTheta = emitNativeCudaCos(builder, loc, theta);
+    sinTheta = emitNativeCudaSin(builder, loc, theta);
+  }
 
-  // pos = positionOffset + seqIdx
-  auto posF32Splat = builder.create<mlir::triton::SplatOp>(loc, dataF32Type, posF32);
-  auto posWithSeq = builder.create<mlir::arith::AddFOp>(loc, posF32Splat, seqIdxF32);
-
-  // Match the native kernel's FP32 operation order exactly:
-  // theta = (pos * freqScale) / powf(freqBase, (2.0f * pairIdx) / rotateDims)
-  auto pairIdxF32 = builder.create<mlir::arith::SIToFPOp>(loc, dataF32Type, pairIdx);
-  auto twoConstF32 = builder.create<mlir::arith::ConstantOp>(
-      loc, builder.getFloatAttr(f32Type, 2.0f));
-  auto twoSplatF32 =
-      builder.create<mlir::triton::SplatOp>(loc, dataF32Type, twoConstF32);
-  auto exponentNumerator =
-      builder.create<mlir::arith::MulFOp>(loc, pairIdxF32, twoSplatF32);
-
-  auto rotateDimsConstF32 = builder.create<mlir::arith::ConstantOp>(
-      loc, builder.getFloatAttr(f32Type, static_cast<float>(rotateDims)));
-  auto rotateDimsSplatF32 =
-      builder.create<mlir::triton::SplatOp>(loc, dataF32Type, rotateDimsConstF32);
-  auto exponent =
-      emitNativeCudaDiv(builder, loc, exponentNumerator, rotateDimsSplatF32);
-
-  auto freqBaseConst = builder.create<mlir::arith::ConstantOp>(
-      loc, builder.getFloatAttr(f32Type, freqBase));
-  auto freqBaseSplat =
-      builder.create<mlir::triton::SplatOp>(loc, dataF32Type, freqBaseConst);
-  auto denominator = emitNativeCudaPow(builder, loc, freqBaseSplat, exponent);
-
-  auto freqScaleConst = builder.create<mlir::arith::ConstantOp>(
-      loc, builder.getFloatAttr(f32Type, freqScale));
-  auto freqScaleSplat =
-      builder.create<mlir::triton::SplatOp>(loc, dataF32Type, freqScaleConst);
-  auto posTimesScale = builder.create<mlir::arith::MulFOp>(loc, posWithSeq, freqScaleSplat);
-  auto theta = emitNativeCudaDiv(builder, loc, posTimesScale, denominator);
-
-  auto cosTheta = emitNativeCudaCos(builder, loc, theta);
-  auto sinTheta = emitNativeCudaSin(builder, loc, theta);
-
-  // Load the paired element. pairOffset is zero outside the rotary prefix.
-  auto pairedGlobalIdx =
-      builder.create<mlir::arith::AddIOp>(loc, globalIdx, pairOffset);
-
-  auto pairedPtrs = builder.create<mlir::triton::AddPtrOp>(loc, blockPtrType, inPtrSplat, pairedGlobalIdx);
-  auto pairedData = builder.create<mlir::triton::LoadOp>(loc,
-      pairedPtrs.getResult(), inBounds.getResult(), mlir::Value(),
-      mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
-  auto pairedF32 = castTo(builder, loc, pairedData, f32Type);
-
-  // Canonicalize the current/paired loads to native x1/x2, then match nvcc's
-  // two rounded multiplies and two FFMAs. In particular, native out2 rounds
-  // x2*cos and fuses x1*sin + rounded(x2*cos), not the reverse association.
-  auto xFirst = builder.create<mlir::arith::SelectOp>(
-      loc, isSecondHalf, pairedF32, dataF32);
-  auto xSecond = builder.create<mlir::arith::SelectOp>(
-      loc, isSecondHalf, dataF32, pairedF32);
-
-  auto roundedSecondSin = emitNativeCudaMulRn(builder, loc, xSecond, sinTheta);
-  auto negativeSecondSin = builder.create<mlir::arith::NegFOp>(loc, roundedSecondSin);
-  auto firstHalfResult = emitNativeCudaFmaRn(
-      builder, loc, xFirst, cosTheta, negativeSecondSin);
-
-  auto roundedSecondCos = emitNativeCudaMulRn(builder, loc, xSecond, cosTheta);
-  auto secondHalfResult = emitNativeCudaFmaRn(
-      builder, loc, xFirst, sinTheta, roundedSecondCos);
-
-  auto rotatedF32 = builder.create<mlir::arith::SelectOp>(
-      loc, isSecondHalf, secondHalfResult, firstHalfResult);
-  auto resultF32 = builder.create<mlir::arith::SelectOp>(
-      loc, inRotaryRange, rotatedF32.getResult(), dataF32);
-
-  // Cast back to output type and store
-  auto outPtrType = mlir::cast<mlir::triton::PointerType>(outPtr.getType());
-  auto outElemType = outPtrType.getPointeeType();
-  auto resultCast = castTo(builder, loc, resultF32, outElemType);
-
-  auto outBlockPtrType = mlir::RankedTensorType::get({(int64_t)blockSize}, outPtrType);
-  auto outPtrSplat = builder.create<mlir::triton::SplatOp>(loc, outBlockPtrType, outPtr);
-  auto outPtrs = builder.create<mlir::triton::AddPtrOp>(loc, outBlockPtrType, outPtrSplat, globalIdx);
-  builder.create<mlir::triton::StoreOp>(loc, outPtrs, resultCast, inBounds,
-      mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL);
+  // out1 = x1*cos - x2*sin and out2 = x1*sin + x2*cos, contracted as the
+  // native kernel is compiled.
+  auto xFirst = builder.create<mlir::arith::SelectOp>(loc, isSecond, partner, data);
+  auto xSecond = builder.create<mlir::arith::SelectOp>(loc, isSecond, data, partner);
+  auto secondSin = emitNativeCudaMulRn(builder, loc, xSecond, sinTheta);
+  auto firstOut = emitNativeCudaFmaRn(builder, loc, xFirst, cosTheta,
+                                      builder.create<mlir::arith::NegFOp>(loc, secondSin));
+  auto secondCos = emitNativeCudaMulRn(builder, loc, xSecond, cosTheta);
+  auto secondOut = emitNativeCudaFmaRn(builder, loc, xFirst, sinTheta, secondCos);
+  auto rotated = builder.create<mlir::arith::SelectOp>(loc, isSecond, secondOut, firstOut);
+  mlir::Value result = builder.create<mlir::arith::SelectOp>(loc, active, rotated, data);
+  return roundToStorage(result);
 }
 
+// ─── ScatterNd section emitter ──────────────────────────────────────────────
+// The contract of ops/declarable/generic/transforms/scatter_nd{,_update}.cpp:
+//   indices [..., K]  each row is one index tuple into the first K output
+//                     axes; a rank-1 [K] array is a single tuple
+//   updates           indices.shape[:-1] ++ output.shape[K:]
+//   scatter_nd        (indices, updates, shape): zeros, updates added
+//   scatter_nd_update (input, indices, updates): the input, updates copied,
+//                     the last update of a repeated tuple wins
+// A tuple outside the output is skipped, as helpers::scatterND does.
+//
+// Each lane owns one output element and folds in, in update order, every
+// update whose tuple names it. No lane writes an element another lane owns,
+// so there is no copy phase for a scatter phase to race against.
 void TritonIRBuilder::emitScatterNdSection(mlir::OpBuilder& builder, mlir::Location loc,
                                             mlir::Value pid, int blockSize,
                                             mlir::Value dataPtr, mlir::Value indicesPtr,
                                             mlir::Value updatesPtr, mlir::Value outputPtr,
                                             const std::vector<LongType>& dataShape,
+                                            const std::vector<LongType>& dataStrides,
+                                            const std::vector<LongType>& indicesShape,
+                                            const std::vector<LongType>& indicesStrides,
+                                            const std::vector<LongType>& updatesShape,
+                                            const std::vector<LongType>& updatesStrides,
+                                            const std::vector<LongType>& outputShape,
+                                            const std::vector<LongType>& outputStrides,
+                                            bool accumulate,
                                             int nElements) {
-  // ScatterNd: copy data to output, then scatter updates at indexed positions.
-  //
-  // data:    [D0, D1, ..., Dn]       — base tensor (same shape as output)
-  // indices: [numUpdates, indexDepth] — scatter positions
-  // updates: [numUpdates, S0, S1, ...] — values to scatter (S = slice shape)
-  // output:  [D0, D1, ..., Dn]       — result
-  //
-  // Phase 1: Copy all data[i] -> output[i]  (nElements = output length)
-  // Phase 2: For each update element j (0..totalUpdateElems-1):
-  //   updateIdx = j / sliceSize
-  //   slicePos  = j % sliceSize
-  //   flatIdx   = indices[updateIdx * indexDepth + 0] * stride0 + ... + slicePos
-  //   output[flatIdx] = updates[j]
-  //
-  // For the simple 1D index case (indexDepth=1):
-  //   flatIdx = indices[updateIdx] * sliceSize + slicePos
+  auto fail = [](const std::string& why) {
+    std::string msg = "TritonIRBuilder: scatter_nd section " + why;
+    THROW_EXCEPTION(msg.c_str());
+  };
+  const int outRank = static_cast<int>(outputShape.size());
+  const int indRank = static_cast<int>(indicesShape.size());
+  if (indRank < 1) fail("needs indices of rank >= 1");
+  const LongType indexDepth = indicesShape.back();
+  if (indexDepth < 1 || indexDepth > outRank) {
+    fail("index depth " + std::to_string(indexDepth) + " does not address output rank " + std::to_string(outRank));
+  }
+  LongType numUpdates = 1;
+  for (int d = 0; d < indRank - 1; d++) numUpdates *= indicesShape[d];
+  // helpers::scatterND is never reached for empty indices: native leaves the
+  // output untouched, which no kernel that writes the output reproduces.
+  if (numUpdates < 1) fail("has no index tuple");
+  std::vector<LongType> expectedUpdates(indicesShape.begin(), indicesShape.end() - 1);
+  expectedUpdates.insert(expectedUpdates.end(), outputShape.begin() + indexDepth, outputShape.end());
+  if (updatesShape != expectedUpdates) fail("updates shape is not indices.shape[:-1] ++ output.shape[K:]");
+  LongType outputLength = 1;
+  for (LongType extent : outputShape) outputLength *= extent;
+  if (outputLength != nElements) fail("output length does not match the section length");
+  if (!accumulate && (!dataPtr || dataShape != outputShape)) fail("update needs an input of the output shape");
+  LongType sliceSize = 1;
+  for (int d = static_cast<int>(indexDepth); d < outRank; d++) sliceSize *= outputShape[d];
+  const LongType i32Max = static_cast<LongType>(std::numeric_limits<int32_t>::max());
+  if (numUpdates * sliceSize > i32Max || numUpdates * indexDepth > i32Max) {
+    fail("operands exceed i32 section addressing");
+  }
 
   auto i32Type = builder.getI32Type();
+  auto i64Type = builder.getI64Type();
   auto i32TensorType = mlir::RankedTensorType::get({blockSize}, i32Type);
+  auto splatI32 = [&](LongType value) -> mlir::Value {
+    return splatConstantI32(builder, loc, i32TensorType, static_cast<int>(value));
+  };
 
-  auto dataPtrType = mlir::cast<mlir::triton::PointerType>(dataPtr.getType());
+  auto outPtrType = mlir::cast<mlir::triton::PointerType>(outputPtr.getType());
   auto idxPtrType = mlir::cast<mlir::triton::PointerType>(indicesPtr.getType());
   auto updPtrType = mlir::cast<mlir::triton::PointerType>(updatesPtr.getType());
-  auto outPtrType = mlir::cast<mlir::triton::PointerType>(outputPtr.getType());
-  auto dataPtrTensorType = mlir::RankedTensorType::get({blockSize}, dataPtrType);
   auto outPtrTensorType = mlir::RankedTensorType::get({blockSize}, outPtrType);
   auto idxPtrTensorType = mlir::RankedTensorType::get({blockSize}, idxPtrType);
   auto updPtrTensorType = mlir::RankedTensorType::get({blockSize}, updPtrType);
+  auto outElemType = outPtrType.getPointeeType();
+  if (accumulate && outElemType.isInteger(1)) fail("cannot accumulate into a bool output");
+  // Low-precision float sums accumulate in f32 and round once at the store.
+  mlir::Type carryType = outElemType;
+  if (accumulate && mlir::isa<mlir::FloatType>(outElemType) && getFloatBitWidth(outElemType) < 32) {
+    carryType = builder.getF32Type();
+  }
+  auto carryTensorType = mlir::RankedTensorType::get({blockSize}, carryType);
 
   auto blockSizeConst = builder.create<mlir::arith::ConstantIntOp>(loc, blockSize, 32);
   auto offsetBase = builder.create<mlir::arith::MulIOp>(loc, pid, blockSizeConst);
   auto range = builder.create<mlir::triton::MakeRangeOp>(loc, i32TensorType, 0, blockSize);
   auto splatBase = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, offsetBase);
-  auto offsets = builder.create<mlir::arith::AddIOp>(loc, splatBase, range);
+  mlir::Value offsets = builder.create<mlir::arith::AddIOp>(loc, splatBase, range);
+  mlir::Value laneMask = builder.create<mlir::arith::CmpIOp>(
+      loc, mlir::arith::CmpIPredicate::slt, offsets, splatI32(nElements));
 
-  // Phase 1: Copy data to output (nElements = output length)
-  auto nElemConst = builder.create<mlir::arith::ConstantIntOp>(loc, nElements, 32);
-  auto splatN = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, nElemConst);
-  auto mask = builder.create<mlir::arith::CmpIOp>(
-      loc, mlir::arith::CmpIPredicate::slt, offsets, splatN);
+  // Output element = (tuple over the first K axes, position in the slice).
+  mlir::Value lead = offsets;
+  mlir::Value slicePos = splatI32(0);
+  if (sliceSize > 1) {
+    lead = builder.create<mlir::arith::DivUIOp>(loc, offsets, splatI32(sliceSize));
+    slicePos = builder.create<mlir::arith::RemUIOp>(loc, offsets, splatI32(sliceSize));
+  }
+  // Tuple coordinates are compared as i64, so no index value is truncated
+  // into range.
+  std::vector<mlir::Value> coords(indexDepth);
+  for (int d = static_cast<int>(indexDepth) - 1; d >= 0; d--) {
+    auto extent = splatI32(outputShape[d]);
+    mlir::Value coord = builder.create<mlir::arith::RemUIOp>(loc, lead, extent);
+    coords[d] = castTo(builder, loc, coord, i64Type);
+    if (d > 0) lead = builder.create<mlir::arith::DivUIOp>(loc, lead, extent);
+  }
 
-  auto splatDataPtr = builder.create<mlir::triton::SplatOp>(loc, dataPtrTensorType, dataPtr);
-  auto dataPtrs = builder.create<mlir::triton::AddPtrOp>(loc, dataPtrTensorType, splatDataPtr, offsets);
-  auto dataLoaded = builder.create<mlir::triton::LoadOp>(loc,
-      dataPtrs.getResult(), mask.getResult(), mlir::Value(),
-      mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
+  mlir::Value init;
+  if (accumulate) {
+    auto zero = builder.create<mlir::arith::ConstantOp>(loc, carryType, builder.getZeroAttr(carryType));
+    init = builder.create<mlir::triton::SplatOp>(loc, carryTensorType, zero);
+  } else {
+    auto dataPtrType = mlir::cast<mlir::triton::PointerType>(dataPtr.getType());
+    auto dataPtrTensorType = mlir::RankedTensorType::get({blockSize}, dataPtrType);
+    auto dataAddr = emitOperandOffset(builder, loc, offsets, dataShape, dataStrides);
+    auto dataPtrs = builder.create<mlir::triton::AddPtrOp>(loc, dataPtrTensorType,
+        builder.create<mlir::triton::SplatOp>(loc, dataPtrTensorType, dataPtr), dataAddr);
+    auto dataLoaded = builder.create<mlir::triton::LoadOp>(loc, dataPtrs.getResult(), laneMask, mlir::Value(),
+        mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
+    init = castTo(builder, loc, dataLoaded, carryType);
+  }
 
-  mlir::Value dataStoreVal = castTo(builder, loc, dataLoaded, outPtrType.getPointeeType());
-  auto splatOutPtr = builder.create<mlir::triton::SplatOp>(loc, outPtrTensorType, outputPtr);
-  auto outPtrs = builder.create<mlir::triton::AddPtrOp>(loc, outPtrTensorType, splatOutPtr, offsets);
-  builder.create<mlir::triton::StoreOp>(loc, outPtrs, dataStoreVal, mask,
-                                         mlir::triton::CacheModifier::NONE,
-                                         mlir::triton::EvictionPolicy::NORMAL);
-
-  // Phase 2: Scatter updates
-  // Compute indexDepth (last dim of indices shape) and sliceSize (product of data dims after indexDepth)
-  // For simplicity, assume indexDepth=1 for now (covers most common cases).
-  // sliceSize = product of dataShape[1:]
-  LongType sliceSize = 1;
-  for (size_t d = 1; d < dataShape.size(); d++) sliceSize *= dataShape[d];
-  if (sliceSize <= 0) sliceSize = 1;
-
-  // totalUpdateElems = numUpdates * sliceSize (this is updates.lengthOf())
-  // numUpdates is unknown at compile time but we can derive it:
-  // numUpdates * sliceSize must equal updates.length, which we get from the mask.
-  // For the kernel, we iterate over update elements using the same grid as output,
-  // but with a separate mask based on the total update element count.
-  // We don't have updates.length directly, so we express the scatter in terms of
-  // the output grid: for each flat update element j, compute output position.
-
-  // The key insight: we use a SECOND pass over the SAME grid but with a different mask.
-  // totalUpdateElems = (nElements is output, but updates is typically smaller)
-  // We pass the total update elements as a separate constant.
-  // Since we don't have it at IR build time, derive from the grid:
-  // Actually we DO know it at compile time from the arrays. But the function signature
-  // only receives dataShape and nElements. We need the updates length.
-  //
-  // Alternative approach: iterate over ALL output elements, and for each element,
-  // check if it should be overwritten. This is O(nElements) per update, too expensive.
-  //
-  // Better: iterate over update elements. We know sliceSize from dataShape.
-  // We'll use the grid to cover update elements: the grid covers max(nElements, updateElems).
-  // For Phase 2, mask with updateElems limit.
-  // Since we don't have updateElems explicitly, compute it in the kernel:
-  // updateElems = (we'd need it passed in)
-  //
-  // Simplest correct approach: Phase 2 iterates over the same nElements grid,
-  // but only activates for positions that correspond to update elements.
-  // For scatter_nd with indexDepth=1:
-  //   For flat output position p: check if p's "row" (p / sliceSize) matches any index
-  //   This is O(nElements * numUpdates) - not great.
-  //
-  // Most practical: Phase 2 is a separate grid over totalUpdateElems.
-  // Since Triton requires a single grid, we use the SAME grid (nElements) and
-  // only process elements within the update range.
-  //
-  // Simple 1D-index scatter: indices are [numUpdates] (or [numUpdates,1])
-  // Each update i writes a slice of sliceSize elements starting at indices[i] * sliceSize
-  // Total update elements = numUpdates * sliceSize
-  // For flat j in [0, totalUpdateElems):
-  //   updateIdx = j / sliceSize
-  //   slicePos = j % sliceSize
-  //   outPos = indices[updateIdx] * sliceSize + slicePos
-  //   output[outPos] = updates[j]
-  //
-  // We process this using offsets (0..blockSize-1 per block), masked to totalUpdateElems.
-  // But we need totalUpdateElems at compile time... we'll use nElements as upper bound
-  // and add bounds checking.
-
-  // For correctness: Phase 2 iterates over indices directly.
-  // Load index for the current position, compute scatter target.
-  auto sliceSizeConst = builder.create<mlir::arith::ConstantIntOp>(loc, static_cast<int>(sliceSize), 32);
-  auto splatSliceSize = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, sliceSizeConst);
-
-  // updateIdx = offsets / sliceSize
-  auto updateIdx = builder.create<mlir::arith::DivSIOp>(loc, offsets, splatSliceSize);
-  // slicePos = offsets % sliceSize
-  auto slicePos = builder.create<mlir::arith::RemSIOp>(loc, offsets, splatSliceSize);
-
-  // Load index: indices[updateIdx] (treat indices as flat array of index values)
   auto splatIdxPtr = builder.create<mlir::triton::SplatOp>(loc, idxPtrTensorType, indicesPtr);
-  auto idxPtrs = builder.create<mlir::triton::AddPtrOp>(loc, idxPtrTensorType, splatIdxPtr, updateIdx);
-  auto rawIndices = builder.create<mlir::triton::LoadOp>(loc,
-      idxPtrs.getResult(), mask.getResult(), mlir::Value(),
-      mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
-  mlir::Value indices = castTo(builder, loc, rawIndices, i32Type);
-
-  // outPos = indices[updateIdx] * sliceSize + slicePos
-  auto scaledIdx = builder.create<mlir::arith::MulIOp>(loc, indices, splatSliceSize);
-  auto outPos = builder.create<mlir::arith::AddIOp>(loc, scaledIdx, slicePos);
-
-  // Bounds check: outPos must be in [0, nElements)
-  auto outPosBoundsCheck = builder.create<mlir::arith::CmpIOp>(
-      loc, mlir::arith::CmpIPredicate::slt, outPos, splatN);
-  auto outPosGe0 = builder.create<mlir::arith::CmpIOp>(
-      loc, mlir::arith::CmpIPredicate::sge, outPos,
-      builder.create<mlir::triton::SplatOp>(loc, i32TensorType,
-          builder.create<mlir::arith::ConstantIntOp>(loc, 0, 32)));
-  auto scatterMask = builder.create<mlir::arith::AndIOp>(loc,
-      builder.create<mlir::arith::AndIOp>(loc, mask, outPosBoundsCheck),
-      outPosGe0);
-
-  // Load update values: updates[offsets] (flat indexing)
   auto splatUpdPtr = builder.create<mlir::triton::SplatOp>(loc, updPtrTensorType, updatesPtr);
-  auto updPtrs = builder.create<mlir::triton::AddPtrOp>(loc, updPtrTensorType, splatUpdPtr, offsets);
-  auto updateVals = builder.create<mlir::triton::LoadOp>(loc,
-      updPtrs.getResult(), mask.getResult(), mlir::Value(),
-      mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
+  auto uStart = builder.create<mlir::arith::ConstantIntOp>(loc, 0, 32);
+  auto uEnd = builder.create<mlir::arith::ConstantIntOp>(loc, static_cast<int>(numUpdates), 32);
+  auto uStep = builder.create<mlir::arith::ConstantIntOp>(loc, 1, 32);
+  auto forOp = builder.create<mlir::scf::ForOp>(loc, uStart, uEnd, uStep, mlir::ValueRange{init});
+  builder.setInsertionPointToStart(forOp.getBody());
+  auto splatU = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, forOp.getInductionVar());
+  mlir::Value carried = forOp.getBody()->getArgument(1);
 
-  // Scatter: output[outPos] = updates[offsets]
-  mlir::Value updStoreVal = castTo(builder, loc, updateVals, outPtrType.getPointeeType());
-  auto scatterPtrs = builder.create<mlir::triton::AddPtrOp>(loc, outPtrTensorType, splatOutPtr, outPos);
-  builder.create<mlir::triton::StoreOp>(loc, scatterPtrs, updStoreVal, scatterMask,
-                                         mlir::triton::CacheModifier::NONE,
+  // Does update u's tuple name this lane's element? Every lane reads the
+  // same tuple, and a tuple outside the output matches no lane.
+  mlir::Value match = laneMask;
+  mlir::Value tupleBase = builder.create<mlir::arith::MulIOp>(loc, splatU, splatI32(indexDepth));
+  for (int k = 0; k < static_cast<int>(indexDepth); k++) {
+    mlir::Value logicalIdx = tupleBase;
+    if (k > 0) logicalIdx = builder.create<mlir::arith::AddIOp>(loc, tupleBase, splatI32(k));
+    auto idxAddr = emitOperandOffset(builder, loc, logicalIdx, indicesShape, indicesStrides);
+    auto idxPtrs = builder.create<mlir::triton::AddPtrOp>(loc, idxPtrTensorType, splatIdxPtr, idxAddr);
+    auto idxLoaded = builder.create<mlir::triton::LoadOp>(loc, idxPtrs.getResult(), laneMask, mlir::Value(),
+        mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
+    auto sameCoord = builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::eq,
+        castTo(builder, loc, idxLoaded, i64Type), coords[k]);
+    match = builder.create<mlir::arith::AndIOp>(loc, match, sameCoord);
+  }
+
+  mlir::Value updLogical = builder.create<mlir::arith::MulIOp>(loc, splatU, splatI32(sliceSize));
+  updLogical = builder.create<mlir::arith::AddIOp>(loc, updLogical, slicePos);
+  auto updAddr = emitOperandOffset(builder, loc, updLogical, updatesShape, updatesStrides);
+  auto updPtrs = builder.create<mlir::triton::AddPtrOp>(loc, updPtrTensorType, splatUpdPtr, updAddr);
+  auto updLoaded = builder.create<mlir::triton::LoadOp>(loc, updPtrs.getResult(), match, mlir::Value(),
+      mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
+  mlir::Value update = castTo(builder, loc, updLoaded, carryType);
+  if (accumulate) {
+    update = mlir::isa<mlir::FloatType>(carryType)
+        ? static_cast<mlir::Value>(builder.create<mlir::arith::AddFOp>(loc, carried, update))
+        : static_cast<mlir::Value>(builder.create<mlir::arith::AddIOp>(loc, carried, update));
+  }
+  mlir::Value next = builder.create<mlir::arith::SelectOp>(loc, match, update, carried);
+  builder.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{next});
+  builder.setInsertionPointAfter(forOp);
+
+  auto outAddr = emitOperandOffset(builder, loc, offsets, outputShape, outputStrides);
+  auto outPtrs = builder.create<mlir::triton::AddPtrOp>(loc, outPtrTensorType,
+      builder.create<mlir::triton::SplatOp>(loc, outPtrTensorType, outputPtr), outAddr);
+  builder.create<mlir::triton::StoreOp>(loc, outPtrs, castTo(builder, loc, forOp.getResult(0), outElemType),
+                                         laneMask, mlir::triton::CacheModifier::NONE,
                                          mlir::triton::EvictionPolicy::NORMAL);
 }
 
+// ─── Convolution section emitter ─────────────────────────────────────────────
+// The contract of ops/declarable/generic/nn/convo/conv2d.cpp, as
+// helpers/cuda/convolutions_conv2d.cu evaluates it:
+//   input   [bS, iC, iH, iW] (NCHW) or [bS, iH, iW, iC] (NHWC)
+//   weights [kH, kW, iC, oC] (wFormat 0), [oC, iC, kH, kW] (1), [oC, kH, kW, iC] (2)
+//   bias    oC values, optional
+//   output  [bS, oC, oH, oW] (NCHW) or [bS, oH, oW, oC] (NHWC)
+//   out[b, oc, oh, ow] = bias[oc] + sum over (ic, kh, kw) of
+//       input[b, ic, oh*sH - pH + kh*dH, ow*sW - pW + kw*dW] * weights[kh, kw, ic, oc]
+// where a position outside the image contributes zero. The caller resolves
+// SAME and causal padding into pH/pW.
+//
+// Each lane owns one output element, in the output's own row-major order, so
+// a reload of the output lines up with the lane that stored it. Every operand
+// is addressed through its own strides.
 void TritonIRBuilder::emitConvolutionSection(mlir::OpBuilder& builder, mlir::Location loc,
                                               mlir::Value pid, int blockSize,
                                               mlir::Value inputPtr, mlir::Value filterPtr,
-                                              mlir::Value outputPtr,
+                                              mlir::Value biasPtr, mlir::Value outputPtr,
                                               const std::vector<LongType>& inputShape,
+                                              const std::vector<LongType>& inputStrides,
                                               const std::vector<LongType>& filterShape,
+                                              const std::vector<LongType>& filterStrides,
+                                              const std::vector<LongType>& biasShape,
+                                              const std::vector<LongType>& biasStrides,
                                               const std::vector<LongType>& outputShape,
+                                              const std::vector<LongType>& outputStrides,
+                                              bool nchw, int wFormat,
                                               int strideH, int strideW,
                                               int padH, int padW,
-                                              int nElements, int wFormat) {
-  DSP_DIAG(JIT, "emitConvolutionSection: inRank=%d filterRank=%d outRank=%d stride=(%d,%d) pad=(%d,%d) nElem=%d",
-           (int)inputShape.size(), (int)filterShape.size(), (int)outputShape.size(),
-           strideH, strideW, padH, padW, nElements);
-  // Direct conv2d: each output element independently computes its value by
-  // iterating over the filter spatial dimensions and input channels.
-  //
-  // Input shape: [N, IC, IH, IW] (NCHW)
-  // Filter shape: depends on wFormat:
-  //   0=[kH,kW,iC,oC], 1=[oC,iC,kH,kW], 2=[oC,kH,kW,iC]
-  // Output shape: [N, OC, OH, OW]
-  //
-  // out[n,oc,oh,ow] = sum_{ic,kh,kw} input[n,ic,oh*sH-pH+kh,ow*sW-pW+kw] * filter[oc,ic,kh,kw]
-
-  if (inputShape.size() < 4 || filterShape.size() < 4 || outputShape.size() < 4) {
-    sd_debug("TritonIRBuilder::emitConvolutionSection: shapes must be 4D, got input=%d filter=%d output=%d\n",
-              (int)inputShape.size(), (int)filterShape.size(), (int)outputShape.size());
-    return;
+                                              int dilationH, int dilationW,
+                                              int nElements) {
+  DSP_DIAG(JIT, "emitConvolutionSection: inRank=%d filterRank=%d outRank=%d nchw=%d wFormat=%d stride=(%d,%d) "
+           "pad=(%d,%d) dilation=(%d,%d) bias=%d nElem=%d",
+           (int)inputShape.size(), (int)filterShape.size(), (int)outputShape.size(), nchw ? 1 : 0, wFormat,
+           strideH, strideW, padH, padW, dilationH, dilationW, biasPtr ? 1 : 0, nElements);
+  auto fail = [](const std::string& why) {
+    std::string msg = "TritonIRBuilder: conv2d section " + why;
+    THROW_EXCEPTION(msg.c_str());
+  };
+  if (inputShape.size() != 4 || filterShape.size() != 4 || outputShape.size() != 4) {
+    fail("needs 4D input, weights and output");
   }
-
-  int N  = static_cast<int>(inputShape[0]);
-  int IC = static_cast<int>(inputShape[1]);
-  int IH = static_cast<int>(inputShape[2]);
-  int IW = static_cast<int>(inputShape[3]);
-
-  // Extract OC, KH, KW based on weight format
-  int OC, KH, KW;
-  if (wFormat == 1) {
-    // [oC, iC, kH, kW]
-    OC = static_cast<int>(filterShape[0]);
-    KH = static_cast<int>(filterShape[2]);
-    KW = static_cast<int>(filterShape[3]);
-  } else if (wFormat == 2) {
-    // [oC, kH, kW, iC]
-    OC = static_cast<int>(filterShape[0]);
-    KH = static_cast<int>(filterShape[1]);
-    KW = static_cast<int>(filterShape[2]);
-  } else {
-    // wFormat == 0: [kH, kW, iC, oC]
-    KH = static_cast<int>(filterShape[0]);
-    KW = static_cast<int>(filterShape[1]);
-    OC = static_cast<int>(filterShape[3]);
+  if (wFormat < 0 || wFormat > 2) fail("has unknown weights format " + std::to_string(wFormat));
+  // Weight axes holding (kh, kw, ic, oc), per wFormat.
+  static const int kWeightAxes[3][4] = {{0, 1, 2, 3}, {2, 3, 1, 0}, {1, 2, 3, 0}};
+  const int* weightAxes = kWeightAxes[wFormat];
+  const int cAxis = nchw ? 1 : 3;
+  const int hAxis = nchw ? 2 : 1;
+  const int wAxis = nchw ? 3 : 2;
+  const LongType kernelH = filterShape[weightAxes[0]];
+  const LongType kernelW = filterShape[weightAxes[1]];
+  const LongType inChannels = inputShape[cAxis];
+  const LongType outChannels = filterShape[weightAxes[3]];
+  if (filterShape[weightAxes[2]] != inChannels) fail("weights do not match the input channels");
+  if (outputShape[0] != inputShape[0] || outputShape[cAxis] != outChannels) {
+    fail("output does not match the batch and the output channels");
   }
-
-  int OH = static_cast<int>(outputShape[2]);
-  int OW = static_cast<int>(outputShape[3]);
+  if (shapeElements(outputShape) != nElements) fail("output length does not match the section length");
+  if (biasPtr && shapeElements(biasShape) != outChannels) fail("bias does not hold one value per output channel");
+  auto inAddress = operandAddressStrides(inputShape, inputStrides);
+  auto filterAddress = operandAddressStrides(filterShape, filterStrides);
 
   auto i32Type = builder.getI32Type();
-  auto f32Type = builder.getF32Type();
   auto i32TensorType = mlir::RankedTensorType::get({blockSize}, i32Type);
-  auto f32TensorType = mlir::RankedTensorType::get({blockSize}, f32Type);
+  auto splatI32 = [&](LongType value) -> mlir::Value {
+    return splatConstantI32(builder, loc, i32TensorType, static_cast<int>(value));
+  };
+  auto constI32 = [&](LongType value) -> mlir::Value {
+    return builder.create<mlir::arith::ConstantIntOp>(loc, static_cast<int>(value), 32);
+  };
 
-  // Derive pointer types from actual arguments (NOT hardcoded f32)
   auto inPtrType = mlir::cast<mlir::triton::PointerType>(inputPtr.getType());
   auto filtPtrType = mlir::cast<mlir::triton::PointerType>(filterPtr.getType());
   auto outPtrType = mlir::cast<mlir::triton::PointerType>(outputPtr.getType());
   auto inPtrTensorType = mlir::RankedTensorType::get({blockSize}, inPtrType);
   auto filtPtrTensorType = mlir::RankedTensorType::get({blockSize}, filtPtrType);
   auto outPtrTensorType = mlir::RankedTensorType::get({blockSize}, outPtrType);
+  auto inElemType = inPtrType.getPointeeType();
+  auto inElemTensorType = mlir::RankedTensorType::get({blockSize}, inElemType);
+  bool wideSum = inElemType.isF64() || filtPtrType.getPointeeType().isF64() || outPtrType.getPointeeType().isF64();
+  if (biasPtr) {
+    wideSum = wideSum || mlir::cast<mlir::triton::PointerType>(biasPtr.getType()).getPointeeType().isF64();
+  }
+  mlir::Type accType = wideSum ? static_cast<mlir::Type>(builder.getF64Type())
+                               : static_cast<mlir::Type>(builder.getF32Type());
+  auto accTensorType = mlir::RankedTensorType::get({blockSize}, accType);
 
-  // Standard 1D offsets
   auto blockSizeConst = builder.create<mlir::arith::ConstantIntOp>(loc, blockSize, 32);
   auto offsetBase = builder.create<mlir::arith::MulIOp>(loc, pid, blockSizeConst);
   auto range = builder.create<mlir::triton::MakeRangeOp>(loc, i32TensorType, 0, blockSize);
   auto splatBase = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, offsetBase);
-  auto offsets = builder.create<mlir::arith::AddIOp>(loc, splatBase, range);
+  mlir::Value offsets = builder.create<mlir::arith::AddIOp>(loc, splatBase, range);
+  mlir::Value laneMask = builder.create<mlir::arith::CmpIOp>(
+      loc, mlir::arith::CmpIPredicate::slt, offsets, splatI32(nElements));
 
-  auto nElemConst = builder.create<mlir::arith::ConstantIntOp>(loc, nElements, 32);
-  auto splatN = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, nElemConst);
-  auto mask = builder.create<mlir::arith::CmpIOp>(
-      loc, mlir::arith::CmpIPredicate::slt, offsets, splatN);
+  // Output coordinates of each lane. They wrap, so masked-off lanes address
+  // inside every operand.
+  std::vector<mlir::Value> outCoord(4);
+  mlir::Value rest = offsets;
+  for (int d = 3; d >= 0; d--) {
+    auto extent = splatI32(outputShape[d]);
+    outCoord[d] = builder.create<mlir::arith::RemUIOp>(loc, rest, extent);
+    if (d > 0) rest = builder.create<mlir::arith::DivUIOp>(loc, rest, extent);
+  }
+  mlir::Value oc = outCoord[cAxis];
+  mlir::Value hBase = builder.create<mlir::arith::SubIOp>(loc,
+      builder.create<mlir::arith::MulIOp>(loc, outCoord[hAxis], splatI32(strideH)), splatI32(padH));
+  mlir::Value wBase = builder.create<mlir::arith::SubIOp>(loc,
+      builder.create<mlir::arith::MulIOp>(loc, outCoord[wAxis], splatI32(strideW)), splatI32(padW));
+  mlir::Value inBatchBase = builder.create<mlir::arith::MulIOp>(loc, outCoord[0], splatI32(inAddress[0]));
+  mlir::Value filterOcBase = builder.create<mlir::arith::MulIOp>(loc, oc, splatI32(filterAddress[weightAxes[3]]));
 
-  // Unravel linear index to (n, oc, oh, ow).
-  // C-order NCHW [N, OC, OH, OW] has OW as the fastest-varying dimension (stride 1),
-  // then OH (stride OW), then OC (stride OH*OW), then N (stride OC*OH*OW).
-  //   ow = offsets % OW          (fastest / innermost)
-  //   oh = (offsets / OW) % OH
-  //   oc = (offsets / (OW * OH)) % OC
-  //   n  = offsets / (OW * OH * OC)
-  auto owConst = builder.create<mlir::arith::ConstantIntOp>(loc, OW, 32);
-  auto ohConst = builder.create<mlir::arith::ConstantIntOp>(loc, OH, 32);
-  auto ocConst = builder.create<mlir::arith::ConstantIntOp>(loc, OC, 32);
-  auto owSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, owConst);
-  auto ohSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, ohConst);
-  auto ocSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, ocConst);
+  auto zeroI32 = splatI32(0);
+  auto imageH = splatI32(inputShape[hAxis]);
+  auto imageW = splatI32(inputShape[wAxis]);
+  auto inZero = builder.create<mlir::triton::SplatOp>(loc, inElemTensorType,
+      builder.create<mlir::arith::ConstantOp>(loc, inElemType, builder.getZeroAttr(inElemType)));
+  auto splatInPtr = builder.create<mlir::triton::SplatOp>(loc, inPtrTensorType, inputPtr);
+  auto splatFilterPtr = builder.create<mlir::triton::SplatOp>(loc, filtPtrTensorType, filterPtr);
+  auto accInit = builder.create<mlir::triton::SplatOp>(loc, accTensorType,
+      builder.create<mlir::arith::ConstantOp>(loc, accType, builder.getZeroAttr(accType)));
 
-  // ND4J conv2d output uses Fortran-derived strides where OH is the
-  // fastest-varying spatial dimension. Decompose accordingly.
-  auto oh_idx = builder.create<mlir::arith::RemSIOp>(loc, offsets, ohSplat);
-  auto tmp1 = builder.create<mlir::arith::DivSIOp>(loc, offsets, ohSplat);
-  auto ow_idx = builder.create<mlir::arith::RemSIOp>(loc, tmp1.getResult(), owSplat);
-  auto tmp2 = builder.create<mlir::arith::DivSIOp>(loc, tmp1.getResult(), owSplat);
-  auto oc_idx = builder.create<mlir::arith::RemSIOp>(loc, tmp2.getResult(), ocSplat);
-  auto n_idx = builder.create<mlir::arith::DivSIOp>(loc, tmp2.getResult(), ocSplat);
+  // Sum over ic, then kh, then kw.
+  auto loopStart = constI32(0);
+  auto loopStep = constI32(1);
+  auto icLoop = builder.create<mlir::scf::ForOp>(loc, loopStart, constI32(inChannels), loopStep,
+                                                 mlir::ValueRange{accInit});
+  builder.setInsertionPointToStart(icLoop.getBody());
+  mlir::Value ic = icLoop.getInductionVar();
+  mlir::Value inChannelBase = builder.create<mlir::arith::AddIOp>(loc, inBatchBase,
+      builder.create<mlir::triton::SplatOp>(loc, i32TensorType,
+          builder.create<mlir::arith::MulIOp>(loc, ic, constI32(inAddress[cAxis]))));
+  mlir::Value filterChannelBase = builder.create<mlir::arith::AddIOp>(loc, filterOcBase,
+      builder.create<mlir::triton::SplatOp>(loc, i32TensorType,
+          builder.create<mlir::arith::MulIOp>(loc, ic, constI32(filterAddress[weightAxes[2]]))));
 
-  // Compute base positions in input space
-  // oh_base = oh_idx * strideH - padH
-  // ow_base = ow_idx * strideW - padW
-  auto sHConst = builder.create<mlir::arith::ConstantIntOp>(loc, strideH, 32);
-  auto sWConst = builder.create<mlir::arith::ConstantIntOp>(loc, strideW, 32);
-  auto pHConst = builder.create<mlir::arith::ConstantIntOp>(loc, padH, 32);
-  auto pWConst = builder.create<mlir::arith::ConstantIntOp>(loc, padW, 32);
-  auto sHSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, sHConst);
-  auto sWSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, sWConst);
-  auto pHSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, pHConst);
-  auto pWSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, pWConst);
+  auto khLoop = builder.create<mlir::scf::ForOp>(loc, loopStart, constI32(kernelH), loopStep,
+                                                 mlir::ValueRange{icLoop.getBody()->getArgument(1)});
+  builder.setInsertionPointToStart(khLoop.getBody());
+  mlir::Value kh = khLoop.getInductionVar();
+  mlir::Value hIn = builder.create<mlir::arith::AddIOp>(loc, hBase,
+      builder.create<mlir::triton::SplatOp>(loc, i32TensorType,
+          builder.create<mlir::arith::MulIOp>(loc, kh, constI32(dilationH))));
+  mlir::Value rowInside = builder.create<mlir::arith::AndIOp>(loc,
+      builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::sge, hIn, zeroI32),
+      builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::slt, hIn, imageH));
+  mlir::Value inRowBase = builder.create<mlir::arith::AddIOp>(loc, inChannelBase,
+      builder.create<mlir::arith::MulIOp>(loc, hIn, splatI32(inAddress[hAxis])));
+  mlir::Value filterRowBase = builder.create<mlir::arith::AddIOp>(loc, filterChannelBase,
+      builder.create<mlir::triton::SplatOp>(loc, i32TensorType,
+          builder.create<mlir::arith::MulIOp>(loc, kh, constI32(filterAddress[weightAxes[0]]))));
 
-  auto oh_base = builder.create<mlir::arith::SubIOp>(loc,
-      builder.create<mlir::arith::MulIOp>(loc, oh_idx, sHSplat), pHSplat);
-  auto ow_base = builder.create<mlir::arith::SubIOp>(loc,
-      builder.create<mlir::arith::MulIOp>(loc, ow_idx, sWSplat), pWSplat);
+  auto kwLoop = builder.create<mlir::scf::ForOp>(loc, loopStart, constI32(kernelW), loopStep,
+                                                 mlir::ValueRange{khLoop.getBody()->getArgument(1)});
+  builder.setInsertionPointToStart(kwLoop.getBody());
+  mlir::Value kw = kwLoop.getInductionVar();
+  mlir::Value carried = kwLoop.getBody()->getArgument(1);
+  mlir::Value wIn = builder.create<mlir::arith::AddIOp>(loc, wBase,
+      builder.create<mlir::triton::SplatOp>(loc, i32TensorType,
+          builder.create<mlir::arith::MulIOp>(loc, kw, constI32(dilationW))));
+  mlir::Value inside = builder.create<mlir::arith::AndIOp>(loc, rowInside,
+      builder.create<mlir::arith::AndIOp>(loc,
+          builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::sge, wIn, zeroI32),
+          builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::slt, wIn, imageW)));
+  mlir::Value inMask = builder.create<mlir::arith::AndIOp>(loc, inside, laneMask);
+  mlir::Value inOffset = builder.create<mlir::arith::AddIOp>(loc, inRowBase,
+      builder.create<mlir::arith::MulIOp>(loc, wIn, splatI32(inAddress[wAxis])));
+  auto inPtrs = builder.create<mlir::triton::AddPtrOp>(loc, inPtrTensorType, splatInPtr, inOffset);
+  auto inLoaded = builder.create<mlir::triton::LoadOp>(loc, inPtrs.getResult(), inMask, inZero.getResult(),
+      mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
+  mlir::Value filterOffset = builder.create<mlir::arith::AddIOp>(loc, filterRowBase,
+      builder.create<mlir::triton::SplatOp>(loc, i32TensorType,
+          builder.create<mlir::arith::MulIOp>(loc, kw, constI32(filterAddress[weightAxes[1]]))));
+  auto filterPtrs = builder.create<mlir::triton::AddPtrOp>(loc, filtPtrTensorType, splatFilterPtr, filterOffset);
+  auto filterLoaded = builder.create<mlir::triton::LoadOp>(loc, filterPtrs.getResult(), laneMask, mlir::Value(),
+      mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
+  mlir::Value product = builder.create<mlir::arith::MulFOp>(loc,
+      castTo(builder, loc, inLoaded, accType), castTo(builder, loc, filterLoaded, accType));
+  mlir::Value summed = builder.create<mlir::arith::AddFOp>(loc, carried, product);
+  builder.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{summed});
 
-  // Initialize accumulator to 0.0
-  mlir::Value acc = splatConstantF32(builder, loc, f32TensorType, 0.0f);
+  builder.setInsertionPointAfter(kwLoop);
+  builder.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{kwLoop.getResult(0)});
+  builder.setInsertionPointAfter(khLoop);
+  builder.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{khLoop.getResult(0)});
+  builder.setInsertionPointAfter(icLoop);
+  mlir::Value result = icLoop.getResult(0);
 
-  // Fully unrolled convolution loop: eliminates scf::ForOp entirely to avoid
-  // Triton compiler pass pipeline bugs that corrupt accumulator element ordering.
-  // Each iteration is emitted as independent SSA operations.
-  int totalIters = IC * KH * KW;
-
-  auto zero = builder.create<mlir::arith::ConstantIntOp>(loc, 0, 32);
-  auto ihConst = builder.create<mlir::arith::ConstantIntOp>(loc, IH, 32);
-  auto iwConst = builder.create<mlir::arith::ConstantIntOp>(loc, IW, 32);
-  auto ihSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, ihConst);
-  auto iwSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, iwConst);
-  auto zeroSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, zero);
-  auto icIhIw = builder.create<mlir::arith::ConstantIntOp>(loc, IC * IH * IW, 32);
-  auto ihIw = builder.create<mlir::arith::ConstantIntOp>(loc, IH * IW, 32);
-  auto icIhIwSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, icIhIw);
-  auto ihIwSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, ihIw);
-
-  for (int iter = 0; iter < totalIters; iter++) {
-    int ic_i = iter / (KH * KW);
-    int kh_i = (iter / KW) % KH;
-    int kw_i = iter % KW;
-
-    auto kh_val = builder.create<mlir::arith::ConstantIntOp>(loc, kh_i, 32);
-    auto kw_val = builder.create<mlir::arith::ConstantIntOp>(loc, kw_i, 32);
-    auto khSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, kh_val);
-    auto kwSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, kw_val);
-
-    // Compute input position: h_in = oh_base + kh, w_in = ow_base + kw
-    auto h_in = builder.create<mlir::arith::AddIOp>(loc, oh_base, khSplat);
-    auto w_in = builder.create<mlir::arith::AddIOp>(loc, ow_base, kwSplat);
-
-    // Bounds check: 0 <= h_in < IH && 0 <= w_in < IW
-    auto h_ge_0 = builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::sge, h_in, zeroSplat);
-    auto h_lt_IH = builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::slt, h_in, ihSplat);
-    auto w_ge_0 = builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::sge, w_in, zeroSplat);
-    auto w_lt_IW = builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::slt, w_in, iwSplat);
-    auto h_valid = builder.create<mlir::arith::AndIOp>(loc, h_ge_0, h_lt_IH);
-    auto w_valid = builder.create<mlir::arith::AndIOp>(loc, w_ge_0, w_lt_IW);
-    auto in_bounds = builder.create<mlir::arith::AndIOp>(loc, h_valid, w_valid);
-
-    // Input offset: n * IC*IH*IW + ic * IH*IW + h_in * IW + w_in
-    auto ic_val = builder.create<mlir::arith::ConstantIntOp>(loc, ic_i, 32);
-    auto icSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, ic_val);
-
-    auto inOffset = builder.create<mlir::arith::AddIOp>(loc,
-        builder.create<mlir::arith::AddIOp>(loc,
-            builder.create<mlir::arith::MulIOp>(loc, n_idx, icIhIwSplat),
-            builder.create<mlir::arith::MulIOp>(loc, icSplat, ihIwSplat)),
-        builder.create<mlir::arith::AddIOp>(loc,
-            builder.create<mlir::arith::MulIOp>(loc, h_in, iwSplat),
-            w_in));
-
-    // Load input value (masked by bounds check AND element mask)
-    // Out-of-bounds positions must contribute 0.0 for correct zero-padding semantics
-    auto combinedMask = builder.create<mlir::arith::AndIOp>(loc, in_bounds, mask);
-    auto splatInPtr = builder.create<mlir::triton::SplatOp>(loc, inPtrTensorType, inputPtr);
-    auto inPtrs = builder.create<mlir::triton::AddPtrOp>(loc, inPtrTensorType, splatInPtr, inOffset);
-    auto inElemType = inPtrType.getPointeeType();
-    auto inElemTensorType = mlir::RankedTensorType::get({blockSize}, inElemType);
-    auto zeroPadScalar = builder.create<mlir::arith::ConstantOp>(loc, inElemType,
-        builder.getZeroAttr(inElemType));
-    auto zeroPadSplat = builder.create<mlir::triton::SplatOp>(loc, inElemTensorType, zeroPadScalar);
-    auto inLoaded = builder.create<mlir::triton::LoadOp>(loc,
-        inPtrs.getResult(), combinedMask.getResult(), zeroPadSplat.getResult(),
+  if (biasPtr) {
+    auto biasPtrType = mlir::cast<mlir::triton::PointerType>(biasPtr.getType());
+    auto biasPtrTensorType = mlir::RankedTensorType::get({blockSize}, biasPtrType);
+    auto biasOffset = emitOperandOffset(builder, loc, oc, biasShape, biasStrides);
+    auto biasPtrs = builder.create<mlir::triton::AddPtrOp>(loc, biasPtrTensorType,
+        builder.create<mlir::triton::SplatOp>(loc, biasPtrTensorType, biasPtr), biasOffset);
+    auto biasLoaded = builder.create<mlir::triton::LoadOp>(loc, biasPtrs.getResult(), laneMask, mlir::Value(),
         mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
-    auto inVal = castTo(builder, loc, inLoaded, f32Type);
-
-    // Filter offset depends on weight format:
-    // wFormat 0: [kH,kW,iC,oC] → kh*kW*iC*oC + kw*iC*oC + ic*oC + oc
-    // wFormat 1: [oC,iC,kH,kW] → oc*iC*kH*kW + ic*kH*kW + kh*kW + kw
-    // wFormat 2: [oC,kH,kW,iC] → oc*kH*kW*iC + kh*kW*iC + kw*iC + ic
-    mlir::Value filterOffset;
-    if (wFormat == 0) {
-      // [kH, kW, iC, oC]
-      int fOff = kh_i * KW * IC * OC + kw_i * IC * OC + ic_i * OC;
-      auto fOffConst = builder.create<mlir::arith::ConstantIntOp>(loc, fOff, 32);
-      auto fOffSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, fOffConst);
-      filterOffset = builder.create<mlir::arith::AddIOp>(loc, fOffSplat, oc_idx);
-    } else if (wFormat == 2) {
-      // [oC, kH, kW, iC]
-      int fOff = kh_i * KW * IC + kw_i * IC + ic_i;
-      auto fOffConst = builder.create<mlir::arith::ConstantIntOp>(loc, fOff, 32);
-      auto fOffSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, fOffConst);
-      // oc_idx * KH * KW * IC + fOff
-      auto khKwIc = builder.create<mlir::arith::ConstantIntOp>(loc, KH * KW * IC, 32);
-      auto khKwIcSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, khKwIc);
-      filterOffset = builder.create<mlir::arith::AddIOp>(loc,
-          builder.create<mlir::arith::MulIOp>(loc, oc_idx, khKwIcSplat), fOffSplat);
-    } else {
-      // wFormat 1: [oC, iC, kH, kW]
-      // oc * IC*KH*KW + (ic*KH*KW + kh*KW + kw) — ic/kh/kw are compile-time constants
-      int fOff = ic_i * KH * KW + kh_i * KW + kw_i;
-      auto fOffConst = builder.create<mlir::arith::ConstantIntOp>(loc, fOff, 32);
-      auto fOffSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, fOffConst);
-      auto icKhKw = builder.create<mlir::arith::ConstantIntOp>(loc, IC * KH * KW, 32);
-      auto icKhKwSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, icKhKw);
-      filterOffset = builder.create<mlir::arith::AddIOp>(loc,
-          builder.create<mlir::arith::MulIOp>(loc, oc_idx, icKhKwSplat), fOffSplat);
-    }
-
-    // Load filter value (masked by element mask only, filter is always in bounds)
-    auto splatFilterPtr = builder.create<mlir::triton::SplatOp>(loc, filtPtrTensorType, filterPtr);
-    auto filterPtrs = builder.create<mlir::triton::AddPtrOp>(loc, filtPtrTensorType, splatFilterPtr, filterOffset);
-    auto filterLoaded = builder.create<mlir::triton::LoadOp>(loc,
-        filterPtrs.getResult(), mask.getResult(), mlir::Value(),
-        mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
-    auto filterVal = castTo(builder, loc, filterLoaded, f32Type);
-
-    // Accumulate: acc += input * filter (zero out-of-bounds input)
-    auto prod = builder.create<mlir::arith::MulFOp>(loc, inVal, filterVal);
-    acc = builder.create<mlir::arith::AddFOp>(loc, acc, prod);
+    result = builder.create<mlir::arith::AddFOp>(loc, result, castTo(builder, loc, biasLoaded, accType));
   }
 
-  auto finalAcc = acc;
-
-  mlir::Value outStoreVal = castTo(builder, loc, finalAcc, outPtrType.getPointeeType());
-  auto splatOutPtr = builder.create<mlir::triton::SplatOp>(loc, outPtrTensorType, outputPtr);
-  auto outPtrs = builder.create<mlir::triton::AddPtrOp>(loc, outPtrTensorType, splatOutPtr, offsets);
-  builder.create<mlir::triton::StoreOp>(loc, outPtrs, outStoreVal, mask,
-                                         mlir::triton::CacheModifier::NONE,
+  auto outOffset = emitOperandOffset(builder, loc, offsets, outputShape, outputStrides);
+  auto outPtrs = builder.create<mlir::triton::AddPtrOp>(loc, outPtrTensorType,
+      builder.create<mlir::triton::SplatOp>(loc, outPtrTensorType, outputPtr), outOffset);
+  builder.create<mlir::triton::StoreOp>(loc, outPtrs, castTo(builder, loc, result, outPtrType.getPointeeType()),
+                                         laneMask, mlir::triton::CacheModifier::NONE,
                                          mlir::triton::EvictionPolicy::NORMAL);
-
-  sd_debug("TritonIRBuilder::emitConvolutionSection: conv2d N=%d IC=%d IH=%d IW=%d OC=%d KH=%d KW=%d "
-            "OH=%d OW=%d sH=%d sW=%d pH=%d pW=%d\n",
-            N, IC, IH, IW, OC, KH, KW, OH, OW, strideH, strideW, padH, padW);
 }
 
-// ─── im2col emission ─────────────────────────────────────────────────────────
-// Rearranges image patches into columns for convolution.
-// Input: [bS, iC, iH, iW] (4D)  →  Output: [bS, iC, kH, kW, oH, oW] (6D)
-//
-// For each output element at (b, c, kRow, kCol, colH, colW):
-//   imRow = (-pH + kRow * dH) + colH * sH
-//   imCol = (-pW + kCol * dW) + colW * sW
-//   out = (in_bounds) ? input[b, c, imRow, imCol] : 0
-
+// ─── im2col section emitter ──────────────────────────────────────────────────
+// The contract of ops/declarable/generic/nn/convo/im2col.cpp, as
+// helpers/cuda/im2col.cu evaluates it:
+//   image   [bS, iC, iH, iW]
+//   columns [bS, iC, kH, kW, oH, oW]
+//   columns[b, c, kr, kc, oh, ow] = image[b, c, kr*dH + oh*sH - pH, kc*dW + ow*sW - pW]
+// with the pad value (T_ARG(0), default 0) wherever that position is outside
+// the image. The kernel extents are the columns' own dimensions 2 and 3.
 void TritonIRBuilder::emitIm2colSection(mlir::OpBuilder& builder, mlir::Location loc,
                                          mlir::Value pid, int blockSize,
                                          mlir::Value inputPtr, mlir::Value outputPtr,
                                          const std::vector<LongType>& inputShape,
+                                         const std::vector<LongType>& inputStrides,
                                          const std::vector<LongType>& outputShape,
-                                         int kH, int kW,
+                                         const std::vector<LongType>& outputStrides,
                                          int sH, int sW,
                                          int pH, int pW,
                                          int dH, int dW,
+                                         double padValue,
                                          int nElements) {
-  // Input: [bS, iC, iH, iW], Output: [bS, iC, kH, kW, oH, oW]
-  if (inputShape.size() < 4 || outputShape.size() < 6) {
-    sd_debug("TritonIRBuilder::emitIm2colSection: input must be 4D (got %d) and output must be 6D (got %d)\n",
-              (int)inputShape.size(), (int)outputShape.size());
-    return;
+  auto fail = [](const std::string& why) {
+    std::string msg = "TritonIRBuilder: im2col section " + why;
+    THROW_EXCEPTION(msg.c_str());
+  };
+  if (inputShape.size() != 4 || outputShape.size() != 6) fail("needs a 4D image and 6D columns");
+  if (outputShape[0] != inputShape[0] || outputShape[1] != inputShape[1]) {
+    fail("columns do not match the image batch and channels");
   }
-
-  int bS = static_cast<int>(inputShape[0]);
-  int iC = static_cast<int>(inputShape[1]);
-  int iH = static_cast<int>(inputShape[2]);
-  int iW = static_cast<int>(inputShape[3]);
-  int oH = static_cast<int>(outputShape[4]);
-  int oW = static_cast<int>(outputShape[5]);
+  if (shapeElements(outputShape) != nElements) fail("output length does not match the section length");
+  auto inAddress = operandAddressStrides(inputShape, inputStrides);
 
   auto i32Type = builder.getI32Type();
   auto i32TensorType = mlir::RankedTensorType::get({blockSize}, i32Type);
-  // Derive pointer types from actual MLIR args (NOT hardcoded f32)
+  auto splatI32 = [&](LongType value) -> mlir::Value {
+    return splatConstantI32(builder, loc, i32TensorType, static_cast<int>(value));
+  };
   auto inPtrType = mlir::cast<mlir::triton::PointerType>(inputPtr.getType());
   auto outPtrType = mlir::cast<mlir::triton::PointerType>(outputPtr.getType());
   auto inPtrTensorType = mlir::RankedTensorType::get({blockSize}, inPtrType);
   auto outPtrTensorType = mlir::RankedTensorType::get({blockSize}, outPtrType);
+  auto inElemType = inPtrType.getPointeeType();
+  auto inElemTensorType = mlir::RankedTensorType::get({blockSize}, inElemType);
 
-  // 1D offsets into output (6D linearized)
+  mlir::TypedAttr padAttr;
+  if (mlir::isa<mlir::FloatType>(inElemType)) {
+    padAttr = builder.getFloatAttr(inElemType, padValue);
+  } else if (padValue == 0.0) {
+    padAttr = mlir::cast<mlir::TypedAttr>(builder.getZeroAttr(inElemType));
+  } else {
+    fail("has a nonzero pad value for a non-float image");
+  }
+  auto padSplat = builder.create<mlir::triton::SplatOp>(loc, inElemTensorType,
+      builder.create<mlir::arith::ConstantOp>(loc, inElemType, padAttr));
+
   auto blockSizeConst = builder.create<mlir::arith::ConstantIntOp>(loc, blockSize, 32);
   auto offsetBase = builder.create<mlir::arith::MulIOp>(loc, pid, blockSizeConst);
   auto range = builder.create<mlir::triton::MakeRangeOp>(loc, i32TensorType, 0, blockSize);
   auto splatBase = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, offsetBase);
-  auto offsets = builder.create<mlir::arith::AddIOp>(loc, splatBase, range);
+  mlir::Value offsets = builder.create<mlir::arith::AddIOp>(loc, splatBase, range);
+  mlir::Value laneMask = builder.create<mlir::arith::CmpIOp>(
+      loc, mlir::arith::CmpIPredicate::slt, offsets, splatI32(nElements));
 
-  auto nElemConst = builder.create<mlir::arith::ConstantIntOp>(loc, nElements, 32);
-  auto splatN = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, nElemConst);
-  auto mask = builder.create<mlir::arith::CmpIOp>(
-      loc, mlir::arith::CmpIPredicate::slt, offsets, splatN);
-
-  // Unravel linear index to 6D: (b, c, kRow, kCol, colH, colW)
-  // Layout: [bS, iC, kH, kW, oH, oW] in row-major
-  // colW = offset % oW
-  // colH = (offset / oW) % oH
-  // kCol = (offset / (oW * oH)) % kW
-  // kRow = (offset / (oW * oH * kW)) % kH
-  // c    = (offset / (oW * oH * kW * kH)) % iC
-  // b    = offset / (oW * oH * kW * kH * iC)
-  auto oWConst = builder.create<mlir::arith::ConstantIntOp>(loc, oW, 32);
-  auto oHConst = builder.create<mlir::arith::ConstantIntOp>(loc, oH, 32);
-  auto kWConst = builder.create<mlir::arith::ConstantIntOp>(loc, kW, 32);
-  auto kHConst = builder.create<mlir::arith::ConstantIntOp>(loc, kH, 32);
-  auto iCConst = builder.create<mlir::arith::ConstantIntOp>(loc, iC, 32);
-  auto oWSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, oWConst);
-  auto oHSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, oHConst);
-  auto kWSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, kWConst);
-  auto kHSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, kHConst);
-  auto iCSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, iCConst);
-
-  auto colW_idx = builder.create<mlir::arith::RemSIOp>(loc, offsets, oWSplat);
-  auto t1 = builder.create<mlir::arith::DivSIOp>(loc, offsets, oWSplat);
-  auto colH_idx = builder.create<mlir::arith::RemSIOp>(loc, t1.getResult(), oHSplat);
-  auto t2 = builder.create<mlir::arith::DivSIOp>(loc, t1.getResult(), oHSplat);
-  auto kCol_idx = builder.create<mlir::arith::RemSIOp>(loc, t2.getResult(), kWSplat);
-  auto t3 = builder.create<mlir::arith::DivSIOp>(loc, t2.getResult(), kWSplat);
-  auto kRow_idx = builder.create<mlir::arith::RemSIOp>(loc, t3.getResult(), kHSplat);
-  auto t4 = builder.create<mlir::arith::DivSIOp>(loc, t3.getResult(), kHSplat);
-  auto c_idx = builder.create<mlir::arith::RemSIOp>(loc, t4.getResult(), iCSplat);
-  auto b_idx = builder.create<mlir::arith::DivSIOp>(loc, t4.getResult(), iCSplat);
-
-  // Compute input coordinates:
-  // imRow = (-pH + kRow * dH) + colH * sH
-  // imCol = (-pW + kCol * dW) + colW * sW
-  auto dHConst = builder.create<mlir::arith::ConstantIntOp>(loc, dH, 32);
-  auto dWConst = builder.create<mlir::arith::ConstantIntOp>(loc, dW, 32);
-  auto sHConst = builder.create<mlir::arith::ConstantIntOp>(loc, sH, 32);
-  auto sWConst = builder.create<mlir::arith::ConstantIntOp>(loc, sW, 32);
-  auto pHConst = builder.create<mlir::arith::ConstantIntOp>(loc, pH, 32);
-  auto pWConst = builder.create<mlir::arith::ConstantIntOp>(loc, pW, 32);
-  auto dHSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, dHConst);
-  auto dWSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, dWConst);
-  auto sHSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, sHConst);
-  auto sWSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, sWConst);
-  auto pHSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, pHConst);
-  auto pWSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, pWConst);
-
-  // kRow * dH
-  auto kRowDH = builder.create<mlir::arith::MulIOp>(loc, kRow_idx, dHSplat);
-  // colH * sH
-  auto colHSH = builder.create<mlir::arith::MulIOp>(loc, colH_idx, sHSplat);
-  // imRow = kRow * dH + colH * sH - pH
-  auto imRow = builder.create<mlir::arith::SubIOp>(loc,
-      builder.create<mlir::arith::AddIOp>(loc, kRowDH, colHSH), pHSplat);
-
-  // kCol * dW
-  auto kColDW = builder.create<mlir::arith::MulIOp>(loc, kCol_idx, dWSplat);
-  // colW * sW
-  auto colWSW = builder.create<mlir::arith::MulIOp>(loc, colW_idx, sWSplat);
-  // imCol = kCol * dW + colW * sW - pW
-  auto imCol = builder.create<mlir::arith::SubIOp>(loc,
-      builder.create<mlir::arith::AddIOp>(loc, kColDW, colWSW), pWSplat);
-
-  // Bounds check: 0 <= imRow < iH && 0 <= imCol < iW
-  auto zero = builder.create<mlir::arith::ConstantIntOp>(loc, 0, 32);
-  auto iHConst = builder.create<mlir::arith::ConstantIntOp>(loc, iH, 32);
-  auto iWConst = builder.create<mlir::arith::ConstantIntOp>(loc, iW, 32);
-  auto zeroSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, zero);
-  auto iHSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, iHConst);
-  auto iWSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, iWConst);
-
-  auto h_ge_0 = builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::sge, imRow, zeroSplat);
-  auto h_lt_iH = builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::slt, imRow, iHSplat);
-  auto w_ge_0 = builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::sge, imCol, zeroSplat);
-  auto w_lt_iW = builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::slt, imCol, iWSplat);
-  auto h_valid = builder.create<mlir::arith::AndIOp>(loc, h_ge_0, h_lt_iH);
-  auto w_valid = builder.create<mlir::arith::AndIOp>(loc, w_ge_0, w_lt_iW);
-  auto inBounds = builder.create<mlir::arith::AndIOp>(loc, h_valid, w_valid);
-
-  // Combined mask: element in range AND in bounds
-  auto combinedMask = builder.create<mlir::arith::AndIOp>(loc, inBounds, mask);
-
-  // Input offset: b * (iC*iH*iW) + c * (iH*iW) + imRow * iW + imCol
-  auto iCiHiW = builder.create<mlir::arith::ConstantIntOp>(loc, iC * iH * iW, 32);
-  auto iHiW = builder.create<mlir::arith::ConstantIntOp>(loc, iH * iW, 32);
-  auto iCiHiWSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, iCiHiW);
-  auto iHiWSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, iHiW);
-
-  auto inOffset = builder.create<mlir::arith::AddIOp>(loc,
+  // (b, c, kr, kc, oh, ow) of each lane; the coordinates wrap.
+  std::vector<mlir::Value> coord(6);
+  mlir::Value rest = offsets;
+  for (int d = 5; d >= 0; d--) {
+    auto extent = splatI32(outputShape[d]);
+    coord[d] = builder.create<mlir::arith::RemUIOp>(loc, rest, extent);
+    if (d > 0) rest = builder.create<mlir::arith::DivUIOp>(loc, rest, extent);
+  }
+  mlir::Value imRow = builder.create<mlir::arith::SubIOp>(loc,
       builder.create<mlir::arith::AddIOp>(loc,
-          builder.create<mlir::arith::MulIOp>(loc, b_idx, iCiHiWSplat),
-          builder.create<mlir::arith::MulIOp>(loc, c_idx, iHiWSplat)),
+          builder.create<mlir::arith::MulIOp>(loc, coord[2], splatI32(dH)),
+          builder.create<mlir::arith::MulIOp>(loc, coord[4], splatI32(sH))),
+      splatI32(pH));
+  mlir::Value imCol = builder.create<mlir::arith::SubIOp>(loc,
       builder.create<mlir::arith::AddIOp>(loc,
-          builder.create<mlir::arith::MulIOp>(loc, imRow, iWSplat),
-          imCol));
+          builder.create<mlir::arith::MulIOp>(loc, coord[3], splatI32(dW)),
+          builder.create<mlir::arith::MulIOp>(loc, coord[5], splatI32(sW))),
+      splatI32(pW));
+  auto zeroI32 = splatI32(0);
+  mlir::Value inside = builder.create<mlir::arith::AndIOp>(loc,
+      builder.create<mlir::arith::AndIOp>(loc,
+          builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::sge, imRow, zeroI32),
+          builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::slt, imRow, splatI32(inputShape[2]))),
+      builder.create<mlir::arith::AndIOp>(loc,
+          builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::sge, imCol, zeroI32),
+          builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::slt, imCol, splatI32(inputShape[3]))));
+  mlir::Value inMask = builder.create<mlir::arith::AndIOp>(loc, inside, laneMask);
 
-  // Load from input with bounds mask (out-of-bounds → 0)
-  auto splatInPtr = builder.create<mlir::triton::SplatOp>(loc, inPtrTensorType, inputPtr);
-  auto inPtrs = builder.create<mlir::triton::AddPtrOp>(loc, inPtrTensorType, splatInPtr, inOffset);
-  auto inVal = builder.create<mlir::triton::LoadOp>(loc,
-      inPtrs.getResult(), combinedMask.getResult(), mlir::Value(),
+  mlir::Value inOffset = builder.create<mlir::arith::AddIOp>(loc,
+      builder.create<mlir::arith::AddIOp>(loc,
+          builder.create<mlir::arith::MulIOp>(loc, coord[0], splatI32(inAddress[0])),
+          builder.create<mlir::arith::MulIOp>(loc, coord[1], splatI32(inAddress[1]))),
+      builder.create<mlir::arith::AddIOp>(loc,
+          builder.create<mlir::arith::MulIOp>(loc, imRow, splatI32(inAddress[2])),
+          builder.create<mlir::arith::MulIOp>(loc, imCol, splatI32(inAddress[3]))));
+  auto inPtrs = builder.create<mlir::triton::AddPtrOp>(loc, inPtrTensorType,
+      builder.create<mlir::triton::SplatOp>(loc, inPtrTensorType, inputPtr), inOffset);
+  auto inLoaded = builder.create<mlir::triton::LoadOp>(loc, inPtrs.getResult(), inMask, padSplat.getResult(),
       mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
 
-  // Store to output — cast if input and output element types differ
-  mlir::Value storeVal = castTo(builder, loc, inVal, outPtrType.getPointeeType());
-  auto splatOutPtr = builder.create<mlir::triton::SplatOp>(loc, outPtrTensorType, outputPtr);
-  auto outPtrs = builder.create<mlir::triton::AddPtrOp>(loc, outPtrTensorType, splatOutPtr, offsets);
-  builder.create<mlir::triton::StoreOp>(loc, outPtrs, storeVal, mask,
-                                         mlir::triton::CacheModifier::NONE,
+  auto outOffset = emitOperandOffset(builder, loc, offsets, outputShape, outputStrides);
+  auto outPtrs = builder.create<mlir::triton::AddPtrOp>(loc, outPtrTensorType,
+      builder.create<mlir::triton::SplatOp>(loc, outPtrTensorType, outputPtr), outOffset);
+  builder.create<mlir::triton::StoreOp>(loc, outPtrs, castTo(builder, loc, inLoaded, outPtrType.getPointeeType()),
+                                         laneMask, mlir::triton::CacheModifier::NONE,
                                          mlir::triton::EvictionPolicy::NORMAL);
-
-  sd_debug("TritonIRBuilder::emitIm2colSection: bS=%d iC=%d iH=%d iW=%d kH=%d kW=%d "
-            "oH=%d oW=%d sH=%d sW=%d pH=%d pW=%d dH=%d dW=%d\n",
-            bS, iC, iH, iW, kH, kW, oH, oW, sH, sW, pH, pW, dH, dW);
 }
 
-// ─── col2im emission ─────────────────────────────────────────────────────────
-// Rearranges columns back to image (inverse of im2col).
-// Input: [bS, iC, kH, kW, oH, oW] (6D)  →  Output: [bS, iC, iH, iW] (4D)
-//
-// For each output pixel at (b, c, h, w):
-//   Iterate over kRow in [0, kH) and kCol in [0, kW):
-//     colH = (h + pH - kRow * dH)
-//     if colH >= 0 && colH % sH == 0: colH /= sH
-//       colW = (w + pW - kCol * dW)
-//       if colW >= 0 && colW % sW == 0: colW /= sW
-//         if colH < oH && colW < oW: val += col[b, c, kRow, kCol, colH, colW]
-//   out[b, c, h, w] = val
-
+// ─── col2im section emitter ──────────────────────────────────────────────────
+// The contract of ops/declarable/generic/nn/convo/col2im.cpp (and of
+// im2col_bp, which calls the same helper), as helpers/cuda/col2im.cu
+// evaluates it:
+//   columns [bS, iC, kH, kW, oH, oW]
+//   image   [bS, iC, iH, iW]
+//   image[b, c, h, w] = sum of columns[b, c, kr, kc, oh, ow] over every
+//       (kr, kc, oh, ow) with kr*dH + oh*sH == h + pH and kc*dW + ow*sW == w + pW
+// The kernel extents are the columns' own dimensions 2 and 3.
 void TritonIRBuilder::emitCol2imSection(mlir::OpBuilder& builder, mlir::Location loc,
                                          mlir::Value pid, int blockSize,
                                          mlir::Value inputPtr, mlir::Value outputPtr,
                                          const std::vector<LongType>& inputShape,
+                                         const std::vector<LongType>& inputStrides,
                                          const std::vector<LongType>& outputShape,
-                                         int kH, int kW,
+                                         const std::vector<LongType>& outputStrides,
                                          int sH, int sW,
                                          int pH, int pW,
                                          int dH, int dW,
                                          int nElements) {
-  // Input (columns): [bS, iC, kH, kW, oH, oW], Output (image): [bS, iC, iH, iW]
-  if (inputShape.size() < 6 || outputShape.size() < 4) {
-    sd_debug("TritonIRBuilder::emitCol2imSection: input must be 6D (got %d) and output must be 4D (got %d)\n",
-              (int)inputShape.size(), (int)outputShape.size());
-    return;
+  auto fail = [](const std::string& why) {
+    std::string msg = "TritonIRBuilder: col2im section " + why;
+    THROW_EXCEPTION(msg.c_str());
+  };
+  if (inputShape.size() != 6 || outputShape.size() != 4) fail("needs 6D columns and a 4D image");
+  if (inputShape[0] != outputShape[0] || inputShape[1] != outputShape[1]) {
+    fail("columns do not match the image batch and channels");
   }
-
-  int bS = static_cast<int>(outputShape[0]);
-  int iC = static_cast<int>(outputShape[1]);
-  int iH = static_cast<int>(outputShape[2]);
-  int iW = static_cast<int>(outputShape[3]);
-  int oH = static_cast<int>(inputShape[4]);
-  int oW = static_cast<int>(inputShape[5]);
+  if (sH < 1 || sW < 1 || dH < 1 || dW < 1) fail("needs positive strides and dilations");
+  if (shapeElements(outputShape) != nElements) fail("output length does not match the section length");
+  auto colAddress = operandAddressStrides(inputShape, inputStrides);
 
   auto i32Type = builder.getI32Type();
-  auto f32Type = builder.getF32Type();
   auto i32TensorType = mlir::RankedTensorType::get({blockSize}, i32Type);
-  auto f32TensorType = mlir::RankedTensorType::get({blockSize}, f32Type);
-  // Derive pointer types from actual MLIR args (NOT hardcoded f32)
-  auto inPtrType = mlir::cast<mlir::triton::PointerType>(inputPtr.getType());
+  auto splatI32 = [&](LongType value) -> mlir::Value {
+    return splatConstantI32(builder, loc, i32TensorType, static_cast<int>(value));
+  };
+  auto constI32 = [&](LongType value) -> mlir::Value {
+    return builder.create<mlir::arith::ConstantIntOp>(loc, static_cast<int>(value), 32);
+  };
+  auto colPtrType = mlir::cast<mlir::triton::PointerType>(inputPtr.getType());
   auto outPtrType = mlir::cast<mlir::triton::PointerType>(outputPtr.getType());
-  auto inPtrTensorType = mlir::RankedTensorType::get({blockSize}, inPtrType);
+  auto colPtrTensorType = mlir::RankedTensorType::get({blockSize}, colPtrType);
   auto outPtrTensorType = mlir::RankedTensorType::get({blockSize}, outPtrType);
+  auto colElemType = colPtrType.getPointeeType();
+  auto colElemTensorType = mlir::RankedTensorType::get({blockSize}, colElemType);
+  if (colElemType.isInteger(1)) fail("cannot sum bool columns");
+  // Floats sum in f32 (f64 for f64); integers sum in their own type.
+  mlir::Type accType = colElemType;
+  if (mlir::isa<mlir::FloatType>(colElemType) && !colElemType.isF64()) accType = builder.getF32Type();
+  bool floatSum = mlir::isa<mlir::FloatType>(accType);
+  auto accTensorType = mlir::RankedTensorType::get({blockSize}, accType);
 
-  // 1D offsets into output (4D linearized)
   auto blockSizeConst = builder.create<mlir::arith::ConstantIntOp>(loc, blockSize, 32);
   auto offsetBase = builder.create<mlir::arith::MulIOp>(loc, pid, blockSizeConst);
   auto range = builder.create<mlir::triton::MakeRangeOp>(loc, i32TensorType, 0, blockSize);
   auto splatBase = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, offsetBase);
-  auto offsets = builder.create<mlir::arith::AddIOp>(loc, splatBase, range);
+  mlir::Value offsets = builder.create<mlir::arith::AddIOp>(loc, splatBase, range);
+  mlir::Value laneMask = builder.create<mlir::arith::CmpIOp>(
+      loc, mlir::arith::CmpIPredicate::slt, offsets, splatI32(nElements));
 
-  auto nElemConst = builder.create<mlir::arith::ConstantIntOp>(loc, nElements, 32);
-  auto splatN = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, nElemConst);
-  auto mask = builder.create<mlir::arith::CmpIOp>(
-      loc, mlir::arith::CmpIPredicate::slt, offsets, splatN);
+  // (b, c, h, w) of each lane; the coordinates wrap.
+  std::vector<mlir::Value> coord(4);
+  mlir::Value rest = offsets;
+  for (int d = 3; d >= 0; d--) {
+    auto extent = splatI32(outputShape[d]);
+    coord[d] = builder.create<mlir::arith::RemUIOp>(loc, rest, extent);
+    if (d > 0) rest = builder.create<mlir::arith::DivUIOp>(loc, rest, extent);
+  }
+  mlir::Value paddedH = builder.create<mlir::arith::AddIOp>(loc, coord[2], splatI32(pH));
+  mlir::Value paddedW = builder.create<mlir::arith::AddIOp>(loc, coord[3], splatI32(pW));
+  mlir::Value imageBase = builder.create<mlir::arith::AddIOp>(loc,
+      builder.create<mlir::arith::MulIOp>(loc, coord[0], splatI32(colAddress[0])),
+      builder.create<mlir::arith::MulIOp>(loc, coord[1], splatI32(colAddress[1])));
 
-  // Unravel linear index to 4D: (b, c, h, w)
-  // w = offset % iW
-  // h = (offset / iW) % iH
-  // c = (offset / (iW * iH)) % iC
-  // b = offset / (iW * iH * iC)
-  auto iWConst = builder.create<mlir::arith::ConstantIntOp>(loc, iW, 32);
-  auto iHConst = builder.create<mlir::arith::ConstantIntOp>(loc, iH, 32);
-  auto iCConst = builder.create<mlir::arith::ConstantIntOp>(loc, iC, 32);
-  auto iWSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, iWConst);
-  auto iHSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, iHConst);
-  auto iCSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, iCConst);
+  auto zeroI32 = splatI32(0);
+  auto strideHSplat = splatI32(sH);
+  auto strideWSplat = splatI32(sW);
+  auto colsH = splatI32(inputShape[4]);
+  auto colsW = splatI32(inputShape[5]);
+  auto colZero = builder.create<mlir::triton::SplatOp>(loc, colElemTensorType,
+      builder.create<mlir::arith::ConstantOp>(loc, colElemType, builder.getZeroAttr(colElemType)));
+  auto splatColPtr = builder.create<mlir::triton::SplatOp>(loc, colPtrTensorType, inputPtr);
+  auto accInit = builder.create<mlir::triton::SplatOp>(loc, accTensorType,
+      builder.create<mlir::arith::ConstantOp>(loc, accType, builder.getZeroAttr(accType)));
 
-  auto w_idx = builder.create<mlir::arith::RemSIOp>(loc, offsets, iWSplat);
-  auto u1 = builder.create<mlir::arith::DivSIOp>(loc, offsets, iWSplat);
-  auto h_idx = builder.create<mlir::arith::RemSIOp>(loc, u1.getResult(), iHSplat);
-  auto u2 = builder.create<mlir::arith::DivSIOp>(loc, u1.getResult(), iHSplat);
-  auto c_idx = builder.create<mlir::arith::RemSIOp>(loc, u2.getResult(), iCSplat);
-  auto b_idx = builder.create<mlir::arith::DivSIOp>(loc, u2.getResult(), iCSplat);
+  // A kernel row kr reaches output row oh = (h + pH - kr*dH) / sH when that
+  // is a whole row index inside the columns.
+  auto loopStart = constI32(0);
+  auto loopStep = constI32(1);
+  auto krLoop = builder.create<mlir::scf::ForOp>(loc, loopStart, constI32(inputShape[2]), loopStep,
+                                                 mlir::ValueRange{accInit});
+  builder.setInsertionPointToStart(krLoop.getBody());
+  mlir::Value kr = krLoop.getInductionVar();
+  mlir::Value rowSpan = builder.create<mlir::arith::SubIOp>(loc, paddedH,
+      builder.create<mlir::triton::SplatOp>(loc, i32TensorType,
+          builder.create<mlir::arith::MulIOp>(loc, kr, constI32(dH))));
+  mlir::Value colRow = builder.create<mlir::arith::DivSIOp>(loc, rowSpan, strideHSplat);
+  mlir::Value rowHit = builder.create<mlir::arith::AndIOp>(loc,
+      builder.create<mlir::arith::AndIOp>(loc,
+          builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::sge, rowSpan, zeroI32),
+          builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::eq,
+              builder.create<mlir::arith::RemSIOp>(loc, rowSpan, strideHSplat), zeroI32)),
+      builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::slt, colRow, colsH));
+  mlir::Value rowBase = builder.create<mlir::arith::AddIOp>(loc,
+      builder.create<mlir::arith::AddIOp>(loc, imageBase,
+          builder.create<mlir::triton::SplatOp>(loc, i32TensorType,
+              builder.create<mlir::arith::MulIOp>(loc, kr, constI32(colAddress[2])))),
+      builder.create<mlir::arith::MulIOp>(loc, colRow, splatI32(colAddress[4])));
 
-  // Padded coordinates: imH = h + pH, imW = w + pW
-  auto pHConst = builder.create<mlir::arith::ConstantIntOp>(loc, pH, 32);
-  auto pWConst = builder.create<mlir::arith::ConstantIntOp>(loc, pW, 32);
-  auto pHSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, pHConst);
-  auto pWSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, pWConst);
-  auto imH = builder.create<mlir::arith::AddIOp>(loc, h_idx, pHSplat);
-  auto imW = builder.create<mlir::arith::AddIOp>(loc, w_idx, pWSplat);
-
-  // Column buffer strides for 6D [bS, iC, kH, kW, oH, oW]
-  // colStride5 = 1 (oW dim)
-  // colStride4 = oW (oH dim)
-  // colStride3 = oW * oH (kW dim)
-  // colStride2 = oW * oH * kW (kH dim)
-  // colStride1 = oW * oH * kW * kH (iC dim)
-  // colStride0 = oW * oH * kW * kH * iC (bS dim)
-  int colStride4 = oW;
-  int colStride3 = oW * oH;
-  int colStride2 = oW * oH * kW;
-  int colStride1 = oW * oH * kW * kH;
-  int colStride0 = oW * oH * kW * kH * iC;
-
-  // Base offset into column buffer: b * colStride0 + c * colStride1
-  auto colStr0Const = builder.create<mlir::arith::ConstantIntOp>(loc, colStride0, 32);
-  auto colStr1Const = builder.create<mlir::arith::ConstantIntOp>(loc, colStride1, 32);
-  auto colStr0Splat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, colStr0Const);
-  auto colStr1Splat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, colStr1Const);
-  auto bsOffset = builder.create<mlir::arith::MulIOp>(loc, b_idx, colStr0Splat);
-  auto cOffset = builder.create<mlir::arith::MulIOp>(loc, c_idx, colStr1Splat);
-  auto bcOffset = builder.create<mlir::arith::AddIOp>(loc, bsOffset, cOffset);
-
-  // Initialize accumulator to 0.0
-  auto accInit = splatConstantF32(builder, loc, f32TensorType, 0.0f);
-
-  // Nested loops over kRow in [0, kH) and kCol in [0, kW)
-  // These are compile-time-constant loop bounds, uniform across all elements
-  auto zeroScalar = builder.create<mlir::arith::ConstantIntOp>(loc, 0, 32);
-  auto oneScalar = builder.create<mlir::arith::ConstantIntOp>(loc, 1, 32);
-  auto kHEnd = builder.create<mlir::arith::ConstantIntOp>(loc, kH, 32);
-  auto kWEnd = builder.create<mlir::arith::ConstantIntOp>(loc, kW, 32);
-
-  // Stride/dilation constants for vectorized computation
-  auto dHConst = builder.create<mlir::arith::ConstantIntOp>(loc, dH, 32);
-  auto dWConst = builder.create<mlir::arith::ConstantIntOp>(loc, dW, 32);
-  auto sHConst = builder.create<mlir::arith::ConstantIntOp>(loc, sH, 32);
-  auto sWConst = builder.create<mlir::arith::ConstantIntOp>(loc, sW, 32);
-  auto dHSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, dHConst);
-  auto dWSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, dWConst);
-  auto sHSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, sHConst);
-  auto sWSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, sWConst);
-  auto oHConst = builder.create<mlir::arith::ConstantIntOp>(loc, oH, 32);
-  auto oWConst = builder.create<mlir::arith::ConstantIntOp>(loc, oW, 32);
-  auto oHSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, oHConst);
-  auto oWSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, oWConst);
-  auto zeroSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, zeroScalar);
-  auto colStr2Const = builder.create<mlir::arith::ConstantIntOp>(loc, colStride2, 32);
-  auto colStr3Const = builder.create<mlir::arith::ConstantIntOp>(loc, colStride3, 32);
-  auto colStr4Const = builder.create<mlir::arith::ConstantIntOp>(loc, colStride4, 32);
-  auto colStr2Splat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, colStr2Const);
-  auto colStr3Splat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, colStr3Const);
-  auto colStr4Splat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, colStr4Const);
-
-  // Outer loop: kRow
-  auto kRowLoop = builder.create<mlir::scf::ForOp>(
-      loc, zeroScalar, kHEnd, oneScalar, mlir::ValueRange{accInit});
-  builder.setInsertionPointToStart(kRowLoop.getBody());
-  auto kRow_val = kRowLoop.getInductionVar();
-  auto acc_kr = kRowLoop.getBody()->getArgument(1);
-
-  // colH_raw = imH - kRow * dH  (per-element, signed)
-  auto kRowSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, kRow_val);
-  auto kRowDH = builder.create<mlir::arith::MulIOp>(loc, kRowSplat, dHSplat);
-  auto colH_raw = builder.create<mlir::arith::SubIOp>(loc, imH, kRowDH);
-
-  // Valid if colH_raw >= 0 && colH_raw % sH == 0
-  auto colH_ge0 = builder.create<mlir::arith::CmpIOp>(
-      loc, mlir::arith::CmpIPredicate::sge, colH_raw, zeroSplat);
-  auto colH_mod = builder.create<mlir::arith::RemSIOp>(loc, colH_raw, sHSplat);
-  auto colH_aligned = builder.create<mlir::arith::CmpIOp>(
-      loc, mlir::arith::CmpIPredicate::eq, colH_mod, zeroSplat);
-  auto colH_valid1 = builder.create<mlir::arith::AndIOp>(loc, colH_ge0, colH_aligned);
-
-  // colH = colH_raw / sH (only meaningful where valid)
-  auto colH = builder.create<mlir::arith::DivSIOp>(loc, colH_raw, sHSplat);
-  // Additional check: colH < oH
-  auto colH_lt_oH = builder.create<mlir::arith::CmpIOp>(
-      loc, mlir::arith::CmpIPredicate::slt, colH, oHSplat);
-  auto colH_valid = builder.create<mlir::arith::AndIOp>(loc, colH_valid1, colH_lt_oH);
-
-  // Inner loop: kCol
-  auto kColLoop = builder.create<mlir::scf::ForOp>(
-      loc, zeroScalar, kWEnd, oneScalar, mlir::ValueRange{acc_kr});
-  builder.setInsertionPointToStart(kColLoop.getBody());
-  auto kCol_val = kColLoop.getInductionVar();
-  auto acc_kc = kColLoop.getBody()->getArgument(1);
-
-  // colW_raw = imW - kCol * dW
-  auto kColSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, kCol_val);
-  auto kColDW = builder.create<mlir::arith::MulIOp>(loc, kColSplat, dWSplat);
-  auto colW_raw = builder.create<mlir::arith::SubIOp>(loc, imW, kColDW);
-
-  // Valid if colW_raw >= 0 && colW_raw % sW == 0
-  auto colW_ge0 = builder.create<mlir::arith::CmpIOp>(
-      loc, mlir::arith::CmpIPredicate::sge, colW_raw, zeroSplat);
-  auto colW_mod = builder.create<mlir::arith::RemSIOp>(loc, colW_raw, sWSplat);
-  auto colW_aligned = builder.create<mlir::arith::CmpIOp>(
-      loc, mlir::arith::CmpIPredicate::eq, colW_mod, zeroSplat);
-  auto colW_valid1 = builder.create<mlir::arith::AndIOp>(loc, colW_ge0, colW_aligned);
-
-  // colW = colW_raw / sW
-  auto colW = builder.create<mlir::arith::DivSIOp>(loc, colW_raw, sWSplat);
-  // Additional check: colW < oW
-  auto colW_lt_oW = builder.create<mlir::arith::CmpIOp>(
-      loc, mlir::arith::CmpIPredicate::slt, colW, oWSplat);
-  auto colW_valid = builder.create<mlir::arith::AndIOp>(loc, colW_valid1, colW_lt_oW);
-
-  // Combined validity: colH valid AND colW valid AND element mask
-  auto hw_valid = builder.create<mlir::arith::AndIOp>(loc, colH_valid, colW_valid);
-  auto loadMask = builder.create<mlir::arith::AndIOp>(loc, hw_valid, mask);
-
-  // Column buffer offset: bcOffset + kRow * colStride2 + kCol * colStride3 + colH * colStride4 + colW
-  auto colOffset = builder.create<mlir::arith::AddIOp>(loc, bcOffset,
-      builder.create<mlir::arith::AddIOp>(loc,
-          builder.create<mlir::arith::AddIOp>(loc,
-              builder.create<mlir::arith::MulIOp>(loc, kRowSplat, colStr2Splat),
-              builder.create<mlir::arith::MulIOp>(loc, kColSplat, colStr3Splat)),
-          builder.create<mlir::arith::AddIOp>(loc,
-              builder.create<mlir::arith::MulIOp>(loc, colH, colStr4Splat),
-              colW)));
-
-  // Load column value (masked: invalid positions get 0)
-  auto splatColPtr = builder.create<mlir::triton::SplatOp>(loc, inPtrTensorType, inputPtr);
-  auto colPtrs = builder.create<mlir::triton::AddPtrOp>(loc, inPtrTensorType, splatColPtr, colOffset);
-  auto colVal = builder.create<mlir::triton::LoadOp>(loc,
-      colPtrs.getResult(), loadMask.getResult(), mlir::Value(),
+  auto kcLoop = builder.create<mlir::scf::ForOp>(loc, loopStart, constI32(inputShape[3]), loopStep,
+                                                 mlir::ValueRange{krLoop.getBody()->getArgument(1)});
+  builder.setInsertionPointToStart(kcLoop.getBody());
+  mlir::Value kc = kcLoop.getInductionVar();
+  mlir::Value carried = kcLoop.getBody()->getArgument(1);
+  mlir::Value colSpan = builder.create<mlir::arith::SubIOp>(loc, paddedW,
+      builder.create<mlir::triton::SplatOp>(loc, i32TensorType,
+          builder.create<mlir::arith::MulIOp>(loc, kc, constI32(dW))));
+  mlir::Value colCol = builder.create<mlir::arith::DivSIOp>(loc, colSpan, strideWSplat);
+  mlir::Value colHit = builder.create<mlir::arith::AndIOp>(loc,
+      builder.create<mlir::arith::AndIOp>(loc,
+          builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::sge, colSpan, zeroI32),
+          builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::eq,
+              builder.create<mlir::arith::RemSIOp>(loc, colSpan, strideWSplat), zeroI32)),
+      builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::slt, colCol, colsW));
+  mlir::Value hit = builder.create<mlir::arith::AndIOp>(loc,
+      builder.create<mlir::arith::AndIOp>(loc, rowHit, colHit), laneMask);
+  mlir::Value colOffset = builder.create<mlir::arith::AddIOp>(loc,
+      builder.create<mlir::arith::AddIOp>(loc, rowBase,
+          builder.create<mlir::triton::SplatOp>(loc, i32TensorType,
+              builder.create<mlir::arith::MulIOp>(loc, kc, constI32(colAddress[3])))),
+      builder.create<mlir::arith::MulIOp>(loc, colCol, splatI32(colAddress[5])));
+  auto colPtrs = builder.create<mlir::triton::AddPtrOp>(loc, colPtrTensorType, splatColPtr, colOffset);
+  auto colLoaded = builder.create<mlir::triton::LoadOp>(loc, colPtrs.getResult(), hit, colZero.getResult(),
       mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
+  mlir::Value term = castTo(builder, loc, colLoaded, accType);
+  mlir::Value summed = floatSum
+      ? static_cast<mlir::Value>(builder.create<mlir::arith::AddFOp>(loc, carried, term))
+      : static_cast<mlir::Value>(builder.create<mlir::arith::AddIOp>(loc, carried, term));
+  builder.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{summed});
 
-  // Cast loaded value to f32 for accumulation if needed
-  auto colValF32 = castTo(builder, loc, colVal, f32Type);
+  builder.setInsertionPointAfter(kcLoop);
+  builder.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{kcLoop.getResult(0)});
+  builder.setInsertionPointAfter(krLoop);
 
-  // Accumulate
-  auto newAcc = builder.create<mlir::arith::AddFOp>(loc, acc_kc, colValF32);
-
-  // Yield from inner loop (kCol)
-  builder.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{newAcc});
-
-  // Yield from outer loop (kRow)
-  builder.setInsertionPointAfter(kColLoop);
-  builder.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{kColLoop.getResult(0)});
-
-  // Store accumulated result
-  builder.setInsertionPointAfter(kRowLoop);
-  auto finalAcc = kRowLoop.getResult(0);
-
-  // Cast f32 accumulator to output element type for store
-  mlir::Value storeVal = castTo(builder, loc, finalAcc, outPtrType.getPointeeType());
-  auto splatOutPtr = builder.create<mlir::triton::SplatOp>(loc, outPtrTensorType, outputPtr);
-  auto outPtrs = builder.create<mlir::triton::AddPtrOp>(loc, outPtrTensorType, splatOutPtr, offsets);
-  builder.create<mlir::triton::StoreOp>(loc, outPtrs, storeVal, mask,
-                                         mlir::triton::CacheModifier::NONE,
+  auto outOffset = emitOperandOffset(builder, loc, offsets, outputShape, outputStrides);
+  auto outPtrs = builder.create<mlir::triton::AddPtrOp>(loc, outPtrTensorType,
+      builder.create<mlir::triton::SplatOp>(loc, outPtrTensorType, outputPtr), outOffset);
+  builder.create<mlir::triton::StoreOp>(loc, outPtrs,
+                                         castTo(builder, loc, krLoop.getResult(0), outPtrType.getPointeeType()),
+                                         laneMask, mlir::triton::CacheModifier::NONE,
                                          mlir::triton::EvictionPolicy::NORMAL);
-
-  sd_debug("TritonIRBuilder::emitCol2imSection: bS=%d iC=%d iH=%d iW=%d kH=%d kW=%d "
-            "oH=%d oW=%d sH=%d sW=%d pH=%d pW=%d dH=%d dW=%d\n",
-            bS, iC, iH, iW, kH, kW, oH, oW, sH, sW, pH, pW, dH, dW);
 }
 
 }  // namespace graph

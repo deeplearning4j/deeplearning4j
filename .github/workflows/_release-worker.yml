@@ -93,6 +93,12 @@ jobs:
       publication-mode: ${{ steps.publication.outputs.publication-mode }}
       publish: ${{ steps.publication.outputs.publish }}
     steps:
+      - name: Require a GitHub-hosted runner
+        if: runner.environment != 'github-hosted'
+        shell: bash
+        run: |
+          echo "::error::Release jobs run on GitHub-hosted runners only; this runner reports '${{ runner.environment }}'."
+          exit 1
       - name: Resolve source ref
         id: source
         uses: actions/github-script@v9
@@ -249,6 +255,12 @@ jobs:
       image: ${{ matrix.container }}
       options: --shm-size=4g
     steps:
+      - name: Require a GitHub-hosted runner
+        if: runner.environment != 'github-hosted'
+        shell: bash
+        run: |
+          echo "::error::Release jobs run on GitHub-hosted runners only; this runner reports '${{ runner.environment }}'."
+          exit 1
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.matrix.outputs.source }}
@@ -299,6 +311,12 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 720
     steps:
+      - name: Require a GitHub-hosted runner
+        if: runner.environment != 'github-hosted'
+        shell: bash
+        run: |
+          echo "::error::Release jobs run on GitHub-hosted runners only; this runner reports '${{ runner.environment }}'."
+          exit 1
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.matrix.outputs.source }}
@@ -351,6 +369,12 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 180
     steps:
+      - name: Require a GitHub-hosted runner
+        if: runner.environment != 'github-hosted'
+        shell: bash
+        run: |
+          echo "::error::Release jobs run on GitHub-hosted runners only; this runner reports '${{ runner.environment }}'."
+          exit 1
       - name: Checkout publication tooling from the workflow revision
         uses: actions/checkout@v7
         with:

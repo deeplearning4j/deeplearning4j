@@ -50,7 +50,7 @@ CUSTOM_OP_IMPL(conv2d, 2, 1, false, 0, 9) {
   LongType dH = INT_ARG(6);                                               // dilations height
   LongType dW = INT_ARG(7);                                               // dilations width
   int isSameMode = INT_ARG(8);                                       // 0-VALID, 1-SAME
-  int isNCHW = block.getIArguments()->size() > 9 ? INT_ARG(9) : 1;  // INT_ARG(9): 0-NCHW,  1-NHWC
+  int isNCHW = block.getIArguments()->size() > 9 ? INT_ARG(9) : 0;  // INT_ARG(9): 0-NCHW,  1-NHWC
   int wFormat = block.getIArguments()->size() > 10
                 ? INT_ARG(10)
                 : 0;  // 0 - [kH, kW, iC, oC], 1 - [oC, iC, kH, kW], 2 - [oC, kH, kW, iC]
@@ -58,8 +58,8 @@ CUSTOM_OP_IMPL(conv2d, 2, 1, false, 0, 9) {
   //normally nchw is 0 and 1 being passed in, we're using it as a boolean here
   //so we want it to be whether nchw is 0 or not.
   isNCHW = isNCHW == 0;
-  LongType kH = INT_ARG(0) > 0 ? INT_ARG(0) : static_cast<LongType>(weights->sizeAt(0));  // filter(kernel) height
-  LongType kW = INT_ARG(1) > 0 ? INT_ARG(1) : static_cast<LongType>(weights->sizeAt(1));  // filter(kernel) width
+  LongType kH = INT_ARG(0) > 0 ? INT_ARG(0) : ConvolutionUtils::sizeOfKh(weights->shapeInfo(), wFormat);  // filter(kernel) height
+  LongType kW = INT_ARG(1) > 0 ? INT_ARG(1) : ConvolutionUtils::sizeOfKw(weights->shapeInfo(), wFormat);  // filter(kernel) width
 
   ConvolutionUtils::conv2d(block, input, weights, bias, output, kH, kW, sH, sW, pH, pW, dH, dW, isSameMode, isNCHW,
                            wFormat);
@@ -228,8 +228,6 @@ CUSTOM_OP_IMPL(conv2d_bp, 3, 2, false, 0, 9) {
   auto gradW = OUTPUT_VARIABLE(1);  // [kH, kW, iC, oC], [oC, iC, kH, kW], [oC, kH, kW, iC]
   auto gradB = block.width() > 3 ? OUTPUT_VARIABLE(2) : nullptr;  // [oC]
 
-  LongType kH = INT_ARG(0);                                               // filter(kernel) height
-  LongType kW = INT_ARG(1);                                               // filter(kernel) width
   LongType sH = INT_ARG(2);                                               // strides height
   LongType sW = INT_ARG(3);                                               // strides width
   LongType pH = INT_ARG(4);                                               // paddings height
@@ -237,12 +235,14 @@ CUSTOM_OP_IMPL(conv2d_bp, 3, 2, false, 0, 9) {
   LongType dH = INT_ARG(6);                                               // dilations height
   LongType dW = INT_ARG(7);                                               // dilations width
   int isSameMode = INT_ARG(8);                                       // 0-VALID, 1-SAME
-  int isNCHW = block.getIArguments()->size() > 9 ? INT_ARG(9) : 1;  // INT_ARG(9): 0-NCHW, 1-NHWC
+  int isNCHW = block.getIArguments()->size() > 9 ? INT_ARG(9) : 0;  // INT_ARG(9): 0-NCHW, 1-NHWC
   int wFormat = block.getIArguments()->size() > 10
                 ? INT_ARG(10)
                 : 0;  // 0 - [kH, kW, iC, oC], 1 - [oC, iC, kH, kW], 2 - [oC, kH, kW, iC]
 
   isNCHW = isNCHW == 0;
+  LongType kH = INT_ARG(0) > 0 ? INT_ARG(0) : ConvolutionUtils::sizeOfKh(weights->shapeInfo(), wFormat);  // filter(kernel) height
+  LongType kW = INT_ARG(1) > 0 ? INT_ARG(1) : ConvolutionUtils::sizeOfKw(weights->shapeInfo(), wFormat);  // filter(kernel) width
   REQUIRE_TRUE(input->rankOf() == 4, 0,
                "CUSTOM CONV2D_BP OP: rank of input array must be equal to 4, but got %i instead !", input->rankOf());
   REQUIRE_TRUE(weights->rankOf() == 4, 0,

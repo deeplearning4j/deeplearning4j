@@ -1317,30 +1317,6 @@ TritonIRModule TritonIRBuilder::buildModule(NativeSlot* slots, int startSlot, in
     }
   }
 
-  // ── Force-external inputs for ROPE ops ──
-  // ROPE cos/sin inputs require kernel arg pointers even when produced by upstream
-  // ops in the same segment (internal intermediates). This is because the ROPE emitter
-  // does custom 2D indexing on cos/sin buffers (by sequence position and head dimension)
-  // that cannot be expressed through the 1D SSA pipeline.
-  std::unordered_set<int> forceExternalInputs;
-  for (int i = startSlot; i <= endSlot; i++) {
-    auto cat = getOpCategory(slots[i].ident.opName);
-    if (cat == TritonOpCategory::ROPE && slots[i].wiring.numInputs >= 3) {
-      int cosSrc = slots[i].wiring.inputSourceIndices[1];
-      int sinSrc = slots[i].wiring.inputSourceIndices[2];
-      if (internalSlotOutputs.count(cosSrc)) {
-        forceExternalInputs.insert(cosSrc);
-        DSP_DIAG(COMPILE, "TritonIRBuilder: ROPE '%s' at slot %d: forcing internal cos src %d to kernel arg",
-                  slots[i].ident.opName.c_str(), i, cosSrc);
-      }
-      if (internalSlotOutputs.count(sinSrc)) {
-        forceExternalInputs.insert(sinSrc);
-        DSP_DIAG(COMPILE, "TritonIRBuilder: ROPE '%s' at slot %d: forcing internal sin src %d to kernel arg",
-                  slots[i].ident.opName.c_str(), i, sinSrc);
-      }
-    }
-  }
-
   // ── Frozen constant slot handling ──
   // Frozen constant slots have outputs that were computed during the SBS warmup
   // and must NOT be recomputed by Triton (their inputs may have changed since
@@ -1499,7 +1475,7 @@ TritonIRModule TritonIRBuilder::buildModule(NativeSlot* slots, int startSlot, in
                       static_cast<int>(arr.dataType()));
           }
         }
-      } else if (!internalSlotOutputs.count(srcIdx) || forceExternalInputs.count(srcIdx)) {
+      } else if (!internalSlotOutputs.count(srcIdx)) {
         seenInputs.insert(srcIdx);
         auto shape = resolveShapeLocal(srcIdx);
         auto dtype = resolveDtypeLocal(srcIdx);
@@ -2021,6 +1997,23 @@ TritonIRModule TritonIRBuilder::buildModule(NativeSlot* slots, int startSlot, in
     auto it = inputHasNonNormalizationConsumer.find(src);
     return hasNormalization && it != inputHasNonNormalizationConsumer.end() && !it->second;
   };
+  // RoPE addresses its cos/sin tables and position through their own shapes
+  // and strides. They are not broadcast-compatible with the kernel's output
+  // shape, so a generic preload of an operand only RoPE reads that way would
+  // index past its end.
+  std::unordered_map<int, bool> inputHasNonRoPEAuxiliaryConsumer;
+  for (int si = startSlot; si <= endSlot; si++) {
+    const bool isRoPE = getOpCategory(slots[si].ident.opName) == TritonOpCategory::ROPE;
+    for (int inp = 0; inp < slots[si].wiring.numInputs; inp++) {
+      const bool general = !isRoPE || inp == 0;
+      auto inserted = inputHasNonRoPEAuxiliaryConsumer.emplace(slots[si].wiring.inputSourceIndices[inp], general);
+      if (!inserted.second && general) inserted.first->second = true;
+    }
+  }
+  auto isRoPEAuxiliaryOnlyInput = [&](int src) {
+    auto it = inputHasNonRoPEAuxiliaryConsumer.find(src);
+    return it != inputHasNonRoPEAuxiliaryConsumer.end() && !it->second;
+  };
   DSP_DIAG(COMPILE,
             "TritonIRBuilder::buildModule: hasNormalization=%d normalizationTrackedInputs=%d inputArgs.size=%d",
             hasNormalization ? 1 : 0, (int)inputHasNonNormalizationConsumer.size(), (int)inputArgs.size());
@@ -2039,7 +2032,7 @@ TritonIRModule TritonIRBuilder::buildModule(NativeSlot* slots, int startSlot, in
   // Fallback: if output shapes are unavailable (empty), use max input element count/shape
   if (maxOutputElements <= 1) {
     for (auto& iarg : inputArgs) {
-      if (isNormalizationOnlyInput(iarg.slotIndex)) continue;
+      if (isNormalizationOnlyInput(iarg.slotIndex) || isRoPEAuxiliaryOnlyInput(iarg.slotIndex)) continue;
       LongType iElems = 1;
       for (auto d : iarg.shape) iElems *= d;
       if (iElems > maxOutputElements) {
@@ -2070,6 +2063,7 @@ TritonIRModule TritonIRBuilder::buildModule(NativeSlot* slots, int startSlot, in
                 a, arg.slotIndex);
       continue;
     }
+    if (isRoPEAuxiliaryOnlyInput(arg.slotIndex)) continue;
     
     auto funcArg = getBufferArg(a);  // tt.ptr<elemType>
 
@@ -3664,681 +3658,106 @@ TritonIRModule TritonIRBuilder::buildModule(NativeSlot* slots, int startSlot, in
       THROW_EXCEPTION(msg.c_str());
 
     } else if (cat == TritonOpCategory::SHAPE_MANIPULATION) {
-      // ─── SHAPE MANIPULATION ───
-      // reshape/squeeze/expand_dims/flatten: SSA forwarding (same data, different view)
-      // permute/transpose: need actual data reindexing via emitShapeManipulationSection
-      std::string opLower = slot.ident.opName;
-      std::transform(opLower.begin(), opLower.end(), opLower.begin(), ::tolower);
-
-      bool isPermute = (opLower == "permute" || opLower == "transpose");
-
-      if (isPermute && slot.wiring.numInputs >= 1 && slot.wiring.numOutputs >= 1) {
-        // Permute/transpose requires actual data movement
-        int inputSrc = slot.wiring.inputSourceIndices[0];
-        int outSlot = slot.wiring.outputSlotIndices[0];
-        NDArray* inArr = resolveArr(inputSrc);
-        NDArray* outArr = resolveArr(outSlot);
-
-        auto inPtr = getSlotArgPtr(inputSrc);
-        auto outPtr = getSlotArgPtr(outSlot);
-
-        if (inPtr && outPtr && inArr && outArr) {
-          std::vector<LongType> inputShape, outputShape;
-          for (int d = 0; d < inArr->rankOf(); d++) inputShape.push_back(inArr->sizeAt(d));
-          for (int d = 0; d < outArr->rankOf(); d++) outputShape.push_back(outArr->sizeAt(d));
-
-          // Get permutation from iArgs; fall back to reverse if not provided
-          std::vector<int> permutation;
-          if (slot.args.numIArgs > 0 && slot.args.iArgs) {
-            for (int d = 0; d < slot.args.numIArgs; d++)
-              permutation.push_back(static_cast<int>(slot.args.iArgs[d]));
-          }
-          if (permutation.empty()) {
-            for (int d = static_cast<int>(inputShape.size()) - 1; d >= 0; d--)
-              permutation.push_back(d);
-          }
-
-          int nElements = 1;
-          for (auto dim : outputShape) nElements *= static_cast<int>(dim);
-
-          emitShapeManipulationSection(builder, loc, pid, blockSize,
-                                        inPtr, outPtr, opLower,
-                                        inputShape, outputShape, permutation, nElements);
-
-          // Load result back for downstream SSA consumers
-          DataType outDtype = outArr->dataType();
-          auto loaded = loadBackFromBuffer(outSlot, outDtype);
-          if (loaded) {
-            for (int o = 0; o < slot.wiring.numOutputs; o++) {
-              ssaValues[slot.wiring.outputSlotIndices[o]] = loaded;
-            }
-          }
-        } else {
-          std::string msg = "TritonIRBuilder: permute/transpose '" + slot.ident.opName + "' at slot " + std::to_string(si) +
-              " — missing kernel arg ptrs. Cannot compile.";
-          THROW_EXCEPTION(msg.c_str());
-        }
-      } else if (slot.wiring.numInputs >= 1) {
-        // reshape/squeeze/expand_dims/flatten: pure SSA forwarding (same data buffer)
-        int inputSrc = slot.wiring.inputSourceIndices[0];
-        auto inputIt = ssaValues.find(inputSrc);
-        if (inputIt != ssaValues.end()) {
-          for (int o = 0; o < slot.wiring.numOutputs; o++) {
-            ssaValues[slot.wiring.outputSlotIndices[o]] = inputIt->second;
-          }
-        } else {
-          DSP_DIAG_SLOT(FALLBACK, si, "TritonIRBuilder: missing SSA value for shape op '%s' at slot %d (src=%d)",
-                    slot.ident.opName.c_str(), si, inputSrc);
-        }
-      }
+      // Unreachable: buildModule sends every range holding a shape op to
+      // buildSectionedModule, which moves elements through each operand's strides.
+      std::string msg = "TritonIRBuilder::buildModule: shape op '" + slot.ident.opName + "' at slot " +
+          std::to_string(si) + " reached the non-sectioned path; shape ops are built by buildSectionedModule";
+      THROW_EXCEPTION(msg.c_str());
 
     } else if (cat == TritonOpCategory::ROPE) {
-      // ─── ROPE: paired elementwise rotation with precomputed cos/sin ───
-      if (slot.wiring.numInputs >= 3 && slot.wiring.numOutputs >= 1) {
-        int inputSrc = slot.wiring.inputSourceIndices[0];
-        int cosSrc = slot.wiring.inputSourceIndices[1];
-        int sinSrc = slot.wiring.inputSourceIndices[2];
-        int outSlot = slot.wiring.outputSlotIndices[0];
-
-        auto inPtr = getSlotArgPtr(inputSrc);
-        auto cosArgPtr = getSlotArgPtr(cosSrc);
-        auto sinArgPtr = getSlotArgPtr(sinSrc);
-        auto outPtr = getSlotArgPtr(outSlot);
-        NDArray* inArr = resolveArr(inputSrc);
-        NDArray* cosArr = resolveArr(cosSrc);
-        NDArray* outArr = resolveArr(outSlot);
-
-        // cos/sin MUST have kernel arg pointers (force-external ensures this).
-        // inPtr/outPtr may be null if input/output are internal SSA intermediates.
-        // inArr may be null if input is internal — fall back to resolveShapeLocal.
-        // outArr may be null if output is internal — derive from input shape.
-        std::vector<LongType> inShape, cosShapeVec;
-
-        // Resolve input shape: prefer live array, fall back to cached shape info
-        if (inArr) {
-          for (int d = 0; d < inArr->rankOf(); d++) inShape.push_back(inArr->sizeAt(d));
-        } else {
-          inShape = resolveShapeLocal(inputSrc);
-        }
-
-        // Resolve cos shape
-        if (cosArr) {
-          for (int d = 0; d < cosArr->rankOf(); d++) cosShapeVec.push_back(cosArr->sizeAt(d));
-        } else {
-          cosShapeVec = resolveShapeLocal(cosSrc);
-        }
-
-        // Compute nElements from outArr if available, else from input shape
-        int nElements = 0;
-        if (outArr) {
-          nElements = static_cast<int>(outArr->lengthOf());
-        } else if (!inShape.empty()) {
-          nElements = 1;
-          for (auto d : inShape) nElements *= static_cast<int>(d);
-        }
-
-        if (cosArgPtr && sinArgPtr && !inShape.empty() && !cosShapeVec.empty() && nElements > 0) {
-          int ropeType = (slot.args.numIArgs > 0 && slot.args.iArgs) ? static_cast<int>(slot.args.iArgs[0]) : 0;
-
-          // Extract headDim and numHeads from input shape [B, S, H, D]
-          int inputRank = static_cast<int>(inShape.size());
-          int headDim = (inputRank > 0) ? static_cast<int>(inShape[inputRank - 1]) : 0;
-          int numHeads = (inputRank >= 3) ? static_cast<int>(inShape[inputRank - 2]) : 1;
-
-          // Try SSA register-level path: requires blockSize divisible by headDim
-          // and all elements in block from same seq position (blockSize <= numHeads * headDim)
-          auto ssaIt = ssaValues.find(inputSrc);
-          bool canUseSSA = ssaIt != ssaValues.end()
-                           && headDim > 0 && (headDim % 2 == 0)
-                           && (blockSize % headDim == 0)
-                           && (blockSize <= numHeads * headDim);
-
-          if (canUseSSA) {
-            // Register-based ROPE — no store/reload needed
-            auto result = emitRoPESSA(builder, loc, ssaIt->second,
-                                       cosArgPtr, sinArgPtr, pid, blockSize,
-                                       headDim, numHeads, cosShapeVec, nElements);
-            result = emulateNativePrecision(result, si);
-            for (int o = 0; o < slot.wiring.numOutputs; o++)
-              ssaValues[slot.wiring.outputSlotIndices[o]] = result;
-          } else if (inPtr && outPtr) {
-            // Pointer-based emitter (flush SSA → global memory → reload)
-            auto maybeStoreSSA = [&](int srcIdx) {
-              auto ssaIt2 = ssaValues.find(srcIdx);
-              if (ssaIt2 != ssaValues.end()) {
-                auto argPtr = getSlotArgPtr(srcIdx);
-                if (argPtr) {
-                  auto ptrType = mlir::cast<mlir::triton::PointerType>(argPtr.getType());
-                  auto elemType = ptrType.getPointeeType();
-                  auto ptrTensorType = mlir::RankedTensorType::get({blockSize}, ptrType);
-                  auto splatPtr = builder.create<mlir::triton::SplatOp>(loc, ptrTensorType, argPtr);
-                  auto ptrs = builder.create<mlir::triton::AddPtrOp>(loc, ptrTensorType, splatPtr, offsets);
-                  auto storeVal = castTo(builder, loc, ssaIt2->second, elemType);
-                  builder.create<mlir::triton::StoreOp>(loc, ptrs, storeVal, mask,
-                      mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL);
-                }
-              }
-            };
-            maybeStoreSSA(inputSrc);
-
-            emitRoPESection(builder, loc, pid, blockSize,
-                            inPtr, cosArgPtr, sinArgPtr, outPtr,
-                            inShape, cosShapeVec, ropeType, nElements);
-
-            DataType outDtype = outArr ? outArr->dataType() : resolveDtypeLocal(outSlot);
-            auto loaded = loadBackFromBuffer(outSlot, outDtype);
-            if (loaded) {
-              loaded = emulateNativePrecision(loaded, si);
-              for (int o = 0; o < slot.wiring.numOutputs; o++) ssaValues[slot.wiring.outputSlotIndices[o]] = loaded;
-            }
-          } else {
-            // Neither SSA path nor pointer path is available — this is a genuine error.
-            // Input must be either in SSA (for register path) or have a buffer pointer
-            // (for pointer path). If neither, the segment structure is broken.
-            std::string msg = "TritonIRBuilder: ROPE '" + slot.ident.opName + "' at slot " + std::to_string(si) +
-                " — cannot emit: SSA input not available (canUseSSA=false) and "
-                "buffer pointers missing (inPtr=" + std::to_string(inPtr ? 1 : 0) +
-                " outPtr=" + std::to_string(outPtr ? 1 : 0) +
-                " cosArgPtr=" + std::to_string(cosArgPtr ? 1 : 0) +
-                " sinArgPtr=" + std::to_string(sinArgPtr ? 1 : 0) +
-                "). Cannot compile.";
-            THROW_EXCEPTION(msg.c_str());
+      // ─── ROPE: pair rotation, every operand addressed through its own strides ───
+      auto ropeOperand = [&](int src) -> RoPEOperand {
+        RoPEOperand operand;
+        auto argIt = slotToArgIdx.find(src);
+        if (argIt != slotToArgIdx.end()) {
+          operand.ptr = getBufferArg(argIt->second);
+          // A buffer this kernel writes is not readable across lanes; a frozen
+          // output is loaded as an input and never written.
+          operand.readable = !internalSlotOutputs.count(src) || frozenSlotOutputs.count(src);
+          const auto& arg = result.args[argIt->second];
+          if (arg.shapeKnown) {
+            operand.known = true;
+            operand.shape = arg.shape;
+            operand.strides = arg.strides;
+            operand.dtype = arg.dtype;
+            operand.empty = arg.elementCount() == 0;
           }
-        } else {
-          std::string msg = "TritonIRBuilder: ROPE '" + slot.ident.opName + "' at slot " + std::to_string(si) +
-              " — missing required data: cosArgPtr=" + std::to_string(cosArgPtr ? 1 : 0) +
-              " sinArgPtr=" + std::to_string(sinArgPtr ? 1 : 0) +
-              " inShape.size=" + std::to_string(inShape.size()) +
-              " cosShape.size=" + std::to_string(cosShapeVec.size()) +
-              " nElements=" + std::to_string(nElements) +
-              ". Cannot compile.";
-          THROW_EXCEPTION(msg.c_str());
         }
-      } else if (slot.wiring.numInputs <= 2 && slot.wiring.numOutputs >= 1) {
-        // Position-offset ROPE (1 or 2 inputs): compute cos/sin inline from position.
-        // Input[0] = data, Input[1] = position offset (scalar, may be ext input).
-        // iArgs: [0]=ropeType, [2]=rotaryDims. tArgs: [0]=freqBase, [1]=freqScale.
-        int inputSrc = slot.wiring.inputSourceIndices[0];
-        int outSlot = slot.wiring.outputSlotIndices[0];
-
-        // Extract parameters from iArgs/tArgs (same as native fused_rope op)
-        int ropeType = (slot.args.numIArgs > 0 && slot.args.iArgs)
-                       ? static_cast<int>(slot.args.iArgs[0]) : 0;
-        int rotaryDims = (slot.args.numIArgs > 2 && slot.args.iArgs)
-                           ? static_cast<int>(slot.args.iArgs[2]) : 0;
-        float freqBase = (slot.args.numTArgs > 0 && slot.args.tArgs)
-                         ? static_cast<float>(slot.args.tArgs[0]) : 10000.0f;
-        float freqScale = (slot.args.numTArgs > 1 && slot.args.tArgs)
-                          ? static_cast<float>(slot.args.tArgs[1]) : 1.0f;
-
-        // Resolve input shape and dimensions
-        NDArray* inArr = resolveArr(inputSrc);
-        NDArray* outArr = resolveArr(outSlot);
-        std::vector<LongType> inShape;
-        if (inArr) {
-          for (int d = 0; d < inArr->rankOf(); d++) inShape.push_back(inArr->sizeAt(d));
-        } else {
-          inShape = resolveShapeLocal(inputSrc);
-        }
-
-        int inputRank = static_cast<int>(inShape.size());
-        int headDim = (inputRank > 0) ? static_cast<int>(inShape[inputRank - 1]) : 0;
-        int numHeads = (inputRank >= 3) ? static_cast<int>(inShape[inputRank - 2]) : 1;
-        // Match native fusedRoPE normalization exactly: a positive prefix smaller
-        // than headDim is rotary; zero, negative, or >= headDim means full-head.
-        int rotateDims = (rotaryDims > 0 && rotaryDims < headDim) ? rotaryDims : headDim;
-        int nElements = 0;
-        if (outArr) {
-          nElements = static_cast<int>(outArr->lengthOf());
-        } else if (!inShape.empty()) {
-          nElements = 1;
-          for (auto d : inShape) nElements *= static_cast<int>(d);
-        }
-
-        // Get position pointer (input[1] if present, otherwise position comes from iArgs)
-        mlir::Value posPtr;
-        if (slot.wiring.numInputs >= 2) {
-          int posSrc = slot.wiring.inputSourceIndices[1];
-          posPtr = getSlotArgPtr(posSrc);
-        }
-
-        // Keep position-offset RoPE in registers whenever every rotary pair
-        // fits in the SSA block. The gather-based emitter handles whole heads,
-        // safe head-aligned sub-tiles, NeoX pairs, and multiple positions.
-        auto ssaIt = ssaValues.find(inputSrc);
-        bool ssaBlockSized = false;
-        if (ssaIt != ssaValues.end()) {
-          auto ssaType =
-              mlir::dyn_cast<mlir::RankedTensorType>(ssaIt->second.getType());
-          ssaBlockSized = ssaType && ssaType.getRank() == 1
-                          && ssaType.getDimSize(0) == blockSize;
-        }
-        auto inPtr = getSlotArgPtr(inputSrc);
-        auto outPtr = getSlotArgPtr(outSlot);
-        bool canUseSSA = ssaBlockSized
-                         && hasBlockLocalRoPEPairs(
-                                blockSize, headDim, ropeType, rotateDims)
-                         && posPtr;
-
-        if (canUseSSA) {
-          auto result = emitRoPEPositionSSA(
-              builder, loc, ssaIt->second, posPtr, pid, blockSize,
-              headDim, numHeads, freqBase, freqScale,
-              ropeType, rotateDims, nElements);
-          result = emulateNativePrecision(result, si);
-          for (int o = 0; o < slot.wiring.numOutputs; o++) {
-            ssaValues[slot.wiring.outputSlotIndices[o]] = result;
+        NDArray* arr = resolveArr(src);
+        if (!operand.known && arr) {
+          operand.known = true;
+          for (int d = 0; d < arr->rankOf(); d++) operand.shape.push_back(arr->sizeAt(d));
+          operand.dtype = arr->dataType();
+        } else if (!operand.known) {
+          auto cit = cachedShapeInfoMap.find(src);
+          if (cit != cachedShapeInfoMap.end() && cit->second) {
+            operand.known = true;
+            const LongType rank = shape::rank(cit->second);
+            for (int d = 0; d < rank; d++) operand.shape.push_back(shape::shapeOf(cit->second)[d]);
+            operand.dtype = ArrayOptions::dataType(cit->second);
           }
-        } else if (inPtr && outPtr && posPtr) {
-          // Non-head-aligned blocks retain the addressable implementation.
-          // If the producer is still in SSA, materialize this block before the
-          // pointer emitter performs paired loads.
-          if (ssaBlockSized) {
-            auto ptrType =
-                mlir::cast<mlir::triton::PointerType>(inPtr.getType());
-            auto elemType = ptrType.getPointeeType();
-            auto ptrTensorType =
-                mlir::RankedTensorType::get({blockSize}, ptrType);
-            auto splatPtr = builder.create<mlir::triton::SplatOp>(
-                loc, ptrTensorType, inPtr);
-            auto ptrs = builder.create<mlir::triton::AddPtrOp>(
-                loc, ptrTensorType, splatPtr, offsets);
-            auto storeVal =
-                castTo(builder, loc, ssaIt->second, elemType);
-            auto srcMask = getSlotMask(inputSrc);
-            builder.create<mlir::triton::StoreOp>(
-                loc, ptrs, storeVal, srcMask,
-                mlir::triton::CacheModifier::NONE,
-                mlir::triton::EvictionPolicy::NORMAL);
-          }
-
-          emitRoPEPositionSection(
-              builder, loc, pid, blockSize, inPtr, posPtr, outPtr,
-              inShape, ropeType, rotateDims,
-              freqBase, freqScale, nElements);
-
-          DataType outDtype =
-              outArr ? outArr->dataType() : resolveDtypeLocal(outSlot);
-          auto loaded = loadBackFromBuffer(outSlot, outDtype);
-          if (loaded) {
-            loaded = emulateNativePrecision(loaded, si);
-            for (int o = 0; o < slot.wiring.numOutputs; o++) {
-              ssaValues[slot.wiring.outputSlotIndices[o]] = loaded;
-            }
-          }
-        } else {
-          std::string msg =
-              "TritonIRBuilder: ROPE '" + slot.ident.opName +
-              "' at slot " + std::to_string(si) +
-              " — position-offset ROPE has no valid SSA or pointer path:"
-              " headDim=" + std::to_string(headDim) +
-              " numHeads=" + std::to_string(numHeads) +
-              " blockSize=" + std::to_string(blockSize) +
-              " hasSSA=" + std::to_string(ssaIt != ssaValues.end() ? 1 : 0) +
-              " ssaBlockSized=" + std::to_string(ssaBlockSized ? 1 : 0) +
-              " inPtr=" + std::to_string(inPtr ? 1 : 0) +
-              " outPtr=" + std::to_string(outPtr ? 1 : 0) +
-              " posPtr=" + std::to_string(posPtr ? 1 : 0);
-          THROW_EXCEPTION(msg.c_str());
         }
-      } else {
-        DSP_DIAG_SLOT(FALLBACK, si, "TritonIRBuilder: ROPE '%s' at slot %d — insufficient inputs(%d)",
-                  slot.ident.opName.c_str(), si, slot.wiring.numInputs);
+        if (arr && arr->isEmpty()) operand.empty = true;
+        return operand;
+      };
+      const RoPEEmission rope = resolveRoPE(slot, si, ropeOperand);
+      auto rejectRoPE = [&](const std::string& why) {
+        std::string msg = "TritonIRBuilder::buildModule: " + slot.ident.opName + " at slot " +
+                          std::to_string(si) + " " + why;
+        THROW_EXCEPTION(msg.c_str());
+      };
+      const LongType total = shapeElements(rope.input.shape);
+      if (rope.input.shape != groupOutputShape) rejectRoPE("does not span the kernel's output shape");
+
+      // Lane i of this block holds logical element logical[i] of every operand
+      // of the kernel's output shape.
+      mlir::Value logical = offsets;
+      mlir::Value laneMask = mask;
+      int blockStride = blockSize;
+      if (normMultiRow) {
+        if (normPaddedRowLen != blockSize || normNumRows * normLogicalRowLen != total) {
+          rejectRoPE("does not fit the kernel's multi-row normalization layout");
+        }
+        auto rowLen = builder.create<mlir::arith::ConstantIntOp>(loc, normLogicalRowLen, 32);
+        auto rowBase = builder.create<mlir::arith::MulIOp>(loc, pid, rowLen);
+        auto rowBaseSplat = builder.create<mlir::triton::SplatOp>(loc, i32TensorType, rowBase);
+        logical = builder.create<mlir::arith::AddIOp>(loc, rowBaseSplat, range);
+        laneMask = builder.create<mlir::arith::CmpIOp>(
+            loc, mlir::arith::CmpIPredicate::slt, range,
+            builder.create<mlir::triton::SplatOp>(loc, i32TensorType, rowLen));
+        blockStride = static_cast<int>(normLogicalRowLen);
+      } else if (!result.useDynamicGrid && static_cast<LongType>(result.gridX) * blockSize < total) {
+        rejectRoPE("runs on " + std::to_string(result.gridX) + " blocks of " + std::to_string(blockSize) +
+                   " lanes, fewer than its " + std::to_string(total) + " elements");
       }
+      auto inBounds = builder.create<mlir::arith::CmpIOp>(
+          loc, mlir::arith::CmpIPredicate::slt, logical,
+          splatConstantI32(builder, loc, i32TensorType, static_cast<int>(total)));
+      laneMask = builder.create<mlir::arith::AndIOp>(loc, laneMask, inBounds);
+
+      const int inputSrc = slot.wiring.inputSourceIndices[0];
+      mlir::Value inputSSA;
+      auto ssaIt = ssaValues.find(inputSrc);
+      if (ssaIt != ssaValues.end()) {
+        auto ssaType = mlir::dyn_cast<mlir::RankedTensorType>(ssaIt->second.getType());
+        if (ssaType && ssaType.getRank() == 1 && ssaType.getDimSize(0) == blockSize) inputSSA = ssaIt->second;
+      }
+      // Partners come from the block's SSA tile when every pair lies inside
+      // it, otherwise from the input buffer.
+      const bool gather = inputSSA && hasBlockLocalRoPEPairs(blockStride, rope.headDim,
+                                                             rope.interleaved ? 1 : 0, rope.rotateDims);
+      if (!gather && !(rope.input.readable && rope.input.ptr)) {
+        rejectRoPE("has pairs that cross its block and an input this kernel produces");
+      }
+      ssaValues[slot.wiring.outputSlotIndices[0]] =
+          emitRoPE(builder, loc, rope, logical, laneMask, inputSSA, gather, blockSize);
 
     } else if (cat == TritonOpCategory::DATA_MOVEMENT) {
-      // ─── DATA MOVEMENT: dispatch to appropriate section emitter ───
-      std::string opLower = slot.ident.opName;
-      std::transform(opLower.begin(), opLower.end(), opLower.begin(), ::tolower);
-      std::string opKey = normalizeOpToken(slot.ident.opName);
-
-      if (slot.wiring.numInputs < 1 || slot.wiring.numOutputs < 1) {
-        DSP_DIAG_SLOT(FALLBACK, si, "TritonIRBuilder: data movement '%s' at slot %d — insufficient inputs(%d)/outputs(%d)",
-                  slot.ident.opName.c_str(), si, slot.wiring.numInputs, slot.wiring.numOutputs);
-      } else if (opKey == "gather" || opKey == "gathernd") {
-        // ─── GATHER ───
-        int dataSrc = slot.wiring.inputSourceIndices[0];
-        int idxSrc = (slot.wiring.numInputs >= 2) ? slot.wiring.inputSourceIndices[1] : dataSrc;
-        int outSlot = slot.wiring.outputSlotIndices[0];
-
-        auto dataPtr = getSlotArgPtr(dataSrc);
-        auto idxPtr = getSlotArgPtr(idxSrc);
-        auto outPtr = getSlotArgPtr(outSlot);
-        NDArray* dataArr = resolveArr(dataSrc);
-        NDArray* idxArr = resolveArr(idxSrc);
-        NDArray* outArr = resolveArr(outSlot);
-
-        if (dataPtr && idxPtr && outPtr && dataArr && outArr) {
-          std::vector<LongType> dataShape, indicesShape;
-          for (int d = 0; d < dataArr->rankOf(); d++) dataShape.push_back(dataArr->sizeAt(d));
-          if (idxArr) {
-            for (int d = 0; d < idxArr->rankOf(); d++) indicesShape.push_back(idxArr->sizeAt(d));
-          }
-          int nElements = static_cast<int>(outArr->lengthOf());
-          int axis = 0;
-          if (slot.args.numIArgs > 0 && slot.args.iArgs) {
-            axis = static_cast<int>(slot.args.iArgs[0]);
-          }
-          bool gatherNd = (opKey == "gathernd");
-
-          emitGatherSection(builder, loc, pid, blockSize,
-                            dataPtr, idxPtr, outPtr, axis,
-                            dataShape, indicesShape, nElements, gatherNd);
-
-          auto loaded = loadBackFromBuffer(outSlot, outArr->dataType());
-          if (loaded) {
-            for (int o = 0; o < slot.wiring.numOutputs; o++) ssaValues[slot.wiring.outputSlotIndices[o]] = loaded;
-          }
-        } else {
-          std::string msg = "TritonIRBuilder: gather '" + slot.ident.opName + "' at slot " + std::to_string(si) +
-              " — missing kernel arg ptrs/arrays. Cannot compile.";
-          THROW_EXCEPTION(msg.c_str());
-        }
-
-      } else if (opLower == "concat") {
-        // ─── CONCAT ───
-        int outSlot = slot.wiring.outputSlotIndices[0];
-        auto outPtr = getSlotArgPtr(outSlot);
-        NDArray* outArr = resolveArr(outSlot);
-
-        std::vector<mlir::Value> inPtrs;
-        std::vector<std::vector<LongType>> inShapes;
-        std::vector<std::vector<LongType>> inStrides;
-        bool allValid = outPtr && outArr;
-
-        for (int inp = 0; inp < slot.wiring.numInputs && allValid; inp++) {
-          int src = slot.wiring.inputSourceIndices[inp];
-          auto ptr = getSlotArgPtr(src);
-          NDArray* arr = resolveArr(src);
-          if (ptr && arr) {
-            inPtrs.push_back(ptr);
-            std::vector<LongType> shape;
-            std::vector<LongType> strides;
-            for (int d = 0; d < arr->rankOf(); d++) {
-              shape.push_back(arr->sizeAt(d));
-              strides.push_back(arr->strideAt(d));
-            }
-            inShapes.push_back(shape);
-            inStrides.push_back(strides);
-          } else {
-            allValid = false;
-          }
-        }
-
-        if (allValid && !inPtrs.empty()) {
-          int nElements = static_cast<int>(outArr->lengthOf());
-          int axis = (slot.args.numIArgs > 0 && slot.args.iArgs) ? static_cast<int>(slot.args.iArgs[0]) : 0;
-
-          emitConcatSection(builder, loc, pid, blockSize,
-                            inPtrs, outPtr, axis, inShapes, inStrides, nElements);
-
-          auto loaded = loadBackFromBuffer(outSlot, outArr->dataType());
-          if (loaded) {
-            for (int o = 0; o < slot.wiring.numOutputs; o++) ssaValues[slot.wiring.outputSlotIndices[o]] = loaded;
-          }
-        } else {
-          std::string msg = "TritonIRBuilder: concat '" + slot.ident.opName + "' at slot " + std::to_string(si) +
-              " — missing kernel arg ptrs/arrays. Cannot compile.";
-          THROW_EXCEPTION(msg.c_str());
-        }
-
-      } else if (opLower == "split" || opLower == "split_v") {
-        // ─── SPLIT ───
-        int dataSrc = slot.wiring.inputSourceIndices[0];
-        auto dataPtr = getSlotArgPtr(dataSrc);
-        NDArray* dataArr = resolveArr(dataSrc);
-
-        std::vector<mlir::Value> outPtrs;
-        bool allValid = dataPtr && dataArr;
-        for (int o = 0; o < slot.wiring.numOutputs && allValid; o++) {
-          int oSlot = slot.wiring.outputSlotIndices[o];
-          auto ptr = getSlotArgPtr(oSlot);
-          if (ptr) {
-            outPtrs.push_back(ptr);
-          } else {
-            allValid = false;
-          }
-        }
-
-        if (allValid && !outPtrs.empty()) {
-          std::vector<LongType> dataShape;
-          for (int d = 0; d < dataArr->rankOf(); d++) dataShape.push_back(dataArr->sizeAt(d));
-          int numSplits = slot.wiring.numOutputs;
-          int nElements = static_cast<int>(dataArr->lengthOf());
-          int rank = static_cast<int>(dataShape.size());
-
-          bool isSplitV = (opLower.find("split_v") != std::string::npos ||
-                           opLower.find("splitv") != std::string::npos);
-          int splitAxis = 0;
-          if (isSplitV) {
-            // SplitV iArgs: [splitDim, numSplit]
-            if (slot.args.numIArgs > 0 && slot.args.iArgs) splitAxis = static_cast<int>(slot.args.iArgs[0]);
-          } else {
-            // Split iArgs: [numSplit, splitDim] (most common) or [splitDim]
-            if (slot.args.numIArgs > 1 && slot.args.iArgs) splitAxis = static_cast<int>(slot.args.iArgs[1]);
-            else if (slot.args.numIArgs > 0 && slot.args.iArgs) splitAxis = static_cast<int>(slot.args.iArgs[0]);
-          }
-          if (splitAxis < 0) splitAxis += rank;
-          if (splitAxis < 0 || splitAxis >= rank) splitAxis = 0;
-
-          if (isSplitV && slot.wiring.numInputs >= 2) {
-            // SplitV: variable chunk sizes from input[1]
-            int sizesSrc = slot.wiring.inputSourceIndices[1];
-            NDArray* sizesArr = resolveArr(sizesSrc);
-            if (sizesArr && !dataShape.empty()) {
-              int axisOffset = 0;
-              for (int o2 = 0; o2 < slot.wiring.numOutputs && o2 < static_cast<int>(outPtrs.size()); o2++) {
-                int chunkAxisSize = (o2 < static_cast<int>(sizesArr->lengthOf()))
-                    ? static_cast<int>(sizesArr->e<int>(o2)) : 1;
-                std::vector<int> begins(rank, 0);
-                std::vector<int> ends;
-                for (int d = 0; d < rank; d++) ends.push_back(static_cast<int>(dataShape[d]));
-                begins[splitAxis] = axisOffset;
-                ends[splitAxis] = axisOffset + chunkAxisSize;
-                std::vector<int> strides(rank, 1);
-                int chunkTotalElements = 1;
-                for (int d = 0; d < rank; d++)
-                  chunkTotalElements *= (d == splitAxis) ? chunkAxisSize : static_cast<int>(dataShape[d]);
-                emitSliceSection(builder, loc, pid, blockSize, dataPtr, outPtrs[o2],
-                                 begins, ends, strides, dataShape, chunkTotalElements);
-                axisOffset += chunkAxisSize;
-              }
-            } else {
-              emitSplitSection(builder, loc, pid, blockSize,
-                               dataPtr, outPtrs, splitAxis, numSplits, dataShape, nElements);
-            }
-          } else {
-            emitSplitSection(builder, loc, pid, blockSize,
-                             dataPtr, outPtrs, splitAxis, numSplits, dataShape, nElements);
-          }
-
-          // Load back each output for downstream SSA
-          for (int o = 0; o < slot.wiring.numOutputs; o++) {
-            int oSlot = slot.wiring.outputSlotIndices[o];
-            NDArray* oArr = resolveArr(oSlot);
-            DataType dt = oArr ? oArr->dataType() : FLOAT32;
-            auto loaded = loadBackFromBuffer(oSlot, dt);
-            if (loaded) ssaValues[oSlot] = loaded;
-          }
-        } else {
-          std::string msg = "TritonIRBuilder: split '" + slot.ident.opName + "' at slot " + std::to_string(si) +
-              " — missing kernel arg ptrs. Cannot compile.";
-          THROW_EXCEPTION(msg.c_str());
-        }
-
-      } else if (opLower == "tile" || opLower == "broadcast_to") {
-        // ─── TILE / BROADCAST_TO ───
-        // broadcast_to is semantically identical to tile: for each dimension where
-        // input size is 1 and output size is N, the repeat factor is N. We derive
-        // repeats from the output/input shape ratio, which works for both ops.
-        int dataSrc = slot.wiring.inputSourceIndices[0];
-        int outSlot = slot.wiring.outputSlotIndices[0];
-        auto dataPtr = getSlotArgPtr(dataSrc);
-        auto outPtr = getSlotArgPtr(outSlot);
-        NDArray* dataArr = resolveArr(dataSrc);
-        NDArray* outArr = resolveArr(outSlot);
-
-        if (dataPtr && outPtr && dataArr && outArr) {
-          std::vector<LongType> inputShape;
-          for (int d = 0; d < dataArr->rankOf(); d++) inputShape.push_back(dataArr->sizeAt(d));
-          // Derive repeats from output/input shape ratio
-          std::vector<int> repeats;
-          for (int d = 0; d < outArr->rankOf() && d < dataArr->rankOf(); d++) {
-            repeats.push_back(static_cast<int>(outArr->sizeAt(d) / std::max(dataArr->sizeAt(d), (LongType)1)));
-          }
-          int nElements = static_cast<int>(outArr->lengthOf());
-
-          emitTileSection(builder, loc, pid, blockSize,
-                          dataPtr, outPtr, inputShape, repeats, nElements);
-
-          auto loaded = loadBackFromBuffer(outSlot, outArr->dataType());
-          if (loaded) {
-            for (int o = 0; o < slot.wiring.numOutputs; o++) ssaValues[slot.wiring.outputSlotIndices[o]] = loaded;
-          }
-        } else {
-          std::string msg = "TritonIRBuilder: " + slot.ident.opName + " at slot " + std::to_string(si) +
-              " — missing kernel arg ptrs. Cannot compile.";
-          THROW_EXCEPTION(msg.c_str());
-        }
-
-      } else if (opLower == "strided_slice") {
-        // ─── STRIDED SLICE ───
-        int dataSrc = slot.wiring.inputSourceIndices[0];
-        int outSlot = slot.wiring.outputSlotIndices[0];
-        auto dataPtr = getSlotArgPtr(dataSrc);
-        auto outPtr = getSlotArgPtr(outSlot);
-        NDArray* dataArr = resolveArr(dataSrc);
-        NDArray* outArr = resolveArr(outSlot);
-
-        if (dataPtr && outPtr && dataArr && outArr) {
-          std::vector<LongType> inputShape;
-          for (int d = 0; d < dataArr->rankOf(); d++) inputShape.push_back(dataArr->sizeAt(d));
-          std::vector<int> begins, ends, strides;
-          resolveStridedSliceParams(slot, inputShape, resolveArr, begins, ends, strides);
-          int nElements = static_cast<int>(outArr->lengthOf());
-
-          emitSliceSection(builder, loc, pid, blockSize,
-                           dataPtr, outPtr, begins, ends, strides,
-                           inputShape, nElements);
-
-          auto loaded = loadBackFromBuffer(outSlot, outArr->dataType());
-          if (loaded) {
-            for (int o = 0; o < slot.wiring.numOutputs; o++) ssaValues[slot.wiring.outputSlotIndices[o]] = loaded;
-          }
-        } else {
-          std::string msg = "TritonIRBuilder: strided_slice '" + slot.ident.opName + "' at slot " + std::to_string(si) +
-              " — missing kernel arg ptrs. Cannot compile.";
-          THROW_EXCEPTION(msg.c_str());
-        }
-
-      } else if (opLower == "stack") {
-        // ─── STACK: treat as concat (stack = unsqueeze + concat along new axis) ───
-        int outSlot = slot.wiring.outputSlotIndices[0];
-        auto outPtr = getSlotArgPtr(outSlot);
-        NDArray* outArr = resolveArr(outSlot);
-
-        std::vector<mlir::Value> inPtrs;
-        std::vector<std::vector<LongType>> inShapes;
-        std::vector<std::vector<LongType>> inStrides;
-        bool allValid = outPtr && outArr;
-
-        for (int inp = 0; inp < slot.wiring.numInputs && allValid; inp++) {
-          int src = slot.wiring.inputSourceIndices[inp];
-          auto ptr = getSlotArgPtr(src);
-          NDArray* arr = resolveArr(src);
-          if (ptr && arr) {
-            inPtrs.push_back(ptr);
-            std::vector<LongType> shape;
-            std::vector<LongType> strides;
-            for (int d = 0; d < arr->rankOf(); d++) {
-              shape.push_back(arr->sizeAt(d));
-              strides.push_back(arr->strideAt(d));
-            }
-            inShapes.push_back(shape);
-            inStrides.push_back(strides);
-          } else {
-            allValid = false;
-          }
-        }
-
-        if (allValid && !inPtrs.empty()) {
-          int nElements = static_cast<int>(outArr->lengthOf());
-          int axis = (slot.args.numIArgs > 0 && slot.args.iArgs) ? static_cast<int>(slot.args.iArgs[0]) : 0;
-          // Stack = unsqueeze + concat: insert dim=1 at axis for each input shape
-          for (auto& shape : inShapes) {
-            shape.insert(shape.begin() + axis, 1);
-          }
-          for (auto& strides : inStrides) {
-            strides.insert(strides.begin() + axis, 0);
-          }
-          emitConcatSection(builder, loc, pid, blockSize,
-                            inPtrs, outPtr, axis, inShapes, inStrides, nElements);
-
-          auto loaded = loadBackFromBuffer(outSlot, outArr->dataType());
-          if (loaded) {
-            for (int o = 0; o < slot.wiring.numOutputs; o++) ssaValues[slot.wiring.outputSlotIndices[o]] = loaded;
-          }
-        } else {
-          std::string msg = "TritonIRBuilder: stack '" + slot.ident.opName + "' at slot " + std::to_string(si) +
-              " — missing kernel arg ptrs. Cannot compile.";
-          THROW_EXCEPTION(msg.c_str());
-        }
-
-      } else if (opLower == "scatter_nd" || opLower == "scatter_nd_update") {
-        // ─── SCATTER_ND: copy data + scatter updates at indexed positions ───
-        // scatter_nd needs 3 inputs: data, indices, updates
-        // Output = copy of data with updates scattered at indexed positions
-        if (slot.wiring.numInputs >= 3 && slot.wiring.numOutputs >= 1) {
-          int dataSrc = slot.wiring.inputSourceIndices[0];
-          int idxSrc = slot.wiring.inputSourceIndices[1];
-          int updSrc = slot.wiring.inputSourceIndices[2];
-          int outSlot = slot.wiring.outputSlotIndices[0];
-
-          auto dataArgIt = slotToArgIdx.find(dataSrc);
-          auto idxArgIt = slotToArgIdx.find(idxSrc);
-          auto updArgIt = slotToArgIdx.find(updSrc);
-          auto outArgIt = slotToArgIdx.find(outSlot);
-
-          NDArray* dataArr = resolveArr(dataSrc);
-          int nElem = dataArr ? static_cast<int>(dataArr->lengthOf()) : 0;
-
-          if (dataArgIt != slotToArgIdx.end() && idxArgIt != slotToArgIdx.end() &&
-              updArgIt != slotToArgIdx.end() && outArgIt != slotToArgIdx.end() && nElem > 0) {
-            auto dPtr = getBufferArg(dataArgIt->second);
-            auto iPtr = getBufferArg(idxArgIt->second);
-            auto uPtr = getBufferArg(updArgIt->second);
-            auto oPtr = getBufferArg(outArgIt->second);
-
-            std::vector<LongType> dataShape;
-            if (dataArr) {
-              for (int d = 0; d < dataArr->rankOf(); d++) dataShape.push_back(dataArr->sizeAt(d));
-            }
-            emitScatterNdSection(builder, loc, pid, blockSize, dPtr, iPtr, uPtr, oPtr, dataShape, nElem);
-
-            // Load result back for downstream SSA consumers
-            DataType outDtype = resolveDtypeLocal(outSlot);
-            auto result = loadBackFromBuffer(outSlot, outDtype);
-            if (result) {
-              for (int o = 0; o < slot.wiring.numOutputs; o++) ssaValues[slot.wiring.outputSlotIndices[o]] = result;
-            }
-          } else {
-            std::string msg = "TritonIRBuilder: scatter_nd '" + slot.ident.opName + "' at slot " + std::to_string(si) +
-                " — missing kernel arg ptrs. Cannot compile.";
-            THROW_EXCEPTION(msg.c_str());
-          }
-        } else if (slot.wiring.numInputs >= 1) {
-          auto inputIt = ssaValues.find(slot.wiring.inputSourceIndices[0]);
-          if (inputIt != ssaValues.end()) {
-            for (int o = 0; o < slot.wiring.numOutputs; o++) ssaValues[slot.wiring.outputSlotIndices[o]] = inputIt->second;
-          }
-        }
-
-      } else {
-        // Unknown data movement op — fail compilation instead of producing garbage
-        std::string msg = "TritonIRBuilder: unhandled data movement op '" + slot.ident.opName + "' at slot " +
-            std::to_string(si) + ". No emitter available. Cannot compile.";
-        THROW_EXCEPTION(msg.c_str());
-      }
+      // Unreachable: buildModule sends every range holding data movement to
+      // buildSectionedModule, whose emitters address each operand through its strides.
+      std::string msg = "TritonIRBuilder::buildModule: data movement '" + slot.ident.opName + "' at slot " +
+          std::to_string(si) + " reached the non-sectioned path; data movement is built by buildSectionedModule";
+      THROW_EXCEPTION(msg.c_str());
 
     } else if (cat == TritonOpCategory::CONSTANT_GENERATION) {
       // Constant generation ops (shape_of, create, set_scalar, ones_as, range):
@@ -5012,26 +4431,6 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
             requiredBarriers, std::max(0, static_cast<int>(sections.size()) - 1),
             needsGridSync ? 1 : 0, useMultiPhaseLaunch ? 1 : 0);
 
-  // ── Force-external inputs for ROPE ops (same as buildModule) ──
-  std::unordered_set<int> forceExternalInputsSectioned;
-  for (int i = startSlot; i <= endSlot; i++) {
-    auto cat = getOpCategory(slots[i].ident.opName);
-    if (cat == TritonOpCategory::ROPE && slots[i].wiring.numInputs >= 3) {
-      int cosSrc = slots[i].wiring.inputSourceIndices[1];
-      int sinSrc = slots[i].wiring.inputSourceIndices[2];
-      if (internalSlotOutputs.count(cosSrc)) {
-        forceExternalInputsSectioned.insert(cosSrc);
-        DSP_DIAG(COMPILE, "TritonIRBuilder(sectioned): ROPE '%s' at slot %d: forcing internal cos src %d to kernel arg",
-                  slots[i].ident.opName.c_str(), i, cosSrc);
-      }
-      if (internalSlotOutputs.count(sinSrc)) {
-        forceExternalInputsSectioned.insert(sinSrc);
-        DSP_DIAG(COMPILE, "TritonIRBuilder(sectioned): ROPE '%s' at slot %d: forcing internal sin src %d to kernel arg",
-                  slots[i].ident.opName.c_str(), i, sinSrc);
-      }
-    }
-  }
-
   // Input args: external inputs or outputs from slots BEFORE this segment
   std::vector<TritonKernelArg> inputArgs;
   std::unordered_set<int> seenInputs;
@@ -5068,7 +4467,7 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
           }
           inputArgs.push_back(arg);
         }
-      } else if (!internalSlotOutputs.count(srcIdx) || forceExternalInputsSectioned.count(srcIdx)) {
+      } else if (!internalSlotOutputs.count(srcIdx)) {
         auto shape = resolveShape(srcIdx);
         auto dtype = resolveDtype(srcIdx);
         bool hasLiveArr = (srcIdx < totalOutputSlots && outputSlots && outputSlots[srcIdx]);
@@ -5592,12 +4991,16 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
     // Use per-slot element count when available.
     // A global n_elements can be larger than this slot (e.g., concat/split chains),
     // which would allow out-of-bounds loads while populating section SSA values.
+    // A rank-0 slot has an empty shape but one element; only an unresolved
+    // slot (-1) falls back to the section-wide count.
     mlir::Value slotNValue = nElementsArg;
     auto slotShape = resolveShape(slotIdx);
-    LongType slotElements = shapeLength(slotShape);
-    if (slotElements > 0) {
+    LongType slotElements = resolveLength(slotIdx);
+    if (slotElements >= 0) {
       if (slotElements > static_cast<LongType>(2147483647)) {
-        slotElements = static_cast<LongType>(2147483647);
+        std::string msg = "TritonIRBuilder::buildSectionedModule: slot " + std::to_string(slotIdx) + " has " +
+                          std::to_string(slotElements) + " elements, beyond i32 section addressing";
+        THROW_EXCEPTION(msg.c_str());
       }
       slotNValue = builder.create<mlir::arith::ConstantIntOp>(
           loc, static_cast<int>(slotElements), 32);
@@ -5607,7 +5010,12 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
     auto mask = builder.create<mlir::arith::CmpIOp>(
         loc, mlir::arith::CmpIPredicate::slt, offsets, splatN);
     auto splatPtr = builder.create<mlir::triton::SplatOp>(loc, ptrTensorType, argPtr);
-    auto ptrs = builder.create<mlir::triton::AddPtrOp>(loc, ptrTensorType, splatPtr, offsets);
+    // Section emitters store a view output through its own strides; reload
+    // each logical lane from the same physical element.
+    mlir::Value address = offsets;
+    if (!slotShape.empty())
+      address = emitOperandOffset(builder, loc, offsets, slotShape, resolveStrides(slotIdx));
+    auto ptrs = builder.create<mlir::triton::AddPtrOp>(loc, ptrTensorType, splatPtr, address);
     return builder.create<mlir::triton::LoadOp>(loc, ptrs.getResult(), mask.getResult(),
         mlir::Value(), mlir::triton::CacheModifier::NONE,
         mlir::triton::EvictionPolicy::NORMAL, false);
@@ -5626,6 +5034,28 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
     if (computeType == storageType) return value;
     auto stored = castTo(builder, loc, value, storageType);
     return castTo(builder, loc, stored, computeType);
+  };
+
+  // Data-movement and convolution sections bake a slot's geometry into the
+  // kernel. A slot the baked kernel cannot reproduce exactly fails the
+  // compile, and the range runs natively instead.
+  auto rejectSlot = [&](int si, const std::string& why) {
+    std::string msg = "TritonIRBuilder::buildSectionedModule: " + slots[si].ident.opName + " at slot " +
+                      std::to_string(si) + " " + why;
+    THROW_EXCEPTION(msg.c_str());
+  };
+  // Element count of an operand; section lanes address it with i32.
+  auto sectionElements = [&](int si, int srcIdx) -> int {
+    const LongType length = resolveLength(srcIdx);
+    if (length < 0) rejectSlot(si, "has an unresolved operand " + std::to_string(srcIdx));
+    if (length > static_cast<LongType>(std::numeric_limits<int>::max()))
+      rejectSlot(si, "has an operand of " + std::to_string(length) + " elements, beyond i32 section addressing");
+    return static_cast<int>(length);
+  };
+  auto boundSlotArg = [&](int si, int srcIdx) -> mlir::Value {
+    auto ptr = getSlotArgPtr(srcIdx);
+    if (!ptr) rejectSlot(si, "has no kernel argument for operand " + std::to_string(srcIdx));
+    return ptr;
   };
 
   // ── Step 6: Emit sections ──
@@ -7014,255 +6444,67 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
             builder.create<mlir::scf::YieldOp>(loc);
             builder.setInsertionPointAfter(rowIf);
           } else if (cat == TritonOpCategory::ROPE) {
-            // ─── ROPE: paired elementwise rotation ───
-            if (slot.wiring.numInputs >= 3 && slot.wiring.numOutputs >= 1) {
-              int inputSrc2 = slot.wiring.inputSourceIndices[0];
-              int cosSrc = slot.wiring.inputSourceIndices[1];
-              int sinSrc = slot.wiring.inputSourceIndices[2];
-              int outSlot2 = slot.wiring.outputSlotIndices[0];
-
-              auto inPtr2 = getSlotArgPtr(inputSrc2);
-              auto cosPtr2 = getSlotArgPtr(cosSrc);
-              auto sinPtr2 = getSlotArgPtr(sinSrc);
-              auto outPtr2 = getSlotArgPtr(outSlot2);
-
-              NDArray* inArr2 = resolveArr(inputSrc2);
-              NDArray* cosArr2 = resolveArr(cosSrc);
-              NDArray* outArr2 = resolveArr(outSlot2);
-
-              // Resolve shapes: prefer live arrays, fall back to cached shape info
-              std::vector<LongType> inShapeVec, cosShapeVec2;
-              if (inArr2) {
-                for (int d = 0; d < inArr2->rankOf(); d++) inShapeVec.push_back(inArr2->sizeAt(d));
-              } else {
-                inShapeVec = resolveShape(inputSrc2);
-              }
-              if (cosArr2) {
-                for (int d = 0; d < cosArr2->rankOf(); d++) cosShapeVec2.push_back(cosArr2->sizeAt(d));
-              } else {
-                cosShapeVec2 = resolveShape(cosSrc);
-              }
-
-              int nElems = 0;
-              if (outArr2) {
-                nElems = static_cast<int>(outArr2->lengthOf());
-              } else if (!inShapeVec.empty()) {
-                nElems = 1;
-                for (auto d : inShapeVec) nElems *= static_cast<int>(d);
-              }
-
-              if (cosPtr2 && sinPtr2 && !inShapeVec.empty() && !cosShapeVec2.empty() && nElems > 0) {
-                // Extract headDim and numHeads from input shape
-                int inputRank2 = static_cast<int>(inShapeVec.size());
-                int headDim2 = (inputRank2 > 0) ? static_cast<int>(inShapeVec[inputRank2 - 1]) : 0;
-                int numHeads2 = (inputRank2 >= 3) ? static_cast<int>(inShapeVec[inputRank2 - 2]) : 1;
-
-                // Try SSA register-level path
-                auto ssaIt2 = ssaValues.find(inputSrc2);
-                bool canUseSSA2 = ssaIt2 != ssaValues.end()
-                                  && headDim2 > 0 && (headDim2 % 2 == 0)
-                                  && (blockSize % headDim2 == 0)
-                                  && (blockSize <= numHeads2 * headDim2);
-
-                if (canUseSSA2) {
-                  // Register-based ROPE — no store/reload needed
-                  auto result2 = emitRoPESSA(builder, loc, ssaIt2->second,
-                                              cosPtr2, sinPtr2, pid, blockSize,
-                                              headDim2, numHeads2, cosShapeVec2, nElems);
-                  for (int o = 0; o < slot.wiring.numOutputs; o++)
-                    ssaValues[slot.wiring.outputSlotIndices[o]] = result2;
-                } else if (inPtr2 && outPtr2) {
-                  // Pointer-based emitter (requires both input and output buffer pointers)
-                  auto maybeStoreSSA = [&](int srcIdx) {
-                    auto ssaIt3 = ssaValues.find(srcIdx);
-                    auto argIt2 = slotToArgIdx.find(srcIdx);
-                    if (ssaIt3 != ssaValues.end() && argIt2 != slotToArgIdx.end()) {
-                      auto funcArg2 = getBufferArg(argIt2->second);
-                      auto ptrType2 = mlir::cast<mlir::triton::PointerType>(funcArg2.getType());
-                      auto elemType2 = ptrType2.getPointeeType();
-                      auto ptrTensorType2 = mlir::RankedTensorType::get({blockSize}, ptrType2);
-                      auto splatPtr2 = builder.create<mlir::triton::SplatOp>(loc, ptrTensorType2, funcArg2);
-                      auto ptrs2 = builder.create<mlir::triton::AddPtrOp>(loc, ptrTensorType2, splatPtr2, offsets);
-                      auto storeVal2 = castTo(builder, loc, ssaIt3->second, elemType2);
-                      builder.create<mlir::triton::StoreOp>(loc, ptrs2, storeVal2, mask,
-                          mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL);
-                    }
-                  };
-                  maybeStoreSSA(inputSrc2);
-
-                  int ropeType2 = (slot.args.numIArgs > 0 && slot.args.iArgs) ? static_cast<int>(slot.args.iArgs[0]) : 0;
-                  emitRoPESection(builder, loc, pid, blockSize,
-                                  inPtr2, cosPtr2, sinPtr2, outPtr2,
-                                  inShapeVec, cosShapeVec2, ropeType2, nElems);
-
-                  // Reload result from buffer to SSA
-                  auto outArgIt2 = slotToArgIdx.find(outSlot2);
-                  if (outArgIt2 != slotToArgIdx.end()) {
-                    auto outFuncArg = getBufferArg(outArgIt2->second);
-                    auto outPtrType2 = mlir::cast<mlir::triton::PointerType>(outFuncArg.getType());
-                    auto outPtrTensorType2 = mlir::RankedTensorType::get({blockSize}, outPtrType2);
-                    auto splatOutPtr2 = builder.create<mlir::triton::SplatOp>(loc, outPtrTensorType2, outFuncArg);
-                    auto outPtrs2 = builder.create<mlir::triton::AddPtrOp>(loc, outPtrTensorType2, splatOutPtr2, offsets);
-                    auto reloaded = builder.create<mlir::triton::LoadOp>(loc,
-                        outPtrs2.getResult(), mask.getResult(), mlir::Value(),
-                        mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
-                    for (int o = 0; o < slot.wiring.numOutputs; o++) ssaValues[slot.wiring.outputSlotIndices[o]] = reloaded;
-                  }
-                } else {
-                  DSP_DIAG_SLOT(FALLBACK, si, "TritonIRBuilder(sectioned): ROPE '%s' at slot %d — "
-                            "SSA path unavailable and missing buffer pointers (inPtr=%d outPtr=%d)",
-                            slot.ident.opName.c_str(), si, inPtr2 ? 1 : 0, outPtr2 ? 1 : 0);
-                }
-              }
-            } else if (slot.wiring.numInputs >= 1 && slot.wiring.numInputs <= 2 &&
-                       slot.wiring.numOutputs >= 1) {
-              // Position-offset RoPE has data plus an optional scalar position input.
-              // The ordinary module builder handles this form separately; sectioned
-              // modules must do the same instead of silently leaving the output buffer
-              // unchanged.
-              int inputSrc2 = slot.wiring.inputSourceIndices[0];
-              int outSlot2 = slot.wiring.outputSlotIndices[0];
-              auto inPtr2 = getSlotArgPtr(inputSrc2);
-              auto outPtr2 = getSlotArgPtr(outSlot2);
-              mlir::Value posPtr2;
-              if (slot.wiring.numInputs >= 2) {
-                posPtr2 = getSlotArgPtr(slot.wiring.inputSourceIndices[1]);
-              }
-
-              NDArray* inArr2 = resolveArr(inputSrc2);
-              NDArray* outArr2 = resolveArr(outSlot2);
-              std::vector<LongType> inShapeVec;
-              if (inArr2) {
-                for (int d = 0; d < inArr2->rankOf(); d++) {
-                  inShapeVec.push_back(inArr2->sizeAt(d));
-                }
-              } else {
-                inShapeVec = resolveShape(inputSrc2);
-              }
-
-              int headDim2 = inShapeVec.empty()
-                                 ? 0
-                                 : static_cast<int>(inShapeVec.back());
-              int rotaryDims2 = (slot.args.numIArgs > 2 && slot.args.iArgs)
-                                    ? static_cast<int>(slot.args.iArgs[2])
-                                    : 0;
-              int rotateDims2 =
-                  (rotaryDims2 > 0 && rotaryDims2 < headDim2) ? rotaryDims2 : headDim2;
-              int ropeType2 = (slot.args.numIArgs > 0 && slot.args.iArgs)
-                                  ? static_cast<int>(slot.args.iArgs[0])
-                                  : 0;
-              float freqBase2 = (slot.args.numTArgs > 0 && slot.args.tArgs)
-                                    ? static_cast<float>(slot.args.tArgs[0])
-                                    : 10000.0f;
-              float freqScale2 = (slot.args.numTArgs > 1 && slot.args.tArgs)
-                                     ? static_cast<float>(slot.args.tArgs[1])
-                                     : 1.0f;
-              int nElems2 = 0;
-              if (outArr2) {
-                nElems2 = static_cast<int>(outArr2->lengthOf());
-              } else if (!inShapeVec.empty()) {
-                nElems2 = 1;
-                for (auto d : inShapeVec) {
-                  nElems2 *= static_cast<int>(d);
-                }
-              }
-
-              auto ssaIt2 = ssaValues.find(inputSrc2);
-              bool ssaBlockSized2 = false;
-              if (ssaIt2 != ssaValues.end()) {
-                auto ssaType2 = mlir::dyn_cast<mlir::RankedTensorType>(
-                    ssaIt2->second.getType());
-                ssaBlockSized2 = ssaType2 && ssaType2.getRank() == 1
-                                 && ssaType2.getDimSize(0) == blockSize;
-              }
-              bool canUseSSA2 = ssaBlockSized2
-                                && hasBlockLocalRoPEPairs(
-                                       blockSize, headDim2, ropeType2, rotateDims2)
-                                && posPtr2
-                                && nElems2 > 0;
-
-              if (canUseSSA2) {
-                auto result2 = emitRoPEPositionSSA(
-                    builder, loc, ssaIt2->second, posPtr2, pid, blockSize,
-                    headDim2,
-                    inShapeVec.size() >= 3
-                        ? static_cast<int>(inShapeVec[inShapeVec.size() - 2])
-                        : 1,
-                    freqBase2, freqScale2,
-                    ropeType2, rotateDims2, nElems2);
-                for (int o = 0; o < slot.wiring.numOutputs; o++) {
-                  ssaValues[slot.wiring.outputSlotIndices[o]] = result2;
-                }
-              } else {
-                if (!inPtr2 || !outPtr2 || !posPtr2
-                    || headDim2 <= 0 || nElems2 <= 0) {
-                  std::string msg =
-                      "TritonIRBuilder(sectioned): position-offset ROPE '" +
-                      slot.ident.opName + "' at slot " + std::to_string(si) +
-                      " has no valid SSA or pointer path: hasSSA=" +
-                      std::to_string(ssaIt2 != ssaValues.end() ? 1 : 0) +
-                      " ssaBlockSized=" +
-                      std::to_string(ssaBlockSized2 ? 1 : 0) +
-                      " inPtr=" + std::to_string(inPtr2 ? 1 : 0) +
-                      " outPtr=" + std::to_string(outPtr2 ? 1 : 0) +
-                      " posPtr=" + std::to_string(posPtr2 ? 1 : 0) +
-                      " blockSize=" + std::to_string(blockSize) +
-                      " headDim=" + std::to_string(headDim2) +
-                      " rotateDims=" + std::to_string(rotateDims2) +
-                      " ropeType=" + std::to_string(ropeType2) +
-                      " nElements=" + std::to_string(nElems2);
-                  THROW_EXCEPTION(msg.c_str());
-                }
-
-                emitRoPEPositionSection(
-                    builder, loc, pid, blockSize,
-                    inPtr2, posPtr2, outPtr2,
-                    inShapeVec, ropeType2, rotateDims2,
-                    freqBase2, freqScale2, nElems2);
-                customStoredOutputs.insert(outSlot2);
-
-                // Preserve an SSA value only for a consumer in this section.
-                bool consumedInSection = false;
-                for (int next = si + 1;
-                     next <= sec.endSlot && !consumedInSection; next++) {
-                  for (int inp = 0; inp < slots[next].wiring.numInputs; inp++) {
-                    if (slots[next].wiring.inputSourceIndices[inp] == outSlot2) {
-                      consumedInSection = true;
-                      break;
-                    }
-                  }
-                }
-                if (consumedInSection) {
-                  auto outPtrType2 =
-                      mlir::cast<mlir::triton::PointerType>(outPtr2.getType());
-                  auto outPtrTensorType2 =
-                      mlir::RankedTensorType::get({blockSize}, outPtrType2);
-                  auto splatOutPtr2 =
-                      builder.create<mlir::triton::SplatOp>(
-                          loc, outPtrTensorType2, outPtr2);
-                  auto outPtrs2 = builder.create<mlir::triton::AddPtrOp>(
-                      loc, outPtrTensorType2, splatOutPtr2, offsets);
-                  auto outN2 = builder.create<mlir::arith::ConstantIntOp>(
-                      loc, nElems2, 32);
-                  auto outNSplat2 = builder.create<mlir::triton::SplatOp>(
-                      loc, i32TensorType, outN2);
-                  auto outMask2 = builder.create<mlir::arith::CmpIOp>(
-                      loc, mlir::arith::CmpIPredicate::slt,
-                      offsets, outNSplat2);
-                  auto reloaded2 = builder.create<mlir::triton::LoadOp>(
-                      loc, outPtrs2.getResult(), outMask2.getResult(),
-                      mlir::Value(), mlir::triton::CacheModifier::NONE,
-                      mlir::triton::EvictionPolicy::NORMAL, false);
-                  ssaValues[outSlot2] = reloaded2;
-                }
-              }
-            } else {
-              DSP_DIAG_SLOT(FALLBACK, si,
-                            "TritonIRBuilder(sectioned): ROPE '%s' at slot %d has "
-                            "unsupported inputs=%d outputs=%d",
-                            slot.ident.opName.c_str(), si,
-                            slot.wiring.numInputs, slot.wiring.numOutputs);
+            // ─── ROPE: pair rotation, every operand addressed through its own strides ───
+            if (sec.type != KernelSectionType::ELEMENTWISE) {
+              rejectSlot(si, "is RoPE outside an elementwise section");
             }
+            auto ropeOperand = [&](int src) -> RoPEOperand {
+              RoPEOperand operand;
+              auto argIt = slotToArgIdx.find(src);
+              if (argIt != slotToArgIdx.end()) {
+                operand.ptr = getBufferArg(argIt->second);
+                // Sections share no grid barrier, so only a buffer no section
+                // of this kernel writes holds its value for every lane.
+                operand.readable = !internalSlotOutputs.count(src);
+                const auto& arg = result.args[argIt->second];
+                if (arg.shapeKnown) {
+                  operand.known = true;
+                  operand.shape = arg.shape;
+                  operand.strides = arg.strides;
+                  operand.dtype = arg.dtype;
+                  operand.empty = arg.elementCount() == 0;
+                }
+              }
+              const LongType length = resolveLength(src);
+              if (!operand.known && length >= 0) {
+                operand.known = true;
+                operand.shape = resolveShape(src);
+                operand.strides = resolveStrides(src);
+                operand.dtype = resolveDtype(src);
+              }
+              if (length == 0) operand.empty = true;
+              return operand;
+            };
+            const RoPEEmission rope = resolveRoPE(slot, si, ropeOperand);
+            if (rope.input.shape != secMaxOutputShape) rejectSlot(si, "does not span its section's output shape");
+            const LongType total = shapeElements(rope.input.shape);
+            if (static_cast<LongType>(std::max(1, sec.gridRequirement)) * blockSize < total) {
+              rejectSlot(si, "runs on " + std::to_string(sec.gridRequirement) + " blocks of " +
+                                 std::to_string(blockSize) + " lanes, fewer than its " + std::to_string(total) +
+                                 " elements");
+            }
+            mlir::Value laneMask = builder.create<mlir::arith::AndIOp>(
+                loc, mask,
+                builder.create<mlir::arith::CmpIOp>(
+                    loc, mlir::arith::CmpIPredicate::slt, offsets,
+                    splatConstantI32(builder, loc, i32TensorType, static_cast<int>(total))));
+
+            const int inputSrc = slot.wiring.inputSourceIndices[0];
+            mlir::Value inputSSA;
+            auto ssaIt = ssaValues.find(inputSrc);
+            if (ssaIt != ssaValues.end()) {
+              auto ssaType = mlir::dyn_cast<mlir::RankedTensorType>(ssaIt->second.getType());
+              if (ssaType && ssaType.getRank() == 1 && ssaType.getDimSize(0) == blockSize) inputSSA = ssaIt->second;
+            }
+            // Partners come from the block's SSA tile when every pair lies
+            // inside it, otherwise from the input buffer.
+            const bool gather = inputSSA && hasBlockLocalRoPEPairs(blockSize, rope.headDim,
+                                                                   rope.interleaved ? 1 : 0, rope.rotateDims);
+            if (!gather && !(rope.input.readable && rope.input.ptr)) {
+              rejectSlot(si, "has pairs that cross its block and an input this kernel produces");
+            }
+            ssaValues[slot.wiring.outputSlotIndices[0]] =
+                emitRoPE(builder, loc, rope, offsets, laneMask, inputSSA, gather, blockSize);
           } else if (cat == TritonOpCategory::CONSTANT_GENERATION) {
             // Constant generation ops produce values independent of input data.
             // Must emit proper constants — NOT forward input SSA values.
@@ -8035,431 +7277,460 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
 
       case KernelSectionType::GATHER:
       case KernelSectionType::GATHER_ND: {
+        // generic/transforms/gather{,Nd}.cpp. The kernel reads indices from a
+        // buffer and bakes the axis in, so the iArg-indices and tensor-axis forms
+        // stay native, as does gather_nd index checking (an op failure a kernel
+        // cannot report). Native writes nothing when the output or indices are empty.
+        const bool gatherNd = (sec.type == KernelSectionType::GATHER_ND);
         for (int si = sec.startSlot; si <= sec.endSlot; si++) {
           auto& slot = slots[si];
-          if (slot.wiring.numInputs < 1 || slot.wiring.numOutputs < 1) continue;
-          int dataSrc = slot.wiring.inputSourceIndices[0];
-          int idxSrc = (slot.wiring.numInputs >= 2) ? slot.wiring.inputSourceIndices[1] : dataSrc;
-          int outSlot = slot.wiring.outputSlotIndices[0];
-          auto dataPtr = getSlotArgPtr(dataSrc);
-          auto idxPtr = getSlotArgPtr(idxSrc);
-          auto outPtr = getSlotArgPtr(outSlot);
-          auto dataShape = resolveShape(dataSrc);
-          auto indicesShape = resolveShape(idxSrc);
-          auto outShape = resolveShape(outSlot);
-          if (dataPtr && idxPtr && outPtr && !dataShape.empty() && !outShape.empty()) {
-            int nElements = static_cast<int>(shapeLength(outShape));
-            int axis = (slot.args.numIArgs > 0 && slot.args.iArgs) ? static_cast<int>(slot.args.iArgs[0]) : 0;
-            bool gatherNd = (sec.type == KernelSectionType::GATHER_ND);
-            emitGatherSection(builder, loc, pid, blockSize, dataPtr, idxPtr, outPtr, axis,
-                              dataShape, indicesShape, nElements, gatherNd);
-            auto loaded = loadBlock(outSlot, resolveDtype(outSlot));
-            if (loaded) for (int o = 0; o < slot.wiring.numOutputs; o++) ssaValues[slot.wiring.outputSlotIndices[o]] = loaded;
-          }
+          if (normalizeOpToken(slot.ident.opName) != (gatherNd ? "gathernd" : "gather"))
+            rejectSlot(si, gatherNd ? "is not a gather_nd" : "is not a gather");
+          if (slot.wiring.numInputs != 2 || slot.wiring.numOutputs != 1)
+            rejectSlot(si, "needs exactly a data and an indices input and one output");
+          if (gatherNd && slot.args.numBArgs > 0 && slot.args.bArgs && slot.args.bArgs[0])
+            rejectSlot(si, "requests index checking");
+          const int dataSrc = slot.wiring.inputSourceIndices[0];
+          const int idxSrc = slot.wiring.inputSourceIndices[1];
+          const int outSlot = slot.wiring.outputSlotIndices[0];
+          if (isUnsignedIndexType(resolveDtype(idxSrc))) rejectSlot(si, "has unsigned indices");
+          const int nElements = sectionElements(si, outSlot);
+          if (nElements == 0 || sectionElements(si, idxSrc) == 0) continue;
+          if (sectionElements(si, dataSrc) == 0) rejectSlot(si, "gathers from an empty input");
+          const int axis = (slot.args.numIArgs > 0 && slot.args.iArgs) ? static_cast<int>(slot.args.iArgs[0]) : 0;
+          emitGatherSection(builder, loc, pid, blockSize, boundSlotArg(si, dataSrc), boundSlotArg(si, idxSrc),
+                            boundSlotArg(si, outSlot), axis, resolveShape(dataSrc), resolveStrides(dataSrc),
+                            resolveShape(idxSrc), resolveStrides(idxSrc), resolveShape(outSlot),
+                            resolveStrides(outSlot), nElements, gatherNd);
         }
         break;
       }
 
       case KernelSectionType::CONCAT: {
+        // generic/transforms/concat.cpp: the axis is INT_ARG(0), or the last
+        // input when B_ARG(0) is set, a value the kernel would freeze. Native
+        // drops empty inputs and concatenates a rank-0 input as a length-1
+        // vector; the emitter does the same.
         for (int si = sec.startSlot; si <= sec.endSlot; si++) {
           auto& slot = slots[si];
-          if (slot.wiring.numInputs < 1 || slot.wiring.numOutputs < 1) continue;
-          int outSlot = slot.wiring.outputSlotIndices[0];
-          auto outPtr = getSlotArgPtr(outSlot);
-          auto outShape = resolveShape(outSlot);
+          if (normalizeOpToken(slot.ident.opName) != "concat") rejectSlot(si, "is not a concat");
+          if (slot.args.numBArgs > 0 && slot.args.bArgs && slot.args.bArgs[0])
+            rejectSlot(si, "takes its axis from a tensor input");
+          if (slot.args.numIArgs < 1 || !slot.args.iArgs) rejectSlot(si, "has no axis iArg");
+          if (slot.wiring.numInputs < 1 || slot.wiring.numOutputs != 1)
+            rejectSlot(si, "needs at least one input and exactly one output");
+          const int outSlot = slot.wiring.outputSlotIndices[0];
+          const int nElements = sectionElements(si, outSlot);
+          if (nElements == 0) continue;
           std::vector<mlir::Value> inPtrs;
-          std::vector<std::vector<LongType>> inShapes;
-          std::vector<std::vector<LongType>> inStrides;
-          bool allValid = outPtr && !outShape.empty();
-          for (int inp = 0; inp < slot.wiring.numInputs && allValid; inp++) {
-            int src = slot.wiring.inputSourceIndices[inp];
-            auto ptr = getSlotArgPtr(src);
-            auto shape = resolveShape(src);
-            if (ptr && !shape.empty()) {
-              inPtrs.push_back(ptr);
-              inShapes.push_back(shape);
-              inStrides.push_back(resolveStrides(src));
-            } else allValid = false;
+          std::vector<std::vector<LongType>> inShapes, inStrides;
+          for (int inp = 0; inp < slot.wiring.numInputs; inp++) {
+            const int src = slot.wiring.inputSourceIndices[inp];
+            if (sectionElements(si, src) == 0) {
+              // Filtered out by the emitter; an empty operand need not have a kernel argument.
+              inPtrs.push_back(mlir::Value());
+              inShapes.push_back(std::vector<LongType>(1, 0));
+              inStrides.push_back(std::vector<LongType>(1, 1));
+              continue;
+            }
+            inPtrs.push_back(boundSlotArg(si, src));
+            inShapes.push_back(resolveShape(src));
+            inStrides.push_back(resolveStrides(src));
           }
-          if (allValid && !inPtrs.empty()) {
-            int nElements = static_cast<int>(shapeLength(outShape));
-            int axis = (slot.args.numIArgs > 0 && slot.args.iArgs) ? static_cast<int>(slot.args.iArgs[0]) : 0;
-            emitConcatSection(builder, loc, pid, blockSize, inPtrs, outPtr, axis,
-                              inShapes, inStrides, nElements);
-            auto loaded = loadBlock(outSlot, resolveDtype(outSlot));
-            if (loaded) for (int o = 0; o < slot.wiring.numOutputs; o++) ssaValues[slot.wiring.outputSlotIndices[o]] = loaded;
-          }
+          emitConcatSection(builder, loc, pid, blockSize, inPtrs, boundSlotArg(si, outSlot),
+                            static_cast<int>(slot.args.iArgs[0]), inShapes, inStrides,
+                            resolveShape(outSlot), resolveStrides(outSlot), nElements);
         }
         break;
       }
 
-      case KernelSectionType::SPLIT:
-      case KernelSectionType::SPLIT_V: {
+      case KernelSectionType::SPLIT: {
+        // generic/transforms/split.cpp: INT_ARG(0) chunks of equal extent along
+        // INT_ARG(1) when there are exactly two iArgs, else along axis 0. A
+        // second input carries the axis as a tensor, which stays native.
         for (int si = sec.startSlot; si <= sec.endSlot; si++) {
           auto& slot = slots[si];
-          if (slot.wiring.numInputs < 1 || slot.wiring.numOutputs < 1) continue;
-          int dataSrc = slot.wiring.inputSourceIndices[0];
-          auto dataPtr = getSlotArgPtr(dataSrc);
-          auto dataShape = resolveShape(dataSrc);
+          if (normalizeOpToken(slot.ident.opName) != "split") rejectSlot(si, "is not a split");
+          if (slot.wiring.numInputs != 1) rejectSlot(si, "takes its axis from a tensor input");
+          if (slot.args.numIArgs < 1 || !slot.args.iArgs) rejectSlot(si, "has no split-count iArg");
+          const LongType numSplits = slot.args.iArgs[0];
+          if (numSplits < 1 || numSplits != slot.wiring.numOutputs)
+            rejectSlot(si, "splits into " + std::to_string(numSplits) + " chunks for " +
+                               std::to_string(slot.wiring.numOutputs) + " outputs");
+          const int dataSrc = slot.wiring.inputSourceIndices[0];
+          const int nElements = sectionElements(si, dataSrc);
+          if (nElements == 0) continue;
           std::vector<mlir::Value> outPtrs;
-          bool allValid = dataPtr && !dataShape.empty();
-          for (int o = 0; o < slot.wiring.numOutputs && allValid; o++) {
-            int oSlot = slot.wiring.outputSlotIndices[o];
-            auto ptr = getSlotArgPtr(oSlot);
-            if (ptr) outPtrs.push_back(ptr);
-            else allValid = false;
+          std::vector<std::vector<LongType>> outShapes, outStrides;
+          for (int o = 0; o < slot.wiring.numOutputs; o++) {
+            const int oSlot = slot.wiring.outputSlotIndices[o];
+            outPtrs.push_back(boundSlotArg(si, oSlot));
+            outShapes.push_back(resolveShape(oSlot));
+            outStrides.push_back(resolveStrides(oSlot));
           }
-          if (allValid && !outPtrs.empty()) {
-            int rank = static_cast<int>(dataShape.size());
+          const int axis = slot.args.numIArgs == 2 ? static_cast<int>(slot.args.iArgs[1]) : 0;
+          emitSplitSection(builder, loc, pid, blockSize, boundSlotArg(si, dataSrc), outPtrs, axis,
+                           static_cast<int>(numSplits), resolveShape(dataSrc), resolveStrides(dataSrc),
+                           outShapes, outStrides, nElements);
+        }
+        break;
+      }
 
-            std::string opLower = slot.ident.opName;
-            std::transform(opLower.begin(), opLower.end(), opLower.begin(), ::tolower);
-            bool isSplitV = (opLower.find("split_v") != std::string::npos ||
-                             opLower.find("splitv") != std::string::npos);
-
-            int splitAxis = 0;
-            if (isSplitV) {
-              // SplitV iArgs: [splitDim, numSplit]
-              if (slot.args.numIArgs > 0 && slot.args.iArgs) splitAxis = static_cast<int>(slot.args.iArgs[0]);
-            } else {
-              // Split iArgs: [numSplit, splitDim] (most common) or [splitDim]
-              if (slot.args.numIArgs > 1 && slot.args.iArgs) splitAxis = static_cast<int>(slot.args.iArgs[1]);
-              else if (slot.args.numIArgs > 0 && slot.args.iArgs) splitAxis = static_cast<int>(slot.args.iArgs[0]);
+      case KernelSectionType::SPLIT_V: {
+        // generic/transforms/split_v.cpp: input 1 holds the chunk sizes and the
+        // axis is INT_ARG(0), else input 2, else 0. The chunk extents are taken
+        // from the output shapes, which the shape function derived from the
+        // sizes, so the kernel bakes the geometry of this execution; a tensor
+        // axis stays native.
+        for (int si = sec.startSlot; si <= sec.endSlot; si++) {
+          auto& slot = slots[si];
+          if (normalizeOpToken(slot.ident.opName) != "splitv") rejectSlot(si, "is not a split_v");
+          if (slot.wiring.numInputs < 2) rejectSlot(si, "has no sizes input");
+          const bool axisFromArgs = slot.args.numIArgs > 0 && slot.args.iArgs;
+          if (!axisFromArgs && slot.wiring.numInputs > 2) rejectSlot(si, "takes its axis from a tensor input");
+          if (slot.wiring.numOutputs < 1) rejectSlot(si, "has no outputs");
+          const int dataSrc = slot.wiring.inputSourceIndices[0];
+          const int sizesSrc = slot.wiring.inputSourceIndices[1];
+          if (resolveLength(sizesSrc) != slot.wiring.numOutputs)
+            rejectSlot(si, "has " + std::to_string(resolveLength(sizesSrc)) + " chunk sizes for " +
+                               std::to_string(slot.wiring.numOutputs) + " outputs");
+          if (sectionElements(si, dataSrc) == 0) continue;
+          const auto inShape = resolveShape(dataSrc);
+          const auto inStrides = resolveStrides(dataSrc);
+          const int rank = static_cast<int>(inShape.size());
+          int axis = axisFromArgs ? static_cast<int>(slot.args.iArgs[0]) : 0;
+          if (axis < 0) axis += rank;
+          if (axis < 0 || axis >= rank) rejectSlot(si, "has an axis outside input rank " + std::to_string(rank));
+          LongType covered = 0;
+          for (int o = 0; o < slot.wiring.numOutputs; o++) {
+            const auto outShape = resolveShape(slot.wiring.outputSlotIndices[o]);
+            if (static_cast<int>(outShape.size()) != rank) rejectSlot(si, "has an output of another rank");
+            for (int d = 0; d < rank; d++) {
+              if (d != axis && outShape[d] != inShape[d])
+                rejectSlot(si, "has an output that differs from its input off the split axis");
             }
-            if (splitAxis < 0) splitAxis += rank;
-            if (splitAxis < 0 || splitAxis >= rank) splitAxis = 0;
-
-            if (isSplitV && slot.wiring.numInputs >= 2) {
-              // SplitV: variable chunk sizes stored in input[1] (a constant int tensor)
-              int sizesSrc = slot.wiring.inputSourceIndices[1];
-              NDArray* sizesArr = resolveArr(sizesSrc);
-              if (sizesArr && !dataShape.empty()) {
-                // Build per-output slice with variable axis sizes
-                int axisOffset = 0;
-                for (int o = 0; o < slot.wiring.numOutputs && o < static_cast<int>(outPtrs.size()); o++) {
-                  int chunkAxisSize = (o < static_cast<int>(sizesArr->lengthOf()))
-                      ? static_cast<int>(sizesArr->e<int>(o)) : 1;
-                  std::vector<int> begins(rank, 0);
-                  std::vector<int> ends;
-                  for (int d = 0; d < rank; d++) ends.push_back(static_cast<int>(dataShape[d]));
-                  begins[splitAxis] = axisOffset;
-                  ends[splitAxis] = axisOffset + chunkAxisSize;
-                  std::vector<int> strides(rank, 1);
-                  int chunkTotalElements = 1;
-                  for (int d = 0; d < rank; d++)
-                    chunkTotalElements *= (d == splitAxis) ? chunkAxisSize : static_cast<int>(dataShape[d]);
-                  emitSliceSection(builder, loc, pid, blockSize, dataPtr, outPtrs[o],
-                                   begins, ends, strides, dataShape, chunkTotalElements);
-                  axisOffset += chunkAxisSize;
-                }
-              } else {
-                // Fallback: equal splits if sizes not available
-                int nElements = static_cast<int>(shapeLength(dataShape));
-                emitSplitSection(builder, loc, pid, blockSize, dataPtr, outPtrs, splitAxis, slot.wiring.numOutputs, dataShape, nElements);
-              }
-            } else {
-              // Equal split
-              int nElements = static_cast<int>(shapeLength(dataShape));
-              emitSplitSection(builder, loc, pid, blockSize, dataPtr, outPtrs, splitAxis, slot.wiring.numOutputs, dataShape, nElements);
+            covered += outShape[axis];
+          }
+          if (covered != inShape[axis]) rejectSlot(si, "has chunks that do not cover the split axis");
+          int pos = 0;
+          for (int o = 0; o < slot.wiring.numOutputs; o++) {
+            const int oSlot = slot.wiring.outputSlotIndices[o];
+            const auto outShape = resolveShape(oSlot);
+            const int chunk = static_cast<int>(outShape[axis]);
+            const int chunkElements = sectionElements(si, oSlot);
+            if (chunkElements > 0) {
+              std::vector<int> begins(rank, 0), strides(rank, 1);
+              std::vector<int> ends(inShape.begin(), inShape.end());
+              begins[axis] = pos;
+              ends[axis] = pos + chunk;
+              emitSliceSection(builder, loc, pid, blockSize, boundSlotArg(si, dataSrc), boundSlotArg(si, oSlot),
+                               begins, ends, strides, inShape, inStrides, outShape, resolveStrides(oSlot),
+                               chunkElements);
             }
-
-            for (int o = 0; o < slot.wiring.numOutputs; o++) {
-              int oSlot = slot.wiring.outputSlotIndices[o];
-              DataType dt = resolveDtype(oSlot);
-              auto loaded = loadBlock(oSlot, dt);
-              if (loaded) ssaValues[oSlot] = loaded;
-            }
+            pos += chunk;
           }
         }
         break;
       }
 
       case KernelSectionType::TILE: {
+        // generic/transforms/tile.cpp: output[d] = input[d] * reps[d] at equal
+        // rank. The repeats are recovered from the shapes, which the shape
+        // function derived from the reps argument or tensor.
         for (int si = sec.startSlot; si <= sec.endSlot; si++) {
           auto& slot = slots[si];
-          if (slot.wiring.numInputs < 1 || slot.wiring.numOutputs < 1) continue;
-          int dataSrc = slot.wiring.inputSourceIndices[0];
-          int outSlot = slot.wiring.outputSlotIndices[0];
-          auto dataPtr = getSlotArgPtr(dataSrc);
-          auto outPtr = getSlotArgPtr(outSlot);
-          auto inputShape = resolveShape(dataSrc);
-          auto outShape = resolveShape(outSlot);
-          if (dataPtr && outPtr && !inputShape.empty() && !outShape.empty()) {
-            std::vector<int> repeats;
-            for (size_t d = 0; d < outShape.size() && d < inputShape.size(); d++)
-              repeats.push_back(static_cast<int>(outShape[d] / std::max(inputShape[d], (LongType)1)));
-            int nElements = static_cast<int>(shapeLength(outShape));
-            emitTileSection(builder, loc, pid, blockSize, dataPtr, outPtr, inputShape, repeats, nElements);
-            auto loaded = loadBlock(outSlot, resolveDtype(outSlot));
-            if (loaded) for (int o = 0; o < slot.wiring.numOutputs; o++) ssaValues[slot.wiring.outputSlotIndices[o]] = loaded;
+          if (normalizeOpToken(slot.ident.opName) != "tile") rejectSlot(si, "is not a tile");
+          if (slot.wiring.numInputs < 1 || slot.wiring.numOutputs != 1)
+            rejectSlot(si, "needs an input and exactly one output");
+          const int dataSrc = slot.wiring.inputSourceIndices[0];
+          const int outSlot = slot.wiring.outputSlotIndices[0];
+          const int nElements = sectionElements(si, outSlot);
+          if (nElements == 0) continue;
+          const auto inShape = resolveShape(dataSrc);
+          const auto outShape = resolveShape(outSlot);
+          if (inShape.size() != outShape.size()) rejectSlot(si, "changes rank");
+          std::vector<int> repeats(inShape.size());
+          for (size_t d = 0; d < inShape.size(); d++) {
+            if (inShape[d] < 1 || outShape[d] % inShape[d] != 0)
+              rejectSlot(si, "has an output extent that is not a multiple of the input extent on axis " +
+                                 std::to_string(d));
+            repeats[d] = static_cast<int>(outShape[d] / inShape[d]);
           }
+          emitTileSection(builder, loc, pid, blockSize, boundSlotArg(si, dataSrc), boundSlotArg(si, outSlot),
+                          inShape, resolveStrides(dataSrc), repeats, outShape, resolveStrides(outSlot), nElements);
         }
         break;
       }
 
       case KernelSectionType::STRIDED_SLICE: {
+        // resolveStridedSliceParams admits the static slice and strided_slice
+        // forms and rejects, with the reason, every form the rank-preserving
+        // slice kernel cannot bake.
         for (int si = sec.startSlot; si <= sec.endSlot; si++) {
           auto& slot = slots[si];
-          if (slot.wiring.numInputs < 1 || slot.wiring.numOutputs < 1) continue;
-          int dataSrc = slot.wiring.inputSourceIndices[0];
-          int outSlot = slot.wiring.outputSlotIndices[0];
-          auto dataPtr = getSlotArgPtr(dataSrc);
-          auto outPtr = getSlotArgPtr(outSlot);
-          auto inputShape = resolveShape(dataSrc);
-          auto outShape = resolveShape(outSlot);
-          if (dataPtr && outPtr && !inputShape.empty() && !outShape.empty()) {
-            std::vector<int> begins, ends, strides;
-            resolveStridedSliceParams(slot, inputShape, resolveArr, begins, ends, strides);
-            int nElements = static_cast<int>(shapeLength(outShape));
-            emitSliceSection(builder, loc, pid, blockSize, dataPtr, outPtr, begins, ends, strides, inputShape, nElements);
-            auto loaded = loadBlock(outSlot, resolveDtype(outSlot));
-            if (loaded) for (int o = 0; o < slot.wiring.numOutputs; o++) ssaValues[slot.wiring.outputSlotIndices[o]] = loaded;
-          }
+          const std::string op = normalizeOpToken(slot.ident.opName);
+          if (op != "slice" && op != "stridedslice") rejectSlot(si, "is not a slice");
+          if (slot.wiring.numInputs < 1 || slot.wiring.numOutputs != 1)
+            rejectSlot(si, "needs an input and exactly one output");
+          const int dataSrc = slot.wiring.inputSourceIndices[0];
+          const int outSlot = slot.wiring.outputSlotIndices[0];
+          const auto inShape = resolveShape(dataSrc);
+          std::vector<int> begins, ends, strides;
+          std::string why;
+          if (!resolveStridedSliceParams(slot, inShape, begins, ends, strides, why)) rejectSlot(si, why);
+          const int nElements = sectionElements(si, outSlot);
+          if (nElements == 0) continue;
+          emitSliceSection(builder, loc, pid, blockSize, boundSlotArg(si, dataSrc), boundSlotArg(si, outSlot),
+                           begins, ends, strides, inShape, resolveStrides(dataSrc), resolveShape(outSlot),
+                           resolveStrides(outSlot), nElements);
         }
         break;
       }
 
       case KernelSectionType::SCATTER_ND:
       case KernelSectionType::SCATTER_ND_UPDATE: {
+        // generic/transforms/scatter_nd{,_update}.cpp. scatterNdOperandsForSlot
+        // gives the operand positions and keeps index validation native.
         for (int si = sec.startSlot; si <= sec.endSlot; si++) {
           auto& slot = slots[si];
-          if (slot.wiring.numInputs < 3 || slot.wiring.numOutputs < 1) continue;
-          int dataSrc = slot.wiring.inputSourceIndices[0];
-          int idxSrc = slot.wiring.inputSourceIndices[1];
-          int updSrc = slot.wiring.inputSourceIndices[2];
-          int outSlot = slot.wiring.outputSlotIndices[0];
-          auto dataPtr = getSlotArgPtr(dataSrc);
-          auto idxPtr = getSlotArgPtr(idxSrc);
-          auto updPtr = getSlotArgPtr(updSrc);
-          auto outPtr = getSlotArgPtr(outSlot);
-          auto dataShape = resolveShape(dataSrc);
-          auto outShape = resolveShape(outSlot);
-          if (dataPtr && idxPtr && updPtr && outPtr && !dataShape.empty() && !outShape.empty()) {
-            int nElements = static_cast<int>(shapeLength(outShape));
-            emitScatterNdSection(builder, loc, pid, blockSize, dataPtr, idxPtr, updPtr, outPtr, dataShape, nElements);
-            auto loaded = loadBlock(outSlot, resolveDtype(outSlot));
-            if (loaded) for (int o = 0; o < slot.wiring.numOutputs; o++) ssaValues[slot.wiring.outputSlotIndices[o]] = loaded;
+          ScatterNdOperands operands;
+          if (!scatterNdOperandsForSlot(slot, operands) ||
+              operands.accumulate != (sec.type == KernelSectionType::SCATTER_ND))
+            rejectSlot(si, "is not a scatter the section emitter supports");
+          if (slot.wiring.numOutputs != 1) rejectSlot(si, "needs exactly one output");
+          const int idxSrc = slot.wiring.inputSourceIndices[operands.indicesInput];
+          const int updSrc = slot.wiring.inputSourceIndices[operands.updatesInput];
+          const int outSlot = slot.wiring.outputSlotIndices[0];
+          if (isUnsignedIndexType(resolveDtype(idxSrc))) rejectSlot(si, "has unsigned indices");
+          const int nElements = sectionElements(si, outSlot);
+          if (nElements == 0) continue;
+          mlir::Value dataPtr;
+          std::vector<LongType> dataShape, dataStrides;
+          if (operands.dataInput >= 0) {
+            const int dataSrc = slot.wiring.inputSourceIndices[operands.dataInput];
+            dataPtr = boundSlotArg(si, dataSrc);
+            dataShape = resolveShape(dataSrc);
+            dataStrides = resolveStrides(dataSrc);
           }
+          emitScatterNdSection(builder, loc, pid, blockSize, dataPtr, boundSlotArg(si, idxSrc),
+                               boundSlotArg(si, updSrc), boundSlotArg(si, outSlot), dataShape, dataStrides,
+                               resolveShape(idxSrc), resolveStrides(idxSrc), resolveShape(updSrc),
+                               resolveStrides(updSrc), resolveShape(outSlot), resolveStrides(outSlot),
+                               operands.accumulate, nElements);
         }
         break;
       }
 
       case KernelSectionType::SHAPE_MANIPULATION: {
-        // Permute/transpose section
+        // Reached only through an includedTypes opt-in. permute/transpose move
+        // elements by a static permutation; the ops shapeCopyIsRowMajor admits
+        // copy logical element i to logical element i. Everything else stays native.
         for (int si = sec.startSlot; si <= sec.endSlot; si++) {
           auto& slot = slots[si];
-          if (slot.wiring.numInputs < 1 || slot.wiring.numOutputs < 1) continue;
-          int inputSrc = slot.wiring.inputSourceIndices[0];
-          int outSlot = slot.wiring.outputSlotIndices[0];
-          auto inPtr = getSlotArgPtr(inputSrc);
-          auto outPtr = getSlotArgPtr(outSlot);
-          auto inputShape = resolveShape(inputSrc);
-          auto outputShape = resolveShape(outSlot);
-          if (inPtr && outPtr && !inputShape.empty() && !outputShape.empty()) {
-            // Get permutation from iArgs; fall back to reverse if not provided
-            std::vector<int> permutation;
-            if (slot.args.numIArgs > 0 && slot.args.iArgs) {
-              for (int d = 0; d < slot.args.numIArgs; d++)
-                permutation.push_back(static_cast<int>(slot.args.iArgs[d]));
-            }
-            if (permutation.empty()) {
-              for (int d = static_cast<int>(inputShape.size()) - 1; d >= 0; d--)
-                permutation.push_back(d);
-            }
-            int nElements = static_cast<int>(shapeLength(outputShape));
-            std::string opLower = slot.ident.opName;
-            std::transform(opLower.begin(), opLower.end(), opLower.begin(), ::tolower);
-            emitShapeManipulationSection(builder, loc, pid, blockSize, inPtr, outPtr, opLower,
-                                          inputShape, outputShape, permutation, nElements);
-            auto loaded = loadBlock(outSlot, resolveDtype(outSlot));
-            if (loaded) for (int o = 0; o < slot.wiring.numOutputs; o++) ssaValues[slot.wiring.outputSlotIndices[o]] = loaded;
+          if (slot.wiring.numInputs < 1 || slot.wiring.numOutputs != 1)
+            rejectSlot(si, "needs an input and exactly one output");
+          const int inputSrc = slot.wiring.inputSourceIndices[0];
+          const int outSlot = slot.wiring.outputSlotIndices[0];
+          const auto inputShape = resolveShape(inputSrc);
+          const std::string op = normalizeOpToken(slot.ident.opName);
+          std::vector<int> permutation;
+          if (op == "permute" || op == "transpose") {
+            if (!staticPermutationForSlot(slot, inputShape, permutation))
+              rejectSlot(si, "has no static permutation");
+          } else {
+            std::string why;
+            if (!shapeCopyIsRowMajor(slot, resolveArr(inputSrc), why)) rejectSlot(si, why);
           }
+          const int nElements = sectionElements(si, outSlot);
+          if (nElements == 0) continue;
+          emitShapeManipulationSection(builder, loc, pid, blockSize, boundSlotArg(si, inputSrc),
+                                       boundSlotArg(si, outSlot), op, inputShape, resolveStrides(inputSrc),
+                                       resolveShape(outSlot), resolveStrides(outSlot), permutation, nElements);
         }
         break;
       }
 
       case KernelSectionType::CONVOLUTION: {
+        // conv2d (generic/nn/convo/conv2d.cpp) and im2col, col2im, im2col_bp
+        // (generic/nn/convo/{im2col,col2im}.cpp). Every other op filed under
+        // convolution has no emitter and stays native.
         for (int si = sec.startSlot; si <= sec.endSlot; si++) {
           auto& slot = slots[si];
-          if (slot.wiring.numOutputs < 1) continue;
+          const std::string op = normalizeOpToken(slot.ident.opName);
+          const bool isConv2d = op == "conv2d";
+          const bool isIm2col = op == "im2col";
+          const bool isCol2im = op == "col2im";
+          const bool isIm2colBp = op == "im2colbp";
+          if (!isConv2d && !isIm2col && !isCol2im && !isIm2colBp)
+            rejectSlot(si, "has no Triton convolution emitter");
+          const int numInputs = slot.wiring.numInputs;
+          const bool arityOk = isConv2d ? (numInputs == 2 || numInputs == 3) : (numInputs == (isIm2colBp ? 2 : 1));
+          if (!arityOk || slot.wiring.numOutputs != 1)
+            rejectSlot(si, "has " + std::to_string(numInputs) + " inputs and " +
+                               std::to_string(slot.wiring.numOutputs) + " outputs");
+          const int numIArgs = slot.args.iArgs ? slot.args.numIArgs : 0;
+          if (numIArgs < 9) rejectSlot(si, "has " + std::to_string(numIArgs) + " iArgs, needs at least 9");
+          auto iArg = [&](int i) -> int {
+            const LongType v = slot.args.iArgs[i];
+            if (v < static_cast<LongType>(std::numeric_limits<int>::min()) ||
+                v > static_cast<LongType>(std::numeric_limits<int>::max()))
+              rejectSlot(si, "has iArg " + std::to_string(i) + " outside the 32-bit range");
+            return static_cast<int>(v);
+          };
+          // conv2d, im2col, im2col_bp: [kH, kW, sH, sW, pH, pW, dH, dW, mode, ...];
+          // col2im: [sH, sW, pH, pW, imgH, imgW, dH, dW, mode]. im2col and
+          // col2im execute with the explicit pads whatever the mode.
+          const int geo = isCol2im ? 0 : 2;
+          const int sH = iArg(geo), sW = iArg(geo + 1), pH = iArg(geo + 2), pW = iArg(geo + 3);
+          const int dH = iArg(6), dW = iArg(7);
+          if (sH < 1 || sW < 1 || dH < 1 || dW < 1) rejectSlot(si, "has a stride or dilation below 1");
+          const int outSlot = slot.wiring.outputSlotIndices[0];
+          const auto outShape = resolveShape(outSlot);
+          const auto outStrides = resolveStrides(outSlot);
+          const int nElements = sectionElements(si, outSlot);
 
-          std::string opLower = slot.ident.opName;
-          std::transform(opLower.begin(), opLower.end(), opLower.begin(), ::tolower);
-
-          bool isIm2col = (opLower == "im2col");
-          bool isCol2im = (opLower == "col2im");
-          bool isIm2colBp = (opLower == "im2col_bp");
-          // col2im_bp is not a standard op — col2im has no backprop variant
-          // im2col_bp calls col2im internally
+          if (isConv2d) {
+            // [.., paddingMode, dataFormat (0 = NCHW, the default), wFormat (default 0)]
+            const int paddingMode = iArg(8);
+            if (paddingMode < 0 || paddingMode > 2) rejectSlot(si, "has padding mode " + std::to_string(paddingMode));
+            const bool nchw = numIArgs > 9 ? slot.args.iArgs[9] == 0 : true;
+            const int wFormat = numIArgs > 10 ? iArg(10) : 0;
+            if (wFormat < 0 || wFormat > 2) rejectSlot(si, "has weights format " + std::to_string(wFormat));
+            if (nElements == 0) continue;
+            const int inputSrc = slot.wiring.inputSourceIndices[0];
+            const int weightsSrc = slot.wiring.inputSourceIndices[1];
+            const auto inShape = resolveShape(inputSrc);
+            const auto wShape = resolveShape(weightsSrc);
+            if (inShape.size() != 4 || wShape.size() != 4 || outShape.size() != 4)
+              rejectSlot(si, "needs a 4D input, weights and output");
+            // Kernel axes of the weights per wFormat: [kH,kW,iC,oC], [oC,iC,kH,kW], [oC,kH,kW,iC].
+            static constexpr int kKernelAxes[3][2] = {{0, 1}, {2, 3}, {1, 2}};
+            const LongType kH = wShape[kKernelAxes[wFormat][0]];
+            const LongType kW = wShape[kKernelAxes[wFormat][1]];
+            if ((iArg(0) > 0 && iArg(0) != kH) || (iArg(1) > 0 && iArg(1) != kW))
+              rejectSlot(si, "has kernel iArgs that differ from its weights");
+            const int hAxis = nchw ? 2 : 1;
+            const int wAxis = nchw ? 3 : 2;
+            // ConvolutionUtils::calcOutDimConv, and the leading pad generic
+            // conv2d_ applies: explicit for VALID, centred for SAME, (k-1)d for CAUSAL.
+            auto convGeometry = [&](LongType in, LongType k, int s, int p, int d, LongType out) -> int {
+              const LongType dilated = k + (k - 1) * (d - 1);
+              const LongType length = paddingMode == 0 ? in + 2 * static_cast<LongType>(p) - dilated + 1 : in;
+              const LongType num = length + s - 1;
+              LongType expected = num / s;
+              if (num < 0 && num % s != 0) expected--;
+              if (expected != out)
+                rejectSlot(si, "has an output extent " + std::to_string(out) + " where the geometry gives " +
+                                   std::to_string(expected));
+              if (paddingMode == 0) return p;
+              if (paddingMode == 1) return static_cast<int>(std::max<LongType>(0, (out - 1) * s + dilated - in) / 2);
+              return static_cast<int>((k - 1) * d);
+            };
+            const int padH = convGeometry(inShape[hAxis], kH, sH, pH, dH, outShape[hAxis]);
+            const int padW = convGeometry(inShape[wAxis], kW, sW, pW, dW, outShape[wAxis]);
+            mlir::Value biasPtr;
+            std::vector<LongType> biasShape, biasStrides;
+            if (numInputs == 3) {
+              const int biasSrc = slot.wiring.inputSourceIndices[2];
+              biasPtr = boundSlotArg(si, biasSrc);
+              biasShape = resolveShape(biasSrc);
+              biasStrides = resolveStrides(biasSrc);
+            }
+            emitConvolutionSection(builder, loc, pid, blockSize, boundSlotArg(si, inputSrc),
+                                   boundSlotArg(si, weightsSrc), biasPtr, boundSlotArg(si, outSlot), inShape,
+                                   resolveStrides(inputSrc), wShape, resolveStrides(weightsSrc), biasShape,
+                                   biasStrides, outShape, outStrides, nchw, wFormat, sH, sW, padH, padW, dH, dW,
+                                   nElements);
+            continue;
+          }
 
           if (isIm2col) {
-            // im2col: 1 input (4D image) → 1 output (6D columns)
-            // iArgs: [kH, kW, sH, sW, pH, pW, dH, dW, isSameMode]
-            if (slot.wiring.numInputs < 1) continue;
-            int inputSrc = slot.wiring.inputSourceIndices[0];
-            int outSlot = slot.wiring.outputSlotIndices[0];
-            auto inPtr = getSlotArgPtr(inputSrc);
-            auto outPtr = getSlotArgPtr(outSlot);
-            auto inputShape = resolveShape(inputSrc);
-            auto outputShape = resolveShape(outSlot);
-            if (inPtr && outPtr && !inputShape.empty() && !outputShape.empty()) {
-              int kH = (slot.args.numIArgs > 0 && slot.args.iArgs) ? static_cast<int>(slot.args.iArgs[0]) : 1;
-              int kW = (slot.args.numIArgs > 1 && slot.args.iArgs) ? static_cast<int>(slot.args.iArgs[1]) : 1;
-              int sH = (slot.args.numIArgs > 2 && slot.args.iArgs) ? static_cast<int>(slot.args.iArgs[2]) : 1;
-              int sW = (slot.args.numIArgs > 3 && slot.args.iArgs) ? static_cast<int>(slot.args.iArgs[3]) : 1;
-              int pH = (slot.args.numIArgs > 4 && slot.args.iArgs) ? static_cast<int>(slot.args.iArgs[4]) : 0;
-              int pW = (slot.args.numIArgs > 5 && slot.args.iArgs) ? static_cast<int>(slot.args.iArgs[5]) : 0;
-              int dH = (slot.args.numIArgs > 6 && slot.args.iArgs) ? static_cast<int>(slot.args.iArgs[6]) : 1;
-              int dW = (slot.args.numIArgs > 7 && slot.args.iArgs) ? static_cast<int>(slot.args.iArgs[7]) : 1;
-              int nElements = static_cast<int>(shapeLength(outputShape));
-              emitIm2colSection(builder, loc, pid, blockSize, inPtr, outPtr,
-                                inputShape, outputShape, kH, kW, sH, sW, pH, pW, dH, dW, nElements);
-              auto loaded = loadBlock(outSlot, resolveDtype(outSlot));
-              if (loaded) for (int o = 0; o < slot.wiring.numOutputs; o++) ssaValues[slot.wiring.outputSlotIndices[o]] = loaded;
-            }
-          } else if (isCol2im || isIm2colBp) {
-            // col2im: 1 input (6D columns) → 1 output (4D image)
-            //   iArgs: [sY, sX, pY, pX, inY, inX, dY, dX, isSameMode]
-            // im2col_bp: 2 inputs (4D image, 6D grad) → 1 output (4D grad)
-            //   iArgs: [kH, kW, sH, sW, pH, pW, dH, dW, isSameMode]
-            //   The 6D grad (input[1]) is the column data, output is the image-space grad
-            if (slot.wiring.numInputs < 1) continue;
-
-            // For col2im: input[0] is the 6D column data
-            // For im2col_bp: input[1] is the 6D gradient (column data), input[0] is original image
-            int colSrc, outSlotIdx;
-            if (isCol2im) {
-              colSrc = slot.wiring.inputSourceIndices[0];
-            } else {
-              // im2col_bp: second input is the 6D gradient
-              if (slot.wiring.numInputs < 2) continue;
-              colSrc = slot.wiring.inputSourceIndices[1];
-            }
-            outSlotIdx = slot.wiring.outputSlotIndices[0];
-            auto colPtr = getSlotArgPtr(colSrc);
-            auto outPtr = getSlotArgPtr(outSlotIdx);
-            auto colShape = resolveShape(colSrc);
-            auto outShape = resolveShape(outSlotIdx);
-            if (colPtr && outPtr && !colShape.empty() && !outShape.empty()) {
-              int kH, kW, sH, sW, pH, pW, dH, dW;
-              if (isCol2im) {
-                // col2im iArgs: [sY, sX, pY, pX, inY, inX, dY, dX, isSameMode]
-                sH = (slot.args.numIArgs > 0 && slot.args.iArgs) ? static_cast<int>(slot.args.iArgs[0]) : 1;
-                sW = (slot.args.numIArgs > 1 && slot.args.iArgs) ? static_cast<int>(slot.args.iArgs[1]) : 1;
-                pH = (slot.args.numIArgs > 2 && slot.args.iArgs) ? static_cast<int>(slot.args.iArgs[2]) : 0;
-                pW = (slot.args.numIArgs > 3 && slot.args.iArgs) ? static_cast<int>(slot.args.iArgs[3]) : 0;
-                dH = (slot.args.numIArgs > 6 && slot.args.iArgs) ? static_cast<int>(slot.args.iArgs[6]) : 1;
-                dW = (slot.args.numIArgs > 7 && slot.args.iArgs) ? static_cast<int>(slot.args.iArgs[7]) : 1;
-                // kH, kW derived from column shape: col[bS, iC, kH, kW, oH, oW]
-                kH = (colShape.size() > 2) ? static_cast<int>(colShape[2]) : 1;
-                kW = (colShape.size() > 3) ? static_cast<int>(colShape[3]) : 1;
-              } else {
-                // im2col_bp iArgs: [kH, kW, sH, sW, pH, pW, dH, dW, isSameMode]
-                kH = (slot.args.numIArgs > 0 && slot.args.iArgs) ? static_cast<int>(slot.args.iArgs[0]) : 1;
-                kW = (slot.args.numIArgs > 1 && slot.args.iArgs) ? static_cast<int>(slot.args.iArgs[1]) : 1;
-                sH = (slot.args.numIArgs > 2 && slot.args.iArgs) ? static_cast<int>(slot.args.iArgs[2]) : 1;
-                sW = (slot.args.numIArgs > 3 && slot.args.iArgs) ? static_cast<int>(slot.args.iArgs[3]) : 1;
-                pH = (slot.args.numIArgs > 4 && slot.args.iArgs) ? static_cast<int>(slot.args.iArgs[4]) : 0;
-                pW = (slot.args.numIArgs > 5 && slot.args.iArgs) ? static_cast<int>(slot.args.iArgs[5]) : 0;
-                dH = (slot.args.numIArgs > 6 && slot.args.iArgs) ? static_cast<int>(slot.args.iArgs[6]) : 1;
-                dW = (slot.args.numIArgs > 7 && slot.args.iArgs) ? static_cast<int>(slot.args.iArgs[7]) : 1;
-              }
-
-              int nElements = static_cast<int>(shapeLength(outShape));
-              emitCol2imSection(builder, loc, pid, blockSize, colPtr, outPtr,
-                                colShape, outShape, kH, kW, sH, sW, pH, pW, dH, dW, nElements);
-              auto loaded = loadBlock(outSlotIdx, resolveDtype(outSlotIdx));
-              if (loaded) for (int o = 0; o < slot.wiring.numOutputs; o++) ssaValues[slot.wiring.outputSlotIndices[o]] = loaded;
-            }
-          } else if (opLower != "conv2d") {
-            // Every other CONVOLUTION-category op (conv1d/conv3d, depthwise,
-            // sconv2d, deconv2d, conv2d_bp, pooling) has no Triton emitter.
-            // Emitting the forward-conv2d kernel for them (or silently
-            // skipping 1-input pool ops) corrupts outputs — invalidate so
-            // the section executes natively.
-            DSP_DIAG_SLOT(FALLBACK, si,
-                      "TritonIRBuilder: convolution-family op '%s' at slot %d has no Triton "
-                      "emitter (conv2d/im2col/col2im/im2col_bp only) — invalidating module "
-                      "for native fallback",
-                      slot.ident.opName.c_str(), si);
-            result.valid = false;
-            return result;
-          } else {
-            // conv2d: 2+ inputs (image + filter)
-            if (slot.wiring.numInputs < 2) continue;
-            int inputSrc = slot.wiring.inputSourceIndices[0];
-            int filterSrc = slot.wiring.inputSourceIndices[1];
-            int outSlot = slot.wiring.outputSlotIndices[0];
-            auto inPtr = getSlotArgPtr(inputSrc);
-            auto filterPtr = getSlotArgPtr(filterSrc);
-            auto outPtr = getSlotArgPtr(outSlot);
-            auto inputShape = resolveShape(inputSrc);
-            auto filterShape = resolveShape(filterSrc);
-            auto outputShape = resolveShape(outSlot);
-            if (inPtr && filterPtr && outPtr && !inputShape.empty() && !filterShape.empty() && !outputShape.empty()) {
-              // Conv2D iArgs: [kH, kW, sH, sW, pH, pW, dH, dW, paddingMode, dataFormat, weightsFormat]
-              int strideH = (slot.args.numIArgs > 2 && slot.args.iArgs) ? static_cast<int>(slot.args.iArgs[2]) : 1;
-              int strideW = (slot.args.numIArgs > 3 && slot.args.iArgs) ? static_cast<int>(slot.args.iArgs[3]) : 1;
-              int padH = (slot.args.numIArgs > 4 && slot.args.iArgs) ? static_cast<int>(slot.args.iArgs[4]) : 0;
-              int padW = (slot.args.numIArgs > 5 && slot.args.iArgs) ? static_cast<int>(slot.args.iArgs[5]) : 0;
-              int wFormat = (slot.args.numIArgs > 10 && slot.args.iArgs) ? static_cast<int>(slot.args.iArgs[10]) : 0;
-
-              int nElements = static_cast<int>(shapeLength(outputShape));
-              emitConvolutionSection(builder, loc, pid, blockSize, inPtr, filterPtr, outPtr,
-                                      inputShape, filterShape, outputShape, strideH, strideW, padH, padW, nElements, wFormat);
-              auto loaded = loadBlock(outSlot, resolveDtype(outSlot));
-              if (loaded) for (int o = 0; o < slot.wiring.numOutputs; o++) ssaValues[slot.wiring.outputSlotIndices[o]] = loaded;
-            }
+            const double padValue = (slot.args.numTArgs > 0 && slot.args.tArgs) ? slot.args.tArgs[0] : 0.0;
+            if (nElements == 0) continue;
+            if (outShape.size() != 6 || iArg(0) != outShape[2] || iArg(1) != outShape[3])
+              rejectSlot(si, "has kernel iArgs that differ from its 6D column output");
+            const int inputSrc = slot.wiring.inputSourceIndices[0];
+            emitIm2colSection(builder, loc, pid, blockSize, boundSlotArg(si, inputSrc), boundSlotArg(si, outSlot),
+                              resolveShape(inputSrc), resolveStrides(inputSrc), outShape, outStrides, sH, sW, pH,
+                              pW, dH, dW, padValue, nElements);
+            continue;
           }
+
+          if (nElements == 0) continue;
+          int colSrc;
+          if (isCol2im) {
+            if (outShape.size() != 4 || iArg(4) != outShape[2] || iArg(5) != outShape[3])
+              rejectSlot(si, "has image iArgs that differ from its 4D output");
+            colSrc = slot.wiring.inputSourceIndices[0];
+          } else {
+            // im2col_bp: col2im of the column gradient (input 1) into the
+            // spatial extents of the image (input 0).
+            colSrc = slot.wiring.inputSourceIndices[1];
+            const auto colShape = resolveShape(colSrc);
+            const auto imageShape = resolveShape(slot.wiring.inputSourceIndices[0]);
+            if (colShape.size() != 6 || iArg(0) != colShape[2] || iArg(1) != colShape[3])
+              rejectSlot(si, "has kernel iArgs that differ from its 6D column gradient");
+            if (imageShape.size() != 4 || outShape.size() != 4 || outShape[2] != imageShape[2] ||
+                outShape[3] != imageShape[3])
+              rejectSlot(si, "has an output whose spatial extents differ from the image");
+          }
+          emitCol2imSection(builder, loc, pid, blockSize, boundSlotArg(si, colSrc), boundSlotArg(si, outSlot),
+                            resolveShape(colSrc), resolveStrides(colSrc), outShape, outStrides, sH, sW, pH, pW,
+                            dH, dW, nElements);
         }
         break;
       }
 
       case KernelSectionType::STACK: {
-        // Stack = unsqueeze + concat
+        // generic/transforms/stack.cpp: the output is input 0's shape with the
+        // input count inserted at INT_ARG(0) (default 0; negative counts from
+        // rank + 1), and scalar and length-1 inputs are interchangeable. Each
+        // input is concatenated as a size-1 slab of the output.
         for (int si = sec.startSlot; si <= sec.endSlot; si++) {
           auto& slot = slots[si];
-          if (slot.wiring.numInputs < 1 || slot.wiring.numOutputs < 1) continue;
-          int outSlot = slot.wiring.outputSlotIndices[0];
-          auto outPtr = getSlotArgPtr(outSlot);
-          auto outShape = resolveShape(outSlot);
+          if (normalizeOpToken(slot.ident.opName) != "stack") rejectSlot(si, "is not a stack");
+          if (slot.wiring.numInputs < 1 || slot.wiring.numOutputs != 1)
+            rejectSlot(si, "needs at least one input and exactly one output");
+          const int outSlot = slot.wiring.outputSlotIndices[0];
+          const auto outShape = resolveShape(outSlot);
+          const int outRank = static_cast<int>(outShape.size());
+          int axis = (slot.args.numIArgs > 0 && slot.args.iArgs) ? static_cast<int>(slot.args.iArgs[0]) : 0;
+          if (axis < 0) axis += outRank;
+          if (axis < 0 || axis >= outRank || outShape[axis] != slot.wiring.numInputs)
+            rejectSlot(si, "does not stack its inputs along an axis of its output");
+          const int nElements = sectionElements(si, outSlot);
+          if (nElements == 0) continue;
+          std::vector<LongType> unitShape(outShape);
+          unitShape[axis] = 1;
           std::vector<mlir::Value> inPtrs;
-          std::vector<std::vector<LongType>> inShapes;
-          std::vector<std::vector<LongType>> inStrides;
-          bool allValid = outPtr && !outShape.empty();
-          for (int inp = 0; inp < slot.wiring.numInputs && allValid; inp++) {
-            int src = slot.wiring.inputSourceIndices[inp];
-            auto ptr = getSlotArgPtr(src);
+          std::vector<std::vector<LongType>> inShapes, inStrides;
+          for (int inp = 0; inp < slot.wiring.numInputs; inp++) {
+            const int src = slot.wiring.inputSourceIndices[inp];
             auto shape = resolveShape(src);
-            if (ptr && !shape.empty()) {
-              inPtrs.push_back(ptr);
-              inShapes.push_back(shape);
-              inStrides.push_back(resolveStrides(src));
-            } else allValid = false;
-          }
-          if (allValid && !inPtrs.empty()) {
-            int nElements = static_cast<int>(shapeLength(outShape));
-            int axis = (slot.args.numIArgs > 0 && slot.args.iArgs) ? static_cast<int>(slot.args.iArgs[0]) : 0;
-            // Stack = unsqueeze + concat: insert dim=1 at axis for each input shape
-            for (auto& shape : inShapes) {
+            auto strides = resolveStrides(src);
+            if (static_cast<int>(shape.size()) + 1 == outRank) {
               shape.insert(shape.begin() + axis, 1);
+              if (!strides.empty()) strides.insert(strides.begin() + axis, 0);
+            } else if (shapeElements(unitShape) == 1 && sectionElements(si, src) == 1) {
+              shape = unitShape;
+              strides.assign(outRank, 0);
             }
-            for (auto& strides : inStrides) {
-              strides.insert(strides.begin() + axis, 0);
-            }
-            emitConcatSection(builder, loc, pid, blockSize, inPtrs, outPtr, axis,
-                              inShapes, inStrides, nElements);
-            auto loaded = loadBlock(outSlot, resolveDtype(outSlot));
-            if (loaded) for (int o = 0; o < slot.wiring.numOutputs; o++) ssaValues[slot.wiring.outputSlotIndices[o]] = loaded;
+            if (shape != unitShape) rejectSlot(si, "has an input that is not a slab of its output");
+            inPtrs.push_back(boundSlotArg(si, src));
+            inShapes.push_back(shape);
+            inStrides.push_back(strides);
           }
+          emitConcatSection(builder, loc, pid, blockSize, inPtrs, boundSlotArg(si, outSlot), axis, inShapes,
+                            inStrides, outShape, resolveStrides(outSlot), nElements);
         }
         break;
       }
 
-      default:
-        sd_debug("TritonIRBuilder::buildSectionedModule: unsupported section type %d, skipping\n",
-                  static_cast<int>(sec.type));
-        break;
+      default: {
+        std::string msg = "TritonIRBuilder::buildSectionedModule: section type " +
+                          std::to_string(static_cast<int>(sec.type)) + " has no sectioned emitter";
+        THROW_EXCEPTION(msg.c_str());
+      }
     }
 
     // Continue emitting after the section guard.
@@ -8810,18 +8081,6 @@ TritonIRModule TritonIRBuilder::buildMatmulModule(NativeSlot* slots, int startSl
     }
   }
 
-  // ── Force-external inputs for ROPE ops (same as buildModule) ──
-  std::unordered_set<int> forceExternalInputsMatmul;
-  for (int i = startSlot; i <= endSlot; i++) {
-    auto cat = getOpCategory(slots[i].ident.opName);
-    if (cat == TritonOpCategory::ROPE && slots[i].wiring.numInputs >= 3) {
-      int cosSrc = slots[i].wiring.inputSourceIndices[1];
-      int sinSrc = slots[i].wiring.inputSourceIndices[2];
-      if (internalSlotOutputs.count(cosSrc)) forceExternalInputsMatmul.insert(cosSrc);
-      if (internalSlotOutputs.count(sinSrc)) forceExternalInputsMatmul.insert(sinSrc);
-    }
-  }
-
   // Pre-scan: skip external inputs consumed only by CONST_GEN ops (same as buildModule)
   std::unordered_set<int> constGenOnlyInputs;
   {
@@ -8869,7 +8128,7 @@ TritonIRModule TritonIRBuilder::buildMatmulModule(NativeSlot* slots, int startSl
           }
           inputArgs.push_back(arg);
         }
-      } else if (!internalSlotOutputs.count(srcIdx) || forceExternalInputsMatmul.count(srcIdx)) {
+      } else if (!internalSlotOutputs.count(srcIdx)) {
         bool hasLiveArr = (srcIdx < totalOutputSlots && outputSlots && outputSlots[srcIdx]);
         if (hasLiveArr) {
           TritonKernelArg arg;

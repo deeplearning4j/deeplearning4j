@@ -1408,7 +1408,7 @@ class ReleaseValidationTest(unittest.TestCase):
             for invocation in invocations
         ))
 
-    def test_single_github_dispatcher_uses_the_shared_release_executor(self):
+    def test_github_dispatchers_use_the_shared_release_executor(self):
         repository_root = Path(__file__).resolve().parents[2]
         plan = json.loads((Path(__file__).with_name("release-plan.json")).read_text(encoding="utf-8"))
         shared = ".github/workflows/_release-worker.yml"
@@ -1417,10 +1417,20 @@ class ReleaseValidationTest(unittest.TestCase):
         self.assertIn(shared, dispatcher)
         self.assertIn("workflow: ${{ inputs.workflow }}", dispatcher)
         self.assertGreater(len(plan["coveredWorkflows"]), 1)
-        self.assertEqual(
-            [dispatcher_path],
-            sorted((repository_root / ".github/workflows").glob("build-deploy-*")),
+        matrix = json.loads(
+            (repository_root / "release/github/workflow-matrix.json").read_text(encoding="utf-8")
         )
+        callers = sorted((repository_root / ".github/workflows").glob("build-deploy-*"))
+        self.assertIn(dispatcher_path, callers)
+        for caller in callers:
+            with self.subTest(caller=caller.name):
+                text = caller.read_text(encoding="utf-8")
+                self.assertIn(f"uses: ./{shared}", text)
+                self.assertIn("runnerOverride: ${{ inputs.runsOn }}", text)
+                self.assertIn("secrets: inherit", text)
+                if caller != dispatcher_path:
+                    self.assertIn(caller.name, matrix["workflows"])
+                    self.assertIn(f"workflow: {caller.name}", text)
 
     def test_every_accelerator_backend_is_profile_gated_like_cuda(self):
         repository_root = Path(__file__).resolve().parents[2]

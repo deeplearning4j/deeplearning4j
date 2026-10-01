@@ -88,22 +88,6 @@ inline std::string normalizeOpToken(const std::string& opName) {
   return out;
 }
 
-inline std::vector<int> readHostIntVector(NDArray* arr) {
-  std::vector<int> out;
-  if (arr == nullptr) return out;
-  LongType len = arr->lengthOf();
-  if (len <= 0) return out;
-  if (len > static_cast<LongType>(std::numeric_limits<int>::max())) {
-    len = static_cast<LongType>(std::numeric_limits<int>::max());
-  }
-  out.reserve(static_cast<size_t>(len));
-  arr->syncToHost();
-  for (int i = 0; i < static_cast<int>(len); i++) {
-    out.push_back(static_cast<int>(arr->e<LongType>(i)));
-  }
-  return out;
-}
-
 inline bool isTritonStridedSliceOp(const NativeSlot& slot) {
   return normalizeOpToken(slot.ident.opName) == "stridedslice";
 }
@@ -134,40 +118,68 @@ inline bool isTritonStaticStridedSliceSupported(const NativeSlot& slot) {
   return true;
 }
 
-template <typename ResolveArrayFn>
-inline void resolveStridedSliceParams(const NativeSlot& slot,
+// Resolves the geometry emitSliceSection bakes into IR for a native `slice` or
+// `strided_slice` slot. Returns false, with the reason in `why`, for every form
+// the baked geometry cannot represent: parameters supplied as tensors (their
+// values may change between executions), mask forms that add or drop axes,
+// non-positive strides, and parameters the native op itself rejects.
+inline bool resolveStridedSliceParams(const NativeSlot& slot,
                                       const std::vector<LongType>& inputShape,
-                                      ResolveArrayFn resolveArray,
                                       std::vector<int>& begins,
                                       std::vector<int>& ends,
-                                      std::vector<int>& strides) {
+                                      std::vector<int>& strides,
+                                      std::string& why) {
   const int rank = static_cast<int>(inputShape.size());
   begins.assign(rank, 0);
   ends.resize(rank);
   strides.assign(rank, 1);
+  if (slot.wiring.numInputs != 1) {
+    why = "takes its parameters from " + std::to_string(slot.wiring.numInputs - 1) +
+          " tensor inputs, whose values a compiled kernel would freeze";
+    return false;
+  }
+  if (rank <= 0) {
+    why = "has a scalar input";
+    return false;
+  }
   for (int d = 0; d < rank; d++) {
+    if (inputShape[d] > static_cast<LongType>(std::numeric_limits<int>::max())) {
+      why = "axis " + std::to_string(d) + " extent exceeds the 32-bit index range";
+      return false;
+    }
     ends[d] = static_cast<int>(inputShape[d]);
   }
-  if (rank <= 0) return;
 
-  // SameDiff/native static strided_slice iArgs are:
+  // generic/tensor/strided_slice.cpp static iArgs:
   // [beginMask, ellipsisMask, endMask, newAxisMask, shrinkAxisMask,
-  //  begin..., end..., stride...].
-  if (isTritonStaticStridedSliceSupported(slot)) {
+  //  begin..., end..., stride...]. Axes past the spec keep their full range,
+  // as native appends an implicit ellipsis.
+  if (isTritonStridedSliceOp(slot)) {
+    if (!isTritonStaticStridedSliceSupported(slot)) {
+      why = "uses a mask or stride form the rank-preserving slice emitter cannot express";
+      return false;
+    }
     constexpr int kMaskArgCount = 5;
     const LongType beginMask = slot.args.iArgs[0];
     const LongType endMask = slot.args.iArgs[2];
     const int specRank = (slot.args.numIArgs - kMaskArgCount) / 3;
-    const int count = std::min(rank, specRank);
+    if (specRank > rank) {
+      why = "specifies " + std::to_string(specRank) + " axes for an input of rank " + std::to_string(rank);
+      return false;
+    }
     const int beginOffset = kMaskArgCount;
     const int endOffset = beginOffset + specRank;
     const int strideOffset = endOffset + specRank;
 
-    for (int d = 0; d < count; d++) {
+    for (int d = 0; d < specRank; d++) {
       const LongType dim = inputShape[d];
       const LongType rawBegin = slot.args.iArgs[beginOffset + d];
       const LongType rawEnd = slot.args.iArgs[endOffset + d];
       const LongType rawStride = slot.args.iArgs[strideOffset + d];
+      if (rawStride > static_cast<LongType>(std::numeric_limits<int>::max())) {
+        why = "axis " + std::to_string(d) + " stride exceeds the 32-bit index range";
+        return false;
+      }
 
       const bool beginMasked = (beginMask & (static_cast<LongType>(1) << d)) != 0;
       const bool endMasked = (endMask & (static_cast<LongType>(1) << d)) != 0;
@@ -180,75 +192,36 @@ inline void resolveStridedSliceParams(const NativeSlot& slot,
       ends[d] = static_cast<int>(canonicalEnd);
       strides[d] = static_cast<int>(rawStride);
     }
-  } else if (!isTritonStridedSliceOp(slot) &&
-             slot.args.numIArgs > 0 && slot.args.iArgs != nullptr) {
-    // Preserve the historical compact layout used by other OP_TRAIT_SLICE ops.
-    if (slot.args.numIArgs >= rank * 3) {
-      for (int d = 0; d < rank; d++) {
-        begins[d] = static_cast<int>(slot.args.iArgs[d]);
-        ends[d] = static_cast<int>(slot.args.iArgs[d + rank]);
-        const int stride = static_cast<int>(slot.args.iArgs[d + 2 * rank]);
-        strides[d] = stride == 0 ? 1 : stride;
-      }
-    } else if (slot.args.numIArgs >= rank * 2) {
-      for (int d = 0; d < rank; d++) {
-        begins[d] = static_cast<int>(slot.args.iArgs[d]);
-        ends[d] = static_cast<int>(slot.args.iArgs[d + rank]);
-      }
-    }
+    return true;
   }
 
-  // Tensor-input slice form (ONNX Slice / dynamic strided slice):
-  // data, starts, ends, [axes], [steps]
-  if (slot.wiring.numInputs >= 3) {
-    auto starts = readHostIntVector(resolveArray(slot.wiring.inputSourceIndices[1]));
-    auto endVals = readHostIntVector(resolveArray(slot.wiring.inputSourceIndices[2]));
-    std::vector<int> axes;
-    std::vector<int> steps;
-
-    if (slot.wiring.numInputs >= 5) {
-      axes = readHostIntVector(resolveArray(slot.wiring.inputSourceIndices[3]));
-      steps = readHostIntVector(resolveArray(slot.wiring.inputSourceIndices[4]));
-    } else if (slot.wiring.numInputs >= 4) {
-      auto fourth = readHostIntVector(resolveArray(slot.wiring.inputSourceIndices[3]));
-      bool inRange = !fourth.empty();
-      std::unordered_set<int> seen;
-      bool unique = true;
-      for (int v : fourth) {
-        if (v < -rank || v >= rank) inRange = false;
-        int key = (v < 0 ? v + rank : v);
-        if (!seen.insert(key).second) unique = false;
-      }
-      // Ambiguous 4-input case (axes vs steps): prefer axes only when values look
-      // like a valid axis set.
-      if (inRange && unique) {
-        axes = fourth;
-      } else {
-        steps = fourth;
-      }
+  // generic/transforms/slice.cpp iArgs: [begin..., size...], a size of -1
+  // meaning "to the end of the axis". Bounds native rejects are rejected here
+  // so native reports them.
+  if (normalizeOpToken(slot.ident.opName) == "slice") {
+    if (slot.args.iArgs == nullptr || slot.args.numIArgs < 2 * rank) {
+      why = "has " + std::to_string(slot.args.numIArgs) + " iArgs for an input of rank " + std::to_string(rank) +
+            "; slice needs a begin and a size per axis";
+      return false;
     }
-
-    if (!starts.empty() && !endVals.empty()) {
-      if (axes.empty()) {
-        int count = std::min(static_cast<int>(starts.size()), rank);
-        axes.reserve(static_cast<size_t>(count));
-        for (int i = 0; i < count; i++) axes.push_back(i);
+    for (int d = 0; d < rank; d++) {
+      const LongType dim = inputShape[d];
+      const LongType start = slot.args.iArgs[d];
+      LongType size = slot.args.iArgs[d + rank];
+      if (size == -1) size = dim - start;
+      if (start < 0 || start > dim || size < 0 || start + size > dim) {
+        why = "axis " + std::to_string(d) + " interval [" + std::to_string(start) + ", " +
+              std::to_string(start + size) + ") lies outside extent " + std::to_string(dim);
+        return false;
       }
-      int count = std::min(static_cast<int>(starts.size()),
-                           std::min(static_cast<int>(endVals.size()),
-                                    static_cast<int>(axes.size())));
-      for (int i = 0; i < count; i++) {
-        int ax = axes[i];
-        if (ax < 0) ax += rank;
-        if (ax < 0 || ax >= rank) continue;
-        begins[ax] = starts[i];
-        ends[ax] = endVals[i];
-        if (i < static_cast<int>(steps.size()) && steps[i] != 0) {
-          strides[ax] = steps[i];
-        }
-      }
+      begins[d] = static_cast<int>(start);
+      ends[d] = static_cast<int>(start + size);
     }
+    return true;
   }
+
+  why = "is not slice or strided_slice";
+  return false;
 }
 
 // ─── CUDA helpers ───────────────────────────────────────────────────────────
@@ -642,6 +615,284 @@ inline mlir::Type commonIntType(mlir::Value lhs, mlir::Value rhs) {
   int lhsBits = lhsElem.getIntOrFloatBitWidth();
   int rhsBits = rhsElem.getIntOrFloatBitWidth();
   return lhsBits >= rhsBits ? lhsElem : rhsElem;
+}
+
+// ─── Operand layout ─────────────────────────────────────────────────────────
+// Section emitters walk the logical row-major index space of their output.
+// A permuted, sliced or stepped view shares its parent's buffer, so a logical
+// index is not a buffer offset: every pointer an emitter dereferences must be
+// addressed through that operand's own element strides.
+
+// Row-major (C-order) element strides of a dense array of `shape`.
+inline std::vector<LongType> rowMajorStrides(const std::vector<LongType>& shape) {
+  std::vector<LongType> strides(shape.size(), 1);
+  LongType running = 1;
+  for (int d = static_cast<int>(shape.size()) - 1; d >= 0; d--) {
+    strides[d] = running;
+    running *= shape[d];
+  }
+  return strides;
+}
+
+// True when `strides` addresses `shape` exactly like a dense row-major array.
+// Empty strides mean the caller knows only the shape, which the section
+// contract defines as dense. Size-1 dimensions never contribute to an address,
+// and an array with a zero-length dimension has no element to address.
+inline bool operandIsRowMajor(const std::vector<LongType>& shape, const std::vector<LongType>& strides) {
+  if (strides.empty()) return true;
+  if (strides.size() != shape.size()) {
+    std::string msg = "TritonIRBuilder: operand stride rank " + std::to_string(strides.size()) +
+                      " does not match shape rank " + std::to_string(shape.size());
+    THROW_EXCEPTION(msg.c_str());
+  }
+  for (LongType extent : shape) {
+    if (extent == 0) return true;
+  }
+  LongType expected = 1;
+  for (int d = static_cast<int>(shape.size()) - 1; d >= 0; d--) {
+    if (shape[d] == 1) continue;
+    if (strides[d] != expected) return false;
+    expected *= shape[d];
+  }
+  return true;
+}
+
+// Element strides an emitter addresses `shape` with: the canonical row-major
+// strides for a dense operand, so contiguous kernels keep identical IR and
+// kernel-cache keys, otherwise the operand's own strides. Section addressing
+// is i32, so every reachable element offset must fit.
+inline std::vector<LongType> operandAddressStrides(const std::vector<LongType>& shape,
+                                                   const std::vector<LongType>& strides) {
+  auto address = operandIsRowMajor(shape, strides) ? rowMajorStrides(shape) : strides;
+  LongType span = 0;
+  for (size_t d = 0; d < shape.size(); d++) {
+    if (shape[d] > 1) span += (shape[d] - 1) * (address[d] < 0 ? -address[d] : address[d]);
+  }
+  if (span > static_cast<LongType>(std::numeric_limits<int32_t>::max())) {
+    std::string msg = "TritonIRBuilder: operand spans " + std::to_string(span) +
+                      " elements, beyond i32 section addressing";
+    THROW_EXCEPTION(msg.c_str());
+  }
+  return address;
+}
+
+inline LongType shapeElements(const std::vector<LongType>& shape) {
+  LongType elements = 1;
+  for (LongType extent : shape) elements *= extent;
+  return elements;
+}
+
+// Physical element offset, relative to the operand's base pointer, of every
+// logical row-major index in `logicalOffsets` (an i32 tensor). A dense operand
+// returns `logicalOffsets` itself, so its IR is unchanged; otherwise the index
+// is unravelled over `shape` and re-linearized with the operand's strides.
+// Coordinates wrap modulo their extent, so masked-off lanes stay in bounds.
+inline mlir::Value emitOperandOffset(mlir::OpBuilder& builder, mlir::Location loc,
+                                     mlir::Value logicalOffsets,
+                                     const std::vector<LongType>& shape,
+                                     const std::vector<LongType>& strides) {
+  if (operandIsRowMajor(shape, strides)) return logicalOffsets;
+  auto tensorType = mlir::cast<mlir::RankedTensorType>(logicalOffsets.getType());
+  if (!tensorType.getElementType().isInteger(32)) {
+    THROW_EXCEPTION("TritonIRBuilder: strided operand offsets must be an i32 tensor");
+  }
+  auto address = operandAddressStrides(shape, strides);
+  auto logical = rowMajorStrides(shape);
+  auto splat = [&](LongType value) -> mlir::Value {
+    auto scalar = builder.create<mlir::arith::ConstantIntOp>(loc, value, 32);
+    return builder.create<mlir::triton::SplatOp>(loc, tensorType, scalar);
+  };
+  mlir::Value physical = splat(0);
+  for (size_t d = 0; d < shape.size(); d++) {
+    if (shape[d] <= 1 || address[d] == 0) continue;
+    mlir::Value coord = logicalOffsets;
+    if (logical[d] > 1) coord = builder.create<mlir::arith::DivUIOp>(loc, coord, splat(logical[d]));
+    coord = builder.create<mlir::arith::RemUIOp>(loc, coord, splat(shape[d]));
+    if (address[d] != 1) coord = builder.create<mlir::arith::MulIOp>(loc, coord, splat(address[d]));
+    physical = builder.create<mlir::arith::AddIOp>(loc, physical, coord);
+  }
+  return physical;
+}
+
+// True when `shape` broadcasts to `outShape` under right-aligned (NumPy)
+// rules: every dimension is 1 or equal to the aligned output dimension, and
+// dimensions beyond the output rank are 1.
+inline bool broadcastsTo(const std::vector<LongType>& shape, const std::vector<LongType>& outShape) {
+  const int outRank = static_cast<int>(outShape.size());
+  const int rank = static_cast<int>(shape.size());
+  for (int d = 0; d < rank - outRank; d++) {
+    if (shape[d] != 1) return false;
+  }
+  for (int d = 0; d < outRank; d++) {
+    const int inDim = d - (outRank - rank);
+    if (inDim < 0 || shape[inDim] == 1) continue;
+    if (shape[inDim] != outShape[d]) return false;
+  }
+  return true;
+}
+
+// Physical element offset of an operand of `shape` broadcast to `outShape`,
+// for every logical row-major index of `outShape` in `logicalOffsets` (an i32
+// tensor). Each output coordinate is taken modulo its extent, so masked-off
+// lanes stay in bounds; a broadcast dimension contributes nothing. Returns a
+// null value when `shape` does not broadcast to `outShape`.
+inline mlir::Value emitBroadcastOperandOffset(mlir::OpBuilder& builder, mlir::Location loc,
+                                              mlir::Value logicalOffsets,
+                                              const std::vector<LongType>& outShape,
+                                              const std::vector<LongType>& shape,
+                                              const std::vector<LongType>& strides) {
+  if (!broadcastsTo(shape, outShape)) return {};
+  if (shape == outShape) return emitOperandOffset(builder, loc, logicalOffsets, shape, strides);
+  auto tensorType = mlir::cast<mlir::RankedTensorType>(logicalOffsets.getType());
+  if (!tensorType.getElementType().isInteger(32)) {
+    THROW_EXCEPTION("TritonIRBuilder: broadcast operand offsets must be an i32 tensor");
+  }
+  auto splat = [&](LongType value) -> mlir::Value {
+    auto scalar = builder.create<mlir::arith::ConstantIntOp>(loc, value, 32);
+    return builder.create<mlir::triton::SplatOp>(loc, tensorType, scalar);
+  };
+  if (shapeElements(outShape) == 0) return splat(0);
+  const int outRank = static_cast<int>(outShape.size());
+  const int rank = static_cast<int>(shape.size());
+  auto address = operandAddressStrides(shape, strides);
+  auto logical = rowMajorStrides(outShape);
+  mlir::Value physical = splat(0);
+  for (int d = 0; d < outRank; d++) {
+    const int inDim = d - (outRank - rank);
+    if (inDim < 0 || shape[inDim] <= 1 || address[inDim] == 0) continue;
+    mlir::Value coord = logicalOffsets;
+    if (logical[d] > 1) coord = builder.create<mlir::arith::DivUIOp>(loc, coord, splat(logical[d]));
+    coord = builder.create<mlir::arith::RemUIOp>(loc, coord, splat(outShape[d]));
+    if (address[inDim] != 1) coord = builder.create<mlir::arith::MulIOp>(loc, coord, splat(address[inDim]));
+    physical = builder.create<mlir::arith::AddIOp>(loc, physical, coord);
+  }
+  return physical;
+}
+
+// The axes a permute/transpose slot applies, normalized to the input rank the
+// way ops/declarable/generic/shape/{permute,transpose}.cpp read them: a second
+// input supplies them at run time, otherwise iArgs do, and no axes at all means
+// reverse. permute wraps negative axes by the permutation's own rank and keeps
+// leading size-one input axes in front of a shorter permutation. Returns false
+// when the axes are not static or do not form a permutation of the input.
+inline bool staticPermutationForSlot(const NativeSlot& slot, const std::vector<LongType>& inputShape,
+                                     std::vector<int>& permutation) {
+  permutation.clear();
+  const int rank = static_cast<int>(inputShape.size());
+  if (slot.wiring.numInputs > 1) return false;
+  if (slot.args.numIArgs <= 0 || slot.args.iArgs == nullptr) {
+    for (int d = rank - 1; d >= 0; d--) permutation.push_back(d);
+    return true;
+  }
+  std::string opLower = slot.ident.opName;
+  std::transform(opLower.begin(), opLower.end(), opLower.begin(), ::tolower);
+  const int permRank = slot.args.numIArgs;
+  if (permRank > rank || (opLower != "permute" && permRank != rank)) return false;
+  const int leading = rank - permRank;
+  for (int d = 0; d < leading; d++) {
+    if (inputShape[d] != 1) return false;
+    permutation.push_back(d);
+  }
+  for (int i = 0; i < permRank; i++) {
+    LongType axis = slot.args.iArgs[i];
+    if (axis < 0) axis += permRank;
+    if (axis < 0 || axis >= permRank) return false;
+    permutation.push_back(static_cast<int>(axis) + leading);
+  }
+  std::vector<bool> seen(rank, false);
+  for (int axis : permutation) {
+    if (seen[axis]) return false;
+    seen[axis] = true;
+  }
+  return true;
+}
+
+// Whether a SHAPE_MANIPULATION slot moves its input's logical (row-major)
+// element i to its output's logical element i, as the copy path of
+// emitShapeManipulationSection does. Inserting or removing size-one axes keeps
+// that order in any layout; reshape and flatten keep it only in C order, since
+// an F-order reshape reads the input column-major. Everything else classified
+// as shape manipulation (triu/tril, broadcasts, ops kept native) has no copy
+// form. `input` is the resolved input array, needed where native takes the
+// order from the input itself.
+inline bool shapeCopyIsRowMajor(const NativeSlot& slot, NDArray* input, std::string& why) {
+  const std::string op = normalizeOpToken(slot.ident.opName);
+  const LongType* iArgs = slot.args.numIArgs > 0 ? slot.args.iArgs : nullptr;
+  const int numIArgs = iArgs ? slot.args.numIArgs : 0;
+  constexpr LongType kCOrder = -99;   // RESHAPE_NO_COPY_C_ORDER_MARKER, reshape's -'c'
+  constexpr LongType kFOrder = -102;  // RESHAPE_NO_COPY_F_ORDER_MARKER, reshape's -'f'
+  auto inputOrderIsC = [&]() { return input != nullptr && input->ordering() == 'c'; };
+
+  if (op == "expanddims" || op == "squeeze") return true;
+  if (op == "reshape") {
+    // generic/shape/reshape.cpp: with a shape input the order is -I_ARG(0);
+    // otherwise a negative leading iArg is -order (-1 marks an inferred dim).
+    const bool cOrder = slot.wiring.numInputs > 1
+                            ? (numIArgs == 0 || iArgs[0] == kCOrder)
+                            : (numIArgs == 0 || iArgs[0] >= 0 || iArgs[0] == -1 || iArgs[0] == kCOrder);
+    if (!cOrder) why = "is not a C-order reshape";
+    return cOrder;
+  }
+  if (op == "reshapenocopy") {
+    // generic/shape/reshape_no_copy.cpp: the order marker is I_ARG(0) with a
+    // shape input (an unmarked value keeps the input's order) and the last
+    // iArg without one.
+    bool cOrder;
+    if (slot.wiring.numInputs > 1) {
+      cOrder = numIArgs == 0 || iArgs[0] == kCOrder || (iArgs[0] != kFOrder && inputOrderIsC());
+    } else {
+      cOrder = numIArgs > 0 && iArgs[numIArgs - 1] != kFOrder;
+    }
+    if (!cOrder) why = "is not a C-order reshape";
+    return cOrder;
+  }
+  if (op == "flatten") {
+    // generic/shape/flatten.cpp: several inputs are flattened back to back, in
+    // the order given by I_ARG(0).
+    const bool cOrder = slot.wiring.numInputs == 1 && numIArgs > 0 && iArgs[0] == 'c';
+    if (!cOrder) why = "is not a single-input C-order flatten";
+    return cOrder;
+  }
+  if (op == "flatten2d") {
+    // generic/shape/flatten_2d.cpp reshapes in the input's own order.
+    if (!inputOrderIsC()) why = "flattens an input that is not C-ordered";
+    return inputOrderIsC();
+  }
+  why = "has no row-major copy form";
+  return false;
+}
+
+// Input positions of a scatter slot, per ops/declarable/generic/transforms/
+// scatter_nd{,_update}.cpp. scatter_nd adds into zeros and has no data input.
+struct ScatterNdOperands {
+  bool accumulate = false;
+  int dataInput = -1;
+  int indicesInput = -1;
+  int updatesInput = -1;
+};
+
+// Returns false for a slot the scatter emitter cannot run: not a scatter_nd
+// op, missing inputs, or index validation requested (B_ARG(1)), which native
+// reports as an op failure and a kernel cannot. Names are matched in the
+// normalized form section routing uses.
+inline bool scatterNdOperandsForSlot(const NativeSlot& slot, ScatterNdOperands& operands) {
+  const std::string op = normalizeOpToken(slot.ident.opName);
+  if (op == "scatternd") {
+    operands = {true, -1, 0, 1};
+  } else if (op == "scatterndupdate") {
+    operands = {false, 0, 1, 2};
+  } else {
+    return false;
+  }
+  if (slot.wiring.numInputs < 3 || slot.wiring.numOutputs < 1) return false;
+  return !(slot.args.numBArgs > 1 && slot.args.bArgs != nullptr && slot.args.bArgs[1]);
+}
+
+// Tuple values are sign-extended for comparison, so an unsigned index dtype
+// would read large indices as negative.
+inline bool isUnsignedIndexType(DataType dtype) {
+  return dtype == DataType::UINT8 || dtype == DataType::UINT16 || dtype == DataType::UINT32 ||
+         dtype == DataType::UINT64;
 }
 
 }  // namespace ir_builder_internal
