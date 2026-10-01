@@ -1,6 +1,10 @@
 package org.eclipse.deeplearning4j.vlm;
 
 import lombok.extern.slf4j.Slf4j;
+import org.eclipse.deeplearning4j.llm.generation.GenerationResult;
+import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
+import org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate;
+import org.eclipse.deeplearning4j.vlm.model.VisionLanguageModel;
 import org.eclipse.deeplearning4j.vlm.model.loading.OnnxModelCache;
 import org.junit.jupiter.api.*;
 import org.nd4j.autodiff.samediff.SDVariable;
@@ -16,9 +20,12 @@ import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.NDArrayIndex;
 import org.nd4j.samediff.frameworkimport.onnx.importer.OnnxFrameworkImporter;
 
+import javax.imageio.ImageIO;
+import java.awt.image.BufferedImage;
 import java.io.File;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -158,6 +165,45 @@ public class TestVLMOnnxReference {
             }
             assertTrue(model.dsp().executeCount() >= 2 * frames,
                     "The changing-frame checks must reuse the native DSP plan");
+        }
+    }
+
+    @Test
+    @DisplayName("production image chat: complete report and EOS with native DSP")
+    public void testProductionImageChatDsp() throws Exception {
+        File modelDir = new File(MODEL_DIR);
+        File imageFile = new File(System.getProperty("vlm.ref.image", "/tmp/kompile-vlm-test/report.png"));
+        assumeTrue(new File(modelDir, "config.json").exists() && imageFile.exists(),
+                "Requires the SmolDocling model bundle and report.png reference fixture");
+        BufferedImage image = ImageIO.read(imageFile);
+        assertNotNull(image, "Reference image must decode");
+
+        // Use the same model loader, preprocessing, chat template and generation path as serving.
+        // Do not change DSP configuration: native execution is part of the acceptance criteria.
+        try (VisionLanguageModel model = VisionLanguageModel.loadSmolDocling(modelDir)) {
+            ChatTemplate.Message message = new ChatTemplate.Message("user", List.of(
+                    ChatTemplate.ContentPart.image(),
+                    ChatTemplate.ContentPart.text("Convert this page to docling.")));
+            GenerationResult result = model.generateChat(List.of(message), List.of(image),
+                    SamplingConfig.greedy().toBuilder().maxNewTokens(256).build());
+            String text = result.getText();
+            log.info("Production image chat: finish={} tokens={} text={}",
+                    result.getFinishReason(), result.getGeneratedTokenCount(), text);
+            log.info("Production native DSP executions: vision={} decoder={}",
+                    model.getVisionEncoder().dsp().executeCount(), model.getDecoder().dsp().executeCount());
+
+            assertNotNull(text);
+            assertAll("Production chat must preserve all four ORT-reference report lines",
+                    () -> assertTrue(text.contains("Quarterly Report"), text),
+                    () -> assertTrue(text.contains("Revenue: 42,000 USD"), text),
+                    () -> assertTrue(text.contains("Expenses: 17,500 USD"), text),
+                    () -> assertTrue(text.contains("Code: ZEBRA-7319"), text),
+                    () -> assertTrue(text.contains("</doctag>"), text),
+                    () -> assertEquals(GenerationResult.FinishReason.EOS, result.getFinishReason()),
+                    () -> assertTrue(model.getVisionEncoder().dsp().isCompiled(), "Native vision DSP required"),
+                    () -> assertTrue(model.getVisionEncoder().dsp().executeCount() > 0),
+                    () -> assertTrue(model.getDecoder().dsp().isCompiled(), "Native decoder DSP required"),
+                    () -> assertTrue(model.getDecoder().dsp().executeCount() > 0));
         }
     }
 

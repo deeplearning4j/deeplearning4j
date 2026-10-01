@@ -32,6 +32,7 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4jBackend;
 
 import java.awt.image.BufferedImage;
+import java.util.Arrays;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -146,14 +147,18 @@ public class ImageTilerTest extends BaseNd4jTestWithBackends {
 
     @Test
     public void testIdeficsLongestEdgeTruncatesAndRoundsShortEdgeToEven() {
-        BufferedImage landscape = new BufferedImage(800, 405, BufferedImage.TYPE_INT_RGB);
-        BufferedImage portrait = new BufferedImage(405, 800, BufferedImage.TYPE_INT_RGB);
-        BufferedImage resizedLandscape = ImageTiler.resizeLongestEdge(landscape, 200);
-        BufferedImage resizedPortrait = ImageTiler.resizeLongestEdge(portrait, 200);
-        assertEquals(200, resizedLandscape.getWidth());
-        assertEquals(102, resizedLandscape.getHeight());
-        assertEquals(102, resizedPortrait.getWidth());
-        assertEquals(200, resizedPortrait.getHeight());
+        // Columns: source width/height, target edge, expected width/height.
+        // 411 distinguishes truncation from rounding; 100/1000 exposes arithmetic-order loss.
+        for (int[] geometry : new int[][]{
+                {800, 405, 200, 200, 102}, {405, 800, 200, 102, 200},
+                {800, 411, 200, 200, 102}, {411, 800, 200, 102, 200},
+                {100, 1000, 290, 30, 290}, {1000, 100, 290, 290, 30}}) {
+            BufferedImage source = new BufferedImage(geometry[0], geometry[1], BufferedImage.TYPE_INT_RGB);
+            BufferedImage resized = ImageTiler.resizeLongestEdge(source, geometry[2]);
+            String context = Arrays.toString(geometry);
+            assertEquals(geometry[3], resized.getWidth(), context);
+            assertEquals(geometry[4], resized.getHeight(), context);
+        }
     }
 
     @ParameterizedTest

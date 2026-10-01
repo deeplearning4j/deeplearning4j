@@ -8,15 +8,15 @@ on:
         type: string
         default: '{"action":"none"}'
       cacheMigration:
-        description: Azure-to-R2 cache data transfer only; skips all builds and publication.
+        description: Azure-to-R2 cache or Maven data copy only; skips all builds and publication.
         type: choice
         options: [none, preview, copy, verify]
         default: none
         required: false
       cacheNamespace:
-        description: Migration namespace; compiler and auxiliary are disjoint. Stop any all-namespace run first. kompile (native AOT cache) is never part of all.
+        description: Migration namespace; all is cache-only. kompile and maven require explicit selection. Stop overlapping transfers first.
         type: choice
-        options: [all, compiler, auxiliary, kompile]
+        options: [all, compiler, auxiliary, kompile, maven]
         default: all
       workflow:
         description: Canonical release workflow matrix to execute. Use all for the full native and Java repository.

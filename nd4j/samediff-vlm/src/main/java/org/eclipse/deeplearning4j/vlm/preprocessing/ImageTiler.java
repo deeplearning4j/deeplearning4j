@@ -422,9 +422,11 @@ public class ImageTiler {
     public static BufferedImage resizeLongestEdge(BufferedImage image, int longestEdge) {
         int width = image.getWidth();
         int height = image.getHeight();
-        double scale = (double) longestEdge / Math.max(width, height);
-        // Idefics3 truncates the scaled short edge, then rounds odd dimensions up to even.
-        int shortEdge = (int) (Math.min(width, height) * scale);
+        double aspectRatio = (double) width / height;
+        // Match Idefics3's arithmetic order before truncating and rounding odd edges to even.
+        // Multiplying the short edge by a scale can truncate an exact integer one pixel early.
+        int shortEdge = (int) (width >= height
+                ? longestEdge / aspectRatio : longestEdge * aspectRatio);
         if ((shortEdge & 1) != 0) {
             shortEdge++;
         }

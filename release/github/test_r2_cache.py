@@ -190,9 +190,50 @@ class R2CacheTests(unittest.TestCase):
                 copies = [call.args[0][2:4] for call in run.call_args_list if call.args[0][1] == "copy"]
                 self.assertEqual([[f"azure:releases/{name}", f"r2:dl4j-cache/{name}"] for name in expected], copies)
         for name in ("migrate-cache-to-r2.yml", "build-deploy-cross-platform.yml"):
-            self.assertIn("[all, compiler, auxiliary, kompile]", (ROOT / ".github/workflows" / name).read_text())
+            self.assertIn("[all, compiler, auxiliary, kompile, maven]", (ROOT / ".github/workflows" / name).read_text())
         self.assertIn(f"kompile) prefixes+=(--prefix {prefix}) ;;",
                       (ROOT / ".github/workflows/migrate-cache-to-r2.yml").read_text())
+
+    def test_maven_migration_is_explicit_and_non_destructive(self):
+        migration = load("r2_migrate_maven", "release/github/migrate-cache-to-r2.py")
+        prefix = "deeplearning4j/releases/maven-repository"
+        self.assertNotIn(prefix, migration.PREFIXES)
+        self.assertIn(prefix, migration.OPTIONAL_PREFIXES)
+        for mode in ("preview", "copy", "verify"):
+            with self.subTest(mode=mode), \
+                 patch.object(sys, "argv", ["migrate-cache-to-r2.py", "--mode", mode, "--prefix", prefix]), \
+                 patch.object(migration, "environment", return_value={}), \
+                 patch.object(migration.subprocess, "check_output", return_value='{"count": 2, "bytes": 42}'), \
+                 patch.object(migration.subprocess, "run") as run, \
+                 contextlib.redirect_stdout(io.StringIO()):
+                migration.main()
+                commands = [call.args[0] for call in run.call_args_list]
+                self.assertEqual(["copy"] if mode == "preview" else
+                                 ["copy", "check"] if mode == "copy" else ["check"],
+                                 [command[1] for command in commands])
+                for command in commands:
+                    self.assertEqual([f"azure:releases/{prefix}", f"r2:dl4j-cache/{prefix}"], command[2:4])
+                    self.assertFalse(set(command) & {"--exclude", "--include", "--delete-excluded"})
+                    if command[1] == "copy":
+                        self.assertEqual(mode == "preview", "--dry-run" in command)
+                    else:
+                        self.assertIn("--download", command)
+                        self.assertIn("--one-way", command)
+        workflow = (ROOT / ".github/workflows/migrate-cache-to-r2.yml").read_text()
+        self.assertIn(f"maven) prefixes+=(--prefix {prefix}) ;;", workflow)
+        self.assertIn("if: runner.environment != 'github-hosted'", workflow)
+
+    def test_maven_migration_rejects_empty_inventory(self):
+        migration = load("r2_migrate_empty_maven", "release/github/migrate-cache-to-r2.py")
+        with patch.object(sys, "argv", ["migrate-cache-to-r2.py", "--mode", "copy", "--prefix",
+                                       "deeplearning4j/releases/maven-repository"]), \
+             patch.object(migration, "environment", return_value={}), \
+             patch.object(migration.subprocess, "check_output", return_value='{"count": 0, "bytes": 0}'), \
+             patch.object(migration.subprocess, "run") as run, \
+             contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(ValueError, "empty source namespace"):
+                migration.main()
+            run.assert_not_called()
 
 
 @unittest.skipUnless(os.environ.get("DL4J_R2_LIVE_VALIDATION") == "1", "remote authenticated validation only")

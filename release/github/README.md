@@ -10,7 +10,7 @@ The shared GitHub worker uses Cloudflare R2 for compiler, toolchain, and depende
 
 `run-release-worker` selects `--r2-cache` and installs S3-enabled sccache binaries. Cache object paths and snapshot identities are preserved during the transport cutover. The generated `snapshotIdentityBackend: azure` value preserves the historical snapshot naming scheme; it does not select Azure transport. The normal worker does not require `AZURE_SCCACHE_CONNECTION_STRING` or silently fall back when R2 secrets are absent.
 
-## Existing Azure cache migration to R2
+## Existing Azure cache and Maven repository migration to R2
 
 `migrate-cache-to-r2.yml` is a manual, GitHub-hosted transfer, not a native build.
 It requires `AZURE_SCCACHE_CONNECTION_STRING`, `R2_ACCESS_KEY_ID`, and
@@ -39,6 +39,22 @@ After reviewing the preview, use `cacheMigration=copy`. The migration option
 skips all build and publication jobs; ordinary dispatches remain unchanged.
 Kompile's native AOT image cache (`deeplearning4j/releases/kompile-native-cache/v1`)
 is not part of `all`; add `-f cacheNamespace=kompile` to copy it.
+
+For the existing Maven repository, add `-f cacheNamespace=maven`, first with
+`cacheMigration=preview`, then `copy` and `verify`. This explicitly copies
+`releases/deeplearning4j/releases/maven-repository` from the existing
+`dl4jrel26302370c1eeb25` Azure account to
+`dl4j-cache/deeplearning4j/releases/maven-repository` in R2. It retains every
+relative path, including snapshot metadata, classifiers, checksums and hidden
+completion markers; no include/exclude filter is applied. `all` remains limited
+to the three worker caches. Sonatype snapshot and Central publishing remain
+unchanged; an R2 data copy does not repair missing Sonatype snapshot metadata.
+
+`DL4JResources` uses the separate `dl4jdata` Azure account, with datasets,
+models and resources containers. The release/cache account credential is not
+access to that account. Resource migration requires verified source listing
+access and a verified destination/public URL mapping before changing resource
+read URLs. Do not substitute the private R2 S3 API endpoint for a public URL.
 
 The migration command is the **data-copy stage only**: it does not itself
 change worker configuration or remove legacy Azure support. The shared GitHub

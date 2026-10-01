@@ -1,4 +1,4 @@
-name: Copy existing Azure cache to R2
+name: Copy selected Azure caches or Maven repository to R2
 
 on:
   workflow_call:
@@ -21,9 +21,9 @@ on:
   workflow_dispatch:
     inputs:
       namespace:
-        description: Disjoint cache namespace; do not overlap an active all-namespace migration. kompile (native AOT cache) is never part of all.
+        description: Select caches or Maven data; all is cache-only. Stop overlapping transfers before dispatch.
         type: choice
-        options: [all, compiler, auxiliary, kompile]
+        options: [all, compiler, auxiliary, kompile, maven]
         default: all
       mode:
         description: Preview, copy then verify bytes, or verify existing copy
@@ -44,7 +44,22 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     steps:
+      - name: Require a GitHub-hosted runner
+        if: runner.environment != 'github-hosted'
+        run: |
+          printf 'Migration requires a GitHub-hosted runner\n' >&2
+          exit 1
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Validate migration contracts before transferring data
+        working-directory: platform-tests
+        env:
+          PYTHONPATH: ..
+        run: |
+          python -m pip install boto3==1.40.76
+          python -m unittest release.github.test_r2_cache.R2CacheTests
       - name: Install pinned rclone
         shell: bash
         run: |
@@ -74,6 +89,7 @@ jobs:
             compiler) prefixes+=(--prefix deeplearning4j/releases/compiler-cache/v1) ;;
             auxiliary) prefixes+=(--prefix deeplearning4j/releases/dependency-cache/v2 --prefix deeplearning4j/releases/toolchain-cache/v1) ;;
             kompile) prefixes+=(--prefix deeplearning4j/releases/kompile-native-cache/v1) ;;
+            maven) prefixes+=(--prefix deeplearning4j/releases/maven-repository) ;;
             *) printf 'Invalid migration namespace\n' >&2; exit 2 ;;
           esac
           python3 release/github/migrate-cache-to-r2.py --mode "$MIGRATION_MODE" "${prefixes[@]}"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Copy existing Azure cache objects to R2; never delete or switch build backends."""
+"""Copy selected Azure cache or Maven objects to R2; never delete or change publication."""
 import argparse
 import json
 import os
@@ -11,10 +11,11 @@ PREFIXES = (
     "deeplearning4j/releases/toolchain-cache/v1",
     "deeplearning4j/releases/dependency-cache/v2",
 )
-# Kompile's GraalVM AOT image cache shares the Azure container but is not a DL4J
-# release-worker namespace, so it is copied only when selected explicitly.
+# These share the Azure release container but are not DL4J worker caches.
+# Keep them explicit: "all" must not start a large Maven repository transfer.
 OPTIONAL_PREFIXES = (
     "deeplearning4j/releases/kompile-native-cache/v1",
+    "deeplearning4j/releases/maven-repository",
 )
 
 
@@ -103,7 +104,7 @@ def main():
             subprocess.run(["rclone", "check", source, destination, "--download", "--one-way", *common],
                            env=env, check=True)
     print("Preview complete; no objects written." if args.mode == "preview" else
-          "Selected cache namespaces verified. Build backend unchanged; Azure source retained.", flush=True)
+          "Selected namespaces verified. Publication unchanged; Azure source retained.", flush=True)
 
 
 if __name__ == "__main__":
