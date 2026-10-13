@@ -20,6 +20,7 @@
 // Created by raver119 on 16.10.2017.
 //
 #include <legacy/NativeOpExecutioner.h>
+#include <array/DataTypeUtils.h>
 #include <ops/declarable/LegacyTransformFloatOp.h>
 #include <ops/declarable/OpRegistrator.h>
 
@@ -27,11 +28,15 @@ namespace sd {
 namespace ops {
 SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
 LegacyTransformFloatOp::LegacyTransformFloatOp() : LegacyOp(1) {
+  this->getOpDescriptor()->setSameMode(false);
+  this->getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
   this->getOpDescriptor()->addTraits(
       OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
 }
 
 LegacyTransformFloatOp::LegacyTransformFloatOp(int opNum) : LegacyOp(1, opNum) {
+  this->getOpDescriptor()->setSameMode(false);
+  this->getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
   this->getOpDescriptor()->addTraits(
       OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
 }
@@ -39,6 +44,7 @@ LegacyTransformFloatOp::LegacyTransformFloatOp(int opNum) : LegacyOp(1, opNum) {
 LegacyOp *LegacyTransformFloatOp::clone() { return new LegacyTransformFloatOp(this->_opNum); }
 
 Status LegacyTransformFloatOp::validateAndExecute(Context &block) {
+  platforms::LegacyHelperScope helperPolicy(block);
   auto input = INPUT_VARIABLE(0);
   auto z = OUTPUT_VARIABLE(0);
 
@@ -54,6 +60,7 @@ Status LegacyTransformFloatOp::validateAndExecute(Context &block) {
                                           z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
                                           extras.argumentsAsT(z->dataType()));
 
+  NDArray::registerSpecialUse({z}, {input});
   manager.synchronize();
   STORE_RESULT(*z);
   traceExecIfNeeded(block);
@@ -68,7 +75,8 @@ Status LegacyTransformFloatOp::validateAndExecute(Context &block) {
  */
 ShapeList *LegacyTransformFloatOp::calculateOutputShape(ShapeList *inputShape, Context &block) {
   auto inShape = inputShape->at(0);
-  return SHAPELIST(CONSTANT(inShape));
+  const auto outputType = DataTypeUtils::pickFloatingType(ArrayOptions::dataType(inShape));
+  return SHAPELIST(ConstantShapeHelper::getInstance().createShapeInfo(outputType, inShape));
 }
 SD_BACKEND_OPS_INLINE_NAMESPACE_END
 }  // namespace ops

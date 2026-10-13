@@ -33,6 +33,7 @@
 #include <helpers/DebugHelper.h>
 #include <array/NDArray.h>
 #include <execution/cuda/LaunchDims.h>
+#include <helpers/PointersManager.h>
 #include <ops/declarable/helpers/fused_llm_ops.h>
 #include <system/op_boilerplate.h>
 #include <system/type_boilerplate.h>
@@ -130,10 +131,11 @@ static void visionEmbeddingMerge_(
 
     auto* stream = context->getCudaStream();
 
-    // Allocate device-side prefix sum buffer
-    int* prefixSumDev = nullptr;
-    size_t allocSize = batch * seqLen * sizeof(int);
-    cudaMallocAsync(&prefixSumDev, allocSize, *stream);
+    // Device-side prefix sum buffer: a PointersManager temporary from the CUDA memory pool on the
+    // launch stream, freed stream-ordered after both passes when `manager` leaves scope.
+    PointersManager manager(context, "visionEmbeddingMerge");
+    const size_t allocSize = static_cast<size_t>(batch) * static_cast<size_t>(seqLen) * sizeof(int);
+    int* prefixSumDev = reinterpret_cast<int*>(manager.allocateDevMem(allocSize));
 
     // Pass 1: build prefix sum (one thread per batch row)
     {
@@ -172,8 +174,6 @@ static void visionEmbeddingMerge_(
             tidStrides[0], tidStrides[1],
             outStrides[0], outStrides[1], outStrides[2]);
     }
-
-    cudaFreeAsync(prefixSumDev, *stream);
 
     DebugHelper::checkGlobalErrorCode("visionEmbeddingMergeKernel failed");
 }

@@ -25,6 +25,7 @@ import lombok.val;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import org.nd4j.common.primitives.Pair;
@@ -46,6 +47,7 @@ import org.nd4j.linalg.api.ops.impl.layers.convolution.config.Conv2DConfig;
 import org.nd4j.linalg.api.ops.impl.layers.convolution.config.PaddingMode;
 import org.nd4j.linalg.api.ops.impl.reduce.Mmul;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.Svd;
+import org.nd4j.linalg.api.ops.impl.transforms.floating.SqrtM;
 import org.nd4j.linalg.api.shape.Shape;
 import org.nd4j.linalg.checkutil.NDArrayCreationUtil;
 import org.nd4j.linalg.convolution.Convolution;
@@ -54,6 +56,7 @@ import org.nd4j.linalg.factory.Nd4jBackend;
 import org.nd4j.linalg.indexing.NDArrayIndex;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.CountDownLatch;
@@ -61,6 +64,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -741,6 +745,308 @@ public class NdArrayMmulSvdTest extends BaseNd4jTestWithBackends {
             out[1].close();
             out[2].close();
         }
+    }
+
+    static Stream<Arguments> svdInputOwnershipCases() {
+        return configs().flatMap(config -> {
+            Stream.Builder<Arguments> cases = Stream.builder();
+            for (DataType dtype : new DataType[]{DataType.FLOAT, DataType.DOUBLE}) {
+                for (int[] shape : new int[][]{{7, 5}, {5, 7}}) {
+                    for (String layout : new String[]{"c", "f", "offset", "stepped"}) {
+                        for (boolean computeUv : new boolean[]{false, true}) {
+                            cases.add(Arguments.of(config.get()[0], dtype, shape[0], shape[1], layout, computeUv));
+                        }
+                    }
+                }
+            }
+            return cases.build();
+        });
+    }
+
+    @ParameterizedTest(name = "{0} dtype={1} shape=[{2},{3}] layout={4} computeUv={5}")
+    @MethodSource("svdInputOwnershipCases")
+    public void testSvdPreservesInput(Nd4jBackend backend, DataType dtype, int rows, int cols,
+                                      String layout, boolean computeUv) {
+        INDArray parent = null;
+        INDArray input;
+        if (layout.equals("offset") || layout.equals("stepped")) {
+            parent = Nd4j.randn(dtype, 2 * rows + 2, 2 * cols + 2);
+            int step = layout.equals("stepped") ? 2 : 1;
+            input = parent.get(NDArrayIndex.interval(1, step, 1 + step * rows),
+                    NDArrayIndex.interval(1, step, 1 + step * cols));
+        } else {
+            input = Nd4j.randn(dtype, rows, cols).dup(layout.charAt(0));
+        }
+        INDArray expected = input.dup('c');
+        INDArray expectedParent = parent == null ? null : parent.dup('c');
+        try {
+            for (int execution = 0; execution < 2; execution++) {
+                INDArray[] result = Nd4j.exec(new Svd(input, false, computeUv, 16));
+                try (INDArray actual = input.dup('c')) {
+                    // A device-side duplicate observes writes even if a solver forgot to invalidate
+                    // the caller's primary-buffer cache when modifying its device allocation.
+                    assertTrue(expected.equalsWithEps(actual, 0), "SVD modified input on execution " + execution);
+                } finally {
+                    for (INDArray out : result) out.close();
+                }
+                if (parent != null) {
+                    try (INDArray actualParent = parent.dup('c')) {
+                        assertTrue(expectedParent.equalsWithEps(actualParent, 0), "SVD modified view backing storage");
+                    }
+                }
+            }
+        } finally {
+            expected.close();
+            if (expectedParent != null) expectedParent.close();
+            if (parent != null) parent.close();
+            else input.close();
+        }
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testSvdMixedOutputOrders(Nd4jBackend backend) {
+        for (DataType dtype : new DataType[]{DataType.FLOAT, DataType.DOUBLE}) {
+            for (int[] shape : new int[][]{{7, 5}, {5, 7}}) {
+                for (char uOrder : new char[]{'c', 'f'}) {
+                    for (boolean fullUv : new boolean[]{false, true}) {
+                        int rows = shape[0], cols = shape[1], k = Math.min(rows, cols);
+                        try (INDArray input = Nd4j.randn(dtype, rows, cols);
+                             INDArray expected = input.dup('c');
+                             INDArray s = Nd4j.create(dtype, k);
+                             INDArray u = Nd4j.create(dtype, new long[]{rows, fullUv ? rows : k}, uOrder);
+                             INDArray v = Nd4j.create(dtype, new long[]{cols, fullUv ? cols : k}, uOrder == 'c' ? 'f' : 'c')) {
+                            Nd4j.exec(new Svd(input, fullUv, s, u, v));
+                            INDArray uk = u.get(NDArrayIndex.all(), NDArrayIndex.interval(0, k));
+                            INDArray vk = v.get(NDArrayIndex.all(), NDArrayIndex.interval(0, k));
+                            try (INDArray reconstructed = uk.mulRowVector(s).mmul(vk.transpose())) {
+                                double tolerance = (dtype == DataType.FLOAT ? 1e-4 : 1e-8) * s.getDouble(0);
+                                assertTrue(expected.equalsWithEps(reconstructed, tolerance),
+                                        "SVD failed with mixed output orders for " + dtype + Arrays.toString(shape)
+                                                + " uOrder=" + uOrder + " fullUv=" + fullUv);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Value-level check of the divide-and-conquer SVD (cols > switchNum) in both orientations.
+     * A wide matrix (cols > rows) is factored through its transpose; that path must normalise by
+     * max|A| exactly like the tall path, because the singular values are rescaled by max|A| at
+     * the end. A and A^T share their singular values, sum(s^2) is ||A||_F^2, and both the thin
+     * and the full factors must be orthonormal and reconstruct A. The shapes cover a bidiagonal
+     * size handled by one Jacobi block (12), sizes that recurse and merge once (24, 30), and a
+     * size whose merges nest several levels deep (70), tall and wide. Entries are scaled well away
+     * from 1 so a missing normalisation cannot cancel out.
+     */
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testSvdDivideAndConquerValuesBothOrientations(Nd4jBackend backend) {
+        long[][] shapes = {{12, 40}, {60, 24}, {30, 70}, {150, 70}, {70, 150}};
+        for (long[] shape : shapes) {
+            Nd4j.getRandom().setSeed(12345);
+            INDArray a = Nd4j.randn(DataType.DOUBLE, shape).muli(7.0);
+            INDArray aT = a.transpose().dup('c');
+            long k = Math.min(shape[0], shape[1]);
+
+            String label = Arrays.toString(shape);
+
+            INDArray s = Nd4j.exec(new Svd(a, false, false, 16))[0];
+            INDArray sT = Nd4j.exec(new Svd(aT, false, false, 16))[0];
+            assertArrayEquals(new long[] {k}, s.shape());
+            assertEquals(sT, s, "singular values of A and A^T differ for shape " + label);
+
+            double frobSq = a.mul(a).sumNumber().doubleValue();
+            double sSq = s.mul(s).sumNumber().doubleValue();
+            assertEquals(frobSq, sSq, 1e-8 * frobSq, "sum(s^2) != ||A||_F^2 for shape " + label);
+
+            // Thin factors from the same divide-and-conquer path (cols > switchNum 16).
+            INDArray[] factors = Nd4j.exec(new Svd(a, false, true, 16));
+            INDArray su = factors[0];
+            INDArray u = factors[1];
+            INDArray v = factors[2];
+            assertArrayEquals(new long[] {shape[0], k}, u.shape());
+            assertArrayEquals(new long[] {shape[1], k}, v.shape());
+            assertEquals(s, su, "singular values differ between computeUv=false and computeUv=true for shape " + label);
+            double reconstructionEps = 1e-8 * a.amaxNumber().doubleValue();
+            assertOrthonormalColumns(u, "thin U for shape " + label);
+            assertOrthonormalColumns(v, "thin V for shape " + label);
+            INDArray reconstructed = u.mulRowVector(su).mmul(v.transpose());
+            assertTrue(reconstructed.equalsWithEps(a, reconstructionEps),
+                    "U diag(s) V^T does not reconstruct A for shape " + label);
+
+            // Full factors: square orthogonal U [rows, rows] and V [cols, cols]; their first k
+            // columns are the thin factors' column space and reconstruct A with s.
+            INDArray[] full = Nd4j.exec(new Svd(a, true, true, 16));
+            INDArray sf = full[0];
+            INDArray uf = full[1];
+            INDArray vf = full[2];
+            assertArrayEquals(new long[] {shape[0], shape[0]}, uf.shape());
+            assertArrayEquals(new long[] {shape[1], shape[1]}, vf.shape());
+            assertEquals(s, sf, "singular values differ between thin and full factors for shape " + label);
+            assertOrthonormalColumns(uf, "full U for shape " + label);
+            assertOrthonormalColumns(vf, "full V for shape " + label);
+            INDArray ufk = uf.get(NDArrayIndex.all(), NDArrayIndex.interval(0, k));
+            INDArray vfk = vf.get(NDArrayIndex.all(), NDArrayIndex.interval(0, k));
+            INDArray reconstructedFull = ufk.mulRowVector(sf).mmul(vfk.transpose());
+            assertTrue(reconstructedFull.equalsWithEps(a, reconstructionEps),
+                    "full U diag(s) V^T does not reconstruct A for shape " + label);
+        }
+    }
+
+    /**
+     * Float divide-and-conquer SVD, including the 96x384 case whose secular-equation bisection
+     * never terminated: the bracket end next to the shift pole was min_positive&lt;float&gt;() == 0,
+     * the secular function evaluated at the pole returned an infinity of the wrong sign, and the
+     * bracket shrank into subnormals where the midpoint rounds onto an endpoint. Singular values
+     * must match the double factorisation of the same matrix to float accuracy, and the full
+     * factors must be orthonormal and reconstruct A, tall and wide.
+     */
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testSvdDivideAndConquerFloatValues(Nd4jBackend backend) {
+        long[][] shapes = {{96, 384}, {384, 96}, {12, 40}, {60, 24}, {30, 70}, {150, 70}, {70, 150}};
+        for (long[] shape : shapes) {
+            Nd4j.getRandom().setSeed(12345);
+            INDArray a = Nd4j.randn(DataType.FLOAT, shape);
+            long k = Math.min(shape[0], shape[1]);
+            String label = Arrays.toString(shape);
+
+            INDArray reference = Nd4j.exec(new Svd(a.castTo(DataType.DOUBLE), false, false, 16))[0];
+            double sMax = reference.getDouble(0);
+
+            INDArray[] full = Nd4j.exec(new Svd(a, true, true, 16));
+            INDArray s = full[0];
+            INDArray u = full[1];
+            INDArray v = full[2];
+            assertEquals(DataType.FLOAT, s.dataType());
+            assertArrayEquals(new long[] {k}, s.shape());
+            assertArrayEquals(new long[] {shape[0], shape[0]}, u.shape());
+            assertArrayEquals(new long[] {shape[1], shape[1]}, v.shape());
+            assertTrue(s.castTo(DataType.DOUBLE).equalsWithEps(reference, 1e-4 * sMax),
+                    "float singular values differ from the double factorisation for shape " + label);
+            assertOrthonormalColumns(u, 1e-4, "full float U for shape " + label);
+            assertOrthonormalColumns(v, 1e-4, "full float V for shape " + label);
+            INDArray uk = u.get(NDArrayIndex.all(), NDArrayIndex.interval(0, k));
+            INDArray vk = v.get(NDArrayIndex.all(), NDArrayIndex.interval(0, k));
+            INDArray reconstructed = uk.mulRowVector(s).mmul(vk.transpose());
+            assertTrue(reconstructed.equalsWithEps(a, 1e-4 * sMax),
+                    "float U diag(s) V^T does not reconstruct A for shape " + label);
+        }
+    }
+
+    /**
+     * sqrtm runs through the real Schur decomposition, which returns T = 0, U = I when max|a| is
+     * below the smallest normal number. For float that threshold was min_positive&lt;float&gt;() == 0,
+     * so the zero matrix was not caught and was scaled by 1/0. The square root of the zero matrix
+     * is zero, and the square root of an SPD matrix squares back to it, in float and double.
+     */
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testSqrtmZeroAndSpdMatrices(Nd4jBackend backend) {
+        for (DataType dataType : new DataType[] {DataType.FLOAT, DataType.DOUBLE}) {
+            INDArray zero = Nd4j.zeros(dataType, 4, 4);
+            INDArray zeroRoot = Nd4j.exec(new SqrtM(zero))[0];
+            assertEquals(zero, zeroRoot, "sqrtm of the zero matrix for " + dataType);
+
+            Nd4j.getRandom().setSeed(12345);
+            INDArray b = Nd4j.randn(dataType, 5, 5);
+            INDArray spd = b.mmul(b.transpose()).addi(Nd4j.eye(5).castTo(dataType));
+            INDArray root = Nd4j.exec(new SqrtM(spd))[0];
+            double eps = dataType == DataType.FLOAT ? 1e-4 : 1e-10;
+            assertTrue(root.mmul(root).equalsWithEps(spd, eps * spd.amaxNumber().doubleValue()),
+                    "sqrtm(A)^2 does not reproduce A for " + dataType);
+        }
+    }
+
+    /**
+     * sqrtm of a matrix with complex eigenvalues: its real Schur form has 2x2 diagonal blocks next
+     * to 1x1 blocks, which exercises every off-diagonal case of the quasi-triangular solve
+     * (1x1/1x1, 2x2/1x1, 1x1/2x2 and 2x2/2x2). The eigenvalues 2 +- i, 4 and 3 +- 0.5i have
+     * positive real parts, so the principal square root exists and squares back to A.
+     */
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testSqrtmComplexEigenvalueBlocks(Nd4jBackend backend) {
+        double[][] quasiTriangular = {
+                {2.0, -1.0, 0.3, 0.1, 0.2},
+                {1.0, 2.0, 0.2, 0.0, 0.1},
+                {0.0, 0.0, 4.0, 0.1, 0.3},
+                {0.0, 0.0, 0.0, 3.0, -0.5},
+                {0.0, 0.0, 0.0, 0.5, 3.0}};
+        for (DataType dataType : new DataType[] {DataType.FLOAT, DataType.DOUBLE}) {
+            INDArray blocks = Nd4j.createFromArray(quasiTriangular).castTo(dataType);
+            // A = Q B Q^T with the Householder reflection Q = I - 2 w w^T / (w^T w)
+            Nd4j.getRandom().setSeed(12345);
+            INDArray w = Nd4j.randn(dataType, 5, 1);
+            INDArray q = Nd4j.eye(5).castTo(dataType)
+                    .subi(w.mmul(w.transpose()).muli(2.0 / w.mul(w).sumNumber().doubleValue()));
+            INDArray a = q.mmul(blocks).mmul(q.transpose());
+
+            INDArray root = Nd4j.exec(new SqrtM(a))[0];
+            double eps = dataType == DataType.FLOAT ? 1e-4 : 1e-10;
+            assertTrue(root.mmul(root).equalsWithEps(a, eps * a.amaxNumber().doubleValue()),
+                    "sqrtm(A)^2 does not reproduce A with complex eigenvalues for " + dataType);
+        }
+    }
+
+    /**
+     * One-sided Jacobi SVD (switchNum at least the number of columns): tall, wide and square, C
+     * and F order, thin and full factors, float and double. The plane rotations are applied in
+     * place through the arrays' strides, so the F-order factors must be as accurate as the C-order
+     * ones. Singular values must agree with the double divide-and-conquer factorisation of the same
+     * matrix, and the factors must be orthonormal and reconstruct A.
+     */
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testSvdJacobiValues(Nd4jBackend backend) {
+        long[][] shapes = {{150, 70}, {70, 150}, {40, 40}, {33, 17}};
+        for (long[] shape : shapes) {
+            for (DataType dataType : new DataType[] {DataType.DOUBLE, DataType.FLOAT}) {
+                for (char order : new char[] {'c', 'f'}) {
+                    for (boolean fullUv : new boolean[] {false, true}) {
+                        Nd4j.getRandom().setSeed(12345);
+                        INDArray a = Nd4j.randn(dataType, shape).muli(7.0).dup(order);
+                        long k = Math.min(shape[0], shape[1]);
+                        String label = Arrays.toString(shape) + " " + dataType + " order=" + order + " fullUv=" + fullUv;
+
+                        INDArray reference = Nd4j.exec(new Svd(a.castTo(DataType.DOUBLE), false, false, 16))[0];
+                        double sMax = reference.getDouble(0);
+                        double eps = dataType == DataType.FLOAT ? 1e-4 : 1e-11;
+
+                        INDArray[] factors = Nd4j.exec(new Svd(a, fullUv, true, 1024));
+                        INDArray s = factors[0];
+                        INDArray u = factors[1];
+                        INDArray v = factors[2];
+                        assertEquals(dataType, s.dataType());
+                        assertArrayEquals(new long[] {shape[0], fullUv ? shape[0] : k}, u.shape());
+                        assertArrayEquals(new long[] {shape[1], fullUv ? shape[1] : k}, v.shape());
+                        assertTrue(s.castTo(DataType.DOUBLE).equalsWithEps(reference, eps * sMax),
+                                "Jacobi singular values differ from divide-and-conquer for " + label);
+                        assertOrthonormalColumns(u, dataType == DataType.FLOAT ? 1e-4 : 1e-10, "Jacobi U for " + label);
+                        assertOrthonormalColumns(v, dataType == DataType.FLOAT ? 1e-4 : 1e-10, "Jacobi V for " + label);
+                        INDArray uk = u.get(NDArrayIndex.all(), NDArrayIndex.interval(0, k));
+                        INDArray vk = v.get(NDArrayIndex.all(), NDArrayIndex.interval(0, k));
+                        INDArray reconstructed = uk.mulRowVector(s).mmul(vk.transpose());
+                        assertTrue(reconstructed.equalsWithEps(a, eps * sMax),
+                                "Jacobi U diag(s) V^T does not reconstruct A for " + label);
+                    }
+                }
+            }
+        }
+    }
+
+    private static void assertOrthonormalColumns(INDArray q, String label) {
+        assertOrthonormalColumns(q, 1e-10, label);
+    }
+
+    private static void assertOrthonormalColumns(INDArray q, double eps, String label) {
+        INDArray gram = q.transpose().mmul(q);
+        INDArray identity = Nd4j.eye(q.size(1)).castTo(q.dataType());
+        assertTrue(gram.equalsWithEps(identity, eps), label + " does not have orthonormal columns");
     }
 
     @ParameterizedTest

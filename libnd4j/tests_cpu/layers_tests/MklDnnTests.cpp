@@ -20,7 +20,10 @@
 // @author raver119@gmail.com
 //
 
-#if defined(HAVE_ONEDNN) || defined(HAVE_VEONEDNN)
+// config.h defines HAVE_ONEDNN as 0/1 (#cmakedefine01); include it before testing the value.
+#include <config.h>
+
+#if defined(HAVE_ONEDNN) && HAVE_ONEDNN
 #include <array/NDArrayFactory.h>
 #include <ops/declarable/CustomOperations.h>
 #include <ops/declarable/PlatformHelper.h>
@@ -44,41 +47,42 @@ static void printer(std::initializer_list<sd::ops::platforms::PlatformHelper*> h
 
 TEST_F(MklDnnTests, helpers_includer) {
   // we need this block, to make sure all helpers are still available within binary, and not optimized out by linker
-  sd::ops::platforms::PLATFORM_conv2d_ENGINE_CPU conv2d;
-  sd::ops::platforms::PLATFORM_conv2d_bp_ENGINE_CPU conv2d_bp;
+  // oneDNN helpers register on ENGINE_ONEDNN (mkldnnUtils.h), never ENGINE_CPU.
+  sd::ops::platforms::PLATFORM_conv2d_ENGINE_ONEDNN conv2d;
+  sd::ops::platforms::PLATFORM_conv2d_bp_ENGINE_ONEDNN conv2d_bp;
 
-  sd::ops::platforms::PLATFORM_conv2d_ENGINE_CPU conv3d;
-  sd::ops::platforms::PLATFORM_conv2d_bp_ENGINE_CPU conv3d_bp;
+  sd::ops::platforms::PLATFORM_conv3dnew_ENGINE_ONEDNN conv3d;
+  sd::ops::platforms::PLATFORM_conv3dnew_bp_ENGINE_ONEDNN conv3d_bp;
 
-  sd::ops::platforms::PLATFORM_avgpool2d_ENGINE_CPU avgpool2d;
-  sd::ops::platforms::PLATFORM_avgpool2d_bp_ENGINE_CPU avgpool2d_bp;
+  sd::ops::platforms::PLATFORM_avgpool2d_ENGINE_ONEDNN avgpool2d;
+  sd::ops::platforms::PLATFORM_avgpool2d_bp_ENGINE_ONEDNN avgpool2d_bp;
 
-  sd::ops::platforms::PLATFORM_maxpool2d_ENGINE_CPU maxpool2d;
-  sd::ops::platforms::PLATFORM_maxpool2d_bp_ENGINE_CPU maxpool2d_bp;
+  sd::ops::platforms::PLATFORM_maxpool2d_ENGINE_ONEDNN maxpool2d;
+  sd::ops::platforms::PLATFORM_maxpool2d_bp_ENGINE_ONEDNN maxpool2d_bp;
 
-  sd::ops::platforms::PLATFORM_avgpool3dnew_ENGINE_CPU avgpool3d;
-  sd::ops::platforms::PLATFORM_avgpool3dnew_bp_ENGINE_CPU avgpool3d_bp;
+  sd::ops::platforms::PLATFORM_avgpool3dnew_ENGINE_ONEDNN avgpool3d;
+  sd::ops::platforms::PLATFORM_avgpool3dnew_bp_ENGINE_ONEDNN avgpool3d_bp;
 
-  sd::ops::platforms::PLATFORM_maxpool3dnew_ENGINE_CPU maxpool3d;
-  sd::ops::platforms::PLATFORM_maxpool3dnew_bp_ENGINE_CPU maxpool3d_bp;
+  sd::ops::platforms::PLATFORM_maxpool3dnew_ENGINE_ONEDNN maxpool3d;
+  sd::ops::platforms::PLATFORM_maxpool3dnew_bp_ENGINE_ONEDNN maxpool3d_bp;
 
-  sd::ops::platforms::PLATFORM_lrn_ENGINE_CPU lrn;
+  sd::ops::platforms::PLATFORM_lrn_ENGINE_ONEDNN lrn;
 
-  sd::ops::platforms::PLATFORM_batchnorm_ENGINE_CPU batchnorm;
+  sd::ops::platforms::PLATFORM_batchnorm_ENGINE_ONEDNN batchnorm;
 
-  sd::ops::platforms::PLATFORM_matmul_ENGINE_CPU matmul;
+  sd::ops::platforms::PLATFORM_matmul_ENGINE_ONEDNN matmul;
 
-  sd::ops::platforms::PLATFORM_softmax_ENGINE_CPU softmax;
+  sd::ops::platforms::PLATFORM_softmax_ENGINE_ONEDNN softmax;
 
-  sd::ops::platforms::PLATFORM_softmax_bp_ENGINE_CPU softmax_bp;
+  sd::ops::platforms::PLATFORM_softmax_bp_ENGINE_ONEDNN softmax_bp;
 
-  sd::ops::platforms::PLATFORM_tanh_ENGINE_CPU tanh;
+  sd::ops::platforms::PLATFORM_tanh_ENGINE_ONEDNN tanh;
 
-  sd::ops::platforms::PLATFORM_tanh_ENGINE_CPU tanh_bp;
+  sd::ops::platforms::PLATFORM_tanh_bp_ENGINE_ONEDNN tanh_bp;
 
-  sd::ops::platforms::PLATFORM_xw_plus_b_ENGINE_CPU xw_plus_b;
+  sd::ops::platforms::PLATFORM_xw_plus_b_ENGINE_ONEDNN xw_plus_b;
 
-  sd::ops::platforms::PLATFORM_xw_plus_b_bp_ENGINE_CPU xw_plus_b_bp;
+  sd::ops::platforms::PLATFORM_xw_plus_b_bp_ENGINE_ONEDNN xw_plus_b_bp;
 
   printer({&conv2d,       &conv2d_bp, &conv3d,       &conv3d_bp, &avgpool2d,    &avgpool2d_bp, &maxpool2d,
            &maxpool2d_bp, &avgpool3d, &avgpool3d_bp, &maxpool3d, &maxpool3d_bp, &lrn,          &batchnorm,
@@ -103,6 +107,31 @@ TEST_F(MklDnnTests, test_tanh_2) {
   auto status = op.execute({&x}, {&z});
 
   ASSERT_EQ(sd::Status::OK, status);
+}
+
+// oneDNN lrn_across_channels is the centred window 2 * depth + 1: an asymmetric lrn window (INT arg 1 depthAfter !=
+// INT arg 0 depthBefore, e.g. an even ONNX LRN size) must be declined before invocation so native computes it. An
+// explicit symmetric pair {d, d} is the single-arg window and stays eligible.
+TEST_F(MklDnnTests, lrn_asymmetric_window_rejected_by_helper) {
+  NDArray x('c', {2, 3, 2, 7}, sd::DataType::FLOAT32);
+  NDArray out('c', {2, 3, 2, 7}, sd::DataType::FLOAT32);
+  x.linspace(-2., 0.05);
+
+  sd::ops::platforms::PLATFORM_lrn_ENGINE_ONEDNN helper;
+  auto usable = [&](const std::vector<sd::LongType>& iArgs) -> bool {
+    sd::graph::Context ctx(1);
+    ctx.setInputArray(0, &x);
+    ctx.setOutputArray(0, &out);
+    ctx.setTArguments(std::vector<double>{1.5, 0.3, 0.75});
+    ctx.setIArguments(iArgs);
+    return helper.isUsable(ctx);
+  };
+
+  for (const auto& iArgs : std::vector<std::vector<sd::LongType>>{{0, 1}, {1, 2}, {2, 0}}) {
+    EXPECT_FALSE(usable(iArgs)) << helper.name() << " admitted window {" << iArgs[0] << ", " << iArgs[1] << "}";
+  }
+  EXPECT_TRUE(usable(std::vector<sd::LongType>{2})) << helper.name() << " declined the single-arg window";
+  EXPECT_TRUE(usable(std::vector<sd::LongType>{2, 2})) << helper.name() << " declined the explicit symmetric window";
 }
 
 #endif

@@ -53,9 +53,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *   <li>rope: 1e-4 (sin/cos + rotate-half chain)
  * </ul>
  *
- * <p>Tests are marked {@code @Disabled} until VulkanPipelineCache is implemented.
- * Remove the annotation (or override with {@code -Djunit.jupiter.conditions.deactivate=*})
- * once the pipeline cache + SPIR-V lowerings land.
+ * <p>All tests are enabled and run on every backend; none is {@code @Disabled}.
+ * VulkanPipelineCache is implemented (libnd4j graph/vulkan/VulkanDeviceContext.h), so a
+ * failure on the Vulkan backend is a real op or lowering defect.
  *
  * <p>Run command (Vulkan backend):
  * <pre>
@@ -67,12 +67,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  *     2>&amp;1 | tee /tmp/vulkan-ops-tests.log
  * </pre>
  *
- * <p>Expected results once VulkanPipelineCache is complete:
- * <ul>
- *   <li>All 3 tests green: "BUILD SUCCESS"
- *   <li>If VulkanPipelineCache is still null: "VulkanReplayHandle: pipelineCache is null" error
- *   <li>If SPIR-V lowering is broken: compile error in mlirToSpirv()
- * </ul>
+ * <p>Expected result: all 3 tests green. A broken SPIR-V lowering surfaces as a compile
+ * error from mlirToSpirv(); a numeric mismatch fails the element-wise assertion.
  */
 @DisplayName("Vulkan Op Execution: matmul, rms_norm, rope")
 public class TestVulkanOps {

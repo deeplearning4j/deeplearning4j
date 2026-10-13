@@ -484,7 +484,7 @@ public class TestRLAlignmentPipeline extends BaseNd4jTestWithBackends {
         assertTrue(pct < 100.0, "trainable percentage must be < 100%");
         assertTrue(pct > 0.0, "trainable percentage must be > 0%");
 
-        log.info("PEFT pipeline: trainable={}, pct={:.4f}%", trainable, pct);
+        log.info("PEFT pipeline: trainable={}, pct={}%", trainable, String.format("%.4f", pct));
     }
 
     @ParameterizedTest

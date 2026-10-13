@@ -26,6 +26,7 @@
 #include <graph/SlotBufferOwnership.h>
 
 #include <cstdint>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -80,7 +81,9 @@ struct SlotLivenessData {
 //
 // Safety:
 //   - Views (VIEW_OF_SLOT) are NEVER colored — their parent's buffer is not ours
-//   - View parents (slots with viewRefCount > 0) are NEVER colored
+//   - View parents (slots with viewRefCount > 0) are NEVER colored by compute();
+//     first-execution (warmup) coloring may color a view source because every
+//     reader of its views is charged to it before its storage is reused
 //   - Requested output slots are NEVER colored (user needs their dedicated buffer)
 //   - Live ranges are EXTENDED to cover all VIEW_OF_SLOT children
 //   - Any inconsistency throws std::runtime_error (caller can eject to recover)
@@ -147,7 +150,12 @@ class SD_LIB_EXPORT DspBufferColorMap {
 
   // First functional execution: assign colors before allocating their later
   // members. Masters remain plan-owned; later wrappers borrow their buffers.
-  void beginWarmup(const SlotLivenessData& liveness, const std::vector<bool>& eligible);
+  // storageReaders[s] lists every step that may read slot s's storage, including
+  // readers of views and in-place results that alias it; aliasSource[s] is the
+  // slot whose storage s may publish (view, identity or in-place result), or -1.
+  void beginWarmup(const SlotLivenessData& liveness, const std::vector<bool>& eligible,
+                   std::vector<std::vector<int>> storageReaders,
+                   std::vector<int> aliasSource);
   bool isIncremental() const { return incremental_; }
   const std::unordered_set<NDArray*>& warmupArrays() const { return warmupArrays_; }
   void clearWarmupTracking() { warmupArrays_.clear(); }
@@ -156,7 +164,9 @@ class SD_LIB_EXPORT DspBufferColorMap {
                       int device, void* stream, const std::vector<bool>& ancestors,
                       NDArray** outputSlots);
   void recordWarmup(int slot, NDArray* array, int device, void* stream);
-  void noteWarmupRead(int slot, int device, void* stream);
+  // published is the input slot's current wrapper; an uncolored view of colored
+  // storage is attributed to that storage's color.
+  void noteWarmupRead(int slot, NDArray* published, int device, void* stream);
   /**
    * After recordWarmup(), drop this slot from the color system when the slot's
    * final warmup publication no longer owns a buffer tracked as this color's
@@ -253,7 +263,10 @@ class SD_LIB_EXPORT DspBufferColorMap {
   // The plan owns these objects; membership alone never authorizes dereferencing one.
   std::unordered_set<NDArray*> warmupArrays_;
   std::vector<bool> warmupEligible_;
-  std::vector<int> warmupLastConsumer_;
+  std::vector<int> warmupProducer_;
+  std::vector<std::vector<int>> warmupReaders_;
+  std::vector<int> warmupAliasSource_;
+  std::unordered_map<DataBuffer*, int> warmupColorByBuffer_;
 
   // Per-color metadata
   struct ColorInfo {
@@ -262,6 +275,7 @@ class SD_LIB_EXPORT DspBufferColorMap {
     size_t bufferBytes = 0;    // Size of the shared buffer
     DataBuffer* sharedBuffer = nullptr;  // Weak ref to the shared DataBuffer
     int lastConsumer = -1;
+    int occupantSlot = -1;     // Warmup: the slot whose value the storage currently holds
     bool warmupReusable = true;
     int deviceId = -1;
     void* stream = nullptr;
@@ -269,6 +283,14 @@ class SD_LIB_EXPORT DspBufferColorMap {
     char order = 'c';
   };
   std::vector<ColorInfo> colorInfos_;
+
+  // True when the occupant's producer and every step that may read its storage
+  // are graph ancestors of step. Each borrower is ordered after the previous
+  // occupant's producer, so the guarantee covers all earlier occupants too.
+  bool warmupReadersPrecede(int occupant, int step, const std::vector<bool>& ancestors) const;
+  // True when slot's alias-source chain reaches a member of color c, i.e. its
+  // storage readers were charged to that member before the color was reused.
+  bool aliasReachesColor(int slot, int c) const;
 
   /**
    * Extend liveness ranges for view parents: if slot S has VIEW_OF_SLOT

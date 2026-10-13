@@ -7,6 +7,7 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.eclipse.deeplearning4j.model.download.ModelDownloader;
 import org.eclipse.deeplearning4j.model.download.ModelDownloader.DownloadResult;
+import org.eclipse.deeplearning4j.model.download.ModelDownloader.RemoteFileNotFoundException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -20,7 +21,6 @@ import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
 import java.net.URL;
 import java.nio.file.Files;
@@ -249,6 +249,26 @@ public class TestModelDownloader {
     }
 
     @Test
+    void onlyOriginNotFoundIsDefinitiveAbsence() throws Exception {
+        AtomicInteger calls = new AtomicInteger();
+        server.createContext("/missing", exchange -> {
+            calls.incrementAndGet();
+            send(exchange, 404, null, null, new byte[]{1});
+        });
+        server.createContext("/moved", exchange -> redirect(exchange, "missing"));
+        assertThrows(RemoteFileNotFoundException.class, () -> download("/missing"));
+        assertThrows(RemoteFileNotFoundException.class, () -> download("/moved"));
+        // A 404 from a cross-origin redirect target (CDN, signed URL) is a failure, never absence.
+        server.createContext("/cdn", exchange -> redirect(exchange,
+                "http://localhost:" + server.getAddress().getPort() + "/missing"));
+        IOException crossOrigin = assertThrows(IOException.class, () -> download("/cdn"));
+        assertFalse(crossOrigin instanceof RemoteFileNotFoundException, crossOrigin.toString());
+        assertEquals(3, calls.get());
+        assertFalse(Files.exists(target()));
+        assertFalse(Files.exists(partial()));
+    }
+
+    @Test
     void overlongRangeBodyCannotBePromoted() throws Exception {
         seed(base + "/file", ETAG, data.length);
         server.createContext("/file", exchange -> {
@@ -341,13 +361,11 @@ public class TestModelDownloader {
             assertNull(originAuth.get());
             assertNull(targetAuth.get());
             // Pure URL policy checks, including spoofed HF hosts, without DNS or network access.
-            Method policy = ModelDownloader.class.getDeclaredMethod("isHuggingFaceOrigin", URL.class);
-            policy.setAccessible(true);
-            assertEquals(true, policy.invoke(null, new URL("https://huggingface.co/model")));
+            assertTrue(ModelDownloader.isHuggingFaceOrigin(new URL("https://huggingface.co/model")));
             for (String url : new String[]{"http://huggingface.co/model", "https://huggingface.co.evil/model",
                     "https://cdn.huggingface.co/model", "https://huggingface.co:8443/model",
                     "https://huggingface.co@evil/model", "https://user@huggingface.co/model"}) {
-                assertEquals(false, policy.invoke(null, new URL(url)), url);
+                assertFalse(ModelDownloader.isHuggingFaceOrigin(new URL(url)), url);
             }
         } finally {
             if (previous == null) {

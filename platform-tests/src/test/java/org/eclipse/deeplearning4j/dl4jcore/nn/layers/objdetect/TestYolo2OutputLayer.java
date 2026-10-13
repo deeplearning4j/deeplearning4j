@@ -63,8 +63,6 @@ import org.deeplearning4j.nn.workspace.LayerWorkspaceMgr;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
-import java.lang.reflect.Field;
-import java.lang.reflect.Method;
 import java.net.URI;
 import java.nio.file.Path;
 import java.util.Collections;
@@ -359,9 +357,6 @@ public class TestYolo2OutputLayer extends BaseDL4JTest {
 
         org.deeplearning4j.nn.layers.objdetect.Yolo2OutputLayer ol = (org.deeplearning4j.nn.layers.objdetect.Yolo2OutputLayer) net.getLayer(1);
 
-        Method m = ol.getClass().getDeclaredMethod("calculateIOULabelPredicted", INDArray.class, INDArray.class, INDArray.class, INDArray.class, INDArray.class, INDArray.class);
-        m.setAccessible(true);
-
         INDArray labelTL = ds.getLabels().get(interval(0,1), interval(0,2), all(), all());
         INDArray labelBR = ds.getLabels().get(interval(0,1), interval(2,4), all(), all());
 
@@ -388,10 +383,7 @@ public class TestYolo2OutputLayer extends BaseDL4JTest {
         INDArray objectPresentMask = labelImgClasses.reshape(labelImgClasses.ordering(), 1, labelImgClasses.size(0), labelImgClasses.size(1));   //Only 1 class here, so same thing as object present mask...
         objectPresentMask = objectPresentMask.castTo(DataType.BOOL);
 
-        Object ret = m.invoke(ol, labelTL, labelBR, predictedWH, predictedXYInGrid, objectPresentMask.castTo(DataType.DOUBLE), objectPresentMask);
-        Field fIou = ret.getClass().getDeclaredField("iou");
-        fIou.setAccessible(true);
-        INDArray iou = (INDArray)fIou.get(ret);
+        INDArray iou = ol.calculateIOU(labelTL, labelBR, predictedWH, predictedXYInGrid, objectPresentMask.castTo(DataType.DOUBLE), objectPresentMask);
 
 
         //Calculate IOU for first image object, first BB

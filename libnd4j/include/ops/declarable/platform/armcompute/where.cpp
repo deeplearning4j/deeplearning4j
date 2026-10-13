@@ -30,7 +30,7 @@ namespace platforms {
 
 //////////////////////////////////////////////////////////////////////////
 // Select operation: output = condition ? x : y
-PLATFORM_IMPL(select, ENGINE_CPU) {
+PLATFORM_IMPL(select, ENGINE_ARM) {
   auto condition = INPUT_VARIABLE(0);
   auto x = INPUT_VARIABLE(1);
   auto y = INPUT_VARIABLE(2);
@@ -99,7 +99,7 @@ PLATFORM_IMPL(select, ENGINE_CPU) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(select, ENGINE_CPU) {
+PLATFORM_CHECK(select, ENGINE_ARM) {
   auto x = INPUT_VARIABLE(1);
   auto y = INPUT_VARIABLE(2);
   auto output = OUTPUT_VARIABLE(0);

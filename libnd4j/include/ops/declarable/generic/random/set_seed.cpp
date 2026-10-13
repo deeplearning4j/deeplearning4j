@@ -23,13 +23,19 @@
 #include <system/op_boilerplate.h>
 #if NOT_EXCLUDED(OP_set_seed)
 
+#include <graph/RandomGeneratorDeviceState.h>
 #include <legacy/NativeOps.h>
 #include <ops/declarable/headers/random.h>
 
 namespace sd {
 namespace ops {
 CUSTOM_OP_IMPL(set_seed, -2, 1, false, 0, -2) {
-  auto rng = block.getRng();  //.getRNG();
+  // Reseed the ACTIVE generator in place: the framework generator the executioner (eager) or
+  // the plan (DSP slot) bound to this context. A by-value copy here made the op a no-op on every
+  // backend. setSeed replaces only the node state; the root state never advances (rewindH moves
+  // the node state only), so the host root is current even while a captured CUDA graph has moved
+  // the device copy ahead, and no host catch-up (stream wait) is needed before the write.
+  auto& rng = block.randomGenerator();
 
   LongType seed = 0;
   if (block.getIArguments()->size() > 0) {
@@ -43,11 +49,22 @@ CUSTOM_OP_IMPL(set_seed, -2, 1, false, 0, -2) {
   }
 
   rng.setSeed((int)seed);
+  // Host write: on CUDA the pending value is uploaded (stream ordered) before the next device
+  // use or captured-graph launch; a no-op elsewhere.
+  graph::randomStateHostWritten(&rng);
+
+  // The declared scalar output carries the seed, so graphs can order later random ops after the
+  // reseed through a data dependency.
+  auto z = OUTPUT_VARIABLE(0);
+  z->p(LongType(0), seed);
   return Status::OK;
 }
 
 DECLARE_SHAPE_FN(set_seed) {
-  auto newshape = ConstantShapeHelper::getInstance().scalarShapeInfo(block.dataType());
+  // The seed operand is integer metadata, not the scalar result's dtype. An
+  // IArg-only call has no input from which Context::dataType() could infer it.
+  const auto outputType = block.numD() > 0 ? D_ARG(0) : FLOAT32;
+  auto newshape = ConstantShapeHelper::getInstance().scalarShapeInfo(outputType);
   return SHAPELIST(newshape);
 }
 

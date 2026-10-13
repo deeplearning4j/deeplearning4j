@@ -24,6 +24,8 @@
 #include <helpers/ConstantTadHelper.h>
 #include <helpers/ShapeUtils.h>
 #include <ops/declarable/helpers/activations.h>
+#include <ops/op_types.h>
+#include <ops/declarable/helpers/cpu/SoftmaxNumerics.h>
 
 #include <numeric>
 
@@ -103,44 +105,45 @@ void logSoftMaxForVector_(void const* input, sd::LongType const* inShapeInfo, vo
   auto inBuff = reinterpret_cast<T const*>(input);
   auto outBuff = reinterpret_cast<T*>(output);
 
-  T max = -DataTypeUtils::max<T>();
-  T sum = static_cast<T>(0);
+  // log(softmax(x)) = (x - max) - log(sum(exp(x - max))), the formula of logSoftmax's non-vector path.
+  // The former per-element offset tables were stack VLAs (16 bytes per element) that overflowed the
+  // thread stack from ~64K elements, and log(exp(x - max) / sum) underflowed to log(0) for x far below
+  // the max. Max and exp-sum accumulate in AggregateType (float for HALF/BF16), as softMaxForVector_ does.
+  using AccT = typename simdOps::AggregateType<T>::type;
 
-  auto length = shape::length(inShapeInfo);
-  sd::LongType  inRank = shape::rank(inShapeInfo);
+  const sd::LongType length = shape::length(inShapeInfo);
+  const sd::LongType inRank = shape::rank(inShapeInfo);
   sd::LongType *inShape = shape::shapeOf(inShapeInfo);
   sd::LongType *inStrides = shape::stride(inShapeInfo);
-
+  const sd::LongType outRank = shape::rank(outShapeInfo);
   sd::LongType *outShape = shape::shapeOf(outShapeInfo);
   sd::LongType *outStrides = shape::stride(outShapeInfo);
-  sd::LongType outRank = shape::rank(outShapeInfo);
-  sd::LongType inIndices[length];
-  sd::LongType outIndices[length];
-  PRAGMA_OMP_SIMD
-  for (sd::LongType i2 = 0; i2 < length; i2++) {
-    LongType coords[SD_MAX_RANK];
-    sd::LongType  idx2;
-    INDEX2COORDS(i2,inRank, inShape, coords);
-    COORDS2INDEX(inRank, inStrides, coords, idx2);
-    max = sd::math::sd_max<T,T>(max, inBuff[idx2]);
-    inIndices[i2] = idx2;
-  }
+  sd::LongType coords[SD_MAX_RANK];
 
-  PRAGMA_OMP_SIMD
-  for (sd::LongType i2 = 0; i2 < length; i2++) {
-    LongType coords[SD_MAX_RANK];
-    sd::LongType  idx2;
-    INDEX2COORDS(i2,outRank, outShape, coords);
-    COORDS2INDEX(outRank, outStrides, coords, idx2);
-    outBuff[idx2] = sd::math::sd_exp<T, T>(inBuff[inIndices[i2]] - max);
-    sum += outBuff[idx2];
-    outIndices[i2] = idx2;
-  }
-
-  PRAGMA_OMP_SIMD
+  AccT max = -DataTypeUtils::max<AccT>();
   for (sd::LongType i = 0; i < length; i++) {
-    outBuff[outIndices[i]] /= sum;
-    outBuff[outIndices[i]] = sd::math::sd_log<T, T>(outBuff[outIndices[i]]);
+    sd::LongType inOffset;
+    INDEX2COORDS(i, inRank, inShape, coords);
+    COORDS2INDEX(inRank, inStrides, coords, inOffset);
+    max = sd::math::sd_max(max, static_cast<AccT>(inBuff[inOffset]));
+  }
+
+  AccT sum = static_cast<AccT>(0);
+  for (sd::LongType i = 0; i < length; i++) {
+    sd::LongType inOffset;
+    INDEX2COORDS(i, inRank, inShape, coords);
+    COORDS2INDEX(inRank, inStrides, coords, inOffset);
+    sum += sd::math::sd_exp<AccT, AccT>(static_cast<AccT>(inBuff[inOffset]) - max);
+  }
+  const AccT logSum = sd::math::sd_log<AccT, AccT>(sum);
+
+  for (sd::LongType i = 0; i < length; i++) {
+    sd::LongType inOffset, outOffset;
+    INDEX2COORDS(i, inRank, inShape, coords);
+    COORDS2INDEX(inRank, inStrides, coords, inOffset);
+    INDEX2COORDS(i, outRank, outShape, coords);
+    COORDS2INDEX(outRank, outStrides, coords, outOffset);
+    outBuff[outOffset] = static_cast<T>((static_cast<AccT>(inBuff[inOffset]) - max) - logSum);
   }
 }
 
@@ -249,22 +252,10 @@ void logSoftmax(LaunchContext* context, NDArray* input, NDArray* output, const i
     } else
       *output = 0.;
   } else {
-    // log(softmax(x)) = x - max(x) - log(sum(exp(x - max(x))))
-    std::vector<sd::LongType> dimVector = {dimension};
-    auto maxAlongDim = input->reduceAlongDimension(reduce::Max, &dimVector, true);
-    auto inputMinusMax = *input - *maxAlongDim;
-    // Compute exp(x - max) into a temp array
-    NDArray expTemp(output->shapeInfo(), false, const_cast<LaunchContext*>(context), true);
-    inputMinusMax->applyTransform(transform::Exp, &expTemp);
-    auto sumExp = expTemp.reduceAlongDimension(reduce::Sum, &dimVector, true);
-    sumExp->applyTransform(transform::Log, sumExp);
-    // output = (x - max) - log(sumExp)
-    auto* result = (*inputMinusMax) - (*sumExp);
-    output->assign(result);
-    delete result;
-    delete maxAlongDim;
-    delete inputMinusMax;
-    delete sumExp;
+    // Rows use the vector contract too: in particular an all -Inf row must not
+    // turn into NaNs just because reduce::Max has a different identity.
+    BUILD_SINGLE_SELECTOR(input->dataType(), softmaxnumerics::rows,
+                          (input, output, dimension, true, false), SD_FLOAT_TYPES);
   }
 }
 

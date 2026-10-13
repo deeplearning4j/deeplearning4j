@@ -131,7 +131,6 @@ static void col2imCudaLauncher(const int blocksPerGrid, const int threadsPerBloc
 //////////////////////////////////////////////////////////////////////////
 void col2im(LaunchContext& context,  NDArray* input, NDArray* output, const LongType sH, const LongType sW, const LongType pH,
             const LongType pW, const LongType iH, const LongType iW, const LongType dH, const LongType dW){
-  PointersManager manager(&context, "col2im");
   dim3 dims = getCol2imLaunchParams(*input,*output);
 
   NDArray::prepareSpecialUse({output}, {input});
@@ -140,8 +139,6 @@ void col2im(LaunchContext& context,  NDArray* input, NDArray* output, const Long
                          input->specialShapeInfo(), output->specialBuffer(), output->specialShapeInfo(), sH, sW, pH, pW, dH, dW),
                         SD_FLOAT_TYPES);
   NDArray::registerSpecialUse({output}, {input});
-
-  manager.synchronize();
 }
 
 }  // namespace helpers

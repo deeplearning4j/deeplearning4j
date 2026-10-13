@@ -91,6 +91,21 @@ fun Random() = Namespace("Random") {
         }
     }
 
+    Op("gamma") {
+        javaOpClass = "GammaDistribution"
+
+        Arg(FLOATING_POINT, "alpha") { description = "Shape parameter alpha (alpha <= 0 or NaN gives 0)" }
+        Arg(FLOATING_POINT, "beta") { description = "Rate parameter beta (beta <= 0 or NaN gives NaN)" }
+        useMixin(legacyRandom)
+
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+            Generate a new random %INPUT_TYPE%, where values are randomly sampled according to a Gamma distribution
+            with shape alpha and rate beta (mean alpha / beta, variance alpha / beta^2)
+            """.trimIndent()
+        }
+    }
+
     Op("logNormal", normalRandom) {
         javaOpClass = "LogNormalDistribution"
 
@@ -121,6 +136,20 @@ fun Random() = Namespace("Random") {
             """
             Generate a new random %INPUT_TYPE%, where values are randomly sampled according to a Gaussian (normal) distribution,
             N(mean, stdev). However, any values more than 1 standard deviation from the mean are dropped and re-sampled
+            """.trimIndent()
+        }
+    }
+
+    Op("poisson") {
+        javaOpClass = "PoissonDistribution"
+
+        Arg(FLOATING_POINT, "lambda") { description = "Rate (mean) parameter lambda (lambda <= 0 or NaN gives 0)" }
+        useMixin(legacyRandom)
+
+        Doc(Language.ANY, DocScope.ALL) {
+            """
+            Generate a new random %INPUT_TYPE%, where values are randomly sampled according to a Poisson distribution
+            with rate lambda. Values are whole numbers stored in the requested data type.
             """.trimIndent()
         }
     }

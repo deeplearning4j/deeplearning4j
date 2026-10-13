@@ -166,13 +166,21 @@ public class AvgPooling2D extends DynamicCustomOp {
                 .dH(iArguments.get(6))
                 .dW(iArguments.get(7))
                 .paddingMode(PaddingMode.fromNumber(iArguments.get(8).intValue()))
-                .extra(iArguments.size() > 9 ? iArguments.get(9) : 0)
+                // IArg(9) is the divisor mode ordinal (see addArgs() below), not "extra".
+                .divisor(iArguments.size() > 9
+                        ? Pooling2D.Divisor.values()[iArguments.get(9).intValue()]
+                        : Pooling2D.Divisor.EXCLUDE_PADDING)
                 .isNHWC(iArguments.size() > 10 ? iArguments.get(10) == 1 : false)
                 .type(Pooling2D.Pooling2DType.AVG)
                 .build();
     }
 
     private void addArgs() {
+        // IArg(9) is the average-pool divisor mode (Pooling2D.Divisor.ordinal(): EXCLUDE_PADDING=0,
+        // INCLUDE_PADDING=1), not the generic "extra" field - config.getExtra() silently discarded
+        // whatever Divisor the caller configured (always 0.0 by default), which both broke the native
+        // divisor contract and made the exported ONNX "count_include_pad" attribute always read back 0.
+        // Mirrors Pooling2D.addArgs(), which already does this correctly for the AVG case.
         addIArgument(config.getKH(),
                 config.getKW(),
                 config.getSH(),
@@ -182,7 +190,7 @@ public class AvgPooling2D extends DynamicCustomOp {
                 config.getDH(),
                 config.getDW(),
                 config.getPaddingMode().index,
-                (int) config.getExtra(),
+                config.getDivisor().ordinal(),
                 ArrayUtil.fromBoolean(config.isNHWC()));
 
     }

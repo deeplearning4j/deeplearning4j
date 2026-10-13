@@ -23,15 +23,18 @@ package org.nd4j.linalg.api.ops.random.impl;
 import lombok.NoArgsConstructor;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
-import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
-import org.nd4j.linalg.api.ops.OpContext;
 
 import java.util.Arrays;
 import java.util.List;
 
+/**
+ * Native {@code dropout_bp}: inputs {@code (input, mask, gradOut[, noiseShape])}, output {@code gradIn}.
+ * {@code gradIn = gradOut * mask}, and exactly {@code gradOut} when the keep probability is 1. The mask is
+ * output 1 of {@link CustomDropOut}; the noise shape is validated only (the mask is already broadcast).
+ */
 @NoArgsConstructor
 public class DropOutBp extends DynamicCustomOp {
 
@@ -67,10 +70,22 @@ public class DropOutBp extends DynamicCustomOp {
     }
 
     @Override
-    public List<DataBuffer> calculateOutputShape(OpContext oc) {
-        INDArray input = oc.getInputArray(0);
-        return Arrays.asList(input.shapeInfoDataBuffer());
+    public void configureFromArguments() {
+        if(!tArguments.isEmpty()) {
+            this.probabilityValue = tArguments.get(0);
+        }
+
+        if(!bArguments.isEmpty()) {
+            this.inverted = bArguments.get(0);
+        }
+
+        if(!iArguments.isEmpty()) {
+            this.seed = iArguments.get(0);
+        }
     }
+
+    // The output shape comes from the native dropout_bp shape function (input shape, fresh strides);
+    // returning input.shapeInfoDataBuffer() would give the gradient a view's offset/strides.
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> dataTypes) {

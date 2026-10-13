@@ -378,6 +378,28 @@ public static final int
 
 // #ifndef __JAVACPP_HACK__
 // #endif  // __JAVACPP_HACK__
+/**
+ * Declared and defined in graph/impl/NativeDynamicShapePlan.cpp. Mirrors
+ * notifyFrozenPinTrackerOfDestruction (see array/impl/DataBuffer.cpp): tells
+ * the frozen-pin registry that this buffer's OWNER released it (dbClose() /
+ * dbFreeBuffersOnly() / dbFreeBuffersOnStream() / InteropDataBuffer's
+ * direct-delete fallback) while one or more frozen NativeDynamicShapePlan
+ * contexts still pin it -- i.e. releaseForOwner() below deferred the real
+ * free to removeFrozenRef()'s drain-to-zero path instead of performing it
+ * synchronously. Without this, a plan whose replay trusts the pin never
+ * learns the owner is gone until the (now indefinitely deferred) destructor
+ * eventually runs, and keeps replaying over memory whose content/identity
+ * contract the owner already relinquished.
+ *
+ * Must NEVER dereference {@code db} -- by the time this is called, a racing
+ * removeFrozenRef() on another thread may already be draining the frozen-ref
+ * count to zero and deleting it; only the pointer VALUE is recorded.
+ *
+ * Declared here (not only in a .cpp the way notifyFrozenPinTrackerOfDestruction
+ * is) because releaseForOwner() is itself an inline header method and must be
+ * able to call it directly.
+ */
+@Namespace("sd") public static native void notifyFrozenPinTrackerOfOwnerRelease(DataBuffer db);
 
 @Namespace("sd") @NoOffset public static class DataBuffer extends Pointer {
     static { Loader.load(); }
@@ -393,6 +415,13 @@ public static final int
         return new DataBuffer((Pointer)this).offsetAddress(i);
     }
 
+  /**
+   * Which release releaseForOwner() was asked to perform. Recorded so a
+   * deferred release (buffer still pinned by a frozen plan) can be replayed
+   * later, from removeFrozenRef(), exactly as the original caller requested.
+   */
+  /** enum class sd::DataBuffer::ReleaseKind */
+  public static final int CLOSE = 0, FREE_GPU_ONLY = 1, FREE_GPU_ON_STREAM = 2;
 
   public native void deleteBuffers();
 
@@ -493,6 +522,9 @@ public static final int
   public native void recordSpecialWriteEvent(Pointer stream);
   public native void clearSpecialWriteEvent();
 
+// #ifndef __JAVACPP_HACK__
+// #endif
+
   public native void allocatePrimary();
   public native void allocateSpecial();
 
@@ -502,6 +534,9 @@ public static final int
   public native void readSpecial();
   public native @Cast("bool") boolean isPrimaryActual();
   public native @Cast("bool") boolean isSpecialActual();
+
+// #ifndef __JAVACPP_HACK__
+// #endif
 
   public native void expand(@Cast("const uint64_t") long size);
 
@@ -522,6 +557,14 @@ public static final int
   /**
    * Decrement the frozen plan reference count. Call during
    * releaseGpuIntermediates() when the frozen plan is torn down.
+   *
+   * If this call drains the count to zero AND a releaseForOwner() call
+   * deferred its release while this buffer was still pinned, this call
+   * performs that deferred release (and {@code delete}s this object — see
+   * releaseForOwner()) before returning. Safe to call on an object that may
+   * be deleted as a result: the caller must not touch this DataBuffer again
+   * after calling removeFrozenRef() unless it already knows no release is
+   * pending (e.g. it never called/observed releaseForOwner()).
    */
   public native void removeFrozenRef();
 
@@ -530,6 +573,97 @@ public static final int
    * @return true if frozen ref count &gt; 0
    */
   public native @Cast("bool") boolean isFrozenPlanRegistered();
+
+  /**
+   * removeFrozenRef()'s deferred drain-to-zero path (see below) performs the
+   * owner's release long after the original releaseForOwner() call returned
+   * {@code false} -- by then the backend's dbClose()/dbFreeBuffersOnly()/
+   * dbFreeBuffersOnStream() wrapper has already returned, so it cannot record
+   * the free into its own local "deleted"/"freed bytes" counters the way it
+   * does for the synchronous (not-frozen) case. Without this, a buffer whose
+   * free was deferred past a frozen plan is permanently invisible to
+   * dbCloseGetDiagnostics() even though it genuinely was freed, which is both
+   * a false negative for lifecycle tests asserting on that counter and a
+   * blind spot for anyone using it to track down a leak.
+   *
+   * removeFrozenRef() calls recordOwnerRelease() exactly once, right before
+   * deleting itself, for every deferred release it performs. Each backend's
+   * dbCloseGetDiagnostics() adds ownerReleaseDeletedCount()/
+   * ownerReleaseFreedBytes() into the same public slots (7/8) it already
+   * reports its own synchronous-path counters through, and
+   * dbCloseResetDiagnostics() resets both sides together. The counters are
+   * plain statics (one instance per backend .so, exactly like the local
+   * g_dbClose* atomics they complement) -- never atomics in the class
+   * interface itself, so this stays JavaCPP-parse-safe.
+   */
+  public static native void recordOwnerRelease(@Cast("sd::LongType") long bytes);
+  public static native @Cast("int64_t") long ownerReleaseDeletedCount();
+  public static native @Cast("int64_t") long ownerReleaseFreedBytes();
+  public static native void resetOwnerReleaseStats();
+
+  /**
+   * Backend-neutral host-read counter: one tick (and its byte count) for every
+   * device-to-host copy that refreshes a DataBuffer's host (primary) copy from its
+   * device (special) copy -- the point where a host read of device data actually
+   * costs a transfer and a wait. CUDA and Vulkan record it in syncToPrimary right
+   * after the copy completes; the CPU backend has no device copy, never performs a
+   * D2H, and therefore never records one. Process-wide, monotonic until reset;
+   * plain statics for the same JavaCPP reason as the owner-release counters above.
+   *
+   * A transfer always moves the WHOLE buffer, whatever view triggered it, so {@code elements}
+   * is the buffer's element count. A read of at least hostWideReadThreshold() elements
+   * is additionally counted as a "wide" read: callers that must never pull a whole row
+   * (e.g. a vocabulary logits row) to the host set the threshold to that row width and
+   * assert on hostWideReadCount(), which small scalar / top-k readbacks never reach.
+   * The threshold defaults to "never" (INT64 max).
+   *
+   * Exposed through NativeOps (dbHostReadCount/dbHostReadBytes/dbHostWideReadCount/
+   * dbSetHostWideReadThreshold/dbResetHostReadStats) and the Java
+   * org.eclipse.deeplearning4j.nd4j.diagnostics.HostReadCounter.
+   */
+  public static native void recordHostRead(@Cast("sd::LongType") long bytes, @Cast("sd::LongType") long elements);
+  public static native @Cast("int64_t") long hostReadCount();
+  public static native @Cast("int64_t") long hostReadBytes();
+  public static native @Cast("int64_t") long hostWideReadCount();
+  public static native void setHostWideReadThreshold(@Cast("sd::LongType") long elements);
+  public static native void resetHostReadStats();
+
+  /**
+   * Single entry point for every path where the Java owner relinquishes this
+   * buffer and the native wrapper object itself is about to be deleted:
+   * dbClose / dbFreeBuffersOnly / dbFreeBuffersOnStream's owner-release
+   * callers (CPU/CUDA/Vulkan), and InteropDataBuffer's direct-delete
+   * destructor fallback.
+   *
+   * throwIfFrozen()'s guard exists to stop IDENTITY MUTATION (reallocate,
+   * expand, migrate, setSpecial/setPrimaryBuffer, replaceSpecialBuffer)
+   * during frozen-phase execution, because that would invalidate baked-in
+   * GPU addresses a frozen plan's replay still uses. Owner release is not
+   * that: nobody can execute the plan with this buffer's owner gone except
+   * the plan itself (which is either mid-teardown or still alive holding
+   * the pin) -- so instead of throwing, the free (and the {@code delete} the
+   * caller would otherwise perform) is deferred until the pin drains to
+   * zero.
+   *
+   * If no frozen plan pins this buffer, performs {@code kind}'s release
+   * synchronously (deleteBuffers() for CLOSE, the no-throw core of
+   * freeGpuOnly()/freeGpuOnStream() otherwise) and returns true -- the
+   * caller proceeds exactly as before (e.g. {@code delete db}).
+   *
+   * If one or more frozen plans still pin this buffer, records the request
+   * and returns false WITHOUT freeing anything, WITHOUT throwing, and
+   * WITHOUT leaving any native error context set. The caller MUST NOT
+   * touch or delete this object again -- ownership of the eventual free
+   * (and {@code delete this}) has transferred to whichever removeFrozenRef() call
+   * drains the frozen-ref count to zero (see removeFrozenRef()).
+   *
+   * Thread-safe against a concurrent removeFrozenRef() draining the count
+   * to zero at the same time: _releasePending is published before the
+   * frozen-count re-check below, and a CAS on it ensures exactly one of
+   * {this call, the racing removeFrozenRef()} performs the release.
+   */
+  public native @Cast("bool") boolean releaseForOwner(@Cast("sd::DataBuffer::ReleaseKind") int kind, Pointer stream/*=nullptr*/);
+  public native @Cast("bool") boolean releaseForOwner(@Cast("sd::DataBuffer::ReleaseKind") int kind);
 
   public native void syncToPrimary(@Const LaunchContext context, @Cast("const bool") boolean forceSync/*=false*/);
   public native void syncToPrimary(@Const LaunchContext context);
@@ -561,8 +695,8 @@ public static final int
 
   public native void showBufferLimited();
   //for Debug purposes
-  public native void showCounters(@Cast("const char*") BytePointer msg1, @Cast("const char*") BytePointer msg2);
-  public native void showCounters(String msg1, String msg2);
+  public native void showCounters(@Cast("char*") String msg1, @Cast("char*") String msg2);
+  public native void showCounters(@Cast("char*") BytePointer msg1, @Cast("char*") BytePointer msg2);
   // Reset host/device sync counters when reusing buffers.
   public native void resetCounters();
 
@@ -768,9 +902,17 @@ public static final int
   private native void allocate(double[] values, int length);
   public ConstantDescriptor(@Cast("const sd::LongType*") LongPointer values, int length) { super((Pointer)null); allocate(values, length); }
   private native void allocate(@Cast("const sd::LongType*") LongPointer values, int length);
+  public ConstantDescriptor(@Cast("const sd::LongType*") LongBuffer values, int length) { super((Pointer)null); allocate(values, length); }
+  private native void allocate(@Cast("const sd::LongType*") LongBuffer values, int length);
+  public ConstantDescriptor(@Cast("const sd::LongType*") long[] values, int length) { super((Pointer)null); allocate(values, length); }
+  private native void allocate(@Cast("const sd::LongType*") long[] values, int length);
 
   public ConstantDescriptor(@Cast("sd::LongType*") @StdVector LongPointer values) { super((Pointer)null); allocate(values); }
   private native void allocate(@Cast("sd::LongType*") @StdVector LongPointer values);
+  public ConstantDescriptor(@Cast("sd::LongType*") @StdVector LongBuffer values) { super((Pointer)null); allocate(values); }
+  private native void allocate(@Cast("sd::LongType*") @StdVector LongBuffer values);
+  public ConstantDescriptor(@Cast("sd::LongType*") @StdVector long[] values) { super((Pointer)null); allocate(values); }
+  private native void allocate(@Cast("sd::LongType*") @StdVector long[] values);
   public ConstantDescriptor(@StdVector DoublePointer values) { super((Pointer)null); allocate(values); }
   private native void allocate(@StdVector DoublePointer values);
   public ConstantDescriptor(@StdVector DoubleBuffer values) { super((Pointer)null); allocate(values); }
@@ -1175,7 +1317,7 @@ public static final int
   private native void allocate();
 
   public native int errorCode();
-  public native @Cast("const char*") BytePointer errorMessage();
+  public native @Cast("char*") String errorMessage();
 
   public native void setErrorCode(int errorCode);
   public native void setErrorMessage(@StdString BytePointer message);
@@ -1237,6 +1379,7 @@ public static final int
   ENGINE_ACCELERATE = 11,  // Apple Accelerate framework
   ENGINE_ONEDNN = 12,      // Intel oneDNN (MKL-DNN) backend
   ENGINE_ARM = 13,         // ARM Compute Library backend
+  ENGINE_MLIR = 14,        // MLIR-compiled CPU helpers (platform/mlir)
   ENGINE_ANY = 99;          // Let system choose best available
 
 /**
@@ -1278,7 +1421,7 @@ public static final int
  * @param e The engine
  * @return Human-readable name of the engine
  */
-@Namespace("samediff") public static native @Cast("const char*") BytePointer getEngineName(@Cast("samediff::Engine") int e);
+@Namespace("samediff") public static native @Cast("char*") String getEngineName(@Cast("samediff::Engine") int e);
 
 /**
  * Get the parallel capabilities of an engine
@@ -1383,10 +1526,9 @@ public static final int
 // #endif  // DEV_TESTS_MEMORYTYPE_H
 
 
-// Parsed from system/Environment.h
+// Parsed from system/config/CoreConfig.h
 
 /* ******************************************************************************
- *
  *
  * This program and the accompanying materials are made available under the
  * terms of the Apache License, Version 2.0 which is available at
@@ -1403,48 +1545,22 @@ public static final int
  * SPDX-License-Identifier: Apache-2.0
  ******************************************************************************/
 
-//
-// Created by raver119 on 06.10.2017.
-//
-// Environment.h exposes subsystem config classes directly. Both C++ and Java
-// callers access options via env.triton(), env.dsp(), env.core(), etc.
-// New config options MUST be added to the subsystem classes; do NOT add flat
-// forwarding wrappers on Environment for new options. The existing flat methods
-// below are preserved only for backward compatibility with legacy callers.
-//
+// #ifndef LIBND4J_CORE_CONFIG_H
+// #define LIBND4J_CORE_CONFIG_H
 
-// #ifndef LIBND4J_ENVIRONMENT_H
-// #define LIBND4J_ENVIRONMENT_H
+// #include <array/DataType.h>
+// #include <system/common.h>
 
-// Subsystem config classes
-// #include <system/config/CoreConfig.h>
-// #include <system/config/CudaDeviceConfig.h>
-// #include <system/config/TritonConfig.h>
-// #include <system/config/DspConfig.h>
-// #include <system/config/LifecycleConfig.h>
-// #include <system/config/MemoryConfig.h>
-// #include <system/config/PrintConfig.h>
-
-// #include <config.h>
+// #include <atomic>
+// #include <string>
 
 /**
- * Environment is the central configuration singleton for libnd4j.
+ * Core runtime configuration: verbose/debug mode, threading, memory limits,
+ * BLAS settings, data type, helpers, and general diagnostics.
  *
- * Configuration is organized into subsystem groups accessible via typed accessors:
- *   - core()      : verbose/debug, threading, memory, BLAS, data type
- *   - cuda()      : CUDA device settings, limits, tensor cores
- *   - triton()    : Triton compiler settings, CUDA graph integration
- *   - dsp()       : DSP batch-zero, GEMM, cast elimination, capture pool
- *   - memory()    : memory pool thresholds, failover headroom
- *   - lifecycle() : NDArray/DataBuffer lifecycle tracking
- *   - print()     : NDArray print options (NumPy-style)
- *
- * New code should use subsystem accessors: env.triton().buildThreads()
- * Legacy flat accessors (env.tritonBuildThreads()) are preserved for backward
- * compatibility and forward to the subsystem.
+ * This subsystem covers the foundational settings that existed from the
+ * earliest versions of libnd4j.
  */
-// Parsed from system/config/CoreConfig.h
-// (Copied verbatim from Nd4jCuda.java — same shared libnd4j headers)
 @Namespace("sd::config") @NoOffset public static class CoreConfig extends Pointer {
     static { Loader.load(); }
     /** Pointer cast constructor. Invokes {@link Pointer#Pointer(Pointer)}. */
@@ -1480,6 +1596,8 @@ public static final int
   public native void setUseONEDNN(@Cast("bool") boolean v);
   public native @Cast("bool") boolean isUseMPS();
   public native void setUseMPS(@Cast("bool") boolean v);
+  public native @Cast("bool") boolean isUseAccelerate();
+  public native void setUseAccelerate(@Cast("bool") boolean v);
 
   // --- Threading ---
   public native int maxThreads();
@@ -1503,6 +1621,10 @@ public static final int
   public native void setMaxDeviceMemory(@Cast("uint64_t") long maxBytes);
   public native @Cast("uint64_t") long maxPrimaryMemory();
   public native @Cast("uint64_t") long maxSpecialMemory();
+  // Per-process device (GPU) memory budget in bytes; -1 means unbounded (default).
+  // Returned as int64_t so the -1 "unset" sentinel survives (siblings return
+  // uint64_t and rely on consumers handling the wrap). Read by CudaMemoryPool to
+  // cap this process's device pool usage and fail over to host/peer past it.
   public native @Cast("int64_t") long maxDeviceMemory();
 
   // --- CPU soft limit ---
@@ -1544,72 +1666,190 @@ public static final int
   public native @StdString BytePointer homeDirectory();
   public native @StdString BytePointer cudaToolkitPath();
 
+  /**
+   * Initialize from environment variables.
+   * Called once during Environment construction.
+   */
   public native void initFromEnvironment();
 }
 
-// Parsed from system/config/MemoryConfig.h
-@Namespace("sd::config") public static class MemoryConfig extends Pointer {
+  // namespace config
+  // namespace sd
+
+// #endif  // LIBND4J_CORE_CONFIG_H
+
+
+// Parsed from system/config/CudaDeviceConfig.h
+
+/* ******************************************************************************
+ *
+ * This program and the accompanying materials are made available under the
+ * terms of the Apache License, Version 2.0 which is available at
+ * https://www.apache.org/licenses/LICENSE-2.0.
+ *
+ *  See the NOTICE file distributed with this work for additional
+ *  information regarding copyright ownership.
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+ * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+ * License for the specific language governing permissions and limitations
+ * under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ ******************************************************************************/
+
+// #ifndef LIBND4J_CUDA_DEVICE_CONFIG_H
+// #define LIBND4J_CUDA_DEVICE_CONFIG_H
+
+// #include <system/common.h>
+// #include <types/pair.h>
+
+// #include <atomic>
+// #include <vector>
+
+/**
+ * CUDA device configuration: device selection, memory pinning, pool sizes,
+ * P2P, allocator, stream/event limits, graph optimization, tensor cores,
+ * device scheduling, and CUDA device limits (stack, heap, printf, L2, etc.).
+ */
+@Namespace("sd::config") @NoOffset public static class CudaDeviceConfig extends Pointer {
     static { Loader.load(); }
     /** Pointer cast constructor. Invokes {@link Pointer#Pointer(Pointer)}. */
-    public MemoryConfig(Pointer p) { super(p); }
+    public CudaDeviceConfig(Pointer p) { super(p); }
     /** Native array allocator. Access with {@link Pointer#position(long)}. */
-    public MemoryConfig(long size) { super((Pointer)null); allocateArray(size); }
+    public CudaDeviceConfig(long size) { super((Pointer)null); allocateArray(size); }
     private native void allocateArray(long size);
-    @Override public MemoryConfig position(long position) {
-        return (MemoryConfig)super.position(position);
+    @Override public CudaDeviceConfig position(long position) {
+        return (CudaDeviceConfig)super.position(position);
     }
-    @Override public MemoryConfig getPointer(long i) {
-        return new MemoryConfig((Pointer)this).offsetAddress(i);
+    @Override public CudaDeviceConfig getPointer(long i) {
+        return new CudaDeviceConfig((Pointer)this).offsetAddress(i);
     }
 
-  public MemoryConfig() { super((Pointer)null); allocate(); }
+  public CudaDeviceConfig() { super((Pointer)null); allocate(); }
   private native void allocate();
 
-  // --- Pool release threshold ---
-  public native int poolReleaseThresholdPercent();
-  public native void setPoolReleaseThresholdPercent(int percent);
+  // --- Device management ---
+  public native int cudaDeviceCount();
+  public native void setCudaDeviceCount(int count);
+  public native int cudaCurrentDevice();
+  public native void setCudaCurrentDevice(int device);
 
-  // --- Non-peer failover headroom ---
-  public native int nonPeerHeadroomPercent();
-  public native void setNonPeerHeadroomPercent(int percent);
+  // --- Memory ---
+  public native @Cast("bool") boolean cudaMemoryPinned();
+  public native void setCudaMemoryPinned(@Cast("bool") boolean v);
+  public native @Cast("bool") boolean cudaUseManagedMemory();
+  public native void setCudaUseManagedMemory(@Cast("bool") boolean v);
+  public native int cudaMemoryPoolSize();
+  public native void setCudaMemoryPoolSize(int sizeInMB);
+  public native @Cast("bool") boolean cudaForceP2P();
+  public native void setCudaForceP2P(@Cast("bool") boolean v);
+  public native @Cast("bool") boolean cudaAllocatorEnabled();
+  public native void setCudaAllocatorEnabled(@Cast("bool") boolean v);
+  public native @Cast("bool") boolean cudaUseUnifiedMemory();
+  public native void setCudaUseUnifiedMemory(@Cast("bool") boolean v);
+  public native int cudaPrefetchSize();
+  public native void setCudaPrefetchSize(int sizeInMB);
+  public native @Cast("int64_t") long cudaPinnedHostLimit();
+  public native void setCudaPinnedHostLimit(@Cast("int64_t") long limitInMB);
+  public native int cudaSoftLimitPercent();
+  public native void setCudaSoftLimitPercent(int percent);
+  public native int cudaCachingAllocatorLimit();
+  public native void setCudaCachingAllocatorLimit(int limitInMB);
 
+  // --- Execution ---
+  public native int cudaMaxBlocks();
+  public native void setCudaMaxBlocks(int blocks);
+  public native int cudaMaxThreadsPerBlock();
+  public native void setCudaMaxThreadsPerBlock(int threads);
+  public native @Cast("bool") boolean cudaAsyncExecution();
+  public native void setCudaAsyncExecution(@Cast("bool") boolean v);
+  public native int cudaStreamLimit();
+  public native void setCudaStreamLimit(int _limit);
+  public native @Cast("bool") boolean cudaUseDeviceHost();
+  public native void setCudaUseDeviceHost(@Cast("bool") boolean v);
+  public native int cudaEventLimit();
+  public native void setCudaEventLimit(int _limit);
+  public native @Cast("bool") boolean cudaGraphOptimization();
+  public native void setCudaGraphOptimization(@Cast("bool") boolean v);
+  public native @Cast("bool") boolean cudaTensorCoreEnabled();
+  public native void setCudaTensorCoreEnabled(@Cast("bool") boolean enabled);
+  public native int cudaBlockingSync();
+  public native void setCudaBlockingSync(int mode);
+  public native int cudaDeviceSchedule();
+  public native void setCudaDeviceSchedule(int schedule);
+
+  // --- CUDA Device Limits ---
+  public native @Cast("size_t") long cudaStackSize();
+  public native void setCudaStackSize(@Cast("size_t") long size);
+  public native @Cast("size_t") long cudaMallocHeapSize();
+  public native void setCudaMallocHeapSize(@Cast("size_t") long size);
+  public native @Cast("size_t") long cudaPrintfFifoSize();
+  public native void setCudaPrintfFifoSize(@Cast("size_t") long size);
+  public native @Cast("size_t") long cudaDevRuntimeSyncDepth();
+  public native void setCudaDevRuntimeSyncDepth(@Cast("size_t") long depth);
+  public native @Cast("size_t") long cudaDevRuntimePendingLaunchCount();
+  public native void setCudaDevRuntimePendingLaunchCount(@Cast("size_t") long count);
+  public native @Cast("size_t") long cudaMaxL2FetchGranularity();
+  public native void setCudaMaxL2FetchGranularity(@Cast("size_t") long size);
+  public native @Cast("size_t") long cudaPersistingL2CacheSize();
+  public native void setCudaPersistingL2CacheSize(@Cast("size_t") long size);
+  public native @Cast("bool") boolean setCudaDeviceLimit(int limitType, @Cast("size_t") long value);
+
+  // --- Capabilities & BLAS version ---
+  public native @StdVector Pair capabilities();
+  public native int blasMajorVersion();
+  public native int blasMinorVersion();
+  public native int blasPatchVersion();
+  public native void setBlasMajorVersion(int v);
+  public native void setBlasMinorVersion(int v);
+  public native void setBlasPatchVersion(int v);
+
+  /**
+   * Initialize from environment variables + CUDA runtime queries.
+   */
   public native void initFromEnvironment();
+  public native void initCudaDeviceLimits();
 }
 
-// Parsed from system/config/PrintConfig.h
-@Namespace("sd::config") public static class PrintConfig extends Pointer {
-    static { Loader.load(); }
-    /** Pointer cast constructor. Invokes {@link Pointer#Pointer(Pointer)}. */
-    public PrintConfig(Pointer p) { super(p); }
-    /** Native array allocator. Access with {@link Pointer#position(long)}. */
-    public PrintConfig(long size) { super((Pointer)null); allocateArray(size); }
-    private native void allocateArray(long size);
-    @Override public PrintConfig position(long position) {
-        return (PrintConfig)super.position(position);
-    }
-    @Override public PrintConfig getPointer(long i) {
-        return new PrintConfig((Pointer)this).offsetAddress(i);
-    }
+  // namespace config
+  // namespace sd
 
-  public PrintConfig() { super((Pointer)null); allocate(); }
-  private native void allocate();
+// #endif  // LIBND4J_CUDA_DEVICE_CONFIG_H
 
-  public native int edgeItems();
-  public native void setEdgeItems(int v);
-
-  public native int threshold();
-  public native void setThreshold(int v);
-
-  public native int lineWidth();
-  public native void setLineWidth(int v);
-
-  public native int precision();
-  public native void setPrecision(int v);
-
-  public native void initFromEnvironment();
-}
 
 // Parsed from system/config/TritonConfig.h
+
+/* ******************************************************************************
+ *
+ * This program and the accompanying materials are made available under the
+ * terms of the Apache License, Version 2.0 which is available at
+ * https://www.apache.org/licenses/LICENSE-2.0.
+ *
+ *  See the NOTICE file distributed with this work for additional
+ *  information regarding copyright ownership.
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+ * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+ * License for the specific language governing permissions and limitations
+ * under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ ******************************************************************************/
+
+// #ifndef LIBND4J_TRITON_CONFIG_H
+// #define LIBND4J_TRITON_CONFIG_H
+
+// #include <system/common.h>
+
+// #include <atomic>
+// #include <string>
+
+/**
+ * Triton GPU compilation configuration: build threads, caching, cooperative
+ * launch, kernel tuning (warps/stages/CTAs/registers), CUDA graph integration,
+ * segment fusion, debugging flags, section fusion scoring, and op exclusions.
+ */
 @Namespace("sd::config") @NoOffset public static class TritonConfig extends Pointer {
     static { Loader.load(); }
     /** Pointer cast constructor. Invokes {@link Pointer#Pointer(Pointer)}. */
@@ -1639,6 +1879,25 @@ public static final int
   public native @Cast("int64_t") long moduleResidencyWarnFireCount();
   public native void incrementModuleResidencyWarnFireCount();
   public native void clearModuleResidencyWarnFireCount();
+  public native @Cast("int64_t") long moduleResidencyWarnEpoch();
+  public native @Cast("int64_t") long moduleEvictionCount();
+  public native @Cast("int64_t") long moduleEvictedBytes();
+  public native @Cast("int64_t") long moduleReloadCount();
+  public native @Cast("int64_t") long modulePinnedOverBudgetCount();
+  public native void recordModuleEviction(@Cast("int64_t") long bytes);
+  public native void recordModuleReload();
+  public native void incrementModulePinnedOverBudgetCount();
+  public native @Cast("int64_t") long moduleCompileCount();
+  public native @Cast("int64_t") long moduleDiskLoadCount();
+  public native @Cast("int64_t") long moduleSharedHitCount();
+  public native void recordModuleCompile();
+  public native void recordModuleDiskLoad();
+  public native void recordModuleSharedHit();
+  // Zeroes the LRU counters and the module-source counters (compiles, disk
+  // loads, shared hits). Shares the warn epoch with
+  // clearModuleResidencyWarnFireCount(): bumping it re-arms the
+  // pinned-over-budget latches too, so a test can observe a fresh crossing.
+  public native void clearModuleEvictionCounters();
   public native @Cast("bool") boolean batchPreloadModules();
   public native void setBatchPreloadModules(@Cast("bool") boolean v);
   public native @Cast("bool") boolean cooperativeLaunch();
@@ -1770,10 +2029,49 @@ public static final int
   public native float fusionMinScore();
   public native void setFusionMinScore(float v);
 
+  /**
+   * Initialize from environment variables.
+   */
   public native void initFromEnvironment();
 }
 
+  // namespace config
+  // namespace sd
+
+// #endif  // LIBND4J_TRITON_CONFIG_H
+
+
 // Parsed from system/config/DspConfig.h
+
+/* ******************************************************************************
+ *
+ * This program and the accompanying materials are made available under the
+ * terms of the Apache License, Version 2.0 which is available at
+ * https://www.apache.org/licenses/LICENSE-2.0.
+ *
+ *  See the NOTICE file distributed with this work for additional
+ *  information regarding copyright ownership.
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+ * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+ * License for the specific language governing permissions and limitations
+ * under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ ******************************************************************************/
+
+// #ifndef LIBND4J_DSP_CONFIG_H
+// #define LIBND4J_DSP_CONFIG_H
+
+// #include <system/common.h>
+
+// #include <atomic>
+
+/**
+ * DSP (DynamicShapePlan) configuration: batch-zero, batched GEMM,
+ * cast elimination, matmul segmentation, FP16 compute, cuBLAS settings,
+ * symbolic shapes, frozen-shape transitions, capture pool, and OOM retry.
+ */
 @Namespace("sd::config") @NoOffset public static class DspConfig extends Pointer {
     static { Loader.load(); }
     /** Pointer cast constructor. Invokes {@link Pointer#Pointer(Pointer)}. */
@@ -1836,6 +2134,7 @@ public static final int
   // --- Symbolic shapes ---
   public native @Cast("bool") boolean symbolicShapes();
   public native void setSymbolicShapes(@Cast("bool") boolean v);
+  // Warmup step count is a compile-time constant; setter is a no-op for backward compat.
   public static native int symbolicShapeWarmup();
   public native void setSymbolicShapeWarmup(int arg0);
 
@@ -1844,6 +2143,12 @@ public static final int
   public native void setFreezeMergeSegments(@Cast("bool") boolean v);
   public native @Cast("bool") boolean freezeRecompile();
   public native void setFreezeRecompile(@Cast("bool") boolean v);
+
+  // --- autoregressive_decode MTP multi-row commit ---
+  // Read by every autoregressive_decode call (CPU, CUDA, Vulkan-via-CPU loop) when it builds its
+  // decode config, so a change applies to the next decode call, not to one already running.
+  public native @Cast("bool") boolean mtpMultiRowCommit();
+  public native void setMtpMultiRowCommit(@Cast("bool") boolean v);
 
   // --- Capture buffer pool ---
   public native @Cast("bool") boolean capturePoolEnabled();
@@ -1931,11 +2236,51 @@ public static final int
   public native void setPlanCacheOverrideDir(@StdString BytePointer v);
   public native void setPlanCacheOverrideDir(@StdString String v);
 
+  /**
+   * Initialize from environment variables.
+   */
   public native void initFromEnvironment();
 }
 
+  // namespace config
+  // namespace sd
+
+// #endif  // LIBND4J_DSP_CONFIG_H
+
+
 // Parsed from system/config/LifecycleConfig.h
-@Namespace("sd::config") public static class LifecycleConfig extends Pointer {
+
+/* ******************************************************************************
+ *
+ * This program and the accompanying materials are made available under the
+ * terms of the Apache License, Version 2.0 which is available at
+ * https://www.apache.org/licenses/LICENSE-2.0.
+ *
+ *  See the NOTICE file distributed with this work for additional
+ *  information regarding copyright ownership.
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+ * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+ * License for the specific language governing permissions and limitations
+ * under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ ******************************************************************************/
+
+// #ifndef LIBND4J_LIFECYCLE_CONFIG_H
+// #define LIBND4J_LIFECYCLE_CONFIG_H
+
+// #include <system/common.h>
+
+// #include <atomic>
+// #include <cstddef>
+
+/**
+ * NDArray/DataBuffer lifecycle tracking configuration: master switch,
+ * view tracking, deletion tracking, stack depth, report intervals,
+ * snapshot files, and per-tracker enable flags.
+ */
+@Namespace("sd::config") @NoOffset public static class LifecycleConfig extends Pointer {
     static { Loader.load(); }
     /** Pointer cast constructor. Invokes {@link Pointer#Pointer(Pointer)}. */
     public LifecycleConfig(Pointer p) { super(p); }
@@ -1977,6 +2322,8 @@ public static final int
   public native void setTrackOperations(@Cast("bool") boolean v);
 
   // --- Per-tracker enable flags ---
+  // Note: the actual tracker enable/disable is done via Environment setters
+  // that also call the tracker singleton. These just store the flag.
   public native @Cast("bool") boolean isNDArrayTracking();
   public native void setNDArrayTracking(@Cast("bool") boolean v);
   public native @Cast("bool") boolean isDataBufferTracking();
@@ -1988,107 +2335,220 @@ public static final int
   public native @Cast("bool") boolean isOpContextTracking();
   public native void setOpContextTracking(@Cast("bool") boolean v);
 
+  /**
+   * Initialize from environment variables.
+   */
   public native void initFromEnvironment();
 }
 
-// Parsed from system/config/CudaDeviceConfig.h
-@Namespace("sd::config") @NoOffset public static class CudaDeviceConfig extends Pointer {
+  // namespace config
+  // namespace sd
+
+// #endif  // LIBND4J_LIFECYCLE_CONFIG_H
+
+
+// Parsed from system/config/MemoryConfig.h
+
+/* ******************************************************************************
+ *
+ * This program and the accompanying materials are made available under the
+ * terms of the Apache License, Version 2.0 which is available at
+ * https://www.apache.org/licenses/LICENSE-2.0.
+ *
+ *  See the NOTICE file distributed with this work for additional
+ *  information regarding copyright ownership.
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+ * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+ * License for the specific language governing permissions and limitations
+ * under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ ******************************************************************************/
+
+// #ifndef LIBND4J_MEMORY_CONFIG_H
+// #define LIBND4J_MEMORY_CONFIG_H
+
+// #include <system/common.h>
+
+// #include <atomic>
+
+/**
+ * Memory pool and allocator configuration: release thresholds, failover
+ * headroom gates, and other memory-management tuning knobs.
+ *
+ * Accessible from Java via: Nd4j.getEnvironment().memory().setXxx(v)
+ * Accessible from C++ via:  sd::Environment::getInstance().memory().xxx()
+ */
+@Namespace("sd::config") @NoOffset public static class MemoryConfig extends Pointer {
     static { Loader.load(); }
     /** Pointer cast constructor. Invokes {@link Pointer#Pointer(Pointer)}. */
-    public CudaDeviceConfig(Pointer p) { super(p); }
+    public MemoryConfig(Pointer p) { super(p); }
     /** Native array allocator. Access with {@link Pointer#position(long)}. */
-    public CudaDeviceConfig(long size) { super((Pointer)null); allocateArray(size); }
+    public MemoryConfig(long size) { super((Pointer)null); allocateArray(size); }
     private native void allocateArray(long size);
-    @Override public CudaDeviceConfig position(long position) {
-        return (CudaDeviceConfig)super.position(position);
+    @Override public MemoryConfig position(long position) {
+        return (MemoryConfig)super.position(position);
     }
-    @Override public CudaDeviceConfig getPointer(long i) {
-        return new CudaDeviceConfig((Pointer)this).offsetAddress(i);
+    @Override public MemoryConfig getPointer(long i) {
+        return new MemoryConfig((Pointer)this).offsetAddress(i);
     }
 
-  public CudaDeviceConfig() { super((Pointer)null); allocate(); }
+  public MemoryConfig() { super((Pointer)null); allocate(); }
   private native void allocate();
 
-  // --- Device management ---
-  public native int cudaDeviceCount();
-  public native void setCudaDeviceCount(int count);
-  public native int cudaCurrentDevice();
-  public native void setCudaCurrentDevice(int device);
+  // --- Pool release threshold ---
+  public native int poolReleaseThresholdPercent();
+  public native void setPoolReleaseThresholdPercent(int percent);
 
-  // --- Memory ---
-  public native @Cast("bool") boolean cudaMemoryPinned();
-  public native void setCudaMemoryPinned(@Cast("bool") boolean v);
-  public native @Cast("bool") boolean cudaUseManagedMemory();
-  public native void setCudaUseManagedMemory(@Cast("bool") boolean v);
-  public native int cudaMemoryPoolSize();
-  public native void setCudaMemoryPoolSize(int sizeInMB);
-  public native @Cast("bool") boolean cudaForceP2P();
-  public native void setCudaForceP2P(@Cast("bool") boolean v);
-  public native @Cast("bool") boolean cudaAllocatorEnabled();
-  public native void setCudaAllocatorEnabled(@Cast("bool") boolean v);
-  public native @Cast("bool") boolean cudaUseUnifiedMemory();
-  public native void setCudaUseUnifiedMemory(@Cast("bool") boolean v);
-  public native int cudaPrefetchSize();
-  public native void setCudaPrefetchSize(int sizeInMB);
-  public native @Cast("int64_t") long cudaPinnedHostLimit();
-  public native void setCudaPinnedHostLimit(@Cast("int64_t") long limitInMB);
-  public native int cudaSoftLimitPercent();
-  public native void setCudaSoftLimitPercent(int percent);
-  public native int cudaCachingAllocatorLimit();
-  public native void setCudaCachingAllocatorLimit(int limitInMB);
+  // --- Non-peer failover headroom ---
+  public native int nonPeerHeadroomPercent();
+  public native void setNonPeerHeadroomPercent(int percent);
 
-  // --- Execution ---
-  public native int cudaMaxBlocks();
-  public native void setCudaMaxBlocks(int blocks);
-  public native int cudaMaxThreadsPerBlock();
-  public native void setCudaMaxThreadsPerBlock(int threads);
-  public native @Cast("bool") boolean cudaAsyncExecution();
-  public native void setCudaAsyncExecution(@Cast("bool") boolean v);
-  public native int cudaStreamLimit();
-  public native void setCudaStreamLimit(int _limit);
-  public native @Cast("bool") boolean cudaUseDeviceHost();
-  public native void setCudaUseDeviceHost(@Cast("bool") boolean v);
-  public native int cudaEventLimit();
-  public native void setCudaEventLimit(int _limit);
-  public native @Cast("bool") boolean cudaGraphOptimization();
-  public native void setCudaGraphOptimization(@Cast("bool") boolean v);
-  public native @Cast("bool") boolean cudaTensorCoreEnabled();
-  public native void setCudaTensorCoreEnabled(@Cast("bool") boolean enabled);
-  public native int cudaBlockingSync();
-  public native void setCudaBlockingSync(int mode);
-  public native int cudaDeviceSchedule();
-  public native void setCudaDeviceSchedule(int schedule);
-
-  // --- CUDA Device Limits ---
-  public native @Cast("size_t") long cudaStackSize();
-  public native void setCudaStackSize(@Cast("size_t") long size);
-  public native @Cast("size_t") long cudaMallocHeapSize();
-  public native void setCudaMallocHeapSize(@Cast("size_t") long size);
-  public native @Cast("size_t") long cudaPrintfFifoSize();
-  public native void setCudaPrintfFifoSize(@Cast("size_t") long size);
-  public native @Cast("size_t") long cudaDevRuntimeSyncDepth();
-  public native void setCudaDevRuntimeSyncDepth(@Cast("size_t") long depth);
-  public native @Cast("size_t") long cudaDevRuntimePendingLaunchCount();
-  public native void setCudaDevRuntimePendingLaunchCount(@Cast("size_t") long count);
-  public native @Cast("size_t") long cudaMaxL2FetchGranularity();
-  public native void setCudaMaxL2FetchGranularity(@Cast("size_t") long size);
-  public native @Cast("size_t") long cudaPersistingL2CacheSize();
-  public native void setCudaPersistingL2CacheSize(@Cast("size_t") long size);
-  public native @Cast("bool") boolean setCudaDeviceLimit(int limitType, @Cast("size_t") long value);
-
-  // --- Capabilities & BLAS version ---
-  public native @StdVector Pair capabilities();
-  public native int blasMajorVersion();
-  public native int blasMinorVersion();
-  public native int blasPatchVersion();
-  public native void setBlasMajorVersion(int v);
-  public native void setBlasMinorVersion(int v);
-  public native void setBlasPatchVersion(int v);
-
+  /**
+   * Initialize from environment variables.
+   */
   public native void initFromEnvironment();
-  public native void initCudaDeviceLimits();
 }
 
+  // namespace config
+  // namespace sd
+
+// #endif  // LIBND4J_MEMORY_CONFIG_H
+
+
+// Parsed from system/config/PrintConfig.h
+
+/* ******************************************************************************
+ *
+ * This program and the accompanying materials are made available under the
+ * terms of the Apache License, Version 2.0 which is available at
+ * https://www.apache.org/licenses/LICENSE-2.0.
+ *
+ *  See the NOTICE file distributed with this work for additional
+ *  information regarding copyright ownership.
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+ * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+ * License for the specific language governing permissions and limitations
+ * under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ ******************************************************************************/
+
+// #ifndef LIBND4J_PRINT_CONFIG_H
+// #define LIBND4J_PRINT_CONFIG_H
+
+// #include <system/common.h>
+
+// #include <atomic>
+
+/**
+ * NDArray print options (NumPy-style printoptions): edge items,
+ * threshold, line width, and floating-point precision.
+ */
+@Namespace("sd::config") @NoOffset public static class PrintConfig extends Pointer {
+    static { Loader.load(); }
+    /** Pointer cast constructor. Invokes {@link Pointer#Pointer(Pointer)}. */
+    public PrintConfig(Pointer p) { super(p); }
+    /** Native array allocator. Access with {@link Pointer#position(long)}. */
+    public PrintConfig(long size) { super((Pointer)null); allocateArray(size); }
+    private native void allocateArray(long size);
+    @Override public PrintConfig position(long position) {
+        return (PrintConfig)super.position(position);
+    }
+    @Override public PrintConfig getPointer(long i) {
+        return new PrintConfig((Pointer)this).offsetAddress(i);
+    }
+
+  public PrintConfig() { super((Pointer)null); allocate(); }
+  private native void allocate();
+
+  public native int edgeItems();
+  public native void setEdgeItems(int v);
+
+  public native int threshold();
+  public native void setThreshold(int v);
+
+  public native int lineWidth();
+  public native void setLineWidth(int v);
+
+  public native int precision();
+  public native void setPrecision(int v);
+
+  /**
+   * Initialize from environment variables (currently none, but
+   * available for future use).
+   */
+  public native void initFromEnvironment();
+}
+
+  // namespace config
+  // namespace sd
+
+// #endif  // LIBND4J_PRINT_CONFIG_H
+
+
+// Parsed from system/Environment.h
+
+/* ******************************************************************************
+ *
+ *
+ * This program and the accompanying materials are made available under the
+ * terms of the Apache License, Version 2.0 which is available at
+ * https://www.apache.org/licenses/LICENSE-2.0.
+ *
+ *  See the NOTICE file distributed with this work for additional
+ *  information regarding copyright ownership.
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+ * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+ * License for the specific language governing permissions and limitations
+ * under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ ******************************************************************************/
+
+//
+// Created by raver119 on 06.10.2017.
+//
+// Environment.h exposes subsystem config classes directly. Both C++ and Java
+// callers access options via env.triton(), env.dsp(), env.core(), etc.
+// New config options MUST be added to the subsystem classes; do NOT add flat
+// forwarding wrappers on Environment for new options. The existing flat methods
+// below are preserved only for backward compatibility with legacy callers.
+//
+
+// #ifndef LIBND4J_ENVIRONMENT_H
+// #define LIBND4J_ENVIRONMENT_H
+
+// Subsystem config classes
+// #include <system/config/CoreConfig.h>
+// #include <system/config/CudaDeviceConfig.h>
+// #include <system/config/TritonConfig.h>
+// #include <system/config/DspConfig.h>
+// #include <system/config/LifecycleConfig.h>
+// #include <system/config/MemoryConfig.h>
+// #include <system/config/PrintConfig.h>
+
+// #include <config.h>
+
+/**
+ * Environment is the central configuration singleton for libnd4j.
+ *
+ * Configuration is organized into subsystem groups accessible via typed accessors:
+ *   - core()      : verbose/debug, threading, memory, BLAS, data type
+ *   - cuda()      : CUDA device settings, limits, tensor cores
+ *   - triton()    : Triton compiler settings, CUDA graph integration
+ *   - dsp()       : DSP batch-zero, GEMM, cast elimination, capture pool
+ *   - memory()    : memory pool thresholds, failover headroom
+ *   - lifecycle() : NDArray/DataBuffer lifecycle tracking
+ *   - print()     : NDArray print options (NumPy-style)
+ *
+ * New code should use subsystem accessors: env.triton().buildThreads()
+ * Legacy flat accessors (env.tritonBuildThreads()) are preserved for backward
+ * compatibility and forward to the subsystem.
+ */
 @Namespace("sd") @NoOffset public static class Environment extends Pointer {
     static { Loader.load(); }
     /** Pointer cast constructor. Invokes {@link Pointer#Pointer(Pointer)}. */
@@ -2172,6 +2632,8 @@ public static final int
   public native void setUseONEDNN(@Cast("bool") boolean v);
   public native @Cast("bool") boolean isUseMPS();
   public native void setUseMPS(@Cast("bool") boolean v);
+  public native @Cast("bool") boolean isUseAccelerate();
+  public native void setUseAccelerate(@Cast("bool") boolean v);
   public native @Cast("sd::DataType") int defaultFloatDataType();
   public native void setDefaultFloatDataType(@Cast("sd::DataType") int dtype);
   public native @Cast("bool") boolean precisionBoostAllowed();
@@ -2538,10 +3000,10 @@ public static final int
   public utf8string() { super((Pointer)null); allocate(); }
   private native void allocate();
 
-  public utf8string(@Cast("const char*") BytePointer string, int length) { super((Pointer)null); allocate(string, length); }
-  private native void allocate(@Cast("const char*") BytePointer string, int length);
-  public utf8string(String string, int length) { super((Pointer)null); allocate(string, length); }
-  private native void allocate(String string, int length);
+  public utf8string(@Cast("char*") String string, int length) { super((Pointer)null); allocate(string, length); }
+  private native void allocate(@Cast("char*") String string, int length);
+  public utf8string(@Cast("char*") BytePointer string, int length) { super((Pointer)null); allocate(string, length); }
+  private native void allocate(@Cast("char*") BytePointer string, int length);
   public utf8string(@StdString BytePointer string) { super((Pointer)null); allocate(string); }
   private native void allocate(@StdString BytePointer string);
   public utf8string(@StdString String string) { super((Pointer)null); allocate(string); }
@@ -2614,32 +3076,45 @@ public native @Cast("char*") String getAllCustomOps();
  * (see ops/declarable/OpDescriptor.h) or 0 if the op is not registered.
  * Backs Java-side trait queries so hardcoded string sets can be deleted.
  */
-public native @Cast("unsigned int") int getOpTraits(@Cast("const char*") BytePointer opName);
-public native @Cast("unsigned int") int getOpTraits(String opName);
+public native @Cast("unsigned int") int getOpTraits(@Cast("char*") String opName);
+public native @Cast("unsigned int") int getOpTraits(@Cast("char*") BytePointer opName);
 
-public native @Cast("OpaqueRandomGenerator*") org.nd4j.nativeblas.OpaqueRandomGenerator createRandomGenerator(@Cast("sd::LongType") long rootSeed, @Cast("sd::LongType") long nodeSeed);
+public native org.nd4j.nativeblas.OpaqueRandomGenerator createRandomGenerator(@Cast("sd::LongType") long rootSeed, @Cast("sd::LongType") long nodeSeed);
 
 public native org.nd4j.nativeblas.OpaqueContext createGraphContext(int nodeId);
 public native void setGraphContextCudaContext(org.nd4j.nativeblas.OpaqueContext ptr, Pointer stream, Pointer reductionPointer,
                                               Pointer allocationPointer);
-public native @Cast("OpaqueRandomGenerator*") org.nd4j.nativeblas.OpaqueRandomGenerator getGraphContextRandomGenerator(org.nd4j.nativeblas.OpaqueContext ptr);
+public native org.nd4j.nativeblas.OpaqueRandomGenerator getGraphContextRandomGenerator(org.nd4j.nativeblas.OpaqueContext ptr);
+
+/**
+ * Bind (or unbind) a framework random generator to an op context for one eager execution.
+ * Call after the context's T/B arguments are set. When the op registered under {@code opHash}
+ * consumes random state for these arguments (OP_TRAIT_STATEFUL honoring its argument gate,
+ * e.g. dot_product_attention_v2 dropout; LegacyRandomOp and every distribution op included),
+ * the context draws from and advances {@code rng} in place, so no state is copied in or out: on CUDA
+ * a generator with a device-resident copy is read and advanced on the device without a host
+ * round-trip. Otherwise the context is unbound and the op never touches {@code rng}.
+ * Returns 1 when bound, 0 when unbound (not a random op, gate closed, unknown op or null rng).
+ */
+public native int bindGraphContextRandomGenerator(org.nd4j.nativeblas.OpaqueContext ptr, @Cast("sd::LongType") long opHash,
+                                                  org.nd4j.nativeblas.OpaqueRandomGenerator rng);
 
 public native void shuffle(@Cast("sd::Pointer*") PointerPointer extras,
-                           @Cast("OpaqueNDArrayArr") @ByVal org.nd4j.nativeblas.OpaqueNDArrayArr x,
-                           @Cast("OpaqueNDArrayArr") @ByVal org.nd4j.nativeblas.OpaqueNDArrayArr z,
+                           @ByVal org.nd4j.nativeblas.OpaqueNDArrayArr x,
+                           @ByVal org.nd4j.nativeblas.OpaqueNDArrayArr z,
                            int N,
-                           @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray dimension,
-                           @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray shuffleMap);
+                           @ByVal org.nd4j.nativeblas.OpaqueNDArray dimension,
+                           @ByVal org.nd4j.nativeblas.OpaqueNDArray shuffleMap);
 
 
 
 
 
 public native void pullRows(@Cast("sd::Pointer*") PointerPointer extraPointers,
-                            @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray x,
-                            @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray z,
+                            @ByVal org.nd4j.nativeblas.OpaqueNDArray x,
+                            @ByVal org.nd4j.nativeblas.OpaqueNDArray z,
                             @Cast("sd::LongType") long n,
-                            @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray indexes,
+                            @ByVal org.nd4j.nativeblas.OpaqueNDArray indexes,
                             @Cast("sd::LongType") long dimension);
 
 public native @Cast("ExecTrace**") @StdVector PointerPointer listOpTraces();
@@ -2649,50 +3124,77 @@ public native @Cast("std::vector<std::string>*") PointerPointer sArgs(Pointer ex
 public native @StdVector DoublePointer tArgs(Pointer execTrace);
 public native @Cast("sd::LongType*") @StdVector LongPointer iArgs(Pointer execTrace);
 public native @StdVector IntPointer dArgs(Pointer execTrace);
-public native @Cast("const sd::LongType**") @StdVector PointerPointer inputShapeBuffers(Pointer execTrace);
-public native @Cast("const sd::LongType**") @StdVector PointerPointer outputShapeBuffers(Pointer execTrace);
-public native void deleteNDArray(@Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray array);
+public native @Cast("std::vector<const sd::LongType*>*") PointerPointer inputShapeBuffers(Pointer execTrace);
+public native @Cast("std::vector<const sd::LongType*>*") PointerPointer outputShapeBuffers(Pointer execTrace);
+public native void deleteNDArray(@ByVal org.nd4j.nativeblas.OpaqueNDArray array);
 
-public native @Cast("sd::LongType") long getOpaqueNDArrayOffset(@Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray array);
+public native @Cast("sd::LongType") long getOpaqueNDArrayOffset(@ByVal org.nd4j.nativeblas.OpaqueNDArray array);
 
 
-public native @Cast("const sd::LongType*") LongPointer getOpaqueNDArrayShapeInfo(@Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray array);
+public native @Cast("const sd::LongType*") LongPointer getOpaqueNDArrayShapeInfo(@ByVal org.nd4j.nativeblas.OpaqueNDArray array);
 
-public native Pointer getOpaqueNDArrayBuffer(@Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray array);
+public native Pointer getOpaqueNDArrayBuffer(@ByVal org.nd4j.nativeblas.OpaqueNDArray array);
 
-public native Pointer getOpaqueNDArraySpecialBuffer(@Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray array);
+public native Pointer getOpaqueNDArraySpecialBuffer(@ByVal org.nd4j.nativeblas.OpaqueNDArray array);
 
-public native @ByVal @Name("createOpaqueNDArray") @NoDeallocator org.nd4j.nativeblas.OpaqueNDArray create(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer shapeInfo,
-                                                @Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer buffer,
-                                                @Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer specialBuffer,
+// Borrowed pointers that never synchronize or migrate the underlying DataBuffer.
+public native Pointer getOpaqueNDArrayPrimaryBufferNoSync(@ByVal org.nd4j.nativeblas.OpaqueNDArray array);
+public native Pointer getOpaqueNDArraySpecialBufferNoSync(@ByVal org.nd4j.nativeblas.OpaqueNDArray array);
+
+public native @ByVal @Name("createOpaqueNDArray") org.nd4j.nativeblas.OpaqueNDArray create(org.nd4j.nativeblas.OpaqueDataBuffer shapeInfo,
+                                                org.nd4j.nativeblas.OpaqueDataBuffer buffer,
+                                                org.nd4j.nativeblas.OpaqueDataBuffer specialBuffer,
                                                 @Cast("sd::LongType") long offset);
+
+/**
+ * sd::NDArray::dup(order, false) on every backend: a new array with its own storage holding {@code array}'s values in
+ * {@code order} ('c', 'f', or 'a' to keep {@code array}'s order). An empty {@code array} yields the canonical rank-0 empty array.
+ * The caller owns the result and frees it with deleteNDArray. On failure (a null array, a failed copy) returns
+ * null and sets the error context (lastErrorCode/lastErrorMessage).
+ */
+public native @ByVal org.nd4j.nativeblas.OpaqueNDArray dupNDArray(@ByVal org.nd4j.nativeblas.OpaqueNDArray array, char order);
+/**
+ * sd::NDArray::assign: copies {@code source}'s values into {@code target} through the backend's assign kernel. On failure
+ * (a null array, incompatible shapes or types) sets the error context.
+ */
+public native void assignNDArray(@ByVal org.nd4j.nativeblas.OpaqueNDArray target, @ByVal org.nd4j.nativeblas.OpaqueNDArray source);
+/**
+ * sd::NDArray::syncToHost: makes {@code array}'s primary (host) buffer current, copying from the device when only the
+ * device side holds the latest values (a no-op on CPU). getOpaqueNDArrayBuffer then reads current values. On
+ * failure (a null array, a failed copy) sets the error context.
+ */
+public native void syncNDArrayToHost(@ByVal org.nd4j.nativeblas.OpaqueNDArray array);
 
 
 public native @Cast("sd::Pointer") Pointer loadNpyFromHeader(@Cast("sd::Pointer") Pointer data);
-public native void saveNpy(@StdString BytePointer fname, @Cast("const OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer data, @Cast("const unsigned int*") IntPointer shape, @Cast("const unsigned int") int ndims,
+public native void saveNpy(@StdString BytePointer fname, @Const org.nd4j.nativeblas.OpaqueDataBuffer data, @Cast("const unsigned int*") IntPointer shape, @Cast("const unsigned int") int ndims,
                            @StdString BytePointer mode);
-public native void saveNpy(@StdString String fname, @Cast("const OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer data, @Cast("const unsigned int*") IntBuffer shape, @Cast("const unsigned int") int ndims,
+public native void saveNpy(@StdString String fname, @Const org.nd4j.nativeblas.OpaqueDataBuffer data, @Cast("const unsigned int*") IntBuffer shape, @Cast("const unsigned int") int ndims,
                            @StdString String mode);
-public native void saveNpy(@StdString BytePointer fname, @Cast("const OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer data, @Cast("const unsigned int*") int[] shape, @Cast("const unsigned int") int ndims,
+public native void saveNpy(@StdString BytePointer fname, @Const org.nd4j.nativeblas.OpaqueDataBuffer data, @Cast("const unsigned int*") int[] shape, @Cast("const unsigned int") int ndims,
                            @StdString BytePointer mode);
-public native void saveNpy(@StdString String fname, @Cast("const OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer data, @Cast("const unsigned int*") IntPointer shape, @Cast("const unsigned int") int ndims,
+public native void saveNpy(@StdString String fname, @Const org.nd4j.nativeblas.OpaqueDataBuffer data, @Cast("const unsigned int*") IntPointer shape, @Cast("const unsigned int") int ndims,
                            @StdString String mode);
-public native void saveNpy(@StdString BytePointer fname, @Cast("const OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer data, @Cast("const unsigned int*") IntBuffer shape, @Cast("const unsigned int") int ndims,
+public native void saveNpy(@StdString BytePointer fname, @Const org.nd4j.nativeblas.OpaqueDataBuffer data, @Cast("const unsigned int*") IntBuffer shape, @Cast("const unsigned int") int ndims,
                            @StdString BytePointer mode);
-public native void saveNpy(@StdString String fname, @Cast("const OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer data, @Cast("const unsigned int*") int[] shape, @Cast("const unsigned int") int ndims,
+public native void saveNpy(@StdString String fname, @Const org.nd4j.nativeblas.OpaqueDataBuffer data, @Cast("const unsigned int*") int[] shape, @Cast("const unsigned int") int ndims,
                            @StdString String mode);
 
 public native void inspectArray(@Cast("sd::Pointer*") PointerPointer extraPointers, @Cast("sd::Pointer") Pointer buffer, @Cast("sd::LongType*") LongPointer shapeInfo, @Cast("sd::Pointer") Pointer specialBuffer,
                                 @Cast("sd::LongType*") LongPointer specialShapeInfo, @Cast("sd::Pointer") Pointer debugInfo);
+public native void inspectArray(@Cast("sd::Pointer*") PointerPointer extraPointers, @Cast("sd::Pointer") Pointer buffer, @Cast("sd::LongType*") LongBuffer shapeInfo, @Cast("sd::Pointer") Pointer specialBuffer,
+                                @Cast("sd::LongType*") LongBuffer specialShapeInfo, @Cast("sd::Pointer") Pointer debugInfo);
+public native void inspectArray(@Cast("sd::Pointer*") PointerPointer extraPointers, @Cast("sd::Pointer") Pointer buffer, @Cast("sd::LongType*") long[] shapeInfo, @Cast("sd::Pointer") Pointer specialBuffer,
+                                @Cast("sd::LongType*") long[] specialShapeInfo, @Cast("sd::Pointer") Pointer debugInfo);
 
 
 
-public native @Cast("const sd::LongType*") LongPointer getPrimaryShapeInfo(@Cast("OpaqueTadPack*") org.nd4j.nativeblas.OpaqueTadPack pack);
-public native @Cast("const sd::LongType*") LongPointer getPrimaryOffsets(@Cast("OpaqueTadPack*") org.nd4j.nativeblas.OpaqueTadPack pack);
-public native @Cast("const sd::LongType*") LongPointer getSpecialShapeInfo(@Cast("OpaqueTadPack*") org.nd4j.nativeblas.OpaqueTadPack pack);
-public native @Cast("const sd::LongType*") LongPointer getSpecialOffsets(@Cast("OpaqueTadPack*") org.nd4j.nativeblas.OpaqueTadPack pack);
-public native @Cast("sd::LongType") long getNumberOfTads(@Cast("OpaqueTadPack*") org.nd4j.nativeblas.OpaqueTadPack pack);
-public native int getShapeInfoLength(@Cast("OpaqueTadPack*") org.nd4j.nativeblas.OpaqueTadPack pack);
+public native @Cast("const sd::LongType*") LongPointer getPrimaryShapeInfo(org.nd4j.nativeblas.OpaqueTadPack pack);
+public native @Cast("const sd::LongType*") LongPointer getPrimaryOffsets(org.nd4j.nativeblas.OpaqueTadPack pack);
+public native @Cast("const sd::LongType*") LongPointer getSpecialShapeInfo(org.nd4j.nativeblas.OpaqueTadPack pack);
+public native @Cast("const sd::LongType*") LongPointer getSpecialOffsets(org.nd4j.nativeblas.OpaqueTadPack pack);
+public native @Cast("sd::LongType") long getNumberOfTads(org.nd4j.nativeblas.OpaqueTadPack pack);
+public native int getShapeInfoLength(org.nd4j.nativeblas.OpaqueTadPack pack);
 
 /**
  * Get the stack trace for a TadPack as a string.
@@ -2702,45 +3204,49 @@ public native int getShapeInfoLength(@Cast("OpaqueTadPack*") org.nd4j.nativeblas
  * @param pack The TadPack to get the stack trace from
  * @return C-string containing the formatted stack trace (caller must NOT free this)
  */
-public native @Cast("char*") String getTadPackStackTrace(@Cast("OpaqueTadPack*") org.nd4j.nativeblas.OpaqueTadPack pack);
+public native @Cast("char*") String getTadPackStackTrace(org.nd4j.nativeblas.OpaqueTadPack pack);
 
-public native @Cast("OpaqueTadPack*") org.nd4j.nativeblas.OpaqueTadPack tadOnlyShapeInfo(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer hXShapeInfo, @Cast("sd::LongType*") LongPointer dimension, @Cast("sd::LongType") long dimensionLength);
-public native @Cast("OpaqueConstantDataBuffer") org.nd4j.nativeblas.OpaqueConstantDataBuffer constantBufferLong(@Cast("sd::DataType") int dtype, @Cast("sd::LongType*") LongPointer data, int length);
-public native @Cast("OpaqueConstantDataBuffer") org.nd4j.nativeblas.OpaqueConstantDataBuffer constantBufferDouble(@Cast("sd::DataType") int dtype, DoublePointer data, int length);
-public native @Cast("OpaqueConstantDataBuffer") org.nd4j.nativeblas.OpaqueConstantDataBuffer constantBufferDouble(@Cast("sd::DataType") int dtype, DoubleBuffer data, int length);
-public native @Cast("OpaqueConstantDataBuffer") org.nd4j.nativeblas.OpaqueConstantDataBuffer constantBufferDouble(@Cast("sd::DataType") int dtype, double[] data, int length);
-public native @Cast("OpaqueConstantDataBuffer") org.nd4j.nativeblas.OpaqueConstantDataBuffer constantBuffer(@Cast("sd::DataType") int dtype, ConstantDescriptor descriptor);
+public native org.nd4j.nativeblas.OpaqueTadPack tadOnlyShapeInfo(org.nd4j.nativeblas.OpaqueDataBuffer hXShapeInfo, @Cast("sd::LongType*") LongPointer dimension, @Cast("sd::LongType") long dimensionLength);
+public native org.nd4j.nativeblas.OpaqueTadPack tadOnlyShapeInfo(org.nd4j.nativeblas.OpaqueDataBuffer hXShapeInfo, @Cast("sd::LongType*") LongBuffer dimension, @Cast("sd::LongType") long dimensionLength);
+public native org.nd4j.nativeblas.OpaqueTadPack tadOnlyShapeInfo(org.nd4j.nativeblas.OpaqueDataBuffer hXShapeInfo, @Cast("sd::LongType*") long[] dimension, @Cast("sd::LongType") long dimensionLength);
+public native @ByVal org.nd4j.nativeblas.OpaqueConstantDataBuffer constantBufferLong(@Cast("sd::DataType") int dtype, @Cast("sd::LongType*") LongPointer data, int length);
+public native @ByVal org.nd4j.nativeblas.OpaqueConstantDataBuffer constantBufferLong(@Cast("sd::DataType") int dtype, @Cast("sd::LongType*") LongBuffer data, int length);
+public native @ByVal org.nd4j.nativeblas.OpaqueConstantDataBuffer constantBufferLong(@Cast("sd::DataType") int dtype, @Cast("sd::LongType*") long[] data, int length);
+public native @ByVal org.nd4j.nativeblas.OpaqueConstantDataBuffer constantBufferDouble(@Cast("sd::DataType") int dtype, DoublePointer data, int length);
+public native @ByVal org.nd4j.nativeblas.OpaqueConstantDataBuffer constantBufferDouble(@Cast("sd::DataType") int dtype, DoubleBuffer data, int length);
+public native @ByVal org.nd4j.nativeblas.OpaqueConstantDataBuffer constantBufferDouble(@Cast("sd::DataType") int dtype, double[] data, int length);
+public native @ByVal org.nd4j.nativeblas.OpaqueConstantDataBuffer constantBuffer(@Cast("sd::DataType") int dtype, ConstantDescriptor descriptor);
 
 public native @Cast("char*") String getDeviceName(int device);
 
-public native void execRandom(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @Cast("sd::Pointer") Pointer stateHost, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray z, Pointer extraArguments);
+public native void execRandom(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @Cast("sd::Pointer") Pointer stateHost, @ByVal org.nd4j.nativeblas.OpaqueNDArray z, Pointer extraArguments);
 
-public native void execRandom2(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @Cast("sd::Pointer") Pointer stateHost, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray x, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray z, Pointer extraArguments);
+public native void execRandom2(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @Cast("sd::Pointer") Pointer stateHost, @ByVal org.nd4j.nativeblas.OpaqueNDArray x, @ByVal org.nd4j.nativeblas.OpaqueNDArray z, Pointer extraArguments);
 
 public native void execRandom3(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @Cast("sd::Pointer") Pointer stateHost,
-                               @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray x,
-                               @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray y, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray z, Pointer extraArguments);
+                               @ByVal org.nd4j.nativeblas.OpaqueNDArray x,
+                               @ByVal org.nd4j.nativeblas.OpaqueNDArray y, @ByVal org.nd4j.nativeblas.OpaqueNDArray z, Pointer extraArguments);
 
-public native @Cast("const sd::LongType*") LongPointer getShape(@Cast("OpaqueShapeList*") org.nd4j.nativeblas.OpaqueShapeList list, @Cast("sd::LongType") long i);
+public native @Cast("const sd::LongType*") LongPointer getShape(org.nd4j.nativeblas.OpaqueShapeList list, @Cast("sd::LongType") long i);
 
-public native @Cast("OpaqueShapeList*") org.nd4j.nativeblas.OpaqueShapeList calculateOutputShapes2(@Cast("sd::Pointer*") PointerPointer extraPointers, @Cast("sd::LongType") long hash, org.nd4j.nativeblas.OpaqueContext context);
+public native org.nd4j.nativeblas.OpaqueShapeList calculateOutputShapes2(@Cast("sd::Pointer*") PointerPointer extraPointers, @Cast("sd::LongType") long hash, org.nd4j.nativeblas.OpaqueContext context);
 
 /**
  * Same as calculateOutputShapes2 but skips forceSyncToHost() on input arrays.
  * Use for ops whose shape function only reads shape info (not array values).
  * Avoids expensive CUDA D2H synchronization for shape-only ops.
  */
-public native @Cast("OpaqueShapeList*") org.nd4j.nativeblas.OpaqueShapeList calculateOutputShapesNoSync(@Cast("sd::Pointer*") PointerPointer extraPointers, @Cast("sd::LongType") long hash, org.nd4j.nativeblas.OpaqueContext context);
+public native org.nd4j.nativeblas.OpaqueShapeList calculateOutputShapesNoSync(@Cast("sd::Pointer*") PointerPointer extraPointers, @Cast("sd::LongType") long hash, org.nd4j.nativeblas.OpaqueContext context);
 
-public native @Cast("sd::LongType") long getShapeListSize(@Cast("OpaqueShapeList*") org.nd4j.nativeblas.OpaqueShapeList list);
+public native @Cast("sd::LongType") long getShapeListSize(org.nd4j.nativeblas.OpaqueShapeList list);
 
-public native void dbPrintAllocationTrace(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer db);
+public native void dbPrintAllocationTrace(org.nd4j.nativeblas.OpaqueDataBuffer db);
 public native int numIntermediateResults(org.nd4j.nativeblas.OpaqueContext contextPointer);
-public native @Cast("sd::LongType") long dbBufferLength(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
+public native @Cast("sd::LongType") long dbBufferLength(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
 public native void toggleOpTrace(@Cast("bool") boolean opTrace);
 public native void purgeOpTrace();
 public native void printOpTrace();
-public native void copyBuffer(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer target, long n,  @Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer from, long fromOffset, long targetOffset);
+public native void copyBuffer(org.nd4j.nativeblas.OpaqueDataBuffer target, long n,  org.nd4j.nativeblas.OpaqueDataBuffer from, long fromOffset, long targetOffset);
 public native int contextNumInputs(Pointer contextPointer);
 public native int contextNumOutputs(Pointer contextPointer);
 public native int numInputs(Pointer execTrace);
@@ -2748,35 +3254,35 @@ public native int numOutputs(Pointer execTrace);
 public native int getDeviceId(@Cast("sd::Pointer") Pointer ptrToDeviceId);
 public native int getDeviceBlockThreshold(int deviceId);
 public native int getDeviceSharedThreshold(int deviceId);
-public native void printDeviceBuffer(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer buffer, @Cast("sd::LongType") long offset);
-public native void printDeviceBuffer(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer buffer);
-public native void execPairwiseTransform(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray x, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray y, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray z, Pointer extraParams);
-public native void execPairwiseTransformBool(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray x, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray y, Pointer extraParams, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray z);
-public native void execSummaryStatsScalar(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray z, @Cast("bool") boolean biasCorrected);
-public native void execSummaryStatsTad(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray z,
-                                       @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray dimension, @Cast("bool") boolean biasCorrected);
-public native void execBroadcastBool(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray x, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray y, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray z, Pointer extraParams, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray dimension);
-public native void execScalarBool(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray x, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray z, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray scalar, Pointer extraParams);
+public native void printDeviceBuffer(org.nd4j.nativeblas.OpaqueDataBuffer buffer, @Cast("sd::LongType") long offset);
+public native void printDeviceBuffer(org.nd4j.nativeblas.OpaqueDataBuffer buffer);
+public native void execPairwiseTransform(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @ByVal org.nd4j.nativeblas.OpaqueNDArray x, @ByVal org.nd4j.nativeblas.OpaqueNDArray y, @ByVal org.nd4j.nativeblas.OpaqueNDArray z, Pointer extraParams);
+public native void execPairwiseTransformBool(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @ByVal org.nd4j.nativeblas.OpaqueNDArray x, @ByVal org.nd4j.nativeblas.OpaqueNDArray y, Pointer extraParams, @ByVal org.nd4j.nativeblas.OpaqueNDArray z);
+public native void execSummaryStatsScalar(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @ByVal org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, @ByVal org.nd4j.nativeblas.OpaqueNDArray z, @Cast("bool") boolean biasCorrected);
+public native void execSummaryStatsTad(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @ByVal org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, @ByVal org.nd4j.nativeblas.OpaqueNDArray z,
+                                       @ByVal org.nd4j.nativeblas.OpaqueNDArray dimension, @Cast("bool") boolean biasCorrected);
+public native void execBroadcastBool(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @ByVal org.nd4j.nativeblas.OpaqueNDArray x, @ByVal org.nd4j.nativeblas.OpaqueNDArray y, @ByVal org.nd4j.nativeblas.OpaqueNDArray z, Pointer extraParams, @ByVal org.nd4j.nativeblas.OpaqueNDArray dimension);
+public native void execScalarBool(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @ByVal org.nd4j.nativeblas.OpaqueNDArray x, @ByVal org.nd4j.nativeblas.OpaqueNDArray z, @ByVal org.nd4j.nativeblas.OpaqueNDArray scalar, Pointer extraParams);
 ////////////////////////////////////////////////////////////////////////
-public native void execScalarBoolTad(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray x, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray z, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray scalar, Pointer extraParams, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray dimension);
-public native void execScalar(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray x, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray z, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray scalar, Pointer extraParams);
-public native void execScalarTad(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray x, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray z, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray scalar, Pointer extraParams, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray dimension);
-public native void execBroadcast(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray x, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray y, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray z, Pointer extraParams, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray dimension);
-public native void execReduceFloat(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray z);
-public native void execReduce3All(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray x, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray y, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray z, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray dimension, Pointer extraParams);
+public native void execScalarBoolTad(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @ByVal org.nd4j.nativeblas.OpaqueNDArray x, @ByVal org.nd4j.nativeblas.OpaqueNDArray z, @ByVal org.nd4j.nativeblas.OpaqueNDArray scalar, Pointer extraParams, @ByVal org.nd4j.nativeblas.OpaqueNDArray dimension);
+public native void execScalar(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @ByVal org.nd4j.nativeblas.OpaqueNDArray x, @ByVal org.nd4j.nativeblas.OpaqueNDArray z, @ByVal org.nd4j.nativeblas.OpaqueNDArray scalar, Pointer extraParams);
+public native void execScalarTad(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @ByVal org.nd4j.nativeblas.OpaqueNDArray x, @ByVal org.nd4j.nativeblas.OpaqueNDArray z, @ByVal org.nd4j.nativeblas.OpaqueNDArray scalar, Pointer extraParams, @ByVal org.nd4j.nativeblas.OpaqueNDArray dimension);
+public native void execBroadcast(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @ByVal org.nd4j.nativeblas.OpaqueNDArray x, @ByVal org.nd4j.nativeblas.OpaqueNDArray y, @ByVal org.nd4j.nativeblas.OpaqueNDArray z, Pointer extraParams, @ByVal org.nd4j.nativeblas.OpaqueNDArray dimension);
+public native void execReduceFloat(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @ByVal org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, @ByVal org.nd4j.nativeblas.OpaqueNDArray z);
+public native void execReduce3All(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @ByVal org.nd4j.nativeblas.OpaqueNDArray x, @ByVal org.nd4j.nativeblas.OpaqueNDArray y, @ByVal org.nd4j.nativeblas.OpaqueNDArray z, @ByVal org.nd4j.nativeblas.OpaqueNDArray dimension, Pointer extraParams);
 
 
-public native void execReduceLong(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray z, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray dimension);
-public native void execReduceBool2(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray z, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray dimension);
-public native void execReduceBool(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray z, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray dimension);
-public native void execIndexReduce(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray z, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray dimension);
-public native void execReduceFloat2(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray z, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray dimension);
-public native void execIndexReduceScalar(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray z);
-public native void execTransformSame(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray z);
-public native void execTransformBool(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray z);
-public native void execTransformAny(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray z);
-public native void execTransformStrict(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray z);
-public native void execTransformFloat(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray z);
+public native void execReduceLong(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @ByVal org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, @ByVal org.nd4j.nativeblas.OpaqueNDArray z, @ByVal org.nd4j.nativeblas.OpaqueNDArray dimension);
+public native void execReduceBool2(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @ByVal org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, @ByVal org.nd4j.nativeblas.OpaqueNDArray z, @ByVal org.nd4j.nativeblas.OpaqueNDArray dimension);
+public native void execReduceBool(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @ByVal org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, @ByVal org.nd4j.nativeblas.OpaqueNDArray z, @ByVal org.nd4j.nativeblas.OpaqueNDArray dimension);
+public native void execIndexReduce(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @ByVal org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, @ByVal org.nd4j.nativeblas.OpaqueNDArray z, @ByVal org.nd4j.nativeblas.OpaqueNDArray dimension);
+public native void execReduceFloat2(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @ByVal org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, @ByVal org.nd4j.nativeblas.OpaqueNDArray z, @ByVal org.nd4j.nativeblas.OpaqueNDArray dimension);
+public native void execIndexReduceScalar(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @ByVal org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, @ByVal org.nd4j.nativeblas.OpaqueNDArray z);
+public native void execTransformSame(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @ByVal org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, @ByVal org.nd4j.nativeblas.OpaqueNDArray z);
+public native void execTransformBool(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @ByVal org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, @ByVal org.nd4j.nativeblas.OpaqueNDArray z);
+public native void execTransformAny(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @ByVal org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, @ByVal org.nd4j.nativeblas.OpaqueNDArray z);
+public native void execTransformStrict(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @ByVal org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, @ByVal org.nd4j.nativeblas.OpaqueNDArray z);
+public native void execTransformFloat(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @ByVal org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, @ByVal org.nd4j.nativeblas.OpaqueNDArray z);
 public native void checkP2P();
 public native void enableP2P(@Cast("bool") boolean enable);
 public native @Cast("bool") boolean isP2PAvailable();
@@ -2818,6 +3324,8 @@ public native int freeDevice(@Cast("sd::Pointer") Pointer pointer, int deviceId)
 public native @Cast("bool") boolean isMemoryPoolEnabled();
 public native void setMemoryPoolEnabled(@Cast("bool") boolean enabled);
 public native void getMemoryPoolStats(int deviceId, @Cast("sd::LongType*") LongPointer usedBytes, @Cast("sd::LongType*") LongPointer reservedBytes);
+public native void getMemoryPoolStats(int deviceId, @Cast("sd::LongType*") LongBuffer usedBytes, @Cast("sd::LongType*") LongBuffer reservedBytes);
+public native void getMemoryPoolStats(int deviceId, @Cast("sd::LongType*") long[] usedBytes, @Cast("sd::LongType*") long[] reservedBytes);
 public native void trimMemoryPool(int deviceId);
 public native void trimMemoryPoolOnStream(int deviceId, Pointer stream);
 public native @Cast("sd::LongType") long getPinnedHostBytesUsed();
@@ -2904,14 +3412,14 @@ public native void setOmpMinThreads(int threads);
 public native int getDevice();
 public native void setElementThreshold(int num);
 public native void setTADThreshold(int num);
-public native void execReduceSame(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray x,
-                                  Pointer extraParams,@Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray z);
+public native void execReduceSame(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @ByVal org.nd4j.nativeblas.OpaqueNDArray x,
+                                  Pointer extraParams,@ByVal org.nd4j.nativeblas.OpaqueNDArray z);
 public native void execReduceSame2(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum,
-                                   @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray x,Pointer extraParams,
-                                   @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray z, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray dimension);
-public native void execReduce3(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray y, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray z);
-public native void execReduce3Scalar(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray y, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray z);
-public native void execReduce3Tad(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray y, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray z, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray dimension);
+                                   @ByVal org.nd4j.nativeblas.OpaqueNDArray x,Pointer extraParams,
+                                   @ByVal org.nd4j.nativeblas.OpaqueNDArray z, @ByVal org.nd4j.nativeblas.OpaqueNDArray dimension);
+public native void execReduce3(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @ByVal org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, @ByVal org.nd4j.nativeblas.OpaqueNDArray y, @ByVal org.nd4j.nativeblas.OpaqueNDArray z);
+public native void execReduce3Scalar(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @ByVal org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, @ByVal org.nd4j.nativeblas.OpaqueNDArray y, @ByVal org.nd4j.nativeblas.OpaqueNDArray z);
+public native void execReduce3Tad(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @ByVal org.nd4j.nativeblas.OpaqueNDArray x, Pointer extraParams, @ByVal org.nd4j.nativeblas.OpaqueNDArray y, @ByVal org.nd4j.nativeblas.OpaqueNDArray z, @ByVal org.nd4j.nativeblas.OpaqueNDArray dimension);
 public native @Cast("sd::Pointer") Pointer initRandom(@Cast("sd::Pointer*") PointerPointer extraPointers, long seed, long bufferSize, @Cast("sd::Pointer") Pointer ptrToBuffer);
 public native void destroyRandom(@Cast("sd::Pointer") Pointer ptrBuffer);
 public native void refreshBuffer(@Cast("sd::Pointer*") PointerPointer extraPointers, long seed, @Cast("sd::Pointer") Pointer ptrRandom);
@@ -2921,69 +3429,86 @@ public native @Cast("sd::Pointer") Pointer pointerForAddress(@Cast("sd::LongType
 public native void prescanArrayRecursive(@Cast("sd::Pointer*") PointerPointer extras, IntPointer dZ, IntPointer dX, int numElements, int level);
 public native void prescanArrayRecursive(@Cast("sd::Pointer*") PointerPointer extras, IntBuffer dZ, IntBuffer dX, int numElements, int level);
 public native void prescanArrayRecursive(@Cast("sd::Pointer*") PointerPointer extras, int[] dZ, int[] dX, int numElements, int level);
-public native @Cast("bool") boolean checkOpaqueNDArrayElementsNull(@Cast("OpaqueNDArrayArr") @ByVal org.nd4j.nativeblas.OpaqueNDArrayArr elements,int numElements);
-public native @Cast("sd::LongType") long getShapeInfoLength(@Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray array);
-public native @Cast("sd::LongType") long getOpaqueNDArrayLength(@Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray array);
-public native void sort(@Cast("sd::Pointer*") PointerPointer extraPointers, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray x, @Cast("bool") boolean descending);
-public native void sortTad(@Cast("sd::Pointer*") PointerPointer extraPointers, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray x,
+public native @Cast("bool") boolean checkOpaqueNDArrayElementsNull(@ByVal org.nd4j.nativeblas.OpaqueNDArrayArr elements,int numElements);
+public native @Cast("sd::LongType") long getShapeInfoLength(@ByVal org.nd4j.nativeblas.OpaqueNDArray array);
+public native @Cast("sd::LongType") long getOpaqueNDArrayLength(@ByVal org.nd4j.nativeblas.OpaqueNDArray array);
+public native void sort(@Cast("sd::Pointer*") PointerPointer extraPointers, @ByVal org.nd4j.nativeblas.OpaqueNDArray x, @Cast("bool") boolean descending);
+public native void sortTad(@Cast("sd::Pointer*") PointerPointer extraPointers, @ByVal org.nd4j.nativeblas.OpaqueNDArray x,
                            @Cast("sd::LongType*") LongPointer dimension, @Cast("sd::LongType") long dimensionLength,
                            @Cast("sd::LongType*") LongPointer tadShapeInfo,  @Cast("sd::LongType*") LongPointer tadOffsets, @Cast("bool") boolean descending);
-public native void sortByKey(@Cast("sd::Pointer*") PointerPointer extraPointers, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray x, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray y, @Cast("bool") boolean descending);
-public native void sortByValue(@Cast("sd::Pointer*") PointerPointer extraPointers, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray x, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray y, @Cast("bool") boolean descending);
+public native void sortTad(@Cast("sd::Pointer*") PointerPointer extraPointers, @ByVal org.nd4j.nativeblas.OpaqueNDArray x,
+                           @Cast("sd::LongType*") LongBuffer dimension, @Cast("sd::LongType") long dimensionLength,
+                           @Cast("sd::LongType*") LongBuffer tadShapeInfo,  @Cast("sd::LongType*") LongBuffer tadOffsets, @Cast("bool") boolean descending);
+public native void sortTad(@Cast("sd::Pointer*") PointerPointer extraPointers, @ByVal org.nd4j.nativeblas.OpaqueNDArray x,
+                           @Cast("sd::LongType*") long[] dimension, @Cast("sd::LongType") long dimensionLength,
+                           @Cast("sd::LongType*") long[] tadShapeInfo,  @Cast("sd::LongType*") long[] tadOffsets, @Cast("bool") boolean descending);
+public native void sortByKey(@Cast("sd::Pointer*") PointerPointer extraPointers, @ByVal org.nd4j.nativeblas.OpaqueNDArray x, @ByVal org.nd4j.nativeblas.OpaqueNDArray y, @Cast("bool") boolean descending);
+public native void sortByValue(@Cast("sd::Pointer*") PointerPointer extraPointers, @ByVal org.nd4j.nativeblas.OpaqueNDArray x, @ByVal org.nd4j.nativeblas.OpaqueNDArray y, @Cast("bool") boolean descending);
 
-public native void execReduceLong2(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray x,
+public native void execReduceLong2(@Cast("sd::Pointer*") PointerPointer extraPointers, int opNum, @ByVal org.nd4j.nativeblas.OpaqueNDArray x,
                                    Pointer extraParams,
-                                   @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray z, @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray dimension);
+                                   @ByVal org.nd4j.nativeblas.OpaqueNDArray z, @ByVal org.nd4j.nativeblas.OpaqueNDArray dimension);
 
 public native void sortTadByKey(@Cast("sd::Pointer*") PointerPointer extraPointers,
-                                @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray x,
-                                @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray y,
-                                @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray dimension,
+                                @ByVal org.nd4j.nativeblas.OpaqueNDArray x,
+                                @ByVal org.nd4j.nativeblas.OpaqueNDArray y,
+                                @ByVal org.nd4j.nativeblas.OpaqueNDArray dimension,
                                 @Cast("bool") boolean descending);
 
 public native void sortTadByValue(@Cast("sd::Pointer*") PointerPointer extraPointers,
-                                  @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray x,
-                                  @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray y,
-                                  @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray dimension,
+                                  @ByVal org.nd4j.nativeblas.OpaqueNDArray x,
+                                  @ByVal org.nd4j.nativeblas.OpaqueNDArray y,
+                                  @ByVal org.nd4j.nativeblas.OpaqueNDArray dimension,
                                   @Cast("bool") boolean descending);
 public native void munmapFile(@Cast("sd::Pointer*") PointerPointer extraPointers, @Cast("sd::LongType*") LongPointer ptrMap, @Cast("sd::LongType") long length);
 public native void munmapFile(@Cast("sd::Pointer*") PointerPointer extraPointers, @Cast("sd::LongType*") LongBuffer ptrMap, @Cast("sd::LongType") long length);
 public native void munmapFile(@Cast("sd::Pointer*") PointerPointer extraPointers, @Cast("sd::LongType*") long[] ptrMap, @Cast("sd::LongType") long length);
 public native @Cast("sd::LongType*") LongPointer mmapFile(@Cast("sd::Pointer*") PointerPointer extraPointers, @Cast("char*") String fileName, @Cast("sd::LongType") long length);
-public native @Cast("sd::LongType*") LongPointer mmapFile(@Cast("sd::Pointer*") PointerPointer extraPointers, @Cast("char*") BytePointer fileName, @Cast("sd::LongType") long length);
+public native @Cast("sd::LongType*") LongBuffer mmapFile(@Cast("sd::Pointer*") PointerPointer extraPointers, @Cast("char*") BytePointer fileName, @Cast("sd::LongType") long length);
 public native @Cast("sd::Status") int execCustomOp2(@Cast("sd::Pointer*") PointerPointer extraPointers, @Cast("sd::LongType") long hash, org.nd4j.nativeblas.OpaqueContext opContext);
-public native @Cast("sd::LongType") long getVariablesSetSize(@Cast("OpaqueVariablesSet*") org.nd4j.nativeblas.OpaqueVariablesSet set);
-public native @Cast("sd::Status") int getVariablesSetStatus(@Cast("OpaqueVariablesSet*") org.nd4j.nativeblas.OpaqueVariablesSet set);
-public native @Cast("const sd::LongType*") LongPointer getVariableShape(@Cast("OpaqueVariable*") org.nd4j.nativeblas.OpaqueVariable variable);
-public native @Cast("OpaqueVariable*") org.nd4j.nativeblas.OpaqueVariable getVariable(@Cast("OpaqueVariablesSet*") org.nd4j.nativeblas.OpaqueVariablesSet set, @Cast("sd::LongType") long i);
-public native int getVariableId(@Cast("OpaqueVariable*") org.nd4j.nativeblas.OpaqueVariable variable);
-public native int getVariableIndex(@Cast("OpaqueVariable*") org.nd4j.nativeblas.OpaqueVariable variable);
-public native Pointer getVariableBuffer(@Cast("OpaqueVariable*") org.nd4j.nativeblas.OpaqueVariable variable);
-public native @Cast("char*") String getVariableName(@Cast("OpaqueVariable*") org.nd4j.nativeblas.OpaqueVariable variable);
+public native @Cast("sd::LongType") long getVariablesSetSize(org.nd4j.nativeblas.OpaqueVariablesSet set);
+public native @Cast("sd::Status") int getVariablesSetStatus(org.nd4j.nativeblas.OpaqueVariablesSet set);
+public native @Cast("const sd::LongType*") LongPointer getVariableShape(org.nd4j.nativeblas.OpaqueVariable variable);
+public native org.nd4j.nativeblas.OpaqueVariable getVariable(org.nd4j.nativeblas.OpaqueVariablesSet set, @Cast("sd::LongType") long i);
+public native int getVariableId(org.nd4j.nativeblas.OpaqueVariable variable);
+public native int getVariableIndex(org.nd4j.nativeblas.OpaqueVariable variable);
+public native Pointer getVariableBuffer(org.nd4j.nativeblas.OpaqueVariable variable);
+public native @Cast("char*") String getVariableName(org.nd4j.nativeblas.OpaqueVariable variable);
 public native void deletePointerArray(@Cast("sd::Pointer") Pointer pointer);
 public native void deleteCharArray(@Cast("sd::Pointer") Pointer pointer);
 public native void deleteIntArray(@Cast("sd::Pointer") Pointer pointer);
 public native void deleteLongArray(@Cast("sd::Pointer") Pointer pointer);
-public native void deleteVariablesSet(@Cast("OpaqueVariablesSet*") org.nd4j.nativeblas.OpaqueVariablesSet pointer);
+public native void deleteVariablesSet(org.nd4j.nativeblas.OpaqueVariablesSet pointer);
 public native void deleteShapeList(@Cast("sd::Pointer") Pointer shapeList);
 public native @Cast("sd::Pointer") Pointer getGraphState(@Cast("sd::LongType") long id);
 public native void deleteGraphState(@Cast("sd::Pointer") Pointer state);
 public native void convertTypes(@Cast("sd::Pointer*") PointerPointer extras, int srcType, @Cast("sd::Pointer") Pointer dX, @Cast("sd::LongType") long N, int dstType, @Cast("sd::Pointer") Pointer dZ);
-public native @Cast("sd::Pointer") Pointer createUtf8String(@Cast("sd::Pointer*") PointerPointer extraPointers, @Cast("const char*") BytePointer string, int length);
-public native @Cast("sd::Pointer") Pointer createUtf8String(@Cast("sd::Pointer*") PointerPointer extraPointers, String string, int length);
+public native @Cast("sd::Pointer") Pointer createUtf8String(@Cast("sd::Pointer*") PointerPointer extraPointers, @Cast("char*") String string, int length);
+public native @Cast("sd::Pointer") Pointer createUtf8String(@Cast("sd::Pointer*") PointerPointer extraPointers, @Cast("char*") BytePointer string, int length);
 public native @Cast("sd::LongType") long getUtf8StringLength(@Cast("sd::Pointer*") PointerPointer extraPointers, @Cast("sd::Pointer") Pointer ptr);
 public native void deleteUtf8String(@Cast("sd::Pointer*") PointerPointer extraPointers, @Cast("sd::Pointer") Pointer ptr);
 public native void tryPointer(@Cast("sd::Pointer") Pointer extra, @Cast("sd::Pointer") Pointer p, int len);
 public native void deleteConstantShapeBuffer(org.nd4j.nativeblas.OpaqueConstantShapeBuffer ptr);
 public native void deleteConstantDataBuffer(org.nd4j.nativeblas.OpaqueConstantDataBuffer ptr);
-public native void deleteTadPack(@Cast("OpaqueTadPack*") org.nd4j.nativeblas.OpaqueTadPack ptr);
+public native void deleteTadPack(org.nd4j.nativeblas.OpaqueTadPack ptr);
 public native @Cast("bool") boolean isBlasVersionMatches(int major, int minor, int build);
-public native @Cast("sd::Pointer") Pointer getConstantDataBufferPrimary(@Cast("OpaqueConstantDataBuffer") org.nd4j.nativeblas.OpaqueConstantDataBuffer dbf);
-public native @Cast("sd::Pointer") Pointer getConstantDataBufferSpecial(@Cast("OpaqueConstantDataBuffer") org.nd4j.nativeblas.OpaqueConstantDataBuffer dbf);
-public native @Cast("sd::LongType") long getConstantDataBufferLength(@Cast("OpaqueConstantDataBuffer") org.nd4j.nativeblas.OpaqueConstantDataBuffer dbf);
-public native @Cast("sd::LongType") long getConstantDataBufferSizeOf(@Cast("OpaqueConstantDataBuffer") org.nd4j.nativeblas.OpaqueConstantDataBuffer dbf);
-public native @Cast("sd::Pointer") Pointer getConstantShapeBufferPrimary(@Cast("OpaqueConstantShapeBuffer") org.nd4j.nativeblas.OpaqueConstantShapeBuffer dbf);
-public native @Cast("sd::Pointer") Pointer getConstantShapeBufferSpecial(@Cast("OpaqueConstantShapeBuffer") org.nd4j.nativeblas.OpaqueConstantShapeBuffer dbf);
+public native @Cast("sd::Pointer") Pointer getConstantDataBufferPrimary(@ByVal org.nd4j.nativeblas.OpaqueConstantDataBuffer dbf);
+public native @Cast("sd::Pointer") Pointer getConstantDataBufferSpecial(@ByVal org.nd4j.nativeblas.OpaqueConstantDataBuffer dbf);
+public native @Cast("sd::LongType") long getConstantDataBufferLength(@ByVal org.nd4j.nativeblas.OpaqueConstantDataBuffer dbf);
+public native @Cast("sd::LongType") long getConstantDataBufferSizeOf(@ByVal org.nd4j.nativeblas.OpaqueConstantDataBuffer dbf);
+public native @Cast("sd::Pointer") Pointer getConstantShapeBufferPrimary(@ByVal org.nd4j.nativeblas.OpaqueConstantShapeBuffer dbf);
+public native @Cast("sd::Pointer") Pointer getConstantShapeBufferSpecial(@ByVal org.nd4j.nativeblas.OpaqueConstantShapeBuffer dbf);
+
+/**
+ * Get the current manual reference count of a ConstantShapeBuffer (test/debug hook).
+ * Exists so Java-side tests can prove that repeatedly resolving the same shape through
+ * ConstantShapeHelper (e.g. via createShapeInfo) does not grow this count without bound -
+ * see ConstantShapeHelper.cpp's pinAndExtractPrimary() for the corresponding native-side fix.
+ *
+ * @param dbf The ConstantShapeBuffer to query
+ * @return current reference count, or -1 if dbf is null or fails validity check
+ */
+public native int getConstantShapeBufferRefCount(@ByVal org.nd4j.nativeblas.OpaqueConstantShapeBuffer dbf);
 
 /**
  * Get the stack trace for a ConstantShapeBuffer as a string.
@@ -2993,11 +3518,11 @@ public native @Cast("sd::Pointer") Pointer getConstantShapeBufferSpecial(@Cast("
  * @param buffer The ConstantShapeBuffer to get the stack trace from
  * @return C-string containing the formatted stack trace (caller must NOT free this)
  */
-public native @Cast("char*") String getConstantShapeBufferStackTrace(@Cast("OpaqueConstantShapeBuffer") org.nd4j.nativeblas.OpaqueConstantShapeBuffer buffer);
+public native @Cast("char*") String getConstantShapeBufferStackTrace(@ByVal org.nd4j.nativeblas.OpaqueConstantShapeBuffer buffer);
 
 public native void markGraphContextInplace(org.nd4j.nativeblas.OpaqueContext ptr, @Cast("bool") boolean reallyInplace);
-public native @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray getOutputArrayNative(org.nd4j.nativeblas.OpaqueContext ptr, int idx);
-public native @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray getInputArrayNative(org.nd4j.nativeblas.OpaqueContext ptr, int idx);
+public native @ByVal org.nd4j.nativeblas.OpaqueNDArray getOutputArrayNative(org.nd4j.nativeblas.OpaqueContext ptr, int idx);
+public native @ByVal org.nd4j.nativeblas.OpaqueNDArray getInputArrayNative(org.nd4j.nativeblas.OpaqueContext ptr, int idx);
 public native @Cast("sd::LongType") long dataTypeNativeAt(org.nd4j.nativeblas.OpaqueContext ptr, int idx);
 public native @Cast("bool") boolean bArgAtNative(org.nd4j.nativeblas.OpaqueContext ptr, int idx);
 public native @Cast("sd::LongType") long iArgumentAtNative(org.nd4j.nativeblas.OpaqueContext ptr, int idx);
@@ -3008,10 +3533,10 @@ public native @Cast("sd::LongType") long numInputsNative(org.nd4j.nativeblas.Opa
 public native double tArgumentNative(org.nd4j.nativeblas.OpaqueContext ptr, int idx);
 public native @Cast("sd::LongType") long numTArgumentsNative(org.nd4j.nativeblas.OpaqueContext ptr);
 public native @Cast("sd::LongType") long numIArgumentsNative(org.nd4j.nativeblas.OpaqueContext ptr);
-public native void setGraphContextOutputArray(org.nd4j.nativeblas.OpaqueContext ptr, int index,@Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray arr);
-public native void setGraphContextInputArray(org.nd4j.nativeblas.OpaqueContext ptr,int index,@Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray arr);
-public native void setGraphContextOutputArraysArr(org.nd4j.nativeblas.OpaqueContext ptr, int numArrays, @Cast("OpaqueNDArrayArr") @ByVal org.nd4j.nativeblas.OpaqueNDArrayArr arr);
-public native void setGraphContextInputArraysArr(org.nd4j.nativeblas.OpaqueContext ptr, int numArrays, @Cast("OpaqueNDArrayArr") @ByVal org.nd4j.nativeblas.OpaqueNDArrayArr arr);
+public native void setGraphContextOutputArray(org.nd4j.nativeblas.OpaqueContext ptr, int index,@ByVal org.nd4j.nativeblas.OpaqueNDArray arr);
+public native void setGraphContextInputArray(org.nd4j.nativeblas.OpaqueContext ptr,int index,@ByVal org.nd4j.nativeblas.OpaqueNDArray arr);
+public native void setGraphContextOutputArraysArr(org.nd4j.nativeblas.OpaqueContext ptr, int numArrays, @ByVal org.nd4j.nativeblas.OpaqueNDArrayArr arr);
+public native void setGraphContextInputArraysArr(org.nd4j.nativeblas.OpaqueContext ptr, int numArrays, @ByVal org.nd4j.nativeblas.OpaqueNDArrayArr arr);
 public native void setGraphContextTArguments(org.nd4j.nativeblas.OpaqueContext ptr, DoublePointer arguments, int numberOfArguments);
 public native void setGraphContextTArguments(org.nd4j.nativeblas.OpaqueContext ptr, DoubleBuffer arguments, int numberOfArguments);
 public native void setGraphContextTArguments(org.nd4j.nativeblas.OpaqueContext ptr, double[] arguments, int numberOfArguments);
@@ -3023,29 +3548,29 @@ public native void setGraphContextBArguments(org.nd4j.nativeblas.OpaqueContext p
 public native void setGraphContextDArguments(org.nd4j.nativeblas.OpaqueContext ptr, IntPointer arguments, int numberOfArguments);
 public native void setGraphContextDArguments(org.nd4j.nativeblas.OpaqueContext ptr, IntBuffer arguments, int numberOfArguments);
 public native void setGraphContextDArguments(org.nd4j.nativeblas.OpaqueContext ptr, int[] arguments, int numberOfArguments);
-public native void setGraphContextSArgument(org.nd4j.nativeblas.OpaqueContext ptr, @Cast("const char*") BytePointer argument, int index);
-public native void setGraphContextSArgument(org.nd4j.nativeblas.OpaqueContext ptr, String argument, int index);
+public native void setGraphContextSArgument(org.nd4j.nativeblas.OpaqueContext ptr, @Cast("char*") String argument, int index);
+public native void setGraphContextSArgument(org.nd4j.nativeblas.OpaqueContext ptr, @Cast("char*") BytePointer argument, int index);
 public native void deleteGraphContext(org.nd4j.nativeblas.OpaqueContext ptr);
-public native @Cast("sd::LongType") long getRandomGeneratorRootState(@Cast("OpaqueRandomGenerator*") org.nd4j.nativeblas.OpaqueRandomGenerator ptr);
-public native @Cast("sd::LongType") long getRandomGeneratorNodeState(@Cast("OpaqueRandomGenerator*") org.nd4j.nativeblas.OpaqueRandomGenerator ptr);
-public native void setRandomGeneratorStates(@Cast("OpaqueRandomGenerator*") org.nd4j.nativeblas.OpaqueRandomGenerator ptr, @Cast("sd::LongType") long rootSeed, @Cast("sd::LongType") long nodeSeed);
-public native float getRandomGeneratorRelativeFloat(@Cast("OpaqueRandomGenerator*") org.nd4j.nativeblas.OpaqueRandomGenerator ptr, @Cast("sd::LongType") long index);
-public native double getRandomGeneratorRelativeDouble(@Cast("OpaqueRandomGenerator*") org.nd4j.nativeblas.OpaqueRandomGenerator ptr, @Cast("sd::LongType") long index);
-public native int getRandomGeneratorRelativeInt(@Cast("OpaqueRandomGenerator*") org.nd4j.nativeblas.OpaqueRandomGenerator ptr, @Cast("sd::LongType") long index);
-public native @Cast("sd::LongType") long getRandomGeneratorRelativeLong(@Cast("OpaqueRandomGenerator*") org.nd4j.nativeblas.OpaqueRandomGenerator ptr, @Cast("sd::LongType") long index);
-public native int getRandomGeneratorNextInt(@Cast("OpaqueRandomGenerator*") org.nd4j.nativeblas.OpaqueRandomGenerator ptr);
-public native @Cast("sd::LongType") long getRandomGeneratorNextLong(@Cast("OpaqueRandomGenerator*") org.nd4j.nativeblas.OpaqueRandomGenerator ptr);
-public native float getRandomGeneratorNextFloat(@Cast("OpaqueRandomGenerator*") org.nd4j.nativeblas.OpaqueRandomGenerator ptr);
-public native double getRandomGeneratorNextDouble(@Cast("OpaqueRandomGenerator*") org.nd4j.nativeblas.OpaqueRandomGenerator ptr);
-public native void deleteRandomGenerator(@Cast("OpaqueRandomGenerator*") org.nd4j.nativeblas.OpaqueRandomGenerator ptr);
+public native @Cast("sd::LongType") long getRandomGeneratorRootState(org.nd4j.nativeblas.OpaqueRandomGenerator ptr);
+public native @Cast("sd::LongType") long getRandomGeneratorNodeState(org.nd4j.nativeblas.OpaqueRandomGenerator ptr);
+public native void setRandomGeneratorStates(org.nd4j.nativeblas.OpaqueRandomGenerator ptr, @Cast("sd::LongType") long rootSeed, @Cast("sd::LongType") long nodeSeed);
+public native float getRandomGeneratorRelativeFloat(org.nd4j.nativeblas.OpaqueRandomGenerator ptr, @Cast("sd::LongType") long index);
+public native double getRandomGeneratorRelativeDouble(org.nd4j.nativeblas.OpaqueRandomGenerator ptr, @Cast("sd::LongType") long index);
+public native int getRandomGeneratorRelativeInt(org.nd4j.nativeblas.OpaqueRandomGenerator ptr, @Cast("sd::LongType") long index);
+public native @Cast("sd::LongType") long getRandomGeneratorRelativeLong(org.nd4j.nativeblas.OpaqueRandomGenerator ptr, @Cast("sd::LongType") long index);
+public native int getRandomGeneratorNextInt(org.nd4j.nativeblas.OpaqueRandomGenerator ptr);
+public native @Cast("sd::LongType") long getRandomGeneratorNextLong(org.nd4j.nativeblas.OpaqueRandomGenerator ptr);
+public native float getRandomGeneratorNextFloat(org.nd4j.nativeblas.OpaqueRandomGenerator ptr);
+public native double getRandomGeneratorNextDouble(org.nd4j.nativeblas.OpaqueRandomGenerator ptr);
+public native void deleteRandomGenerator(org.nd4j.nativeblas.OpaqueRandomGenerator ptr);
 public native @Cast("sd::LongType") long getCachedMemory(int deviceId);
-public native @Cast("sd::Pointer") Pointer lcScalarPointer(@Cast("OpaqueLaunchContext") org.nd4j.nativeblas.OpaqueLaunchContext lc);
-public native @Cast("sd::Pointer") Pointer lcReductionPointer(@Cast("OpaqueLaunchContext") org.nd4j.nativeblas.OpaqueLaunchContext lc);
-public native @Cast("sd::Pointer") Pointer lcAllocationPointer(@Cast("OpaqueLaunchContext") org.nd4j.nativeblas.OpaqueLaunchContext lc);
-public native @Cast("sd::Pointer") Pointer lcExecutionStream(@Cast("OpaqueLaunchContext") org.nd4j.nativeblas.OpaqueLaunchContext lc);
-public native @Cast("sd::Pointer") Pointer lcCopyStream(@Cast("OpaqueLaunchContext") org.nd4j.nativeblas.OpaqueLaunchContext lc);
-public native @Cast("sd::Pointer") Pointer lcBlasHandle(@Cast("OpaqueLaunchContext") org.nd4j.nativeblas.OpaqueLaunchContext lc);
-public native @Cast("sd::Pointer") Pointer lcSolverHandle(@Cast("OpaqueLaunchContext") org.nd4j.nativeblas.OpaqueLaunchContext lc);
+public native @Cast("sd::Pointer") Pointer lcScalarPointer(@ByVal org.nd4j.nativeblas.OpaqueLaunchContext lc);
+public native @Cast("sd::Pointer") Pointer lcReductionPointer(@ByVal org.nd4j.nativeblas.OpaqueLaunchContext lc);
+public native @Cast("sd::Pointer") Pointer lcAllocationPointer(@ByVal org.nd4j.nativeblas.OpaqueLaunchContext lc);
+public native @Cast("sd::Pointer") Pointer lcExecutionStream(@ByVal org.nd4j.nativeblas.OpaqueLaunchContext lc);
+public native @Cast("sd::Pointer") Pointer lcCopyStream(@ByVal org.nd4j.nativeblas.OpaqueLaunchContext lc);
+public native @Cast("sd::Pointer") Pointer lcBlasHandle(@ByVal org.nd4j.nativeblas.OpaqueLaunchContext lc);
+public native @Cast("sd::Pointer") Pointer lcSolverHandle(@ByVal org.nd4j.nativeblas.OpaqueLaunchContext lc);
 public native void ctxShapeFunctionOverride(org.nd4j.nativeblas.OpaqueContext ptr, @Cast("bool") boolean reallyOverride);
 public native void ctxPurge(org.nd4j.nativeblas.OpaqueContext ptr);
 public native void ctxPurgeNoSync(org.nd4j.nativeblas.OpaqueContext ptr);
@@ -3055,19 +3580,19 @@ public native @Cast("bool") boolean isMinimalRequirementsMet();
 public native @Cast("bool") boolean isOptimalRequirementsMet();
 public native void ctxAllowHelpers(org.nd4j.nativeblas.OpaqueContext ptr, @Cast("bool") boolean reallyAllow);
 public native void ctxSetExecutionMode(org.nd4j.nativeblas.OpaqueContext ptr, int execMode);
-public native @Cast("sd::Pointer") Pointer dbPrimaryBuffer(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
-public native @Cast("sd::Pointer") Pointer dbSpecialBuffer(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
-public native void deleteDataBuffer(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
-public native void dbSetPrimaryBuffer(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer, @Cast("sd::Pointer") Pointer primaryBuffer, @Cast("sd::LongType") long numBytes);
-public native void dbSetSpecialBuffer(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer, @Cast("sd::Pointer") Pointer specialBuffer, @Cast("sd::LongType") long numBytes);
-public native void dbAllocatePrimaryBuffer(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
-public native void dbAllocateSpecialBuffer(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
-public native void dbExpandBuffer(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer, @Cast("sd::LongType") long elements);
-public native int dbUseCount(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
-public native void dbSyncToSpecial(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
-public native void dbSyncToPrimary(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
-public native void dbForceSyncToPrimary(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
-public native void dbForceSyncToSpecial(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
+public native @Cast("sd::Pointer") Pointer dbPrimaryBuffer(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
+public native @Cast("sd::Pointer") Pointer dbSpecialBuffer(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
+public native void deleteDataBuffer(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
+public native void dbSetPrimaryBuffer(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer, @Cast("sd::Pointer") Pointer primaryBuffer, @Cast("sd::LongType") long numBytes);
+public native void dbSetSpecialBuffer(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer, @Cast("sd::Pointer") Pointer specialBuffer, @Cast("sd::LongType") long numBytes);
+public native void dbAllocatePrimaryBuffer(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
+public native void dbAllocateSpecialBuffer(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
+public native void dbExpandBuffer(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer, @Cast("sd::LongType") long elements);
+public native int dbUseCount(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
+public native void dbSyncToSpecial(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
+public native void dbSyncToPrimary(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
+public native void dbForceSyncToPrimary(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
+public native void dbForceSyncToSpecial(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
 
 /**
  * Batched asynchronous synchronization of multiple data buffers from host to device.
@@ -3079,9 +3604,9 @@ public native void dbForceSyncToSpecial(@Cast("OpaqueDataBuffer*") org.nd4j.nati
  * @param streamCount Number of CUDA streams to use for parallel transfers (typically 2-8)
  */
 public native void batchSyncToSpecialAsync(@Cast("OpaqueDataBuffer**") PointerPointer buffers, int bufferCount, int streamCount);
-public native void batchSyncToSpecialAsync(@Cast("OpaqueDataBuffer**") @ByPtrPtr org.nd4j.nativeblas.OpaqueDataBuffer buffers, int bufferCount, int streamCount);
+public native void batchSyncToSpecialAsync(@ByPtrPtr org.nd4j.nativeblas.OpaqueDataBuffer buffers, int bufferCount, int streamCount);
 
-public native void dbMigrate(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
+public native void dbMigrate(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
 
 /**
  * Async cross-device buffer copy: copies srcBuffer's device data into dstBuffer's device memory
@@ -3101,25 +3626,183 @@ public native void dbMigrate(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.Opaq
  * @param dstStream  Stream on which to issue the copy (typically DSP execution stream).
  *                   If null, uses the default stream for dstBuffer's device.
  */
-public native void dbAsyncCrossDeviceCopy(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer dstBuffer, @Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer srcBuffer, Pointer dstStream);
+public native void dbAsyncCrossDeviceCopy(org.nd4j.nativeblas.OpaqueDataBuffer dstBuffer, org.nd4j.nativeblas.OpaqueDataBuffer srcBuffer, Pointer dstStream);
 
-public native void dbTickHostRead(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
-public native void dbTickHostWrite(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
-public native void dbTickDeviceRead(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
-public native void dbTickDeviceWrite(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
-public native void dbExpand(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer, @Cast("sd::LongType") long elements);
-public native void dbClose(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
-public native void dbFreeBuffersOnly(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
-public native void dbFreeBuffersOnStream(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer, Pointer stream);
-public native @Cast("bool") boolean dbIsOwner(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
+/**
+ * Test hook: records one DataBuffer transfer under CUDA stream capture, then replays it.
+ *
+ * Captures {@code operation} onto a new stream of {@code captureDevice} (for operation 7, that device's per-thread stream)
+ * with the calling thread's capture state set
+ * the way the DSP capture paths set it: a pinned capture host workspace and, for operations 4 and 5 only, a
+ * device workspace the hook owns, so every other special the operation writes must already be allocated.
+ * Instantiates the graph and launches it {@code launches} times. Before each launch after the first, {@code refillBuffer}
+ * (when non-null) is copied eagerly into the source for operations 0, 1, 6 and 7, otherwise into the destination.
+ * Before every launch both buffers' host copies are overwritten with 0x5A bytes, so a replay that re-reads
+ * host memory instead of its capture-time snapshot writes garbage. Replays re-read a device-actual source;
+ * host data is recorded as a snapshot taken at capture. Afterwards the destination's special holds the
+ * result, and the source's host copy holds the overwrite pattern.
+ *
+ * Operations: 0 = DataBuffer::memcpy(dst, src), 1 = dst.copyBufferFrom(src), 2 = dst.setToZeroBuffers(),
+ * 3 = dst.syncToSpecial(), 4 = a DataBuffer built from src.primary() by the host-data constructor (its special
+ * comes from the device workspace; copyBufferFromHost uploads src's length, which must not exceed dst's), then
+ * DataBuffer::memcpy(dst, it), 5 = dst.expand(src's length) into the device workspace; src only supplies that
+ * length, which must exceed dst's. After an expansion the hook moves dst out of the workspace with one more,
+ * eager, expansion, so dst ends one element longer. 6 = memcpyAsync(dst.special(), src.special()) of src's
+ * length, which must not exceed dst's, as a device-to-device copy onto the capture stream, 7 = operation 6
+ * captured on cudaStreamPerThread, so memcpyAsync receives the per-thread handle. src is unused for 2 and 3.
+ *
+ * Restores the calling thread's device. Throws, naming the failing step; a failure after an expansion was
+ * captured leaves dst pointing into the freed workspace, so it may only be released. CUDA only: other
+ * backends throw.
+ */
+public native void dbCaptureAndReplay(org.nd4j.nativeblas.OpaqueDataBuffer dstBuffer, org.nd4j.nativeblas.OpaqueDataBuffer srcBuffer, org.nd4j.nativeblas.OpaqueDataBuffer refillBuffer, int captureDevice, int operation, int launches);
+
+public native void dbTickHostRead(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
+public native void dbTickHostWrite(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
+public native void dbTickDeviceRead(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
+public native void dbTickDeviceWrite(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
+public native void dbExpand(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer, @Cast("sd::LongType") long elements);
+public native void dbClose(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
+public native void dbFreeBuffersOnly(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
+public native void dbFreeBuffersOnStream(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer, Pointer stream);
+public native @Cast("bool") boolean dbIsOwner(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
 public native void dbCloseGetDiagnostics(@Cast("sd::LongType*") LongPointer outStats);
+public native void dbCloseGetDiagnostics(@Cast("sd::LongType*") LongBuffer outStats);
+public native void dbCloseGetDiagnostics(@Cast("sd::LongType*") long[] outStats);
 public native void dbCloseResetDiagnostics();
-public native int dbDeviceId(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
-public native void dbSetDeviceId(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer, int deviceId);
-public native int dbLocality(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
-public native @Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer dbCreateView(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer, @Cast("sd::LongType") long length);
-public native @Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer dbAllocateDataBuffer(@Cast("sd::LongType") long elements, int dataType, @Cast("bool") boolean allocateBoth);
-public native @Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer dbCreateExternalDataBuffer(@Cast("sd::LongType") long elements, int dataType, @Cast("sd::Pointer") Pointer primary, @Cast("sd::Pointer") Pointer special);
+/**
+ * Backend-neutral host-read counter (sd::DataBuffer::recordHostRead): every device-to-host
+ * refresh of a DataBuffer's host copy, its byte total, and the reads of at least the
+ * configured element count ("wide" reads; <= 0 switches wide counting off). The CPU backend
+ * has no device copy and never records a read.
+ */
+public native @Cast("sd::LongType") long dbHostReadCount();
+public native @Cast("sd::LongType") long dbHostReadBytes();
+public native @Cast("sd::LongType") long dbHostWideReadCount();
+public native void dbSetHostWideReadThreshold(@Cast("sd::LongType") long elements);
+public native void dbResetHostReadStats();
+public native int dbDeviceId(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
+public native void dbSetDeviceId(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer, int deviceId);
+public native int dbLocality(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
+public native org.nd4j.nativeblas.OpaqueDataBuffer dbCreateView(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer, @Cast("sd::LongType") long length);
+public native org.nd4j.nativeblas.OpaqueDataBuffer dbAllocateDataBuffer(@Cast("sd::LongType") long elements, int dataType, @Cast("bool") boolean allocateBoth);
+public native org.nd4j.nativeblas.OpaqueDataBuffer dbCreateExternalDataBuffer(@Cast("sd::LongType") long elements, int dataType, @Cast("sd::Pointer") Pointer primary, @Cast("sd::Pointer") Pointer special);
+
+/**
+ * DataBuffer::copyBufferFrom: copies {@code bytes} (0 = as many as both buffers hold after their offsets) from the
+ * source, starting {@code sourceOffset} elements in, into the target, starting {@code targetOffset} elements in. A closed
+ * source copies nothing; a closed target throws.
+ */
+public native void dbCopyBufferFrom(org.nd4j.nativeblas.OpaqueDataBuffer target, org.nd4j.nativeblas.OpaqueDataBuffer source, @Cast("sd::LongType") long bytes,
+                                    @Cast("sd::LongType") long targetOffset, @Cast("sd::LongType") long sourceOffset);
+
+/**
+ * Test hooks for the DataTransferManager, on every backend (CUDA, CPU, Vulkan); where the backends differ is
+ * noted below.
+ *
+ * Each hook runs one manager call on the calling thread inside {@code scope}: 0 = none, 1 = a thread-local CUDA
+ * stream capture on cudaStreamPerThread that is ended and discarded after the call (the hook throws if the
+ * capture cannot begin or end cleanly; CPU and Vulkan have no stream capture and throw), 2 = a DSP replay
+ * scope. dtmTransfer, dtmCopyArray and dtmControl return the call's error message ("" when it succeeded) and
+ * write their results into {@code result}, which must hold 16 doubles or be null. Exceptions the manager throws
+ * propagate.
+ *
+ * dtmTransfer operations: 0 = transfer, 1 = transfer with async=true, 2 = p2pTransfer, 3 = p2pTransfer with
+ * async=true, 4 = submitAsync with a callback that records its calls, 5 = an AsyncTransfer that is then waited
+ * on, 6 = a raw copy that bypasses the manager and throws on failure: CUDA runs cudaMemcpyAsync
+ * (cudaMemcpyDefault) on a new non-blocking stream of {@code srcDevice} (the current device when negative), Vulkan the
+ * memory pool's synchronous copy for whichever pointers are pool device memory, pinned host memory counting as
+ * host memory ({@code srcDevice} is not used), CPU memmove.
+ * result: [0] success, [1] transfer id, [2] durationMs, [3] bandwidthGBps, [4] callback calls, [5] the id the
+ * callback received, [6] the status the callback received, [7] isComplete (after submitAsync returns; before
+ * the AsyncTransfer is waited on).
+ */
+public native @Cast("char*") String dtmTransfer(@Cast("sd::Pointer") Pointer src, @Cast("sd::Pointer") Pointer dst, @Cast("sd::LongType") long bytes, int srcDevice, int dstDevice,
+                                      int operation, int scope, DoublePointer result);
+public native @Cast("char*") BytePointer dtmTransfer(@Cast("sd::Pointer") Pointer src, @Cast("sd::Pointer") Pointer dst, @Cast("sd::LongType") long bytes, int srcDevice, int dstDevice,
+                                      int operation, int scope, DoubleBuffer result);
+public native @Cast("char*") String dtmTransfer(@Cast("sd::Pointer") Pointer src, @Cast("sd::Pointer") Pointer dst, @Cast("sd::LongType") long bytes, int srcDevice, int dstDevice,
+                                      int operation, int scope, double[] result);
+/**
+ * dtmCopyArray operations: 0 = copyToDevice(src, dst, dstDevice), 1 = copyToHost(src, dst),
+ * 2 = copyFromHost(src, dst, dstDevice), 3 = p2pCopy(src, dst, srcDevice, dstDevice); all with {@code async}.
+ * result: [0] success, [1] transfer id, [2] durationMs, [3] bandwidthGBps.
+ */
+public native @Cast("char*") String dtmCopyArray(@ByVal org.nd4j.nativeblas.OpaqueNDArray src, @ByVal org.nd4j.nativeblas.OpaqueNDArray dst, int srcDevice, int dstDevice, int operation,
+                                       @Cast("bool") boolean async, int scope, DoublePointer result);
+public native @Cast("char*") BytePointer dtmCopyArray(@ByVal org.nd4j.nativeblas.OpaqueNDArray src, @ByVal org.nd4j.nativeblas.OpaqueNDArray dst, int srcDevice, int dstDevice, int operation,
+                                       @Cast("bool") boolean async, int scope, DoubleBuffer result);
+public native @Cast("char*") String dtmCopyArray(@ByVal org.nd4j.nativeblas.OpaqueNDArray src, @ByVal org.nd4j.nativeblas.OpaqueNDArray dst, int srcDevice, int dstDevice, int operation,
+                                       @Cast("bool") boolean async, int scope, double[] result);
+/**
+ * dtmControl operations ({@code id} is {@code idOrBytes}; [n] are result slots):
+ *   0 waitFor(id): [0] success, [1] transfer id, [2] durationMs, [3] bandwidthGBps, returns its error message
+ *   1 isComplete(id): [0]          2 cancel(id): [0]          3 getPendingCount(): [0]
+ *   4 waitAll()                    5 synchronizeDevice(device)                      6 synchronizeAll()
+ *   7 getStats(): [0] total, [1] successful, [2] failed transfers, [3] bytes, [4] totalTimeMs,
+ *     [5] average and [6] peak GB/s, [7..10] transfers and [11..14] bytes by direction
+ *     (host-to-device, device-to-host, device-to-device, host-to-host)
+ *   8 resetStats()                 9 setBandwidthTracking(idOrBytes != 0)
+ *  10 initialize with a default ModelParallelConfig: [0] result, [1] its enableP2P, [2] its asyncCommunication
+ *  11 isInitialized(): [0]         12 the manager's address: [0]
+ *  13 isP2PAvailable(device, otherDevice): [0]
+ *  14 enableP2P(device, otherDevice): [0], [1] the runtime error it left (CUDA: cudaGetLastError, cleared
+ *     before the call; CPU and Vulkan keep no sticky error and report 0)
+ *  15 estimateTransferTime(idOrBytes, device, otherDevice): [0]
+ *  16 benchmarkBandwidth(device, otherDevice, idOrBytes, 0 = its default size): [0]
+ *  17 the runtime's view of the address idOrBytes: [0] memory type as a cudaMemoryType value (0 = unknown to
+ *     the runtime, 1 = host, 2 = device, 3 = managed), [1] its device. CUDA: cudaPointerGetAttributes. Vulkan:
+ *     the memory pool's record (pinned host memory 1, every other pool allocation 2, unknown pointers 0 with
+ *     device -1). CPU: always 0 and -1.
+ *  18 wait for all work on {@code device} (the current device when negative): CUDA cudaDeviceSynchronize, Vulkan
+ *     VulkanExecutionStream::synchronizeDevice, CPU nothing to wait for
+ *  19 [0] the runtime's current device (CUDA cudaGetDevice, Vulkan VulkanDeviceManager::currentDeviceId, CPU
+ *     AffinityManager::currentDeviceId), [1] AffinityManager::currentDeviceId
+ *  20 DeviceManager::initialize(): [0]
+ *  21 disableP2P(device, otherDevice): [1] the runtime error it left, as for 14
+ *  22 getP2PBandwidth(device, otherDevice): [0], the GB/s the last benchmarkBandwidth of that pair recorded
+ */
+public native @Cast("char*") String dtmControl(int operation, @Cast("sd::LongType") long idOrBytes, int device, int otherDevice, int scope,
+                                     DoublePointer result);
+public native @Cast("char*") BytePointer dtmControl(int operation, @Cast("sd::LongType") long idOrBytes, int device, int otherDevice, int scope,
+                                     DoubleBuffer result);
+public native @Cast("char*") String dtmControl(int operation, @Cast("sd::LongType") long idOrBytes, int device, int otherDevice, int scope,
+                                     double[] result);
+/**
+ * Allocates through the DataTransferManager. Kinds: 0 = pinned host memory, 1 = device memory on {@code deviceId},
+ * 2 = a staging buffer, 3 = a raw allocation on {@code deviceId} that bypasses the manager (CUDA cudaMalloc, Vulkan
+ * VulkanMemoryPool::allocate, CPU malloc; the current device when negative). Raw allocations throw on failure.
+ * dtmRelease frees a pointer of the same kind.
+ */
+public native @Cast("sd::Pointer") Pointer dtmAllocate(int kind, int deviceId, @Cast("sd::LongType") long bytes);
+public native void dtmRelease(int kind, int deviceId, @Cast("sd::Pointer") Pointer pointer);
+
+/**
+ * Test hook for the PipelineScheduler's stage-to-stage hand-off, on every backend (CUDA, CPU, Vulkan). Builds a
+ * real two-stage PipelineScheduler and MicroBatch and hands {@code source} from the producing stage on {@code srcDevice} to
+ * the consuming stage on {@code dstDevice} on the calling thread: gradients == false runs sendActivations then
+ * receiveActivations from stage 0 to stage 1 (forward), gradients == true runs sendGradients then
+ * receiveGradients from stage 1 to stage 0 (backward). Returns what the consuming stage received: {@code source}
+ * itself when both stages are on the same device (the scheduler aliases it; do not delete it separately),
+ * otherwise a new array on {@code dstDevice} holding the source's values that the caller owns and frees with
+ * deleteNDArray. The calling thread's current device is unchanged on return. On failure (a null source, a
+ * device the backend does not have, a failed copy) returns null and sets the error context
+ * (lastErrorCode/lastErrorMessage).
+ */
+public native @ByVal org.nd4j.nativeblas.OpaqueNDArray pipelineSchedulerHandoff(@ByVal org.nd4j.nativeblas.OpaqueNDArray source, int srcDevice, int dstDevice,
+                                                     @Cast("bool") boolean gradients);
+
+/**
+ * Test hook for PipelineScheduler schedule generation, on every backend; nothing executes and no device is touched.
+ * Builds a scheduler with {@code numStages} stages and {@code numMicroBatches} micro-batches, selects {@code schedule} (PipelineSchedule
+ * ordinal: 0 GPIPE, 1 ONE_F_ONE_B, 2 INTERLEAVED_1F1B, 3 ZERO_BUBBLE, 4 ASYNC) and writes the first
+ * min(count, capacity) entries in list order to {@code out}, four ints each: timeStep, stageId, microBatchId, isForward
+ * (1 forward, 0 backward). Returns the entry count. On failure (numStages or numMicroBatches below 1, an unknown
+ * schedule, a negative capacity, a null {@code out} with capacity > 0) returns -1 and sets the error context.
+ */
+public native int pipelineSchedulerSchedule(int numStages, int numMicroBatches, int schedule, IntPointer out, int _capacity);
+public native int pipelineSchedulerSchedule(int numStages, int numMicroBatches, int schedule, IntBuffer out, int _capacity);
+public native int pipelineSchedulerSchedule(int numStages, int numMicroBatches, int schedule, int[] out, int _capacity);
 
 /**
  * Create an externalized data buffer that is ALREADY marked as constant.
@@ -3135,7 +3818,7 @@ public native @Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer db
  * @param special Special (device) pointer
  * @return Buffer that is already marked as constant and will never be deallocated
  */
-public native @Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer dbCreateConstantExternalDataBuffer(@Cast("sd::LongType") long elements, int dataType, @Cast("sd::Pointer") Pointer primary, @Cast("sd::Pointer") Pointer special);
+public native org.nd4j.nativeblas.OpaqueDataBuffer dbCreateConstantExternalDataBuffer(@Cast("sd::LongType") long elements, int dataType, @Cast("sd::Pointer") Pointer primary, @Cast("sd::Pointer") Pointer special);
 
 /**
  * Set the constant flag on an OpaqueDataBuffer.
@@ -3148,12 +3831,12 @@ public native @Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer db
  *         (already closed or freed). If false is returned, the buffer may have
  *         been deallocated by GC and should not be used.
  */
-public native @Cast("bool") boolean dbSetConstant(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer, @Cast("bool") boolean isConstant);
+public native @Cast("bool") boolean dbSetConstant(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer, @Cast("bool") boolean isConstant);
 
 /**
  * Check if a buffer is marked as constant.
  */
-public native @Cast("bool") boolean dbIsConstant(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
+public native @Cast("bool") boolean dbIsConstant(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
 
 // =====================================================
 // DSP Lifecycle Gates — query DSP (DynamicShapePlan) state from Java
@@ -3168,13 +3851,13 @@ public native @Cast("bool") boolean dbIsConstant(@Cast("OpaqueDataBuffer*") org.
  * or slot contexts; the buffer must not be closed, reallocated, or content-
  * overwritten outside DSP's own reconciliation path.
  */
-public native @Cast("bool") boolean dbIsFrozenPlanRegistered(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
+public native @Cast("bool") boolean dbIsFrozenPlanRegistered(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
 
 /**
  * True if {@code dataBuffer} is DSP-protected (frozen plan ref OR constant flag).
  * This is the single gate the slot-by-slot close() and resync paths consult.
  */
-public native @Cast("bool") boolean dbDspProtects(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
+public native @Cast("bool") boolean dbDspProtects(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
 
 /**
  * True iff the current thread is inside a DSP graph capture session. Returns
@@ -3200,13 +3883,13 @@ public native @Cast("bool") boolean dspIsOwned();
  * {@code syncToSpecial} on this buffer before executing an op. True when DSP
  * owns the thread AND the buffer is DSP-protected.
  */
-public native @Cast("bool") boolean dspShouldSkipResync(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
+public native @Cast("bool") boolean dspShouldSkipResync(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
 
 /**
  * Returns true iff a slot-by-slot close() on this buffer must be deferred
  * to avoid freeing memory DSP still references.
  */
-public native @Cast("bool") boolean dspShouldDeferClose(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
+public native @Cast("bool") boolean dspShouldDeferClose(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
 
 /**
  * Process-wide DspExecutionMode (see graph/DspLifecycleContext.h).
@@ -3300,31 +3983,33 @@ public native void transferMetricsReset();
 public native void transferMetricsPrintSummary();
 
 public native void setShapeBuffer(@Cast("sd::LongType*") LongPointer inputShapeData,@Cast("sd::DataType") int dt,@Cast("sd::LongType*") LongPointer bufferToSet,char order,int elementWiseStride,@Cast("bool") boolean isEmpty,@Cast("bool") boolean isView);
-public native @Cast("OpaqueConstantShapeBuffer") org.nd4j.nativeblas.OpaqueConstantShapeBuffer cacheAndStoreShapeBuffer(@Cast("sd::LongType*") long[] shapeInfo);
-public native @Cast("OpaqueConstantShapeBuffer") org.nd4j.nativeblas.OpaqueConstantShapeBuffer shapeBuffer(int rank, @Cast("sd::LongType*") LongPointer shape, @Cast("sd::LongType*") LongPointer strides,
-                                                    @Cast("sd::DataType") int dtype, @Cast("char") byte order, @Cast("sd::LongType") long ews, @Cast("bool") boolean empty);
-public native @Cast("OpaqueConstantShapeBuffer") org.nd4j.nativeblas.OpaqueConstantShapeBuffer shapeBufferEx(int rank, @Cast("sd::LongType*") LongPointer shape, @Cast("sd::LongType*") LongPointer strides,
+public native void setShapeBuffer(@Cast("sd::LongType*") LongBuffer inputShapeData,@Cast("sd::DataType") int dt,@Cast("sd::LongType*") LongBuffer bufferToSet,char order,int elementWiseStride,@Cast("bool") boolean isEmpty,@Cast("bool") boolean isView);
+public native void setShapeBuffer(@Cast("sd::LongType*") long[] inputShapeData,@Cast("sd::DataType") int dt,@Cast("sd::LongType*") long[] bufferToSet,char order,int elementWiseStride,@Cast("bool") boolean isEmpty,@Cast("bool") boolean isView);
+public native @ByVal org.nd4j.nativeblas.OpaqueConstantShapeBuffer cacheAndStoreShapeBuffer(@Cast("sd::LongType*") LongPointer shapeInfo);
+public native @ByVal org.nd4j.nativeblas.OpaqueConstantShapeBuffer cacheAndStoreShapeBuffer(@Cast("sd::LongType*") LongBuffer shapeInfo);
+public native @ByVal org.nd4j.nativeblas.OpaqueConstantShapeBuffer cacheAndStoreShapeBuffer(@Cast("sd::LongType*") long[] shapeInfo);
+public native @ByVal org.nd4j.nativeblas.OpaqueConstantShapeBuffer shapeBuffer(int rank, @Cast("sd::LongType*") LongPointer shape, @Cast("sd::LongType*") LongPointer strides,
+                                                    @Cast("sd::DataType") int dtype, char order, @Cast("sd::LongType") long ews, @Cast("bool") boolean empty);
+public native @ByVal org.nd4j.nativeblas.OpaqueConstantShapeBuffer shapeBuffer(int rank, @Cast("sd::LongType*") LongBuffer shape, @Cast("sd::LongType*") LongBuffer strides,
+                                                    @Cast("sd::DataType") int dtype, char order, @Cast("sd::LongType") long ews, @Cast("bool") boolean empty);
+public native @ByVal org.nd4j.nativeblas.OpaqueConstantShapeBuffer shapeBuffer(int rank, @Cast("sd::LongType*") long[] shape, @Cast("sd::LongType*") long[] strides,
+                                                    @Cast("sd::DataType") int dtype, char order, @Cast("sd::LongType") long ews, @Cast("bool") boolean empty);
+public native @ByVal org.nd4j.nativeblas.OpaqueConstantShapeBuffer shapeBufferEx(int rank, @Cast("sd::LongType*") LongPointer shape, @Cast("sd::LongType*") LongPointer strides,
+                                                      @Cast("sd::DataType") int dtype, char order, @Cast("sd::LongType") long ews,
+                                                      @Cast("sd::LongType") long extras);
+public native @ByVal org.nd4j.nativeblas.OpaqueConstantShapeBuffer shapeBufferEx(int rank, @Cast("sd::LongType*") LongBuffer shape, @Cast("sd::LongType*") LongBuffer strides,
+                                                      @Cast("sd::DataType") int dtype, char order, @Cast("sd::LongType") long ews,
+                                                      @Cast("sd::LongType") long extras);
+public native @ByVal org.nd4j.nativeblas.OpaqueConstantShapeBuffer shapeBufferEx(int rank, @Cast("sd::LongType*") long[] shape, @Cast("sd::LongType*") long[] strides,
                                                       @Cast("sd::DataType") int dtype, char order, @Cast("sd::LongType") long ews,
                                                       @Cast("sd::LongType") long extras);
 
-public native @Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer allocateDataBuffer(@Cast("sd::LongType") long elements, int dataType, @Cast("bool") boolean allocateBoth);
+public native org.nd4j.nativeblas.OpaqueDataBuffer allocateDataBuffer(@Cast("sd::LongType") long elements, int dataType, @Cast("bool") boolean allocateBoth);
 
 
-public native @Cast("OpaqueLaunchContext") org.nd4j.nativeblas.OpaqueLaunchContext defaultLaunchContext();
-
-public native @Cast("sd::Pointer") Pointer lcScalarPointer(@Cast("OpaqueLaunchContext*") PointerPointer lc);
-
-public native @Cast("sd::Pointer") Pointer lcReductionPointer(@Cast("OpaqueLaunchContext*") PointerPointer lc);
-
-public native @Cast("sd::Pointer") Pointer lcAllocationPointer(@Cast("OpaqueLaunchContext*") PointerPointer lc);
-
-public native @Cast("sd::Pointer") Pointer lcExecutionStream(@Cast("OpaqueLaunchContext*") PointerPointer lc);
-
-public native @Cast("sd::Pointer") Pointer lcCopyStream(@Cast("OpaqueLaunchContext*") PointerPointer lc);
-
-public native @Cast("sd::Pointer") Pointer lcBlasHandle(@Cast("OpaqueLaunchContext*") PointerPointer lc);
+public native @ByVal org.nd4j.nativeblas.OpaqueLaunchContext defaultLaunchContext();
 public native long numpyHeaderLengthWordSize(@Cast("sd::Pointer") Pointer shapeBuffer,long wordSize);
-public native long numpyHeaderLength(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer opaqueDataBuffer,@Cast("sd::Pointer") Pointer shapeBuffer);
+public native long numpyHeaderLength(org.nd4j.nativeblas.OpaqueDataBuffer opaqueDataBuffer,@Cast("sd::Pointer") Pointer shapeBuffer);
 public native @Cast("sd::Pointer") Pointer shapeBufferForNumpyHeader(@Cast("sd::Pointer") Pointer npyArray);
 public native @Cast("sd::Pointer") Pointer numpyHeaderForNd4j(@Cast("sd::Pointer") Pointer data, @Cast("sd::Pointer") Pointer shapeBuffer, @Cast("sd::LongType") long wordSize,
                                               @Cast("sd::LongType*") LongPointer headerSize);
@@ -3343,8 +4028,6 @@ public native Pointer mapFromNpzFile(@StdString String path);
 public native int getNumNpyArraysInMap(Pointer map);
 public native @Cast("char*") String getNpyArrayNameFromMap(Pointer map, int index, @Cast("char*") BytePointer nameBuffer);
 public native @Cast("char*") BytePointer getNpyArrayNameFromMap(Pointer map, int index, @Cast("char*") String nameBuffer);
-public native String getNpyArrayNameFromMap(Pointer map, int index, @Cast("char*") ByteBuffer nameBuffer);
-public native @Cast("char*") String getNpyArrayNameFromMap(Pointer map, int index, @Cast("char*") byte[] nameBuffer);
 public native Pointer getNpyArrayFromMap(Pointer map, int index);
 public native int dataTypeFromNpyHeader(Pointer header);
 public native Pointer getNpyArrayData(Pointer npArray);
@@ -3360,12 +4043,12 @@ public native void releaseNumpy(@Cast("sd::Pointer") Pointer npyArray);
 public native @Cast("sd::Pointer") Pointer shapeBufferForNumpy(@Cast("sd::Pointer") Pointer npyArray);
 
 public native @Cast("OpaqueDataBuffer**") @StdVector PointerPointer intermediateResults(org.nd4j.nativeblas.OpaqueContext contextPointer);
-public native @Cast("const sd::LongType**") @StdVector PointerPointer intermediateResultsShapeInfo(org.nd4j.nativeblas.OpaqueContext contextPointer);
-public native void setIntermediateResult(org.nd4j.nativeblas.OpaqueContext contextPointer, int index, @Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer buffer,
-                                         @Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer shapeInfo, @Cast("sd::LongType") long dataOffset);
-public native void pushIntermediateResult(org.nd4j.nativeblas.OpaqueContext contextPointer, @Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer buffer,
-                                          @Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer shapeInfo, @Cast("sd::LongType") long offset);
-public native @Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer intermediateResultDataAt(int index, org.nd4j.nativeblas.OpaqueContext contextPointer);
+public native @ByVal @Cast("std::vector<const sd::LongType*>*") PointerPointer intermediateResultsShapeInfo(org.nd4j.nativeblas.OpaqueContext contextPointer);
+public native void setIntermediateResult(org.nd4j.nativeblas.OpaqueContext contextPointer, int index, org.nd4j.nativeblas.OpaqueDataBuffer buffer,
+                                         org.nd4j.nativeblas.OpaqueDataBuffer shapeInfo, @Cast("sd::LongType") long dataOffset);
+public native void pushIntermediateResult(org.nd4j.nativeblas.OpaqueContext contextPointer, org.nd4j.nativeblas.OpaqueDataBuffer buffer,
+                                          org.nd4j.nativeblas.OpaqueDataBuffer shapeInfo, @Cast("sd::LongType") long offset);
+public native org.nd4j.nativeblas.OpaqueDataBuffer intermediateResultDataAt(int index, org.nd4j.nativeblas.OpaqueContext contextPointer);
 public native @Cast("const sd::LongType*") LongPointer intermediateResultShapeInfoAt(int index, org.nd4j.nativeblas.OpaqueContext contextPointer);
 public native @Cast("char*") String lastErrorMessage();
 public native int lastErrorCode();
@@ -3389,8 +4072,8 @@ public native void disableOpContextTracking();
  * @param opName The name of the operation (e.g., "matmul", "add", "conv2d")
  *               Pass nullptr to clear the context.
  */
-public native void setLifecycleOpContext(@Cast("const char*") BytePointer opName);
-public native void setLifecycleOpContext(String opName);
+public native void setLifecycleOpContext(@Cast("char*") String opName);
+public native void setLifecycleOpContext(@Cast("char*") BytePointer opName);
 
 /**
  * Clear the current operation context for allocation tracking.
@@ -3402,7 +4085,7 @@ public native void clearLifecycleOpContext();
  * Get the current operation context for allocation tracking.
  * @return The current operation name, or empty string if none is set
  */
-public native @Cast("const char*") BytePointer getLifecycleOpContext();
+public native @Cast("char*") String getLifecycleOpContext();
 
 /**
  * Enable operation execution logging for crash detection.
@@ -3460,8 +4143,8 @@ public native void dumpOpExecutionLog();
  *
  * @param message Optional message to include in the dump
  */
-public native void dumpOpExecutionState(@Cast("const char*") BytePointer message);
-public native void dumpOpExecutionState(String message);
+public native void dumpOpExecutionState(@Cast("char*") String message);
+public native void dumpOpExecutionState(@Cast("char*") BytePointer message);
 
 // -----------------------------------------------------------------
 // Allocation Logging API (SD_GCC_FUNCTRACE only)
@@ -3490,8 +4173,8 @@ public native @Cast("char*") String getAllocationLogPath();
  *
  * @param opName The operation name to associate with allocations (e.g., "Sum", "Mean", "Concat")
  */
-public native void setAllocationContext(@Cast("const char*") BytePointer opName);
-public native void setAllocationContext(String opName);
+public native void setAllocationContext(@Cast("char*") String opName);
+public native void setAllocationContext(@Cast("char*") BytePointer opName);
 
 /**
  * Clear the current allocation context for this thread.
@@ -3508,8 +4191,8 @@ public native void clearAllocationContext();
  * @param array The OpaqueNDArray whose allocation record should be updated
  * @param javaStackTrace The full Java stack trace as a string
  */
-public native void updateAllocationJavaStackTrace(@Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray array, @Cast("const char*") BytePointer javaStackTrace);
-public native void updateAllocationJavaStackTrace(@Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray array, String javaStackTrace);
+public native void updateAllocationJavaStackTrace(@ByVal org.nd4j.nativeblas.OpaqueNDArray array, @Cast("char*") String javaStackTrace);
+public native void updateAllocationJavaStackTrace(@ByVal org.nd4j.nativeblas.OpaqueNDArray array, @Cast("char*") BytePointer javaStackTrace);
 
 // ===============================
 // Java-side Lifecycle Recording API
@@ -3524,13 +4207,13 @@ public native void updateAllocationJavaStackTrace(@Cast("OpaqueNDArray") @ByVal 
  * @param dataType Data type of the array
  * @param isView Whether this is a view of another array
  */
-public native void recordJavaNDArrayAllocation(@Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray array, long size, int dataType, @Cast("bool") boolean isView);
+public native void recordJavaNDArrayAllocation(@ByVal org.nd4j.nativeblas.OpaqueNDArray array, long size, int dataType, @Cast("bool") boolean isView);
 
 /**
  * Record an NDArray deallocation from Java side.
  * @param array The OpaqueNDArray being deallocated
  */
-public native void recordJavaNDArrayDeallocation(@Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray array);
+public native void recordJavaNDArrayDeallocation(@ByVal org.nd4j.nativeblas.OpaqueNDArray array);
 
 /**
  * Record a DataBuffer allocation from Java side.
@@ -3539,13 +4222,13 @@ public native void recordJavaNDArrayDeallocation(@Cast("OpaqueNDArray") @ByVal o
  * @param dataType Data type of the buffer
  * @param isWorkspace Whether this buffer is from a workspace
  */
-public native void recordJavaDataBufferAllocation(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer buffer, long size, int dataType, @Cast("bool") boolean isWorkspace);
+public native void recordJavaDataBufferAllocation(org.nd4j.nativeblas.OpaqueDataBuffer buffer, long size, int dataType, @Cast("bool") boolean isWorkspace);
 
 /**
  * Record a DataBuffer deallocation from Java side.
  * @param buffer The OpaqueDataBuffer being deallocated
  */
-public native void recordJavaDataBufferDeallocation(@Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer buffer);
+public native void recordJavaDataBufferDeallocation(org.nd4j.nativeblas.OpaqueDataBuffer buffer);
 
 /**
  * Record an OpContext allocation from Java side.
@@ -3691,8 +4374,8 @@ public native @Cast("char*") String getTADCacheString(int maxDepth, int maxEntri
  * Free a string returned by native code.
  * @param ptr String pointer to free
  */
-public native void freeString(@Cast("const char*") BytePointer ptr);
-public native void freeString(String ptr);
+public native void freeString(@Cast("char*") String ptr);
+public native void freeString(@Cast("char*") BytePointer ptr);
 
 /**
  * Checks operation counter and automatically clears TAD/Shape caches periodically.
@@ -3743,7 +4426,7 @@ public native void initializeLifecycleCrashHandlers();
  *
  * NOTE: Returns empty JSON "{}" when SD_GCC_FUNCTRACE is not defined.
  */
-public native @Cast("const char*") BytePointer getNDArrayLifecycleStats();
+public native @Cast("char*") String getNDArrayLifecycleStats();
 
 /**
  * Returns DataBuffer lifecycle statistics as a JSON string.
@@ -3770,7 +4453,7 @@ public native @Cast("const char*") BytePointer getNDArrayLifecycleStats();
  *
  * NOTE: Returns empty JSON "{}" when SD_GCC_FUNCTRACE is not defined.
  */
-public native @Cast("const char*") BytePointer getDataBufferLifecycleStats();
+public native @Cast("char*") String getDataBufferLifecycleStats();
 
 /**
  * Generates a flamegraph SVG file for NDArray allocations.
@@ -3778,8 +4461,8 @@ public native @Cast("const char*") BytePointer getDataBufferLifecycleStats();
  *
  * NOTE: No-op when SD_GCC_FUNCTRACE is not defined.
  */
-public native void generateNDArrayAllocationFlamegraph(@Cast("const char*") BytePointer outputPath);
-public native void generateNDArrayAllocationFlamegraph(String outputPath);
+public native void generateNDArrayAllocationFlamegraph(@Cast("char*") String outputPath);
+public native void generateNDArrayAllocationFlamegraph(@Cast("char*") BytePointer outputPath);
 
 /**
  * Generates a flamegraph SVG file for NDArray deallocations.
@@ -3787,8 +4470,8 @@ public native void generateNDArrayAllocationFlamegraph(String outputPath);
  *
  * NOTE: No-op when SD_GCC_FUNCTRACE is not defined.
  */
-public native void generateNDArrayDeallocationFlamegraph(@Cast("const char*") BytePointer outputPath);
-public native void generateNDArrayDeallocationFlamegraph(String outputPath);
+public native void generateNDArrayDeallocationFlamegraph(@Cast("char*") String outputPath);
+public native void generateNDArrayDeallocationFlamegraph(@Cast("char*") BytePointer outputPath);
 
 /**
  * Generates a flamegraph SVG file for DataBuffer allocations.
@@ -3797,8 +4480,8 @@ public native void generateNDArrayDeallocationFlamegraph(String outputPath);
  *
  * NOTE: No-op when SD_GCC_FUNCTRACE is not defined.
  */
-public native void generateDataBufferAllocationFlamegraph(@Cast("const char*") BytePointer outputPath, int bufferType);
-public native void generateDataBufferAllocationFlamegraph(String outputPath, int bufferType);
+public native void generateDataBufferAllocationFlamegraph(@Cast("char*") String outputPath, int bufferType);
+public native void generateDataBufferAllocationFlamegraph(@Cast("char*") BytePointer outputPath, int bufferType);
 
 /**
  * Generates a flamegraph SVG file for DataBuffer deallocations.
@@ -3807,8 +4490,8 @@ public native void generateDataBufferAllocationFlamegraph(String outputPath, int
  *
  * NOTE: No-op when SD_GCC_FUNCTRACE is not defined.
  */
-public native void generateDataBufferDeallocationFlamegraph(@Cast("const char*") BytePointer outputPath, int bufferType);
-public native void generateDataBufferDeallocationFlamegraph(String outputPath, int bufferType);
+public native void generateDataBufferDeallocationFlamegraph(@Cast("char*") String outputPath, int bufferType);
+public native void generateDataBufferDeallocationFlamegraph(@Cast("char*") BytePointer outputPath, int bufferType);
 
 /**
  * Generates a detailed leak report showing all currently live allocations.
@@ -3816,8 +4499,8 @@ public native void generateDataBufferDeallocationFlamegraph(String outputPath, i
  *
  * NOTE: No-op when SD_GCC_FUNCTRACE is not defined.
  */
-public native void generateLifecycleLeakReport(@Cast("const char*") BytePointer outputPath);
-public native void generateLifecycleLeakReport(String outputPath);
+public native void generateLifecycleLeakReport(@Cast("char*") String outputPath);
+public native void generateLifecycleLeakReport(@Cast("char*") BytePointer outputPath);
 
 /**
  * Get constant cache statistics for a specific device.
@@ -3878,8 +4561,8 @@ public native void clearTadCache();
  *
  * NOTE: No-op when SD_GCC_FUNCTRACE is not defined.
  */
-public native void generateComprehensiveLeakAnalysis(@Cast("const char*") BytePointer outputDir);
-public native void generateComprehensiveLeakAnalysis(String outputDir);
+public native void generateComprehensiveLeakAnalysis(@Cast("char*") String outputDir);
+public native void generateComprehensiveLeakAnalysis(@Cast("char*") BytePointer outputDir);
 
 /**
  * Generate temporal leak analysis report showing leak velocity over time windows.
@@ -3890,10 +4573,10 @@ public native void generateComprehensiveLeakAnalysis(String outputDir);
  *
  * NOTE: No-op when SD_GCC_FUNCTRACE is not defined.
  */
-public native void generateNDArrayTemporalLeakReport(@Cast("const char*") BytePointer outputPath, int windowCount, double windowDurationSec);
-public native void generateNDArrayTemporalLeakReport(String outputPath, int windowCount, double windowDurationSec);
-public native void generateTADCacheTemporalLeakReport(@Cast("const char*") BytePointer outputPath, int windowCount, double windowDurationSec);
-public native void generateTADCacheTemporalLeakReport(String outputPath, int windowCount, double windowDurationSec);
+public native void generateNDArrayTemporalLeakReport(@Cast("char*") String outputPath, int windowCount, double windowDurationSec);
+public native void generateNDArrayTemporalLeakReport(@Cast("char*") BytePointer outputPath, int windowCount, double windowDurationSec);
+public native void generateTADCacheTemporalLeakReport(@Cast("char*") String outputPath, int windowCount, double windowDurationSec);
+public native void generateTADCacheTemporalLeakReport(@Cast("char*") BytePointer outputPath, int windowCount, double windowDurationSec);
 
 /**
  * Capture a snapshot of current leak state for differential analysis.
@@ -3914,10 +4597,10 @@ public native @Cast("sd::LongType") long captureTADCacheLeakSnapshot();
  *
  * NOTE: No-op when SD_GCC_FUNCTRACE is not defined.
  */
-public native void generateNDArraySnapshotDiff(@Cast("sd::LongType") long snapshot1, @Cast("sd::LongType") long snapshot2, @Cast("const char*") BytePointer outputPath);
-public native void generateNDArraySnapshotDiff(@Cast("sd::LongType") long snapshot1, @Cast("sd::LongType") long snapshot2, String outputPath);
-public native void generateTADCacheSnapshotDiff(@Cast("sd::LongType") long snapshot1, @Cast("sd::LongType") long snapshot2, @Cast("const char*") BytePointer outputPath);
-public native void generateTADCacheSnapshotDiff(@Cast("sd::LongType") long snapshot1, @Cast("sd::LongType") long snapshot2, String outputPath);
+public native void generateNDArraySnapshotDiff(@Cast("sd::LongType") long snapshot1, @Cast("sd::LongType") long snapshot2, @Cast("char*") String outputPath);
+public native void generateNDArraySnapshotDiff(@Cast("sd::LongType") long snapshot1, @Cast("sd::LongType") long snapshot2, @Cast("char*") BytePointer outputPath);
+public native void generateTADCacheSnapshotDiff(@Cast("sd::LongType") long snapshot1, @Cast("sd::LongType") long snapshot2, @Cast("char*") String outputPath);
+public native void generateTADCacheSnapshotDiff(@Cast("sd::LongType") long snapshot1, @Cast("sd::LongType") long snapshot2, @Cast("char*") BytePointer outputPath);
 
 /**
  * Clear all stored snapshots to free memory.
@@ -4031,15 +4714,15 @@ public native void printOpTimingStats(int topN);
  * Print phase breakdown for a specific op.
  * @param opName name of the op to analyze
  */
-public native void printOpTimingBreakdown(@Cast("const char*") BytePointer opName);
-public native void printOpTimingBreakdown(String opName);
+public native void printOpTimingBreakdown(@Cast("char*") String opName);
+public native void printOpTimingBreakdown(@Cast("char*") BytePointer opName);
 
 /**
  * Print timing histogram for a specific op.
  * @param opName name of the op to analyze
  */
-public native void printOpTimingHistogram(@Cast("const char*") BytePointer opName);
-public native void printOpTimingHistogram(String opName);
+public native void printOpTimingHistogram(@Cast("char*") String opName);
+public native void printOpTimingHistogram(@Cast("char*") BytePointer opName);
 
 /**
  * Print per-thread timing statistics.
@@ -4068,16 +4751,16 @@ public native @Cast("sd::LongType") long getOpTimingTotalExecutions();
  * @param filename output file path
  * @return 1 on success, 0 on failure
  */
-public native int exportOpTimingChromeTrace(@Cast("const char*") BytePointer filename);
-public native int exportOpTimingChromeTrace(String filename);
+public native int exportOpTimingChromeTrace(@Cast("char*") String filename);
+public native int exportOpTimingChromeTrace(@Cast("char*") BytePointer filename);
 
 /**
  * Export timing data to CSV format.
  * @param filename output file path
  * @return 1 on success, 0 on failure
  */
-public native int exportOpTimingCSV(@Cast("const char*") BytePointer filename);
-public native int exportOpTimingCSV(String filename);
+public native int exportOpTimingCSV(@Cast("char*") String filename);
+public native int exportOpTimingCSV(@Cast("char*") BytePointer filename);
 
 // ========================
 // Workspace Management API
@@ -4133,41 +4816,164 @@ public native @Cast("sd::LongType") long getWorkspaceAllocatedSize(@Cast("Opaque
 /**
  * Create a multi-backend workspace with device awareness.
  */
-public native @ByVal @Cast("OpaqueMultiBackendWorkspace*") Pointer createNativeMultiBackendWorkspace(
+public native @Cast("OpaqueMultiBackendWorkspace") Pointer createNativeMultiBackendWorkspace(
     @Cast("sd::LongType") long initialSize, int primaryDeviceType, int primaryDeviceIndex);
+
+/**
+ * Create a multi-backend workspace with full configuration, including
+ * crossDeviceMirroring: when true, allocateBytes keeps every other device that already
+ * holds a valid copy SHARED instead of invalidating it; when false (the 3-arg
+ * createNativeMultiBackendWorkspace's behavior), a new allocation claims its device
+ * EXCLUSIVE and invalidates the rest.
+ */
+public native @Cast("OpaqueMultiBackendWorkspace") Pointer createNativeMultiBackendWorkspaceWithConfig(
+    @Cast("sd::LongType") long initialSize, @Cast("sd::LongType") long maxSize, @Cast("bool") boolean crossDeviceMirroring,
+    @Cast("bool") boolean asyncTransfers, int primaryDeviceType, int primaryDeviceIndex, @Cast("char*") String id);
+public native @Cast("OpaqueMultiBackendWorkspace") Pointer createNativeMultiBackendWorkspaceWithConfig(
+    @Cast("sd::LongType") long initialSize, @Cast("sd::LongType") long maxSize, @Cast("bool") boolean crossDeviceMirroring,
+    @Cast("bool") boolean asyncTransfers, int primaryDeviceType, int primaryDeviceIndex, @Cast("char*") BytePointer id);
 
 /**
  * Destroy a multi-backend workspace.
  */
-public native void destroyNativeMultiBackendWorkspace(@ByVal @Cast("OpaqueMultiBackendWorkspace*") Pointer handle);
+public native void destroyNativeMultiBackendWorkspace(@Cast("OpaqueMultiBackendWorkspace") Pointer handle);
 
 /**
  * Allocate bytes from multi-backend workspace on primary device.
  */
-public native Pointer nativeMbwAllocateBytes(@ByVal @Cast("OpaqueMultiBackendWorkspace*") Pointer handle, @Cast("sd::LongType") long numBytes);
+public native Pointer nativeMbwAllocateBytes(@Cast("OpaqueMultiBackendWorkspace") Pointer handle, @Cast("sd::LongType") long numBytes);
 
 /**
  * Multi-backend workspace scope management.
  */
-public native void nativeMbwScopeIn(@ByVal @Cast("OpaqueMultiBackendWorkspace*") Pointer handle);
-public native void nativeMbwScopeOut(@ByVal @Cast("OpaqueMultiBackendWorkspace*") Pointer handle);
+public native void nativeMbwScopeIn(@Cast("OpaqueMultiBackendWorkspace") Pointer handle);
+public native void nativeMbwScopeOut(@Cast("OpaqueMultiBackendWorkspace") Pointer handle);
 
 /**
  * Transfer data between devices in multi-backend workspace.
  */
-public native void nativeMbwTransferTo(@ByVal @Cast("OpaqueMultiBackendWorkspace*") Pointer handle,
+public native void nativeMbwTransferTo(@Cast("OpaqueMultiBackendWorkspace") Pointer handle,
     int srcDeviceType, int srcDeviceIndex, int dstDeviceType, int dstDeviceIndex);
 
 /**
  * Get coherence state for a device.
  */
-public native int nativeMbwGetCoherenceState(@ByVal @Cast("OpaqueMultiBackendWorkspace*") Pointer handle,
+public native int nativeMbwGetCoherenceState(@Cast("OpaqueMultiBackendWorkspace") Pointer handle,
     int deviceType, int deviceIndex);
+
+/**
+ * Set coherence state for a device directly. Callers are expected to only claim SHARED,
+ * EXCLUSIVE or MODIFIED for a device that actually holds an allocation (nativeMbwHasDeviceAllocation);
+ * marking a device INVALID is always safe, including for a device with no allocation (a no-op).
+ */
+public native void nativeMbwSetCoherenceState(@Cast("OpaqueMultiBackendWorkspace") Pointer handle,
+    int deviceType, int deviceIndex, int state);
+
+/**
+ * Enable or disable crossDeviceMirroring after construction. Takes effect on the next
+ * allocation; it does not retroactively change the coherence state of existing copies.
+ */
+public native void nativeMbwSetCrossDeviceMirroring(@Cast("OpaqueMultiBackendWorkspace") Pointer handle, @Cast("bool") boolean enabled);
 
 /**
  * Get total allocated size across all devices.
  */
-public native @Cast("sd::LongType") long nativeMbwGetTotalAllocatedSize(@ByVal @Cast("OpaqueMultiBackendWorkspace*") Pointer handle);
+public native @Cast("sd::LongType") long nativeMbwGetTotalAllocatedSize(@Cast("OpaqueMultiBackendWorkspace") Pointer handle);
+
+/**
+ * Allocate bytes on a specific device of a multi-backend workspace.
+ */
+public native Pointer nativeMbwAllocateBytesOnDevice(@Cast("OpaqueMultiBackendWorkspace") Pointer handle,
+    @Cast("sd::LongType") long numBytes, int deviceType, int deviceIndex);
+
+/**
+ * Wait for the work queued on one device of a multi-backend workspace.
+ */
+public native void nativeMbwSyncDevice(@Cast("OpaqueMultiBackendWorkspace") Pointer handle,
+    int deviceType, int deviceIndex);
+
+/**
+ * Wait for the work queued on every device of a multi-backend workspace.
+ */
+public native void nativeMbwSyncAllDevices(@Cast("OpaqueMultiBackendWorkspace") Pointer handle);
+
+/**
+ * Get the allocated size on one device.
+ */
+public native @Cast("sd::LongType") long nativeMbwGetAllocatedSizeOnDevice(@Cast("OpaqueMultiBackendWorkspace") Pointer handle,
+    int deviceType, int deviceIndex);
+
+/**
+ * Get the current offset on the primary device.
+ */
+public native @Cast("sd::LongType") long nativeMbwGetCurrentOffset(@Cast("OpaqueMultiBackendWorkspace") Pointer handle);
+
+/**
+ * Get the current offset on a specific device.
+ */
+public native @Cast("sd::LongType") long nativeMbwGetCurrentOffsetOnDevice(@Cast("OpaqueMultiBackendWorkspace") Pointer handle,
+    int deviceType, int deviceIndex);
+
+/**
+ * Release the allocation on a specific device (freeing its region entirely, not merely
+ * invalidating it). The primary device's allocation must not be released this way; destroy the
+ * whole workspace instead.
+ */
+public native void nativeMbwReleaseOnDevice(@Cast("OpaqueMultiBackendWorkspace") Pointer handle,
+    int deviceType, int deviceIndex);
+
+/**
+ * Get the number of devices that currently hold an allocation.
+ */
+public native int nativeMbwGetActiveDeviceCount(@Cast("OpaqueMultiBackendWorkspace") Pointer handle);
+
+/**
+ * Check whether a specific device currently holds an allocation.
+ */
+public native @Cast("bool") boolean nativeMbwHasDeviceAllocation(@Cast("OpaqueMultiBackendWorkspace") Pointer handle,
+    int deviceType, int deviceIndex);
+
+/**
+ * Make one device's copy valid, transferring from the newest valid device
+ * when needed.
+ */
+public native void nativeMbwEnsureValidOn(@Cast("OpaqueMultiBackendWorkspace") Pointer handle,
+    int deviceType, int deviceIndex);
+
+/**
+ * Ensure one device has a workspace of at least minSize bytes. A region that
+ * holds allocations is not reallocated; a new workspace is INVALID while
+ * another device holds a valid copy.
+ */
+public native void nativeMbwEnsureWorkspaceOnDevice(@Cast("OpaqueMultiBackendWorkspace") Pointer handle,
+    int deviceType, int deviceIndex, @Cast("sd::LongType") long minSize);
+
+/**
+ * Record a write to one device's copy: it becomes the newest copy and every
+ * other device's copy becomes stale. A device with no allocations is left alone.
+ */
+public native void nativeMbwMarkModified(@Cast("OpaqueMultiBackendWorkspace") Pointer handle,
+    int deviceType, int deviceIndex);
+
+/**
+ * Mark one device's copy stale.
+ */
+public native void nativeMbwInvalidateDevice(@Cast("OpaqueMultiBackendWorkspace") Pointer handle,
+    int deviceType, int deviceIndex);
+
+/**
+ * Invalidate every device's copy except the one given.
+ */
+public native void nativeMbwInvalidateAllExcept(@Cast("OpaqueMultiBackendWorkspace") Pointer handle,
+    int deviceType, int deviceIndex);
+
+/**
+ * Test-only fault injection: make the next cross-device transfer on this workspace fail
+ * after the target is marked INVALID and before any byte moves, leaving the target INVALID
+ * and the source untouched. Consumed by the first transfer attempt that follows. CPU is
+ * single-device and never reaches the check, so this is a documented no-op there.
+ */
+public native void nativeMbwSetFailNextTransfer(@Cast("OpaqueMultiBackendWorkspace") Pointer handle, @Cast("bool") boolean fail);
 
 // DSP subsystem declarations are in dsp/NativeOpsDsp.h — parsed separately by JavaCPP
 // to avoid recompilation blast radius. ALL new DSP/plan/graph/triton/NCCL functions
@@ -4284,6 +5090,31 @@ public native void freeNativePlanCache(@Cast("sd::Pointer") Pointer cacheHandle)
 public native void clearNativePlanCacheHandle(@Cast("sd::Pointer") Pointer cacheHandle);
 
 /**
+ * Owner-gone destruction of a cache created by createNativePlanCache(). Called by the
+ * GC cleaner of the owning SameDiff once it is unreachable: every borrower lease died
+ * with it, so all leases are dropped and every plan is torn down through the normal
+ * release + destructor path before the cache itself is deleted. Unlike
+ * freeNativePlanCache(), this never refuses because of outstanding leases.
+ * Must not be called while any executor of the owning SameDiff is still reachable.
+ */
+public native void releaseOrphanedNativePlanCache(@Cast("sd::Pointer") Pointer cacheHandle);
+
+/**
+ * Process-lifetime count of failed persistent (capture-safe) device allocations on
+ * deviceId (CudaMemoryPool::allocateDirect). deviceId < 0 sums all devices.
+ * Always 0 on backends without a device pool.
+ */
+public native @Cast("sd::LongType") long getDirectAllocationFailureCount(int deviceId);
+
+/**
+ * Process-lifetime count of per-plan cuBLAS capture-workspace allocations that failed
+ * on deviceId. The plan then runs without an explicit workspace (cuBLAS falls back to
+ * its own allocations), so execution continues; this counter is how callers and tests
+ * observe that degraded state. deviceId < 0 sums all devices.
+ */
+public native @Cast("sd::LongType") long getCublasWorkspaceAllocationFailureCount(int deviceId);
+
+/**
  * Get-or-build a NativeDynamicShapePlan keyed by (outputSet, placeholder shape-info, mode).
  *
  * @param cacheHandle           cache from createNativePlanCache (non-null)
@@ -4314,8 +5145,19 @@ public native @Cast("sd::Pointer") Pointer dispatchNativePlan(@Cast("sd::Pointer
                                              int newBorrower);
 
 /**
+ * Acquire one independent cache lease without redispatch or plan-resource mutation.
+ * Returns 1 on acquisition, 0 for null handles, nonmember plans, shutdown,
+ * clear-pending caches, or lease-count overflow. Does not dereference planHandle.
+ * A successful retain must be paired with one unpinNativePlan call.
+ * The caller must keep cacheHandle alive; this protects cache residency only,
+ * not executor resource retirement, execution, or external-buffer lifetimes.
+ */
+public native int retainNativePlan(@Cast("sd::Pointer") Pointer cacheHandle, @Cast("sd::Pointer") Pointer planHandle);
+
+/**
  * Unpin a plan handle, making it eligible for LRU eviction.
- * Must be called once for every borrower lease acquired from dispatchNativePlan,
+ * Must be called once for every borrower lease acquired from dispatchNativePlan
+ * or retainNativePlan,
  * when Java swaps away from a plan or closes the executor. The cache keeps the
  * plan eviction-protected until the final lease is released.
  *
@@ -4421,6 +5263,19 @@ public native int getPlanSegmentCount(@Cast("sd::Pointer") Pointer planHandle);
 public native int isPlanCompilationSealed(@Cast("sd::Pointer") Pointer planHandle);
 
 /**
+ * Bind every slot context of the plan to the framework random generator (the caller's
+ * Nd4j.getRandom() state), so random slots draw from and advance the same stream as eager
+ * execution. On CUDA the generator's state then lives on the device while captured graphs use
+ * it: replays advance it in-graph and host reseeds reach the next replay through an ordered
+ * device write. Call before every execution; rebinding the same generator is O(1).
+ * A null generator is ignored. The Vulkan backend keeps its per-slot generators (no-op).
+ *
+ * @param planHandle  Handle from compileDynamicShapePlan()
+ * @param rng         Generator from createRandomGenerator()
+ */
+public native void setPlanRandomGenerator(@Cast("sd::Pointer") Pointer planHandle, org.nd4j.nativeblas.OpaqueRandomGenerator rng);
+
+/**
  * Returns the count of compileSegment() calls that happened AFTER compilation
  * was sealed. Any value &gt; 0 is a correctness red flag — it means the plan
  * re-compiled a segment mid-execution which breaks the freeze/capture contract.
@@ -4491,17 +5346,17 @@ public native int getSegmentExecutorPhase(@Cast("sd::Pointer") Pointer planHandl
  * @param filePath  Path to the .sdz or .sdnb file
  * @return Opaque handle to the loaded model, or nullptr on failure
  */
-public native @Cast("sd::Pointer") Pointer loadModelFromFile(@Cast("const char*") BytePointer filePath);
-public native @Cast("sd::Pointer") Pointer loadModelFromFile(String filePath);
+public native @Cast("sd::Pointer") Pointer loadModelFromFile(@Cast("char*") String filePath);
+public native @Cast("sd::Pointer") Pointer loadModelFromFile(@Cast("char*") BytePointer filePath);
 
 /**
  * Load a model with an optional hard requirement that large inference tensors
  * remain backed by read-only file mappings.
  */
 public native @Cast("sd::Pointer") Pointer loadModelFromFileWithOptions(
-    @Cast("const char*") BytePointer filePath, @Cast("bool") boolean requireFileBacked);
+    @Cast("char*") String filePath, @Cast("bool") boolean requireFileBacked);
 public native @Cast("sd::Pointer") Pointer loadModelFromFileWithOptions(
-    String filePath, @Cast("bool") boolean requireFileBacked);
+    @Cast("char*") BytePointer filePath, @Cast("bool") boolean requireFileBacked);
 
 /**
  * Look up a constant or variable owned by a loaded model.
@@ -4511,10 +5366,10 @@ public native @Cast("sd::Pointer") Pointer loadModelFromFileWithOptions(
  * @return Borrowed NDArray pointer, or nullptr when the model does not own it.
  *         The pointer is valid only while modelHandle remains loaded.
  */
-public native @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray getLoadedModelVariable(
-    @Cast("sd::Pointer") Pointer modelHandle, @Cast("const char*") BytePointer variableName);
-public native @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray getLoadedModelVariable(
-    @Cast("sd::Pointer") Pointer modelHandle, String variableName);
+public native @ByVal org.nd4j.nativeblas.OpaqueNDArray getLoadedModelVariable(
+    @Cast("sd::Pointer") Pointer modelHandle, @Cast("char*") String variableName);
+public native @ByVal org.nd4j.nativeblas.OpaqueNDArray getLoadedModelVariable(
+    @Cast("sd::Pointer") Pointer modelHandle, @Cast("char*") BytePointer variableName);
 
 /**
  * Read the declared FlatGraph shape for any loaded model variable, including
@@ -4525,11 +5380,23 @@ public native @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray ge
  *         supplied dimensions buffer is too small.
  */
 public native int getLoadedModelVariableShape(
-    @Cast("sd::Pointer") Pointer modelHandle, @Cast("const char*") BytePointer variableName,
+    @Cast("sd::Pointer") Pointer modelHandle, @Cast("char*") String variableName,
     @Cast("sd::LongType*") LongPointer dimensions, int maxRank);
 public native int getLoadedModelVariableShape(
-    @Cast("sd::Pointer") Pointer modelHandle, String variableName,
+    @Cast("sd::Pointer") Pointer modelHandle, @Cast("char*") BytePointer variableName,
+    @Cast("sd::LongType*") LongBuffer dimensions, int maxRank);
+public native int getLoadedModelVariableShape(
+    @Cast("sd::Pointer") Pointer modelHandle, @Cast("char*") String variableName,
+    @Cast("sd::LongType*") long[] dimensions, int maxRank);
+public native int getLoadedModelVariableShape(
+    @Cast("sd::Pointer") Pointer modelHandle, @Cast("char*") BytePointer variableName,
     @Cast("sd::LongType*") LongPointer dimensions, int maxRank);
+public native int getLoadedModelVariableShape(
+    @Cast("sd::Pointer") Pointer modelHandle, @Cast("char*") String variableName,
+    @Cast("sd::LongType*") LongBuffer dimensions, int maxRank);
+public native int getLoadedModelVariableShape(
+    @Cast("sd::Pointer") Pointer modelHandle, @Cast("char*") BytePointer variableName,
+    @Cast("sd::LongType*") long[] dimensions, int maxRank);
 
 /**
  * Compile a loaded model into a native execution plan.
@@ -4551,16 +5418,16 @@ public native @Cast("sd::Pointer") Pointer compileModelPlanWithRuntimeOptions(
     @Cast("sd::Pointer") Pointer modelHandle,
     @Cast("sd::Pointer") Pointer requestedOutputNames, int numOutputs,
     int graphExecutionMode, @Cast("bool") boolean runtimeCompilationAllowed,
-    @Cast("const char*") BytePointer runtimeArtifactDirectory,
-    @Cast("const char*") BytePointer deviceCompilationCacheDirectory,
-    @Cast("const char*") BytePointer deviceCompilationCacheModelKey);
+    @Cast("char*") String runtimeArtifactDirectory,
+    @Cast("char*") String deviceCompilationCacheDirectory,
+    @Cast("char*") String deviceCompilationCacheModelKey);
 public native @Cast("sd::Pointer") Pointer compileModelPlanWithRuntimeOptions(
     @Cast("sd::Pointer") Pointer modelHandle,
     @Cast("sd::Pointer") Pointer requestedOutputNames, int numOutputs,
     int graphExecutionMode, @Cast("bool") boolean runtimeCompilationAllowed,
-    String runtimeArtifactDirectory,
-    String deviceCompilationCacheDirectory,
-    String deviceCompilationCacheModelKey);
+    @Cast("char*") BytePointer runtimeArtifactDirectory,
+    @Cast("char*") BytePointer deviceCompilationCacheDirectory,
+    @Cast("char*") BytePointer deviceCompilationCacheModelKey);
 
 /**
  * Free a loaded model.
@@ -4691,9 +5558,9 @@ public native void setPlanRuntimeCompilationAllowed(@Cast("sd::Pointer") Pointer
  * The path is copied by the plan.
  */
 public native void setPlanRuntimeArtifactDirectory(@Cast("sd::Pointer") Pointer planHandle,
-                                                   @Cast("const char*") BytePointer directory);
+                                                   @Cast("char*") String directory);
 public native void setPlanRuntimeArtifactDirectory(@Cast("sd::Pointer") Pointer planHandle,
-                                                   String directory);
+                                                   @Cast("char*") BytePointer directory);
 
 /**
  * Set the graph execution mode for DSP execution.
@@ -4727,9 +5594,9 @@ public native void setPlanTraceEnabled(@Cast("sd::Pointer") Pointer planHandle, 
 public native void setPlanOutputSlotMaxSizes(@Cast("sd::Pointer") Pointer planHandle, @Cast("sd::LongType") long numSlots,
                                                @Const IntPointer slotIndices, @Cast("const sd::LongType*") LongPointer maxSizes);
 public native void setPlanOutputSlotMaxSizes(@Cast("sd::Pointer") Pointer planHandle, @Cast("sd::LongType") long numSlots,
-                                               @Const IntBuffer slotIndices, @Cast("const sd::LongType*") LongPointer maxSizes);
+                                               @Const IntBuffer slotIndices, @Cast("const sd::LongType*") LongBuffer maxSizes);
 public native void setPlanOutputSlotMaxSizes(@Cast("sd::Pointer") Pointer planHandle, @Cast("sd::LongType") long numSlots,
-                                               @Const int[] slotIndices, @Cast("const sd::LongType*") LongPointer maxSizes);
+                                               @Const int[] slotIndices, @Cast("const sd::LongType*") long[] maxSizes);
 
 /**
  * Configure plan-managed KV scatter for CUDA-graph-compatible decode loops.
@@ -4768,7 +5635,7 @@ public native void configurePlanKvScatter(@Cast("sd::Pointer") Pointer planHandl
                                            @Cast("sd::LongType") long srcSeqLen,
                                            @Cast("sd::LongType") long dstSeqLen,
                                            @Cast("sd::LongType") long dim,
-                                           @Cast("sd::LongType*") LongPointer kvPositionPtr);
+                                           @Cast("sd::LongType*") LongBuffer kvPositionPtr);
 public native void configurePlanKvScatter(@Cast("sd::Pointer") Pointer planHandle,
                                            @Const int[] presentSlotIndices,
                                            @Cast("const sd::Pointer*") PointerPointer staticKvBufferPtrs,
@@ -4778,7 +5645,7 @@ public native void configurePlanKvScatter(@Cast("sd::Pointer") Pointer planHandl
                                            @Cast("sd::LongType") long srcSeqLen,
                                            @Cast("sd::LongType") long dstSeqLen,
                                            @Cast("sd::LongType") long dim,
-                                           @Cast("sd::LongType*") LongPointer kvPositionPtr);
+                                           @Cast("sd::LongType*") long[] kvPositionPtr);
 
 /**
  * Reset the KV cache position managed by the plan (e.g., after prefill).
@@ -4953,6 +5820,17 @@ public native @Cast("char*") String getPlanSlotOpName(@Cast("sd::Pointer") Point
  * Returns -1 if invalid.
  */
 public native int getPlanSlotFlags(@Cast("sd::Pointer") Pointer planHandle, int slotIdx);
+
+/**
+ * CUDA device the slot is placed on. -1 = the executing thread's device, -2 = invalid slot.
+ */
+public native int getPlanSlotTargetDevice(@Cast("sd::Pointer") Pointer planHandle, int slotIdx);
+
+/**
+ * CUDA device the segment binds before it runs (its first slot's placement).
+ * -1 = the executing thread's device, -2 = invalid segment.
+ */
+public native int getPlanSegmentTargetDevice(@Cast("sd::Pointer") Pointer planHandle, int segmentIdx);
 
 /**
  * Get input/output counts for a slot. Returns via out params.
@@ -5144,8 +6022,8 @@ public native void invalidatePlanSegmentCache(@Cast("sd::Pointer") Pointer planH
 /**
  * Invalidate all caches for a specific backend type.
  */
-public native void invalidatePlanBackendCaches(@Cast("sd::Pointer") Pointer planHandle, @Cast("const char*") BytePointer backendName);
-public native void invalidatePlanBackendCaches(@Cast("sd::Pointer") Pointer planHandle, String backendName);
+public native void invalidatePlanBackendCaches(@Cast("sd::Pointer") Pointer planHandle, @Cast("char*") String backendName);
+public native void invalidatePlanBackendCaches(@Cast("sd::Pointer") Pointer planHandle, @Cast("char*") BytePointer backendName);
 
 /**
  * Get aggregated cache stats JSON for all backends.
@@ -5155,14 +6033,14 @@ public native @Cast("char*") String getPlanBackendCacheStats(@Cast("sd::Pointer"
 /**
  * Override backend selection for a segment.
  */
-public native void setPlanSegmentBackendOverride(@Cast("sd::Pointer") Pointer planHandle, int segIdx, @Cast("const char*") BytePointer backendName);
-public native void setPlanSegmentBackendOverride(@Cast("sd::Pointer") Pointer planHandle, int segIdx, String backendName);
+public native void setPlanSegmentBackendOverride(@Cast("sd::Pointer") Pointer planHandle, int segIdx, @Cast("char*") String backendName);
+public native void setPlanSegmentBackendOverride(@Cast("sd::Pointer") Pointer planHandle, int segIdx, @Cast("char*") BytePointer backendName);
 
 /**
  * Set backend priority order (comma-separated names).
  */
-public native void setPlanBackendPriority(@Cast("sd::Pointer") Pointer planHandle, @Cast("const char*") BytePointer priorityList);
-public native void setPlanBackendPriority(@Cast("sd::Pointer") Pointer planHandle, String priorityList);
+public native void setPlanBackendPriority(@Cast("sd::Pointer") Pointer planHandle, @Cast("char*") String priorityList);
+public native void setPlanBackendPriority(@Cast("sd::Pointer") Pointer planHandle, @Cast("char*") BytePointer priorityList);
 
 /**
  * Export the CUDA graph visualization to Chrome trace format.
@@ -5173,8 +6051,8 @@ public native void setPlanBackendPriority(@Cast("sd::Pointer") Pointer planHandl
  * @param outputPath  Output file path (should end with .json)
  * @return true on success
  */
-public native @Cast("bool") boolean exportPlanCudaGraphChromeTrace(@Cast("sd::Pointer") Pointer planHandle, @Cast("const char*") BytePointer outputPath);
-public native @Cast("bool") boolean exportPlanCudaGraphChromeTrace(@Cast("sd::Pointer") Pointer planHandle, String outputPath);
+public native @Cast("bool") boolean exportPlanCudaGraphChromeTrace(@Cast("sd::Pointer") Pointer planHandle, @Cast("char*") String outputPath);
+public native @Cast("bool") boolean exportPlanCudaGraphChromeTrace(@Cast("sd::Pointer") Pointer planHandle, @Cast("char*") BytePointer outputPath);
 
 /**
  * Export the CUDA graph visualization to HTML format.
@@ -5184,8 +6062,8 @@ public native @Cast("bool") boolean exportPlanCudaGraphChromeTrace(@Cast("sd::Po
  * @param outputPath  Output HTML file path
  * @return true on success
  */
-public native @Cast("bool") boolean exportPlanCudaGraphHtml(@Cast("sd::Pointer") Pointer planHandle, @Cast("const char*") BytePointer outputPath);
-public native @Cast("bool") boolean exportPlanCudaGraphHtml(@Cast("sd::Pointer") Pointer planHandle, String outputPath);
+public native @Cast("bool") boolean exportPlanCudaGraphHtml(@Cast("sd::Pointer") Pointer planHandle, @Cast("char*") String outputPath);
+public native @Cast("bool") boolean exportPlanCudaGraphHtml(@Cast("sd::Pointer") Pointer planHandle, @Cast("char*") BytePointer outputPath);
 
 /**
  * Dump all CUDA graph debug files (DOT, JSON, HTML, nodes JSON).
@@ -5196,8 +6074,8 @@ public native @Cast("bool") boolean exportPlanCudaGraphHtml(@Cast("sd::Pointer")
  * @param outputPath  Base path for output files (without extension)
  * @return true on success
  */
-public native @Cast("bool") boolean debugDumpPlanCudaGraph(@Cast("sd::Pointer") Pointer planHandle, @Cast("const char*") BytePointer outputPath);
-public native @Cast("bool") boolean debugDumpPlanCudaGraph(@Cast("sd::Pointer") Pointer planHandle, String outputPath);
+public native @Cast("bool") boolean debugDumpPlanCudaGraph(@Cast("sd::Pointer") Pointer planHandle, @Cast("char*") String outputPath);
+public native @Cast("bool") boolean debugDumpPlanCudaGraph(@Cast("sd::Pointer") Pointer planHandle, @Cast("char*") BytePointer outputPath);
 
 /**
  * Get the CUDA graph execution timeline as a JSON string in Chrome trace format.
@@ -5243,6 +6121,68 @@ public native @Cast("sd::LongType") long getTritonCacheHitCount();
 public native void resetTritonCounters();
 
 /**
+ * Vulkan pipeline-cache compile counters (process-wide, every device).
+ * getVulkanPipelineCompileCount(): in-memory cache misses that built a new
+ * VkPipeline (any SPIR-V source). getVulkanSpirvCompileCount(): the subset
+ * that ran the MLIR -> SPIR-V lowering. A warmed-up steady-state eager or
+ * replay loop must leave both unchanged. resetVulkanPipelineCompileCount()
+ * zeroes both. A negative value means "not applicable": CPU/CUDA builds
+ * return -1 for both (no Vulkan pipeline cache; reset is a no-op), and a
+ * Vulkan build without the MLIR compiler returns -1 for the SPIR-V count
+ * while still counting pipelines created from precompiled bundle SPIR-V.
+ */
+public native @Cast("sd::LongType") long getVulkanPipelineCompileCount();
+public native @Cast("sd::LongType") long getVulkanSpirvCompileCount();
+public native void resetVulkanPipelineCompileCount();
+
+/**
+ * Bytes of compiled device modules currently resident on ND4J device
+ * {@code deviceId} — the quantity the backend-neutral module-residency budget
+ * (Environment triton().moduleResidencyBudgetBytes) and its LRU eviction
+ * apply to. CUDA: Triton CUmodule bytes on that device (as tracked by the
+ * Triton residency LRU). Vulkan: SPIR-V bytes behind every resident VkPipeline
+ * of that device's pipeline cache, retired-but-pinned ones included. -1 =
+ * not applicable (CPU, or a CUDA build without Triton).
+ */
+public native @Cast("sd::LongType") long getModuleResidencyBytes(int deviceId);
+
+/**
+ * The pinned subset of getModuleResidencyBytes(deviceId): bytes of resident
+ * compiled modules on ND4J device {@code deviceId} that are held by a live capture
+ * or recording and therefore cannot be evicted. CUDA: shared Triton CUmodules
+ * with at least one capture-handle reference (CapturedModuleRegistry). Vulkan:
+ * resident VkPipelines (live or retired) with at least one pin. Once every
+ * plan and replay handle holding them is released this returns to its
+ * pre-plan value regardless of the residency budget. -1 = not applicable
+ * (CPU, or a CUDA build without Triton).
+ */
+public native @Cast("sd::LongType") long getModuleResidencyPinnedBytes(int deviceId);
+
+/**
+ * Explicit module-residency LRU flush on ND4J device {@code deviceId}: runs the same
+ * budget sweep a module load/acquire runs (unpinned modules are evicted while
+ * the device exceeds the current budget; pinned ones never are), with no
+ * module excluded. Vulkan first retires every deferred pin release whose
+ * submission completed. Never waits on the device. Under a budget smaller than
+ * any module this leaves exactly the pinned set resident, which makes resident
+ * bytes/keys deterministic for tests. Returns getModuleResidencyBytes(deviceId)
+ * afterwards; -1 = not applicable (CPU, or a CUDA build without Triton).
+ */
+public native @Cast("sd::LongType") long enforceModuleResidencyBudget(int deviceId);
+
+/**
+ * Read-only diagnostic: the content identity of every compiled module resident
+ * on ND4J device {@code deviceId} -- exactly the modules getModuleResidencyBytes()
+ * sums -- one line per module, sorted, each "<content-key> pinned=<0|1>".
+ * CUDA: the Triton disk-cache content hash of each loaded shared CUmodule.
+ * Vulkan: "<spirv-hash>/<push-constant-bytes>" of each resident VkPipeline.
+ * Empty when none is resident; nullptr = not applicable (CPU, or a CUDA build
+ * without Triton). The returned string is owned by the calling thread and
+ * valid until its next call.
+ */
+public native @Cast("char*") String getModuleResidencyKeys(int deviceId);
+
+/**
  * Invalidate all cached Triton compiled kernels (frees CUmodule GPU memory).
  */
 public native void invalidateTritonCache();
@@ -5251,8 +6191,8 @@ public native void invalidateTritonCache();
  * Export the Triton kernel disk cache to a shareable .tkcache bundle (STORED ZIP).
  * Returns the number of kernels exported, or negative on error.
  */
-public native int exportTritonCacheBundle(@Cast("const char*") BytePointer outputPath);
-public native int exportTritonCacheBundle(String outputPath);
+public native int exportTritonCacheBundle(@Cast("char*") String outputPath);
+public native int exportTritonCacheBundle(@Cast("char*") BytePointer outputPath);
 
 /**
  * Import a .tkcache bundle into the Triton override directory.
@@ -5260,15 +6200,15 @@ public native int exportTritonCacheBundle(String outputPath);
  * @param validateArch  If true, reject bundles compiled for incompatible GPU architectures.
  * @return Number of kernels imported, -1 on error, -2 on architecture mismatch.
  */
-public native int importTritonCacheBundle(@Cast("const char*") BytePointer bundlePath, @Cast("bool") boolean validateArch);
-public native int importTritonCacheBundle(String bundlePath, @Cast("bool") boolean validateArch);
+public native int importTritonCacheBundle(@Cast("char*") String bundlePath, @Cast("bool") boolean validateArch);
+public native int importTritonCacheBundle(@Cast("char*") BytePointer bundlePath, @Cast("bool") boolean validateArch);
 
 /**
  * Read and return the manifest JSON from a .tkcache bundle without importing.
  * Returns a JSON string (thread-local buffer, valid until next call).
  */
-public native @Cast("const char*") BytePointer inspectTritonCacheBundle(@Cast("const char*") BytePointer bundlePath);
-public native String inspectTritonCacheBundle(String bundlePath);
+public native @Cast("char*") String inspectTritonCacheBundle(@Cast("char*") String bundlePath);
+public native @Cast("char*") BytePointer inspectTritonCacheBundle(@Cast("char*") BytePointer bundlePath);
 
 // =============================================================================
 // DSP Diagnostics
@@ -5310,18 +6250,18 @@ public native int dspDiagGetLevel();
 /**
  * Set DSP diagnostic JSON output file path.
  */
-public native void dspDiagSetJsonPath(@Cast("const char*") BytePointer path);
-public native void dspDiagSetJsonPath(String path);
+public native void dspDiagSetJsonPath(@Cast("char*") String path);
+public native void dspDiagSetJsonPath(@Cast("char*") BytePointer path);
 
 /**
  * Record a diagnostic event from Java.
  */
 public native void dspDiagRecordJavaEvent(int category, int slotId, int segmentId,
-                                            @Cast("const char*") BytePointer opName, @Cast("sd::LongType") long timingUs,
-                                            @Cast("const char*") BytePointer message);
+                                            @Cast("char*") String opName, @Cast("sd::LongType") long timingUs,
+                                            @Cast("char*") String message);
 public native void dspDiagRecordJavaEvent(int category, int slotId, int segmentId,
-                                            String opName, @Cast("sd::LongType") long timingUs,
-                                            String message);
+                                            @Cast("char*") BytePointer opName, @Cast("sd::LongType") long timingUs,
+                                            @Cast("char*") BytePointer message);
 
 /**
  * Get human-readable plan execution report.
@@ -5393,6 +6333,17 @@ public native @Cast("bool") boolean getDspFreezeMergeSegments();
 public native @Cast("bool") boolean getDspFreezeRecompile();
 
 // =============================================================================
+// autoregressive_decode MTP multi-row commit (EXPERIMENTAL, default OFF)
+// =============================================================================
+
+/**
+ * Process-wide sd::Environment setting (dsp().mtpMultiRowCommit()) consumed by every
+ * autoregressive_decode call. Initial value: SD_MTP_MULTI_ROW_COMMIT (on iff it starts with '1').
+ */
+public native void setMtpMultiRowCommit(@Cast("bool") boolean enable);
+public native @Cast("bool") boolean getMtpMultiRowCommit();
+
+// =============================================================================
 // Per-Segment Summary
 // =============================================================================
 
@@ -5411,9 +6362,17 @@ public native @Cast("char*") String getPlanSegmentsSummaryJson(@Cast("sd::Pointe
 public native int getPlanNumStagingBuffers(@Cast("sd::Pointer") Pointer planHandle);
 
 /**
- * Device address of the staging buffer for ext[extIdx], or 0.
+ * Device address of the staging buffer for ext[extIdx] in the table of the device whose
+ * segment staged last, or 0. Staging is owned per CUDA device; use
+ * getPlanStagingBufferAddressOnDevice for a specific device.
  */
 public native long getPlanStagingBufferAddress(@Cast("sd::Pointer") Pointer planHandle, int extIdx);
+
+/**
+ * Device address of the staging buffer for ext[extIdx] on CUDA device deviceId, or 0 if
+ * that device holds none. deviceId &lt; 0 means the calling thread's current device.
+ */
+public native long getPlanStagingBufferAddressOnDevice(@Cast("sd::Pointer") Pointer planHandle, int extIdx, int deviceId);
 
 /**
  * Device address the CUDA graph reads from for ext[extIdx].
@@ -5429,14 +6388,14 @@ public native long getPlanLastExternalInputAddress(@Cast("sd::Pointer") Pointer 
  * Get the staging buffer as an OpaqueNDArray for ext[extIdx].
  * Returns null if no staging buffer exists.
  */
-public native @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray getPlanStagingBufferArray(@Cast("sd::Pointer") Pointer planHandle, int extIdx);
+public native @ByVal org.nd4j.nativeblas.OpaqueNDArray getPlanStagingBufferArray(@Cast("sd::Pointer") Pointer planHandle, int extIdx);
 
 /**
  * Atomically copy staging buffer content for ext[extIdx] into dstBuffer.
  * This avoids the stale-pointer race of extracting specialBuffer() then copying separately.
  * Returns: 0 = success, -1 = no plan, -2 = no staging buffer, -3 = copy failed.
  */
-public native int copyPlanStagingToBuffer(@Cast("sd::Pointer") Pointer planHandle, int extIdx, @Cast("OpaqueDataBuffer*") org.nd4j.nativeblas.OpaqueDataBuffer dstBuffer);
+public native int copyPlanStagingToBuffer(@Cast("sd::Pointer") Pointer planHandle, int extIdx, org.nd4j.nativeblas.OpaqueDataBuffer dstBuffer);
 
 // =============================================================================
 // Slot Output Introspection
@@ -5445,7 +6404,15 @@ public native int copyPlanStagingToBuffer(@Cast("sd::Pointer") Pointer planHandl
 /**
  * Get a slot's output array as OpaqueNDArray.
  */
-public native @Cast("OpaqueNDArray") @ByVal org.nd4j.nativeblas.OpaqueNDArray getPlanSlotOutputArray(@Cast("sd::Pointer") Pointer planHandle, int slotIdx);
+public native @ByVal org.nd4j.nativeblas.OpaqueNDArray getPlanSlotOutputArray(@Cast("sd::Pointer") Pointer planHandle, int slotIdx);
+
+/**
+ * Bytes of the arrays the plan itself allocated (slot intermediates, staging,
+ * migration and delivery copies). Workspaces and compiled artifacts are not
+ * included. Counts owners only, so it is safe between calls, when a slot may
+ * still reference a caller's input that the caller has freed.
+ */
+public native @Cast("sd::LongType") long getPlanOwnedArrayBytes(@Cast("sd::Pointer") Pointer planHandle);
 
 /**
  * Get the total number of output slots.
@@ -5465,6 +6432,32 @@ public native int getPlanSlotGeneration(@Cast("sd::Pointer") Pointer planHandle,
  * Replay mode: 0=NONE, 1=MONOLITHIC, 2=COMPOSITE.
  */
 public native int getPlanSegmentReplayMode(@Cast("sd::Pointer") Pointer planHandle, int segIdx);
+
+/**
+ * Number of GAP units in the segment's composite replay schedule (0 without one).
+ */
+public native int getPlanSegmentGapUnitCount(@Cast("sd::Pointer") Pointer planHandle, int segIdx);
+
+/**
+ * Number of TRITON_ISLAND units in the segment's composite replay schedule (0 without one).
+ */
+public native int getPlanSegmentIslandUnitCount(@Cast("sd::Pointer") Pointer planHandle, int segIdx);
+
+/**
+ * Number of slots covered by the GAP units of the segment's composite replay schedule.
+ */
+public native int getPlanSegmentGapSlotCount(@Cast("sd::Pointer") Pointer planHandle, int segIdx);
+
+/**
+ * Whether an island's replay handle (its merged group's handle, for a merged island) is ready:
+ * 1=ready, 0=not ready or missing, -1=invalid segment or island index.
+ */
+public native int getPlanSegmentIslandHandleReady(@Cast("sd::Pointer") Pointer planHandle, int segIdx, int islandIdx);
+
+/**
+ * Whether the segment's monolithic replay handle is ready: 1=ready, 0=not ready, -1=invalid.
+ */
+public native int getPlanSegmentMonolithicHandleReady(@Cast("sd::Pointer") Pointer planHandle, int segIdx);
 
 /**
  * Current arg generation counter for a segment.
@@ -5558,7 +6551,10 @@ public native void ncclCommDestroy(@Cast("sd::Pointer") Pointer commHandle);
  * @param sendBuf      Send buffer (OpaqueDataBuffer*)
  * @param recvBuf      Receive buffer (OpaqueDataBuffer*), can be same as sendBuf for in-place
  * @param numElements  Number of elements
- * @param dataType     Data type (sd::DataType ordinal)
+ * @param dataType     NCCL datatype code, NOT an sd::DataType ordinal (the codes
+ *                     NcclCommunicator writes): 1 HALF, 2 INT8, 3 INT32,
+ *                     5 FLOAT, 6 UINT8, 7 DOUBLE, 9 INT64, 16 BFLOAT16. The
+ *                     same codes apply to every ncclDo* entry point.
  * @param reduceOp     Reduction operation (0=SUM, 1=PROD, 2=MAX, 3=MIN, 4=AVG)
  * @param stream       CUDA stream pointer (nullptr for default stream)
  * @return 0 on success, non-zero on failure
@@ -5835,6 +6831,7 @@ public native @Cast("char*") String getPlanFingerprintJson(@Cast("sd::Pointer") 
 
   // Size of canary region appended after workspace host buffer (debug mode only)
   @MemberGetter public static native @Cast("const sd::LongType") long CANARY_SIZE();
+  public static final long CANARY_SIZE = CANARY_SIZE();
   @MemberGetter public static native @Cast("const unsigned char") byte CANARY_BYTE();
   public static final byte CANARY_BYTE = CANARY_BYTE();
   public Workspace(ExternalWorkspace external) { super((Pointer)null); allocate(external); }
@@ -6316,6 +7313,14 @@ public static final int
             @Cast("sd::LongType") long offset) { super((Pointer)null); allocate(buffer, shapeInfo, context, isBuffAlloc, offset); }
   private native void allocate(Pointer buffer, @Cast("sd::LongType*") LongPointer shapeInfo, LaunchContext context, @Cast("const bool") boolean isBuffAlloc,
             @Cast("sd::LongType") long offset);
+  public NDArray(Pointer buffer, @Cast("sd::LongType*") LongBuffer shapeInfo, LaunchContext context, @Cast("const bool") boolean isBuffAlloc,
+            @Cast("sd::LongType") long offset) { super((Pointer)null); allocate(buffer, shapeInfo, context, isBuffAlloc, offset); }
+  private native void allocate(Pointer buffer, @Cast("sd::LongType*") LongBuffer shapeInfo, LaunchContext context, @Cast("const bool") boolean isBuffAlloc,
+            @Cast("sd::LongType") long offset);
+  public NDArray(Pointer buffer, @Cast("sd::LongType*") long[] shapeInfo, LaunchContext context, @Cast("const bool") boolean isBuffAlloc,
+            @Cast("sd::LongType") long offset) { super((Pointer)null); allocate(buffer, shapeInfo, context, isBuffAlloc, offset); }
+  private native void allocate(Pointer buffer, @Cast("sd::LongType*") long[] shapeInfo, LaunchContext context, @Cast("const bool") boolean isBuffAlloc,
+            @Cast("sd::LongType") long offset);
 
   /**
    *  do not allocate memory, memory for array is passed from outside
@@ -6324,6 +7329,14 @@ public static final int
   public NDArray(Pointer buffer, Pointer bufferD, @Cast("sd::LongType*") LongPointer shapeInfo, LaunchContext context,
             @Cast("const bool") boolean isBuffAlloc, @Cast("const bool") boolean isBuffDAlloc, @Cast("sd::LongType") long offset) { super((Pointer)null); allocate(buffer, bufferD, shapeInfo, context, isBuffAlloc, isBuffDAlloc, offset); }
   private native void allocate(Pointer buffer, Pointer bufferD, @Cast("sd::LongType*") LongPointer shapeInfo, LaunchContext context,
+            @Cast("const bool") boolean isBuffAlloc, @Cast("const bool") boolean isBuffDAlloc, @Cast("sd::LongType") long offset);
+  public NDArray(Pointer buffer, Pointer bufferD, @Cast("sd::LongType*") LongBuffer shapeInfo, LaunchContext context,
+            @Cast("const bool") boolean isBuffAlloc, @Cast("const bool") boolean isBuffDAlloc, @Cast("sd::LongType") long offset) { super((Pointer)null); allocate(buffer, bufferD, shapeInfo, context, isBuffAlloc, isBuffDAlloc, offset); }
+  private native void allocate(Pointer buffer, Pointer bufferD, @Cast("sd::LongType*") LongBuffer shapeInfo, LaunchContext context,
+            @Cast("const bool") boolean isBuffAlloc, @Cast("const bool") boolean isBuffDAlloc, @Cast("sd::LongType") long offset);
+  public NDArray(Pointer buffer, Pointer bufferD, @Cast("sd::LongType*") long[] shapeInfo, LaunchContext context,
+            @Cast("const bool") boolean isBuffAlloc, @Cast("const bool") boolean isBuffDAlloc, @Cast("sd::LongType") long offset) { super((Pointer)null); allocate(buffer, bufferD, shapeInfo, context, isBuffAlloc, isBuffDAlloc, offset); }
+  private native void allocate(Pointer buffer, Pointer bufferD, @Cast("sd::LongType*") long[] shapeInfo, LaunchContext context,
             @Cast("const bool") boolean isBuffAlloc, @Cast("const bool") boolean isBuffDAlloc, @Cast("sd::LongType") long offset);
 
   /**
@@ -6350,6 +7363,14 @@ public static final int
   private native void allocate( @Cast("sd::LongType*") LongPointer shapeInfo, @Cast("bool") boolean copyStrides/*=false*/, LaunchContext context/*=LaunchContext::defaultContext()*/, @Cast("bool") boolean nullify/*=true*/);
   public NDArray( @Cast("sd::LongType*") LongPointer shapeInfo) { super((Pointer)null); allocate(shapeInfo); }
   private native void allocate( @Cast("sd::LongType*") LongPointer shapeInfo);
+  public NDArray( @Cast("sd::LongType*") LongBuffer shapeInfo, @Cast("bool") boolean copyStrides/*=false*/, LaunchContext context/*=LaunchContext::defaultContext()*/, @Cast("bool") boolean nullify/*=true*/) { super((Pointer)null); allocate(shapeInfo, copyStrides, context, nullify); }
+  private native void allocate( @Cast("sd::LongType*") LongBuffer shapeInfo, @Cast("bool") boolean copyStrides/*=false*/, LaunchContext context/*=LaunchContext::defaultContext()*/, @Cast("bool") boolean nullify/*=true*/);
+  public NDArray( @Cast("sd::LongType*") LongBuffer shapeInfo) { super((Pointer)null); allocate(shapeInfo); }
+  private native void allocate( @Cast("sd::LongType*") LongBuffer shapeInfo);
+  public NDArray( @Cast("sd::LongType*") long[] shapeInfo, @Cast("bool") boolean copyStrides/*=false*/, LaunchContext context/*=LaunchContext::defaultContext()*/, @Cast("bool") boolean nullify/*=true*/) { super((Pointer)null); allocate(shapeInfo, copyStrides, context, nullify); }
+  private native void allocate( @Cast("sd::LongType*") long[] shapeInfo, @Cast("bool") boolean copyStrides/*=false*/, LaunchContext context/*=LaunchContext::defaultContext()*/, @Cast("bool") boolean nullify/*=true*/);
+  public NDArray( @Cast("sd::LongType*") long[] shapeInfo) { super((Pointer)null); allocate(shapeInfo); }
+  private native void allocate( @Cast("sd::LongType*") long[] shapeInfo);
 
   /**
    *  constructor creates new NDArray using shape information from "shapeInfo", set all elements in new array to be
@@ -6362,57 +7383,97 @@ public static final int
             LaunchContext context/*=LaunchContext::defaultContext()*/, @Cast("const bool") boolean nullify/*=true*/);
   public NDArray(@Cast("sd::LongType*") LongPointer shapeInfo, @Cast("const sd::DataType") int dtype) { super((Pointer)null); allocate(shapeInfo, dtype); }
   private native void allocate(@Cast("sd::LongType*") LongPointer shapeInfo, @Cast("const sd::DataType") int dtype);
+  public NDArray(@Cast("sd::LongType*") LongBuffer shapeInfo, @Cast("const sd::DataType") int dtype, @Cast("const bool") boolean copyStrides/*=false*/,
+            LaunchContext context/*=LaunchContext::defaultContext()*/, @Cast("const bool") boolean nullify/*=true*/) { super((Pointer)null); allocate(shapeInfo, dtype, copyStrides, context, nullify); }
+  private native void allocate(@Cast("sd::LongType*") LongBuffer shapeInfo, @Cast("const sd::DataType") int dtype, @Cast("const bool") boolean copyStrides/*=false*/,
+            LaunchContext context/*=LaunchContext::defaultContext()*/, @Cast("const bool") boolean nullify/*=true*/);
+  public NDArray(@Cast("sd::LongType*") LongBuffer shapeInfo, @Cast("const sd::DataType") int dtype) { super((Pointer)null); allocate(shapeInfo, dtype); }
+  private native void allocate(@Cast("sd::LongType*") LongBuffer shapeInfo, @Cast("const sd::DataType") int dtype);
+  public NDArray(@Cast("sd::LongType*") long[] shapeInfo, @Cast("const sd::DataType") int dtype, @Cast("const bool") boolean copyStrides/*=false*/,
+            LaunchContext context/*=LaunchContext::defaultContext()*/, @Cast("const bool") boolean nullify/*=true*/) { super((Pointer)null); allocate(shapeInfo, dtype, copyStrides, context, nullify); }
+  private native void allocate(@Cast("sd::LongType*") long[] shapeInfo, @Cast("const sd::DataType") int dtype, @Cast("const bool") boolean copyStrides/*=false*/,
+            LaunchContext context/*=LaunchContext::defaultContext()*/, @Cast("const bool") boolean nullify/*=true*/);
+  public NDArray(@Cast("sd::LongType*") long[] shapeInfo, @Cast("const sd::DataType") int dtype) { super((Pointer)null); allocate(shapeInfo, dtype); }
+  private native void allocate(@Cast("sd::LongType*") long[] shapeInfo, @Cast("const sd::DataType") int dtype);
 
   /**
    *  this constructor creates new array using shape information contained in vector argument
    */
-  public NDArray(@Cast("const char") byte order, @Cast("sd::LongType*") @StdVector LongPointer shape, @Cast("sd::DataType") int dtype/*=sd::DOUBLE*/,
+  public NDArray(byte order, @Cast("sd::LongType*") @StdVector LongPointer shape, @Cast("sd::DataType") int dtype/*=sd::DOUBLE*/,
             LaunchContext context/*=LaunchContext::defaultContext()*/) { super((Pointer)null); allocate(order, shape, dtype, context); }
-  private native void allocate(@Cast("const char") byte order, @Cast("sd::LongType*") @StdVector LongPointer shape, @Cast("sd::DataType") int dtype/*=sd::DOUBLE*/,
+  private native void allocate(byte order, @Cast("sd::LongType*") @StdVector LongPointer shape, @Cast("sd::DataType") int dtype/*=sd::DOUBLE*/,
             LaunchContext context/*=LaunchContext::defaultContext()*/);
-  public NDArray(@Cast("const char") byte order, @Cast("sd::LongType*") @StdVector LongPointer shape) { super((Pointer)null); allocate(order, shape); }
-  private native void allocate(@Cast("const char") byte order, @Cast("sd::LongType*") @StdVector LongPointer shape);
+  public NDArray(byte order, @Cast("sd::LongType*") @StdVector LongPointer shape) { super((Pointer)null); allocate(order, shape); }
+  private native void allocate(byte order, @Cast("sd::LongType*") @StdVector LongPointer shape);
+  public NDArray(byte order, @Cast("sd::LongType*") @StdVector LongBuffer shape, @Cast("sd::DataType") int dtype/*=sd::DOUBLE*/,
+            LaunchContext context/*=LaunchContext::defaultContext()*/) { super((Pointer)null); allocate(order, shape, dtype, context); }
+  private native void allocate(byte order, @Cast("sd::LongType*") @StdVector LongBuffer shape, @Cast("sd::DataType") int dtype/*=sd::DOUBLE*/,
+            LaunchContext context/*=LaunchContext::defaultContext()*/);
+  public NDArray(byte order, @Cast("sd::LongType*") @StdVector LongBuffer shape) { super((Pointer)null); allocate(order, shape); }
+  private native void allocate(byte order, @Cast("sd::LongType*") @StdVector LongBuffer shape);
+  public NDArray(byte order, @Cast("sd::LongType*") @StdVector long[] shape, @Cast("sd::DataType") int dtype/*=sd::DOUBLE*/,
+            LaunchContext context/*=LaunchContext::defaultContext()*/) { super((Pointer)null); allocate(order, shape, dtype, context); }
+  private native void allocate(byte order, @Cast("sd::LongType*") @StdVector long[] shape, @Cast("sd::DataType") int dtype/*=sd::DOUBLE*/,
+            LaunchContext context/*=LaunchContext::defaultContext()*/);
+  public NDArray(byte order, @Cast("sd::LongType*") @StdVector long[] shape) { super((Pointer)null); allocate(order, shape); }
+  private native void allocate(byte order, @Cast("sd::LongType*") @StdVector long[] shape);
 
   /**
    * This constructor creates new array with elements copied from data and using shape information stored in shape,
    * elements from data will be casted to dtype
    */
-  public NDArray(@Cast("char") byte order, @Cast("sd::LongType*") @StdVector LongPointer shape,  @StdVector DoublePointer data, @Cast("sd::DataType") int dtype/*=sd::DOUBLE*/,
+  public NDArray(char order, @Cast("sd::LongType*") @StdVector LongPointer shape,  @StdVector DoublePointer data, @Cast("sd::DataType") int dtype/*=sd::DOUBLE*/,
             LaunchContext context/*=LaunchContext::defaultContext()*/) { super((Pointer)null); allocate(order, shape, data, dtype, context); }
-  private native void allocate(@Cast("char") byte order, @Cast("sd::LongType*") @StdVector LongPointer shape,  @StdVector DoublePointer data, @Cast("sd::DataType") int dtype/*=sd::DOUBLE*/,
+  private native void allocate(char order, @Cast("sd::LongType*") @StdVector LongPointer shape,  @StdVector DoublePointer data, @Cast("sd::DataType") int dtype/*=sd::DOUBLE*/,
             LaunchContext context/*=LaunchContext::defaultContext()*/);
-  public NDArray(@Cast("char") byte order, @Cast("sd::LongType*") @StdVector LongPointer shape,  @StdVector DoublePointer data) { super((Pointer)null); allocate(order, shape, data); }
-  private native void allocate(@Cast("char") byte order, @Cast("sd::LongType*") @StdVector LongPointer shape,  @StdVector DoublePointer data);
-  public NDArray(@Cast("char") byte order, @Cast("sd::LongType*") @StdVector LongPointer shape,  @StdVector DoubleBuffer data, @Cast("sd::DataType") int dtype/*=sd::DOUBLE*/,
+  public NDArray(char order, @Cast("sd::LongType*") @StdVector LongPointer shape,  @StdVector DoublePointer data) { super((Pointer)null); allocate(order, shape, data); }
+  private native void allocate(char order, @Cast("sd::LongType*") @StdVector LongPointer shape,  @StdVector DoublePointer data);
+  public NDArray(char order, @Cast("sd::LongType*") @StdVector LongBuffer shape,  @StdVector DoubleBuffer data, @Cast("sd::DataType") int dtype/*=sd::DOUBLE*/,
             LaunchContext context/*=LaunchContext::defaultContext()*/) { super((Pointer)null); allocate(order, shape, data, dtype, context); }
-  private native void allocate(@Cast("char") byte order, @Cast("sd::LongType*") @StdVector LongPointer shape,  @StdVector DoubleBuffer data, @Cast("sd::DataType") int dtype/*=sd::DOUBLE*/,
+  private native void allocate(char order, @Cast("sd::LongType*") @StdVector LongBuffer shape,  @StdVector DoubleBuffer data, @Cast("sd::DataType") int dtype/*=sd::DOUBLE*/,
             LaunchContext context/*=LaunchContext::defaultContext()*/);
-  public NDArray(@Cast("char") byte order, @Cast("sd::LongType*") @StdVector LongPointer shape,  @StdVector DoubleBuffer data) { super((Pointer)null); allocate(order, shape, data); }
-  private native void allocate(@Cast("char") byte order, @Cast("sd::LongType*") @StdVector LongPointer shape,  @StdVector DoubleBuffer data);
-  public NDArray(@Cast("char") byte order, @Cast("sd::LongType*") @StdVector LongPointer shape,  @StdVector double[] data, @Cast("sd::DataType") int dtype/*=sd::DOUBLE*/,
+  public NDArray(char order, @Cast("sd::LongType*") @StdVector LongBuffer shape,  @StdVector DoubleBuffer data) { super((Pointer)null); allocate(order, shape, data); }
+  private native void allocate(char order, @Cast("sd::LongType*") @StdVector LongBuffer shape,  @StdVector DoubleBuffer data);
+  public NDArray(char order, @Cast("sd::LongType*") @StdVector long[] shape,  @StdVector double[] data, @Cast("sd::DataType") int dtype/*=sd::DOUBLE*/,
             LaunchContext context/*=LaunchContext::defaultContext()*/) { super((Pointer)null); allocate(order, shape, data, dtype, context); }
-  private native void allocate(@Cast("char") byte order, @Cast("sd::LongType*") @StdVector LongPointer shape,  @StdVector double[] data, @Cast("sd::DataType") int dtype/*=sd::DOUBLE*/,
+  private native void allocate(char order, @Cast("sd::LongType*") @StdVector long[] shape,  @StdVector double[] data, @Cast("sd::DataType") int dtype/*=sd::DOUBLE*/,
             LaunchContext context/*=LaunchContext::defaultContext()*/);
-  public NDArray(@Cast("char") byte order, @Cast("sd::LongType*") @StdVector LongPointer shape,  @StdVector double[] data) { super((Pointer)null); allocate(order, shape, data); }
-  private native void allocate(@Cast("char") byte order, @Cast("sd::LongType*") @StdVector LongPointer shape,  @StdVector double[] data);
+  public NDArray(char order, @Cast("sd::LongType*") @StdVector long[] shape,  @StdVector double[] data) { super((Pointer)null); allocate(order, shape, data); }
+  private native void allocate(char order, @Cast("sd::LongType*") @StdVector long[] shape,  @StdVector double[] data);
 
   /**
    *  this constructor creates new array using given buffer (without memory allocation) and shape information stored in
    * shape
    */
-  public NDArray(Pointer buffer, @Cast("char") byte order, @Cast("sd::LongType*") @StdVector LongPointer shape, @Cast("sd::DataType") int dtype,
+  public NDArray(Pointer buffer, char order, @Cast("sd::LongType*") @StdVector LongPointer shape, @Cast("sd::DataType") int dtype,
             LaunchContext context/*=LaunchContext::defaultContext()*/, @Cast("const bool") boolean isBuffAlloc/*=false*/) { super((Pointer)null); allocate(buffer, order, shape, dtype, context, isBuffAlloc); }
-  private native void allocate(Pointer buffer, @Cast("char") byte order, @Cast("sd::LongType*") @StdVector LongPointer shape, @Cast("sd::DataType") int dtype,
+  private native void allocate(Pointer buffer, char order, @Cast("sd::LongType*") @StdVector LongPointer shape, @Cast("sd::DataType") int dtype,
             LaunchContext context/*=LaunchContext::defaultContext()*/, @Cast("const bool") boolean isBuffAlloc/*=false*/);
-  public NDArray(Pointer buffer, @Cast("char") byte order, @Cast("sd::LongType*") @StdVector LongPointer shape, @Cast("sd::DataType") int dtype) { super((Pointer)null); allocate(buffer, order, shape, dtype); }
-  private native void allocate(Pointer buffer, @Cast("char") byte order, @Cast("sd::LongType*") @StdVector LongPointer shape, @Cast("sd::DataType") int dtype);
+  public NDArray(Pointer buffer, char order, @Cast("sd::LongType*") @StdVector LongPointer shape, @Cast("sd::DataType") int dtype) { super((Pointer)null); allocate(buffer, order, shape, dtype); }
+  private native void allocate(Pointer buffer, char order, @Cast("sd::LongType*") @StdVector LongPointer shape, @Cast("sd::DataType") int dtype);
+  public NDArray(Pointer buffer, char order, @Cast("sd::LongType*") @StdVector LongBuffer shape, @Cast("sd::DataType") int dtype,
+            LaunchContext context/*=LaunchContext::defaultContext()*/, @Cast("const bool") boolean isBuffAlloc/*=false*/) { super((Pointer)null); allocate(buffer, order, shape, dtype, context, isBuffAlloc); }
+  private native void allocate(Pointer buffer, char order, @Cast("sd::LongType*") @StdVector LongBuffer shape, @Cast("sd::DataType") int dtype,
+            LaunchContext context/*=LaunchContext::defaultContext()*/, @Cast("const bool") boolean isBuffAlloc/*=false*/);
+  public NDArray(Pointer buffer, char order, @Cast("sd::LongType*") @StdVector LongBuffer shape, @Cast("sd::DataType") int dtype) { super((Pointer)null); allocate(buffer, order, shape, dtype); }
+  private native void allocate(Pointer buffer, char order, @Cast("sd::LongType*") @StdVector LongBuffer shape, @Cast("sd::DataType") int dtype);
+  public NDArray(Pointer buffer, char order, @Cast("sd::LongType*") @StdVector long[] shape, @Cast("sd::DataType") int dtype,
+            LaunchContext context/*=LaunchContext::defaultContext()*/, @Cast("const bool") boolean isBuffAlloc/*=false*/) { super((Pointer)null); allocate(buffer, order, shape, dtype, context, isBuffAlloc); }
+  private native void allocate(Pointer buffer, char order, @Cast("sd::LongType*") @StdVector long[] shape, @Cast("sd::DataType") int dtype,
+            LaunchContext context/*=LaunchContext::defaultContext()*/, @Cast("const bool") boolean isBuffAlloc/*=false*/);
+  public NDArray(Pointer buffer, char order, @Cast("sd::LongType*") @StdVector long[] shape, @Cast("sd::DataType") int dtype) { super((Pointer)null); allocate(buffer, order, shape, dtype); }
+  private native void allocate(Pointer buffer, char order, @Cast("sd::LongType*") @StdVector long[] shape, @Cast("sd::DataType") int dtype);
 
 
   // Static helper methods
   // Static helper methods
-  public native @Cast("sd::LongType*") LongPointer reshapeShapeInfo( NDArray array, @Cast("char") byte order, @Cast("sd::LongType*") @StdVector LongPointer newShape);
+  public native @Cast("sd::LongType*") LongPointer reshapeShapeInfo( NDArray array, char order, @Cast("sd::LongType*") @StdVector LongPointer newShape);
+  public native @Cast("sd::LongType*") LongBuffer reshapeShapeInfo( NDArray array, char order, @Cast("sd::LongType*") @StdVector LongBuffer newShape);
+  public native @Cast("sd::LongType*") long[] reshapeShapeInfo( NDArray array, char order, @Cast("sd::LongType*") @StdVector long[] newShape);
   public native @Cast("const sd::LongType*") LongPointer modifyShapeForAssign( NDArray thisArray,  NDArray other);
   public native void copyDataForAssign(NDArray thisArray,  NDArray other, @Cast("const sd::LongType*") LongPointer otherShapeInfo, @Cast("bool") boolean allowParallelism);
+  public native void copyDataForAssign(NDArray thisArray,  NDArray other, @Cast("const sd::LongType*") LongBuffer otherShapeInfo, @Cast("bool") boolean allowParallelism);
+  public native void copyDataForAssign(NDArray thisArray,  NDArray other, @Cast("const sd::LongType*") long[] otherShapeInfo, @Cast("bool") boolean allowParallelism);
   public native void validateAssign( NDArray thisArray,  NDArray other);
 
 
@@ -6448,16 +7509,8 @@ public static final int
   /**
    * This method blocks until asynchronous operation finishes
    */
-  public native void synchronize(@Cast("const char*") BytePointer msg);
-  public native void synchronize(String msg);
-
-  /**
-   * Like synchronize() but skips only during CUDA graph CAPTURE, not during REPLAY.
-   * Use this when a gap op must flush the default context stream before its
-   * stack NDArrays are destroyed and freed via cudaFreeAsync on the DSP stream.
-   */
-  public native void synchronizeExecStream(@Cast("const char*") BytePointer msg);
-  public native void synchronizeExecStream(String msg);
+  public native void synchronize(@Cast("char*") String msg);
+  public native void synchronize(@Cast("char*") BytePointer msg);
 
   /**
    * This method allows to set _isAttached flag
@@ -6538,6 +7591,8 @@ public static final int
    *  repeats - number of repetitions
    */
   public native @ByVal NDArray repeat(int axis, @Cast("sd::LongType*") @StdVector LongPointer repeats);
+  public native @ByVal NDArray repeat(int axis, @Cast("sd::LongType*") @StdVector LongBuffer repeats);
+  public native @ByVal NDArray repeat(int axis, @Cast("sd::LongType*") @StdVector long[] repeats);
 
   /**
    * This method fills this array with zeros
@@ -6558,6 +7613,8 @@ public static final int
    *  repeats - vector containing numbers of repetition for elements at given axis
    */
   public native void repeat(int axis, @Cast("sd::LongType*") @StdVector LongPointer repeats, @ByRef NDArray target);
+  public native void repeat(int axis, @Cast("sd::LongType*") @StdVector LongBuffer repeats, @ByRef NDArray target);
+  public native void repeat(int axis, @Cast("sd::LongType*") @StdVector long[] repeats, @ByRef NDArray target);
 
   /**
    *  cast array elements to given dtype
@@ -6639,8 +7696,14 @@ public static final int
    *  permutes (in-place) the dimensions in array according to "dimensions" array
    */
   public native @Cast("bool") boolean permutei(@Cast("sd::LongType*") @StdVector LongPointer dimensions, @Cast("const bool") boolean copyToNewBuff, @Cast("const bool") boolean resetStrides);
+  public native @Cast("bool") boolean permutei(@Cast("sd::LongType*") @StdVector LongBuffer dimensions, @Cast("const bool") boolean copyToNewBuff, @Cast("const bool") boolean resetStrides);
+  public native @Cast("bool") boolean permutei(@Cast("sd::LongType*") @StdVector long[] dimensions, @Cast("const bool") boolean copyToNewBuff, @Cast("const bool") boolean resetStrides);
   public native @Cast("bool") boolean permutei(@Cast("sd::LongType*") LongPointer dimensions, int rank);
+  public native @Cast("bool") boolean permutei(@Cast("sd::LongType*") LongBuffer dimensions, int rank);
+  public native @Cast("bool") boolean permutei(@Cast("sd::LongType*") long[] dimensions, int rank);
   public native @Cast("bool") boolean permutei(@Cast("sd::LongType*") LongPointer dimensions, int rank, @Cast("const bool") boolean resetStrides);
+  public native @Cast("bool") boolean permutei(@Cast("sd::LongType*") LongBuffer dimensions, int rank, @Cast("const bool") boolean resetStrides);
+  public native @Cast("bool") boolean permutei(@Cast("sd::LongType*") long[] dimensions, int rank, @Cast("const bool") boolean resetStrides);
 
 
   public native @Cast("bool") boolean isFinite();
@@ -6655,26 +7718,32 @@ public static final int
    *  permutes the dimensions in array according to "dimensions" array, new array points on _buffer of this array
    */
   public native NDArray permute(@Cast("sd::LongType*") @StdVector LongPointer dimensions, @Cast("bool") boolean copyToNewBuff, @Cast("bool") boolean resetStrides);
+  public native NDArray permute(@Cast("sd::LongType*") @StdVector LongBuffer dimensions, @Cast("bool") boolean copyToNewBuff, @Cast("bool") boolean resetStrides);
+  public native NDArray permute(@Cast("sd::LongType*") @StdVector long[] dimensions, @Cast("bool") boolean copyToNewBuff, @Cast("bool") boolean resetStrides);
 
   public native NDArray permute(@Cast("sd::LongType*") LongPointer dimensions, int rank, @Cast("const bool") boolean copyToNewBuff, @Cast("const bool") boolean resetStrides);
+  public native NDArray permute(@Cast("sd::LongType*") LongBuffer dimensions, int rank, @Cast("const bool") boolean copyToNewBuff, @Cast("const bool") boolean resetStrides);
+  public native NDArray permute(@Cast("sd::LongType*") long[] dimensions, int rank, @Cast("const bool") boolean copyToNewBuff, @Cast("const bool") boolean resetStrides);
   
   
 
   public native void permute(@Cast("sd::LongType*") LongPointer dimensions, int rank, @ByRef NDArray target, @Cast("const bool") boolean resetStrides);
+  public native void permute(@Cast("sd::LongType*") LongBuffer dimensions, int rank, @ByRef NDArray target, @Cast("const bool") boolean resetStrides);
+  public native void permute(@Cast("sd::LongType*") long[] dimensions, int rank, @ByRef NDArray target, @Cast("const bool") boolean resetStrides);
 
   /**
 * This method streamlines given view or permuted array, and reallocates buffer
 */
-  public native void streamline(@Cast("char") byte order/*='a'*/);
+  public native void streamline(char order/*='a'*/);
   public native void streamline();
 
   /**
    *  prints information about array shape
    *  msg - message to print out
    */
-  public native void printShapeInfo(@Cast("const char*") BytePointer msg/*=nullptr*/);
+  public native void printShapeInfo(@Cast("char*") String msg/*=nullptr*/);
   public native void printShapeInfo();
-  public native void printShapeInfo(String msg/*=nullptr*/);
+  public native void printShapeInfo(@Cast("char*") BytePointer msg/*=nullptr*/);
 
   /**
    *  prints _buffer (if host = true) or _bufferD (if host = false) as it is, that is in current state without checking
@@ -6686,14 +7755,14 @@ public static final int
    *  msg - message to print out
    *  limit - number of array elements to print out
    */
-  public native void printIndexedBuffer(@Cast("const char*") BytePointer msg/*=nullptr*/, @Cast("sd::LongType") long _limit/*=-1*/);
+  public native void printIndexedBuffer(@Cast("char*") String msg/*=nullptr*/, @Cast("sd::LongType") long _limit/*=-1*/);
   public native void printIndexedBuffer();
-  public native void printIndexedBuffer(String msg/*=nullptr*/, @Cast("sd::LongType") long _limit/*=-1*/);
+  public native void printIndexedBuffer(@Cast("char*") BytePointer msg/*=nullptr*/, @Cast("sd::LongType") long _limit/*=-1*/);
 
-  public native @StdString BytePointer asIndexedString(@Cast("sd::LongType") long _limit/*=-1*/);
-  public native @StdString BytePointer asIndexedString();
-  public native @StdString BytePointer asString(@Cast("sd::LongType") long _limit/*=-1*/);
-  public native @StdString BytePointer asString();
+  public native @StdString @Cast({"char*", "std::string*"}) BytePointer asIndexedString(@Cast("sd::LongType") long _limit/*=-1*/);
+  public native @StdString @Cast({"char*", "std::string*"}) BytePointer asIndexedString();
+  public native @StdString @Cast({"char*", "std::string*"}) BytePointer asString(@Cast("sd::LongType") long _limit/*=-1*/);
+  public native @StdString @Cast({"char*", "std::string*"}) BytePointer asString();
 
   /**
    *  this method assigns values of given array to this one
@@ -6710,7 +7779,7 @@ public static final int
   /**
    *  returns new copy of this array, optionally in different order
    */
-  public native NDArray dup(@Cast("const char") byte newOrder/*='a'*/, @Cast("bool") boolean forceOriginalBuffer/*=false*/);
+  public native NDArray dup(byte newOrder/*='a'*/, @Cast("bool") boolean forceOriginalBuffer/*=false*/);
   public native NDArray dup();
 
 
@@ -6757,6 +7826,8 @@ public static final int
    *  dimensions - array of dimensions to point on
    */
   public native @Cast("sd::LongType") long tensorsAlongDimension(@Cast("sd::LongType*") @StdVector LongPointer dimensions);
+  public native @Cast("sd::LongType") long tensorsAlongDimension(@Cast("sd::LongType*") @StdVector LongBuffer dimensions);
+  public native @Cast("sd::LongType") long tensorsAlongDimension(@Cast("sd::LongType*") @StdVector long[] dimensions);
 
   /**
    *  returns true if elements of two arrays are equal to within given epsilon value
@@ -6834,8 +7905,12 @@ public static final int
    *  copyToNewBuff - if true then old buffer will be copied to new buffer if last one will be allocated after reshaping
    *  if there was permute applied before or there are weird strides, then new buffer is allocated for array
    */
-  public native @Cast("bool") boolean reshapei(@Cast("const char") byte order, @Cast("sd::LongType*") @StdVector LongPointer shape);
+  public native @Cast("bool") boolean reshapei(byte order, @Cast("sd::LongType*") @StdVector LongPointer shape);
+  public native @Cast("bool") boolean reshapei(byte order, @Cast("sd::LongType*") @StdVector LongBuffer shape);
+  public native @Cast("bool") boolean reshapei(byte order, @Cast("sd::LongType*") @StdVector long[] shape);
   public native @Cast("bool") boolean reshapei(@Cast("sd::LongType*") @StdVector LongPointer shape);
+  public native @Cast("bool") boolean reshapei(@Cast("sd::LongType*") @StdVector LongBuffer shape);
+  public native @Cast("bool") boolean reshapei(@Cast("sd::LongType*") @StdVector long[] shape);
 
   public native void printStringInternalState();
   public native void printStringType();
@@ -6850,29 +7925,39 @@ public static final int
    * if permute have been applied before or there are weird strides, then new buffer is allocated for new array
    */
 
-  public native NDArray reshape(@Cast("char") byte order, @Cast("sd::LongType*") @StdVector LongPointer shape, @Cast("bool") boolean copyToNewBuff/*=true*/);
-  public native NDArray reshape(@Cast("char") byte order, @Cast("sd::LongType*") @StdVector LongPointer shape);
+  public native NDArray reshape(char order, @Cast("sd::LongType*") @StdVector LongPointer shape, @Cast("bool") boolean copyToNewBuff/*=true*/);
+  public native NDArray reshape(char order, @Cast("sd::LongType*") @StdVector LongPointer shape);
+  public native NDArray reshape(char order, @Cast("sd::LongType*") @StdVector LongBuffer shape, @Cast("bool") boolean copyToNewBuff/*=true*/);
+  public native NDArray reshape(char order, @Cast("sd::LongType*") @StdVector LongBuffer shape);
+  public native NDArray reshape(char order, @Cast("sd::LongType*") @StdVector long[] shape, @Cast("bool") boolean copyToNewBuff/*=true*/);
+  public native NDArray reshape(char order, @Cast("sd::LongType*") @StdVector long[] shape);
   
 
   /**
    *  calculate strides and set given order
    *  order - order to set
    */
-  public native void updateStrides(@Cast("const char") byte order);
+  public native void updateStrides(byte order);
 
-  public native NDArray newShapeNoCopy(@Cast("sd::LongType*") @StdVector LongPointer newShape, @Cast("const char") byte order);
+  public native NDArray newShapeNoCopy(@Cast("sd::LongType*") @StdVector LongPointer newShape, byte order);
+  public native NDArray newShapeNoCopy(@Cast("sd::LongType*") @StdVector LongBuffer newShape, byte order);
+  public native NDArray newShapeNoCopy(@Cast("sd::LongType*") @StdVector long[] newShape, byte order);
 
   /**
    *  change an array by repeating it the number of times given by reps (in-place operation)
    *  repeats - contains numbers of repetitions
    */
   public native void tilei(@Cast("sd::LongType*") @StdVector LongPointer repeats);
+  public native void tilei(@Cast("sd::LongType*") @StdVector LongBuffer repeats);
+  public native void tilei(@Cast("sd::LongType*") @StdVector long[] repeats);
 
   /**
    *  returns new array which is created by repeating of this array the number of times given by reps
    *  repeats - contains numbers of repetitions
    */
   public native @ByVal NDArray tile(@Cast("sd::LongType*") @StdVector LongPointer repeats);
+  public native @ByVal NDArray tile(@Cast("sd::LongType*") @StdVector LongBuffer repeats);
+  public native @ByVal NDArray tile(@Cast("sd::LongType*") @StdVector long[] repeats);
 
   /**
    *  change an array by repeating it the number of times given by reps (in-place operation)
@@ -6880,6 +7965,8 @@ public static final int
    *  target - where to store result
    */
   public native void tile(@Cast("sd::LongType*") @StdVector LongPointer repeats, @ByRef NDArray target);
+  public native void tile(@Cast("sd::LongType*") @StdVector LongBuffer repeats, @ByRef NDArray target);
+  public native void tile(@Cast("sd::LongType*") @StdVector long[] repeats, @ByRef NDArray target);
 
   /**
    *  change an array by repeating it the number of times to acquire the new shape which is the same as target shape
@@ -6921,7 +8008,7 @@ public static final int
    *  return vector with buffer which points on corresponding diagonal elements of array
    *  type - means of vector to be returned: column ('c') or row ('r')
    */
-  public native @ByVal NDArray diagonal(@Cast("const char") byte type);
+  public native @ByVal NDArray diagonal(byte type);
 
   /**
    * fill target matrix with given value in one or two directions from main diagonal:
@@ -6945,7 +8032,11 @@ public static final int
    * tile operation is done in place
    */
   public native @ByVal NDArray tileToShape(@Cast("const sd::LongType*") LongPointer shapeInfo);
+  public native @ByVal NDArray tileToShape(@Cast("const sd::LongType*") LongBuffer shapeInfo);
+  public native @ByVal NDArray tileToShape(@Cast("const sd::LongType*") long[] shapeInfo);
   public native void tileToShape(@Cast("sd::LongType*") @StdVector LongPointer shape, @ByRef NDArray target);
+  public native void tileToShape(@Cast("sd::LongType*") @StdVector LongBuffer shape, @ByRef NDArray target);
+  public native void tileToShape(@Cast("sd::LongType*") @StdVector long[] shape, @ByRef NDArray target);
 // #ifndef __JAVACPP_HACK__
 // #endif
 
@@ -6962,11 +8053,21 @@ public static final int
 
   public native @ByVal ResultSet multipleTensorsAlongDimension(@Cast("sd::LongType*") @StdVector LongPointer indices,
                                             @Cast("sd::LongType*") @StdVector LongPointer dimensions);
+  public native @ByVal ResultSet multipleTensorsAlongDimension(@Cast("sd::LongType*") @StdVector LongBuffer indices,
+                                            @Cast("sd::LongType*") @StdVector LongBuffer dimensions);
+  public native @ByVal ResultSet multipleTensorsAlongDimension(@Cast("sd::LongType*") @StdVector long[] indices,
+                                            @Cast("sd::LongType*") @StdVector long[] dimensions);
 
   public native @ByVal ResultSet allTensorsAlongDimension(@Cast("sd::LongType*") @StdVector LongPointer dimensions);
+  public native @ByVal ResultSet allTensorsAlongDimension(@Cast("sd::LongType*") @StdVector LongBuffer dimensions);
+  public native @ByVal ResultSet allTensorsAlongDimension(@Cast("sd::LongType*") @StdVector long[] dimensions);
 
   public native void printAllTensorsAlongDimension(@Cast("sd::LongType*") @StdVector LongPointer dimensions);
+  public native void printAllTensorsAlongDimension(@Cast("sd::LongType*") @StdVector LongBuffer dimensions);
+  public native void printAllTensorsAlongDimension(@Cast("sd::LongType*") @StdVector long[] dimensions);
   public native void printTensorAlongDimension(@Cast("sd::LongType") long index,@Cast("sd::LongType*") @StdVector LongPointer dimensions);
+  public native void printTensorAlongDimension(@Cast("sd::LongType") long index,@Cast("sd::LongType*") @StdVector LongBuffer dimensions);
+  public native void printTensorAlongDimension(@Cast("sd::LongType") long index,@Cast("sd::LongType*") @StdVector long[] dimensions);
 
   public native @ByVal ResultSet allExamples();
 
@@ -6974,13 +8075,15 @@ public static final int
    *  set _shapeInfo
    */
   public native void setShapeInfo(@Cast("sd::LongType*") LongPointer shapeInfo);
+  public native void setShapeInfo(@Cast("sd::LongType*") LongBuffer shapeInfo);
+  public native void setShapeInfo(@Cast("sd::LongType*") long[] shapeInfo);
   public native void setShapeInfo(ShapeDescriptor descriptor);
   public native void setShapeInfo(@Const ConstantShapeBuffer shapeBuffer);
 
   /**
    *  returns absolute offset which corresponds to given sequential index
    */
-  public native @Cast("sd::LongType") long getOffset(@Const @Cast("sd::LongType") long i);
+  public native @Cast("sd::LongType") long getOffset(@Cast("const sd::LongType") long i);
 
   /**
    *  returns reference on array element with given index
@@ -7009,7 +8112,7 @@ public static final int
   /**
    *  returns order of array
    */
-  public native @Cast("char") byte ordering();
+  public native char ordering();
 
   /**
    *  return _isView
@@ -7059,6 +8162,8 @@ public static final int
   // returns true if arrays have same shape
   public native @Cast("bool") boolean isSameShape(NDArray other);
   public native @Cast("bool") boolean isSameShape(@Cast("sd::LongType*") @StdVector LongPointer shape);
+  public native @Cast("bool") boolean isSameShape(@Cast("sd::LongType*") @StdVector LongBuffer shape);
+  public native @Cast("bool") boolean isSameShape(@Cast("sd::LongType*") @StdVector long[] shape);
   public native @Cast("bool") boolean areSameShapeAndType(@ByRef NDArray other);
 
   /**
@@ -7098,11 +8203,11 @@ public static final int
    *  returns array-scalar containing element of this array with given index
    *  i - element index in array
    */
-  public native @ByVal NDArray e(@Const @Cast("sd::LongType") long i);
+  public native @ByVal NDArray e(@Cast("const sd::LongType") long i);
 
 
 
-  public native void p(@Const @Cast("sd::LongType") long i, NDArray value);
+  public native void p(@Cast("const sd::LongType") long i, NDArray value);
 
   /**
    *  assigns given scalar to 2D array element by given indexes
@@ -7118,7 +8223,7 @@ public static final int
    *  k - depth
    *  value - scalar value to assign
    */
-  public native void p(@Const @Cast("sd::LongType") long i, @Const @Cast("sd::LongType") long j, @Const @Cast("sd::LongType") long k, @Const @Cast("sd::LongType") long l, NDArray value);
+  public native void p(@Cast("const sd::LongType") long i, @Cast("const sd::LongType") long j, @Cast("const sd::LongType") long k, @Cast("const sd::LongType") long l, NDArray value);
 
   /**
    *  returns true if array is 2D
@@ -7145,6 +8250,8 @@ public static final int
    *  posOfNonUnityDim - one dimension with value &gt; 1
    */
   public native @Cast("bool") boolean isCommonVector(@Cast("sd::LongType*") @ByRef LongPointer posOfNonUnityDim);
+  public native @Cast("bool") boolean isCommonVector(@Cast("sd::LongType*") @ByRef LongBuffer posOfNonUnityDim);
+  public native @Cast("bool") boolean isCommonVector(@Cast("sd::LongType*") @ByRef long[] posOfNonUnityDim);
 
   /**
    *  returns true if array is scalar
@@ -7194,9 +8301,17 @@ public static final int
   public native @Cast("bool") @Name("operator ==") boolean equals(@ByRef NDArray other);
 
   public native @Cast("bool") @Name("operator !=") boolean notEquals(@ByRef NDArray other);
-  public NDArray(Pointer buffer, @Cast("const char") byte order, @Cast("sd::LongType*") @StdVector LongPointer shape, @Cast("sd::DataType") int dtype,
+  public NDArray(Pointer buffer, byte order, @Cast("sd::LongType*") @StdVector LongPointer shape, @Cast("sd::DataType") int dtype,
             LaunchContext context, @Cast("const bool") boolean isBuffAlloc, @Cast("const bool") boolean isView, @Cast("sd::LongType") long offset) { super((Pointer)null); allocate(buffer, order, shape, dtype, context, isBuffAlloc, isView, offset); }
-  private native void allocate(Pointer buffer, @Cast("const char") byte order, @Cast("sd::LongType*") @StdVector LongPointer shape, @Cast("sd::DataType") int dtype,
+  private native void allocate(Pointer buffer, byte order, @Cast("sd::LongType*") @StdVector LongPointer shape, @Cast("sd::DataType") int dtype,
+            LaunchContext context, @Cast("const bool") boolean isBuffAlloc, @Cast("const bool") boolean isView, @Cast("sd::LongType") long offset);
+  public NDArray(Pointer buffer, byte order, @Cast("sd::LongType*") @StdVector LongBuffer shape, @Cast("sd::DataType") int dtype,
+            LaunchContext context, @Cast("const bool") boolean isBuffAlloc, @Cast("const bool") boolean isView, @Cast("sd::LongType") long offset) { super((Pointer)null); allocate(buffer, order, shape, dtype, context, isBuffAlloc, isView, offset); }
+  private native void allocate(Pointer buffer, byte order, @Cast("sd::LongType*") @StdVector LongBuffer shape, @Cast("sd::DataType") int dtype,
+            LaunchContext context, @Cast("const bool") boolean isBuffAlloc, @Cast("const bool") boolean isView, @Cast("sd::LongType") long offset);
+  public NDArray(Pointer buffer, byte order, @Cast("sd::LongType*") @StdVector long[] shape, @Cast("sd::DataType") int dtype,
+            LaunchContext context, @Cast("const bool") boolean isBuffAlloc, @Cast("const bool") boolean isView, @Cast("sd::LongType") long offset) { super((Pointer)null); allocate(buffer, order, shape, dtype, context, isBuffAlloc, isView, offset); }
+  private native void allocate(Pointer buffer, byte order, @Cast("sd::LongType*") @StdVector long[] shape, @Cast("sd::DataType") int dtype,
             LaunchContext context, @Cast("const bool") boolean isBuffAlloc, @Cast("const bool") boolean isView, @Cast("sd::LongType") long offset);
 // #ifndef __JAVACPP_HACK__
 // #endif
@@ -7433,6 +8548,8 @@ public static final int
   public native NDArray readRaw(int idx);
   public native @Cast("sd::Status") int write(int idx, NDArray array);
   public native NDArray pick(@Cast("sd::LongType*") @StdVector LongPointer indices);
+  public native NDArray pick(@Cast("sd::LongType*") @StdVector LongBuffer indices);
+  public native NDArray pick(@Cast("sd::LongType*") @StdVector long[] indices);
   public native @Cast("bool") boolean isWritten(int index);
 
   public native @Cast("sd::LongType*") @StdVector LongPointer shape();
@@ -7441,7 +8558,7 @@ public static final int
   public native void unstack(NDArray array, @Cast("sd::LongType") long axis);
 
   public native @ByRef IntIntPair id();
-  public native @StdString @ByRef BytePointer name();
+  public native @StdString @ByRef @Cast({"char*", "std::string*"}) BytePointer name();
   // sd::memory::Workspace* workspace();
   public native LaunchContext context();
   public native NDArrayList clone();
@@ -7600,6 +8717,13 @@ public static final int
 
   public native void setSeed(int seed);
   public native void setSeed(@Cast("uint64_t") long seed);
+  // Node seed with the constructor's rule (0 maps to the default node state), usable on the
+  // device: a kernel that derives a stateless generator from a device-resident state (dropout's
+  // RandomGenerator(DROPOUT_ROOT_SEED, nodeState)) builds it from a host-made template plus this.
+  // Root state only (the node state is kept). The root never advances, so a device-side
+  // copy of another generator's state (randomStateAssign) carries its root to the host here.
+  public native void setRootState(@Cast("sd::LongType") long rootState);
+  public native void setNodeSeed(@Cast("sd::LongType") long nodeSeed);
 
   public native @Cast("sd::LongType") long rootState();
   public native @Cast("sd::LongType") long nodeState();
@@ -7798,20 +8922,20 @@ public static final int
 
   public Variable(@Cast("bool") boolean placeHolder) { super((Pointer)null); allocate(placeHolder); }
   private native void allocate(@Cast("bool") boolean placeHolder);
-  public Variable(NDArray arrayw, @Cast("const char*") BytePointer name, int id, int idx/*=0*/) { super((Pointer)null); allocate(arrayw, name, id, idx); }
-  private native void allocate(NDArray arrayw, @Cast("const char*") BytePointer name, int id, int idx/*=0*/);
-  public Variable(NDArray arrayw, @Cast("const char*") BytePointer name, int id) { super((Pointer)null); allocate(arrayw, name, id); }
-  private native void allocate(NDArray arrayw, @Cast("const char*") BytePointer name, int id);
-  public Variable(NDArray arrayw, String name, int id, int idx/*=0*/) { super((Pointer)null); allocate(arrayw, name, id, idx); }
-  private native void allocate(NDArray arrayw, String name, int id, int idx/*=0*/);
-  public Variable(NDArray arrayw, String name, int id) { super((Pointer)null); allocate(arrayw, name, id); }
-  private native void allocate(NDArray arrayw, String name, int id);
-  public Variable(NDArray array/*=nullptr*/, @Cast("const char*") BytePointer name/*=nullptr*/) { super((Pointer)null); allocate(array, name); }
-  private native void allocate(NDArray array/*=nullptr*/, @Cast("const char*") BytePointer name/*=nullptr*/);
+  public Variable(NDArray arrayw, @Cast("char*") String name, int id, int idx/*=0*/) { super((Pointer)null); allocate(arrayw, name, id, idx); }
+  private native void allocate(NDArray arrayw, @Cast("char*") String name, int id, int idx/*=0*/);
+  public Variable(NDArray arrayw, @Cast("char*") String name, int id) { super((Pointer)null); allocate(arrayw, name, id); }
+  private native void allocate(NDArray arrayw, @Cast("char*") String name, int id);
+  public Variable(NDArray arrayw, @Cast("char*") BytePointer name, int id, int idx/*=0*/) { super((Pointer)null); allocate(arrayw, name, id, idx); }
+  private native void allocate(NDArray arrayw, @Cast("char*") BytePointer name, int id, int idx/*=0*/);
+  public Variable(NDArray arrayw, @Cast("char*") BytePointer name, int id) { super((Pointer)null); allocate(arrayw, name, id); }
+  private native void allocate(NDArray arrayw, @Cast("char*") BytePointer name, int id);
+  public Variable(NDArray array/*=nullptr*/, @Cast("char*") String name/*=nullptr*/) { super((Pointer)null); allocate(array, name); }
+  private native void allocate(NDArray array/*=nullptr*/, @Cast("char*") String name/*=nullptr*/);
   public Variable() { super((Pointer)null); allocate(); }
   private native void allocate();
-  public Variable(NDArray array/*=nullptr*/, String name/*=nullptr*/) { super((Pointer)null); allocate(array, name); }
-  private native void allocate(NDArray array/*=nullptr*/, String name/*=nullptr*/);
+  public Variable(NDArray array/*=nullptr*/, @Cast("char*") BytePointer name/*=nullptr*/) { super((Pointer)null); allocate(array, name); }
+  private native void allocate(NDArray array/*=nullptr*/, @Cast("char*") BytePointer name/*=nullptr*/);
 
 // #ifndef __JAVACPP_HACK__
 // #endif
@@ -7848,8 +8972,8 @@ public static final int
   public native void setId(int id);
   public native void setId(int id, int idx);
 
-  public native @StdString BytePointer getName();
-  public native void setName(@StdString BytePointer name);
+  public native @StdString @Cast({"char*", "std::string*"}) BytePointer getName();
+  public native void setName(@StdString @Cast({"char*", "std::string*"}) BytePointer name);
 
   public native @Cast("sd::LongType*") @StdVector LongPointer shape();
 
@@ -7897,15 +9021,6 @@ public static final int
     static { Loader.load(); }
     /** Pointer cast constructor. Invokes {@link Pointer#Pointer(Pointer)}. */
     public VariablesSet(Pointer p) { super(p); }
-    /** Native array allocator. Access with {@link Pointer#position(long)}. */
-    public VariablesSet(long size) { super((Pointer)null); allocateArray(size); }
-    private native void allocateArray(long size);
-    @Override public VariablesSet position(long position) {
-        return (VariablesSet)super.position(position);
-    }
-    @Override public VariablesSet getPointer(long i) {
-        return new VariablesSet((Pointer)this).offsetAddress(i);
-    }
 
   public VariablesSet(@Cast("sd::Status") int status/*=sd::Status::OK*/) { super((Pointer)null); allocate(status); }
   private native void allocate(@Cast("sd::Status") int status/*=sd::Status::OK*/);
@@ -8040,12 +9155,12 @@ public static final int
         return new KeyPair((Pointer)this).offsetAddress(i);
     }
 
-  public KeyPair(int node/*=0*/, @Cast("const char*") BytePointer name/*=nullptr*/) { super((Pointer)null); allocate(node, name); }
-  private native void allocate(int node/*=0*/, @Cast("const char*") BytePointer name/*=nullptr*/);
+  public KeyPair(int node/*=0*/, @Cast("char*") String name/*=nullptr*/) { super((Pointer)null); allocate(node, name); }
+  private native void allocate(int node/*=0*/, @Cast("char*") String name/*=nullptr*/);
   public KeyPair() { super((Pointer)null); allocate(); }
   private native void allocate();
-  public KeyPair(int node/*=0*/, String name/*=nullptr*/) { super((Pointer)null); allocate(node, name); }
-  private native void allocate(int node/*=0*/, String name/*=nullptr*/);
+  public KeyPair(int node/*=0*/, @Cast("char*") BytePointer name/*=nullptr*/) { super((Pointer)null); allocate(node, name); }
+  private native void allocate(int node/*=0*/, @Cast("char*") BytePointer name/*=nullptr*/);
 
   public native @Cast("bool") @Name("operator <") boolean lessThan(@Const @ByRef KeyPair other);
 
@@ -8077,14 +9192,14 @@ public static final int
   public Stash() { super((Pointer)null); allocate(); }
   private native void allocate();
 
-  public native void storeArray(int nodeId, @Cast("const char*") BytePointer name, NDArray array);
-  public native void storeArray(int nodeId, String name, NDArray array);
+  public native void storeArray(int nodeId, @Cast("char*") String name, NDArray array);
+  public native void storeArray(int nodeId, @Cast("char*") BytePointer name, NDArray array);
 
-  public native @Cast("bool") boolean checkStash(int nodeId, @Cast("const char*") BytePointer name);
-  public native @Cast("bool") boolean checkStash(int nodeId, String name);
+  public native @Cast("bool") boolean checkStash(int nodeId, @Cast("char*") String name);
+  public native @Cast("bool") boolean checkStash(int nodeId, @Cast("char*") BytePointer name);
 
-  public native NDArray extractArray(int nodeId, @Cast("const char*") BytePointer name);
-  public native NDArray extractArray(int nodeId, String name);
+  public native NDArray extractArray(int nodeId, @Cast("char*") String name);
+  public native NDArray extractArray(int nodeId, @Cast("char*") BytePointer name);
 
   public native void clear();
 }
@@ -8161,17 +9276,17 @@ public static final int
 
   public native @Cast("bool") boolean hasExternalVariable(int it);
   public native @Cast("bool") boolean hasExternalVariable(@ByRef IntIntPair pair);
-  public native @Cast("bool") boolean hasExternalVariable(@StdString BytePointer symbol);
+  public native @Cast("bool") boolean hasExternalVariable(@StdString @Cast({"char*", "std::string*"}) BytePointer symbol);
 
   public native @Cast("bool") boolean hasVariable(int id);
   public native @Cast("bool") boolean hasVariable(int id, int idx);
   public native @Cast("bool") boolean hasVariable(@ByRef IntIntPair pair);
-  public native @Cast("bool") boolean hasVariable(@StdString BytePointer symbol);
+  public native @Cast("bool") boolean hasVariable(@StdString @Cast({"char*", "std::string*"}) BytePointer symbol);
 
   public native Variable getVariable(int id);
   public native Variable getVariable(int id, int idx);
   public native Variable getVariable(@ByRef IntIntPair pair);
-  public native Variable getVariable(@StdString BytePointer symbol);
+  public native Variable getVariable(@StdString @Cast({"char*", "std::string*"}) BytePointer symbol);
 
   public native @Cast("sd::graph::Variable**") @StdVector PointerPointer getVariables();
 
@@ -8534,26 +9649,26 @@ public static final int
    */
   public native void setExecutionTime(@Cast("sd::LongType") long nanos);
 
-  public native void startEvent(@Cast("const char*") BytePointer name);
-  public native void startEvent(String name);
-  public native void recordEvent(@Cast("const char*") BytePointer name);
-  public native void recordEvent(String name);
-  public native void deleteEvent(@Cast("const char*") BytePointer name);
-  public native void deleteEvent(String name);
+  public native void startEvent(@Cast("char*") String name);
+  public native void startEvent(@Cast("char*") BytePointer name);
+  public native void recordEvent(@Cast("char*") String name);
+  public native void recordEvent(@Cast("char*") BytePointer name);
+  public native void deleteEvent(@Cast("char*") String name);
+  public native void deleteEvent(@Cast("char*") BytePointer name);
 
   /**
    * This method saves time as delta from last saved time
    */
-  public native void spotEvent(@Cast("const char*") BytePointer name);
-  public native void spotEvent(String name);
+  public native void spotEvent(@Cast("char*") String name);
+  public native void spotEvent(@Cast("char*") BytePointer name);
 
   /**
    * This method returns pointer to NodeProfile by ID
    * PLEASE NOTE: this method will create new NodeProfile if there's none
    */
-  public native NodeProfile nodeById(int id, @Cast("const char*") BytePointer name/*=nullptr*/);
+  public native NodeProfile nodeById(int id, @Cast("char*") String name/*=nullptr*/);
   public native NodeProfile nodeById(int id);
-  public native NodeProfile nodeById(int id, String name/*=nullptr*/);
+  public native NodeProfile nodeById(int id, @Cast("char*") BytePointer name/*=nullptr*/);
   public native @Cast("bool") boolean nodeExists(int id);
 
   /**
@@ -8625,10 +9740,10 @@ public static final int
   public NodeProfile() { super((Pointer)null); allocate(); }
   private native void allocate();
 
-  public NodeProfile(int id, @Cast("const char*") BytePointer name) { super((Pointer)null); allocate(id, name); }
-  private native void allocate(int id, @Cast("const char*") BytePointer name);
-  public NodeProfile(int id, String name) { super((Pointer)null); allocate(id, name); }
-  private native void allocate(int id, String name);
+  public NodeProfile(int id, @Cast("char*") String name) { super((Pointer)null); allocate(id, name); }
+  private native void allocate(int id, @Cast("char*") String name);
+  public NodeProfile(int id, @Cast("char*") BytePointer name) { super((Pointer)null); allocate(id, name); }
+  private native void allocate(int id, @Cast("char*") BytePointer name);
 
   public native void setBuildTime(@Cast("sd::LongType") long time);
   public native void setPreparationTime(@Cast("sd::LongType") long time);
@@ -8644,7 +9759,11 @@ public static final int
   public native void setTotalSize(@Cast("sd::LongType") long bytes);
 
   public native void addInputShape(@Cast("const sd::LongType*") LongPointer shapeInfo);
+  public native void addInputShape(@Cast("const sd::LongType*") LongBuffer shapeInfo);
+  public native void addInputShape(@Cast("const sd::LongType*") long[] shapeInfo);
   public native void addOutputShape(@Cast("const sd::LongType*") LongPointer shapeInfo);
+  public native void addOutputShape(@Cast("const sd::LongType*") LongBuffer shapeInfo);
+  public native void addOutputShape(@Cast("const sd::LongType*") long[] shapeInfo);
 
   public native @Cast("sd::LongType") long getActivationsSize();
   public native @Cast("sd::LongType") long getTemporarySize();
@@ -8653,7 +9772,7 @@ public static final int
 
   public native @Cast("sd::LongType") long getExecutionTime();
 
-  public native @StdString @ByRef BytePointer name();
+  public native @StdString @ByRef @Cast({"char*", "std::string*"}) BytePointer name();
 
   public native void merge(NodeProfile other);
   public native void assign(NodeProfile other);
@@ -8705,6 +9824,13 @@ public static final int
 
 // #include <cstdlib>
 // #include <vector>
+@Namespace("sd::graph") @Opaque public static class GraphCompilationPolicy extends Pointer {
+    /** Empty constructor. Calls {@code super((Pointer)null)}. */
+    public GraphCompilationPolicy() { super((Pointer)null); }
+    /** Pointer cast constructor. Invokes {@link Pointer#Pointer(Pointer)}. */
+    public GraphCompilationPolicy(Pointer p) { super(p); }
+}
+
 /**
  * This class defines input desired for any given node/operation within graph
  */
@@ -8910,6 +10036,8 @@ public static final int
   public native void setTArguments(DoubleBuffer arguments, int numberOfArguments);
   public native void setTArguments(double[] arguments, int numberOfArguments);
   public native void setIArguments(@Cast("sd::LongType*") LongPointer arguments, int numberOfArguments);
+  public native void setIArguments(@Cast("sd::LongType*") LongBuffer arguments, int numberOfArguments);
+  public native void setIArguments(@Cast("sd::LongType*") long[] arguments, int numberOfArguments);
   public native void setBArguments(@Cast("bool*") BooleanPointer arguments, int numberOfArguments);
   public native void setBArguments(@Cast("bool*") boolean[] arguments, int numberOfArguments);
   public native void setDArguments(@Cast("sd::DataType*") IntPointer arguments, int numberOfArguments);
@@ -8920,6 +10048,8 @@ public static final int
   public native void setTArguments(@StdVector DoubleBuffer tArgs);
   public native void setTArguments(@StdVector double[] tArgs);
   public native void setIArguments(@Cast("sd::LongType*") @StdVector LongPointer tArgs);
+  public native void setIArguments(@Cast("sd::LongType*") @StdVector LongBuffer tArgs);
+  public native void setIArguments(@Cast("sd::LongType*") @StdVector long[] tArgs);
   public native void setBArguments(@Cast("bool*") @StdVector BooleanPointer tArgs);
   public native void setBArguments(@Cast("bool*") @StdVector boolean[] tArgs);
   public native void setDArguments(@Cast("sd::DataType*") @StdVector IntPointer dArgs);
@@ -8938,6 +10068,9 @@ public static final int
 
   public native void allowHelpers(@Cast("bool") boolean reallyAllow);
   public native @Cast("bool") boolean helpersAllowed();
+
+// #ifndef __JAVACPP_HACK__
+// #endif
 
   public native void setShapeFunctionOverride(@Cast("bool") boolean reallyOverride);
   public native @Cast("bool") boolean shapeFunctionOverride();
@@ -8987,6 +10120,8 @@ public static final int
 // #include <execution/Engine.h>
 // #include <execution/ExecutionMode.h>
 // #include <graph/RandomGenerator.h>
+// #ifndef __JAVACPP_HACK__
+// #endif
 // #include <ops/declarable/OpDescriptor.h>
 // #include <system/env_functions.h>
 
@@ -9063,6 +10198,9 @@ public static final int
   public native @Cast("bool") boolean isUseMPS();
   public native void setUseMPS(@Cast("bool") boolean useMPS);
 
+  public native @Cast("bool") boolean isUseAccelerate();
+  public native void setUseAccelerate(@Cast("bool") boolean useAccelerate);
+
   /**
    * This method returns number of inputs available in this block
    * @return
@@ -9072,12 +10210,22 @@ public static final int
   // just a clone
   public native ContextPrototype clone();
 
+  // The active generator, as device consumers use it: no host catch-up, so random kernels keep
+  // reading the device-resident state without a stream wait (NativeOpExecutioner::execRandom).
   public native @ByRef RandomGenerator randomGenerator();
+  // Host read of the active generator: brings the host value up to date with any advance made by
+  // captured CUDA graph replays first (an on-demand read; a no-op off CUDA or when nothing is ahead).
   public native @Const @ByRef RandomGenerator getRng();
+  // Host writes replace this context's own generator (and drop any plan binding).
   public native void setRng(@Const @ByRef RandomGenerator anotherRng);
   public native void setRandomGenerator(@Const @ByRef RandomGenerator anotherRng);
+  // Seed of a stateless seeded draw = the generator's current node state (the value
+  // FlashAttentionHelper::forwardMasked passes to helpers/dropout.h); setRandomSeed sets it.
   public native @Cast("uint64_t") long randomSeed();
   public native void setRandomSeed(@Cast("uint64_t") long seed);
+
+// #ifndef __JAVACPP_HACK__
+// #endif
 }
   // namespace graph
   // namespace sd
@@ -9156,16 +10304,24 @@ public static final int
         return new ShapeInformation((Pointer)this).offsetAddress(i);
     }
 
-  public ShapeInformation(@Cast("sd::LongType*") LongPointer shape_/*=nullptr*/, @Cast("sd::LongType*") LongPointer stride_/*=nullptr*/, @Cast("char") byte order_/*=0*/,
+  public ShapeInformation(@Cast("sd::LongType*") LongPointer shape_/*=nullptr*/, @Cast("sd::LongType*") LongPointer stride_/*=nullptr*/, char order_/*=0*/,
                                     int rank_/*=0*/, int offset_/*=0*/, int elementWiseStride_/*=0*/, @Cast("bool") boolean isEmpty_/*=false*/) { super((Pointer)null); allocate(shape_, stride_, order_, rank_, offset_, elementWiseStride_, isEmpty_); }
-  private native void allocate(@Cast("sd::LongType*") LongPointer shape_/*=nullptr*/, @Cast("sd::LongType*") LongPointer stride_/*=nullptr*/, @Cast("char") byte order_/*=0*/,
+  private native void allocate(@Cast("sd::LongType*") LongPointer shape_/*=nullptr*/, @Cast("sd::LongType*") LongPointer stride_/*=nullptr*/, char order_/*=0*/,
                                     int rank_/*=0*/, int offset_/*=0*/, int elementWiseStride_/*=0*/, @Cast("bool") boolean isEmpty_/*=false*/);
   public ShapeInformation() { super((Pointer)null); allocate(); }
   private native void allocate();
+  public ShapeInformation(@Cast("sd::LongType*") LongBuffer shape_/*=nullptr*/, @Cast("sd::LongType*") LongBuffer stride_/*=nullptr*/, char order_/*=0*/,
+                                    int rank_/*=0*/, int offset_/*=0*/, int elementWiseStride_/*=0*/, @Cast("bool") boolean isEmpty_/*=false*/) { super((Pointer)null); allocate(shape_, stride_, order_, rank_, offset_, elementWiseStride_, isEmpty_); }
+  private native void allocate(@Cast("sd::LongType*") LongBuffer shape_/*=nullptr*/, @Cast("sd::LongType*") LongBuffer stride_/*=nullptr*/, char order_/*=0*/,
+                                    int rank_/*=0*/, int offset_/*=0*/, int elementWiseStride_/*=0*/, @Cast("bool") boolean isEmpty_/*=false*/);
+  public ShapeInformation(@Cast("sd::LongType*") long[] shape_/*=nullptr*/, @Cast("sd::LongType*") long[] stride_/*=nullptr*/, char order_/*=0*/,
+                                    int rank_/*=0*/, int offset_/*=0*/, int elementWiseStride_/*=0*/, @Cast("bool") boolean isEmpty_/*=false*/) { super((Pointer)null); allocate(shape_, stride_, order_, rank_, offset_, elementWiseStride_, isEmpty_); }
+  private native void allocate(@Cast("sd::LongType*") long[] shape_/*=nullptr*/, @Cast("sd::LongType*") long[] stride_/*=nullptr*/, char order_/*=0*/,
+                                    int rank_/*=0*/, int offset_/*=0*/, int elementWiseStride_/*=0*/, @Cast("bool") boolean isEmpty_/*=false*/);
 
   public native @Cast("sd::LongType*") LongPointer shape(); public native ShapeInformation shape(LongPointer setter);
   public native @Cast("sd::LongType*") LongPointer stride(); public native ShapeInformation stride(LongPointer setter);
-  public native @Cast("char") byte order(); public native ShapeInformation order(byte setter);
+  public native char order(); public native ShapeInformation order(char setter);
   public native int rank(); public native ShapeInformation rank(int setter);
   public native int offset(); public native ShapeInformation offset(int setter);
   public native int elementWiseStride(); public native ShapeInformation elementWiseStride(int setter);
@@ -9174,6 +10330,8 @@ public static final int
 
 
 @Namespace("shape") public native @Cast("sd::LongType*") @ByRef LongPointer extra(@Cast("sd::LongType*") LongPointer buffer);
+@Namespace("shape") public native @Cast("sd::LongType*") @ByRef LongBuffer extra(@Cast("sd::LongType*") LongBuffer buffer);
+@Namespace("shape") public native @Cast("sd::LongType*") @ByRef long[] extra(@Cast("sd::LongType*") long[] buffer);
 
 
 
@@ -9183,6 +10341,8 @@ public static final int
  */
 
 @Namespace("shape") public native @Cast("bool") boolean isViewConst(@Cast("const sd::LongType*") LongPointer shapeInfo);
+@Namespace("shape") public native @Cast("bool") boolean isViewConst(@Cast("const sd::LongType*") LongBuffer shapeInfo);
+@Namespace("shape") public native @Cast("bool") boolean isViewConst(@Cast("const sd::LongType*") long[] shapeInfo);
 
 
 /**
@@ -9191,43 +10351,83 @@ public static final int
  */
 
 @Namespace("shape") public native @Cast("bool") boolean isEmptyConst(@Cast("const sd::LongType*") LongPointer shapeInfo);
+@Namespace("shape") public native @Cast("bool") boolean isEmptyConst(@Cast("const sd::LongType*") LongBuffer shapeInfo);
+@Namespace("shape") public native @Cast("bool") boolean isEmptyConst(@Cast("const sd::LongType*") long[] shapeInfo);
 
 
 
 
 @Namespace("shape") public native @Cast("bool") boolean shapeEquals(int shape1Rank, @Cast("const sd::LongType*") LongPointer shape1, int shape2Rank,
                                               @Cast("const sd::LongType*") LongPointer shape2);
+@Namespace("shape") public native @Cast("bool") boolean shapeEquals(int shape1Rank, @Cast("const sd::LongType*") LongBuffer shape1, int shape2Rank,
+                                              @Cast("const sd::LongType*") LongBuffer shape2);
+@Namespace("shape") public native @Cast("bool") boolean shapeEquals(int shape1Rank, @Cast("const sd::LongType*") long[] shape1, int shape2Rank,
+                                              @Cast("const sd::LongType*") long[] shape2);
 
 @Namespace("shape") public native @Cast("sd::LongType*") LongPointer detachShape(@Cast("sd::LongType*") LongPointer originalShape);
+@Namespace("shape") public native @Cast("sd::LongType*") LongBuffer detachShape(@Cast("sd::LongType*") LongBuffer originalShape);
+@Namespace("shape") public native @Cast("sd::LongType*") long[] detachShape(@Cast("sd::LongType*") long[] originalShape);
 
 
 @Namespace("shape") public native @Cast("bool") boolean shapeEquals(@Cast("const sd::LongType*") LongPointer shapeInfo1, @Cast("const sd::LongType*") LongPointer shapeInfo2);
+@Namespace("shape") public native @Cast("bool") boolean shapeEquals(@Cast("const sd::LongType*") LongBuffer shapeInfo1, @Cast("const sd::LongType*") LongBuffer shapeInfo2);
+@Namespace("shape") public native @Cast("bool") boolean shapeEquals(@Cast("const sd::LongType*") long[] shapeInfo1, @Cast("const sd::LongType*") long[] shapeInfo2);
 
 @Namespace("shape") public native @Cast("bool") boolean shapeEquals(@Cast("const sd::LongType*") LongPointer shapeInfo1, @Cast("const sd::LongType*") LongPointer shapeInfo2,
                                               @Cast("const sd::LongType*") LongPointer shapeInfo3);
+@Namespace("shape") public native @Cast("bool") boolean shapeEquals(@Cast("const sd::LongType*") LongBuffer shapeInfo1, @Cast("const sd::LongType*") LongBuffer shapeInfo2,
+                                              @Cast("const sd::LongType*") LongBuffer shapeInfo3);
+@Namespace("shape") public native @Cast("bool") boolean shapeEquals(@Cast("const sd::LongType*") long[] shapeInfo1, @Cast("const sd::LongType*") long[] shapeInfo2,
+                                              @Cast("const sd::LongType*") long[] shapeInfo3);
 
 @Namespace("shape") public native @Cast("bool") boolean strideEquals(int shape1Rank, @Cast("const sd::LongType*") LongPointer shape1, int shape2Rank,
                                                @Cast("const sd::LongType*") LongPointer shape2);
+@Namespace("shape") public native @Cast("bool") boolean strideEquals(int shape1Rank, @Cast("const sd::LongType*") LongBuffer shape1, int shape2Rank,
+                                               @Cast("const sd::LongType*") LongBuffer shape2);
+@Namespace("shape") public native @Cast("bool") boolean strideEquals(int shape1Rank, @Cast("const sd::LongType*") long[] shape1, int shape2Rank,
+                                               @Cast("const sd::LongType*") long[] shape2);
 
 @Namespace("shape") public native @Cast("bool") boolean strideEquals(@Cast("const sd::LongType*") LongPointer shapeInfo1, @Cast("const sd::LongType*") LongPointer shapeInfo2);
+@Namespace("shape") public native @Cast("bool") boolean strideEquals(@Cast("const sd::LongType*") LongBuffer shapeInfo1, @Cast("const sd::LongType*") LongBuffer shapeInfo2);
+@Namespace("shape") public native @Cast("bool") boolean strideEquals(@Cast("const sd::LongType*") long[] shapeInfo1, @Cast("const sd::LongType*") long[] shapeInfo2);
 
 
 
 @Namespace("shape") public native @Cast("bool") boolean equalsSoft(@Cast("const sd::LongType*") LongPointer shapeA, @Cast("const sd::LongType*") LongPointer shapeB);
+@Namespace("shape") public native @Cast("bool") boolean equalsSoft(@Cast("const sd::LongType*") LongBuffer shapeA, @Cast("const sd::LongType*") LongBuffer shapeB);
+@Namespace("shape") public native @Cast("bool") boolean equalsSoft(@Cast("const sd::LongType*") long[] shapeA, @Cast("const sd::LongType*") long[] shapeB);
 
 @Namespace("shape") public native @Cast("bool") boolean equalsTypesAndShapesSoft(@Cast("const sd::LongType*") LongPointer shapeA, @Cast("const sd::LongType*") LongPointer shapeB);
+@Namespace("shape") public native @Cast("bool") boolean equalsTypesAndShapesSoft(@Cast("const sd::LongType*") LongBuffer shapeA, @Cast("const sd::LongType*") LongBuffer shapeB);
+@Namespace("shape") public native @Cast("bool") boolean equalsTypesAndShapesSoft(@Cast("const sd::LongType*") long[] shapeA, @Cast("const sd::LongType*") long[] shapeB);
 
 @Namespace("shape") public native @Cast("bool") boolean equalsStrict(@Cast("const sd::LongType*") LongPointer shapeA, @Cast("const sd::LongType*") LongPointer shapeB);
+@Namespace("shape") public native @Cast("bool") boolean equalsStrict(@Cast("const sd::LongType*") LongBuffer shapeA, @Cast("const sd::LongType*") LongBuffer shapeB);
+@Namespace("shape") public native @Cast("bool") boolean equalsStrict(@Cast("const sd::LongType*") long[] shapeA, @Cast("const sd::LongType*") long[] shapeB);
 
 // returns true if ranks, shapes and strides are the same
 @Namespace("shape") public native @Cast("bool") boolean haveSameShapeAndStrides(@Cast("const sd::LongType*") LongPointer shapeInfo1,
                                                           @Cast("const sd::LongType*") LongPointer shapeInfo2);
+@Namespace("shape") public native @Cast("bool") boolean haveSameShapeAndStrides(@Cast("const sd::LongType*") LongBuffer shapeInfo1,
+                                                          @Cast("const sd::LongType*") LongBuffer shapeInfo2);
+@Namespace("shape") public native @Cast("bool") boolean haveSameShapeAndStrides(@Cast("const sd::LongType*") long[] shapeInfo1,
+                                                          @Cast("const sd::LongType*") long[] shapeInfo2);
 @Namespace("shape") public native @Cast("bool") boolean haveSameShapeAndStrides(@Cast("const sd::LongType*") LongPointer shapeInfo1,
                                                           @Cast("const sd::LongType*") LongPointer shapeInfo2,
                                                           @Cast("const sd::LongType*") LongPointer shapeInfo3);
+@Namespace("shape") public native @Cast("bool") boolean haveSameShapeAndStrides(@Cast("const sd::LongType*") LongBuffer shapeInfo1,
+                                                          @Cast("const sd::LongType*") LongBuffer shapeInfo2,
+                                                          @Cast("const sd::LongType*") LongBuffer shapeInfo3);
+@Namespace("shape") public native @Cast("bool") boolean haveSameShapeAndStrides(@Cast("const sd::LongType*") long[] shapeInfo1,
+                                                          @Cast("const sd::LongType*") long[] shapeInfo2,
+                                                          @Cast("const sd::LongType*") long[] shapeInfo3);
 
 
 @Namespace("shape") public native @Cast("sd::LongType") long tadLength(@Cast("const sd::LongType*") LongPointer shapeInfo, @Cast("const sd::LongType*") LongPointer dimension,
+                                                    @Cast("sd::LongType") long dimensionLength);
+@Namespace("shape") public native @Cast("sd::LongType") long tadLength(@Cast("const sd::LongType*") LongBuffer shapeInfo, @Cast("const sd::LongType*") LongBuffer dimension,
+                                                    @Cast("sd::LongType") long dimensionLength);
+@Namespace("shape") public native @Cast("sd::LongType") long tadLength(@Cast("const sd::LongType*") long[] shapeInfo, @Cast("const sd::LongType*") long[] dimension,
                                                     @Cast("sd::LongType") long dimensionLength);
 
 
@@ -9237,49 +10437,79 @@ public static final int
 */
 
 @Namespace("shape") public native @Cast("bool") boolean isView(@Cast("sd::LongType*") LongPointer shapeInfo);
+@Namespace("shape") public native @Cast("bool") boolean isView(@Cast("sd::LongType*") LongBuffer shapeInfo);
+@Namespace("shape") public native @Cast("bool") boolean isView(@Cast("sd::LongType*") long[] shapeInfo);
 /**
 * Returns whether the
 * given shape info has an empty flag set.
 */
 
 @Namespace("shape") public native @Cast("bool") boolean isEmpty(@Cast("sd::LongType*") LongPointer shapeInfo);
+@Namespace("shape") public native @Cast("bool") boolean isEmpty(@Cast("sd::LongType*") LongBuffer shapeInfo);
+@Namespace("shape") public native @Cast("bool") boolean isEmpty(@Cast("sd::LongType*") long[] shapeInfo);
 
 
 
-@Namespace("shape") public native @Cast("bool") boolean reshapeC(@Cast("const sd::LongType*") LongPointer oldShapeInfo, @Cast("const char") byte newOrder, @Cast("sd::LongType") long newRank, @Cast("const sd::LongType*") LongPointer newShape,
+@Namespace("shape") public native @Cast("bool") boolean reshapeC(@Cast("const sd::LongType*") LongPointer oldShapeInfo, byte newOrder, @Cast("sd::LongType") long newRank, @Cast("const sd::LongType*") LongPointer newShape,
                                            @Cast("sd::LongType*") LongPointer newShapeInfo);
+@Namespace("shape") public native @Cast("bool") boolean reshapeC(@Cast("const sd::LongType*") LongBuffer oldShapeInfo, byte newOrder, @Cast("sd::LongType") long newRank, @Cast("const sd::LongType*") LongBuffer newShape,
+                                           @Cast("sd::LongType*") LongBuffer newShapeInfo);
+@Namespace("shape") public native @Cast("bool") boolean reshapeC(@Cast("const sd::LongType*") long[] oldShapeInfo, byte newOrder, @Cast("sd::LongType") long newRank, @Cast("const sd::LongType*") long[] newShape,
+                                           @Cast("sd::LongType*") long[] newShapeInfo);
 /**
 * newShapeInfo contains rank, shape and order only, no strides/ews/type
 */
 @Namespace("shape") public native @Cast("bool") boolean reshapeC(@Cast("const sd::LongType*") LongPointer oldShapeInfo, @Cast("sd::LongType*") LongPointer newShapeInfo);
+@Namespace("shape") public native @Cast("bool") boolean reshapeC(@Cast("const sd::LongType*") LongBuffer oldShapeInfo, @Cast("sd::LongType*") LongBuffer newShapeInfo);
+@Namespace("shape") public native @Cast("bool") boolean reshapeC(@Cast("const sd::LongType*") long[] oldShapeInfo, @Cast("sd::LongType*") long[] newShapeInfo);
 
 /**
 * Get the shape info buffer
 * for the given rank and shape.
 */
 @Namespace("shape") public native @Cast("sd::LongType*") LongPointer shapeBuffer(@Cast("sd::LongType") long rank, @Cast("sd::DataType") int dtype, @Cast("sd::LongType*") LongPointer shape);
+@Namespace("shape") public native @Cast("sd::LongType*") LongBuffer shapeBuffer(@Cast("sd::LongType") long rank, @Cast("sd::DataType") int dtype, @Cast("sd::LongType*") LongBuffer shape);
+@Namespace("shape") public native @Cast("sd::LongType*") long[] shapeBuffer(@Cast("sd::LongType") long rank, @Cast("sd::DataType") int dtype, @Cast("sd::LongType*") long[] shape);
 
 @Namespace("shape") public native @Cast("sd::LongType*") LongPointer shapeBuffer(@Cast("sd::LongType") long rank, @Cast("sd::DataType") int dtype, @Cast("sd::LongType*") LongPointer shape,
                                                        @Cast("sd::LongType*") LongPointer buffer);
+@Namespace("shape") public native @Cast("sd::LongType*") LongBuffer shapeBuffer(@Cast("sd::LongType") long rank, @Cast("sd::DataType") int dtype, @Cast("sd::LongType*") LongBuffer shape,
+                                                       @Cast("sd::LongType*") LongBuffer buffer);
+@Namespace("shape") public native @Cast("sd::LongType*") long[] shapeBuffer(@Cast("sd::LongType") long rank, @Cast("sd::DataType") int dtype, @Cast("sd::LongType*") long[] shape,
+                                                       @Cast("sd::LongType*") long[] buffer);
 
 @Namespace("shape") public native void transposeInplace(@Cast("sd::LongType*") LongPointer shapeBuffer);
+@Namespace("shape") public native void transposeInplace(@Cast("sd::LongType*") LongBuffer shapeBuffer);
+@Namespace("shape") public native void transposeInplace(@Cast("sd::LongType*") long[] shapeBuffer);
 
 /**
 * Get the shape info buffer
 * for the given rank and shape.
 */
 @Namespace("shape") public native @Cast("sd::LongType*") LongPointer shapeBufferFortran(int rank, @Cast("sd::DataType") int dtype, @Cast("const sd::LongType*") LongPointer shape);
+@Namespace("shape") public native @Cast("sd::LongType*") LongBuffer shapeBufferFortran(int rank, @Cast("sd::DataType") int dtype, @Cast("const sd::LongType*") LongBuffer shape);
+@Namespace("shape") public native @Cast("sd::LongType*") long[] shapeBufferFortran(int rank, @Cast("sd::DataType") int dtype, @Cast("const sd::LongType*") long[] shape);
 
 @Namespace("shape") public native @Cast("sd::LongType*") LongPointer shapeBufferFortran(int rank, @Cast("sd::DataType") int dtype, @Cast("const sd::LongType*") LongPointer shape,
                                                               @Cast("sd::LongType*") LongPointer output);
+@Namespace("shape") public native @Cast("sd::LongType*") LongBuffer shapeBufferFortran(int rank, @Cast("sd::DataType") int dtype, @Cast("const sd::LongType*") LongBuffer shape,
+                                                              @Cast("sd::LongType*") LongBuffer output);
+@Namespace("shape") public native @Cast("sd::LongType*") long[] shapeBufferFortran(int rank, @Cast("sd::DataType") int dtype, @Cast("const sd::LongType*") long[] shape,
+                                                              @Cast("sd::LongType*") long[] output);
 
 // #ifdef __CUDACC__
 // #endif
 
 
-@Namespace("shape") public native void updateStrides(@Cast("sd::LongType*") LongPointer shape, @Cast("const char") byte order, @Cast("bool") boolean resetStridesIfView);
+@Namespace("shape") public native void updateStrides(@Cast("sd::LongType*") LongPointer shape, byte order, @Cast("bool") boolean resetStridesIfView);
+@Namespace("shape") public native void updateStrides(@Cast("sd::LongType*") LongBuffer shape, byte order, @Cast("bool") boolean resetStridesIfView);
+@Namespace("shape") public native void updateStrides(@Cast("sd::LongType*") long[] shape, byte order, @Cast("bool") boolean resetStridesIfView);
 @Namespace("shape") public native void updateStrides(@Cast("const sd::LongType") long rank, @Cast("const sd::LongType*") LongPointer shapeOnly,
-                                                @Cast("sd::LongType*") LongPointer stridesOnly, @Cast("const char") byte order);
+                                                @Cast("sd::LongType*") LongPointer stridesOnly, byte order);
+@Namespace("shape") public native void updateStrides(@Cast("const sd::LongType") long rank, @Cast("const sd::LongType*") LongBuffer shapeOnly,
+                                                @Cast("sd::LongType*") LongBuffer stridesOnly, byte order);
+@Namespace("shape") public native void updateStrides(@Cast("const sd::LongType") long rank, @Cast("const sd::LongType*") long[] shapeOnly,
+                                                @Cast("sd::LongType*") long[] stridesOnly, byte order);
 
 
 
@@ -9288,6 +10518,12 @@ public static final int
 @Namespace("shape") public native void doPermuteShapeInfo(@Cast("sd::LongType*") LongPointer shapeBuffer, @Cast("const sd::LongType*") LongPointer rearrange,
                                                      @Cast("sd::LongType") long len/*=-1*/);
 @Namespace("shape") public native void doPermuteShapeInfo(@Cast("sd::LongType*") LongPointer shapeBuffer, @Cast("const sd::LongType*") LongPointer rearrange);
+@Namespace("shape") public native void doPermuteShapeInfo(@Cast("sd::LongType*") LongBuffer shapeBuffer, @Cast("const sd::LongType*") LongBuffer rearrange,
+                                                     @Cast("sd::LongType") long len/*=-1*/);
+@Namespace("shape") public native void doPermuteShapeInfo(@Cast("sd::LongType*") LongBuffer shapeBuffer, @Cast("const sd::LongType*") LongBuffer rearrange);
+@Namespace("shape") public native void doPermuteShapeInfo(@Cast("sd::LongType*") long[] shapeBuffer, @Cast("const sd::LongType*") long[] rearrange,
+                                                     @Cast("sd::LongType") long len/*=-1*/);
+@Namespace("shape") public native void doPermuteShapeInfo(@Cast("sd::LongType*") long[] shapeBuffer, @Cast("const sd::LongType*") long[] rearrange);
 
 
 /**
@@ -9298,7 +10534,9 @@ public static final int
 * @param elementStride
 * @return
 */
-@Namespace("shape") public native @Cast("char") byte getOrder(int length, @Cast("sd::LongType*") LongPointer shape, @Cast("sd::LongType*") LongPointer stride, int elementStride);
+@Namespace("shape") public native char getOrder(int length, @Cast("sd::LongType*") LongPointer shape, @Cast("sd::LongType*") LongPointer stride, int elementStride);
+@Namespace("shape") public native char getOrder(int length, @Cast("sd::LongType*") LongBuffer shape, @Cast("sd::LongType*") LongBuffer stride, int elementStride);
+@Namespace("shape") public native char getOrder(int length, @Cast("sd::LongType*") long[] shape, @Cast("sd::LongType*") long[] stride, int elementStride);
 
 /**
 * Ensure that every value in the re arrange
@@ -9318,6 +10556,8 @@ public static final int
 */
 @Namespace("shape") public native void permute(@Cast("shape::ShapeInformation**") PointerPointer info, @Cast("sd::LongType*") LongPointer rearrange, @Cast("sd::LongType") long rank);
 @Namespace("shape") public native void permute(@ByPtrPtr ShapeInformation info, @Cast("sd::LongType*") LongPointer rearrange, @Cast("sd::LongType") long rank);
+@Namespace("shape") public native void permute(@ByPtrPtr ShapeInformation info, @Cast("sd::LongType*") LongBuffer rearrange, @Cast("sd::LongType") long rank);
+@Namespace("shape") public native void permute(@ByPtrPtr ShapeInformation info, @Cast("sd::LongType*") long[] rearrange, @Cast("sd::LongType") long rank);
 
 /**
 * Returns whether the
@@ -9326,18 +10566,26 @@ public static final int
 * @param rank the rank of cthe shape
 */
 @Namespace("shape") public native int isVector(@Cast("const sd::LongType*") LongPointer shape, int rank);
+@Namespace("shape") public native int isVector(@Cast("const sd::LongType*") LongBuffer shape, int rank);
+@Namespace("shape") public native int isVector(@Cast("const sd::LongType*") long[] shape, int rank);
 
 
 
 @Namespace("shape") public native int isVector(@Cast("sd::LongType*") LongPointer shapeInfo);
+@Namespace("shape") public native int isVector(@Cast("sd::LongType*") LongBuffer shapeInfo);
+@Namespace("shape") public native int isVector(@Cast("sd::LongType*") long[] shapeInfo);
 
 @Namespace("shape") public native @Cast("bool") boolean isLikeVector(@Cast("const sd::LongType*") LongPointer shapeInfo, @ByRef IntPointer posOfNonUnityDim);
-@Namespace("shape") public native @Cast("bool") boolean isLikeVector(@Cast("const sd::LongType*") LongPointer shapeInfo, @ByRef IntBuffer posOfNonUnityDim);
-@Namespace("shape") public native @Cast("bool") boolean isLikeVector(@Cast("const sd::LongType*") LongPointer shapeInfo, @ByRef int[] posOfNonUnityDim);
+@Namespace("shape") public native @Cast("bool") boolean isLikeVector(@Cast("const sd::LongType*") LongBuffer shapeInfo, @ByRef IntBuffer posOfNonUnityDim);
+@Namespace("shape") public native @Cast("bool") boolean isLikeVector(@Cast("const sd::LongType*") long[] shapeInfo, @ByRef int[] posOfNonUnityDim);
 
 @Namespace("shape") public native @Cast("bool") boolean isCommonVector(@Cast("const sd::LongType*") LongPointer shapeInfo, @Cast("sd::LongType*") @ByRef LongPointer posOfNonUnityDim);
+@Namespace("shape") public native @Cast("bool") boolean isCommonVector(@Cast("const sd::LongType*") LongBuffer shapeInfo, @Cast("sd::LongType*") @ByRef LongBuffer posOfNonUnityDim);
+@Namespace("shape") public native @Cast("bool") boolean isCommonVector(@Cast("const sd::LongType*") long[] shapeInfo, @Cast("sd::LongType*") @ByRef long[] posOfNonUnityDim);
 
 @Namespace("shape") public native @Cast("bool") boolean isRowVector(@Cast("sd::LongType*") LongPointer shapeInfo);
+@Namespace("shape") public native @Cast("bool") boolean isRowVector(@Cast("sd::LongType*") LongBuffer shapeInfo);
+@Namespace("shape") public native @Cast("bool") boolean isRowVector(@Cast("sd::LongType*") long[] shapeInfo);
 
 
 /**
@@ -9345,6 +10593,8 @@ public static final int
 * returns number of non-unity dimensions in inShape
 */
 @Namespace("shape") public native int numOfNonUnitDims(int rank, @Cast("const sd::LongType*") LongPointer inShape);
+@Namespace("shape") public native int numOfNonUnitDims(int rank, @Cast("const sd::LongType*") LongBuffer inShape);
+@Namespace("shape") public native int numOfNonUnitDims(int rank, @Cast("const sd::LongType*") long[] inShape);
 
 /**
 * Returns whether the
@@ -9354,14 +10604,20 @@ public static final int
 */
 
 @Namespace("shape") public native int isMatrix(@Cast("const sd::LongType*") LongPointer shape, int rank);
+@Namespace("shape") public native int isMatrix(@Cast("const sd::LongType*") LongBuffer shape, int rank);
+@Namespace("shape") public native int isMatrix(@Cast("const sd::LongType*") long[] shape, int rank);
 
 
 @Namespace("shape") public native int isMatrix(@Cast("const sd::LongType*") LongPointer shapeInfo);
+@Namespace("shape") public native int isMatrix(@Cast("const sd::LongType*") LongBuffer shapeInfo);
+@Namespace("shape") public native int isMatrix(@Cast("const sd::LongType*") long[] shapeInfo);
 /**
 * Returns the shape portion of an information
 * buffer
 */
 @Namespace("shape") public native @Cast("sd::LongType*") LongPointer shapeOf(@Cast("sd::LongType*") LongPointer shapeInfo);
+@Namespace("shape") public native @Cast("sd::LongType*") LongBuffer shapeOf(@Cast("sd::LongType*") LongBuffer shapeInfo);
+@Namespace("shape") public native @Cast("sd::LongType*") long[] shapeOf(@Cast("sd::LongType*") long[] shapeInfo);
 
 /**
 * Return a copy of a buffer.
@@ -9386,13 +10642,23 @@ public static final int
 */
 @Namespace("shape") public native @Cast("sd::LongType") long shapeInfoLength(@Cast("sd::LongType") long rank);
 
+@Namespace("shape") public native @Cast("sd::LongType") long shapeInfoLength(@Cast("sd::LongType*") LongPointer shape);
+@Namespace("shape") public native @Cast("sd::LongType") long shapeInfoLength(@Cast("sd::LongType*") LongBuffer shape);
+@Namespace("shape") public native @Cast("sd::LongType") long shapeInfoLength(@Cast("sd::LongType*") long[] shape);
+
 @Namespace("shape") public native @Cast("sd::LongType") long shapeInfoByteLength(@Cast("sd::LongType") long rank);
+
+@Namespace("shape") public native @Cast("size_t") long shapeInfoByteLength(@Cast("const sd::LongType*") LongPointer shapeInfo);
+@Namespace("shape") public native @Cast("size_t") long shapeInfoByteLength(@Cast("const sd::LongType*") LongBuffer shapeInfo);
+@Namespace("shape") public native @Cast("size_t") long shapeInfoByteLength(@Cast("const sd::LongType*") long[] shapeInfo);
 
 /**
 * Returns the rank portion of
 * an information buffer
 */
 @Namespace("shape") public native @Cast("sd::LongType") long rank(@Cast("const sd::LongType*") LongPointer shapeInfo);
+@Namespace("shape") public native @Cast("sd::LongType") long rank(@Cast("const sd::LongType*") LongBuffer shapeInfo);
+@Namespace("shape") public native @Cast("sd::LongType") long rank(@Cast("const sd::LongType*") long[] shapeInfo);
 
 
 /**
@@ -9400,37 +10666,57 @@ public static final int
 * buffer
 */
 @Namespace("shape") public native @Cast("sd::LongType*") LongPointer stride(@Cast("sd::LongType*") LongPointer buffer);
+@Namespace("shape") public native @Cast("sd::LongType*") LongBuffer stride(@Cast("sd::LongType*") LongBuffer buffer);
+@Namespace("shape") public native @Cast("sd::LongType*") long[] stride(@Cast("sd::LongType*") long[] buffer);
 
 
 
 @Namespace("shape") public native @Cast("sd::LongType") long length(@Cast("const sd::LongType*") LongPointer shapeInfo);
+@Namespace("shape") public native @Cast("sd::LongType") long length(@Cast("const sd::LongType*") LongBuffer shapeInfo);
+@Namespace("shape") public native @Cast("sd::LongType") long length(@Cast("const sd::LongType*") long[] shapeInfo);
 
-@Namespace("shape") public native @Cast("sd::LongType") long sizeAt(@Cast("const sd::LongType*") LongPointer shapeInfo, @Const @Cast("sd::LongType") long dim);
+@Namespace("shape") public native @Cast("sd::LongType") long sizeAt(@Cast("const sd::LongType*") LongPointer shapeInfo, @Cast("const sd::LongType") long dim);
+@Namespace("shape") public native @Cast("sd::LongType") long sizeAt(@Cast("const sd::LongType*") LongBuffer shapeInfo, @Cast("const sd::LongType") long dim);
+@Namespace("shape") public native @Cast("sd::LongType") long sizeAt(@Cast("const sd::LongType*") long[] shapeInfo, @Cast("const sd::LongType") long dim);
 
-@Namespace("shape") public native @Cast("sd::LongType") long strideAt(@Cast("const sd::LongType*") LongPointer shapeInfo, @Const @Cast("sd::LongType") long dim);
+@Namespace("shape") public native @Cast("sd::LongType") long strideAt(@Cast("const sd::LongType*") LongPointer shapeInfo, @Cast("const sd::LongType") long dim);
+@Namespace("shape") public native @Cast("sd::LongType") long strideAt(@Cast("const sd::LongType*") LongBuffer shapeInfo, @Cast("const sd::LongType") long dim);
+@Namespace("shape") public native @Cast("sd::LongType") long strideAt(@Cast("const sd::LongType*") long[] shapeInfo, @Cast("const sd::LongType") long dim);
 
 @Namespace("shape") public native void setShape(@Cast("sd::LongType*") LongPointer shapeInfo, @Cast("sd::LongType*") LongPointer shape);
+@Namespace("shape") public native void setShape(@Cast("sd::LongType*") LongBuffer shapeInfo, @Cast("sd::LongType*") LongBuffer shape);
+@Namespace("shape") public native void setShape(@Cast("sd::LongType*") long[] shapeInfo, @Cast("sd::LongType*") long[] shape);
 
 @Namespace("shape") public native void setStrideConst(@Cast("sd::LongType*") LongPointer buffer, @Cast("const sd::LongType*") LongPointer strides);
+@Namespace("shape") public native void setStrideConst(@Cast("sd::LongType*") LongBuffer buffer, @Cast("const sd::LongType*") LongBuffer strides);
+@Namespace("shape") public native void setStrideConst(@Cast("sd::LongType*") long[] buffer, @Cast("const sd::LongType*") long[] strides);
 
 
 
-@Namespace("shape") public native @Cast("char") byte setOrder(@Cast("sd::LongType*") LongPointer buffer, @Cast("char") byte c);
+@Namespace("shape") public native char setOrder(@Cast("sd::LongType*") LongPointer buffer, char c);
+@Namespace("shape") public native char setOrder(@Cast("sd::LongType*") LongBuffer buffer, char c);
+@Namespace("shape") public native char setOrder(@Cast("sd::LongType*") long[] buffer, char c);
 
 
 
 
 @Namespace("shape") public native void setExtra(@Cast("sd::LongType*") LongPointer buffer, @Cast("sd::LongType") long extra);
+@Namespace("shape") public native void setExtra(@Cast("sd::LongType*") LongBuffer buffer, @Cast("sd::LongType") long extra);
+@Namespace("shape") public native void setExtra(@Cast("sd::LongType*") long[] buffer, @Cast("sd::LongType") long extra);
 /**
 * Returns the ordering
 * for this shape information buffer
 */
-@Namespace("shape") public native @Cast("char") byte order(@Cast("const sd::LongType*") LongPointer buffer);
+@Namespace("shape") public native char order(@Cast("const sd::LongType*") LongPointer buffer);
+@Namespace("shape") public native char order(@Cast("const sd::LongType*") LongBuffer buffer);
+@Namespace("shape") public native char order(@Cast("const sd::LongType*") long[] buffer);
 
 /**
 * Returns the type
 */
 @Namespace("shape") public native @Cast("sd::LongType") long type(@Cast("const sd::LongType*") LongPointer shapeInfo);
+@Namespace("shape") public native @Cast("sd::LongType") long type(@Cast("const sd::LongType*") LongBuffer shapeInfo);
+@Namespace("shape") public native @Cast("sd::LongType") long type(@Cast("const sd::LongType*") long[] shapeInfo);
 
 /**
 * Returns whether
@@ -9438,6 +10724,8 @@ public static final int
 * represents a scalar shape
 */
 @Namespace("shape") public native int isScalar(@Cast("const sd::LongType*") LongPointer info);
+@Namespace("shape") public native int isScalar(@Cast("const sd::LongType*") LongBuffer info);
+@Namespace("shape") public native int isScalar(@Cast("const sd::LongType*") long[] info);
 
 /**
 * Returns whether
@@ -9483,6 +10771,10 @@ public static final int
 */
 @Namespace("shape") public native @Cast("sd::LongType*") LongPointer keep(@Cast("sd::LongType*") LongPointer data, @Cast("const sd::LongType*") LongPointer index, int indexLength,
                                                 int dataLength);
+@Namespace("shape") public native @Cast("sd::LongType*") LongBuffer keep(@Cast("sd::LongType*") LongBuffer data, @Cast("const sd::LongType*") LongBuffer index, int indexLength,
+                                                int dataLength);
+@Namespace("shape") public native @Cast("sd::LongType*") long[] keep(@Cast("sd::LongType*") long[] data, @Cast("const sd::LongType*") long[] index, int indexLength,
+                                                int dataLength);
 
 
 /**
@@ -9514,6 +10806,8 @@ public static final int
 @Namespace("shape") public native @Cast("sd::LongType*") LongPointer toShapeBuffer(ShapeInformation info);
 
 @Namespace("shape") public native @Cast("sd::LongType*") LongPointer toShapeBuffer(ShapeInformation info, @Cast("sd::LongType*") LongPointer ret);
+@Namespace("shape") public native @Cast("sd::LongType*") LongBuffer toShapeBuffer(ShapeInformation info, @Cast("sd::LongType*") LongBuffer ret);
+@Namespace("shape") public native @Cast("sd::LongType*") long[] toShapeBuffer(ShapeInformation info, @Cast("sd::LongType*") long[] ret);
 
 
 /**
@@ -9521,9 +10815,13 @@ public static final int
 * up to the given length
 */
 @Namespace("shape") public native @Cast("sd::LongType") long prodLong(@Cast("const sd::LongType*") LongPointer data, int length);
+@Namespace("shape") public native @Cast("sd::LongType") long prodLong(@Cast("const sd::LongType*") LongBuffer data, int length);
+@Namespace("shape") public native @Cast("sd::LongType") long prodLong(@Cast("const sd::LongType*") long[] data, int length);
 
 
 @Namespace("shape") public native void printShapeInfo(@Cast("const sd::LongType*") LongPointer shapeInfo);
+@Namespace("shape") public native void printShapeInfo(@Cast("const sd::LongType*") LongBuffer shapeInfo);
+@Namespace("shape") public native void printShapeInfo(@Cast("const sd::LongType*") long[] shapeInfo);
 
 
 
@@ -9539,8 +10837,22 @@ public static final int
                                                  @Cast("sd::LongType") long dimsLen/*=-1*/);
 @Namespace("shape") public native void maxIndToMinInd(@Cast("sd::LongType*") LongPointer maxIdxs, @Cast("sd::LongType*") LongPointer minIdxs,
                                                  @Cast("const sd::LongType*") LongPointer maxShapeInfo, @Cast("const sd::LongType*") LongPointer minShapeInfo);
+@Namespace("shape") public native void maxIndToMinInd(@Cast("sd::LongType*") LongBuffer maxIdxs, @Cast("sd::LongType*") LongBuffer minIdxs,
+                                                 @Cast("const sd::LongType*") LongBuffer maxShapeInfo, @Cast("const sd::LongType*") LongBuffer minShapeInfo,
+                                                 @Cast("const sd::LongType*") LongBuffer dimsToExclude/*=nullptr*/,
+                                                 @Cast("sd::LongType") long dimsLen/*=-1*/);
+@Namespace("shape") public native void maxIndToMinInd(@Cast("sd::LongType*") LongBuffer maxIdxs, @Cast("sd::LongType*") LongBuffer minIdxs,
+                                                 @Cast("const sd::LongType*") LongBuffer maxShapeInfo, @Cast("const sd::LongType*") LongBuffer minShapeInfo);
+@Namespace("shape") public native void maxIndToMinInd(@Cast("sd::LongType*") long[] maxIdxs, @Cast("sd::LongType*") long[] minIdxs,
+                                                 @Cast("const sd::LongType*") long[] maxShapeInfo, @Cast("const sd::LongType*") long[] minShapeInfo,
+                                                 @Cast("const sd::LongType*") long[] dimsToExclude/*=nullptr*/,
+                                                 @Cast("sd::LongType") long dimsLen/*=-1*/);
+@Namespace("shape") public native void maxIndToMinInd(@Cast("sd::LongType*") long[] maxIdxs, @Cast("sd::LongType*") long[] minIdxs,
+                                                 @Cast("const sd::LongType*") long[] maxShapeInfo, @Cast("const sd::LongType*") long[] minShapeInfo);
 
 @Namespace("shape") public native @Cast("sd::LongType") long tensorsAlongDimension(@Cast("const sd::LongType*") LongPointer shapeInfo, @Cast("sd::LongType*") LongPointer dimensions, @Cast("sd::LongType") long dimensionLength);
+@Namespace("shape") public native @Cast("sd::LongType") long tensorsAlongDimension(@Cast("const sd::LongType*") LongBuffer shapeInfo, @Cast("sd::LongType*") LongBuffer dimensions, @Cast("sd::LongType") long dimensionLength);
+@Namespace("shape") public native @Cast("sd::LongType") long tensorsAlongDimension(@Cast("const sd::LongType*") long[] shapeInfo, @Cast("sd::LongType*") long[] dimensions, @Cast("sd::LongType") long dimensionLength);
 
 
 /*
@@ -9718,13 +11030,25 @@ public static final int
  */
 @Namespace("shape") public native @Cast("sd::LongType") long subArrayIndex(@Cast("sd::LongType") long maxIdx, @Cast("const sd::LongType*") LongPointer maxShapeInfo,
                                                                   @Cast("const sd::LongType*") LongPointer minShapeInfo);
+@Namespace("shape") public native @Cast("sd::LongType") long subArrayIndex(@Cast("sd::LongType") long maxIdx, @Cast("const sd::LongType*") LongBuffer maxShapeInfo,
+                                                                  @Cast("const sd::LongType*") LongBuffer minShapeInfo);
+@Namespace("shape") public native @Cast("sd::LongType") long subArrayIndex(@Cast("sd::LongType") long maxIdx, @Cast("const sd::LongType*") long[] maxShapeInfo,
+                                                                  @Cast("const sd::LongType*") long[] minShapeInfo);
 
 
 @Namespace("shape") public native @Cast("bool") boolean strideDescendingCAscendingF( @Cast("sd::LongType*") LongPointer shapeBuffer);
+@Namespace("shape") public native @Cast("bool") boolean strideDescendingCAscendingF( @Cast("sd::LongType*") LongBuffer shapeBuffer);
+@Namespace("shape") public native @Cast("bool") boolean strideDescendingCAscendingF( @Cast("sd::LongType*") long[] shapeBuffer);
 
-@Namespace("shape") public native int outerArrayOffsets(@Cast("sd::LongType*") LongPointer maxOffsets, @Const @Cast("sd::LongType") long minIdx,
+@Namespace("shape") public native int outerArrayOffsets(@Cast("sd::LongType*") LongPointer maxOffsets, @Cast("const sd::LongType") long minIdx,
                                                       @Cast("const sd::LongType*") LongPointer maxShapeInfo, @Cast("const sd::LongType*") LongPointer minShapeInfo,
                                                       @Cast("sd::LongType*") LongPointer memBuff, @Cast("const sd::LongType*") LongPointer dimsToExclude);
+@Namespace("shape") public native int outerArrayOffsets(@Cast("sd::LongType*") LongBuffer maxOffsets, @Cast("const sd::LongType") long minIdx,
+                                                      @Cast("const sd::LongType*") LongBuffer maxShapeInfo, @Cast("const sd::LongType*") LongBuffer minShapeInfo,
+                                                      @Cast("sd::LongType*") LongBuffer memBuff, @Cast("const sd::LongType*") LongBuffer dimsToExclude);
+@Namespace("shape") public native int outerArrayOffsets(@Cast("sd::LongType*") long[] maxOffsets, @Cast("const sd::LongType") long minIdx,
+                                                      @Cast("const sd::LongType*") long[] maxShapeInfo, @Cast("const sd::LongType*") long[] minShapeInfo,
+                                                      @Cast("sd::LongType*") long[] memBuff, @Cast("const sd::LongType*") long[] dimsToExclude);
 
 // max array is outer for min array, min array is sub-array of max array
 // function calculates the coordinates of min array (and saves them into minIdxs) given coordinates of max array
@@ -9736,31 +11060,61 @@ public static final int
 // max-array maxOffsets - will contain calculated offsets of max-array, buffer for maxOffsets should be allocated
 // beforehand dimsToExclude - should be sorted in increasing order memBuff - auxiliary memory buffer (size = 2 *
 // max_rank) for coordinates and increments storing, should be allocated beforehand
-@Namespace("shape") public native int outerArrayOffsets(@Cast("sd::LongType*") LongPointer maxOffsets, @Const @Cast("sd::LongType") long minIdx,
+@Namespace("shape") public native int outerArrayOffsets(@Cast("sd::LongType*") LongPointer maxOffsets, @Cast("const sd::LongType") long minIdx,
                                                    @Cast("const sd::LongType*") LongPointer maxShapeInfo, @Cast("const sd::LongType*") LongPointer minShapeInfo,
                                                    @Cast("sd::LongType*") LongPointer memBuff);
+@Namespace("shape") public native int outerArrayOffsets(@Cast("sd::LongType*") LongBuffer maxOffsets, @Cast("const sd::LongType") long minIdx,
+                                                   @Cast("const sd::LongType*") LongBuffer maxShapeInfo, @Cast("const sd::LongType*") LongBuffer minShapeInfo,
+                                                   @Cast("sd::LongType*") LongBuffer memBuff);
+@Namespace("shape") public native int outerArrayOffsets(@Cast("sd::LongType*") long[] maxOffsets, @Cast("const sd::LongType") long minIdx,
+                                                   @Cast("const sd::LongType*") long[] maxShapeInfo, @Cast("const sd::LongType*") long[] minShapeInfo,
+                                                   @Cast("sd::LongType*") long[] memBuff);
 
 // calculates offsets for entities (elements or sub-arrays), shape in context of sub-array means dimensions excluded
 // from outer array rank is equal to size of shape
-@Namespace("shape") public native void calcOffsets(@Const @Cast("sd::LongType") long rank, @Cast("const sd::LongType*") LongPointer shape, @Cast("const sd::LongType*") LongPointer strides,
-                               @Cast("sd::LongType*") LongPointer offsets, @Cast("const char") byte order/*='c'*/);
-@Namespace("shape") public native void calcOffsets(@Const @Cast("sd::LongType") long rank, @Cast("const sd::LongType*") LongPointer shape, @Cast("const sd::LongType*") LongPointer strides,
+@Namespace("shape") public native void calcOffsets(@Cast("const sd::LongType") long rank, @Cast("const sd::LongType*") LongPointer shape, @Cast("const sd::LongType*") LongPointer strides,
+                               @Cast("sd::LongType*") LongPointer offsets, byte order/*='c'*/);
+@Namespace("shape") public native void calcOffsets(@Cast("const sd::LongType") long rank, @Cast("const sd::LongType*") LongPointer shape, @Cast("const sd::LongType*") LongPointer strides,
                                @Cast("sd::LongType*") LongPointer offsets);
-@Namespace("shape") public native void calcOffsets(@Cast("const sd::LongType*") LongPointer shapeInfo, @Cast("sd::LongType*") LongPointer offsets, @Cast("const char") byte order/*='c'*/);
+@Namespace("shape") public native void calcOffsets(@Cast("const sd::LongType") long rank, @Cast("const sd::LongType*") LongBuffer shape, @Cast("const sd::LongType*") LongBuffer strides,
+                               @Cast("sd::LongType*") LongBuffer offsets, byte order/*='c'*/);
+@Namespace("shape") public native void calcOffsets(@Cast("const sd::LongType") long rank, @Cast("const sd::LongType*") LongBuffer shape, @Cast("const sd::LongType*") LongBuffer strides,
+                               @Cast("sd::LongType*") LongBuffer offsets);
+@Namespace("shape") public native void calcOffsets(@Cast("const sd::LongType") long rank, @Cast("const sd::LongType*") long[] shape, @Cast("const sd::LongType*") long[] strides,
+                               @Cast("sd::LongType*") long[] offsets, byte order/*='c'*/);
+@Namespace("shape") public native void calcOffsets(@Cast("const sd::LongType") long rank, @Cast("const sd::LongType*") long[] shape, @Cast("const sd::LongType*") long[] strides,
+                               @Cast("sd::LongType*") long[] offsets);
+@Namespace("shape") public native void calcOffsets(@Cast("const sd::LongType*") LongPointer shapeInfo, @Cast("sd::LongType*") LongPointer offsets, byte order/*='c'*/);
 @Namespace("shape") public native void calcOffsets(@Cast("const sd::LongType*") LongPointer shapeInfo, @Cast("sd::LongType*") LongPointer offsets);
+@Namespace("shape") public native void calcOffsets(@Cast("const sd::LongType*") LongBuffer shapeInfo, @Cast("sd::LongType*") LongBuffer offsets, byte order/*='c'*/);
+@Namespace("shape") public native void calcOffsets(@Cast("const sd::LongType*") LongBuffer shapeInfo, @Cast("sd::LongType*") LongBuffer offsets);
+@Namespace("shape") public native void calcOffsets(@Cast("const sd::LongType*") long[] shapeInfo, @Cast("sd::LongType*") long[] offsets, byte order/*='c'*/);
+@Namespace("shape") public native void calcOffsets(@Cast("const sd::LongType*") long[] shapeInfo, @Cast("sd::LongType*") long[] offsets);
 
-@Namespace("shape") public native void shapeOldScalar(@Cast("sd::DataType") int dtype, @Cast("sd::LongType*") LongPointer buffer, @Cast("const char") byte order);
+@Namespace("shape") public native void shapeOldScalar(@Cast("sd::DataType") int dtype, @Cast("sd::LongType*const") LongPointer buffer, byte order);
+@Namespace("shape") public native void shapeOldScalar(@Cast("sd::DataType") int dtype, @Cast("sd::LongType*const") LongBuffer buffer, byte order);
+@Namespace("shape") public native void shapeOldScalar(@Cast("sd::DataType") int dtype, @Cast("sd::LongType*const") long[] buffer, byte order);
 
 // deduce order and element-wise stride
 // if array is scalar or unit length vector then ews = 1 and order is preserved
 // if array is common vector then ews = stride of non-unity dimension and order is preserved
 // if strides are normal/contiguous then ews = 1 and corresponding order is set, otherwise ews = 0 and order is
 // preserved
-@Namespace("shape") public native void checkStridesEwsAndOrder(@Cast("sd::LongType*") LongPointer shapeInfo, @Cast("const char") byte proposedOrder,
-                                                          @Const @Cast("sd::LongType") long numOfNonUnitDims,
+@Namespace("shape") public native void checkStridesEwsAndOrder(@Cast("sd::LongType*") LongPointer shapeInfo, byte proposedOrder,
+                                                          @Cast("const sd::LongType") long numOfNonUnitDims,
                                                           @Cast("const sd::LongType*") LongPointer shapeNoUnities,
                                                           @Cast("const sd::LongType*") LongPointer stridesNoUnities);
+@Namespace("shape") public native void checkStridesEwsAndOrder(@Cast("sd::LongType*") LongBuffer shapeInfo, byte proposedOrder,
+                                                          @Cast("const sd::LongType") long numOfNonUnitDims,
+                                                          @Cast("const sd::LongType*") LongBuffer shapeNoUnities,
+                                                          @Cast("const sd::LongType*") LongBuffer stridesNoUnities);
+@Namespace("shape") public native void checkStridesEwsAndOrder(@Cast("sd::LongType*") long[] shapeInfo, byte proposedOrder,
+                                                          @Cast("const sd::LongType") long numOfNonUnitDims,
+                                                          @Cast("const sd::LongType*") long[] shapeNoUnities,
+                                                          @Cast("const sd::LongType*") long[] stridesNoUnities);
 @Namespace("shape") public native void checkStridesEwsAndOrder(@Cast("sd::LongType*") LongPointer shapeInfo);
+@Namespace("shape") public native void checkStridesEwsAndOrder(@Cast("sd::LongType*") LongBuffer shapeInfo);
+@Namespace("shape") public native void checkStridesEwsAndOrder(@Cast("sd::LongType*") long[] shapeInfo);
 
 /**
 * processes whole set of sub-arrays
@@ -9775,12 +11129,26 @@ public static final int
 * keepUnitiesInShape - if false then eliminate unities from sub-array shapeInfo, for example {1,a,1,b} -&gt; {a,b}
 */
 @Namespace("shape") public native void calcSubArrsShapeInfoAndOffsets(
-    @Cast("const sd::LongType*") LongPointer wholeShapeInfo, @Const @Cast("sd::LongType") long numOfSubArrs, @Const @Cast("sd::LongType") long dimsSize,
+    @Cast("const sd::LongType*") LongPointer wholeShapeInfo, @Cast("const sd::LongType") long numOfSubArrs, @Cast("const sd::LongType") long dimsSize,
     @Cast("const sd::LongType*") LongPointer dimsToExclude, @Cast("sd::LongType*") LongPointer subArrShapeInfo, @Cast("sd::LongType*") LongPointer subArrOffsets,
     @Cast("bool") boolean keepUnitiesInShape/*=false*/);
 @Namespace("shape") public native void calcSubArrsShapeInfoAndOffsets(
-    @Cast("const sd::LongType*") LongPointer wholeShapeInfo, @Const @Cast("sd::LongType") long numOfSubArrs, @Const @Cast("sd::LongType") long dimsSize,
+    @Cast("const sd::LongType*") LongPointer wholeShapeInfo, @Cast("const sd::LongType") long numOfSubArrs, @Cast("const sd::LongType") long dimsSize,
     @Cast("const sd::LongType*") LongPointer dimsToExclude, @Cast("sd::LongType*") LongPointer subArrShapeInfo, @Cast("sd::LongType*") LongPointer subArrOffsets);
+@Namespace("shape") public native void calcSubArrsShapeInfoAndOffsets(
+    @Cast("const sd::LongType*") LongBuffer wholeShapeInfo, @Cast("const sd::LongType") long numOfSubArrs, @Cast("const sd::LongType") long dimsSize,
+    @Cast("const sd::LongType*") LongBuffer dimsToExclude, @Cast("sd::LongType*") LongBuffer subArrShapeInfo, @Cast("sd::LongType*") LongBuffer subArrOffsets,
+    @Cast("bool") boolean keepUnitiesInShape/*=false*/);
+@Namespace("shape") public native void calcSubArrsShapeInfoAndOffsets(
+    @Cast("const sd::LongType*") LongBuffer wholeShapeInfo, @Cast("const sd::LongType") long numOfSubArrs, @Cast("const sd::LongType") long dimsSize,
+    @Cast("const sd::LongType*") LongBuffer dimsToExclude, @Cast("sd::LongType*") LongBuffer subArrShapeInfo, @Cast("sd::LongType*") LongBuffer subArrOffsets);
+@Namespace("shape") public native void calcSubArrsShapeInfoAndOffsets(
+    @Cast("const sd::LongType*") long[] wholeShapeInfo, @Cast("const sd::LongType") long numOfSubArrs, @Cast("const sd::LongType") long dimsSize,
+    @Cast("const sd::LongType*") long[] dimsToExclude, @Cast("sd::LongType*") long[] subArrShapeInfo, @Cast("sd::LongType*") long[] subArrOffsets,
+    @Cast("bool") boolean keepUnitiesInShape/*=false*/);
+@Namespace("shape") public native void calcSubArrsShapeInfoAndOffsets(
+    @Cast("const sd::LongType*") long[] wholeShapeInfo, @Cast("const sd::LongType") long numOfSubArrs, @Cast("const sd::LongType") long dimsSize,
+    @Cast("const sd::LongType*") long[] dimsToExclude, @Cast("sd::LongType*") long[] subArrShapeInfo, @Cast("sd::LongType*") long[] subArrOffsets);
 
 /**
 * processes only one sub-array, evaluates shapeInfo of sub-array and its buffer offset from original array
@@ -9802,6 +11170,18 @@ public static final int
                                                 @Cast("const sd::LongType") long numOfUntiesInMinShape/*=0*/);
 @Namespace("shape") public native void calcSubArrShapeInfoAndOffset(@Cast("const sd::LongType*") LongPointer idx, @Cast("const sd::LongType*") LongPointer maxShapeInfo,
                                                 @Cast("sd::LongType*") LongPointer minShapeInfo, @Cast("sd::LongType*") @ByRef LongPointer minOffset);
+@Namespace("shape") public native void calcSubArrShapeInfoAndOffset(@Cast("const sd::LongType*") LongBuffer idx, @Cast("const sd::LongType*") LongBuffer maxShapeInfo,
+                                                @Cast("sd::LongType*") LongBuffer minShapeInfo, @Cast("sd::LongType*") @ByRef LongBuffer minOffset,
+                                                @Cast("const bool") boolean keepUnitiesInShape/*=false*/, @Cast("const bool") boolean isStrided/*=false*/,
+                                                @Cast("const sd::LongType") long numOfUntiesInMinShape/*=0*/);
+@Namespace("shape") public native void calcSubArrShapeInfoAndOffset(@Cast("const sd::LongType*") LongBuffer idx, @Cast("const sd::LongType*") LongBuffer maxShapeInfo,
+                                                @Cast("sd::LongType*") LongBuffer minShapeInfo, @Cast("sd::LongType*") @ByRef LongBuffer minOffset);
+@Namespace("shape") public native void calcSubArrShapeInfoAndOffset(@Cast("const sd::LongType*") long[] idx, @Cast("const sd::LongType*") long[] maxShapeInfo,
+                                                @Cast("sd::LongType*") long[] minShapeInfo, @Cast("sd::LongType*") @ByRef long[] minOffset,
+                                                @Cast("const bool") boolean keepUnitiesInShape/*=false*/, @Cast("const bool") boolean isStrided/*=false*/,
+                                                @Cast("const sd::LongType") long numOfUntiesInMinShape/*=0*/);
+@Namespace("shape") public native void calcSubArrShapeInfoAndOffset(@Cast("const sd::LongType*") long[] idx, @Cast("const sd::LongType*") long[] maxShapeInfo,
+                                                @Cast("sd::LongType*") long[] minShapeInfo, @Cast("sd::LongType*") @ByRef long[] minOffset);
 
 /**
 * for example inShapeInfo is {3, 2,1,4, 4,4,1, 16384,1,99}
@@ -9814,6 +11194,12 @@ public static final int
 @Namespace("shape") public native int excludeUnitiesFromShapeInfo(@Cast("const sd::LongType*") LongPointer inShapeInfo,
                                                              @Cast("sd::LongType*") LongPointer shapeNoUnities,
                                                              @Cast("sd::LongType*") LongPointer stridesNoUnities);
+@Namespace("shape") public native int excludeUnitiesFromShapeInfo(@Cast("const sd::LongType*") LongBuffer inShapeInfo,
+                                                             @Cast("sd::LongType*") LongBuffer shapeNoUnities,
+                                                             @Cast("sd::LongType*") LongBuffer stridesNoUnities);
+@Namespace("shape") public native int excludeUnitiesFromShapeInfo(@Cast("const sd::LongType*") long[] inShapeInfo,
+                                                             @Cast("sd::LongType*") long[] shapeNoUnities,
+                                                             @Cast("sd::LongType*") long[] stridesNoUnities);
 
 /**
 * for example inShapeInfo is {3, 2,1,3,1,4,  12,12,4,4,1, 16384,1,99}, dimsToExclude(points on unity dimensions) =
@@ -9822,6 +11208,12 @@ public static final int
 @Namespace("shape") public native void excludeUnitiesFromShapeInfo(@Cast("const sd::LongType*") LongPointer inShapeInfo,
                                                               @Cast("const sd::LongType*") LongPointer dimsToExclude,
                                                               @Cast("const sd::LongType") long dimsSize, @Cast("sd::LongType*") LongPointer outShapeInfo);
+@Namespace("shape") public native void excludeUnitiesFromShapeInfo(@Cast("const sd::LongType*") LongBuffer inShapeInfo,
+                                                              @Cast("const sd::LongType*") LongBuffer dimsToExclude,
+                                                              @Cast("const sd::LongType") long dimsSize, @Cast("sd::LongType*") LongBuffer outShapeInfo);
+@Namespace("shape") public native void excludeUnitiesFromShapeInfo(@Cast("const sd::LongType*") long[] inShapeInfo,
+                                                              @Cast("const sd::LongType*") long[] dimsToExclude,
+                                                              @Cast("const sd::LongType") long dimsSize, @Cast("sd::LongType*") long[] outShapeInfo);
 
 /**
 * get stride over contiguous axis (contiguous axis must have stride = 1)
@@ -9839,8 +11231,12 @@ public static final int
 * @return the strides for a matrix of n dimensions
 */
 @Namespace("shape") public native @Cast("sd::LongType*") LongPointer calcStridesFortran(@Cast("const sd::LongType*") LongPointer shape, @Cast("sd::LongType") long rank, @Cast("sd::LongType") long startNum);
+@Namespace("shape") public native @Cast("sd::LongType*") LongBuffer calcStridesFortran(@Cast("const sd::LongType*") LongBuffer shape, @Cast("sd::LongType") long rank, @Cast("sd::LongType") long startNum);
+@Namespace("shape") public native @Cast("sd::LongType*") long[] calcStridesFortran(@Cast("const sd::LongType*") long[] shape, @Cast("sd::LongType") long rank, @Cast("sd::LongType") long startNum);
 
 @Namespace("shape") public native @Cast("sd::LongType*") LongPointer calcStridesFortran(@Cast("const sd::LongType*") LongPointer shape, int rank, int startNum, @Cast("sd::LongType*") LongPointer ret);
+@Namespace("shape") public native @Cast("sd::LongType*") LongBuffer calcStridesFortran(@Cast("const sd::LongType*") LongBuffer shape, int rank, int startNum, @Cast("sd::LongType*") LongBuffer ret);
+@Namespace("shape") public native @Cast("sd::LongType*") long[] calcStridesFortran(@Cast("const sd::LongType*") long[] shape, int rank, int startNum, @Cast("sd::LongType*") long[] ret);
 
 
 
@@ -9865,16 +11261,26 @@ public static final int
 
 
 
-@Namespace("shape") public native @Cast("const char*") BytePointer shapeInfoString(@Cast("const sd::LongType*") LongPointer shapeInfo);
+@Namespace("shape") public native @Cast("char*") String shapeInfoString(@Cast("const sd::LongType*") LongPointer shapeInfo);
+@Namespace("shape") public native @Cast("char*") BytePointer shapeInfoString(@Cast("const sd::LongType*") LongBuffer shapeInfo);
+@Namespace("shape") public native @Cast("char*") String shapeInfoString(@Cast("const sd::LongType*") long[] shapeInfo);
 
 @Namespace("shape") public native void printShapeInfoLinear(@Cast("const sd::LongType*") LongPointer shapeInfo);
+@Namespace("shape") public native void printShapeInfoLinear(@Cast("const sd::LongType*") LongBuffer shapeInfo);
+@Namespace("shape") public native void printShapeInfoLinear(@Cast("const sd::LongType*") long[] shapeInfo);
 
 
-@Namespace("shape") public native void printShapeInfoLinear(@Cast("const char*") BytePointer msg, @Cast("const sd::LongType*") LongPointer shapeInfo);
-@Namespace("shape") public native void printShapeInfoLinear(String msg, @Cast("const sd::LongType*") LongPointer shapeInfo);
+@Namespace("shape") public native void printShapeInfoLinear(@Cast("char*") String msg, @Cast("const sd::LongType*") LongPointer shapeInfo);
+@Namespace("shape") public native void printShapeInfoLinear(@Cast("char*") BytePointer msg, @Cast("const sd::LongType*") LongBuffer shapeInfo);
+@Namespace("shape") public native void printShapeInfoLinear(@Cast("char*") String msg, @Cast("const sd::LongType*") long[] shapeInfo);
+@Namespace("shape") public native void printShapeInfoLinear(@Cast("char*") BytePointer msg, @Cast("const sd::LongType*") LongPointer shapeInfo);
+@Namespace("shape") public native void printShapeInfoLinear(@Cast("char*") String msg, @Cast("const sd::LongType*") LongBuffer shapeInfo);
+@Namespace("shape") public native void printShapeInfoLinear(@Cast("char*") BytePointer msg, @Cast("const sd::LongType*") long[] shapeInfo);
 
 
 @Namespace("shape") public native @Cast("sd::LongType*") LongPointer shapeBufferOfNpy(@Cast("sd::LongType") long rank, @Cast("sd::LongType*") LongPointer shape, @Cast("bool") boolean fortranOrder);
+@Namespace("shape") public native @Cast("sd::LongType*") LongBuffer shapeBufferOfNpy(@Cast("sd::LongType") long rank, @Cast("sd::LongType*") LongBuffer shape, @Cast("bool") boolean fortranOrder);
+@Namespace("shape") public native @Cast("sd::LongType*") long[] shapeBufferOfNpy(@Cast("sd::LongType") long rank, @Cast("sd::LongType*") long[] shape, @Cast("bool") boolean fortranOrder);
 
 
 
@@ -9886,25 +11292,49 @@ public static final int
 * @return the strides for a matrix of n dimensions
 */
 @Namespace("shape") public native @Cast("sd::LongType*") LongPointer calcStrides(@Cast("const sd::LongType*") LongPointer shape, @Cast("sd::LongType") long rank, @Cast("sd::LongType") long startNum);
+@Namespace("shape") public native @Cast("sd::LongType*") LongBuffer calcStrides(@Cast("const sd::LongType*") LongBuffer shape, @Cast("sd::LongType") long rank, @Cast("sd::LongType") long startNum);
+@Namespace("shape") public native @Cast("sd::LongType*") long[] calcStrides(@Cast("const sd::LongType*") long[] shape, @Cast("sd::LongType") long rank, @Cast("sd::LongType") long startNum);
 
 
 @Namespace("shape") public native @Cast("sd::LongType*") LongPointer calcStrides(@Cast("const sd::LongType*") LongPointer shape, @Cast("sd::LongType") long rank, @Cast("sd::LongType") long startNum,
                                                    @Cast("sd::LongType*") LongPointer ret);
+@Namespace("shape") public native @Cast("sd::LongType*") LongBuffer calcStrides(@Cast("const sd::LongType*") LongBuffer shape, @Cast("sd::LongType") long rank, @Cast("sd::LongType") long startNum,
+                                                   @Cast("sd::LongType*") LongBuffer ret);
+@Namespace("shape") public native @Cast("sd::LongType*") long[] calcStrides(@Cast("const sd::LongType*") long[] shape, @Cast("sd::LongType") long rank, @Cast("sd::LongType") long startNum,
+                                                   @Cast("sd::LongType*") long[] ret);
 
 @Namespace("shape") public native @Cast("sd::LongType*") LongPointer calcStrides(@Cast("const sd::LongType*") LongPointer shape, int rank, @Cast("sd::LongType*") LongPointer ret);
+@Namespace("shape") public native @Cast("sd::LongType*") LongBuffer calcStrides(@Cast("const sd::LongType*") LongBuffer shape, int rank, @Cast("sd::LongType*") LongBuffer ret);
+@Namespace("shape") public native @Cast("sd::LongType*") long[] calcStrides(@Cast("const sd::LongType*") long[] shape, int rank, @Cast("sd::LongType*") long[] ret);
 
 
 // function calculates absolute offset of min array, min is sub-array of max, offset to be returned corresponds to
 // maxIdx of max array dimsToExclude - should be sorted in increasing order
-@Namespace("shape") public native @Cast("sd::LongType") long subArrayOffset(@Const @Cast("sd::LongType") long maxIdx, @Cast("const sd::LongType*") LongPointer maxShapeInfo,
+@Namespace("shape") public native @Cast("sd::LongType") long subArrayOffset(@Cast("const sd::LongType") long maxIdx, @Cast("const sd::LongType*") LongPointer maxShapeInfo,
                                                                    @Cast("const sd::LongType*") LongPointer minShapeInfo,
                                                                    @Cast("const sd::LongType*") LongPointer dimsToExclude/*=nullptr*/,
                                                                    @Cast("const sd::LongType") long dimsLen/*=-1*/);
-@Namespace("shape") public native @Cast("sd::LongType") long subArrayOffset(@Const @Cast("sd::LongType") long maxIdx, @Cast("const sd::LongType*") LongPointer maxShapeInfo,
+@Namespace("shape") public native @Cast("sd::LongType") long subArrayOffset(@Cast("const sd::LongType") long maxIdx, @Cast("const sd::LongType*") LongPointer maxShapeInfo,
                                                                    @Cast("const sd::LongType*") LongPointer minShapeInfo);
+@Namespace("shape") public native @Cast("sd::LongType") long subArrayOffset(@Cast("const sd::LongType") long maxIdx, @Cast("const sd::LongType*") LongBuffer maxShapeInfo,
+                                                                   @Cast("const sd::LongType*") LongBuffer minShapeInfo,
+                                                                   @Cast("const sd::LongType*") LongBuffer dimsToExclude/*=nullptr*/,
+                                                                   @Cast("const sd::LongType") long dimsLen/*=-1*/);
+@Namespace("shape") public native @Cast("sd::LongType") long subArrayOffset(@Cast("const sd::LongType") long maxIdx, @Cast("const sd::LongType*") LongBuffer maxShapeInfo,
+                                                                   @Cast("const sd::LongType*") LongBuffer minShapeInfo);
+@Namespace("shape") public native @Cast("sd::LongType") long subArrayOffset(@Cast("const sd::LongType") long maxIdx, @Cast("const sd::LongType*") long[] maxShapeInfo,
+                                                                   @Cast("const sd::LongType*") long[] minShapeInfo,
+                                                                   @Cast("const sd::LongType*") long[] dimsToExclude/*=nullptr*/,
+                                                                   @Cast("const sd::LongType") long dimsLen/*=-1*/);
+@Namespace("shape") public native @Cast("sd::LongType") long subArrayOffset(@Cast("const sd::LongType") long maxIdx, @Cast("const sd::LongType*") long[] maxShapeInfo,
+                                                                   @Cast("const sd::LongType*") long[] minShapeInfo);
 
-@Namespace("shape") public native @Cast("const char*") BytePointer shapeToString(@Cast("const sd::LongType*") LongPointer shapeInfo, @Cast("const char*") BytePointer message);
-@Namespace("shape") public native String shapeToString(@Cast("const sd::LongType*") LongPointer shapeInfo, String message);
+@Namespace("shape") public native @Cast("char*") String shapeToString(@Cast("const sd::LongType*") LongPointer shapeInfo, @Cast("char*") String message);
+@Namespace("shape") public native @Cast("char*") BytePointer shapeToString(@Cast("const sd::LongType*") LongBuffer shapeInfo, @Cast("char*") BytePointer message);
+@Namespace("shape") public native @Cast("char*") String shapeToString(@Cast("const sd::LongType*") long[] shapeInfo, @Cast("char*") String message);
+@Namespace("shape") public native @Cast("char*") BytePointer shapeToString(@Cast("const sd::LongType*") LongPointer shapeInfo, @Cast("char*") BytePointer message);
+@Namespace("shape") public native @Cast("char*") String shapeToString(@Cast("const sd::LongType*") LongBuffer shapeInfo, @Cast("char*") String message);
+@Namespace("shape") public native @Cast("char*") BytePointer shapeToString(@Cast("const sd::LongType*") long[] shapeInfo, @Cast("char*") BytePointer message);
 
 
 /**
@@ -9915,8 +11345,12 @@ public static final int
 * @return the strides for a matrix of n dimensions, starting at one
 */
 @Namespace("shape") public native @Cast("sd::LongType*") LongPointer calcStridesFortran(@Cast("const sd::LongType*") LongPointer shape, @Cast("sd::LongType") long rank);
+@Namespace("shape") public native @Cast("sd::LongType*") LongBuffer calcStridesFortran(@Cast("const sd::LongType*") LongBuffer shape, @Cast("sd::LongType") long rank);
+@Namespace("shape") public native @Cast("sd::LongType*") long[] calcStridesFortran(@Cast("const sd::LongType*") long[] shape, @Cast("sd::LongType") long rank);
 
 @Namespace("shape") public native @Cast("sd::LongType*") LongPointer calcStridesFortran(@Cast("const sd::LongType*") LongPointer shape, int rank, @Cast("sd::LongType*") LongPointer ret);
+@Namespace("shape") public native @Cast("sd::LongType*") LongBuffer calcStridesFortran(@Cast("const sd::LongType*") LongBuffer shape, int rank, @Cast("sd::LongType*") LongBuffer ret);
+@Namespace("shape") public native @Cast("sd::LongType*") long[] calcStridesFortran(@Cast("const sd::LongType*") long[] shape, int rank, @Cast("sd::LongType*") long[] ret);
 
 
 
@@ -9928,6 +11362,8 @@ public static final int
 * @return the strides for a matrix of n dimensions, starting at one
 */
 @Namespace("shape") public native @Cast("sd::LongType*") LongPointer calcStrides(@Cast("const sd::LongType*") LongPointer shape, @Cast("sd::LongType") long rank);
+@Namespace("shape") public native @Cast("sd::LongType*") LongBuffer calcStrides(@Cast("const sd::LongType*") LongBuffer shape, @Cast("sd::LongType") long rank);
+@Namespace("shape") public native @Cast("sd::LongType*") long[] calcStrides(@Cast("const sd::LongType*") long[] shape, @Cast("sd::LongType") long rank);
 
 
 
@@ -9940,7 +11376,7 @@ public static final int
 /**
 * BEWARE: THIS METHOD DOES NOT CHECKS ALLOCATION BOUNDARIES
 */
-@Namespace("shape") public native @Cast("sd::LongType*") LongPointer cuMalloc(@Cast("sd::LongType*") LongPointer buffer, long size);
+
 // #endif
 
 //////////////////////////////////////////////////////////////////////
@@ -9980,10 +11416,14 @@ public static final int
  * @return true for a vector whose first dimension is not one
  */
 @Namespace("shape") public native @Cast("bool") boolean isColumnVector( @Cast("sd::LongType*") LongPointer shapeInfo);
+@Namespace("shape") public native @Cast("bool") boolean isColumnVector( @Cast("sd::LongType*") LongBuffer shapeInfo);
+@Namespace("shape") public native @Cast("bool") boolean isColumnVector( @Cast("sd::LongType*") long[] shapeInfo);
 
 //////////////////////////////////////////////////////////////////////
 
 @Namespace("shape") public native int oneDimEqualToLength(@Cast("sd::LongType*") LongPointer shape, int rank);
+@Namespace("shape") public native int oneDimEqualToLength(@Cast("sd::LongType*") LongBuffer shape, int rank);
+@Namespace("shape") public native int oneDimEqualToLength(@Cast("sd::LongType*") long[] shape, int rank);
 
 
 
@@ -10031,6 +11471,8 @@ public static final int
  * Only performs validation when debug mode is enabled to avoid performance impact.
  */
 @Namespace("shape") public native @Cast("bool") boolean validateShapeInfoGuardBytes(@Cast("const sd::LongType*") LongPointer shapeInfo);
+@Namespace("shape") public native @Cast("bool") boolean validateShapeInfoGuardBytes(@Cast("const sd::LongType*") LongBuffer shapeInfo);
+@Namespace("shape") public native @Cast("bool") boolean validateShapeInfoGuardBytes(@Cast("const sd::LongType*") long[] shapeInfo);
 
 /**
 * Returns the rank portion of
@@ -10041,6 +11483,8 @@ public static final int
 
 
 @Namespace("shape") public native void setStride(@Cast("sd::LongType*") LongPointer buffer, @Cast("sd::LongType*") LongPointer strides);
+@Namespace("shape") public native void setStride(@Cast("sd::LongType*") LongBuffer buffer, @Cast("sd::LongType*") LongBuffer strides);
+@Namespace("shape") public native void setStride(@Cast("sd::LongType*") long[] buffer, @Cast("sd::LongType*") long[] strides);
 
 
 /**
@@ -10074,6 +11518,8 @@ public static final int
 * buffer
 */
 @Namespace("shape") public native @Cast("sd::LongType") long elementWiseStride(@Cast("const sd::LongType*") LongPointer buffer);
+@Namespace("shape") public native @Cast("sd::LongType") long elementWiseStride(@Cast("const sd::LongType*") LongBuffer buffer);
+@Namespace("shape") public native @Cast("sd::LongType") long elementWiseStride(@Cast("const sd::LongType*") long[] buffer);
 
 
 /**
@@ -10122,6 +11568,8 @@ public static final int
 * @return the new shape
 */
 @Namespace("shape") public native @Cast("sd::LongType*") LongPointer ensureVectorShape(@Cast("sd::LongType*") LongPointer shape, int dimension);
+@Namespace("shape") public native @Cast("sd::LongType*") LongBuffer ensureVectorShape(@Cast("sd::LongType*") LongBuffer shape, int dimension);
+@Namespace("shape") public native @Cast("sd::LongType*") long[] ensureVectorShape(@Cast("sd::LongType*") long[] shape, int dimension);
 
 
 /**
@@ -10183,6 +11631,8 @@ public static final int
 * and the offset to be read.
 */
 @Namespace("shape") public native int tadOffset(@Cast("sd::LongType*") LongPointer xInfo, int offset);
+@Namespace("shape") public native int tadOffset(@Cast("sd::LongType*") LongBuffer xInfo, int offset);
+@Namespace("shape") public native int tadOffset(@Cast("sd::LongType*") long[] xInfo, int offset);
 // #else
 // #endif
 
@@ -10192,6 +11642,8 @@ public static final int
 @Namespace("shape") public native @Cast("sd::LongType*") LongPointer createScalarShapeInfo();
 
 @Namespace("shape") public native @Cast("sd::LongType*") LongPointer createScalarShapeInfo(@Cast("sd::LongType*") LongPointer ret);
+@Namespace("shape") public native @Cast("sd::LongType*") LongBuffer createScalarShapeInfo(@Cast("sd::LongType*") LongBuffer ret);
+@Namespace("shape") public native @Cast("sd::LongType*") long[] createScalarShapeInfo(@Cast("sd::LongType*") long[] ret);
 
 /**
 * Returns the prod of the data
@@ -10200,6 +11652,8 @@ public static final int
 
 // #if defined(__CUDACC__)
 @Namespace("shape") public native void sweepShapeInfoBuffer(@Cast("sd::LongType*") LongPointer shapeInfoBuffer, @Cast("sd::LongType*") LongPointer targetBuffer);
+@Namespace("shape") public native void sweepShapeInfoBuffer(@Cast("sd::LongType*") LongBuffer shapeInfoBuffer, @Cast("sd::LongType*") LongBuffer targetBuffer);
+@Namespace("shape") public native void sweepShapeInfoBuffer(@Cast("sd::LongType*") long[] shapeInfoBuffer, @Cast("sd::LongType*") long[] targetBuffer);
 // #else
 // #endif
 
@@ -10208,7 +11662,9 @@ public static final int
 // this function checks the consistence of dimensions with array rank (negative dimensions, too large dimensions, too
 // big number of dimensions) also it sorts input array of dimensions, this operation is also necessary for creating TAD
 // object
-@Namespace("shape") public native void checkDimensions(@Const @Cast("sd::LongType") long rank, @Cast("sd::LongType*") @StdVector LongPointer dimensions);
+@Namespace("shape") public native void checkDimensions(@Cast("const sd::LongType") long rank, @Cast("sd::LongType*") @StdVector LongPointer dimensions);
+@Namespace("shape") public native void checkDimensions(@Cast("const sd::LongType") long rank, @Cast("sd::LongType*") @StdVector LongBuffer dimensions);
+@Namespace("shape") public native void checkDimensions(@Cast("const sd::LongType") long rank, @Cast("sd::LongType*") @StdVector long[] dimensions);
 
 
 
@@ -10224,6 +11680,8 @@ public static final int
  * @param rearrange the permutation of dimension indices
 */
 @Namespace("shape") public native void doPermuteSwap(@Cast("sd::LongType") long length, @Cast("sd::LongType*") LongPointer shape, @Cast("sd::LongType*") LongPointer rearrange);
+@Namespace("shape") public native void doPermuteSwap(@Cast("sd::LongType") long length, @Cast("sd::LongType*") LongBuffer shape, @Cast("sd::LongType*") LongBuffer rearrange);
+@Namespace("shape") public native void doPermuteSwap(@Cast("sd::LongType") long length, @Cast("sd::LongType*") long[] shape, @Cast("sd::LongType*") long[] rearrange);
 
 
 
@@ -10279,6 +11737,8 @@ public static final int
 @Namespace("shape") public native ShapeInformation shapeCopy(ShapeInformation toCopy);
 
 @Namespace("shape") public native void fillStrides(@Cast("sd::LongType*") LongPointer shapeInfo);
+@Namespace("shape") public native void fillStrides(@Cast("sd::LongType*") LongBuffer shapeInfo);
+@Namespace("shape") public native void fillStrides(@Cast("sd::LongType*") long[] shapeInfo);
 
 //////////////////////////////////////////////////////////////////////
 
@@ -10338,10 +11798,18 @@ public static final int
   private native void allocate( @Cast("sd::LongType*") LongPointer shape/*=nullptr*/);
   public ShapeList() { super((Pointer)null); allocate(); }
   private native void allocate();
+  public ShapeList( @Cast("sd::LongType*") LongBuffer shape/*=nullptr*/) { super((Pointer)null); allocate(shape); }
+  private native void allocate( @Cast("sd::LongType*") LongBuffer shape/*=nullptr*/);
+  public ShapeList( @Cast("sd::LongType*") long[] shape/*=nullptr*/) { super((Pointer)null); allocate(shape); }
+  private native void allocate( @Cast("sd::LongType*") long[] shape/*=nullptr*/);
   public ShapeList(@Cast("sd::LongType**") @StdVector PointerPointer shapes, @Cast("bool") boolean isWorkspace) { super((Pointer)null); allocate(shapes, isWorkspace); }
   private native void allocate(@Cast("sd::LongType**") @StdVector PointerPointer shapes, @Cast("bool") boolean isWorkspace);
   public ShapeList(@Cast("sd::LongType**") @StdVector @ByPtrPtr LongPointer shapes, @Cast("bool") boolean isWorkspace) { super((Pointer)null); allocate(shapes, isWorkspace); }
   private native void allocate(@Cast("sd::LongType**") @StdVector @ByPtrPtr LongPointer shapes, @Cast("bool") boolean isWorkspace);
+  public ShapeList(@Cast("sd::LongType**") @StdVector @ByPtrPtr LongBuffer shapes, @Cast("bool") boolean isWorkspace) { super((Pointer)null); allocate(shapes, isWorkspace); }
+  private native void allocate(@Cast("sd::LongType**") @StdVector @ByPtrPtr LongBuffer shapes, @Cast("bool") boolean isWorkspace);
+  public ShapeList(@Cast("sd::LongType**") @StdVector @ByPtrPtr long[] shapes, @Cast("bool") boolean isWorkspace) { super((Pointer)null); allocate(shapes, isWorkspace); }
+  private native void allocate(@Cast("sd::LongType**") @StdVector @ByPtrPtr long[] shapes, @Cast("bool") boolean isWorkspace);
   public ShapeList(@Cast("sd::LongType**") @StdVector PointerPointer shapes) { super((Pointer)null); allocate(shapes); }
   private native void allocate(@Cast("sd::LongType**") @StdVector PointerPointer shapes);
 
@@ -10349,6 +11817,8 @@ public static final int
   public native int size();
   public native @Cast("sd::LongType*") LongPointer at(int idx);
   public native void push_back( @Cast("sd::LongType*") LongPointer shape);
+  public native void push_back( @Cast("sd::LongType*") LongBuffer shape);
+  public native void push_back( @Cast("sd::LongType*") long[] shape);
 
   /**
    * PLEASE NOTE: This method should be called ONLY if shapes were generated at workspaces. Otherwise you'll get memory
@@ -12698,6 +14168,7 @@ public static final int SD_ALL_OPS_ACTIVATED = 1;
 //   sd::Status hostValidateAndExecute(sd::graph::Context& block);
 // #define SD_DECLARABLE_OP_EXECUTION_IMPL(NAME)
 //   sd::Status SD_BACKEND_OPS_CLASS(NAME)::validateAndExecute(sd::graph::Context&) {
+//     THROW_EXCEPTION("op '" #NAME "' has no Vulkan-native validateAndExecute (host body not compiled into the Vulkan artifact)");
 //     return sd::Status::KERNEL_FAILURE;
 //   }
 //   template <typename HostImplementation>
@@ -12709,12 +14180,67 @@ public static final int SD_ALL_OPS_ACTIVATED = 1;
 //   sd::Status SD_BACKEND_OPS_CLASS(NAME)::validateAndExecute(sd::graph::Context& block)
 // #endif
 
+// Ops carrying OP_TRAIT_NATIVE_HOST_LOOP (e.g. autoregressive_decode) run a
+// host-orchestrated control loop around backend-owned plan execution rather
+// than a bounded Vulkan catalog/SPIR-V kernel; VulkanEagerExecutor bypasses
+// the per-op catalog for them and calls validateAndExecute() directly on
+// every backend (see DeclarableOp.h's VulkanEagerExecutor friend grant).
+// SD_DECLARABLE_OP_EXECUTION_IMPL's SD_VULKAN branch above exists to stop an
+// *ordinary* op's real body - which may reference CPU/CUDA-only helper code
+// never compiled into the Vulkan shared library - from ever being
+// instantiated/linked there; it does this by making validateAndExecute() a
+// constant KERNEL_FAILURE stub and parking the real body in an uninstantiated
+// template (hostValidateAndExecute) the compiler never emits. A
+// NATIVE_HOST_LOOP op is the opposite case: its body (and the specific
+// helper translation units it calls) is *required* to already be compiled
+// and linked into the Vulkan artifact - see MainBuildFlow.cmake's
+// _vulkan_host_generation_helpers allowlist for autoregressive_decode's own
+// helper - so parking it behind the same never-instantiated template makes
+// VulkanEagerExecutor's direct validateAndExecute() call always return the
+// stub's hardcoded KERNEL_FAILURE before any of that body ever runs, with no
+// exception and no published diagnostic (exactly the "op 'autoregressive_decode'
+// returned status 50" symptom this was traced back to). DECLARE_CUSTOM_OP_NATIVE_HOST_LOOP
+// and NATIVE_HOST_LOOP_OP_IMPL below opt such ops out of the stub/template
+// split and declare/define validateAndExecute() directly, identically to the
+// non-Vulkan branch above, on every backend. The declaration/definition is
+// written inline in each of those two macros rather than factored into its
+// own parameterless macro: JavaCPP's header parser binds any parameterless
+// object-like macro as a Java constant accessor, which does not compile when
+// the macro body is a statement rather than a value expression (every
+// preset that parses this header - CPU, CUDA, TPU, Vulkan, minimal - hits
+// this the same way). Macros with parameters, like
+// SD_DECLARABLE_OP_EXECUTION_IMPL(NAME) above, aren't affected.
+
 // #define DECLARE_OP(NAME, NIN, NOUT, INPLACEABLE)
 //   SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
 //   class SD_LIB_EXPORT NAME : public sd::ops::DeclarableOp {
 //    public:
 //     NAME();
 //     sd::ShapeList* calculateOutputShape(sd::ShapeList* inputShape, sd::graph::Context& block);
+// 
+//    protected:
+//     void registerTypes();
+//     SD_DECLARABLE_OP_EXECUTION_METHODS
+//   };
+//   SD_BACKEND_OPS_INLINE_NAMESPACE_END
+//   REGISTER_H(NAME)
+
+// The *_EMPTY_EXECUTE declaration variants below are identical to their base
+// macro except that the op overrides emptyHandling() -> EMPTY_EXECUTE. The
+// default EMPTY_SKIP makes DeclarableOp::execute return Status::OK without
+// running the op whenever ANY input is empty, leaving a caller-provided output
+// unwritten. Ops whose result is defined (and non-empty) for an empty input --
+// e.g. the scatter family, where empty indices mean z = the input (or zeros for
+// scatter_nd) -- must use these so their own body handles the empty input. Such
+// a body must itself return early for an empty output (nothing to write), the
+// same no-op every Vulkan/CUDA zero-length launch takes.
+// #define DECLARE_OP_EMPTY_EXECUTE(NAME, NIN, NOUT, INPLACEABLE)
+//   SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
+//   class SD_LIB_EXPORT NAME : public sd::ops::DeclarableOp {
+//    public:
+//     NAME();
+//     sd::ShapeList* calculateOutputShape(sd::ShapeList* inputShape, sd::graph::Context& block);
+//     samediff::EmptyHandling emptyHandling() override { return samediff::EmptyHandling::EMPTY_EXECUTE; }
 // 
 //    protected:
 //     void registerTypes();
@@ -12853,6 +14379,22 @@ public static final int SD_ALL_OPS_ACTIVATED = 1;
 //   SD_BACKEND_OPS_INLINE_NAMESPACE_END
 //   REGISTER_H(NAME)
 
+// DECLARE_CONFIGURABLE_OP with emptyHandling() -> EMPTY_EXECUTE (see DECLARE_OP_EMPTY_EXECUTE).
+// #define DECLARE_CONFIGURABLE_OP_EMPTY_EXECUTE(NAME, NIN, NOUT, INPLACEABLE, TARGS, IARGS)
+//   SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
+//   class SD_LIB_EXPORT NAME : public sd::ops::DeclarableOp {
+//    public:
+//     NAME();
+//     sd::ShapeList* calculateOutputShape(sd::ShapeList* inputShape, sd::graph::Context& block);
+//     samediff::EmptyHandling emptyHandling() override { return samediff::EmptyHandling::EMPTY_EXECUTE; }
+// 
+//    protected:
+//     void registerTypes();
+//     SD_DECLARABLE_OP_EXECUTION_METHODS
+//   };
+//   SD_BACKEND_OPS_INLINE_NAMESPACE_END
+//   REGISTER_H(NAME)
+
 // #define CONFIGURABLE_OP_IMPL(NAME, NIN, NOUT, INPLACEABLE, TARGS, IARGS)
 //   SD_BACKEND_OPS_CLASS(NAME)::NAME() : sd::ops::DeclarableOp(NIN, NOUT, #NAME, INPLACEABLE, TARGS, IARGS){};
 //   REGISTER_C(NAME)
@@ -12921,10 +14463,53 @@ public static final int SD_ALL_OPS_ACTIVATED = 1;
 //   SD_BACKEND_OPS_INLINE_NAMESPACE_END
 //   REGISTER_H(NAME)
 
+// DECLARE_CUSTOM_OP with emptyHandling() -> EMPTY_EXECUTE (see DECLARE_OP_EMPTY_EXECUTE).
+// #define DECLARE_CUSTOM_OP_EMPTY_EXECUTE(NAME, NIN, NOUT, INPLACEABLE, TARGS, IARGS)
+//   SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
+//   class SD_LIB_EXPORT NAME : public sd::ops::DeclarableCustomOp {
+//    protected:
+//     void registerTypes();
+//     SD_DECLARABLE_OP_EXECUTION_METHODS
+// 
+//    public:
+//     NAME();
+//     sd::ShapeList* calculateOutputShape(sd::ShapeList* inputShape, sd::graph::Context& block);
+//     samediff::EmptyHandling emptyHandling() override { return samediff::EmptyHandling::EMPTY_EXECUTE; }
+//   };
+//   SD_BACKEND_OPS_INLINE_NAMESPACE_END
+//   REGISTER_H(NAME)
+
 // #define CUSTOM_OP_IMPL(NAME, NIN, NOUT, INPLACEABLE, TARGS, IARGS)
 //   SD_BACKEND_OPS_CLASS(NAME)::NAME() : sd::ops::DeclarableCustomOp(NIN, NOUT, #NAME, INPLACEABLE, TARGS, IARGS){};
 //   REGISTER_C(NAME)
 //   SD_DECLARABLE_OP_EXECUTION_IMPL(NAME)
+
+// Identical to DECLARE_CUSTOM_OP/CUSTOM_OP_IMPL except validateAndExecute()
+// is always the directly-defined, real body on every backend, never the
+// Vulkan stub/uninstantiated-template split. Use this pair only for ops
+// that declare OP_TRAIT_NATIVE_HOST_LOOP and whose own translation unit(s)
+// are already admitted into the Vulkan build (e.g. via MainBuildFlow.cmake's
+// _vulkan_host_generation_helpers allowlist). The validateAndExecute()
+// declaration/definition is written inline here rather than via its own
+// parameterless macro - see the comment above DECLARE_OP for why.
+// #define DECLARE_CUSTOM_OP_NATIVE_HOST_LOOP(NAME, NIN, NOUT, INPLACEABLE, TARGS, IARGS)
+//   SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
+//   class SD_LIB_EXPORT NAME : public sd::ops::DeclarableCustomOp {
+//    protected:
+//     void registerTypes();
+//     sd::Status validateAndExecute(sd::graph::Context& block);
+// 
+//    public:
+//     NAME();
+//     sd::ShapeList* calculateOutputShape(sd::ShapeList* inputShape, sd::graph::Context& block);
+//   };
+//   SD_BACKEND_OPS_INLINE_NAMESPACE_END
+//   REGISTER_H(NAME)
+
+// #define NATIVE_HOST_LOOP_OP_IMPL(NAME, NIN, NOUT, INPLACEABLE, TARGS, IARGS)
+//   SD_BACKEND_OPS_CLASS(NAME)::NAME() : sd::ops::DeclarableCustomOp(NIN, NOUT, #NAME, INPLACEABLE, TARGS, IARGS){};
+//   REGISTER_C(NAME)
+//   sd::Status SD_BACKEND_OPS_CLASS(NAME)::validateAndExecute(sd::graph::Context& block)
 
 // this declaration MUST follow DECLARE_CUSTOM_OP
 // #define DECLARE_SHAPE_FN(NAME)
@@ -13270,14 +14855,14 @@ public static final int
         return new OpExecTrace((Pointer)this).offsetAddress(i);
     }
 
-  public native @Cast("const sd::LongType**") @StdVector PointerPointer inputShapeBuffers(); public native OpExecTrace inputShapeBuffers(PointerPointer setter);
-  public native @Cast("const sd::LongType**") @StdVector PointerPointer outputShapeBuffers(); public native OpExecTrace outputShapeBuffers(PointerPointer setter);
-  public native @Const @StdString BytePointer opName(); public native OpExecTrace opName(BytePointer setter);
+  public native @Cast("std::vector<const sd::LongType*>*") PointerPointer inputShapeBuffers(); public native OpExecTrace inputShapeBuffers(PointerPointer setter);
+  public native @Cast("std::vector<const sd::LongType*>*") PointerPointer outputShapeBuffers(); public native OpExecTrace outputShapeBuffers(PointerPointer setter);
+  public native @StdString @Cast({"char*", "std::string*"}) BytePointer opName(); public native OpExecTrace opName(BytePointer setter);
   public native @Cast("sd::LongType*") @StdVector LongPointer iArgs(); public native OpExecTrace iArgs(LongPointer setter);
   public native @StdVector DoublePointer tArgs(); public native OpExecTrace tArgs(DoublePointer setter);
   public native @Cast("sd::DataType*") @StdVector IntPointer dArgs(); public native OpExecTrace dArgs(IntPointer setter);
   public native @Cast("bool*") @StdVector BooleanPointer bArgs(); public native OpExecTrace bArgs(BooleanPointer setter);
-  public native @StdString @StdVector BytePointer sArguments(); public native OpExecTrace sArguments(BytePointer setter);
+  public native @ByRef @Cast("std::vector<std::string>*") PointerPointer sArguments(); public native OpExecTrace sArguments(PointerPointer setter);
   public native int opType(); public native OpExecTrace opType(int setter);
 
 
@@ -13289,16 +14874,16 @@ public static final int
 
 
 
-  public native @Cast("const sd::LongType**") @StdVector PointerPointer getInputShapeBuffers();
-  public native void setInputShapeBuffers(@Cast("const sd::LongType**") @StdVector PointerPointer inputShapeBuffersIn);
-  public native void setInputShapeBuffers(@Cast("sd::LongType**") @StdVector @ByPtrPtr LongPointer inputShapeBuffersIn);
-  public native @Cast("const sd::LongType**") @StdVector PointerPointer getOutputShapeBuffers();
-  public native void setOutputShapeBuffers(@Cast("const sd::LongType**") @StdVector PointerPointer outputShapeBuffersIn);
-  public native void setOutputShapeBuffers(@Cast("sd::LongType**") @StdVector @ByPtrPtr LongPointer outputShapeBuffersIn);
-  public native @Const @StdString BytePointer getOpName();
-  public native void setOpName(@Const @StdString BytePointer opNameIn);
+  public native @Cast("std::vector<const sd::LongType*>*") PointerPointer getInputShapeBuffers();
+  public native void setInputShapeBuffers(@Cast("std::vector<const sd::LongType*>*") PointerPointer inputShapeBuffersIn);
+  public native @Cast("std::vector<const sd::LongType*>*") PointerPointer getOutputShapeBuffers();
+  public native void setOutputShapeBuffers(@Cast("std::vector<const sd::LongType*>*") PointerPointer outputShapeBuffersIn);
+  public native @StdString @Cast({"char*", "std::string*"}) BytePointer getOpName();
+  public native void setOpName(@StdString @Cast({"char*", "std::string*"}) BytePointer opNameIn);
   public native @Cast("sd::LongType*") @StdVector LongPointer getIArgs();
   public native void setIArgs(@Cast("sd::LongType*") @StdVector LongPointer iArgsIn);
+  public native void setIArgs(@Cast("sd::LongType*") @StdVector LongBuffer iArgsIn);
+  public native void setIArgs(@Cast("sd::LongType*") @StdVector long[] iArgsIn);
   public native @StdVector DoublePointer getTArgs();
   public native void setTArgs(@StdVector DoublePointer tArgsIn);
   public native void setTArgs(@StdVector DoubleBuffer tArgsIn);
@@ -13310,8 +14895,8 @@ public static final int
   public native @Cast("bool*") @StdVector BooleanPointer getBArgs();
   public native void setBArgs(@Cast("bool*") @StdVector BooleanPointer bArgsIn);
   public native void setBArgs(@Cast("bool*") @StdVector boolean[] bArgsIn);
-  public native @StdString @StdVector BytePointer getSArguments();
-  public native void setSArguments(@StdString @StdVector BytePointer sArgumentsIn);
+  public native @Cast("const std::vector<std::string>*") @ByRef PointerPointer getSArguments();
+  public native void setSArguments(@Cast("const std::vector<std::string>*") @ByRef PointerPointer sArgumentsIn);
   public native int getOpType();
   public native void setOpType(int opTypeIn);
 }
@@ -13340,10 +14925,10 @@ public static final int
   // default constructor
 
   // constructor for configurable op
-  public OpDescriptor(int numInputs, int numOutputs, @Cast("const char*") BytePointer opName, @Cast("bool") boolean allowsInplace, int tArgs, int iArgs) { super((Pointer)null); allocate(numInputs, numOutputs, opName, allowsInplace, tArgs, iArgs); }
-  private native void allocate(int numInputs, int numOutputs, @Cast("const char*") BytePointer opName, @Cast("bool") boolean allowsInplace, int tArgs, int iArgs);
-  public OpDescriptor(int numInputs, int numOutputs, String opName, @Cast("bool") boolean allowsInplace, int tArgs, int iArgs) { super((Pointer)null); allocate(numInputs, numOutputs, opName, allowsInplace, tArgs, iArgs); }
-  private native void allocate(int numInputs, int numOutputs, String opName, @Cast("bool") boolean allowsInplace, int tArgs, int iArgs);
+  public OpDescriptor(int numInputs, int numOutputs, @Cast("char*") String opName, @Cast("bool") boolean allowsInplace, int tArgs, int iArgs) { super((Pointer)null); allocate(numInputs, numOutputs, opName, allowsInplace, tArgs, iArgs); }
+  private native void allocate(int numInputs, int numOutputs, @Cast("char*") String opName, @Cast("bool") boolean allowsInplace, int tArgs, int iArgs);
+  public OpDescriptor(int numInputs, int numOutputs, @Cast("char*") BytePointer opName, @Cast("bool") boolean allowsInplace, int tArgs, int iArgs) { super((Pointer)null); allocate(numInputs, numOutputs, opName, allowsInplace, tArgs, iArgs); }
+  private native void allocate(int numInputs, int numOutputs, @Cast("char*") BytePointer opName, @Cast("bool") boolean allowsInplace, int tArgs, int iArgs);
 
   // constructor for non-configurable divergent op
   public OpDescriptor(int numInputs, int numOutputs, @StdString BytePointer opName, @Cast("bool") boolean allowsInplace, @Cast("bool") boolean divergent) { super((Pointer)null); allocate(numInputs, numOutputs, opName, allowsInplace, divergent); }
@@ -13354,20 +14939,20 @@ public static final int
   // constructor for non-configurable divergent op
 
   // constructor for configurable divergent op
-  public OpDescriptor(int numInputs, int numOutputs, @Cast("const char*") BytePointer opName, @Cast("bool") boolean allowsInplace, @Cast("bool") boolean divergent, int tArgs,
+  public OpDescriptor(int numInputs, int numOutputs, @Cast("char*") String opName, @Cast("bool") boolean allowsInplace, @Cast("bool") boolean divergent, int tArgs,
                  int iArgs) { super((Pointer)null); allocate(numInputs, numOutputs, opName, allowsInplace, divergent, tArgs, iArgs); }
-  private native void allocate(int numInputs, int numOutputs, @Cast("const char*") BytePointer opName, @Cast("bool") boolean allowsInplace, @Cast("bool") boolean divergent, int tArgs,
+  private native void allocate(int numInputs, int numOutputs, @Cast("char*") String opName, @Cast("bool") boolean allowsInplace, @Cast("bool") boolean divergent, int tArgs,
                  int iArgs);
-  public OpDescriptor(int numInputs, int numOutputs, String opName, @Cast("bool") boolean allowsInplace, @Cast("bool") boolean divergent, int tArgs,
+  public OpDescriptor(int numInputs, int numOutputs, @Cast("char*") BytePointer opName, @Cast("bool") boolean allowsInplace, @Cast("bool") boolean divergent, int tArgs,
                  int iArgs) { super((Pointer)null); allocate(numInputs, numOutputs, opName, allowsInplace, divergent, tArgs, iArgs); }
-  private native void allocate(int numInputs, int numOutputs, String opName, @Cast("bool") boolean allowsInplace, @Cast("bool") boolean divergent, int tArgs,
+  private native void allocate(int numInputs, int numOutputs, @Cast("char*") BytePointer opName, @Cast("bool") boolean allowsInplace, @Cast("bool") boolean divergent, int tArgs,
                  int iArgs);
 
   // constructor for logical ops (while, scope, etc)
-  public OpDescriptor(@Cast("const char*") BytePointer opName, @Cast("bool") boolean isLogic) { super((Pointer)null); allocate(opName, isLogic); }
-  private native void allocate(@Cast("const char*") BytePointer opName, @Cast("bool") boolean isLogic);
-  public OpDescriptor(String opName, @Cast("bool") boolean isLogic) { super((Pointer)null); allocate(opName, isLogic); }
-  private native void allocate(String opName, @Cast("bool") boolean isLogic);
+  public OpDescriptor(@Cast("char*") String opName, @Cast("bool") boolean isLogic) { super((Pointer)null); allocate(opName, isLogic); }
+  private native void allocate(@Cast("char*") String opName, @Cast("bool") boolean isLogic);
+  public OpDescriptor(@Cast("char*") BytePointer opName, @Cast("bool") boolean isLogic) { super((Pointer)null); allocate(opName, isLogic); }
+  private native void allocate(@Cast("char*") BytePointer opName, @Cast("bool") boolean isLogic);
 
   public native @Cast("bool") @Name("operator ==") boolean equals(@Const @ByRef OpDescriptor other);
 
@@ -13389,7 +14974,7 @@ public static final int
   public native int getNumberOfOutputs();
 
   // this method returns opName (can be empty)
-  public native @StdString BytePointer getOpName();
+  public native @StdString @Cast({"char*", "std::string*"}) BytePointer getOpName();
 
   // returns TRUE if this op is divergent. FALSE otherwise
   public native @Cast("bool") boolean isDivergent();
@@ -13454,12 +15039,403 @@ public static final int
   // set denotes metadata-only inference; absent optional inputs need no sync.
   public native @Cast("bool") boolean usesInputValuesForShape(int index);
 
-
+// #ifndef __JAVACPP_HACK__
+// #endif
 }
   // namespace ops
   // namespace sd
 
 // #endif  // LIBND4J_OPDESCRIPTOR_H
+
+
+// Parsed from helpers/HelperVersionRegistry.h
+
+/* ******************************************************************************
+ *
+ *
+ * This program and the accompanying materials are made available under the
+ * terms of the Apache License, Version 2.0 which is available at
+ * https://www.apache.org/licenses/LICENSE-2.0.
+ *
+ *  See the NOTICE file distributed with this work for additional
+ *  information regarding copyright ownership.
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+ * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+ * License for the specific language governing permissions and limitations
+ * under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ ******************************************************************************/
+
+//
+// @author Adam Gibson
+//
+// Unified helper version registry for tracking library versions and capabilities
+// across all platform helpers (cuDNN, OneDNN, ARM Compute, MPS, Accelerate, llama.cpp)
+//
+
+// #ifndef SD_HELPER_VERSION_REGISTRY_H
+// #define SD_HELPER_VERSION_REGISTRY_H
+
+// #include <system/BackendNamespace.h>
+
+// #include <system/common.h>
+
+// #include <cstdint>
+// #include <functional>
+// #include <map>
+// #include <mutex>
+// #include <string>
+// #include <vector>
+/**
+ * Version structure representing major.minor.patch versioning
+ */
+@Namespace("sd::ops::platforms") @NoOffset public static class HelperVersion extends Pointer {
+    static { Loader.load(); }
+    /** Pointer cast constructor. Invokes {@link Pointer#Pointer(Pointer)}. */
+    public HelperVersion(Pointer p) { super(p); }
+    /** Native array allocator. Access with {@link Pointer#position(long)}. */
+    public HelperVersion(long size) { super((Pointer)null); allocateArray(size); }
+    private native void allocateArray(long size);
+    @Override public HelperVersion position(long position) {
+        return (HelperVersion)super.position(position);
+    }
+    @Override public HelperVersion getPointer(long i) {
+        return new HelperVersion((Pointer)this).offsetAddress(i);
+    }
+
+  // Field names avoid 'major'/'minor' which collide with glibc macros
+  // from <sys/sysmacros.h> on older Linux toolchains (devtoolset-7).
+  public native int majorVersion(); public native HelperVersion majorVersion(int setter);
+  public native int minorVersion(); public native HelperVersion minorVersion(int setter);
+  public native int patchVersion(); public native HelperVersion patchVersion(int setter);
+  public native @StdString BytePointer buildInfo(); public native HelperVersion buildInfo(BytePointer setter);  // Additional build info (e.g., "CUDA 12.0", "AVX512")
+
+  public HelperVersion() { super((Pointer)null); allocate(); }
+  private native void allocate();
+  public HelperVersion(int maj, int min, int pat, @StdString BytePointer info/*=""*/) { super((Pointer)null); allocate(maj, min, pat, info); }
+  private native void allocate(int maj, int min, int pat, @StdString BytePointer info/*=""*/);
+  public HelperVersion(int maj, int min, int pat) { super((Pointer)null); allocate(maj, min, pat); }
+  private native void allocate(int maj, int min, int pat);
+  public HelperVersion(int maj, int min, int pat, @StdString String info/*=""*/) { super((Pointer)null); allocate(maj, min, pat, info); }
+  private native void allocate(int maj, int min, int pat, @StdString String info/*=""*/);
+
+  /**
+   * Check if this version meets the minimum required version
+   * @param min Minimum required version
+   * @return true if this version &gt;= min
+   */
+  public native @Cast("bool") boolean meetsMinimum(@Const @ByRef HelperVersion min);
+
+  /**
+   * Check if this version is within a range [min, max]
+   * @param min Minimum version (inclusive)
+   * @param max Maximum version (inclusive)
+   * @return true if min &lt;= this &lt;= max
+   */
+  public native @Cast("bool") boolean inRange(@Const @ByRef HelperVersion min, @Const @ByRef HelperVersion max);
+
+  /**
+   * Convert version to string representation
+   */
+  public native @StdString @Name("toString") BytePointer toVersionString();
+
+  /**
+   * Convert version to integer for comparison (major*10000 + minor*100 + patch)
+   */
+  public native int toInt();
+
+  /**
+   * Create version from integer representation
+   */
+  public native @ByVal HelperVersion fromInt(int version);
+
+  public native @Cast("bool") @Name("operator ==") boolean equals(@Const @ByRef HelperVersion other);
+
+  public native @Cast("bool") @Name("operator !=") boolean notEquals(@Const @ByRef HelperVersion other);
+
+  public native @Cast("bool") @Name("operator <") boolean lessThan(@Const @ByRef HelperVersion other);
+
+  public native @Cast("bool") @Name("operator <=") boolean lessThanEquals(@Const @ByRef HelperVersion other);
+
+  public native @Cast("bool") @Name("operator >") boolean greaterThan(@Const @ByRef HelperVersion other);
+
+  public native @Cast("bool") @Name("operator >=") boolean greaterThanEquals(@Const @ByRef HelperVersion other);
+}
+
+/**
+ * Capability flags for helper libraries
+ * Used for feature detection independent of version numbers
+ */
+/** enum class sd::ops::platforms::HelperCapability */
+public static final long
+  NONE = 0,
+
+  // Data type support
+  FLOAT16_COMPUTE = 1L << 0,
+  BFLOAT16_COMPUTE = 1L << 1,
+  INT8_COMPUTE = 1L << 2,
+  INT4_COMPUTE = 1L << 3,
+
+  // Attention/Transformer features
+  FLASH_ATTENTION = 1L << 4,
+  MULTI_HEAD_ATTENTION = 1L << 5,
+  GROUPED_QUERY_ATTENTION = 1L << 6,
+  KV_CACHE = 1L << 7,
+
+  // Hardware acceleration
+  TENSOR_CORES = 1L << 8,
+  MATRIX_CORES = 1L << 9,
+  AMX = 1L << 10,  // Apple Matrix Extension / Intel AMX
+  SVE = 1L << 11,  // ARM Scalable Vector Extension
+  SVE2 = 1L << 12,
+  NEON = 1L << 13,
+  AVX2 = 1L << 14,
+  AVX512 = 1L << 15,
+
+  // Memory features
+  UNIFIED_MEMORY = 1L << 16,
+  P2P_TRANSFER = 1L << 17,
+  ASYNC_COPY = 1L << 18,
+
+  // Execution features
+  GRAPH_EXECUTION = 1L << 19,
+  DYNAMIC_SHAPES = 1L << 20,
+  MODEL_PARALLEL = 1L << 21,
+
+  // Quantization
+  QUANTIZATION_Q4 = 1L << 22,
+  QUANTIZATION_Q8 = 1L << 23,
+  QUANTIZATION_DYNAMIC = 1L << 24,
+
+  // Normalization variants
+  LAYER_NORM = 1L << 25,
+  RMS_NORM = 1L << 26,
+  GROUP_NORM = 1L << 27,
+
+  // Activation variants
+  GELU = 1L << 29,
+  SWISH = 1L << 30,
+  MISH = 1L << 31,
+  HARDSWISH = 1L << 32,
+  SOFTPLUS = 1L << 33,
+
+  // RNN features
+  NEW_RNN_API = 1L << 34,
+  LSTM_PEEPHOLE = 1L << 35,
+  GRU = 1L << 36,
+
+  // Convolution features
+  WINOGRAD = 1L << 37,
+  FFT_CONV = 1L << 38,
+  DEPTHWISE_CONV = 1L << 39,
+
+  // Backend-specific
+  CUDA_GRAPHS = 1L << 40,
+  METAL_SHADERS = 1L << 41,
+  VULKAN_COMPUTE = 1L << 42,
+  SYCL_BACKEND = 1L << 43;
+
+/**
+ * Bitwise OR operator for combining capabilities
+ */
+@Namespace("sd::ops::platforms") public native @Cast("sd::ops::platforms::HelperCapability") @Name("operator |") long or(@Cast("sd::ops::platforms::HelperCapability") long a, @Cast("sd::ops::platforms::HelperCapability") long b);
+
+/**
+ * Bitwise AND operator for checking capabilities
+ */
+@Namespace("sd::ops::platforms") public native @Cast("sd::ops::platforms::HelperCapability") @Name("operator &") long and(@Cast("sd::ops::platforms::HelperCapability") long a, @Cast("sd::ops::platforms::HelperCapability") long b);
+
+/**
+ * Check if a capability set contains a specific capability
+ */
+@Namespace("sd::ops::platforms") public native @Cast("bool") boolean hasCapability(@Cast("sd::ops::platforms::HelperCapability") long capabilities, @Cast("sd::ops::platforms::HelperCapability") long check);
+
+/**
+ * Known helper library names
+ */
+@Namespace("sd::ops::platforms") public static class HelperNames extends Pointer {
+    static { Loader.load(); }
+    /** Default native constructor. */
+    public HelperNames() { super((Pointer)null); allocate(); }
+    /** Native array allocator. Access with {@link Pointer#position(long)}. */
+    public HelperNames(long size) { super((Pointer)null); allocateArray(size); }
+    /** Pointer cast constructor. Invokes {@link Pointer#Pointer(Pointer)}. */
+    public HelperNames(Pointer p) { super(p); }
+    private native void allocate();
+    private native void allocateArray(long size);
+    @Override public HelperNames position(long position) {
+        return (HelperNames)super.position(position);
+    }
+    @Override public HelperNames getPointer(long i) {
+        return new HelperNames((Pointer)this).offsetAddress(i);
+    }
+
+  @MemberGetter public static native @Cast("char*") String CUDNN();
+  @MemberGetter public static native @Cast("char*") String ONEDNN();
+  @MemberGetter public static native @Cast("char*") String ARM_COMPUTE();
+  @MemberGetter public static native @Cast("char*") String MPS();
+  @MemberGetter public static native @Cast("char*") String ACCELERATE();
+  @MemberGetter public static native @Cast("char*") String GGML();
+  @MemberGetter public static native @Cast("char*") String LLAMA_CPP();
+  @MemberGetter public static native @Cast("char*") String ZLUDA();
+  @MemberGetter public static native @Cast("char*") String MIOPEN();
+}
+
+/**
+ * Information about a helper library
+ */
+@Namespace("sd::ops::platforms") @NoOffset public static class HelperInfo extends Pointer {
+    static { Loader.load(); }
+    /** Pointer cast constructor. Invokes {@link Pointer#Pointer(Pointer)}. */
+    public HelperInfo(Pointer p) { super(p); }
+    /** Native array allocator. Access with {@link Pointer#position(long)}. */
+    public HelperInfo(long size) { super((Pointer)null); allocateArray(size); }
+    private native void allocateArray(long size);
+    @Override public HelperInfo position(long position) {
+        return (HelperInfo)super.position(position);
+    }
+    @Override public HelperInfo getPointer(long i) {
+        return new HelperInfo((Pointer)this).offsetAddress(i);
+    }
+
+  public native @StdString BytePointer name(); public native HelperInfo name(BytePointer setter);                    // Library name (e.g., "cuDNN", "oneDNN")
+  public native @ByRef HelperVersion compileTime(); public native HelperInfo compileTime(HelperVersion setter);           // Version at compile time
+  public native @ByRef HelperVersion runtime(); public native HelperInfo runtime(HelperVersion setter);               // Version detected at runtime
+  public native @ByRef HelperVersion minSupported(); public native HelperInfo minSupported(HelperVersion setter);          // Minimum supported version
+  public native @ByRef HelperVersion maxSupported(); public native HelperInfo maxSupported(HelperVersion setter);          // Maximum supported version
+  public native @Cast("sd::ops::platforms::HelperCapability") long capabilities(); public native HelperInfo capabilities(long setter);       // Available capabilities
+  public native @Cast("bool") boolean available(); public native HelperInfo available(boolean setter);              // Whether the helper is available
+  public native @Cast("bool") boolean versionCompatible(); public native HelperInfo versionCompatible(boolean setter);      // Whether runtime version is compatible
+  public native @StdString BytePointer statusMessage(); public native HelperInfo statusMessage(BytePointer setter);           // Human-readable status
+  public native @StdString BytePointer libraryPath(); public native HelperInfo libraryPath(BytePointer setter);             // Path to loaded library (if applicable)
+
+  public HelperInfo() { super((Pointer)null); allocate(); }
+  private native void allocate();
+
+  /**
+   * Check if the runtime version is compatible with supported range
+   */
+  public native @Cast("bool") boolean isCompatible();
+
+  /**
+   * Get a detailed status string
+   */
+  public native @StdString @Name("getDetailedStatus") BytePointer getDetailedStatusString();
+}
+
+/**
+ * Callback type for version providers
+ * Each library registers a function that returns its HelperInfo
+ */
+
+/**
+ * Central registry for helper library versions and capabilities
+ * Thread-safe singleton that manages all helper version information
+ */
+@Namespace("sd::ops::platforms") @NoOffset public static class HelperVersionRegistry extends Pointer {
+    static { Loader.load(); }
+    /** Pointer cast constructor. Invokes {@link Pointer#Pointer(Pointer)}. */
+    public HelperVersionRegistry(Pointer p) { super(p); }
+
+  /**
+   * Get the singleton instance
+   */
+  public native @ByRef HelperVersionRegistry getInstance();
+
+  /**
+   * Register a version provider for a helper library
+   * @param name Library name
+   * @param provider Callback that returns HelperInfo
+   */
+  
+
+  /**
+   * Get information about a helper library
+   * @param name Library name
+   * @return HelperInfo for the library, or empty info if not found
+   */
+  public native @ByVal HelperInfo getHelperInfo(@StdString BytePointer name);
+  public native @ByVal HelperInfo getHelperInfo(@StdString String name);
+
+  /**
+   * Get information about all registered helpers
+   * @return Map of library name to HelperInfo
+   */
+  
+
+  /**
+   * Check if a helper meets minimum version requirements
+   * @param name Library name
+   * @param minVersion Minimum required version
+   * @return true if available and version &gt;= minVersion
+   */
+  public native @Cast("bool") boolean checkVersion(@StdString BytePointer name, @Const @ByRef HelperVersion minVersion);
+  public native @Cast("bool") boolean checkVersion(@StdString String name, @Const @ByRef HelperVersion minVersion);
+
+  /**
+   * Check if a helper has a specific capability
+   * @param name Library name
+   * @param capability Capability to check
+   * @return true if helper has the capability
+   */
+  public native @Cast("bool") boolean hasCapability(@StdString BytePointer name, @Cast("sd::ops::platforms::HelperCapability") long capability);
+  public native @Cast("bool") boolean hasCapability(@StdString String name, @Cast("sd::ops::platforms::HelperCapability") long capability);
+
+  /**
+   * Check if a helper is available and version-compatible
+   * @param name Library name
+   * @return true if helper is usable
+   */
+  public native @Cast("bool") boolean isHelperUsable(@StdString BytePointer name);
+  public native @Cast("bool") boolean isHelperUsable(@StdString String name);
+
+  /**
+   * Get a list of all available helper names
+   */
+  public native @ByVal @Cast("std::vector<std::string>*") PointerPointer getAvailableHelpers();
+
+  /**
+   * Get a summary of all helper statuses
+   */
+  public native @StdString BytePointer getStatusSummary();
+
+  /**
+   * Refresh cached helper information (re-queries all providers)
+   */
+  public native void refresh();
+
+  /**
+   * Enable or disable strict version enforcement
+   * When enabled, helpers with version mismatches will not be used
+   */
+  public native void setStrictVersionEnforcement(@Cast("bool") boolean strict);
+  public native @Cast("bool") boolean isStrictVersionEnforcement();
+
+  /**
+   * Enable or disable verbose logging of version checks
+   */
+  public native void setVerboseLogging(@Cast("bool") boolean verbose);
+  public native @Cast("bool") boolean isVerboseLogging();
+}
+
+/**
+ * RAII helper for registering version providers at static initialization time
+ */
+
+/**
+ * Macro for registering a version provider
+ * Usage: REGISTER_VERSION_PROVIDER("cuDNN", getCudnnVersionInfo)
+ */
+// #define REGISTER_VERSION_PROVIDER(name, provider)
+//   static sd::ops::platforms::VersionProviderRegistrar _versionProvider_##__LINE__(name, provider)
+
+  // namespace platforms
+  // namespace ops
+  // namespace sd
+
+// #endif  // SD_HELPER_VERSION_REGISTRY_H
 
 
 // Parsed from ops/declarable/PlatformHelper.h
@@ -13500,115 +15476,6 @@ public static final int
 /**
  * This abstract class defines methods used by platform-specific helpers implementations
  */
-// Parsed from helpers/HelperVersionRegistry.h
-// (Copied verbatim from Nd4jTpu.java — same shared libnd4j headers)
-@Namespace("sd::ops::platforms") @NoOffset public static class HelperVersion extends Pointer {
-    static { Loader.load(); }
-    /** Pointer cast constructor. Invokes {@link Pointer#Pointer(Pointer)}. */
-    public HelperVersion(Pointer p) { super(p); }
-    /** Native array allocator. Access with {@link Pointer#position(long)}. */
-    public HelperVersion(long size) { super((Pointer)null); allocateArray(size); }
-    private native void allocateArray(long size);
-    @Override public HelperVersion position(long position) {
-        return (HelperVersion)super.position(position);
-    }
-    @Override public HelperVersion getPointer(long i) {
-        return new HelperVersion((Pointer)this).offsetAddress(i);
-    }
-
-  // Field names avoid 'major'/'minor' which collide with glibc macros
-  // from <sys/sysmacros.h> on older Linux toolchains (devtoolset-7).
-  public native int majorVersion(); public native HelperVersion majorVersion(int setter);
-  public native int minorVersion(); public native HelperVersion minorVersion(int setter);
-  public native int patchVersion(); public native HelperVersion patchVersion(int setter);
-  public native @StdString BytePointer buildInfo(); public native HelperVersion buildInfo(BytePointer setter);  // Additional build info (e.g., "CUDA 12.0", "AVX512")
-
-  public HelperVersion() { super((Pointer)null); allocate(); }
-  private native void allocate();
-  public HelperVersion(int maj, int min, int pat, @StdString BytePointer info/*=""*/) { super((Pointer)null); allocate(maj, min, pat, info); }
-  private native void allocate(int maj, int min, int pat, @StdString BytePointer info/*=""*/);
-  public HelperVersion(int maj, int min, int pat) { super((Pointer)null); allocate(maj, min, pat); }
-  private native void allocate(int maj, int min, int pat);
-  public HelperVersion(int maj, int min, int pat, @StdString String info/*=""*/) { super((Pointer)null); allocate(maj, min, pat, info); }
-  private native void allocate(int maj, int min, int pat, @StdString String info/*=""*/);
-
-  public native @Cast("bool") boolean meetsMinimum(@Const @ByRef HelperVersion min);
-
-  public native @Cast("bool") boolean inRange(@Const @ByRef HelperVersion min, @Const @ByRef HelperVersion max);
-
-  public native @StdString @Name("toString") BytePointer toVersionString();
-
-  public native int toInt();
-
-  public native @ByVal HelperVersion fromInt(int version);
-
-  public native @Cast("bool") @Name("operator ==") boolean equals(@Const @ByRef HelperVersion other);
-
-  public native @Cast("bool") @Name("operator !=") boolean notEquals(@Const @ByRef HelperVersion other);
-
-  public native @Cast("bool") @Name("operator <") boolean lessThan(@Const @ByRef HelperVersion other);
-
-  public native @Cast("bool") @Name("operator <=") boolean lessThanEquals(@Const @ByRef HelperVersion other);
-
-  public native @Cast("bool") @Name("operator >") boolean greaterThan(@Const @ByRef HelperVersion other);
-
-  public native @Cast("bool") @Name("operator >=") boolean greaterThanEquals(@Const @ByRef HelperVersion other);
-}
-
-/** enum class sd::ops::platforms::HelperCapability */
-public static final long
-  NONE = 0,
-  FLOAT16_COMPUTE = 1L << 0,
-  BFLOAT16_COMPUTE = 1L << 1,
-  INT8_COMPUTE = 1L << 2,
-  INT4_COMPUTE = 1L << 3,
-  FLASH_ATTENTION = 1L << 4,
-  MULTI_HEAD_ATTENTION = 1L << 5,
-  GROUPED_QUERY_ATTENTION = 1L << 6,
-  KV_CACHE = 1L << 7,
-  TENSOR_CORES = 1L << 8,
-  MATRIX_CORES = 1L << 9,
-  AMX = 1L << 10,
-  SVE = 1L << 11,
-  SVE2 = 1L << 12,
-  NEON = 1L << 13,
-  AVX2 = 1L << 14,
-  AVX512 = 1L << 15,
-  UNIFIED_MEMORY = 1L << 16,
-  P2P_TRANSFER = 1L << 17,
-  ASYNC_COPY = 1L << 18,
-  GRAPH_EXECUTION = 1L << 19,
-  DYNAMIC_SHAPES = 1L << 20,
-  MODEL_PARALLEL = 1L << 21,
-  QUANTIZATION_Q4 = 1L << 22,
-  QUANTIZATION_Q8 = 1L << 23,
-  QUANTIZATION_DYNAMIC = 1L << 24,
-  LAYER_NORM = 1L << 25,
-  RMS_NORM = 1L << 26,
-  GROUP_NORM = 1L << 27,
-  INSTANCE_NORM = 1L << 28,
-  GELU = 1L << 29,
-  SWISH = 1L << 30,
-  MISH = 1L << 31,
-  HARDSWISH = 1L << 32,
-  SOFTPLUS = 1L << 33,
-  NEW_RNN_API = 1L << 34,
-  LSTM_PEEPHOLE = 1L << 35,
-  GRU = 1L << 36,
-  WINOGRAD = 1L << 37,
-  FFT_CONV = 1L << 38,
-  DEPTHWISE_CONV = 1L << 39,
-  CUDA_GRAPHS = 1L << 40,
-  METAL_SHADERS = 1L << 41,
-  VULKAN_COMPUTE = 1L << 42,
-  SYCL_BACKEND = 1L << 43;
-
-@Namespace("sd::ops::platforms") public native @Cast("sd::ops::platforms::HelperCapability") @Name("operator |") long or(@Cast("sd::ops::platforms::HelperCapability") long a, @Cast("sd::ops::platforms::HelperCapability") long b);
-
-@Namespace("sd::ops::platforms") public native @Cast("sd::ops::platforms::HelperCapability") @Name("operator &") long and(@Cast("sd::ops::platforms::HelperCapability") long a, @Cast("sd::ops::platforms::HelperCapability") long b);
-
-@Namespace("sd::ops::platforms") public native @Cast("bool") boolean hasCapability(@Cast("sd::ops::platforms::HelperCapability") long capabilities, @Cast("sd::ops::platforms::HelperCapability") long check);
-
 @Namespace("sd::ops::platforms") @NoOffset public static class PlatformHelper extends Pointer {
     static { Loader.load(); }
     /** Pointer cast constructor. Invokes {@link Pointer#Pointer(Pointer)}. */
@@ -13877,16 +15744,16 @@ public static final long
   public OpArgsHolder(@Const @ByRef NDArrayVector inArrs) { super((Pointer)null); allocate(inArrs); }
   private native void allocate(@Const @ByRef NDArrayVector inArrs);
   public OpArgsHolder(@Const @ByRef NDArrayVector inArrs, @StdVector DoubleBuffer tArgs/*=std::vector<double>()*/,
-                 @Cast("sd::LongType*") @StdVector LongPointer iArgs/*=std::vector<sd::LongType>()*/,
+                 @Cast("sd::LongType*") @StdVector LongBuffer iArgs/*=std::vector<sd::LongType>()*/,
                  @Cast("bool*") @StdVector boolean[] bArgs/*=std::vector<bool>()*/) { super((Pointer)null); allocate(inArrs, tArgs, iArgs, bArgs); }
   private native void allocate(@Const @ByRef NDArrayVector inArrs, @StdVector DoubleBuffer tArgs/*=std::vector<double>()*/,
-                 @Cast("sd::LongType*") @StdVector LongPointer iArgs/*=std::vector<sd::LongType>()*/,
+                 @Cast("sd::LongType*") @StdVector LongBuffer iArgs/*=std::vector<sd::LongType>()*/,
                  @Cast("bool*") @StdVector boolean[] bArgs/*=std::vector<bool>()*/);
   public OpArgsHolder(@Const @ByRef NDArrayVector inArrs, @StdVector double[] tArgs/*=std::vector<double>()*/,
-                 @Cast("sd::LongType*") @StdVector LongPointer iArgs/*=std::vector<sd::LongType>()*/,
+                 @Cast("sd::LongType*") @StdVector long[] iArgs/*=std::vector<sd::LongType>()*/,
                  @Cast("bool*") @StdVector BooleanPointer bArgs/*=std::vector<bool>()*/) { super((Pointer)null); allocate(inArrs, tArgs, iArgs, bArgs); }
   private native void allocate(@Const @ByRef NDArrayVector inArrs, @StdVector double[] tArgs/*=std::vector<double>()*/,
-                 @Cast("sd::LongType*") @StdVector LongPointer iArgs/*=std::vector<sd::LongType>()*/,
+                 @Cast("sd::LongType*") @StdVector long[] iArgs/*=std::vector<sd::LongType>()*/,
                  @Cast("bool*") @StdVector BooleanPointer bArgs/*=std::vector<bool>()*/);
   public OpArgsHolder(@Const @ByRef NDArrayVector inArrs, @StdVector DoublePointer tArgs/*=std::vector<double>()*/,
                  @Cast("sd::LongType*") @StdVector LongPointer iArgs/*=std::vector<sd::LongType>()*/,
@@ -13895,16 +15762,16 @@ public static final long
                  @Cast("sd::LongType*") @StdVector LongPointer iArgs/*=std::vector<sd::LongType>()*/,
                  @Cast("bool*") @StdVector boolean[] bArgs/*=std::vector<bool>()*/);
   public OpArgsHolder(@Const @ByRef NDArrayVector inArrs, @StdVector DoubleBuffer tArgs/*=std::vector<double>()*/,
-                 @Cast("sd::LongType*") @StdVector LongPointer iArgs/*=std::vector<sd::LongType>()*/,
+                 @Cast("sd::LongType*") @StdVector LongBuffer iArgs/*=std::vector<sd::LongType>()*/,
                  @Cast("bool*") @StdVector BooleanPointer bArgs/*=std::vector<bool>()*/) { super((Pointer)null); allocate(inArrs, tArgs, iArgs, bArgs); }
   private native void allocate(@Const @ByRef NDArrayVector inArrs, @StdVector DoubleBuffer tArgs/*=std::vector<double>()*/,
-                 @Cast("sd::LongType*") @StdVector LongPointer iArgs/*=std::vector<sd::LongType>()*/,
+                 @Cast("sd::LongType*") @StdVector LongBuffer iArgs/*=std::vector<sd::LongType>()*/,
                  @Cast("bool*") @StdVector BooleanPointer bArgs/*=std::vector<bool>()*/);
   public OpArgsHolder(@Const @ByRef NDArrayVector inArrs, @StdVector double[] tArgs/*=std::vector<double>()*/,
-                 @Cast("sd::LongType*") @StdVector LongPointer iArgs/*=std::vector<sd::LongType>()*/,
+                 @Cast("sd::LongType*") @StdVector long[] iArgs/*=std::vector<sd::LongType>()*/,
                  @Cast("bool*") @StdVector boolean[] bArgs/*=std::vector<bool>()*/) { super((Pointer)null); allocate(inArrs, tArgs, iArgs, bArgs); }
   private native void allocate(@Const @ByRef NDArrayVector inArrs, @StdVector double[] tArgs/*=std::vector<double>()*/,
-                 @Cast("sd::LongType*") @StdVector LongPointer iArgs/*=std::vector<sd::LongType>()*/,
+                 @Cast("sd::LongType*") @StdVector long[] iArgs/*=std::vector<sd::LongType>()*/,
                  @Cast("bool*") @StdVector boolean[] bArgs/*=std::vector<bool>()*/);
 
   // move constructor
@@ -13993,6 +15860,24 @@ public static final long
 }
 
 
+  // namespace ops
+
+// #if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
+// Forward declaration so VulkanEagerExecutor can be granted friend access
+// below. VulkanEagerExecutor is the Vulkan-artifact dispatcher that owns
+// descriptor execution (see DeclarableOp::execute()); ops carrying
+// OP_TRAIT_NATIVE_HOST_LOOP need it to reach their protected
+// validateAndExecute() body directly, mirroring the existing
+// MultiPlatformDispatcher friend precedent above.
+@Namespace("sd::graph") @Opaque public static class VulkanEagerExecutor extends Pointer {
+    /** Empty constructor. Calls {@code super((Pointer)null)}. */
+    public VulkanEagerExecutor() { super((Pointer)null); }
+    /** Pointer cast constructor. Invokes {@link Pointer#Pointer(Pointer)}. */
+    public VulkanEagerExecutor(Pointer p) { super(p); }
+}
+  // namespace graph
+// #endif
+
 // #ifndef __JAVACPP_HACK__
 // #endif
 
@@ -14037,7 +15922,7 @@ public static final long
    *
    * @return
    */
-  public native @StdString BytePointer getOpName();
+  public native @StdString @Cast({"char*", "std::string*"}) BytePointer getOpName();
 
   /**
    * Returns opHash
@@ -14063,27 +15948,27 @@ public static final long
   public native @Cast("sd::Status") int execute(@Const @ByRef NDArrayVector inputs, @Const @ByRef NDArrayVector outputs,
                        @StdVector DoublePointer tArgs, @Cast("sd::LongType*") @StdVector LongPointer iArgs);
   public native @Cast("sd::Status") int execute(@Const @ByRef NDArrayVector inputs, @Const @ByRef NDArrayVector outputs,
-                       @StdVector DoubleBuffer tArgs, @Cast("sd::LongType*") @StdVector LongPointer iArgs,
+                       @StdVector DoubleBuffer tArgs, @Cast("sd::LongType*") @StdVector LongBuffer iArgs,
                        @Cast("bool*") @StdVector boolean[] bArgs/*=std::vector<bool>()*/,
                        @Cast("sd::DataType*") @StdVector IntBuffer dArgs/*=std::vector<sd::DataType>()*/, @Cast("bool") boolean isInplace/*=false*/);
   public native @Cast("sd::Status") int execute(@Const @ByRef NDArrayVector inputs, @Const @ByRef NDArrayVector outputs,
-                       @StdVector DoubleBuffer tArgs, @Cast("sd::LongType*") @StdVector LongPointer iArgs);
+                       @StdVector DoubleBuffer tArgs, @Cast("sd::LongType*") @StdVector LongBuffer iArgs);
   public native @Cast("sd::Status") int execute(@Const @ByRef NDArrayVector inputs, @Const @ByRef NDArrayVector outputs,
-                       @StdVector double[] tArgs, @Cast("sd::LongType*") @StdVector LongPointer iArgs,
+                       @StdVector double[] tArgs, @Cast("sd::LongType*") @StdVector long[] iArgs,
                        @Cast("bool*") @StdVector BooleanPointer bArgs/*=std::vector<bool>()*/,
                        @Cast("sd::DataType*") @StdVector int[] dArgs/*=std::vector<sd::DataType>()*/, @Cast("bool") boolean isInplace/*=false*/);
   public native @Cast("sd::Status") int execute(@Const @ByRef NDArrayVector inputs, @Const @ByRef NDArrayVector outputs,
-                       @StdVector double[] tArgs, @Cast("sd::LongType*") @StdVector LongPointer iArgs);
+                       @StdVector double[] tArgs, @Cast("sd::LongType*") @StdVector long[] iArgs);
   public native @Cast("sd::Status") int execute(@Const @ByRef NDArrayVector inputs, @Const @ByRef NDArrayVector outputs,
                        @StdVector DoublePointer tArgs, @Cast("sd::LongType*") @StdVector LongPointer iArgs,
                        @Cast("bool*") @StdVector boolean[] bArgs/*=std::vector<bool>()*/,
                        @Cast("sd::DataType*") @StdVector IntPointer dArgs/*=std::vector<sd::DataType>()*/, @Cast("bool") boolean isInplace/*=false*/);
   public native @Cast("sd::Status") int execute(@Const @ByRef NDArrayVector inputs, @Const @ByRef NDArrayVector outputs,
-                       @StdVector DoubleBuffer tArgs, @Cast("sd::LongType*") @StdVector LongPointer iArgs,
+                       @StdVector DoubleBuffer tArgs, @Cast("sd::LongType*") @StdVector LongBuffer iArgs,
                        @Cast("bool*") @StdVector BooleanPointer bArgs/*=std::vector<bool>()*/,
                        @Cast("sd::DataType*") @StdVector IntBuffer dArgs/*=std::vector<sd::DataType>()*/, @Cast("bool") boolean isInplace/*=false*/);
   public native @Cast("sd::Status") int execute(@Const @ByRef NDArrayVector inputs, @Const @ByRef NDArrayVector outputs,
-                       @StdVector double[] tArgs, @Cast("sd::LongType*") @StdVector LongPointer iArgs,
+                       @StdVector double[] tArgs, @Cast("sd::LongType*") @StdVector long[] iArgs,
                        @Cast("bool*") @StdVector boolean[] bArgs/*=std::vector<bool>()*/,
                        @Cast("sd::DataType*") @StdVector int[] dArgs/*=std::vector<sd::DataType>()*/, @Cast("bool") boolean isInplace/*=false*/);
 
@@ -14095,23 +15980,23 @@ public static final long
   public native @ByVal ResultSet evaluate(@Const @ByRef NDArrayVector inputs, @StdVector DoublePointer tArgs,
                            @Cast("sd::LongType*") @StdVector LongPointer iArgs);
   public native @ByVal ResultSet evaluate(@Const @ByRef NDArrayVector inputs, @StdVector DoubleBuffer tArgs,
-                           @Cast("sd::LongType*") @StdVector LongPointer iArgs, @Cast("bool*") @StdVector boolean[] bArgs/*=std::vector<bool>()*/,
+                           @Cast("sd::LongType*") @StdVector LongBuffer iArgs, @Cast("bool*") @StdVector boolean[] bArgs/*=std::vector<bool>()*/,
                            @Cast("sd::DataType*") @StdVector IntBuffer dArgs/*=std::vector<sd::DataType>()*/, @Cast("bool") boolean isInplace/*=false*/);
   public native @ByVal ResultSet evaluate(@Const @ByRef NDArrayVector inputs, @StdVector DoubleBuffer tArgs,
-                           @Cast("sd::LongType*") @StdVector LongPointer iArgs);
+                           @Cast("sd::LongType*") @StdVector LongBuffer iArgs);
   public native @ByVal ResultSet evaluate(@Const @ByRef NDArrayVector inputs, @StdVector double[] tArgs,
-                           @Cast("sd::LongType*") @StdVector LongPointer iArgs, @Cast("bool*") @StdVector BooleanPointer bArgs/*=std::vector<bool>()*/,
+                           @Cast("sd::LongType*") @StdVector long[] iArgs, @Cast("bool*") @StdVector BooleanPointer bArgs/*=std::vector<bool>()*/,
                            @Cast("sd::DataType*") @StdVector int[] dArgs/*=std::vector<sd::DataType>()*/, @Cast("bool") boolean isInplace/*=false*/);
   public native @ByVal ResultSet evaluate(@Const @ByRef NDArrayVector inputs, @StdVector double[] tArgs,
-                           @Cast("sd::LongType*") @StdVector LongPointer iArgs);
+                           @Cast("sd::LongType*") @StdVector long[] iArgs);
   public native @ByVal ResultSet evaluate(@Const @ByRef NDArrayVector inputs, @StdVector DoublePointer tArgs,
                            @Cast("sd::LongType*") @StdVector LongPointer iArgs, @Cast("bool*") @StdVector boolean[] bArgs/*=std::vector<bool>()*/,
                            @Cast("sd::DataType*") @StdVector IntPointer dArgs/*=std::vector<sd::DataType>()*/, @Cast("bool") boolean isInplace/*=false*/);
   public native @ByVal ResultSet evaluate(@Const @ByRef NDArrayVector inputs, @StdVector DoubleBuffer tArgs,
-                           @Cast("sd::LongType*") @StdVector LongPointer iArgs, @Cast("bool*") @StdVector BooleanPointer bArgs/*=std::vector<bool>()*/,
+                           @Cast("sd::LongType*") @StdVector LongBuffer iArgs, @Cast("bool*") @StdVector BooleanPointer bArgs/*=std::vector<bool>()*/,
                            @Cast("sd::DataType*") @StdVector IntBuffer dArgs/*=std::vector<sd::DataType>()*/, @Cast("bool") boolean isInplace/*=false*/);
   public native @ByVal ResultSet evaluate(@Const @ByRef NDArrayVector inputs, @StdVector double[] tArgs,
-                           @Cast("sd::LongType*") @StdVector LongPointer iArgs, @Cast("bool*") @StdVector boolean[] bArgs/*=std::vector<bool>()*/,
+                           @Cast("sd::LongType*") @StdVector long[] iArgs, @Cast("bool*") @StdVector boolean[] bArgs/*=std::vector<bool>()*/,
                            @Cast("sd::DataType*") @StdVector int[] dArgs/*=std::vector<sd::DataType>()*/, @Cast("bool") boolean isInplace/*=false*/);
 
   public native @Cast("sd::Status") int execute(@ByRef RandomGenerator rng, @Const @ByRef NDArrayVector inputs,
@@ -14124,20 +16009,20 @@ public static final long
                        @Cast("sd::LongType*") @StdVector LongPointer iArgs, @Cast("bool*") @StdVector BooleanPointer bArgs);
   public native @Cast("sd::Status") int execute(@ByRef RandomGenerator rng, @Const @ByRef NDArrayVector inputs,
                        @Const @ByRef NDArrayVector outputs, @StdVector DoubleBuffer tArgs,
-                       @Cast("sd::LongType*") @StdVector LongPointer iArgs, @Cast("bool*") @StdVector boolean[] bArgs,
+                       @Cast("sd::LongType*") @StdVector LongBuffer iArgs, @Cast("bool*") @StdVector boolean[] bArgs,
                        @Cast("sd::DataType*") @StdVector IntBuffer dArgs/*=std::vector<sd::DataType>()*/, @Cast("bool") boolean isInplace/*=false*/,
                        @Cast("sd::DataType") int type/*=sd::DataType::FLOAT32*/);
   public native @Cast("sd::Status") int execute(@ByRef RandomGenerator rng, @Const @ByRef NDArrayVector inputs,
                        @Const @ByRef NDArrayVector outputs, @StdVector DoubleBuffer tArgs,
-                       @Cast("sd::LongType*") @StdVector LongPointer iArgs, @Cast("bool*") @StdVector boolean[] bArgs);
+                       @Cast("sd::LongType*") @StdVector LongBuffer iArgs, @Cast("bool*") @StdVector boolean[] bArgs);
   public native @Cast("sd::Status") int execute(@ByRef RandomGenerator rng, @Const @ByRef NDArrayVector inputs,
                        @Const @ByRef NDArrayVector outputs, @StdVector double[] tArgs,
-                       @Cast("sd::LongType*") @StdVector LongPointer iArgs, @Cast("bool*") @StdVector BooleanPointer bArgs,
+                       @Cast("sd::LongType*") @StdVector long[] iArgs, @Cast("bool*") @StdVector BooleanPointer bArgs,
                        @Cast("sd::DataType*") @StdVector int[] dArgs/*=std::vector<sd::DataType>()*/, @Cast("bool") boolean isInplace/*=false*/,
                        @Cast("sd::DataType") int type/*=sd::DataType::FLOAT32*/);
   public native @Cast("sd::Status") int execute(@ByRef RandomGenerator rng, @Const @ByRef NDArrayVector inputs,
                        @Const @ByRef NDArrayVector outputs, @StdVector double[] tArgs,
-                       @Cast("sd::LongType*") @StdVector LongPointer iArgs, @Cast("bool*") @StdVector BooleanPointer bArgs);
+                       @Cast("sd::LongType*") @StdVector long[] iArgs, @Cast("bool*") @StdVector BooleanPointer bArgs);
   public native @Cast("sd::Status") int execute(@ByRef RandomGenerator rng, @Const @ByRef NDArrayVector inputs,
                        @Const @ByRef NDArrayVector outputs, @StdVector DoublePointer tArgs,
                        @Cast("sd::LongType*") @StdVector LongPointer iArgs, @Cast("bool*") @StdVector boolean[] bArgs,
@@ -14148,20 +16033,20 @@ public static final long
                        @Cast("sd::LongType*") @StdVector LongPointer iArgs, @Cast("bool*") @StdVector boolean[] bArgs);
   public native @Cast("sd::Status") int execute(@ByRef RandomGenerator rng, @Const @ByRef NDArrayVector inputs,
                        @Const @ByRef NDArrayVector outputs, @StdVector DoubleBuffer tArgs,
-                       @Cast("sd::LongType*") @StdVector LongPointer iArgs, @Cast("bool*") @StdVector BooleanPointer bArgs,
+                       @Cast("sd::LongType*") @StdVector LongBuffer iArgs, @Cast("bool*") @StdVector BooleanPointer bArgs,
                        @Cast("sd::DataType*") @StdVector IntBuffer dArgs/*=std::vector<sd::DataType>()*/, @Cast("bool") boolean isInplace/*=false*/,
                        @Cast("sd::DataType") int type/*=sd::DataType::FLOAT32*/);
   public native @Cast("sd::Status") int execute(@ByRef RandomGenerator rng, @Const @ByRef NDArrayVector inputs,
                        @Const @ByRef NDArrayVector outputs, @StdVector DoubleBuffer tArgs,
-                       @Cast("sd::LongType*") @StdVector LongPointer iArgs, @Cast("bool*") @StdVector BooleanPointer bArgs);
+                       @Cast("sd::LongType*") @StdVector LongBuffer iArgs, @Cast("bool*") @StdVector BooleanPointer bArgs);
   public native @Cast("sd::Status") int execute(@ByRef RandomGenerator rng, @Const @ByRef NDArrayVector inputs,
                        @Const @ByRef NDArrayVector outputs, @StdVector double[] tArgs,
-                       @Cast("sd::LongType*") @StdVector LongPointer iArgs, @Cast("bool*") @StdVector boolean[] bArgs,
+                       @Cast("sd::LongType*") @StdVector long[] iArgs, @Cast("bool*") @StdVector boolean[] bArgs,
                        @Cast("sd::DataType*") @StdVector int[] dArgs/*=std::vector<sd::DataType>()*/, @Cast("bool") boolean isInplace/*=false*/,
                        @Cast("sd::DataType") int type/*=sd::DataType::FLOAT32*/);
   public native @Cast("sd::Status") int execute(@ByRef RandomGenerator rng, @Const @ByRef NDArrayVector inputs,
                        @Const @ByRef NDArrayVector outputs, @StdVector double[] tArgs,
-                       @Cast("sd::LongType*") @StdVector LongPointer iArgs, @Cast("bool*") @StdVector boolean[] bArgs);
+                       @Cast("sd::LongType*") @StdVector long[] iArgs, @Cast("bool*") @StdVector boolean[] bArgs);
 
   public native @ByVal ResultSet execute(@Const @ByRef OpArgsHolder holder, @Cast("bool") boolean isInplace/*=false*/);
   public native @ByVal ResultSet execute(@Const @ByRef OpArgsHolder holder);
@@ -14423,10 +16308,10 @@ public static final long
     /** Pointer cast constructor. Invokes {@link Pointer#Pointer(Pointer)}. */
     public LogicOp(Pointer p) { super(p); }
 
-  public LogicOp(@Cast("const char*") BytePointer name) { super((Pointer)null); allocate(name); }
-  private native void allocate(@Cast("const char*") BytePointer name);
-  public LogicOp(String name) { super((Pointer)null); allocate(name); }
-  private native void allocate(String name);
+  public LogicOp(@Cast("char*") String name) { super((Pointer)null); allocate(name); }
+  private native void allocate(@Cast("char*") String name);
+  public LogicOp(@Cast("char*") BytePointer name) { super((Pointer)null); allocate(name); }
+  private native void allocate(@Cast("char*") BytePointer name);
 
   public native ShapeList calculateOutputShape(ShapeList inputShape, @ByRef Context block);
 }
@@ -14468,8 +16353,10 @@ public static final long
 // #include <ops/declarable/PlatformHelper.h>
 // #include <ops/declarable/PlatformHelperLegacy.h>
 
+// #include <cstdint>
 // #include <mutex>
 // #include <unordered_map>
+// #include <unordered_set>
 // #include <vector>
 
 // handlers part
@@ -14498,20 +16385,22 @@ public static final long
 
   public native @ByRef OpRegistrator getInstance();
 
-  public native void updateMSVC(@Cast("sd::LongType") long newHash, @StdString @ByRef BytePointer oldName);
-  public native @Cast("const char*") BytePointer getAllCustomOperations();
+  public native void updateMSVC(@Cast("sd::LongType") long newHash, @StdString BytePointer oldName);
+  public native @Cast("char*") String getAllCustomOperations();
 
   /**
    * This method registers operation in our registry, so we can use them later
    *
    * @param op
    */
-  public native @Cast("bool") boolean registerOperation(@Cast("const char*") BytePointer name, DeclarableOp op);
-  public native @Cast("bool") boolean registerOperation(String name, DeclarableOp op);
+  public native @Cast("bool") boolean registerOperation(@Cast("char*") String name, DeclarableOp op);
+  public native @Cast("bool") boolean registerOperation(@Cast("char*") BytePointer name, DeclarableOp op);
   public native @Cast("bool") boolean registerOperation(DeclarableOp op);
   public native @Cast("bool") boolean traceOps();
   public native void toggleTraceOps(@Cast("bool") boolean traceOps);
   public native void registerHelper(PlatformHelper op);
+// #ifndef __JAVACPP_HACK__
+// #endif
 
 
   public native @Cast("bool") boolean hasHelper(@Cast("sd::LongType") long hash, @Cast("samediff::Engine") int engine);
@@ -14521,17 +16410,29 @@ public static final long
    */
   public native @Cast("bool") boolean hasAnyHelper(@Cast("sd::LongType") long hash);
 
-  public native DeclarableOp getOperation(@Cast("const char*") BytePointer name);
-  public native DeclarableOp getOperation(String name);
+  public native DeclarableOp getOperation(@Cast("char*") String name);
+  public native DeclarableOp getOperation(@Cast("char*") BytePointer name);
   public native DeclarableOp getOperation(@Cast("sd::LongType") long hash);
 
   public native PlatformHelper getPlatformHelper(@Cast("sd::LongType") long hash, @Cast("samediff::Engine") int engine);
+
+  /**
+   * Single (hash, engine) lookup; nullptr when no helper is registered there.
+   * Dispatch uses this instead of hasHelper + getPlatformHelper (two lookups).
+   */
+  public native PlatformHelper findPlatformHelper(@Cast("sd::LongType") long hash, @Cast("samediff::Engine") int engine);
 
   /**
    * Get all registered helpers for an operation across all engines.
    * Used by MultiPlatformDispatcher for kernel selection.
    */
   public native @Cast("sd::ops::platforms::PlatformHelper**") @StdVector PointerPointer getAllHelpersForOp(@Cast("sd::LongType") long hash);
+
+  /**
+   * Every registered named helper, in registration order (diagnostics/tests:
+   * reachability of each helper's (hash, engine) from the dispatch order).
+   */
+  public native @Cast("sd::ops::platforms::PlatformHelper**") @StdVector PointerPointer getAllHelpers();
 
   /**
    * Get all available engines that have helpers for an operation
@@ -14543,7 +16444,7 @@ public static final long
   /**
    * Get all registered operation names
    */
-  public native @StdString @StdVector BytePointer getAllRegisteredOpNames();
+  public native @ByVal @Cast("std::vector<std::string>*") PointerPointer getAllRegisteredOpNames();
 
   public native int numberOfOperations();
 }
@@ -14784,6 +16685,11 @@ public static final long
 // #endif
 
   public native @Cast("bool") boolean isInitialized();
+  // The calling thread's error reference for its current device, or nullptr
+  // when the backend cannot provide one yet. Needs no LaunchContext and no
+  // device buffers, so errors raised on a thread that has not run device work
+  // still reach lastErrorCode().
+  public native ErrorReference currentErrorReference();
   public native void releaseBuffers();
 
   public native LaunchContext defaultContext();
@@ -14869,7 +16775,7 @@ public static final int SHAPE_DESC_INVALID_EMPTY = 5;     // rank > 32 or shape 
   public native @Cast("uint64_t") long getCachedHash();
   public native @Cast("sd::LongType") long arrLength();
   public native @Cast("sd::LongType") long offset();
-  public native @Cast("char") byte order();
+  public native char order();
   public native @Cast("sd::DataType") int dataType();
   public native @Cast("bool") boolean isEmpty();
   public native @Cast("sd::LongType*") LongPointer shape_strides();
@@ -14900,14 +16806,20 @@ public static final int SHAPE_DESC_INVALID_EMPTY = 5;     // rank > 32 or shape 
   public native @Cast("char*") String toString();
   public native ShapeDescriptor emptyDescriptor(@Cast("const sd::DataType") int type);
   public native ShapeDescriptor scalarDescriptor(@Cast("const sd::DataType") int type);
-  public native ShapeDescriptor vectorDescriptor(@Const @Cast("sd::LongType") long length, @Cast("const sd::DataType") int type);
+  public native ShapeDescriptor vectorDescriptor(@Cast("const sd::LongType") long length, @Cast("const sd::DataType") int type);
 
   // create Descriptor with padded buffer.
-  public native ShapeDescriptor paddedBufferDescriptor(@Cast("const sd::DataType") int type, @Cast("const char") byte order,
+  public native ShapeDescriptor paddedBufferDescriptor(@Cast("const sd::DataType") int type, byte order,
                                                     @Cast("sd::LongType*") @StdVector LongPointer shape,
                                                     @Cast("sd::LongType*") @StdVector LongPointer paddings);
+  public native ShapeDescriptor paddedBufferDescriptor(@Cast("const sd::DataType") int type, byte order,
+                                                    @Cast("sd::LongType*") @StdVector LongBuffer shape,
+                                                    @Cast("sd::LongType*") @StdVector LongBuffer paddings);
+  public native ShapeDescriptor paddedBufferDescriptor(@Cast("const sd::DataType") int type, byte order,
+                                                    @Cast("sd::LongType*") @StdVector long[] shape,
+                                                    @Cast("sd::LongType*") @StdVector long[] paddings);
 
-  public native @Cast("const char*") BytePointer messageForShapeDescriptorError(int errorCode);
+  public native @Cast("char*") String messageForShapeDescriptorError(int errorCode);
   public native @Cast("bool") boolean isScalar();
 
   public native void fillStrides();
@@ -14955,12 +16867,24 @@ public static final int SHAPE_DESC_INVALID_EMPTY = 5;     // rank > 32 or shape 
     /** Pointer cast constructor. Invokes {@link Pointer#Pointer(Pointer)}. */
     public TadDescriptor(Pointer p) { super(p); }
 
-  public TadDescriptor(@Cast("const sd::LongType*") LongPointer originalShape, @Cast("const sd::LongType*") LongPointer dimensions, @Const @Cast("sd::LongType") long length,
+  public TadDescriptor(@Cast("const sd::LongType*") LongPointer originalShape, @Cast("const sd::LongType*") LongPointer dimensions, @Cast("const sd::LongType") long length,
                            @Cast("const bool") boolean keepUnitiesInShape/*=false*/) { super((Pointer)null); allocate(originalShape, dimensions, length, keepUnitiesInShape); }
-  private native void allocate(@Cast("const sd::LongType*") LongPointer originalShape, @Cast("const sd::LongType*") LongPointer dimensions, @Const @Cast("sd::LongType") long length,
+  private native void allocate(@Cast("const sd::LongType*") LongPointer originalShape, @Cast("const sd::LongType*") LongPointer dimensions, @Cast("const sd::LongType") long length,
                            @Cast("const bool") boolean keepUnitiesInShape/*=false*/);
-  public TadDescriptor(@Cast("const sd::LongType*") LongPointer originalShape, @Cast("const sd::LongType*") LongPointer dimensions, @Const @Cast("sd::LongType") long length) { super((Pointer)null); allocate(originalShape, dimensions, length); }
-  private native void allocate(@Cast("const sd::LongType*") LongPointer originalShape, @Cast("const sd::LongType*") LongPointer dimensions, @Const @Cast("sd::LongType") long length);
+  public TadDescriptor(@Cast("const sd::LongType*") LongPointer originalShape, @Cast("const sd::LongType*") LongPointer dimensions, @Cast("const sd::LongType") long length) { super((Pointer)null); allocate(originalShape, dimensions, length); }
+  private native void allocate(@Cast("const sd::LongType*") LongPointer originalShape, @Cast("const sd::LongType*") LongPointer dimensions, @Cast("const sd::LongType") long length);
+  public TadDescriptor(@Cast("const sd::LongType*") LongBuffer originalShape, @Cast("const sd::LongType*") LongBuffer dimensions, @Cast("const sd::LongType") long length,
+                           @Cast("const bool") boolean keepUnitiesInShape/*=false*/) { super((Pointer)null); allocate(originalShape, dimensions, length, keepUnitiesInShape); }
+  private native void allocate(@Cast("const sd::LongType*") LongBuffer originalShape, @Cast("const sd::LongType*") LongBuffer dimensions, @Cast("const sd::LongType") long length,
+                           @Cast("const bool") boolean keepUnitiesInShape/*=false*/);
+  public TadDescriptor(@Cast("const sd::LongType*") LongBuffer originalShape, @Cast("const sd::LongType*") LongBuffer dimensions, @Cast("const sd::LongType") long length) { super((Pointer)null); allocate(originalShape, dimensions, length); }
+  private native void allocate(@Cast("const sd::LongType*") LongBuffer originalShape, @Cast("const sd::LongType*") LongBuffer dimensions, @Cast("const sd::LongType") long length);
+  public TadDescriptor(@Cast("const sd::LongType*") long[] originalShape, @Cast("const sd::LongType*") long[] dimensions, @Cast("const sd::LongType") long length,
+                           @Cast("const bool") boolean keepUnitiesInShape/*=false*/) { super((Pointer)null); allocate(originalShape, dimensions, length, keepUnitiesInShape); }
+  private native void allocate(@Cast("const sd::LongType*") long[] originalShape, @Cast("const sd::LongType*") long[] dimensions, @Cast("const sd::LongType") long length,
+                           @Cast("const bool") boolean keepUnitiesInShape/*=false*/);
+  public TadDescriptor(@Cast("const sd::LongType*") long[] originalShape, @Cast("const sd::LongType*") long[] dimensions, @Cast("const sd::LongType") long length) { super((Pointer)null); allocate(originalShape, dimensions, length); }
+  private native void allocate(@Cast("const sd::LongType*") long[] originalShape, @Cast("const sd::LongType*") long[] dimensions, @Cast("const sd::LongType") long length);
 
 
   // NCC has issues with copy constructors
@@ -15329,20 +17253,20 @@ public native @Cast("char*") String buildInfoFingerprint();
 public native @Cast("bool") boolean isFuncTrace();
 
 // Type information functions
-public native @Cast("const char*") BytePointer getSupportedTypes();
+public native @Cast("char*") String getSupportedTypes();
 public native @Cast("const char**") PointerPointer getSupportedTypesArray();
 public native int getSupportedTypesCount();
-public native @Cast("bool") boolean isTypeSupported(@Cast("const char*") BytePointer typeName);
-public native @Cast("bool") boolean isTypeSupported(String typeName);
+public native @Cast("bool") boolean isTypeSupported(@Cast("char*") String typeName);
+public native @Cast("bool") boolean isTypeSupported(@Cast("char*") BytePointer typeName);
 
 // Type metadata functions
 public native @Cast("bool") boolean hasSelectiveTypes();
-public native @Cast("const char*") BytePointer getTypeSelectionMode();
-public native @Cast("const char*") BytePointer getBinaryTypeInfo();
+public native @Cast("char*") String getTypeSelectionMode();
+public native @Cast("char*") String getBinaryTypeInfo();
 
-public native @Cast("const char*") BytePointer getMissingTypeError(@Cast("const char*") BytePointer missingType, @Cast("const char*") BytePointer context);
-public native String getMissingTypeError(String missingType, String context);
-public native @Cast("const char*") BytePointer getDetailedTypeConfig();
+public native @Cast("char*") String getMissingTypeError(@Cast("char*") String missingType, @Cast("char*") String context);
+public native @Cast("char*") BytePointer getMissingTypeError(@Cast("char*") BytePointer missingType, @Cast("char*") BytePointer context);
+public native @Cast("char*") String getDetailedTypeConfig();
 
 // #ifdef __cplusplus
 
@@ -15359,15 +17283,15 @@ public native @StdString String generateMissingTypeError(@StdString String missi
 // Generate error message for operations with missing types
 // Generate error message for operations with missing types
 public native @StdString BytePointer generateTypeMismatchError(@StdString BytePointer operation,
-                                      @StdString @StdVector BytePointer requiredTypes,
+                                      @Cast("const std::vector<std::string>*") @ByRef PointerPointer requiredTypes,
                                       @StdString BytePointer context/*=""*/);
 public native @StdString BytePointer generateTypeMismatchError(@StdString BytePointer operation,
-                                      @StdString @StdVector BytePointer requiredTypes);
+                                      @Cast("const std::vector<std::string>*") @ByRef PointerPointer requiredTypes);
 public native @StdString String generateTypeMismatchError(@StdString String operation,
-                                      @StdString @StdVector BytePointer requiredTypes,
+                                      @Cast("const std::vector<std::string>*") @ByRef PointerPointer requiredTypes,
                                       @StdString String context/*=""*/);
 public native @StdString String generateTypeMismatchError(@StdString String operation,
-                                      @StdString @StdVector BytePointer requiredTypes);
+                                      @Cast("const std::vector<std::string>*") @ByRef PointerPointer requiredTypes);
 // Get detailed type configuration for debugging
 public native @StdString BytePointer getDetailedTypeConfiguration();
 

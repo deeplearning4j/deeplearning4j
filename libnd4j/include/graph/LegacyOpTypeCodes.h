@@ -87,6 +87,17 @@ inline constexpr bool legacyOpRequiresSlotBySlot(int code) noexcept {
   return legacyOpReadsAxisFromIArgs(code);
 }
 
+// Descriptor identity for a plan-owned legacy wrapper. Every LegacyXxxOp shares
+// the "LegacyOp" descriptor, so the family code and op number are its semantic
+// identity. Plan builders stamp this onto the wrapper's descriptor; slot opHash,
+// segment cache keys, and backend catalogs then tell legacy ops apart.
+inline constexpr long long legacyOpIdentityHash(int code, int opNum) noexcept {
+  unsigned long long hash = 0xcbf29ce484222325ULL;
+  hash = (hash ^ static_cast<unsigned int>(code)) * 0x100000001b3ULL;
+  hash = (hash ^ static_cast<unsigned int>(opNum)) * 0x100000001b3ULL;
+  return static_cast<long long>(hash);
+}
+
 }  // namespace graph
 }  // namespace sd
 

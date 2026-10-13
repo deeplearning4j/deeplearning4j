@@ -101,7 +101,8 @@ public class SpecialWorkspaceTests extends BaseNd4jTestWithBackends {
 
         assertEquals(requiredMemory , workspace.getSpilledSize());
         //+ 192 is for shape buffers and alignment padding
-        MemoryKind memoryKindTest = backend.getEnvironment().isCPU() ? MemoryKind.HOST : MemoryKind.DEVICE;
+        // The running backend decides where pinned bytes live; the parameter can be CpuBackend on a CUDA run.
+        MemoryKind memoryKindTest = Nd4j.getEnvironment().isCPU() ? MemoryKind.HOST : MemoryKind.DEVICE;
        long trackedMem = AllocationsTracker.getInstance().getTracker("WS1").currentPinnedBytes(memoryKindTest);
        long pinned = workspace.getPinnedSize();
         assertEquals(trackedMem, pinned);

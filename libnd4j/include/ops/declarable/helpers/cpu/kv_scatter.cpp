@@ -19,8 +19,12 @@
  */
 
 #include <ops/declarable/helpers/kv_scatter.h>
+#include <array/DataTypeUtils.h>
 #include <execution/Threads.h>
+#include <cstdint>
+#include <mutex>
 #include <string>
+#include <vector>
 
 namespace sd {
 namespace ops {
@@ -118,60 +122,132 @@ void kvScatterBatched(const KvScatterEntry* entries, int numEntries,
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// Dynamic-position batched KV scatter (CPU)
+// Checked KV scatter at a caller-owned cache position (CPU)
 // ═══════════════════════════════════════════════════════════════════════════════
+//
+// Same contract as the device backends: the position is range-checked against
+// every static's sequence length; a failure records the first out-of-range
+// (position, limit) in the status words instead of writing out of bounds. On
+// the host the position is plain memory, so the check and the advance read it
+// directly.
 
-template <typename T>
-static void kvScatterDynBatched_(const KvScatterDynEntry* entries, int numEntries) {
-  // Compute total slices across all entries for a single parallel_for
-  std::vector<int> sliceOffsets(numEntries + 1);
-  sliceOffsets[0] = 0;
-  for (int i = 0; i < numEntries; i++) {
-    sliceOffsets[i + 1] = sliceOffsets[i] + static_cast<int>(entries[i].heads);
-  }
-  int totalSlices = sliceOffsets[numEntries];
+namespace {
 
-  // Read cachePos from the shared host pointer (same pointer as used on device side)
-  // All entries share the same kvPosPtr pointing to the plan's position scalar.
-  LongType cachePos = (numEntries > 0 && entries[0].kvPosPtr != nullptr)
-                      ? *entries[0].kvPosPtr
-                      : 0;
-
+template <typename W>
+void kvCheckedCopy(NDArray* staticBuf, NDArray* present, LongType pos) {
+  const LongType batch = present->sizeAt(0);
+  const LongType heads = present->sizeAt(1);
+  const LongType dim = present->sizeAt(3);
+  const LongType lastPos = present->sizeAt(2) - 1;
+  const LongType ss0 = present->strideAt(0), ss1 = present->strideAt(1), ss2 = present->strideAt(2),
+                 ss3 = present->strideAt(3);
+  const LongType ds0 = staticBuf->strideAt(0), ds1 = staticBuf->strideAt(1), ds2 = staticBuf->strideAt(2),
+                 ds3 = staticBuf->strideAt(3);
+  const W* src = reinterpret_cast<const W*>(present->buffer());
+  W* dst = reinterpret_cast<W*>(staticBuf->buffer());
   auto func = PRAGMA_THREADS_FOR {
-    for (auto globalSlice = start; globalSlice < stop; globalSlice++) {
-      // Binary search for the entry this slice belongs to
-      int lo = 0, hi = numEntries - 1;
-      while (lo < hi) {
-        int mid = (lo + hi) / 2;
-        if (sliceOffsets[mid + 1] <= globalSlice) {
-          lo = mid + 1;
-        } else {
-          hi = mid;
-        }
-      }
-      const KvScatterDynEntry& e = entries[lo];
-      auto h = static_cast<LongType>(globalSlice - sliceOffsets[lo]);
-
-      auto srcOffset = h * e.srcSeqLen * e.dim + e.lastPos * e.dim;
-      auto dstOffset = h * e.dstSeqLen * e.dim + cachePos * e.dim;
-
-      const T* __restrict src = reinterpret_cast<const T*>(e.srcPtr) + srcOffset;
-      T* __restrict dst = reinterpret_cast<T*>(e.dstPtr) + dstOffset;
-
-      PRAGMA_OMP_SIMD
-      for (LongType d = 0; d < e.dim; d++) {
-        dst[d] = src[d];
-      }
+    for (auto row = start; row < stop; row++) {
+      const LongType b = row / heads;
+      const LongType h = row % heads;
+      const W* s = src + b * ss0 + h * ss1 + lastPos * ss2;
+      W* d = dst + b * ds0 + h * ds1 + pos * ds2;
+      for (LongType i = 0; i < dim; i++) d[i * ds3] = s[i * ss3];
     }
   };
-
-  samediff::Threads::parallel_for(func, 0, totalSlices);
+  samediff::Threads::parallel_for(func, 0, batch * heads);
 }
 
-void kvScatterDynBatched(const KvScatterDynEntry* entries, int numEntries,
-                          DataType dtype, LaunchContext* context) {
-  if (numEntries == 0) return;
-  BUILD_SINGLE_SELECTOR(dtype, kvScatterDynBatched_, (entries, numEntries), SD_FLOAT_TYPES);
+void kvCheckedCopyAny(NDArray* staticBuf, NDArray* present, LongType pos) {
+  switch (DataTypeUtils::sizeOf(staticBuf->dataType())) {
+    case 1: kvCheckedCopy<uint8_t>(staticBuf, present, pos); break;
+    case 2: kvCheckedCopy<uint16_t>(staticBuf, present, pos); break;
+    case 4: kvCheckedCopy<uint32_t>(staticBuf, present, pos); break;
+    case 8: kvCheckedCopy<uint64_t>(staticBuf, present, pos); break;
+    default:
+      THROW_EXCEPTION("kv_scatter: unsupported element size for the checked scatter");
+  }
+}
+
+void kvRecordOutOfRange(int32_t* words, LongType pos, LongType limit) {
+  if (words[0] != KV_SCATTER_STATUS_OK) return;  // first failure is sticky
+  const auto upos = static_cast<uint64_t>(pos);
+  const auto ulim = static_cast<uint64_t>(limit);
+  words[0] = KV_SCATTER_STATUS_POSITION_OUT_OF_RANGE;
+  words[1] = static_cast<int32_t>(static_cast<uint32_t>(upos & 0xffffffffull));
+  words[2] = static_cast<int32_t>(static_cast<uint32_t>(upos >> 32));
+  words[3] = static_cast<int32_t>(static_cast<uint32_t>(ulim & 0xffffffffull));
+  words[4] = static_cast<int32_t>(static_cast<uint32_t>(ulim >> 32));
+}
+
+void kvCheckedScatterHost(LongType pos, int32_t* words, NDArray** statics, NDArray** presents, int numPairs) {
+  for (int i = 0; i < numPairs; ++i) {
+    const LongType limit = statics[i]->sizeAt(2);
+    if (pos < 0 || pos >= limit) {
+      kvRecordOutOfRange(words, pos, limit);
+      continue;
+    }
+    kvCheckedCopyAny(statics[i], presents[i], pos);
+  }
+}
+
+}  // namespace
+
+void kvScatterDynamic(NDArray* position, NDArray* status, NDArray** statics, NDArray** presents, int numPairs,
+                      LaunchContext* context) {
+  const LongType pos = *reinterpret_cast<const LongType*>(position->buffer());
+  kvCheckedScatterHost(pos, reinterpret_cast<int32_t*>(status->buffer()), statics, presents, numPairs);
+}
+
+void kvScatterAdvance(NDArray* position, LaunchContext* context) {
+  *reinterpret_cast<LongType*>(position->buffer()) += 1;
+}
+
+struct KvScatterRuntime {
+  LongType* position = nullptr;
+  int32_t words[KV_SCATTER_STATUS_WORDS] = {0, 0, 0, 0, 0};
+  std::mutex mutex;
+};
+
+KvScatterRuntime* kvScatterRuntimeCreate(LongType* position, LaunchContext* context, std::string& error,
+                                         const graph::GraphCompilationPolicy& policy) {
+  if (position == nullptr) {
+    error = "kv scatter position pointer is null";
+    return nullptr;
+  }
+  if (reinterpret_cast<uintptr_t>(position) % alignof(LongType) != 0) {
+    error = "kv scatter position pointer is not 8-byte aligned";
+    return nullptr;
+  }
+  auto* runtime = new KvScatterRuntime();
+  runtime->position = position;
+  return runtime;
+}
+
+void kvScatterRuntimeDestroy(KvScatterRuntime* runtime) { delete runtime; }
+
+void kvScatterRuntimeScatter(KvScatterRuntime* runtime, NDArray** statics, NDArray** presents, int numPairs,
+                             LaunchContext* context) {
+  std::lock_guard<std::mutex> lock(runtime->mutex);
+  kvCheckedScatterHost(*runtime->position, runtime->words, statics, presents, numPairs);
+  *runtime->position += 1;
+}
+
+bool kvScatterRuntimePoll(KvScatterRuntime* runtime, KvScatterStatusReport& report) {
+  std::lock_guard<std::mutex> lock(runtime->mutex);
+  report = kvScatterDecodeStatus(runtime->words);
+  return report.code != KV_SCATTER_STATUS_OK;
+}
+
+void kvScatterRuntimeReset(KvScatterRuntime* runtime, LongType position, LaunchContext* context) {
+  std::lock_guard<std::mutex> lock(runtime->mutex);
+  *runtime->position = position;
+  for (int i = 0; i < KV_SCATTER_STATUS_WORDS; ++i) runtime->words[i] = 0;
+}
+
+LongType kvScatterRuntimeRead(KvScatterRuntime* runtime, LaunchContext* context, KvScatterStatusReport& report) {
+  std::lock_guard<std::mutex> lock(runtime->mutex);
+  report = kvScatterDecodeStatus(runtime->words);
+  return *runtime->position;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════

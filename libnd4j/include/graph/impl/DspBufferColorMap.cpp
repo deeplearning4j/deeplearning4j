@@ -23,6 +23,7 @@
 #include <graph/DspDeviceDispatch.h>
 #include <array/DataTypeUtils.h>
 #include <helpers/ShapeUtils.h>
+#include <execution/AffinityManager.h>
 #include <execution/LaunchContext.h>
 
 #include <algorithm>
@@ -67,9 +68,12 @@ DspBufferColorMap::~DspBufferColorMap() {
 }
 
 void DspBufferColorMap::beginWarmup(const SlotLivenessData& liveness,
-                                   const std::vector<bool>& eligible) {
+                                   const std::vector<bool>& eligible,
+                                   std::vector<std::vector<int>> storageReaders,
+                                   std::vector<int> aliasSource) {
   liveness.validate();
-  if (eligible.size() != static_cast<size_t>(liveness.totalOutputSlots))
+  const auto slots = static_cast<size_t>(liveness.totalOutputSlots);
+  if (eligible.size() != slots || storageReaders.size() != slots || aliasSource.size() != slots)
     THROW_EXCEPTION("Warmup coloring eligibility size mismatch");
   reset();
   totalOutputSlots_ = liveness.totalOutputSlots;
@@ -77,8 +81,9 @@ void DspBufferColorMap::beginWarmup(const SlotLivenessData& liveness,
   std::fill(colorOf_, colorOf_ + totalOutputSlots_, -1);
   appliedSlots_.assign(totalOutputSlots_, false);
   warmupEligible_ = eligible;
-  warmupLastConsumer_.assign(liveness.lastConsumerStep,
-                            liveness.lastConsumerStep + totalOutputSlots_);
+  warmupProducer_.assign(liveness.producerStep, liveness.producerStep + totalOutputSlots_);
+  warmupReaders_ = std::move(storageReaders);
+  warmupAliasSource_ = std::move(aliasSource);
   incremental_ = true;
   computed_ = true;
   if (DSP_DIAG_ENABLED(MEMORY)) {
@@ -93,6 +98,31 @@ void DspBufferColorMap::beginWarmup(const SlotLivenessData& liveness,
 
 bool DspBufferColorMap::warmupEligible(int slot) const {
   return incremental_ && slot >= 0 && slot < totalOutputSlots_ && warmupEligible_[slot];
+}
+
+bool DspBufferColorMap::warmupReadersPrecede(int occupant, int step,
+                                             const std::vector<bool>& ancestors) const {
+  if (occupant < 0 || occupant >= totalOutputSlots_) return false;
+  auto precedes = [&](int s) {
+    return s >= 0 && s < step && static_cast<size_t>(s) < ancestors.size() && ancestors[s];
+  };
+  const auto& readers = warmupReaders_[occupant];
+  if (readers.empty() || !precedes(warmupProducer_[occupant])) return false;
+  for (int reader : readers) {
+    if (!precedes(reader)) return false;
+  }
+  return true;
+}
+
+bool DspBufferColorMap::aliasReachesColor(int slot, int c) const {
+  if (c < 0 || slot < 0 || slot >= static_cast<int>(warmupAliasSource_.size())) return false;
+  // Alias sources always precede their aliases, so a valid chain has at most
+  // totalOutputSlots_ links; the bound only guards malformed input.
+  for (int s = warmupAliasSource_[slot], hops = 0; s >= 0 && s < totalOutputSlots_ &&
+       hops < totalOutputSlots_; s = warmupAliasSource_[s], ++hops) {
+    if (colorOf_[s] == c) return true;
+  }
+  return false;
 }
 
 NDArray* DspBufferColorMap::reuseWarmup(
@@ -111,14 +141,16 @@ NDArray* DspBufferColorMap::reuseWarmup(
   const auto dtype = ArrayOptions::dataType(shapeInfo);
   const char order = shape::order(shapeInfo);
   const size_t bytes = static_cast<size_t>(shape::length(shapeInfo)) * DataTypeUtils::sizeOf(dtype);
+  int best = -1;
   for (int c = 0; c < numColors_; ++c) {
-    auto& color = colorInfos_[c];
+    const auto& color = colorInfos_[c];
     // Graph dependence, not just topological position, establishes ordering even
-    // if a backend batches/reorders independent producers later.
-    if (!color.warmupReusable || color.lastConsumer < 0 || color.lastConsumer >= step ||
-        static_cast<size_t>(color.lastConsumer) >= ancestors.size() || !ancestors[color.lastConsumer] ||
-        color.deviceId != device || color.stream != stream || color.bufferBytes < bytes ||
-        color.dtype != dtype || color.order != order) continue;
+    // if a backend batches/reorders independent producers later. Every step
+    // that may read the occupant's storage (directly or through a view) must
+    // be an ancestor of this writer; sibling readers need no mutual order.
+    if (!color.warmupReusable || color.deviceId != device || color.stream != stream ||
+        color.bufferBytes < bytes || color.dtype != dtype || color.order != order ||
+        !warmupReadersPrecede(color.occupantSlot, step, ancestors)) continue;
     // A contiguous offset-zero borrower only needs sufficient capacity, not
     // the master's exact logical shape. Keep the original allocation capacity:
     // the borrower has its own shapeInfo, while all existing liveness, alias,
@@ -127,30 +159,45 @@ NDArray* DspBufferColorMap::reuseWarmup(
     if (master == nullptr || master->dataBuffer() != color.sharedBuffer ||
         !color.sharedBuffer->isValid() || color.sharedBuffer->isClosed() ||
         color.sharedBuffer->deviceId() != device) continue;
-      auto* borrowed = new NDArray(color.sharedBuffer, const_cast<LongType*>(shapeInfo),
-                                   master->getContext(), 0);
-      warmupArrays_.insert(borrowed);
-      colorOf_[slot] = c;
-      appliedSlots_[slot] = true;
-      color.memberCount++;
-      color.lastConsumer = warmupLastConsumer_[slot];
-      numColoredSlots_++;
-      bytesBefore_ += bytes;
-      bytesSaved_ += bytes;
-      applied_ = true;
-      DSP_DIAG(MEMORY, "WARMUP_COLOR_REUSE: slot=%d color=%d master=%d device=%d bytes=%zu",
-             slot, c, color.masterSlotIdx, device, bytes);
-    return borrowed;
+    // Best fit: the smallest free storage that holds this slot keeps larger
+    // colors free for the larger writers that follow.
+    if (best < 0 || color.bufferBytes < colorInfos_[best].bufferBytes) best = c;
   }
-  return nullptr;
+  if (best < 0) return nullptr;
+  auto& color = colorInfos_[best];
+  auto* borrowed = new NDArray(color.sharedBuffer, const_cast<LongType*>(shapeInfo),
+                               outputSlots[color.masterSlotIdx]->getContext(), 0);
+  warmupArrays_.insert(borrowed);
+  colorOf_[slot] = best;
+  appliedSlots_[slot] = true;
+  const int previousOccupant = color.occupantSlot;
+  color.memberCount++;
+  color.occupantSlot = slot;
+  color.lastConsumer = warmupReaders_[slot].empty() ? -1 : warmupReaders_[slot].back();
+  numColoredSlots_++;
+  bytesBefore_ += bytes;
+  bytesSaved_ += bytes;
+  applied_ = true;
+  DSP_DIAG(MEMORY, "WARMUP_COLOR_REUSE: slot=%d color=%d master=%d previous=%d device=%d "
+           "bytes=%zu capacity=%zu", slot, best, color.masterSlotIdx, previousOccupant, device,
+           bytes, color.bufferBytes);
+  return borrowed;
 }
 
-void DspBufferColorMap::noteWarmupRead(int slot, int device, void* stream) {
+void DspBufferColorMap::noteWarmupRead(int slot, NDArray* published, int device, void* stream) {
   if (!incremental_ || slot < 0 || slot >= totalOutputSlots_) return;
-  int c = colorOf_[slot];
-  if (c < 0) return;
-  auto& color = colorInfos_[c];
-  if (color.deviceId != device || color.stream != stream) color.warmupReusable = false;
+  auto note = [&](int c) {
+    if (c < 0 || c >= numColors_) return;
+    auto& color = colorInfos_[c];
+    if (color.deviceId != device || color.stream != stream) color.warmupReusable = false;
+  };
+  note(colorOf_[slot]);
+  // A view of colored storage is not itself colored; attribute the read to the
+  // storage it actually touches.
+  if (published != nullptr && published->dataBuffer() != nullptr) {
+    auto it = warmupColorByBuffer_.find(published->dataBuffer());
+    if (it != warmupColorByBuffer_.end() && it->second != colorOf_[slot]) note(it->second);
+  }
 }
 
 void DspBufferColorMap::recordWarmup(int slot, NDArray* array, int device, void* stream) {
@@ -187,12 +234,14 @@ void DspBufferColorMap::recordWarmup(int slot, NDArray* array, int device, void*
   color.memberCount = 1;
   color.bufferBytes = static_cast<size_t>(array->lengthOf()) * DataTypeUtils::sizeOf(array->dataType());
   color.sharedBuffer = db;
-  color.lastConsumer = warmupLastConsumer_[slot];
+  color.occupantSlot = slot;
+  color.lastConsumer = warmupReaders_[slot].empty() ? -1 : warmupReaders_[slot].back();
   color.deviceId = device;
   color.stream = stream;
   color.dtype = array->dataType();
   color.order = array->ordering();
   warmupArrays_.insert(array);
+  warmupColorByBuffer_[db] = numColors_;
   colorOf_[slot] = numColors_++;
   colorInfos_.push_back(color);
   numColoredSlots_++;
@@ -228,6 +277,11 @@ void DspBufferColorMap::forgetReplacedMaster(int slot, NDArray* finalArray) {
   }
   if (abandoned != nullptr) {
     warmupArrays_.erase(abandoned);
+  }
+  if (slot == color.masterSlotIdx) {
+    // The master storage is about to leave the plan; no later writer may borrow it.
+    color.warmupReusable = false;
+    warmupColorByBuffer_.erase(color.sharedBuffer);
   }
   colorOf_[slot] = -1;
   if (color.memberCount > 0) color.memberCount--;
@@ -699,21 +753,28 @@ int DspBufferColorMap::eject(
 
       LongType numElements = oldArr->lengthOf();
       DataType dtype = oldArr->dataType();
+      auto* sharedDb = oldArr->dataBuffer();
 
+      // The dedicated buffer belongs on the slot's device, which a multi-device plan need not have
+      // current here: DataBuffer allocates on the current device and the caller's pool is its own
+      // device's. Switch for the allocation and the copy, restoring the caller's device on any exit.
+      const int callerDevice = AffinityManager::currentDeviceId();
+      const int slotDevice = sharedDb != nullptr ? sharedDb->deviceId() : callerDevice;
+      const bool switchDevice = slotDevice >= 0 && slotDevice != callerDevice;
       // acquire() transfers ownership to the caller. Keep an RAII owner until
       // the NDArray ownership-transfer constructor succeeds.
-      std::unique_ptr<DataBuffer> freshDb(pool.acquire(numElements, dtype));
-
-      // Copy current data from shared buffer to new dedicated buffer.
-      auto* sharedDb = oldArr->dataBuffer();
-      if (sharedDb != nullptr && freshDb != nullptr) {
-        size_t bytes = numElements * DataTypeUtils::sizeOfElement(dtype);
-        if (sharedDb->primary() != nullptr && freshDb->primary() != nullptr) {
-          std::memcpy(freshDb->primary(), sharedDb->primary(), bytes);
-        }
-        // No-op on CPU via the dispatch stub.
-        dspMemcpyD2DDefaultStream(freshDb->special(), sharedDb->special(), bytes);
+      std::unique_ptr<DataBuffer> freshDb;
+      if (switchDevice) AffinityManager::setCurrentNativeDevice(slotDevice);
+      try {
+        freshDb.reset((switchDevice ? DspBufferPool::forDevice(slotDevice) : pool).acquire(numElements, dtype));
+        // Copy current data from shared buffer to new dedicated buffer: a routed copy that
+        // follows the source's actual side and throws on failure.
+        if (sharedDb != nullptr) DataBuffer::memcpy(freshDb.get(), sharedDb, 0, 0, numElements);
+      } catch (...) {
+        if (switchDevice) AffinityManager::setCurrentNativeDevice(callerDevice);
+        throw;
       }
+      if (switchDevice) AffinityManager::setCurrentNativeDevice(callerDevice);
 
       std::vector<LongType> shape(oldArr->rankOf());
       for (int d = 0; d < oldArr->rankOf(); d++) {
@@ -764,19 +825,25 @@ void DspBufferColorMap::validate(
     THROW_EXCEPTION("DspBufferColorMap::validate(): totalOutputSlots mismatch");
   }
 
-  // Check 1: Same-color slots must share the same DataBuffer address
+  // Check 1: Same-color slots must share the same DataBuffer address.
+  // Warmup colors are anchored to the storage recorded at first execution: a
+  // view-capable member may later republish a zero-copy view of its input,
+  // which leaves the color storage untouched rather than sharing it.
   for (int c = 0; c < numColors_; c++) {
     if (colorInfos_[c].memberCount <= 1) continue;
     int masterIdx = colorInfos_[c].masterSlotIdx;
     if (masterIdx < 0 || outputSlots[masterIdx] == nullptr) continue;
 
-    DataBuffer* expectedDb = outputSlots[masterIdx]->dataBuffer();
+    DataBuffer* expectedDb = incremental_ ? colorInfos_[c].sharedBuffer
+                                          : outputSlots[masterIdx]->dataBuffer();
 
     for (int i = 0; i < totalOutputSlots; i++) {
-      if (colorOf_[i] != c || i == masterIdx) continue;
+      if (colorOf_[i] != c || (!incremental_ && i == masterIdx)) continue;
       if (outputSlots[i] == nullptr) continue;
 
       DataBuffer* actualDb = outputSlots[i]->dataBuffer();
+      if (incremental_ && actualDb != expectedDb && !outputSlots[i]->ownsDataBuffer() &&
+          warmupAliasSource_[i] >= 0) continue;
       if (actualDb != expectedDb) {
         char msg[512];
         snprintf(msg, sizeof(msg),
@@ -791,11 +858,15 @@ void DspBufferColorMap::validate(
   // Check 2: VIEW_OF_SLOT parents must NOT be colored
   for (int i = 0; i < totalOutputSlots; i++) {
     if (ownership[i].viewRefCount > 0 && colorOf_[i] >= 0) {
+      // Warmup: a child may be a same-color borrower, or a view/identity/in-place
+      // result whose alias chain reaches this color (its readers were charged to
+      // that member). Anything else is an alias the coloring never saw.
       int colorBorrowers = 0;
       if (incremental_) {
         for (int child = 0; child < totalOutputSlots; ++child) {
           if (ownership[child].ownership == BufferOwnership::VIEW_OF_SLOT &&
-              ownership[child].parentSlotIdx == i && colorOf_[child] == colorOf_[i]) ++colorBorrowers;
+              ownership[child].parentSlotIdx == i &&
+              (colorOf_[child] == colorOf_[i] || aliasReachesColor(child, colorOf_[i]))) ++colorBorrowers;
         }
       }
       if (colorBorrowers == ownership[i].viewRefCount) continue;
@@ -809,10 +880,12 @@ void DspBufferColorMap::validate(
 
   // Check 3: Uncolored SLOT_OWNED slots should retain their own buffer
   // (not sharing with any colored slot)
+  // Warmup colors own the recorded storage, not whatever a member republished.
   std::unordered_set<DataBuffer*> coloredBuffers;
   for (int i = 0; i < totalOutputSlots; i++) {
     if (colorOf_[i] >= 0 && outputSlots[i] != nullptr) {
-      coloredBuffers.insert(outputSlots[i]->dataBuffer());
+      coloredBuffers.insert(incremental_ ? colorInfos_[colorOf_[i]].sharedBuffer
+                                         : outputSlots[i]->dataBuffer());
     }
   }
 
@@ -906,7 +979,10 @@ void DspBufferColorMap::reset() {
   colorInfos_.clear();
   incremental_ = false;
   warmupEligible_.clear();
-  warmupLastConsumer_.clear();
+  warmupProducer_.clear();
+  warmupReaders_.clear();
+  warmupAliasSource_.clear();
+  warmupColorByBuffer_.clear();
 
   DSP_DIAG(MEMORY, "COLORING_RESET: cleared %d colors", oldColors);
 }

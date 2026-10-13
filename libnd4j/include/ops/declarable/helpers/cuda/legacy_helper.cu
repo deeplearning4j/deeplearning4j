@@ -20,6 +20,7 @@
 //  @author GS <sgazeos@gmail.com>
 //
 #include <array/NDArrayFactory.h>
+#include <ops/declarable/helpers/cuda/elementwise_grad.cuh>
 #include <ops/declarable/helpers/legacy_helpers.h>
 #include <ops/ops.h>
 #include <system/op_boilerplate.h>
@@ -30,116 +31,151 @@ namespace ops {
 namespace helpers {
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Each functor is the CPU lambda body of cpu/legacy_helper.cpp, evaluated in one device pass by elementwiseGrad.
+
 template <typename T>
-void cubeDerivative_(NDArray* input, NDArray* epsilon, NDArray* output) {
-  // applyPairwiseLambda is a no-op stub on CUDA (std::function cannot run device-side).
-  // transform::CubeDerivative computes 3*x^2 element-wise; then multiply by epsilon.
-  input->applyTransform(transform::CubeDerivative, output);
-  output->applyPairwiseTransform(pairwise::Multiply, epsilon, output);
-}
+struct CubeGrad {
+  SD_DEVICE SD_INLINE T operator()(T x, T dLdz) const { return dLdz * (3 * x * x); }
+};
 
-////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-void cubeDerivative(LaunchContext* context, NDArray* theFirst, NDArray* theSecond, NDArray* theOutput) {
-  BUILD_SINGLE_SELECTOR(theFirst->dataType(), cubeDerivative_, (theFirst, theSecond, theOutput), SD_FLOAT_TYPES);
-}
-
-////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-// return (x >= X(0.f) ? y: -y);
+// x > 0 ? y : -y
 template <typename T>
-void reduceNorm1_(NDArray* input, NDArray* epsilon, NDArray* output) {
-  auto functor = LAMBDA_TT(x, y) { return x > T(0.f) ? y : -y; });
+struct Norm1Grad {
+  SD_DEVICE SD_INLINE T operator()(T x, T y) const { return x > T(0.f) ? y : -y; }
+};
 
-  input->applyPairwiseLambda(epsilon, functor, output);
-}
-
-////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-void reduceNorm1(LaunchContext* context, NDArray* theFirst, NDArray* theSecond, NDArray* theOutput) {
-  BUILD_SINGLE_SELECTOR(theFirst->dataType(), reduceNorm1_, (theFirst, theSecond, theOutput), SD_FLOAT_TYPES);
-}
-
-////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-////////////////////////////////////////////////////////////////////////
+// max(x, 0) - x * y + log1p(exp(-|x|)) for logits x and labels y.
 template <typename T>
-void sigmCrossEntropy_(NDArray* logits, NDArray* labels, NDArray* output) {
-  auto functor = LAMBDA_TT(x, y) {
-    return math::sd_max<T>(x, (T)0.f) - x * y + math::sd_log<T, T>((T)1.f + math::sd_exp<T, T>(-math::sd_abs<T,T>(x)));
-  });
+struct SigmoidCrossEntropy {
+  SD_DEVICE SD_INLINE T operator()(T x, T y) const {
+    return sd::math::sd_max<T>(x, (T)0.f) - x * y +
+           sd::math::sd_log1p<T, T>(sd::math::sd_exp<T, T>(-sd::math::sd_abs<T, T>(x)));
+  }
+};
 
-  logits->applyPairwiseLambda(labels, functor, output);
-}
-
-////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-void sigmCrossEntropy(LaunchContext* context, NDArray* logits, NDArray* labels, NDArray* output) {
-  BUILD_SINGLE_SELECTOR(logits->dataType(), sigmCrossEntropy_, (logits, labels, output), SD_FLOAT_TYPES);
-}
-
-////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-////////////////////////////////////////////////////////////////////////
+// 1 - labels - 1 / (1 + exp(logits)), written so that exp never sees a positive argument.
 template <typename T>
-void sigmCrossEntropyGrad_(NDArray* logits, NDArray* labels, NDArray* output) {
-  // 1 - labels - 1 / (1 + exp(logits))
-  auto functor = LAMBDA_TT(x, y) {
-    if (x <= 0) return static_cast<T>(1.) - y - static_cast<T>(1.) / (static_cast<T>(1.) + math::sd_exp<T, T>(x));
-    auto e = math::sd_exp<T, T>(-x);
+struct SigmoidCrossEntropyGrad {
+  SD_DEVICE SD_INLINE T operator()(T x, T y) const {
+    if (x <= 0) return static_cast<T>(1.) - y - static_cast<T>(1.) / (static_cast<T>(1.) + sd::math::sd_exp<T, T>(x));
+    auto e = sd::math::sd_exp<T, T>(-x);
     return static_cast<T>(1.) - y - e / (static_cast<T>(1.) + e);
-  });
+  }
+};
 
-  logits->applyPairwiseLambda(labels, functor, output);
-}
+template <typename T>
+struct SoftSignGrad {
+  SD_DEVICE SD_INLINE T operator()(T x, T dLdz) const {
+    T ss = (T)1.f + sd::math::sd_abs<T, T>(x);
+    return dLdz * ((T)1.0f / (ss * ss));
+  }
+};
+
+// softplus'(x) = e^x / (1 + e^x) = sigmoid(x).
+template <typename T>
+struct SoftPlusGrad {
+  SD_DEVICE SD_INLINE T operator()(T x, T dLdz) const { return dLdz * sd::math::sd_sigmoid<T, T>(x); }
+};
+
+template <typename T>
+struct SigmoidGrad {
+  SD_DEVICE SD_INLINE T operator()(T x, T dLdz) const {
+    T s = sd::math::sd_sigmoid<T, T>(x);
+    return dLdz * (s * ((T)1.0f - s));
+  }
+};
+
+template <typename T>
+struct HardSigmoidGrad {
+  SD_DEVICE SD_INLINE T operator()(T x, T dLdz) const {
+    return dLdz * simdOps::HardSigmoidDerivative<T>::op(x, nullptr);
+  }
+};
+
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+template <typename T>
+static void cubeDerivative_(LaunchContext* context, NDArray* input, NDArray* epsilon, NDArray* output) {
+  elementwiseGrad<T>(context, input, epsilon, output, CubeGrad<T>{}, "cube_bp");
+}
+
+void cubeDerivative(LaunchContext* context, NDArray* theFirst, NDArray* theSecond, NDArray* theOutput) {
+  BUILD_SINGLE_SELECTOR(theFirst->dataType(), cubeDerivative_, (context, theFirst, theSecond, theOutput),
+                        SD_FLOAT_TYPES);
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+template <typename T>
+static void reduceNorm1_(LaunchContext* context, NDArray* input, NDArray* epsilon, NDArray* output) {
+  elementwiseGrad<T>(context, input, epsilon, output, Norm1Grad<T>{}, "reduce_norm1_bp");
+}
+
+void reduceNorm1(LaunchContext* context, NDArray* theFirst, NDArray* theSecond, NDArray* theOutput) {
+  BUILD_SINGLE_SELECTOR(theFirst->dataType(), reduceNorm1_, (context, theFirst, theSecond, theOutput), SD_FLOAT_TYPES);
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+template <typename T>
+static void sigmCrossEntropy_(LaunchContext* context, NDArray* logits, NDArray* labels, NDArray* output) {
+  elementwiseGrad<T>(context, logits, labels, output, SigmoidCrossEntropy<T>{}, "sigm_cross_entropy");
+}
+
+void sigmCrossEntropy(LaunchContext* context, NDArray* logits, NDArray* labels, NDArray* output) {
+  BUILD_SINGLE_SELECTOR(logits->dataType(), sigmCrossEntropy_, (context, logits, labels, output), SD_FLOAT_TYPES);
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+template <typename T>
+static void sigmCrossEntropyGrad_(LaunchContext* context, NDArray* logits, NDArray* labels, NDArray* output) {
+  elementwiseGrad<T>(context, logits, labels, output, SigmoidCrossEntropyGrad<T>{}, "sigm_cross_entropy_grad");
+}
+
 void sigmCrossEntropyGrad(LaunchContext* context, NDArray* logits, NDArray* labels, NDArray* output) {
-  BUILD_SINGLE_SELECTOR(logits->dataType(), sigmCrossEntropyGrad_, (logits, labels, output), SD_FLOAT_TYPES);
-}
-
-template <typename T>
-void softSignDerivative_(NDArray* input, NDArray* epsilon, NDArray* output) {
-  // applyPairwiseLambda is a no-op stub on CUDA (std::function cannot run device-side).
-  // transform::SoftSignDerivative computes 1/(1+|x|)^2 element-wise; then multiply by epsilon.
-  input->applyTransform(transform::SoftSignDerivative, output);
-  output->applyPairwiseTransform(pairwise::Multiply, epsilon, output);
+  BUILD_SINGLE_SELECTOR(logits->dataType(), sigmCrossEntropyGrad_, (context, logits, labels, output),
+                        SD_FLOAT_TYPES);
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+template <typename T>
+static void softSignDerivative_(LaunchContext* context, NDArray* input, NDArray* epsilon, NDArray* output) {
+  elementwiseGrad<T>(context, input, epsilon, output, SoftSignGrad<T>{}, "softsign_bp");
+}
+
 void softSignDerivative(LaunchContext* context, NDArray* theFirst, NDArray* theSecond, NDArray* theOutput) {
-  BUILD_SINGLE_SELECTOR(theFirst->dataType(), softSignDerivative_, (theFirst, theSecond, theOutput), SD_FLOAT_TYPES);
+  BUILD_SINGLE_SELECTOR(theFirst->dataType(), softSignDerivative_, (context, theFirst, theSecond, theOutput),
+                        SD_FLOAT_TYPES);
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 template <typename T>
-void softPlusDerivative_(NDArray* input, NDArray* epsilon, NDArray* output) {
-  // applyPairwiseLambda is a no-op stub on CUDA (std::function cannot run device-side).
-  // softplus'(x) = e^x/(1+e^x) = sigmoid(x); use transform::Sigmoid then multiply by epsilon.
-  input->applyTransform(transform::Sigmoid, output);
-  output->applyPairwiseTransform(pairwise::Multiply, epsilon, output);
+static void softPlusDerivative_(LaunchContext* context, NDArray* input, NDArray* epsilon, NDArray* output) {
+  elementwiseGrad<T>(context, input, epsilon, output, SoftPlusGrad<T>{}, "softplus_bp");
 }
 
 void softPlusDerivative(LaunchContext* context, NDArray* theFirst, NDArray* theSecond, NDArray* theOutput) {
-  BUILD_SINGLE_SELECTOR(theFirst->dataType(), softPlusDerivative_, (theFirst, theSecond, theOutput), SD_FLOAT_TYPES);
-}
-////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-///
-/// \param input
-/// \param epsilon
-/// \param output
-void sigmoidDerivative(LaunchContext* context, NDArray* theFirst, NDArray* theSecond, NDArray* theOutput) {
-  // applyPairwiseLambda is a no-op stub on CUDA (std::function cannot run device-side).
-  // Compute sigmoid'(x)*epsilon correctly using existing CUDA transform + pairwise ops:
-  //   1. SigmoidDerivative transform: theOutput = sigmoid(x)*(1-sigmoid(x))
-  //   2. Multiply theOutput * epsilon in-place
-  theFirst->applyTransform(transform::SigmoidDerivative, theOutput);
-  theOutput->applyPairwiseTransform(pairwise::Multiply, theSecond, theOutput);
+  BUILD_SINGLE_SELECTOR(theFirst->dataType(), softPlusDerivative_, (context, theFirst, theSecond, theOutput),
+                        SD_FLOAT_TYPES);
 }
 
+////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 template <typename T>
-void hardSigmoidDerivative_(NDArray* input, NDArray* epsilon, NDArray* output) {
-  // applyPairwiseLambda is a no-op stub on CUDA (std::function cannot run device-side).
-  // transform::HardSigmoidDerivative computes the conditional 0.2 gate; then multiply by epsilon.
-  input->applyTransform(transform::HardSigmoidDerivative, output);
-  output->applyPairwiseTransform(pairwise::Multiply, epsilon, output);
+static void sigmoidDerivative_(LaunchContext* context, NDArray* input, NDArray* epsilon, NDArray* output) {
+  elementwiseGrad<T>(context, input, epsilon, output, SigmoidGrad<T>{}, "sigmoid_bp");
+}
+
+void sigmoidDerivative(LaunchContext* context, NDArray* theFirst, NDArray* theSecond, NDArray* theOutput) {
+  BUILD_SINGLE_SELECTOR(theFirst->dataType(), sigmoidDerivative_, (context, theFirst, theSecond, theOutput),
+                        SD_FLOAT_TYPES);
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+template <typename T>
+static void hardSigmoidDerivative_(LaunchContext* context, NDArray* input, NDArray* epsilon, NDArray* output) {
+  elementwiseGrad<T>(context, input, epsilon, output, HardSigmoidGrad<T>{}, "hardsigmoid_bp");
 }
 
 void hardSigmoidDerivative(LaunchContext* context, NDArray* theFirst, NDArray* theSecond, NDArray* theOutput) {
-  BUILD_SINGLE_SELECTOR(theFirst->dataType(), hardSigmoidDerivative_, (theFirst, theSecond, theOutput), SD_FLOAT_TYPES);
+  BUILD_SINGLE_SELECTOR(theFirst->dataType(), hardSigmoidDerivative_, (context, theFirst, theSecond, theOutput),
+                        SD_FLOAT_TYPES);
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -186,45 +222,87 @@ void logSumExp(LaunchContext* context, NDArray* input, NDArray* subtrah, NDArray
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// out = (1 - z) * x + (1 + (q - 1) * z) * (log1p(exp(-|x|)) + max(-x, 0)) for logits x, targets z and the
+// positive-class weight q: one scalar, or one value per position along the last dimension of the targets.
+// Same expression as the CPU helper. Every operand is read before the output element is written, so the op
+// may run in place on the targets or the logits.
 template <typename T>
-void weightedCrossEntropyWithLogitsFunctor_(NDArray * targets, NDArray * input, NDArray * weights,
-                                            NDArray* output) {
-  T posWeight = weights->e<T>(0);
-
-  auto mainRoutineT1 = LAMBDA_TT(_x, _z, posWeight) {
-    T targetWeight = (1. + (posWeight - (T)1.f) * _z);
-    return (1. - _z) * _x +
-           targetWeight * (math::sd_log<T, T>((T)1.f + math::sd_exp<T, T>(-math::sd_abs<T,T>(_x))) +
-                                            math::sd_max(-_x, T(0.f)));
-  });
-
-  auto mainRoutineT2 = LAMBDA_TTT(_x, _z, _w) {
-    return (((T)1.0 - _z) * _x) + _w * (math::sd_log<T, T>(T(1.) + math::sd_exp<T, T>(-math::sd_abs<T,T>(_x))) + math::sd_max(-_x, T(0.f)));
-  });
-
-  if (weights->isScalar()) {
-    input->applyPairwiseLambda(targets, mainRoutineT1, output);
-  } else {
-    std::unique_ptr<NDArray> targetVector(new NDArray(*weights));
-    targetVector->applyScalar(scalar::Add, -1.f, targetVector.get());
-
-    NDArray* temp = (*targetVector) * (*targets);
-    *temp += T(1.f);
-    targets->assign(temp);
-    delete temp;
-    input->applyPairwiseLambda(targets, mainRoutineT1, output);
-
+static SD_KERNEL void weightedCrossEntropyWithLogitsCuda(const T* targets, const LongType* targetsShapeInfo,
+                                                         const T* logits, const LongType* logitsShapeInfo,
+                                                         const T* weights, const LongType* weightsShapeInfo,
+                                                         T* output, const LongType* outputShapeInfo) {
+  const auto rank = shape::rank(targetsShapeInfo);
+  const auto targetsShape = shape::shapeOf(targetsShapeInfo);
+  const auto targetsStride = shape::stride(targetsShapeInfo);
+  const auto logitsStride = shape::stride(logitsShapeInfo);
+  const auto outputStride = shape::stride(outputShapeInfo);
+  const auto weightsRank = shape::rank(weightsShapeInfo);
+  const auto weightsShape = shape::shapeOf(weightsShapeInfo);
+  const auto weightsStride = shape::stride(weightsShapeInfo);
+  const bool weightPerClass = shape::length(weightsShapeInfo) > 1;
+  const auto length = shape::length(targetsShapeInfo);
+  const LongType start = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+  for (LongType linearIndex = start; linearIndex < length; linearIndex += step) {
+    LongType coords[SD_MAX_RANK], zOffset, xOffset, outOffset, qOffset = 0;
+    INDEX2COORDS(linearIndex, rank, targetsShape, coords);
+    COORDS2INDEX(rank, targetsStride, coords, zOffset);
+    COORDS2INDEX(rank, logitsStride, coords, xOffset);
+    COORDS2INDEX(rank, outputStride, coords, outOffset);
+    if (weightPerClass) {
+      const LongType weightIndex = coords[rank - 1];
+      LongType weightCoords[SD_MAX_RANK];
+      INDEX2COORDS(weightIndex, weightsRank, weightsShape, weightCoords);
+      COORDS2INDEX(weightsRank, weightsStride, weightCoords, qOffset);
+    }
+    const T x = logits[xOffset];
+    const T z = targets[zOffset];
+    const T q = weights[qOffset];
+    const T targetWeight = (T)1.f + (q - (T)1.f) * z;
+    output[outOffset] = ((T)1.f - z) * x +
+                        targetWeight * (sd::math::sd_log1p<T, T>(sd::math::sd_exp<T, T>(-sd::math::sd_abs<T, T>(x))) +
+                                        sd::math::sd_max<T>(-x, (T)0.f));
   }
 }
+
+template <typename T>
+static void weightedCrossEntropyWithLogitsFunctor_(LaunchContext* context, NDArray* targets, NDArray* input,
+                                                   NDArray* weights, NDArray* output) {
+  const auto dims = validatedLaunchDims(context, "pairwiseTransforms", "weighted_cross_entropy_with_logits");
+  auto stream = context->getCudaStream();
+  NDArray::prepareSpecialUse({output}, {targets, input, weights});
+  weightedCrossEntropyWithLogitsCuda<T><<<dims.x, dims.y, dims.z, *stream>>>(
+      static_cast<const T*>(targets->specialBuffer()), targets->specialShapeInfo(),
+      static_cast<const T*>(input->specialBuffer()), input->specialShapeInfo(),
+      static_cast<const T*>(weights->specialBuffer()), weights->specialShapeInfo(),
+      static_cast<T*>(output->specialBuffer()), output->specialShapeInfo());
+  DebugHelper::checkErrorCode(stream, "weighted_cross_entropy_with_logits");
+  NDArray::registerSpecialUse({output}, {targets, input, weights});
+}
+
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 void weightedCrossEntropyWithLogitsFunctor(LaunchContext* context, NDArray * targets, NDArray * input,
                                            NDArray * weights, NDArray* output) {
-  NDArray::prepareSpecialUse({output}, {targets, input, weights});
-
-  BUILD_SINGLE_SELECTOR(targets->dataType(), weightedCrossEntropyWithLogitsFunctor_, (targets, input, weights, output),
+  // The op admits any input type and a floating output: every operand is taken in the output's type.
+  const auto dataType = output->dataType();
+  if (!targets->isSameShape(output) || !input->isSameShape(output)) {
+    THROW_EXCEPTION("weighted_cross_entropy_with_logits: targets, logits and output must have the same shape");
+  }
+  if (weights->lengthOf() != 1 && (output->rankOf() == 0 || weights->lengthOf() != output->sizeAt(-1))) {
+    THROW_EXCEPTION("weighted_cross_entropy_with_logits: weights must be a scalar or one value per last-dimension position");
+  }
+  if (output->lengthOf() == 0) return;
+  NDArray* targetsCast = targets->dataType() == dataType ? nullptr : targets->cast(dataType);
+  NDArray* inputCast = input->dataType() == dataType ? nullptr : input->cast(dataType);
+  NDArray* weightsCast = weights->dataType() == dataType ? nullptr : weights->cast(dataType);
+  BUILD_SINGLE_SELECTOR(dataType, weightedCrossEntropyWithLogitsFunctor_,
+                        (context, targetsCast != nullptr ? targetsCast : targets,
+                         inputCast != nullptr ? inputCast : input, weightsCast != nullptr ? weightsCast : weights,
+                         output),
                         SD_FLOAT_TYPES);
-
-  NDArray::registerSpecialUse({output}, {targets, input, weights});
+  if (targetsCast != nullptr) delete targetsCast;
+  if (inputCast != nullptr) delete inputCast;
+  if (weightsCast != nullptr) delete weightsCast;
 }
 
 

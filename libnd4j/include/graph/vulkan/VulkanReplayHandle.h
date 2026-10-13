@@ -53,7 +53,8 @@ namespace graph {
  *   3. endCapture()   - ends command buffer recording
  *   4. finalize()     - transitions to READY (no-op for Vulkan; buffer is
  *                       already resubmittable after endCapture)
- *   5. replay()       - submits the command buffer, waits via fence
+ *   5. replay()       - enqueues the command buffer on the execution stream
+ *                       and returns (no host wait; see waitForReplayIdle)
  *
  * The handle borrows the canonical VkDevice and compute queue from
  * VulkanDeviceContext. It owns only replay-local command, fence, workspace,
@@ -62,6 +63,15 @@ namespace graph {
 class SD_LIB_EXPORT VulkanReplayHandle : public GraphReplayHandle {
  public:
   explicit VulkanReplayHandle(int deviceId = 0);
+  /**
+   * Never blocks on the GPU. With the last replay retired, every object is
+   * released here. With it still in flight (CUDA's stream-ordered release,
+   * like cudaFreeAsync): the residency pins go to the pipeline cache's
+   * deferred-retire list keyed on the replay's stream sequence
+   * (VulkanPipelineCache::deferPinRelease), and the command pool, workspace,
+   * host buffers and recorder move to a retirement handle the stream destroys
+   * once it retired that replay.
+   */
   ~VulkanReplayHandle() override;
 
   // Non-copyable
@@ -103,12 +113,53 @@ class SD_LIB_EXPORT VulkanReplayHandle : public GraphReplayHandle {
   /** Get device ID this handle was created for. */
   int getDeviceId() const override { return deviceId_; }
 
-  /** Wait only for this handle's most recent replay submission. */
-  VkResult waitForReplayIdle() const {
-    return device_ != VK_NULL_HANDLE && fence_ != VK_NULL_HANDLE
-               ? vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX)
-               : VK_ERROR_INITIALIZATION_FAILED;
+  /**
+   * Wait only for this handle's most recent replay submission (the CUDA
+   * cudaGraphLaunch + cudaStreamSynchronize-at-the-consumer split: replay()
+   * enqueues, the host blocks here only when it must reuse or destroy the
+   * command buffer). VK_SUCCESS when nothing is in flight.
+   */
+  VkResult waitForReplayIdle() const;
+
+  /** Non-blocking: true when no replay of this command buffer is in flight. */
+  bool isReplayComplete() const;
+
+  /**
+   * Drop the completion tracking of the last replay once its stream has
+   * itself retired that submission (completed, or discarded because it never
+   * ran / the device was lost). Destruction then releases the command pool,
+   * workspace and recorder without consulting the stream -- this is what lets
+   * VulkanExecutionStream::releaseAfterQueuedWork destroy a handle from its
+   * completion path (stream lock held) the way cudaFreeAsync releases memory,
+   * instead of the destructor's host wait. Never call it with the replay
+   * still in flight.
+   */
+  void forgetRetiredReplay() {
+    lastReplayStream_ = nullptr;
+    lastReplayStreamId_ = 0;
+    lastReplaySequence_ = 0;
   }
+
+  /** Replay submissions made through replay() (each is one stream entry). */
+  uint64_t replaySubmitCount() const { return replaySubmitCount_; }
+  /** Host blocking waits issued by waitForReplayIdle(). */
+  uint64_t replayHostWaitCount() const { return replayHostWaitCount_; }
+  /** Pipeline barriers recorded into the current command buffer. */
+  int getNumBarriers() const { return numBarriers_; }
+
+  /**
+   * Record a dependency-aware barrier between two dispatches of this command
+   * buffer. memoryDependency=false records an execution-only dependency (a
+   * write-after-read hazard); true makes the listed buffers' compute writes
+   * available and visible to later compute reads and writes (read-after-write
+   * and write-after-write hazards). An empty buffer list with
+   * memoryDependency=true records a global memory barrier.
+   */
+  void recordHazardBarrier(const VkBuffer* buffers, uint32_t bufferCount,
+                           bool memoryDependency);
+
+  /** Incremented by every beginCapture(); recorders reset hazard state on change. */
+  uint64_t captureEpoch() const { return captureEpoch_; }
 
   /** Capabilities enabled on the exact logical device used for replay. */
   const VulkanDeviceCaps* getDeviceCaps() const {
@@ -146,11 +197,23 @@ class SD_LIB_EXPORT VulkanReplayHandle : public GraphReplayHandle {
    * @param groupCountX    Number of work groups in X dimension
    * @param groupCountY    Number of work groups in Y dimension
    * @param groupCountZ    Number of work groups in Z dimension
+   * @param pushConstants  Optional per-dispatch push-constant bytes (the
+   *                       Vulkan form of CUDA by-value kernel arguments),
+   *                       recorded with vkCmdPushConstants at offset 0 for the
+   *                       compute stage right before vkCmdDispatch. The bytes
+   *                       are copied into the command buffer, so each replay
+   *                       re-issues the recorded values. nullptr / 0 = none.
+   *                       `layout` must have been created with a
+   *                       push-constant range of at least pushConstantBytes
+   *                       (VulkanPipelineCache::acquire pushConstantBytes).
+   * @param pushConstantBytes Byte count (multiple of 4) of pushConstants.
    */
   void recordDispatch(VkPipeline pipeline, VkPipelineLayout layout,
                       VkDescriptorSet descriptorSet,
                       uint32_t groupCountX, uint32_t groupCountY,
-                      uint32_t groupCountZ);
+                      uint32_t groupCountZ,
+                      const void* pushConstants = nullptr,
+                      uint32_t pushConstantBytes = 0);
 
   /**
    * Record a compute dispatch by compiling (or retrieving a cached) pipeline
@@ -169,13 +232,37 @@ class SD_LIB_EXPORT VulkanReplayHandle : public GraphReplayHandle {
    * @param groupCountX    Number of work groups in X dimension.
    * @param groupCountY    Number of work groups in Y dimension.
    * @param groupCountZ    Number of work groups in Z dimension.
+   * @param compilationPolicy Artifact policy of the recording owner, passed
+   *                       to VulkanPipelineCache::acquire unchanged.
    * @return               true on success, false if pipeline compilation fails.
    */
   bool recordDispatch(const std::string& opName,
                       const std::string& mlirModuleStr,
                       VkDescriptorSet descriptorSet,
                       uint32_t groupCountX, uint32_t groupCountY,
-                      uint32_t groupCountZ);
+                      uint32_t groupCountZ,
+                      const GraphCompilationPolicy& compilationPolicy);
+
+  /**
+   * Resolve (compile or reuse) a pipeline from the device-wide cache and PIN
+   * it for this handle's current recording. Every pipeline whose handles are
+   * recorded into this handle's command buffer must be obtained here: the
+   * pin keeps the residency LRU from destroying it while the recorded buffer
+   * can still be replayed. Pins of the current recording are held until the
+   * next re-record completes (endCapture) or cleanup(), both after a
+   * completed replay wait.
+   *
+   * @return false (cause in VulkanPipelineCache::lastCompileFailureReason())
+   *         on any compile/artifact/Vulkan failure or when no cache is bound.
+   */
+  bool acquirePipeline(const std::string& opName,
+                       const std::string& mlirModuleStr,
+                       const GraphCompilationPolicy& compilationPolicy,
+                       uint32_t pushConstantBytes,
+                       VulkanResolvedPipeline& out);
+
+  /** Pipelines pinned by this handle's current recording. */
+  size_t pinnedPipelineCount() const { return pins_.size(); }
 
   /**
    * Record a memory barrier for compute-to-compute synchronization.
@@ -198,10 +285,10 @@ class SD_LIB_EXPORT VulkanReplayHandle : public GraphReplayHandle {
   bool replayDoesCompute() const { return numDispatches_ > 0; }
 
   /**
-   * Return the MLIR pipeline cache (created lazily in initVulkan()).
+   * Return the device-wide MLIR pipeline cache (bound in initVulkan()).
    * Used by VulkanSegmentRecorder to compile and cache op pipelines.
    */
-  VulkanPipelineCache* getPipelineCache() const { return pipelineCache_.get(); }
+  VulkanPipelineCache* getPipelineCache() const { return pipelineCache_; }
 
   /** Attach a recorder for Vulkan-native segment dispatch. */
   void setRecorder(std::unique_ptr<VulkanSegmentRecorder> recorder) {
@@ -236,14 +323,49 @@ class SD_LIB_EXPORT VulkanReplayHandle : public GraphReplayHandle {
    */
   bool isDeviceLost() const;
 
+  /**
+   * Human-readable detail for the most recent replay() failure (e.g. which
+   * Vulkan call failed and its VkResult), or empty if replay() has not yet
+   * failed. Lets callers (NativeDynamicShapePlan.cpp's segment-execution
+   * fail() path) surface the exact driver-level cause of a
+   * "vulkan_replay_submission_failed" error instead of a bare status code.
+   */
+  const std::string& lastReplayFailureReason() const {
+    return lastReplayFailureReason_;
+  }
+
+  // -- Backend teardown (vulkanSuspend / device loss) -----------------------
+
+  /**
+   * Release the Vulkan objects of EVERY live replay handle while the logical
+   * devices they borrow still exist, and invalidate each handle permanently.
+   * Called by vulkanSuspend() (and vulkanResume() after a device loss) after
+   * every context's queue was drained and BEFORE
+   * VulkanDeviceContext::destroyAll(): a handle that kept its command pool,
+   * workspace or recorder past that point would destroy them on a dead
+   * VkDevice later. An invalidated handle refuses beginCapture()/replay()
+   * with a clear reason; its owning plan must be rebuilt. Returns the number
+   * of handles invalidated by this call.
+   */
+  static int invalidateAllForDeviceTeardown();
+
+  /** Live (constructed, not yet destroyed) replay handles. */
+  static int liveHandleCount();
+
+  /** True once invalidateAllForDeviceTeardown() released this handle. */
+  bool isInvalidatedByTeardown() const { return invalidatedByTeardown_; }
+
  private:
+  // Set by invalidateAllForDeviceTeardown(); never cleared.
+  bool invalidatedByTeardown_ = false;
+
   ReplayState state_;
   int deviceId_;
 
   // Vulkan handles
   // instance_, physicalDevice_, and device_ are borrowed from the canonical
   // VulkanDeviceContext/manager and are never destroyed here.
-  // cmdPool_, cmdBuffer_, and fence_ are replay-local and owned by this handle.
+  // cmdPool_ and cmdBuffer_ are replay-local and owned by this handle.
   VulkanDeviceContext* deviceContext_ = nullptr;
   VkInstance instance_ = VK_NULL_HANDLE;
   VkPhysicalDevice physicalDevice_ = VK_NULL_HANDLE;
@@ -251,7 +373,17 @@ class SD_LIB_EXPORT VulkanReplayHandle : public GraphReplayHandle {
   uint32_t computeQueueFamily_ = 0;
   VkCommandPool cmdPool_ = VK_NULL_HANDLE;
   VkCommandBuffer cmdBuffer_ = VK_NULL_HANDLE;
-  VkFence fence_ = VK_NULL_HANDLE;
+
+  // Completion of the most recent replay: the stream entry that carries it
+  // (a fence or the device's deferred step batch). The stream's unique id
+  // guards against a destroyed stream's address being reused.
+  void* lastReplayStream_ = nullptr;
+  uint64_t lastReplayStreamId_ = 0;
+  uint64_t lastReplaySequence_ = 0;
+  uint64_t replaySubmitCount_ = 0;
+  mutable uint64_t replayHostWaitCount_ = 0;
+  int numBarriers_ = 0;
+  uint64_t captureEpoch_ = 0;
 
   // Workspace memory
   VkBuffer workspaceBuffer_ = VK_NULL_HANDLE;
@@ -269,6 +401,10 @@ class SD_LIB_EXPORT VulkanReplayHandle : public GraphReplayHandle {
   double captureTimeMs_ = 0.0;
   double lastReplayTimeMs_ = 0.0;
 
+  // Detail for the most recent replay() failure; see
+  // lastReplayFailureReason() above.
+  std::string lastReplayFailureReason_;
+
   // Device info for diagnostics
   std::string deviceName_;
   uint32_t apiVersion_ = 0;
@@ -278,8 +414,22 @@ class SD_LIB_EXPORT VulkanReplayHandle : public GraphReplayHandle {
   bool deviceLost_ = false;
 
   // Pipeline cache: compiles MLIR→SPIR-V→VkPipeline and caches results.
-  // Created lazily in initVulkan() after the device is ready.
-  std::unique_ptr<VulkanPipelineCache> pipelineCache_;
+  // Borrowed from VulkanDeviceContext::shaderPipelineCache() in initVulkan():
+  // eager execution builds a fresh handle per op call, so a handle-owned cache
+  // rebuilt every pipeline on every call. The device context destroys it after
+  // vkDeviceWaitIdle, the only point that proves no recorded command buffer
+  // still references its pipelines.
+  VulkanPipelineCache* pipelineCache_ = nullptr;
+
+  // Residency pins on every pipeline recorded into cmdBuffer_ (current
+  // recording). beginCapture() moves them to previousPins_ once the previous
+  // replay is proven idle; endCapture() then drops previousPins_, so a
+  // re-record that reuses the same pipelines never lets them become
+  // evictable in between. cleanup() releases both after its replay wait;
+  // the destructor defers both on the last replay's stream sequence when
+  // that replay is still in flight (pins are never dropped unreleased).
+  VulkanPipelinePins pins_;
+  VulkanPipelinePins previousPins_;
 
   // Optional segment recorder: when set, Vulkan commands for each op have
   // been recorded and replay() will execute them (no slot-by-slot fallback).
@@ -301,9 +451,9 @@ class SD_LIB_EXPORT VulkanReplayHandle : public GraphReplayHandle {
   uint32_t findMemoryType(uint32_t typeFilter, VkMemoryPropertyFlags properties);
 
   /**
-   * Detect if device supports Unified Memory Architecture (UMA).
-   * UMA means HOST_VISIBLE and DEVICE_LOCAL are in the same memory heap,
-   * avoiding the need for staging buffers on mobile GPUs.
+   * Read the device's Unified Memory Architecture (UMA) classification from
+   * VulkanDeviceContext::caps().uma (computed once per device; discrete GPUs
+   * are never UMA) and report it once per device.
    */
   void detectUMA();
 
@@ -312,6 +462,14 @@ class SD_LIB_EXPORT VulkanReplayHandle : public GraphReplayHandle {
    * Safe to call multiple times and with VK_NULL_HANDLE values.
    */
   void cleanup();
+
+  /**
+   * Destructor path for a replay still in flight on a live stream: defer the
+   * pins on its sequence and move every device object to a retirement handle
+   * released by that stream's completion (or discard) callback. Returns false
+   * (nothing moved) when the replay's stream no longer exists.
+   */
+  bool retireInFlight();
 };
 
 }  // namespace graph

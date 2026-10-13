@@ -176,7 +176,10 @@ static void einsumTwoInputs(LaunchContext* context, const std::string& subA, con
     workA = &A;
   } else {
     toDeleteA = A.permute(permA, false, false);
-    workA = new NDArray(toDeleteA->dup('c'));
+    // dup() already returns an owned, populated NDArray*; take it directly. Wrapping it
+    // in `new NDArray(...)` would allocate independent uninitialized storage instead of
+    // the contiguous permuted copy.
+    workA = toDeleteA->dup('c');
     delete toDeleteA;
     toDeleteA = workA;
   }
@@ -184,7 +187,8 @@ static void einsumTwoInputs(LaunchContext* context, const std::string& subA, con
     workB = &B;
   } else {
     toDeleteB = B.permute(permB, false, false);
-    workB = new NDArray(toDeleteB->dup('c'));
+    // Same fix as workA above.
+    workB = toDeleteB->dup('c');
     delete toDeleteB;
     toDeleteB = workB;
   }

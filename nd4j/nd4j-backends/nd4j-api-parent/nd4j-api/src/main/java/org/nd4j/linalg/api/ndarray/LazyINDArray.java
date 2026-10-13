@@ -481,6 +481,11 @@ public class LazyINDArray implements INDArray {
         requireMaterialized().setShapeAndStride(shape, stride);
     }
 
+    @Override
+    public void adoptNativeShapeInfo(long[] nativeShapeInfo) {
+        requireMaterialized().adoptNativeShapeInfo(nativeShapeInfo);
+    }
+
     // --- Additional missing INDArray methods ---
 
     @Override public Nd4jEventLog log() { if (materialized != null) return materialized.log(); return null; }
@@ -536,6 +541,7 @@ public class LazyINDArray implements INDArray {
     @Override public Number prodNumber() { return requireMaterialized().prodNumber(); }
     @Override public Number meanNumber() { return requireMaterialized().meanNumber(); }
     @Override public Number varNumber() { return requireMaterialized().varNumber(); }
+    @Override public Number varNumber(boolean biasCorrected) { return requireMaterialized().varNumber(biasCorrected); }
     @Override public Number maxNumber() { return requireMaterialized().maxNumber(); }
     @Override public Number amaxNumber() { return requireMaterialized().amaxNumber(); }
     @Override public Number minNumber() { return requireMaterialized().minNumber(); }

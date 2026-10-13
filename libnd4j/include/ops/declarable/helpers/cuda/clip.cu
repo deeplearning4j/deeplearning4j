@@ -94,7 +94,8 @@ SD_HOST static void clipByNormCudaLauncher(const int blocksPerGrid, const int th
                                            const LongType* dimensions, const LongType dimsLen, const bool useAverage) {
   clipByNormCuda<T><<<blocksPerGrid, threadsPerBlock, 512, *stream>>>(vClipNorm, vNorm, normShapeInfo, vz, zShapeInfo,
                                                                       dimensions, dimsLen, useAverage);
-  sd::DebugHelper::checkGlobalErrorCode("clipByNorm  failed");
+  if (!sd::DebugHelper::inGraphCapture(const_cast<cudaStream_t*>(stream)))
+    sd::DebugHelper::checkGlobalErrorCode("clipByNorm  failed");
 
 }
 
@@ -153,7 +154,8 @@ void clipByNorm(LaunchContext* context, NDArray* input, NDArray* output, const s
                           SD_FLOAT_TYPES);
     NDArray::registerSpecialUse({z}, {z, actualNorms, clipNorm});
 
-    manager.synchronize();
+    // `dimensions` is uploaded via staged replicatePointer and freed stream-ordered at scope
+    // exit; actualNorms' free is GPU-ordered after its uses. No host sync needed.
     delete dimsToExclude;
     delete actualNorms;
   }
@@ -303,11 +305,12 @@ void clipByNormBp_(LaunchContext* context, NDArray* input, NDArray* gradO, NDArr
         gradO->specialShapeInfo(), actualNormsInner->specialBuffer(), actualNormsInner->specialShapeInfo(), sums->specialBuffer(),
         sums->specialShapeInfo(), gradI->specialBuffer(), gradI->specialShapeInfo(), dimensions, (LongType)dimsToExclude->size(),
         useAverage);
-    sd::DebugHelper::checkGlobalErrorCode("clipByNorm  failed");
+    if (!sd::DebugHelper::inGraphCapture(context->getCudaStream()))
+      sd::DebugHelper::checkGlobalErrorCode("clipByNorm  failed");
 
     NDArray::registerSpecialUse({gradI}, {actualNormsInner, sums, clipNorm, input, gradO});
 
-    manager.synchronize();
+    // Staged replicatePointer + stream-ordered temp/array frees: no host sync needed.
     delete dimsToExclude;
     delete actualNormsInner;
     delete sums;
@@ -426,13 +429,13 @@ template <typename T>
 static void clipByValue_(LaunchContext* context, NDArray* input, double leftBound, double rightBound,
                          NDArray* output) {
   auto stream = context->getCudaStream();
-  if (!input->isActualOnDeviceSide()) input->syncToDevice();
+  // prepareSpecialUse makes the input's device side current on this stream.
   NDArray::prepareSpecialUse({output}, {input});
   dim3 launchDims = getLaunchDims("clip");
   clipByValueKernel<T><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(input->specialBuffer(), input->specialShapeInfo(),
                                                                               output->specialBuffer(), output->specialShapeInfo(), leftBound,
                                                                               rightBound);
-  sd::DebugHelper::checkGlobalErrorCode("clipByValue failed");
+  if (!sd::DebugHelper::inGraphCapture(stream)) sd::DebugHelper::checkGlobalErrorCode("clipByValue failed");
 
   NDArray::registerSpecialUse({output}, {input});
 }

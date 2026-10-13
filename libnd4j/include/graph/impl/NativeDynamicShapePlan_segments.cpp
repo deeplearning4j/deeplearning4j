@@ -87,9 +87,6 @@ int GraphSegment::retryInterval() { return sd::Environment::getInstance().dspCap
 #ifdef HAVE_HEXAGON_MLIR
 #include <graph/hexagon/HexagonGraphBackend.h>
 #endif
-#if defined(SD_HIP)
-#include <graph/hip/HipGraphBackend.h>
-#endif
 #endif
 namespace sd {
 namespace graph {
@@ -307,7 +304,7 @@ static void recordOpSanity(const char* backend, int segmentId, int stepIdx,
     return;
   }
   bool metadataOnly = captureActive;
-#if defined(SD_CUDA) || defined(SD_VULKAN) || defined(SD_HIP)
+#if defined(SD_CUDA) || defined(SD_VULKAN)
   // Device-backed diagnostics stay asynchronous. CPU and Android host backends
   // provide the comparable value records used by this mode.
   metadataOnly = true;
@@ -453,7 +450,7 @@ static void recordGdrInputSanity(
       continue;
     }
 
-#if defined(SD_CUDA) || defined(SD_VULKAN) || defined(SD_HIP)
+#if defined(SD_CUDA) || defined(SD_VULKAN)
     diagnostics.recordEvent(
         DSP_DIAG_VERIFY, stepIdx, segmentId, -1, slot.ident.opName.c_str(), 0,
         "GDR_INPUT_SANITY backend=%s exec=%d input=%d source=%s "
@@ -751,6 +748,15 @@ LongType NativeDynamicShapePlan::computeSegmentShapeKey(
       for (int s = seg.def.startSlot; s <= seg.def.endSlot; s++) {
         NativeSlot& slot = slots_[s];
         mixRange(slot.ident.opHash);
+        // Wiring, as in the standard path below: operand order is semantics.
+        mixRange(static_cast<LongType>(slot.wiring.numInputs));
+        for (int i = 0; i < slot.wiring.numInputs; ++i) {
+          mixRange(static_cast<LongType>(slot.wiring.inputSourceIndices[i]));
+        }
+        mixRange(static_cast<LongType>(slot.wiring.numOutputs));
+        for (int i = 0; i < slot.wiring.numOutputs; ++i) {
+          mixRange(static_cast<LongType>(slot.wiring.outputSlotIndices[i]));
+        }
         mixRange(static_cast<LongType>(slot.args.numIArgs));
         for (int a = 0; a < slot.args.numIArgs; a++) {
           mixRange(static_cast<LongType>(slot.args.iArgs[a]));
@@ -837,8 +843,16 @@ LongType NativeDynamicShapePlan::computeSegmentShapeKey(
   for (int s = seg.def.startSlot; s <= seg.def.endSlot; s++) {
     NativeSlot& slot = slots_[s];
     mix(slot.ident.opHash);
+    // Wiring is part of segment identity: sub(t, e) and sub(e, t) over equal
+    // shapes must not share a process-wide kernel whose binding order is baked.
     mix(static_cast<LongType>(slot.wiring.numInputs));
+    for (int i = 0; i < slot.wiring.numInputs; ++i) {
+      mix(static_cast<LongType>(slot.wiring.inputSourceIndices[i]));
+    }
     mix(static_cast<LongType>(slot.wiring.numOutputs));
+    for (int i = 0; i < slot.wiring.numOutputs; ++i) {
+      mix(static_cast<LongType>(slot.wiring.outputSlotIndices[i]));
+    }
     mix(static_cast<LongType>(slot.args.numIArgs));
     // Mix actual iArg values (e.g. reshape target shape, axis indices)
     for (int a = 0; a < slot.args.numIArgs; a++) {
@@ -929,7 +943,7 @@ const std::vector<GraphBackend*>& NativeDynamicShapePlan::getGraphBackendCandida
   }
 
   std::vector<GraphBackend*> catalog;
-#if !defined(SD_VULKAN) && !defined(SD_CUDA) && !defined(SD_HIP)
+#if !defined(SD_VULKAN) && !defined(SD_CUDA)
 #if HAVE_MLX
   catalog.push_back(&MlxGraphBackend::getInstance());
 #endif
@@ -972,9 +986,6 @@ const std::vector<GraphBackend*>& NativeDynamicShapePlan::getGraphBackendCandida
 #endif
 #ifdef HAVE_HEXAGON_MLIR
   catalog.push_back(&HexagonGraphBackend::getInstance());
-#endif
-#if defined(SD_HIP)
-  catalog.push_back(&HipGraphBackend::getInstance());
 #endif
 
   const GraphBackendRequest request = makeGraphBackendRequest();
@@ -1270,6 +1281,100 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
   DSP_REQUIRE_PLAN_PHASE_AT_LEAST(PlanPhase::SLOT_BY_SLOT, "executeSegmentWithSpecificBackend");
 
   const char* backendName = backend->name();
+
+  // ── View wrapper refresh (GRAPH_BACKEND segments) ───────────────────────
+  // View-producer slots (permute, reshape, slice, ...) wrap an external
+  // input's DataBuffer. executeSegmentEmulatedReplay already calls
+  // refreshStaleViewWrappersInSegment() for exactly this reason before every
+  // EMULATED_REPLAY dispatch, but a segment resolved to a compiled
+  // GraphBackend never goes through that function again once compiled — it
+  // comes straight here, straight into backend->executeSegment(), on every
+  // subsequent call. Without this refresh, a view op whose input is a
+  // placeholder/constant external array can leave outputSlots_ aliasing a
+  // prior call's now-stale wrapper, which a backend that re-resolves
+  // outputSlots[outIdx] fresh each call (e.g. OpenVinoGraphBackend) then
+  // reads as a null/freed buffer. Reproduced by
+  // DspSlotLifecycleAuditTest's permuteOverConstant/reshapeOverConstant/
+  // bgeEncoder fixtures ("OpenVINO output has a null host buffer").
+  //
+  // MUST run before computeSegmentShapeKey() below, mirroring
+  // executeSegmentEmulatedReplay's own ordering ("Refresh stale view
+  // wrappers BEFORE any key computation or slot execution"): the shape key
+  // and the compile-vs-reuse decision must see THIS call's real shape, not
+  // a stale wrapper's shape. Refreshing only right before backend dispatch
+  // (after the key/compile decision already ran) let a segment compile
+  // against a stale shape and then receive a different-shaped buffer at
+  // execute time — surfacing as OpenVINO
+  // "Check 'backward_compatible_check || in_out_elements_equal' failed" /
+  // "set_output_tensor failed" shape-mismatch errors instead of a crash.
+  {
+    const int firstOutputSlot = dsp::firstSegmentOutputSlot(
+        slots_, numSlots_, seg.def.startSlot, seg.def.endSlot,
+        totalOutputSlots_);
+    const bool hasPopulatedSlots = (outputSlots_ != nullptr && firstOutputSlot >= 0 &&
+        outputSlots_[firstOutputSlot] != nullptr);
+    if (hasPopulatedSlots) {
+      refreshStaleViewWrappersInSegment(seg, externalArrays, numExt);
+    }
+  }
+
+  // ── Refresh external-input-aliased identity outputs before backend dispatch ──
+  // A segment resolved to a compiled GraphBackend (OpenVINO, OneDNN, a future
+  // CUDA/Vulkan graph backend, ...) never revisits the generic slot-by-slot
+  // interpreter (executeSlot) once it has been compiled — every subsequent
+  // call comes straight here and straight into backend->executeSegment(). A
+  // pure identity/passthrough slot's output, however, can have been published
+  // as a *direct alias of an external-input wrapper* during the one-time
+  // warmup pass that still uses executeSlot (see the "Fast path: identity
+  // ops" block in NativeDynamicShapePlan_slotexec.cpp). For a placeholder
+  // input that external wrapper is an ephemeral, per-call object — fresh on
+  // every execute()/executeDSP invocation — not a stable weight/constant.
+  // classifyAndUpdateOwnership() calls this situation out explicitly
+  // ("transient VIEW_OF_WEIGHT... refreshed each call by slot-exec"): true
+  // for EMULATED_REPLAY segments (which re-run executeSlot every call), but
+  // silently violated here, since a GRAPH_BACKEND segment bypasses executeSlot
+  // entirely after warmup. Left stale, outputSlots_[idx] keeps pointing at
+  // that one-time wrapper; once it is reclaimed/reused (one or two calls
+  // later), the backend — which re-resolves outputSlots[outIdx] fresh on
+  // every call, e.g. OpenVinoGraphBackend::runIsland's zero-copy tensor
+  // binding — dereferences freed memory: "ConstantShapeBuffer::primary():
+  // invalid magic ... use-after-free or corruption", reproduced deterministically
+  // by DspSlotLifecycleAuditTest#testIdentityPlaceholderRemainsCallerOwnedAfterPlanClose
+  // on the first CPU_FROZEN_FAST_PATH / platformTryFrozenFastPath call for an
+  // OpenVINO-compiled identity segment. Re-publish the alias from THIS call's
+  // externalArrays/outputSlots_ unconditionally before every backend dispatch,
+  // via the same writeOutputSlot("identity-alias", ...) path executeSlot uses,
+  // so the backend always sees a live pointer. Scoped to single-input identity
+  // slots only; every other op's output slot is untouched. Also run before
+  // the shape key computation for the same reordering reason as the view-
+  // wrapper refresh above.
+  for (int refreshSlotIdx = seg.def.startSlot; refreshSlotIdx <= seg.def.endSlot; refreshSlotIdx++) {
+    NativeSlot& refreshSlot = slots_[refreshSlotIdx];
+    if (!refreshSlot.isIdentityOp() || refreshSlot.wiring.numInputs != 1 ||
+        refreshSlot.wiring.numOutputs < 1) {
+      continue;
+    }
+    const int refreshSrcIdx = refreshSlot.wiring.inputSourceIndices[0];
+    NDArray* refreshInput = nullptr;
+    if (refreshSrcIdx >= 0) {
+      if (refreshSrcIdx < totalOutputSlots_) refreshInput = outputSlots_[refreshSrcIdx];
+    } else {
+      const int refreshExtIdx = -(refreshSrcIdx + 1);
+      if (refreshExtIdx < numExt) refreshInput = externalArrays[refreshExtIdx];
+    }
+    if (refreshInput == nullptr) continue;
+    for (int oi = 0; oi < refreshSlot.wiring.numOutputs; oi++) {
+      const int refreshOutSi = refreshSlot.wiring.outputSlotIndices[oi];
+      if (refreshOutSi < 0 || refreshOutSi >= totalOutputSlots_) continue;
+      if (outputSlots_[refreshOutSi] == refreshInput) continue;  // already current
+      DSP_DIAG(MEMORY,
+               "executeSegmentWithSpecificBackend: refreshing stale identity-alias "
+               "output slot %d before backend=%s dispatch (seg[%d-%d])",
+               refreshOutSi, backendName, seg.def.startSlot, seg.def.endSlot);
+      writeOutputSlot(refreshOutSi, refreshInput, "identity-alias");
+    }
+  }
+
   const GraphBackendRequest request = makeGraphBackendRequest();
 
   // ── Shape key: detect if segment needs recompilation ──
@@ -1509,16 +1614,20 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
       nativeSeg.def.startSlot = nativeStart;
       nativeSeg.def.endSlot   = nativeEnd;
       bool capturable = true;
-      for (int s = nativeStart; s <= nativeEnd && capturable; s++) {
+      bool functionalReplayable = true;
+      for (int s = nativeStart; s <= nativeEnd; s++) {
         if (!slots_[s].isCapturable()) capturable = false;
+        if (!slots_[s].isFunctionalReplayable()) functionalReplayable = false;
       }
       nativeSeg.def.isCapturable = capturable;
-      nativeSeg.def.isFunctionalReplayEligible = capturable && !hasControlFlow_;
+      // The functional recorder re-executes each slot live, so host-readback
+      // slots keep it; only device capture excludes them.
+      nativeSeg.def.isFunctionalReplayEligible = functionalReplayable && !hasControlFlow_;
       nativeSeg.exec.executionCount = 1;
     }
 
     FunctionalReplayHandle* functionalHandle = nullptr;
-    if (nativeSeg.def.isCapturable && !hasControlFlow_) {
+    if (nativeSeg.def.isFunctionalReplayEligible && !hasControlFlow_) {
       functionalHandle =
           dynamic_cast<FunctionalReplayHandle*>(nativeSeg.exec.replayHandle.get());
       if (functionalHandle == nullptr) {
@@ -1659,6 +1768,18 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
     }
     seg.exec.executionCount++;
     if (seg.exec.outcome == SegmentExecOutcome::GRAPH_REPLAY) {
+      totalGraphReplays_++;
+    } else if (seg.exec.outcome == SegmentExecOutcome::DIRECT_COMPILED &&
+               dsp::segmentHasReadyDirectArtifact(seg)) {
+      // A direct-compiled GraphBackend artifact (OneDnn/OpenVino on CPU, for
+      // example) has no platform replay handle, but every call here already
+      // dispatched through the backend's compiled artifact instead of falling
+      // back to slot-by-slot execution — the same role GRAPH_REPLAY plays for
+      // a replay-handle backend. Count it so totalGraphReplays_ (and
+      // DspPlanAssertions.assertTotalGraphReplaysAtLeast) reflect "skipped
+      // slot-by-slot dispatch" for every GraphBackend artifact kind, matching
+      // the EMULATED_REPLAY path below, which increments this same counter
+      // for its own sealed steady state.
       totalGraphReplays_++;
     }
 
@@ -2587,6 +2708,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     if (DSP_DIAG_ENABLED(EXECUTE) && status == Status::OK && seg.exec.executionCount == 0
         && !streamIsCapturing && dspGetGraphCaptureStream() == nullptr) {
       dspClearLastCudaError();
+      noteHostWait();  // EXECUTE diagnostics, first (warmup) execution only
       dspSyncDefaultStream();
       int launchErr = dspPeekLastCudaError();
       if (launchErr != 0) {
@@ -3644,6 +3766,19 @@ Status NativeDynamicShapePlan::executeSegmentEmulatedReplay(
       // ordinary frozen-phase ownership checks elsewhere.
       ShapeChangeWarmupGuard functionalPublicationGuard(
           *this, seg.def.startSlot, seg.def.endSlot);
+      status = executeSegmentSlotBySlot(
+          seg, externalArrays, numExt, stream);
+    } else if (!seg.def.isFunctionalReplayEligible || hasControlFlow_) {
+      // Data-dependent/control-flow segments execute live. Compiler-mode
+      // placement hands them to this backend when no graph backend admits
+      // them; before that they were SLOT_BY_SLOT, and every live slot-by-slot
+      // lane (terminal_outcome_sbs, sbs_warmup, frozenFastPath_terminal_sbs)
+      // runs under SyncOverride. Keep that contract here: it publishes device
+      // actuality and keeps a slot whose extent follows a value-dependent
+      // producer (Where -> reshape) off a frozen context sealed for an earlier
+      // extent. Without it the frozen fast path and this path disagree on the
+      // same segment.
+      SyncOverride liveSlotBySlotSync(*this, "emulated_live_sbs");
       status = executeSegmentSlotBySlot(
           seg, externalArrays, numExt, stream);
     } else {

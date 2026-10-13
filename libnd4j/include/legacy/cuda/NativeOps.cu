@@ -46,6 +46,7 @@
 
 #include <curand.h>
 #include <helpers/DebugHelper.h>
+#include <memory/cuda/CudaCopyRoute.h>
 #include <memory/cuda/CudaMemoryPool.h>
 #include <memory/MultiBackendWorkspace.h>
 #include <array/DataBuffer.h>  // tl_dspExecutionStream (memsetSync stream-ordering, task #57)
@@ -263,10 +264,18 @@ template <typename T>
 void _printDeviceBuffer(OpaqueDataBuffer *buffer) {
   auto xType = buffer->dataBuffer()->getDataType();
   sd::LongType len = buffer->dataBuffer()->getNumElements();
-  _printBuffers<T><<<256, 512, 1024>>>(buffer->special(),len);
   auto stream = sd::LaunchContext::defaultContext()->getCudaStream();
-  if (stream != nullptr)
-    cudaStreamSynchronize(*stream);
+  if (stream == nullptr) return;
+  // Debug print API: never record the print kernel into a CUDA graph being captured.
+  if (sd::DebugHelper::inGraphCapture(stream)) {
+    sd_printf("printDeviceBuffer: skipped during CUDA graph capture\n", 0);
+    return;
+  }
+  // Launch on the exec stream (not the legacy default stream) so it is ordered after the
+  // buffer's producers, then wait on that stream only so the device printf output is flushed
+  // before the caller's following host prints (class c: host-observable output).
+  _printBuffers<T><<<256, 512, 1024, *stream>>>(buffer->special(),len);
+  sd::DebugHelper::syncForHostRead(stream, "printDeviceBuffer");
   sd::DebugHelper::checkGlobalErrorCode("print device buffer(...) failed");
 
 
@@ -439,12 +448,16 @@ void initializeFunctions(sd::Pointer *functions) { sd::BlasHelper::getInstance()
  * @param flags optional parameter
  */
 sd::Pointer mallocHost(sd::LongType memorySize, int flags) {
-  sd::Pointer pointer;
+  sd::Pointer pointer = nullptr;
   // cudaHostAllocMapped |cudaHostAllocPortable
   auto res = cudaHostAlloc(reinterpret_cast<void **>(&pointer), memorySize + 8, cudaHostAllocDefault);
   if (res != 0) {
+    // Callers treat null as the failure signal; cudaHostAlloc does not promise to clear its out-parameter.
+    cudaGetLastError();  // the failure is reported through errorReference, not the runtime's last error
     sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(res);
-    sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("cudaHostAlloc failed");
+    sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(
+        "cudaHostAlloc failed for " + std::to_string(memorySize + 8) + " bytes: " + cudaGetErrorString(res));
+    return nullptr;
   } else if (DSP_DIAG_ENABLED(MEMORY) && memorySize >= kLargeHostAllocationDiagThreshold) {
     {
       std::lock_guard<std::mutex> lock(largeHostAllocationsMutex);
@@ -508,14 +521,19 @@ int freeHost(sd::Pointer pointer) {
     }
   }
 
-  auto res = cudaFreeHost(reinterpret_cast<void *>(pointer));
+  // cudaFreeHost is synchronous and stream-oblivious: the pinned block may still be an async copy
+  // source/destination on some stream. The pool defers the cudaFreeHost behind events on every
+  // in-use device's legacy stream and reaps it once they completed — the host never waits for the
+  // device here, and the memory is not unmapped under in-flight work.
+  auto res = sd::memory::CudaMemoryPool::getInstance().deferPinnedHostFree(reinterpret_cast<void *>(pointer));
   if (largeAllocationBytes > 0) {
-    DSP_DIAG(MEMORY, "CUDA_HOST_FREE: ptr=%p requestedBytes=%lld result=%d",
+    DSP_DIAG(MEMORY, "CUDA_HOST_FREE: ptr=%p requestedBytes=%lld result=%d (event-deferred)",
              pointer, static_cast<long long>(largeAllocationBytes), static_cast<int>(res));
   }
-  if (res != 0) {
+  if (res != cudaSuccess) {
     sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(res);
-    sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("cudaFreeHost failed");
+    sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(
+        std::string("cudaFreeHost failed: ") + cudaGetErrorString(res));
     return 0L;
   }
 
@@ -864,6 +882,69 @@ sd::LongType getDeviceTotalMemory(int device) {
   return (sd::LongType)memTotal;
 }
 
+namespace {
+// Raw copies route by physical placement like DataBuffer copies (memory::routeCudaCopy): issue on
+// the side that is device memory, through the peer API when both sides are device memory on two
+// devices. kind only says which sides may be device memory; a host or host-resident side (managed
+// or pinned failover storage) is addressable from any context.
+struct RawCopy {
+  sd::memory::CudaCopyRoute route;
+  int srcDevice;
+};
+
+RawCopy routeRawCopy(void *dst, const void *src, cudaMemcpyKind kind, int currentDevice) {
+  cudaPointerAttributes dstAttrs{}, srcAttrs{};
+  if ((kind == cudaMemcpyHostToDevice || kind == cudaMemcpyDeviceToDevice) &&
+      cudaPointerGetAttributes(&dstAttrs, dst) != cudaSuccess) {
+    cudaGetLastError();  // clear the query error; an unknown pointer is not device memory
+    dstAttrs = cudaPointerAttributes{};
+  }
+  if ((kind == cudaMemcpyDeviceToHost || kind == cudaMemcpyDeviceToDevice) &&
+      cudaPointerGetAttributes(&srcAttrs, src) != cudaSuccess) {
+    cudaGetLastError();
+    srcAttrs = cudaPointerAttributes{};
+  }
+  return {sd::memory::routeCudaCopy(dstAttrs, &srcAttrs, currentDevice), srcAttrs.device};
+}
+
+cudaError_t issueRawCopy(void *dst, const void *src, size_t bytes, cudaMemcpyKind kind, const RawCopy &copy,
+                         cudaStream_t stream) {
+  if (copy.route.peer)
+    return sd::memory::CudaMemoryPool::memcpyPeerAsync(dst, copy.route.device, src, copy.srcDevice, bytes, stream);
+  return sd::memory::CudaMemoryPool::memcpyAsync(dst, src, bytes, kind, stream);
+}
+
+// Cross-device handoff WITHOUT host waits. `issue(stream)` runs on `routeDevice`'s per-thread
+// stream, ordered on the GPU after everything already queued on `callerStream` (a stream of
+// `callerDevice`; cudaStreamPerThread there means the caller device's per-thread stream), and
+// `callerStream` is made to wait for it, so the caller's later work and its own stream-scoped
+// readback barrier (streamSynchronize / syncToPrimary) cover the routed operation. Events are
+// created on the device of the stream they are recorded on; cudaStreamWaitEvent is legal across
+// devices. `callerStream` must not be capturing (callers reject that case first: an event
+// recorded outside a capture cannot be waited on inside it). Returns with `callerDevice` current.
+template <typename Issue>
+cudaError_t issueOnDeviceOrdered(int callerDevice, cudaStream_t callerStream, int routeDevice, Issue &&issue) {
+  cudaEvent_t callerReady = nullptr;
+  cudaEvent_t routeDone = nullptr;
+  cudaError_t err = cudaEventCreateWithFlags(&callerReady, cudaEventDisableTiming);  // on callerDevice
+  if (err == cudaSuccess) err = cudaEventRecord(callerReady, callerStream);
+  if (err == cudaSuccess) err = cudaSetDevice(routeDevice);
+  if (err == cudaSuccess) err = cudaStreamWaitEvent(cudaStreamPerThread, callerReady, 0);
+  if (err == cudaSuccess) err = issue(cudaStreamPerThread);
+  if (err == cudaSuccess) err = cudaEventCreateWithFlags(&routeDone, cudaEventDisableTiming);  // on routeDevice
+  if (err == cudaSuccess) err = cudaEventRecord(routeDone, cudaStreamPerThread);
+  if (callerDevice >= 0) {
+    const cudaError_t restored = cudaSetDevice(callerDevice);
+    if (err == cudaSuccess) err = restored;
+  }
+  if (err == cudaSuccess) err = cudaStreamWaitEvent(callerStream, routeDone, 0);
+  // Destroying a recorded event is safe: its resources are released once the GPU completes it.
+  if (callerReady != nullptr) cudaEventDestroy(callerReady);
+  if (routeDone != nullptr) cudaEventDestroy(routeDone);
+  return err;
+}
+}  // namespace
+
 int memcpySync(sd::Pointer dst, sd::Pointer src, sd::LongType size, int flags, sd::Pointer reserved) {
   cudaMemcpyKind kind;
 
@@ -887,57 +968,31 @@ int memcpySync(sd::Pointer dst, sd::Pointer src, sd::LongType size, int flags, s
     }
   }
 
-  // For cross-device safety: detect the device of the device pointer and switch to it.
-  // cudaMemcpy(H2D) fails on non-P2P GPUs if current device != destination pointer's device.
-  int savedDevice = -1;
-  bool switchedDevice = false;
-
-  if (kind == cudaMemcpyHostToDevice || kind == cudaMemcpyDeviceToDevice) {
-    // Destination is a device pointer — ensure we're on the correct device
-    cudaPointerAttributes ptrAttrs;
-    auto attrRes = cudaPointerGetAttributes(&ptrAttrs, reinterpret_cast<void *>(dst));
-    if (attrRes == cudaSuccess && ptrAttrs.type == cudaMemoryTypeDevice) {
-      int currentDevice = -1;
-      cudaGetDevice(&currentDevice);
-      if (currentDevice != ptrAttrs.device) {
-        savedDevice = currentDevice;
-        cudaSetDevice(ptrAttrs.device);
-        switchedDevice = true;
-      }
-    } else {
-      cudaGetLastError(); // clear any error from the query
-    }
-  } else if (kind == cudaMemcpyDeviceToHost) {
-    // Source is a device pointer — ensure we're on the correct device
-    cudaPointerAttributes ptrAttrs;
-    auto attrRes = cudaPointerGetAttributes(&ptrAttrs, const_cast<const void *>(reinterpret_cast<void *>(src)));
-    if (attrRes == cudaSuccess && ptrAttrs.type == cudaMemoryTypeDevice) {
-      int currentDevice = -1;
-      cudaGetDevice(&currentDevice);
-      if (currentDevice != ptrAttrs.device) {
-        savedDevice = currentDevice;
-        cudaSetDevice(ptrAttrs.device);
-        switchedDevice = true;
-      }
-    } else {
-      cudaGetLastError(); // clear any error from the query
-    }
-  }
+  // Issue on the device both sides are addressable from (routeRawCopy), then restore the caller's device.
+  int currentDevice = -1;
+  cudaGetDevice(&currentDevice);
+  const RawCopy copy = routeRawCopy(dst, src, kind, currentDevice);
+  const bool switchedDevice = copy.route.device >= 0 && copy.route.device != currentDevice;
+  if (switchedDevice) cudaSetDevice(copy.route.device);
 
   // Use cudaMemcpyAsync on cudaStreamPerThread instead of synchronous cudaMemcpy
   // on the legacy stream (stream 0). Synchronous cudaMemcpy on stream 0 causes
   // error 906 when another thread on the same device is mid-CUDA-graph-capture,
   // because stream 0 implicitly depends on the capturing stream.
-  auto dZ = sd::memory::CudaMemoryPool::memcpyAsync(reinterpret_cast<void *>(dst), const_cast<const void *>(reinterpret_cast<void *>(src)),
-                            static_cast<size_t>(size), kind, cudaStreamPerThread);
-  if (dZ == 0) {
-    cudaStreamSynchronize(cudaStreamPerThread);
-  }
+  //
+  // memcpySync is the caller-requested SYNCHRONOUS copy entry point (Java reads/reuses dst/src on
+  // return): the wait below is the genuine completion barrier (class c), scoped to the one stream
+  // the copy was issued on. It is not DebugHelper::syncForHostRead on purpose: that helper skips
+  // the wait whenever this THREAD is inside a capture region, which would return before the copy
+  // landed. Instead capture is handled explicitly — if the per-thread stream itself is capturing,
+  // the copy would only be recorded (never executed now), so the call is rejected; otherwise the
+  // per-thread stream is not part of any capture and waiting on it is legal.
+  cudaStream_t perThread = cudaStreamPerThread;
+  cudaError_t dZ = sd::DebugHelper::streamIsCapturing(&perThread) ? cudaErrorStreamCaptureUnsupported : cudaSuccess;
+  if (dZ == cudaSuccess) dZ = issueRawCopy(dst, src, static_cast<size_t>(size), kind, copy, perThread);
+  if (dZ == cudaSuccess) dZ = cudaStreamSynchronize(perThread);
 
-  // Restore original device if we switched
-  if (switchedDevice) {
-    cudaSetDevice(savedDevice);
-  }
+  if (switchedDevice && currentDevice >= 0) cudaSetDevice(currentDevice);
 
   if (dZ != 0) {
     printf("Failed on [%p] -> [%p], size: [%lld], direction: [%i], dZ: [%i]\n", src, dst,
@@ -977,44 +1032,44 @@ int memcpyAsync(sd::Pointer dst, sd::Pointer src, sd::LongType size, int flags, 
     }
   }
 
-  // Cross-device safety: detect the device of the device pointer.
-  // If it's on a different device than current, the caller's stream is invalid for the target device.
-  // Fall back to synchronous cudaMemcpy on the correct device instead.
-  int targetDevice = -1;
+  // Issue on the device both sides are addressable from (routeRawCopy). The caller's stream belongs to
+  // the current device, so a copy routed elsewhere runs on the route device's per-thread stream (avoids
+  // error 906), event-ordered after the caller's queued work and before the caller's later work. A null
+  // stream argument is the per-thread stream, as in memcpySync.
   int currentDevice = -1;
   cudaGetDevice(&currentDevice);
-
-  if (kind == cudaMemcpyHostToDevice || kind == cudaMemcpyDeviceToDevice) {
-    cudaPointerAttributes ptrAttrs;
-    auto attrRes = cudaPointerGetAttributes(&ptrAttrs, reinterpret_cast<void *>(dst));
-    if (attrRes == cudaSuccess && ptrAttrs.type == cudaMemoryTypeDevice) {
-      targetDevice = ptrAttrs.device;
-    } else {
-      cudaGetLastError();
-    }
-  } else if (kind == cudaMemcpyDeviceToHost) {
-    cudaPointerAttributes ptrAttrs;
-    auto attrRes = cudaPointerGetAttributes(&ptrAttrs, const_cast<const void *>(reinterpret_cast<void *>(src)));
-    if (attrRes == cudaSuccess && ptrAttrs.type == cudaMemoryTypeDevice) {
-      targetDevice = ptrAttrs.device;
-    } else {
-      cudaGetLastError();
-    }
-  }
+  const RawCopy copy = routeRawCopy(dst, src, kind, currentDevice);
+  const bool routedAway = copy.route.device >= 0 && copy.route.device != currentDevice;
 
   cudaError_t dZ;
-  if (targetDevice >= 0 && targetDevice != currentDevice) {
-    // Cross-device: caller's stream belongs to wrong device.
-    // Switch to correct device and use cudaStreamPerThread (avoids error 906).
-    cudaSetDevice(targetDevice);
-    dZ = sd::memory::CudaMemoryPool::memcpyAsync(reinterpret_cast<void *>(dst), const_cast<const void *>(reinterpret_cast<void *>(src)),
-                         static_cast<size_t>(size), kind, cudaStreamPerThread);
-    if (dZ == 0) cudaStreamSynchronize(cudaStreamPerThread);
-    cudaSetDevice(currentDevice);
+  const char *failure = "cudaMemcpyAsync failed";
+  if (sd::DebugHelper::streamIsCapturing(pStream)) {
+    // A capturing stream records the copy for every replay, so it is neither synchronized nor bypassed
+    // by an eager copy: the route device issues it onto the capture stream. The peer API invalidates a
+    // capture, a raw copy owns no staging that outlives the graph, and a per-thread handle names another
+    // stream once the device switches, so those copies are refused before anything is recorded.
+    const bool pseudoStream = *pStream == nullptr || *pStream == cudaStreamPerThread || *pStream == cudaStreamLegacy;
+    if (copy.route.peer || (routedAway && pseudoStream)) {
+      dZ = cudaErrorStreamCaptureUnsupported;
+      failure = "memcpyAsync: a copy between device memory on two devices, or routed off a per-thread stream, "
+                "cannot be recorded under stream capture";
+    } else {
+      dZ = routedAway ? cudaSetDevice(copy.route.device) : cudaSuccess;
+      if (dZ == cudaSuccess) dZ = issueRawCopy(dst, src, static_cast<size_t>(size), kind, copy, *pStream);
+      if (routedAway && currentDevice >= 0) cudaSetDevice(currentDevice);
+    }
+  } else if (routedAway) {
+    // Stream-ordered on the GPU, no host waits: the routed copy waits for the caller stream's queued
+    // work through an event, and the caller stream waits for the copy through another, so this stays
+    // an asynchronous copy on the caller's stream (its streamSynchronize covers it).
+    const cudaStream_t callerStream = pStream != nullptr ? *pStream : cudaStreamPerThread;
+    dZ = issueOnDeviceOrdered(currentDevice, callerStream, copy.route.device, [&](cudaStream_t routeStream) {
+      return issueRawCopy(dst, src, static_cast<size_t>(size), kind, copy, routeStream);
+    });
   } else {
     // Same device: use async copy with caller's stream
-    dZ = sd::memory::CudaMemoryPool::memcpyAsync(reinterpret_cast<void *>(dst), const_cast<const void *>(reinterpret_cast<void *>(src)),
-                         static_cast<size_t>(size), kind, *pStream);
+    dZ = issueRawCopy(dst, src, static_cast<size_t>(size), kind, copy,
+                      pStream != nullptr ? *pStream : cudaStreamPerThread);
   }
 
   if (dZ != 0) {
@@ -1024,7 +1079,7 @@ int memcpyAsync(sd::Pointer dst, sd::Pointer src, sd::LongType size, int flags, 
     fflush(stdout);
     fflush(stderr);
     sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(dZ);
-    sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("cudaMemcpyAsync failed");
+    sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(failure);
     return 0;
   }
 
@@ -1032,22 +1087,30 @@ int memcpyAsync(sd::Pointer dst, sd::Pointer src, sd::LongType size, int flags, 
 }
 
 int memsetSync(sd::Pointer dst, int value, sd::LongType size, int flags, sd::Pointer reserved) {
-  // Cross-device safety: switch to the device that owns the pointer
-  int savedDevice = -1;
-  bool switchedDevice = false;
+  // Resolve the caller-side exec stream on the CALLER's device, before any device switch
+  // (defaultContext() is per current device).
+  // Global-scope JNI function — qualify the thread-state explicitly (the
+  // tl_dspExecutionStream macro expands unqualified inside namespace sd).
+  cudaStream_t execStream = cudaStreamPerThread;
+  if (sd::dataBufferThreadState().dspExecutionStream != nullptr) {
+    execStream = reinterpret_cast<cudaStream_t>(sd::dataBufferThreadState().dspExecutionStream);
+  } else {
+    auto* ctxStream = sd::LaunchContext::defaultContext()->getCudaStream();
+    if (ctxStream != nullptr) execStream = *ctxStream;
+  }
+
+  // Cross-device safety: the memset runs on the device that owns the pointer
+  int currentDevice = -1;
+  cudaGetDevice(&currentDevice);
+  int ownerDevice = -1;
   cudaPointerAttributes ptrAttrs;
   auto attrRes = cudaPointerGetAttributes(&ptrAttrs, reinterpret_cast<void *>(dst));
   if (attrRes == cudaSuccess && ptrAttrs.type == cudaMemoryTypeDevice) {
-    int currentDevice = -1;
-    cudaGetDevice(&currentDevice);
-    if (currentDevice != ptrAttrs.device) {
-      savedDevice = currentDevice;
-      cudaSetDevice(ptrAttrs.device);
-      switchedDevice = true;
-    }
+    ownerDevice = ptrAttrs.device;
   } else {
     cudaGetLastError();
   }
+  const bool switchedDevice = ownerDevice >= 0 && ownerDevice != currentDevice;
 
   // Use cudaMemsetAsync instead of synchronous cudaMemset — synchronous cudaMemset
   // on the legacy stream causes error 906 when another thread is mid-CUDA-graph-capture.
@@ -1062,36 +1125,38 @@ int memsetSync(sd::Pointer dst, int value, sd::LongType size, int flags, sd::Poi
   // their stream: error 700 "illegal memory access" or silent clobber of the
   // previous owner's in-flight reader (bge [32x512] warmup OOM cascade, task #57;
   // compute-sanitizer --track-stream-ordered-races flags exactly this pair).
-  // Same-stream memset inherits the alloc's ordering end-to-end. Keep
-  // cudaStreamPerThread only when we switched devices (this thread's streams
-  // belong to the original device) — that path is a fresh cross-device failover
-  // allocation made by this thread, not a pool-reuse candidate.
-  cudaStream_t memsetStream = cudaStreamPerThread;
+  // Same-stream memset inherits the alloc's ordering end-to-end.
+  //
+  // The switched path runs on the owning device's per-thread stream. Only
+  // cudaMemoryTypeDevice pointers get there (managed failover memory reports
+  // cudaMemoryTypeManaged and is never switched), so this IS pool memory that may be
+  // a reused block. CudaMemoryPool::memsetAsync makes whichever stream is used wait
+  // until the allocation is ready on the stream that allocated it, which also orders
+  // a memset issued from another thread or with another device current.
+  //
+  // No host sync on either path (WS-N): device consumers are stream-ordered after the
+  // memset, and host reads go through syncToPrimary's own machinery. The switched path
+  // is bridged to the exec stream on the GPU (event wait both ways, issueOnDeviceOrdered)
+  // so downstream exec-stream work is ordered against it as well. An exec stream that is
+  // capturing cannot wait on an event recorded outside the capture, and an eager memset on
+  // another device would never be replayed, so that case is rejected explicitly.
+  cudaError_t dZ;
   if (!switchedDevice) {
-    // Global-scope JNI function — qualify the thread-state explicitly (the
-    // tl_dspExecutionStream macro expands unqualified inside namespace sd).
-    if (sd::dataBufferThreadState().dspExecutionStream != nullptr) {
-      memsetStream = reinterpret_cast<cudaStream_t>(sd::dataBufferThreadState().dspExecutionStream);
-    } else {
-      auto* ctxStream = sd::LaunchContext::defaultContext()->getCudaStream();
-      if (ctxStream != nullptr) memsetStream = *ctxStream;
-    }
-  }
-  auto dZ = cudaMemsetAsync(reinterpret_cast<void *>(dst), value, static_cast<size_t>(size), memsetStream);
-  // No trailing host sync on the resolved exec stream (WS-N: syncs are being
-  // removed, not added): device consumers are stream-ordered after the memset,
-  // and host reads go through syncToPrimary's own machinery. Keep the legacy
-  // sync ONLY for the per-thread-stream fallback (device-switched case), where
-  // nothing downstream is ordered against the memset.
-  if (dZ == 0 && memsetStream == cudaStreamPerThread) cudaStreamSynchronize(cudaStreamPerThread);
-
-  if (switchedDevice) {
-    cudaSetDevice(savedDevice);
+    dZ = sd::memory::CudaMemoryPool::memsetAsync(reinterpret_cast<void *>(dst), value,
+                                                 static_cast<size_t>(size), execStream);
+  } else if (sd::DebugHelper::streamIsCapturing(&execStream)) {
+    dZ = cudaErrorStreamCaptureUnsupported;
+  } else {
+    dZ = issueOnDeviceOrdered(currentDevice, execStream, ownerDevice, [&](cudaStream_t routeStream) {
+      return sd::memory::CudaMemoryPool::memsetAsync(reinterpret_cast<void *>(dst), value,
+                                                     static_cast<size_t>(size), routeStream);
+    });
   }
 
-  if (dZ != 0) {
+  if (dZ != cudaSuccess) {
     sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(dZ);
     sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("cudaMemset failed");
+    return 0;
   }
 
   return 1;
@@ -1114,18 +1179,30 @@ int memsetAsync(sd::Pointer dst, int value, sd::LongType size, int flags, sd::Po
 
   cudaError_t dZ;
   if (targetDevice >= 0 && targetDevice != currentDevice) {
-    // Cross-device: use cudaStreamPerThread instead of synchronous cudaMemset (avoids error 906).
-    cudaSetDevice(targetDevice);
-    dZ = cudaMemsetAsync(reinterpret_cast<void *>(dst), value, static_cast<size_t>(size), cudaStreamPerThread);
-    if (dZ == 0) cudaStreamSynchronize(cudaStreamPerThread);
-    cudaSetDevice(currentDevice);
+    // Cross-device: the owning device's per-thread stream (avoids error 906), bridged to the caller's
+    // stream on the GPU in both directions (issueOnDeviceOrdered) instead of a host wait, so the memset
+    // stays asynchronous and ordered on the caller's stream. A capturing caller stream cannot wait on an
+    // event recorded outside its capture, and the eager memset would never replay: rejected explicitly.
+    const cudaStream_t callerStream = pStream != nullptr ? *pStream : cudaStreamPerThread;
+    if (sd::DebugHelper::streamIsCapturing(pStream)) {
+      dZ = cudaErrorStreamCaptureUnsupported;
+    } else {
+      dZ = issueOnDeviceOrdered(currentDevice, callerStream, targetDevice, [&](cudaStream_t routeStream) {
+        return sd::memory::CudaMemoryPool::memsetAsync(reinterpret_cast<void *>(dst), value,
+                                                       static_cast<size_t>(size), routeStream);
+      });
+    }
   } else {
-    dZ = cudaMemsetAsync(reinterpret_cast<void *>(dst), value, static_cast<size_t>(size), *pStream);
+    // A stream of another device fails with cudaErrorInvalidValue and leaves the memory unchanged.
+    // A null stream argument is the per-thread stream, as in memcpyAsync.
+    dZ = sd::memory::CudaMemoryPool::memsetAsync(reinterpret_cast<void *>(dst), value, static_cast<size_t>(size),
+                                                 pStream != nullptr ? *pStream : cudaStreamPerThread);
   }
 
-  if (dZ != 0) {
+  if (dZ != cudaSuccess) {
     sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(dZ);
     sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage("cudaMemsetAsync failed");
+    return 0;
   }
 
   return 1;
@@ -1142,8 +1219,14 @@ int destroyEvent(sd::Pointer event) {
   return 1;
 }
 
+// Public, caller-requested barrier (Java calls it ON PURPOSE before reading results produced on
+// `stream`): kept, scoped to exactly that stream. Capture: waiting on a stream that is itself
+// capturing is illegal (it would invalidate the capture) and there is nothing executed to wait
+// for, so that case is a no-op. The stream's own capture status is the authority here — the
+// thread-level capture flags must not suppress a requested wait on a different, non-capturing stream.
 int streamSynchronize(sd::Pointer stream) {
   auto pStream = reinterpret_cast<cudaStream_t *>(stream);
+  if (pStream == nullptr || sd::DebugHelper::streamIsCapturing(pStream)) return 1L;
 
   auto dZ = cudaStreamSynchronize(*pStream);
   if (dZ != 0) {
@@ -1154,6 +1237,8 @@ int streamSynchronize(sd::Pointer stream) {
   return 1L;
 }
 
+// Public, caller-requested barrier on one event the caller recorded (registerEvent): event-scoped,
+// never device-wide; kept.
 int eventSynchronize(sd::Pointer event) {
   auto pEvent = reinterpret_cast<cudaEvent_t *>(&event);
 
@@ -1605,6 +1690,13 @@ OpaqueMultiBackendWorkspace createNativeMultiBackendWorkspace(
     return createMultiBackendWorkspace(initialSize, primaryDeviceType, primaryDeviceIndex);
 }
 
+OpaqueMultiBackendWorkspace createNativeMultiBackendWorkspaceWithConfig(
+    sd::LongType initialSize, sd::LongType maxSize, bool crossDeviceMirroring,
+    bool asyncTransfers, int primaryDeviceType, int primaryDeviceIndex, const char* id) {
+    return createMultiBackendWorkspaceWithConfig(initialSize, maxSize, crossDeviceMirroring,
+        asyncTransfers, primaryDeviceType, primaryDeviceIndex, id);
+}
+
 void destroyNativeMultiBackendWorkspace(OpaqueMultiBackendWorkspace handle) {
     destroyMultiBackendWorkspace(handle);
 }
@@ -1631,8 +1723,81 @@ int nativeMbwGetCoherenceState(OpaqueMultiBackendWorkspace handle,
     return mbwGetCoherenceState(handle, deviceType, deviceIndex);
 }
 
+void nativeMbwSetCoherenceState(OpaqueMultiBackendWorkspace handle,
+    int deviceType, int deviceIndex, int state) {
+    mbwSetCoherenceState(handle, deviceType, deviceIndex, state);
+}
+
+void nativeMbwSetCrossDeviceMirroring(OpaqueMultiBackendWorkspace handle, bool enabled) {
+    mbwSetCrossDeviceMirroring(handle, enabled);
+}
+
 sd::LongType nativeMbwGetTotalAllocatedSize(OpaqueMultiBackendWorkspace handle) {
     return mbwGetTotalAllocatedSize(handle);
+}
+
+void* nativeMbwAllocateBytesOnDevice(OpaqueMultiBackendWorkspace handle,
+    sd::LongType numBytes, int deviceType, int deviceIndex) {
+    return mbwAllocateBytesOnDevice(handle, numBytes, deviceType, deviceIndex);
+}
+
+void nativeMbwSyncDevice(OpaqueMultiBackendWorkspace handle, int deviceType, int deviceIndex) {
+    mbwSyncDevice(handle, deviceType, deviceIndex);
+}
+
+void nativeMbwSyncAllDevices(OpaqueMultiBackendWorkspace handle) {
+    mbwSyncAllDevices(handle);
+}
+
+sd::LongType nativeMbwGetAllocatedSizeOnDevice(OpaqueMultiBackendWorkspace handle,
+    int deviceType, int deviceIndex) {
+    return mbwGetAllocatedSizeOnDevice(handle, deviceType, deviceIndex);
+}
+
+sd::LongType nativeMbwGetCurrentOffset(OpaqueMultiBackendWorkspace handle) {
+    return mbwGetCurrentOffset(handle);
+}
+
+sd::LongType nativeMbwGetCurrentOffsetOnDevice(OpaqueMultiBackendWorkspace handle,
+    int deviceType, int deviceIndex) {
+    return mbwGetCurrentOffsetOnDevice(handle, deviceType, deviceIndex);
+}
+
+void nativeMbwReleaseOnDevice(OpaqueMultiBackendWorkspace handle, int deviceType, int deviceIndex) {
+    mbwReleaseOnDevice(handle, deviceType, deviceIndex);
+}
+
+int nativeMbwGetActiveDeviceCount(OpaqueMultiBackendWorkspace handle) {
+    return mbwGetActiveDeviceCount(handle);
+}
+
+bool nativeMbwHasDeviceAllocation(OpaqueMultiBackendWorkspace handle, int deviceType, int deviceIndex) {
+    return mbwHasDeviceAllocation(handle, deviceType, deviceIndex);
+}
+
+void nativeMbwEnsureValidOn(OpaqueMultiBackendWorkspace handle, int deviceType, int deviceIndex) {
+    mbwEnsureValidOn(handle, deviceType, deviceIndex);
+}
+
+void nativeMbwEnsureWorkspaceOnDevice(OpaqueMultiBackendWorkspace handle, int deviceType, int deviceIndex,
+                                      sd::LongType minSize) {
+    mbwEnsureWorkspaceOnDevice(handle, deviceType, deviceIndex, minSize);
+}
+
+void nativeMbwMarkModified(OpaqueMultiBackendWorkspace handle, int deviceType, int deviceIndex) {
+    mbwMarkModified(handle, deviceType, deviceIndex);
+}
+
+void nativeMbwInvalidateDevice(OpaqueMultiBackendWorkspace handle, int deviceType, int deviceIndex) {
+    mbwInvalidateDevice(handle, deviceType, deviceIndex);
+}
+
+void nativeMbwInvalidateAllExcept(OpaqueMultiBackendWorkspace handle, int deviceType, int deviceIndex) {
+    mbwInvalidateAllExcept(handle, deviceType, deviceIndex);
+}
+
+void nativeMbwSetFailNextTransfer(OpaqueMultiBackendWorkspace handle, bool fail) {
+    mbwSetFailNextTransfer(handle, fail);
 }
 
 // Constant Cache Statistics API (CUDA)

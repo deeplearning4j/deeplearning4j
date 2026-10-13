@@ -29,6 +29,52 @@
 
 namespace sd {
 namespace ops {
+
+// Per-element mask over equal-shape condition/x/z. A scalar y replaces every
+// masked element; an array y is consumed in logical order, one element per
+// masked position. Every operand is addressed through its own shape and
+// strides, and T is the operands' real storage type. Returns false when y has
+// fewer elements than there are masked positions.
+template <typename T>
+static bool whereNpSameShape(NDArray* cond, NDArray* x, NDArray* y, NDArray* z) {
+  const bool* c = cond->bufferAsT<bool>();
+  const T* xb = x->bufferAsT<T>();
+  const T* yb = y->bufferAsT<T>();
+  T* zb = z->bufferAsT<T>();
+  const bool scalarY = y->isScalar();
+  const auto yLength = y->lengthOf();
+  const auto rank = z->rankOf();
+  const auto shape = z->shapeOf();
+  const auto yRank = y->rankOf();
+  const auto yShape = y->shapeOf();
+  const auto yStrides = y->stridesOf();
+  LongType numMatches = 0;
+  for (LongType i = 0; i < z->lengthOf(); ++i) {
+    LongType coords[SD_MAX_RANK] = {};
+    LongType cOffset = 0, xOffset = 0, zOffset = 0;
+    INDEX2COORDS(i, rank, shape, coords);
+    COORDS2INDEX(rank, cond->stridesOf(), coords, cOffset);
+    COORDS2INDEX(rank, x->stridesOf(), coords, xOffset);
+    COORDS2INDEX(rank, z->stridesOf(), coords, zOffset);
+    if (!c[cOffset]) {
+      zb[zOffset] = xb[xOffset];
+      continue;
+    }
+    if (scalarY) {
+      zb[zOffset] = yb[0];
+      continue;
+    }
+    if (numMatches >= yLength) return false;
+    LongType yCoords[SD_MAX_RANK] = {};
+    LongType yOffset = 0;
+    INDEX2COORDS(numMatches, yRank, yShape, yCoords);
+    COORDS2INDEX(yRank, yStrides, yCoords, yOffset);
+    zb[zOffset] = yb[yOffset];
+    ++numMatches;
+  }
+  return true;
+}
+
 CUSTOM_OP_IMPL(where_np, -1, 1, false, 0, 0) {
   auto condition = INPUT_VARIABLE(0);
 
@@ -37,87 +83,24 @@ CUSTOM_OP_IMPL(where_np, -1, 1, false, 0, 0) {
     auto y = INPUT_VARIABLE(2);
 
     auto z = OUTPUT_VARIABLE(0);
-    int numMatches = 0;
     // if cond matches x/y shape - we have per-element mask
     if (condition->isSameShape(x)) {
+      REQUIRE_TRUE(x->isSameShape(z), 0, "Where: per-element mask needs an output of the condition's shape");
+      REQUIRE_TRUE(x->dataType() == y->dataType() && z->dataType() == x->dataType(), 0,
+                   "Where: x, y and output must share one data type, but got %s, %s and %s",
+                   DataTypeUtils::asString(x->dataType()).c_str(), DataTypeUtils::asString(y->dataType()).c_str(),
+                   DataTypeUtils::asString(z->dataType()).c_str());
+
       // Sync all inputs to host for direct buffer access, avoiding O(n^2) sync from per-element p()/e()
       condition->syncToHost();
       x->syncToHost();
       y->syncToHost();
 
-      auto condBuf = condition->bufferAsT<bool>();
-      auto len = condition->lengthOf();
-
-      if (y->isScalar()) {
-        if (y->isR()) {
-#ifdef HAS_DOUBLE
-          auto xBuf = x->bufferAsT<double>();
-          auto zBuf = z->bufferAsT<double>();
-          auto yVal = y->bufferAsT<double>()[0];
-          for (int e = 0; e < len; e++) {
-            zBuf[e] = condBuf[e] ? yVal : xBuf[e];
-          }
-#elif defined(HAS_FLOAT32)
-          auto xBuf = x->bufferAsT<float>();
-          auto zBuf = z->bufferAsT<float>();
-          auto yVal = y->bufferAsT<float>()[0];
-          for (int e = 0; e < len; e++) {
-            zBuf[e] = condBuf[e] ? yVal : xBuf[e];
-          }
-#else
-#error "No floating-point type available for where_np operation"
-#endif
-        } else {
-          auto xBuf = x->bufferAsT<LongType>();
-          auto zBuf = z->bufferAsT<LongType>();
-          auto yVal = y->bufferAsT<LongType>()[0];
-          for (int e = 0; e < len; e++) {
-            zBuf[e] = condBuf[e] ? yVal : xBuf[e];
-          }
-        }
-      } else {
-        if (y->isR()) {
-#ifdef HAS_DOUBLE
-          auto xBuf = x->bufferAsT<double>();
-          auto yBuf = y->bufferAsT<double>();
-          auto zBuf = z->bufferAsT<double>();
-          for (int e = 0; e < len; e++) {
-            if (condBuf[e]) {
-              zBuf[e] = yBuf[numMatches];
-              numMatches++;
-            } else {
-              zBuf[e] = xBuf[e];
-            }
-          }
-#elif defined(HAS_FLOAT32)
-          auto xBuf = x->bufferAsT<float>();
-          auto yBuf = y->bufferAsT<float>();
-          auto zBuf = z->bufferAsT<float>();
-          for (int e = 0; e < len; e++) {
-            if (condBuf[e]) {
-              zBuf[e] = yBuf[numMatches];
-              numMatches++;
-            } else {
-              zBuf[e] = xBuf[e];
-            }
-          }
-#else
-#error "No floating-point type available for where_np operation"
-#endif
-        } else {
-          auto xBuf = x->bufferAsT<LongType>();
-          auto yBuf = y->bufferAsT<LongType>();
-          auto zBuf = z->bufferAsT<LongType>();
-          for (int e = 0; e < len; e++) {
-            if (condBuf[e]) {
-              zBuf[e] = yBuf[numMatches];
-              numMatches++;
-            } else {
-              zBuf[e] = xBuf[e];
-            }
-          }
-        }
-      }
+      bool enoughValues = true;
+      BUILD_SINGLE_SELECTOR(x->dataType(), enoughValues = whereNpSameShape, (condition, x, y, z),
+                            SD_NUMERIC_TYPES);
+      REQUIRE_TRUE(enoughValues, 0, "Where: y has fewer elements (%lld) than the condition has true values",
+                   static_cast<long long>(y->lengthOf()));
 
       z->tickWriteHost();
       z->syncToDevice();

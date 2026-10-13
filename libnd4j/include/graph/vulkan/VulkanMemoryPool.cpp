@@ -25,15 +25,146 @@
 #include <execution/vulkan/VulkanExecutionStream.h>
 #include <graph/DspDiagnostics.h>
 #include <helpers/logger.h>
+#include <memory/DeviceFailoverPolicy.h>
 #include <system/Environment.h>
 
 #include <algorithm>
 #include <cassert>
+#include <cstdio>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <new>
+#include <string>
+
+#if defined(_WIN32)
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace sd {
 namespace graph {
+
+// ── Allocation failure reporting (cudaGetLastError analog) ────────────────
+
+namespace {
+
+thread_local std::string tl_lastAllocationError;
+// Set when the calling thread's most recent failure was heap exhaustion (the
+// only failure allocate()'s failover policy handles), cleared per attempt.
+thread_local bool tl_lastAllocationOutOfMemory = false;
+// Set when the calling thread's last failover hit failover Step 3's host or
+// pinned-host limit. Those are hard limits (CudaMemoryPool throws there): the
+// allocation fails instead of falling through to a local attempt.
+thread_local bool tl_failoverHardLimitExceeded = false;
+
+bool isOutOfMemoryResult(VkResult result) {
+  return result == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
+         result == VK_ERROR_OUT_OF_HOST_MEMORY;
+}
+
+const char* vkResultName(VkResult result) {
+  switch (result) {
+    case VK_ERROR_OUT_OF_DEVICE_MEMORY: return "VK_ERROR_OUT_OF_DEVICE_MEMORY";
+    case VK_ERROR_OUT_OF_HOST_MEMORY: return "VK_ERROR_OUT_OF_HOST_MEMORY";
+    case VK_ERROR_TOO_MANY_OBJECTS: return "VK_ERROR_TOO_MANY_OBJECTS";
+    case VK_ERROR_DEVICE_LOST: return "VK_ERROR_DEVICE_LOST";
+    case VK_ERROR_MEMORY_MAP_FAILED: return "VK_ERROR_MEMORY_MAP_FAILED";
+    default: return "VkResult";
+  }
+}
+
+uint32_t memoryTypeHeap(VkPhysicalDevice phys, uint32_t memTypeIdx) {
+  if (phys == VK_NULL_HANDLE) return UINT32_MAX;
+  VkPhysicalDeviceMemoryProperties props = {};
+  vkGetPhysicalDeviceMemoryProperties(phys, &props);
+  return memTypeIdx < props.memoryTypeCount
+             ? props.memoryTypes[memTypeIdx].heapIndex
+             : UINT32_MAX;
+}
+
+// "memoryType=N flags=0x.. heap=H heapSize=.. heapBudget=.. heapUsage=.."
+// for the exact memory type an allocation targeted.
+std::string describeMemoryType(int deviceId, VkPhysicalDevice phys,
+                               uint32_t memTypeIdx) {
+  VkPhysicalDeviceMemoryProperties props = {};
+  if (phys != VK_NULL_HANDLE) vkGetPhysicalDeviceMemoryProperties(phys, &props);
+  if (phys == VK_NULL_HANDLE || memTypeIdx >= props.memoryTypeCount) {
+    return "memoryType=" + std::to_string(memTypeIdx) + " (unknown)";
+  }
+  const uint32_t heapIndex = props.memoryTypes[memTypeIdx].heapIndex;
+  uint64_t heapSize = 0;
+  uint64_t budget = 0;
+  uint64_t usage = 0;
+  const bool haveBudget = VulkanDeviceManager::getInstance().getHeapBudget(
+      deviceId, heapIndex, heapSize, budget, usage);
+  if (heapSize == 0 && heapIndex < props.memoryHeapCount) {
+    heapSize = props.memoryHeaps[heapIndex].size;
+  }
+  char text[256];
+  if (haveBudget) {
+    std::snprintf(text, sizeof(text),
+                  "memoryType=%u flags=0x%x heap=%u heapSize=%llu "
+                  "heapBudget=%llu heapUsage=%llu",
+                  memTypeIdx,
+                  static_cast<unsigned>(props.memoryTypes[memTypeIdx].propertyFlags),
+                  heapIndex, (unsigned long long)heapSize,
+                  (unsigned long long)budget, (unsigned long long)usage);
+  } else {
+    std::snprintf(text, sizeof(text),
+                  "memoryType=%u flags=0x%x heap=%u heapSize=%llu "
+                  "heapBudget=unavailable",
+                  memTypeIdx,
+                  static_cast<unsigned>(props.memoryTypes[memTypeIdx].propertyFlags),
+                  heapIndex, (unsigned long long)heapSize);
+  }
+  return std::string(text);
+}
+
+void reportAllocationFailure(const std::string& message) {
+  // The latest reported failure decides whether failover applies;
+  // reportOutOfMemory() re-marks heap exhaustion after this call.
+  tl_lastAllocationOutOfMemory = false;
+  tl_lastAllocationError = message;
+  sd_printf("%s\n", message.c_str());
+}
+
+// Out-of-memory report for one Vulkan memory request, naming the device,
+// memory type, heap and its budget, and the requested size.
+void reportOutOfMemory(const char* where, int deviceId, VkPhysicalDevice phys,
+                       uint32_t memTypeIdx, VkDeviceSize requestBytes,
+                       const char* cause) {
+  reportAllocationFailure(
+      std::string("VulkanMemoryPool::") + where + ": out of memory (" + cause +
+      ") device=" + std::to_string(deviceId) + " " +
+      describeMemoryType(deviceId, phys, memTypeIdx) +
+      " requested=" + std::to_string(static_cast<unsigned long long>(requestBytes)));
+  tl_lastAllocationOutOfMemory = true;
+}
+
+// Driver-reported availability on the heap a memory type draws from (its
+// VK_EXT_memory_budget budget minus usage); the device-wide estimate when the
+// driver reports no per-heap budget. A request above it is out of memory.
+uint64_t heapAvailableBytes(int deviceId, VkPhysicalDevice phys, uint32_t memTypeIdx) {
+  uint64_t heapSize = 0;
+  uint64_t budget = 0;
+  uint64_t usage = 0;
+  const uint32_t heapIndex = memoryTypeHeap(phys, memTypeIdx);
+  if (heapIndex != UINT32_MAX &&
+      VulkanDeviceManager::getInstance().getHeapBudget(deviceId, heapIndex, heapSize,
+                                                       budget, usage)) {
+    return budget > usage ? budget - usage : 0u;
+  }
+  return VulkanDeviceManager::getInstance().getFreeMemory(deviceId);
+}
+
+}  // namespace
+
+std::string VulkanMemoryPool::lastAllocationError() {
+  return tl_lastAllocationError;
+}
 
 // ── Singleton ──────────────────────────────────────────────────────────────
 
@@ -42,9 +173,55 @@ VulkanMemoryPool& VulkanMemoryPool::getInstance() {
   return instance;
 }
 
+// ── Token-range reservation (Option A) ──────────────────────────────────────
+//
+// Address-space-only reservation: no physical/commit memory is ever backed by
+// these pages, and nothing on the host ever reads or writes through them —
+// they exist only so a unique, OS-guaranteed-non-colliding pointer range is
+// available to resolve interior (view) pointers via rangeIndex_. Deliberately
+// not reusing helpers/mman.h's mmap/munmap shim: that shim's PROT_NONE
+// handling is for CreateFileMapping-backed file mappings and is not proven
+// correct for an anonymous reservation-only mapping.
+
+void* VulkanMemoryPool::reserveTokenRange(VkDeviceSize bytes) {
+  if (bytes == 0) bytes = 1;
+#if defined(_WIN32)
+  void* base = VirtualAlloc(nullptr, static_cast<SIZE_T>(bytes), MEM_RESERVE,
+                            PAGE_NOACCESS);
+  return base;
+#else
+  void* base = mmap(nullptr, static_cast<size_t>(bytes), PROT_NONE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  if (base == MAP_FAILED) return nullptr;
+  return base;
+#endif
+}
+
+void VulkanMemoryPool::releaseTokenRange(void* base, VkDeviceSize bytes) {
+  if (base == nullptr) return;
+#if defined(_WIN32)
+  (void)bytes;
+  VirtualFree(base, 0, MEM_RELEASE);
+#else
+  if (bytes == 0) bytes = 1;
+  munmap(base, static_cast<size_t>(bytes));
+#endif
+}
+
 VulkanMemoryPool::VulkanMemoryPool(VkDeviceSize blockSize,
                                    VkDeviceSize dedicatedThreshold)
-    : blockSize_(blockSize), dedicatedThreshold_(dedicatedThreshold) {}
+    : blockSize_(blockSize), dedicatedThreshold_(dedicatedThreshold) {
+  // Failover limits come from the same Environment settings CudaMemoryPool
+  // reads (SD_CUDA_PINNED_HOST_LIMIT in MB, SD_CUDA_SOFT_LIMIT_PERCENT).
+  const int64_t pinnedLimitMB = sd::Environment::getInstance().cudaPinnedHostLimit();
+  pinnedHostBytesLimit_.store(
+      pinnedLimitMB > 0 ? static_cast<uint64_t>(pinnedLimitMB) * 1024ULL * 1024ULL : 0u,
+      std::memory_order_relaxed);
+  const int softLimit = sd::Environment::getInstance().cudaSoftLimitPercent();
+  if (softLimit > 0 && softLimit <= 100) {
+    softLimitPercent_.store(softLimit, std::memory_order_relaxed);
+  }
+}
 
 VulkanMemoryPool::~VulkanMemoryPool() { shutdown(); }
 
@@ -57,6 +234,14 @@ void VulkanMemoryPool::shutdown() {
     std::vector<int> deviceIds;
     {
       std::lock_guard<std::mutex> registryLock(registryMtx_);
+      // Quarantined placements (allocation identity invariant 1) are
+      // pool-owned: reclaim them with everything else.
+      for (const auto& entry : quarantine_) {
+        registry_[entry.first] = entry.second;
+        rangeIndex_[reinterpret_cast<uintptr_t>(entry.first)] = entry.second.logicalSize;
+      }
+      quarantine_.clear();
+      releasedQuarantine_.clear();  // already back in registry_
       livePointers.reserve(registry_.size());
       for (const auto& entry : registry_) {
         livePointers.push_back(entry.first);
@@ -84,6 +269,9 @@ void VulkanMemoryPool::shutdown() {
     for (void* ptr : livePointers) {
       doReclaim(ptr, false);
     }
+    // Every PINNED_HOST failover record was reclaimed above (CudaMemoryPool
+    // teardown zeroes its pinned count the same way).
+    pinnedHostBytesUsed_.store(0, std::memory_order_relaxed);
 
     for (auto& statePtr : deviceStates_) {
       if (!statePtr) continue;
@@ -109,7 +297,398 @@ void VulkanMemoryPool::shutdown() {
       state.dedicatedMemMap.clear();
     }
     deviceStates_.clear();
+
+    // Allocations invalidated by an earlier suspendRelease() whose owners never
+    // released them: drop their address reservations with the pool.
+    std::lock_guard<std::mutex> registryLock(registryMtx_);
+    std::vector<void*> tombstoned;
+    tombstoned.reserve(tombstones_.size());
+    for (const auto& entry : tombstones_) tombstoned.push_back(entry.first);
+    for (void* ptr : tombstoned) releaseInvalidatedLocked(ptr);
   });
+}
+
+// ── Backend suspension (vulkanSuspend) ─────────────────────────────────────
+
+uintptr_t VulkanMemoryPool::reserveExactRange(const void* base, VkDeviceSize bytes,
+                                              VkDeviceSize& reservedBytes) {
+  reservedBytes = 0;
+  if (base == nullptr || bytes == 0) return 0;
+  const uintptr_t address = reinterpret_cast<uintptr_t>(base);
+#if defined(_WIN32)
+  SYSTEM_INFO info;
+  GetSystemInfo(&info);
+  const uintptr_t granularity =
+      info.dwAllocationGranularity != 0 ? info.dwAllocationGranularity : 65536u;
+  const uintptr_t page = info.dwPageSize != 0 ? info.dwPageSize : 4096u;
+  const uintptr_t start = address & ~(granularity - 1);
+  const uintptr_t end = (address + static_cast<uintptr_t>(bytes) + page - 1) & ~(page - 1);
+  void* reserved = VirtualAlloc(reinterpret_cast<void*>(start), static_cast<SIZE_T>(end - start),
+                                MEM_RESERVE, PAGE_NOACCESS);
+  if (reserved != reinterpret_cast<void*>(start)) {
+    if (reserved != nullptr) VirtualFree(reserved, 0, MEM_RELEASE);
+    return 0;
+  }
+#else
+  const long pageSizeValue = sysconf(_SC_PAGESIZE);
+  const uintptr_t page = pageSizeValue > 0 ? static_cast<uintptr_t>(pageSizeValue) : 4096u;
+  const uintptr_t start = address & ~(page - 1);
+  const uintptr_t end = (address + static_cast<uintptr_t>(bytes) + page - 1) & ~(page - 1);
+  int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
+#if defined(MAP_FIXED_NOREPLACE)
+  // Never MAP_FIXED: that would silently replace a mapping someone else owns.
+  flags |= MAP_FIXED_NOREPLACE;
+#endif
+  void* reserved = mmap(reinterpret_cast<void*>(start), static_cast<size_t>(end - start),
+                        PROT_NONE, flags, -1, 0);
+  if (reserved == MAP_FAILED) return 0;
+  if (reserved != reinterpret_cast<void*>(start)) {
+    // A kernel without MAP_FIXED_NOREPLACE treats the address as a hint.
+    munmap(reserved, static_cast<size_t>(end - start));
+    return 0;
+  }
+#endif
+  reservedBytes = static_cast<VkDeviceSize>(end - start);
+  return start;
+}
+
+void VulkanMemoryPool::releaseExactRange(uintptr_t key, VkDeviceSize reservedBytes) {
+  if (key == 0) return;
+#if defined(_WIN32)
+  (void)reservedBytes;
+  VirtualFree(reinterpret_cast<void*>(key), 0, MEM_RELEASE);
+#else
+  munmap(reinterpret_cast<void*>(key), static_cast<size_t>(reservedBytes));
+#endif
+}
+
+uint64_t VulkanMemoryPool::suspendRelease() {
+  std::lock_guard<std::mutex> devicesLock(devicesMtx_);
+
+  // 1. Frees already ordered by their owners: the caller drained every queue,
+  //    so every retire-list stamp has passed.
+  for (auto& statePtr : deviceStates_) {
+    if (!statePtr) continue;
+    std::deque<DeviceState::RetireEntry> retired;
+    {
+      std::lock_guard<std::mutex> stateLock(statePtr->mtx);
+      retired.swap(statePtr->retireList);
+    }
+    for (const auto& entry : retired) doReclaim(entry.ptr, true, entry.generation);
+  }
+  // Quarantined placements already cleared for reclaim: nobody owns them.
+  reclaimReleasedQuarantineLocked();
+
+  // 2. Everything still registered is owned by a cache that frees it later:
+  //    invalidate it (see the header) and release its Vulkan objects.
+  //    Quarantined placements (allocation identity invariant 1) were never
+  //    handed out, so they are released without a tombstone.
+  std::vector<std::pair<void*, VulkanAllocRecord>> live;
+  size_t ownedCount = 0;
+  {
+    std::lock_guard<std::mutex> registryLock(registryMtx_);
+    live.assign(registry_.begin(), registry_.end());
+    ownedCount = live.size();
+    live.insert(live.end(), quarantine_.begin(), quarantine_.end());
+    registry_.clear();
+    rangeIndex_.clear();
+    quarantine_.clear();
+  }
+
+  struct PendingHostRange {
+    const void* base = nullptr;
+    VkDeviceSize bytes = 0;
+    std::vector<void*> pointers;
+  };
+  std::unordered_map<void*, PendingHostRange> blockRanges;  // keyed by Block*
+  std::vector<PendingHostRange> dedicatedRanges;
+  std::vector<std::pair<void*, Tombstone>> invalidated;
+  invalidated.reserve(ownedCount);
+
+  for (size_t index = 0; index < live.size(); ++index) {
+    auto& entry = live[index];
+    void* ptr = entry.first;
+    const VulkanAllocRecord& rec = entry.second;
+    if (rec.buffer != VK_NULL_HANDLE && rec.logicalDevice != VK_NULL_HANDLE) {
+      vkDestroyBuffer(rec.logicalDevice, rec.buffer, nullptr);
+    }
+    if (rec.failoverPlacement == VulkanFailoverPlacement::NONE) {
+      VulkanDeviceManager::getInstance().untrackAllocation(
+          rec.deviceId, static_cast<size_t>(rec.reservedSize));
+    }
+    DeviceState* state = nullptr;
+    if (rec.deviceId >= 0 && static_cast<size_t>(rec.deviceId) < deviceStates_.size()) {
+      state = deviceStates_[static_cast<size_t>(rec.deviceId)].get();
+    }
+    if (rec.dedicated && state != nullptr) {
+      auto memIt = state->dedicatedMemMap.find(ptr);
+      if (memIt != state->dedicatedMemMap.end()) {
+        if (rec.logicalDevice != VK_NULL_HANDLE && memIt->second != VK_NULL_HANDLE) {
+          if (rec.hostVisible) vkUnmapMemory(rec.logicalDevice, memIt->second);
+          vkFreeMemory(rec.logicalDevice, memIt->second, nullptr);
+        }
+        state->dedicatedMemMap.erase(memIt);
+      }
+    }
+
+    if (index >= ownedCount) {
+      // Quarantined: no owner holds this pointer, so no tombstone. Its block
+      // memory goes back to the driver in step 3 with every other block.
+      if (!rec.hostVisible) releaseTokenRange(ptr, rec.logicalSize);
+      continue;
+    }
+
+    Tombstone tombstone;
+    tombstone.deviceId = rec.deviceId;
+    tombstone.logicalSize = rec.logicalSize;
+    tombstone.tokenRange = !rec.hostVisible;  // the token reservation is kept
+    tombstone.generation = rec.generation;
+    invalidated.emplace_back(ptr, tombstone);
+
+    if (rec.hostVisible) {
+      if (rec.dedicated) {
+        PendingHostRange range;
+        range.base = ptr;
+        range.bytes = rec.reservedSize > rec.logicalSize ? rec.reservedSize : rec.logicalSize;
+        range.pointers.push_back(ptr);
+        dedicatedRanges.push_back(std::move(range));
+      } else if (rec.blockKey != nullptr) {
+        auto* block = static_cast<Block*>(rec.blockKey);
+        auto& range = blockRanges[rec.blockKey];
+        range.base = block->mappedBase;
+        range.bytes = block->blockSize;
+        range.pointers.push_back(ptr);
+      }
+    }
+  }
+
+  // 3. Return every block to the driver and reset the per-device accounting.
+  for (auto& statePtr : deviceStates_) {
+    if (!statePtr) continue;
+    auto& state = *statePtr;
+    std::lock_guard<std::mutex> stateLock(state.mtx);
+    for (auto& poolEntry : state.pools) {
+      for (auto& block : poolEntry.second.blocks) {
+        if (!block) continue;
+        if (block->mappedBase != nullptr && block->memory != VK_NULL_HANDLE) {
+          vkUnmapMemory(block->logicalDevice, block->memory);
+          block->mappedBase = nullptr;
+        }
+        if (block->memory != VK_NULL_HANDLE) {
+          vkFreeMemory(block->logicalDevice, block->memory, nullptr);
+          block->memory = VK_NULL_HANDLE;
+        }
+      }
+    }
+    state.pools.clear();
+    state.dedicatedMemMap.clear();
+    state.blockIds.clear();
+    state.retireList.clear();
+    state.trackedBytes.store(0, std::memory_order_relaxed);
+    state.reservedBytes.store(0, std::memory_order_relaxed);
+  }
+  pinnedHostBytesUsed_.store(0, std::memory_order_relaxed);
+
+  // 4. Keep the invalidated addresses from being handed out again.
+  std::unordered_map<void*, uintptr_t> hostKeys;
+  std::unordered_map<uintptr_t, HostRangeReservation> newReservations;
+  auto reserveRange = [&](const PendingHostRange& range) {
+    if (range.base == nullptr || range.pointers.empty()) return;
+    VkDeviceSize reservedBytes = 0;
+    const uintptr_t key = reserveExactRange(range.base, range.bytes, reservedBytes);
+    if (key == 0) {
+      sd_printf("VulkanMemoryPool::suspendRelease: could not re-reserve the unmapped UMA "
+                "range %p (+%llu bytes) of %zu invalidated allocation(s); their owners "
+                "must re-create them before use (ConstantHelper does)\n",
+                range.base, static_cast<unsigned long long>(range.bytes),
+                range.pointers.size());
+      return;
+    }
+    newReservations[key] = HostRangeReservation{reservedBytes, range.pointers.size()};
+    for (void* ptr : range.pointers) hostKeys[ptr] = key;
+  };
+  for (const auto& entry : blockRanges) reserveRange(entry.second);
+  for (const auto& range : dedicatedRanges) reserveRange(range);
+
+  {
+    std::lock_guard<std::mutex> registryLock(registryMtx_);
+    for (auto& entry : newReservations) hostRangeReservations_[entry.first] = entry.second;
+    for (auto& entry : invalidated) {
+      auto keyIt = hostKeys.find(entry.first);
+      if (keyIt != hostKeys.end()) entry.second.hostRangeKey = keyIt->second;
+      // Never an earlier tombstone at this address: invariant 1 kept every
+      // allocation that was live here off every outstanding tombstone.
+      tombstones_[entry.first] = entry.second;
+      tombstoneRanges_[reinterpret_cast<uintptr_t>(entry.first)] =
+          entry.second.logicalSize == 0 ? 1 : entry.second.logicalSize;
+    }
+    hasTombstones_.store(!tombstones_.empty(), std::memory_order_release);
+  }
+
+  DSP_DIAG(MEMORY, "VulkanMemoryPool::suspendRelease: invalidated=%zu umaRanges=%zu",
+           invalidated.size(), newReservations.size());
+  return static_cast<uint64_t>(invalidated.size());
+}
+
+bool VulkanMemoryPool::releaseInvalidatedLocked(void* ptr) {
+  if (ptr == nullptr) return false;
+  auto it = tombstones_.find(ptr);
+  if (it == tombstones_.end()) return false;
+  const Tombstone tombstone = it->second;
+  tombstones_.erase(it);
+  const uintptr_t releasedBase = reinterpret_cast<uintptr_t>(ptr);
+  VkDeviceSize releasedSpan = 1;
+  auto spanIt = tombstoneRanges_.find(releasedBase);
+  if (spanIt != tombstoneRanges_.end()) {
+    releasedSpan = spanIt->second;
+    tombstoneRanges_.erase(spanIt);
+  }
+  hasTombstones_.store(!tombstones_.empty(), std::memory_order_release);
+  if (tombstone.tokenRange) releaseTokenRange(ptr, tombstone.logicalSize);
+  if (tombstone.hostRangeKey != 0) {
+    auto rangeIt = hostRangeReservations_.find(tombstone.hostRangeKey);
+    if (rangeIt != hostRangeReservations_.end() && --rangeIt->second.refs == 0) {
+      releaseExactRange(rangeIt->first, rangeIt->second.bytes);
+      hostRangeReservations_.erase(rangeIt);
+    }
+  }
+
+  // Invariant 1: a quarantined placement becomes reclaimable once no
+  // tombstone overlaps it any more. It goes back into the registry (so
+  // doReclaim() can release it) and onto releasedQuarantine_; the caller's
+  // reclaimReleasedQuarantineLocked() frees it once registryMtx_ is dropped.
+  for (auto quarantined = quarantine_.begin(); quarantined != quarantine_.end();) {
+    const uintptr_t base = reinterpret_cast<uintptr_t>(quarantined->first);
+    const VkDeviceSize span =
+        quarantined->second.logicalSize == 0 ? 1 : quarantined->second.logicalSize;
+    const bool overlappedReleased =
+        base < releasedBase + static_cast<uintptr_t>(releasedSpan) &&
+        releasedBase < base + static_cast<uintptr_t>(span);
+    if (overlappedReleased && !overlapsTombstoneLocked(base, span)) {
+      registry_[quarantined->first] = quarantined->second;
+      rangeIndex_[base] = quarantined->second.logicalSize;
+      releasedQuarantine_.push_back(quarantined->first);
+      quarantined = quarantine_.erase(quarantined);
+    } else {
+      ++quarantined;
+    }
+  }
+  return true;
+}
+
+bool VulkanMemoryPool::releaseInvalidated(void* ptr) {
+  {
+    std::lock_guard<std::mutex> registryLock(registryMtx_);
+    if (!releaseInvalidatedLocked(ptr)) return false;
+  }
+  std::lock_guard<std::mutex> devicesLock(devicesMtx_);
+  reclaimReleasedQuarantineLocked();
+  return true;
+}
+
+int VulkanMemoryPool::releaseInvalidatedIfGenerationLocked(void* ptr, uint64_t generation) {
+  auto it = tombstones_.find(ptr);
+  if (it == tombstones_.end()) return 0;
+  if (generation != 0 && it->second.generation != generation) {
+    staleGenerationFrees_.fetch_add(1, std::memory_order_relaxed);
+    return -1;
+  }
+  releaseInvalidatedLocked(ptr);
+  return 1;
+}
+
+bool VulkanMemoryPool::overlapsTombstoneLocked(uintptr_t base, VkDeviceSize bytes) const {
+  if (tombstoneRanges_.empty()) return false;
+  const uintptr_t end = base + static_cast<uintptr_t>(bytes == 0 ? 1 : bytes);
+  // Tombstones are pairwise disjoint (see tombstoneRanges_), so the one with
+  // the greatest base below `end` is the only candidate: every earlier one
+  // ends at or before that candidate's base.
+  auto it = tombstoneRanges_.lower_bound(end);
+  if (it == tombstoneRanges_.begin()) return false;
+  --it;
+  return it->first + static_cast<uintptr_t>(it->second) > base;
+}
+
+bool VulkanMemoryPool::quarantineIfOverlapsTombstone(void* ptr) {
+  if (ptr == nullptr || !hasTombstones_.load(std::memory_order_acquire)) return false;
+  std::lock_guard<std::mutex> registryLock(registryMtx_);
+  auto it = registry_.find(ptr);
+  if (it == registry_.end()) return false;
+  const uintptr_t base = reinterpret_cast<uintptr_t>(ptr);
+  if (!overlapsTombstoneLocked(base, it->second.logicalSize)) return false;
+  quarantine_[ptr] = it->second;
+  registry_.erase(it);
+  rangeIndex_.erase(base);
+  tombstoneCollisions_.fetch_add(1, std::memory_order_relaxed);
+  DSP_DIAG(MEMORY,
+           "VulkanMemoryPool: placement %p overlaps an allocation invalidated by "
+           "vulkanSuspend; quarantined until its owner releases it (quarantined=%zu)",
+           ptr, quarantine_.size());
+  return true;
+}
+
+void VulkanMemoryPool::reclaimReleasedQuarantineLocked() {
+  std::vector<void*> released;
+  {
+    std::lock_guard<std::mutex> registryLock(registryMtx_);
+    released.swap(releasedQuarantine_);
+  }
+  // Never returned to a caller and never bound to GPU work: nothing to wait for.
+  for (void* ptr : released) doReclaim(ptr);
+}
+
+uint64_t VulkanMemoryPool::quarantinedAllocationCount() const {
+  std::lock_guard<std::mutex> registryLock(registryMtx_);
+  return static_cast<uint64_t>(quarantine_.size() + releasedQuarantine_.size());
+}
+
+uint64_t VulkanMemoryPool::allocationGeneration(const void* ptr) const {
+  if (ptr == nullptr) return 0;
+  void* key = const_cast<void*>(ptr);
+  std::lock_guard<std::mutex> registryLock(registryMtx_);
+  auto live = registry_.find(key);
+  if (live != registry_.end()) return live->second.generation;
+  auto invalidated = tombstones_.find(key);
+  if (invalidated != tombstones_.end()) return invalidated->second.generation;
+  return 0;
+}
+
+bool VulkanMemoryPool::consumeStaleOrInvalidated(void* ptr, uint64_t generation) {
+  if (ptr == nullptr) return true;
+  if (generation == 0) return releaseInvalidated(ptr);
+  {
+    std::lock_guard<std::mutex> registryLock(registryMtx_);
+    const int tombstone = releaseInvalidatedIfGenerationLocked(ptr, generation);
+    if (tombstone < 0) return true;  // another identity's tombstone: stale, counted
+    if (tombstone == 0) {
+      auto live = registry_.find(ptr);
+      if (live != registry_.end() && live->second.generation == generation) {
+        return false;  // the live allocation of this identity: caller frees it
+      }
+      // Already freed, or the address now belongs to a later allocation.
+      staleGenerationFrees_.fetch_add(1, std::memory_order_relaxed);
+      return true;
+    }
+  }
+  std::lock_guard<std::mutex> devicesLock(devicesMtx_);
+  reclaimReleasedQuarantineLocked();
+  return true;
+}
+
+bool VulkanMemoryPool::isInvalidatedAllocation(const void* ptr) const {
+  if (ptr == nullptr) return false;
+  std::lock_guard<std::mutex> registryLock(registryMtx_);
+  return tombstones_.find(const_cast<void*>(ptr)) != tombstones_.end();
+}
+
+uint64_t VulkanMemoryPool::invalidatedAllocationCount() const {
+  std::lock_guard<std::mutex> registryLock(registryMtx_);
+  return static_cast<uint64_t>(tombstones_.size());
+}
+
+uint64_t VulkanMemoryPool::liveAllocationCount() const {
+  std::lock_guard<std::mutex> registryLock(registryMtx_);
+  return static_cast<uint64_t>(registry_.size());
 }
 
 // ── Block::tryAllocate ─────────────────────────────────────────────────────
@@ -210,6 +789,63 @@ uint32_t VulkanMemoryPool::findMemoryType(VkPhysicalDevice physDev,
   return bestIdx;
 }
 
+uint32_t VulkanMemoryPool::findDeviceMemoryType(VkPhysicalDevice physDev,
+                                                uint32_t typeFilter,
+                                                bool uma) {
+  if (uma) {
+    // UMA: device memory is the host's memory; the host-visible coherent
+    // device-local type is the device's own memory and is mapped directly.
+    return findMemoryType(
+        physDev, typeFilter, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+  }
+
+  // Discrete: the cudaMalloc analog is the device's main VRAM heap. A
+  // HOST_VISIBLE|DEVICE_LOCAL type is the PCIe BAR window, a separate small
+  // heap without Resizable BAR, so the largest device-local heap wins, and
+  // within it a type the host cannot map is preferred.
+  VkPhysicalDeviceMemoryProperties memProps = {};
+  vkGetPhysicalDeviceMemoryProperties(physDev, &memProps);
+  uint32_t bestIdx = UINT32_MAX;
+  VkDeviceSize bestHeapSize = 0;
+  bool bestHostVisible = false;
+  for (uint32_t i = 0; i < memProps.memoryTypeCount; ++i) {
+    if ((typeFilter & (1u << i)) == 0) continue;
+    const VkMemoryPropertyFlags flags = memProps.memoryTypes[i].propertyFlags;
+    if ((flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0) continue;
+    const VkDeviceSize heapSize =
+        memProps.memoryHeaps[memProps.memoryTypes[i].heapIndex].size;
+    const bool hostVisible = (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+    const bool better =
+        bestIdx == UINT32_MAX || heapSize > bestHeapSize ||
+        (heapSize == bestHeapSize && bestHostVisible && !hostVisible);
+    if (better) {
+      bestIdx = i;
+      bestHeapSize = heapSize;
+      bestHostVisible = hostVisible;
+    }
+  }
+  return bestIdx;
+}
+
+// Transfer commands and sub-word storage emulation both operate on whole
+// 32-bit words, so every pool VkBuffer spans its logical size rounded up.
+static VkDeviceSize storageWordPaddedSize(VkDeviceSize logicalSize) {
+  if (logicalSize > std::numeric_limits<VkDeviceSize>::max() - 3u) return 0;
+  return (logicalSize + 3u) & ~VkDeviceSize(3u);
+}
+
+static VkDeviceSize checkedBufferExtent(VulkanDeviceContext* context, VkDeviceSize logicalSize) {
+  const VkDeviceSize extent = storageWordPaddedSize(logicalSize);
+  if (extent == 0 || (context->caps().maxBufferSize != 0 && extent > context->caps().maxBufferSize)) {
+    reportAllocationFailure("VulkanMemoryPool: buffer extent cannot be represented on device=" +
+        std::to_string(context->deviceId()) + " requested=" + std::to_string(logicalSize) +
+        " maxBufferSize=" + std::to_string(context->caps().maxBufferSize));
+    return 0;
+  }
+  return extent;
+}
+
 VkDeviceSize VulkanMemoryPool::defaultAlignment(VkPhysicalDevice physDev) {
   VkPhysicalDeviceProperties props;
   vkGetPhysicalDeviceProperties(physDev, &props);
@@ -221,10 +857,11 @@ VkDeviceSize VulkanMemoryPool::defaultAlignment(VkPhysicalDevice physDev) {
 }
 
 void VulkanMemoryPool::diagPlacement(int deviceId, VkDeviceSize bytes,
-                                     const char* memoryType) {
+                                     const char* memoryType,
+                                     uint32_t memTypeIdx, uint32_t heapIndex) {
   DSP_DIAG(MEMORY,
-    "VulkanMemoryPool: alloc device=%d bytes=%llu memoryType=%s",
-    deviceId, (unsigned long long)bytes, memoryType);
+    "VulkanMemoryPool: alloc device=%d bytes=%llu memoryType=%s typeIndex=%u heap=%u",
+    deviceId, (unsigned long long)bytes, memoryType, memTypeIdx, heapIndex);
 }
 
 // ── DeviceState access ─────────────────────────────────────────────────────
@@ -242,15 +879,17 @@ VulkanMemoryPool::DeviceState* VulkanMemoryPool::ensureDeviceState(int deviceId)
 
 std::unique_ptr<VulkanMemoryPool::Block> VulkanMemoryPool::makeBlock(
     int deviceId, VkDevice logDev, VkPhysicalDevice phys,
-    uint32_t memTypeIdx, VkDeviceSize blockSize)
+    uint32_t memTypeIdx, VkDeviceSize blockSize, bool& outOfMemory)
 {
-  // Driver-reported memory availability is a hard constraint.
-  const uint64_t freeVk = VulkanDeviceManager::getInstance().getFreeMemory(deviceId);
+  outOfMemory = false;
+  // Driver-reported memory availability is a hard constraint. It is checked
+  // on the heap this memory type draws from; the device-wide sum is used
+  // only when the driver reports no per-heap budget.
+  const uint64_t freeVk = heapAvailableBytes(deviceId, phys, memTypeIdx);
   if (freeVk < static_cast<uint64_t>(blockSize)) {
-    sd_printf("VulkanMemoryPool::makeBlock: insufficient device memory device=%d "
-              "freeVk=%llu blockSize=%llu\n",
-              deviceId, (unsigned long long)freeVk,
-              (unsigned long long)blockSize);
+    outOfMemory = true;
+    reportOutOfMemory("makeBlock", deviceId, phys, memTypeIdx, blockSize,
+                      "heap budget below block size");
     return nullptr;
   }
 
@@ -268,19 +907,41 @@ std::unique_ptr<VulkanMemoryPool::Block> VulkanMemoryPool::makeBlock(
   allocInfo.pNext           = externalShareable ? &exportInfo : nullptr;
   allocInfo.allocationSize  = blockSize;
   allocInfo.memoryTypeIndex = memTypeIdx;
+  VkMemoryAllocateFlagsInfo addressFlags{};
+  addressFlags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+  addressFlags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+  if (context != nullptr && context->caps().bufferDeviceAddress) {
+    addressFlags.pNext = allocInfo.pNext;
+    allocInfo.pNext = &addressFlags;
+  }
 
   VkDeviceMemory mem = VK_NULL_HANDLE;
   VkResult res = vkAllocateMemory(logDev, &allocInfo, nullptr, &mem);
   if (res != VK_SUCCESS) {
-    sd_printf("VulkanMemoryPool::makeBlock: vkAllocateMemory failed device=%d memType=%u size=%llu res=%d\n",
-              deviceId, memTypeIdx, (unsigned long long)blockSize, static_cast<int>(res));
+    if (isOutOfMemoryResult(res)) {
+      outOfMemory = true;
+      reportOutOfMemory("makeBlock", deviceId, phys, memTypeIdx, blockSize,
+                        vkResultName(res));
+    } else {
+      reportAllocationFailure(
+          std::string("VulkanMemoryPool::makeBlock: vkAllocateMemory failed (") +
+          vkResultName(res) + " " + std::to_string(static_cast<int>(res)) +
+          ") device=" + std::to_string(deviceId) + " " +
+          describeMemoryType(deviceId, phys, memTypeIdx) + " requested=" +
+          std::to_string(static_cast<unsigned long long>(blockSize)));
+    }
     return nullptr;
   }
 
+  // Blocks are mapped only on UMA devices. A discrete GPU's host-visible
+  // device-local type is the PCIe BAR window; its blocks stay unmapped and
+  // every host transfer is staged.
   VkPhysicalDeviceMemoryProperties memProps;
   vkGetPhysicalDeviceMemoryProperties(phys, &memProps);
-  bool hostVisible = (memProps.memoryTypes[memTypeIdx].propertyFlags &
-                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+  const bool hostVisible =
+      context != nullptr && context->caps().uma &&
+      (memProps.memoryTypes[memTypeIdx].propertyFlags &
+       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
 
   auto blk = std::make_unique<Block>();
   blk->logicalDevice = logDev;
@@ -297,8 +958,10 @@ std::unique_ptr<VulkanMemoryPool::Block> VulkanMemoryPool::makeBlock(
     void* mapped = nullptr;
     res = vkMapMemory(logDev, mem, 0, VK_WHOLE_SIZE, 0, &mapped);
     if (res != VK_SUCCESS) {
-      sd_printf("VulkanMemoryPool::makeBlock: vkMapMemory failed device=%d res=%d\n",
-                deviceId, static_cast<int>(res));
+      reportAllocationFailure(
+          std::string("VulkanMemoryPool::makeBlock: vkMapMemory failed (") +
+          vkResultName(res) + ") device=" + std::to_string(deviceId) + " " +
+          describeMemoryType(deviceId, phys, memTypeIdx));
       vkFreeMemory(logDev, mem, nullptr);
       return nullptr;
     }
@@ -336,7 +999,9 @@ VulkanMemoryPool::findOrCreateBlock(DeviceState& state, int deviceId,
   VkPhysicalDevice phys = context != nullptr ? context->physicalDevice() : VK_NULL_HANDLE;
 
   if (logDev == VK_NULL_HANDLE || phys == VK_NULL_HANDLE) {
-    sd_printf("VulkanMemoryPool::findOrCreateBlock: no Vulkan context for id=%d\n", deviceId);
+    reportAllocationFailure(
+        "VulkanMemoryPool::findOrCreateBlock: no Vulkan context for id=" +
+        std::to_string(deviceId));
     return {nullptr, 0};
   }
 
@@ -344,20 +1009,19 @@ VulkanMemoryPool::findOrCreateBlock(DeviceState& state, int deviceId,
   VkDeviceSize newBlockSize = blockSize_;
   if (size > newBlockSize) newBlockSize = size + alignment;
 
-  const int64_t configuredBudget = sd::Environment::getInstance().maxDeviceMemory();
-  if (configuredBudget > 0 &&
-      state.reservedBytes.load(std::memory_order_relaxed) +
-              static_cast<uint64_t>(newBlockSize) >
-          static_cast<uint64_t>(configuredBudget)) {
-    sd_printf("VulkanMemoryPool::findOrCreateBlock: configured budget exceeded "
-              "device=%d reserved=%llu block=%llu budget=%lld\n",
-              deviceId,
-              (unsigned long long)state.reservedBytes.load(std::memory_order_relaxed),
-              (unsigned long long)newBlockSize, (long long)configuredBudget);
-    return {nullptr, 0};
+  // The configured device budget (Environment::maxDeviceMemory) is applied by
+  // allocate() before this local attempt, on used bytes, as CudaMemoryPool
+  // applies it; block reservation itself is bounded only by the heap.
+  bool outOfMemory = false;
+  auto newBlk = makeBlock(deviceId, logDev, phys, memTypeIdx, newBlockSize,
+                          outOfMemory);
+  // Heap exhausted: give the driver back this device's unused cached blocks
+  // and retry once (CudaMemoryPool trimPool-and-retry). A second failure is a
+  // genuine out-of-memory, already reported by makeBlock.
+  if (!newBlk && outOfMemory && releaseUnusedBlocksLocked(state) > 0) {
+    newBlk = makeBlock(deviceId, logDev, phys, memTypeIdx, newBlockSize,
+                       outOfMemory);
   }
-
-  auto newBlk = makeBlock(deviceId, logDev, phys, memTypeIdx, newBlockSize);
   if (!newBlk) return {nullptr, 0};
 
   Block* rawBlk = newBlk.get();
@@ -368,7 +1032,10 @@ VulkanMemoryPool::findOrCreateBlock(DeviceState& state, int deviceId,
 
   if (off == std::numeric_limits<VkDeviceSize>::max()) {
     // Should not happen with a fresh block sized >= size + alignment.
-    sd_printf("VulkanMemoryPool::findOrCreateBlock: fresh block tryAllocate failed\n", 0);
+    reportAllocationFailure(
+        "VulkanMemoryPool::findOrCreateBlock: fresh block tryAllocate failed device=" +
+        std::to_string(deviceId) + " size=" +
+        std::to_string(static_cast<unsigned long long>(size)));
     return {nullptr, 0};
   }
   return {rawBlk, off};
@@ -379,7 +1046,9 @@ VulkanMemoryPool::findOrCreateBlock(DeviceState& state, int deviceId,
 void* VulkanMemoryPool::allocateDedicated(
     int deviceId, VkDevice logDev, VkBuffer buffer, uint32_t memTypeIdx,
     VkMemoryPropertyFlags memoryPropertyFlags, VkDeviceSize logicalSize,
-    VkDeviceSize reservedSize, bool hostVisible, bool externalShareable) {
+    VkDeviceSize reservedSize, bool hostVisible, bool externalShareable,
+    bool hostAllocation, VulkanFailoverPlacement failoverPlacement) {
+  const bool failover = failoverPlacement != VulkanFailoverPlacement::NONE;
   {
     std::lock_guard<std::mutex> dlk(devicesMtx_);
     if (ensureDeviceState(deviceId) == nullptr) return nullptr;
@@ -403,11 +1072,52 @@ void* VulkanMemoryPool::allocateDedicated(
   allocInfo.allocationSize  = reservedSize;
   allocInfo.memoryTypeIndex = memTypeIdx;
 
+  auto* allocContext = VulkanDeviceContext::getContext(deviceId);
+  VkMemoryAllocateFlagsInfo addressFlags{};
+  addressFlags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+  addressFlags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+  if (allocContext != nullptr && allocContext->caps().bufferDeviceAddress) {
+    addressFlags.pNext = allocInfo.pNext;
+    allocInfo.pNext = &addressFlags;
+  }
+  const VkPhysicalDevice allocPhys =
+      allocContext != nullptr ? allocContext->physicalDevice() : VK_NULL_HANDLE;
+  // Driver-reported heap availability is a hard constraint, as in makeBlock:
+  // a request above it is out of memory without asking the driver, which may
+  // otherwise overcommit host-backed heaps. Staging (hostAllocation) buffers
+  // keep the driver's own verdict.
+  auto heapCanServe = [&]() {
+    return hostAllocation || allocPhys == VK_NULL_HANDLE ||
+           heapAvailableBytes(deviceId, allocPhys, memTypeIdx) >=
+               static_cast<uint64_t>(reservedSize);
+  };
   VkDeviceMemory mem = VK_NULL_HANDLE;
-  VkResult res = vkAllocateMemory(logDev, &allocInfo, nullptr, &mem);
+  bool heapRejected = !heapCanServe();
+  VkResult res = heapRejected ? VK_ERROR_OUT_OF_DEVICE_MEMORY
+                              : vkAllocateMemory(logDev, &allocInfo, nullptr, &mem);
+  // Heap exhausted: release this device's unused cached blocks and retry
+  // once, as CudaMemoryPool trims its pool before reporting OOM (failover
+  // Step 1). No pool lock is held here; trim() takes its own. A failover
+  // host allocation skips it: device blocks do not free host memory.
+  if (!failover && isOutOfMemoryResult(res) && trim(deviceId) > 0) {
+    heapRejected = !heapCanServe();
+    res = heapRejected ? VK_ERROR_OUT_OF_DEVICE_MEMORY
+                       : vkAllocateMemory(logDev, &allocInfo, nullptr, &mem);
+  }
   if (res != VK_SUCCESS) {
-    sd_printf("VulkanMemoryPool::allocateDedicated: vkAllocateMemory failed device=%d size=%llu res=%d\n",
-              deviceId, (unsigned long long)reservedSize, static_cast<int>(res));
+    const VkPhysicalDevice phys = allocPhys;
+    if (isOutOfMemoryResult(res)) {
+      reportOutOfMemory("allocateDedicated", deviceId, phys, memTypeIdx,
+                        reservedSize,
+                        heapRejected ? "heap budget below request" : vkResultName(res));
+    } else {
+      reportAllocationFailure(
+          std::string("VulkanMemoryPool::allocateDedicated: vkAllocateMemory failed (") +
+          vkResultName(res) + " " + std::to_string(static_cast<int>(res)) +
+          ") device=" + std::to_string(deviceId) + " " +
+          describeMemoryType(deviceId, phys, memTypeIdx) + " requested=" +
+          std::to_string(static_cast<unsigned long long>(reservedSize)));
+    }
     return nullptr;
   }
 
@@ -415,8 +1125,9 @@ void* VulkanMemoryPool::allocateDedicated(
   if (hostVisible) {
     res = vkMapMemory(logDev, mem, 0, VK_WHOLE_SIZE, 0, &mapped);
     if (res != VK_SUCCESS || mapped == nullptr) {
-      sd_printf("VulkanMemoryPool::allocateDedicated: vkMapMemory failed device=%d res=%d\n",
-                deviceId, static_cast<int>(res));
+      reportAllocationFailure(
+          std::string("VulkanMemoryPool::allocateDedicated: vkMapMemory failed device=") +
+          std::to_string(deviceId) + " res=" + vkResultName(res));
       vkFreeMemory(logDev, mem, nullptr);
       return nullptr;
     }
@@ -424,8 +1135,9 @@ void* VulkanMemoryPool::allocateDedicated(
 
   res = vkBindBufferMemory(logDev, buffer, mem, 0);
   if (res != VK_SUCCESS) {
-    sd_printf("VulkanMemoryPool::allocateDedicated: vkBindBufferMemory failed device=%d res=%d\n",
-              deviceId, static_cast<int>(res));
+    reportAllocationFailure(
+        std::string("VulkanMemoryPool::allocateDedicated: vkBindBufferMemory failed device=") +
+        std::to_string(deviceId) + " res=" + vkResultName(res));
     if (mapped != nullptr) vkUnmapMemory(logDev, mem);
     vkFreeMemory(logDev, mem, nullptr);
     return nullptr;
@@ -433,11 +1145,19 @@ void* VulkanMemoryPool::allocateDedicated(
 
   void* retPtr = mapped;
   if (!hostVisible) {
-    // DEVICE_LOCAL only: issue a unique sentinel pointer (never dereferenced).
-    std::lock_guard<std::mutex> slk(sentinelMtx_);
-    auto sentinel = std::make_unique<uint8_t>(0xDE);
-    retPtr = sentinel.get();
-    sentinelStore_.push_back(std::move(sentinel));
+    // DEVICE_LOCAL only: reserve a unique token RANGE sized to logicalSize
+    // (never dereferenced) instead of a single sentinel byte, so an interior
+    // pointer anywhere inside [retPtr, retPtr + logicalSize) can later be
+    // resolved back to this allocation via rangeIndex_.
+    retPtr = reserveTokenRange(logicalSize);
+    if (retPtr == nullptr) {
+      reportAllocationFailure(
+          "VulkanMemoryPool::allocateDedicated: token range reservation failed device=" +
+          std::to_string(deviceId) + " bytes=" +
+          std::to_string(static_cast<unsigned long long>(logicalSize)));
+      vkFreeMemory(logDev, mem, nullptr);
+      return nullptr;
+    }
   }
 
   {
@@ -445,10 +1165,15 @@ void* VulkanMemoryPool::allocateDedicated(
     auto* statePtr = ensureDeviceState(deviceId);
     std::lock_guard<std::mutex> slk(statePtr->mtx);
     statePtr->dedicatedMemMap[retPtr] = mem;
-    statePtr->trackedBytes.fetch_add(
-        static_cast<uint64_t>(reservedSize), std::memory_order_relaxed);
-    statePtr->reservedBytes.fetch_add(
-        static_cast<uint64_t>(reservedSize), std::memory_order_relaxed);
+    // Failover host memory is not this device's memory: it is never charged
+    // to the device's tracked/reserved bytes (CUDA keeps pinned/managed
+    // fallback out of its pool stats the same way).
+    if (!failover) {
+      statePtr->trackedBytes.fetch_add(
+          static_cast<uint64_t>(reservedSize), std::memory_order_relaxed);
+      statePtr->reservedBytes.fetch_add(
+          static_cast<uint64_t>(reservedSize), std::memory_order_relaxed);
+    }
     statePtr->totalAcquired.fetch_add(1, std::memory_order_relaxed);
   }
 
@@ -462,34 +1187,209 @@ void* VulkanMemoryPool::allocateDedicated(
   rec.blockKey      = nullptr;
   rec.offsetInBlock = 0;
   rec.buffer        = buffer;
+  rec.bufferUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                    VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+  if (allocContext != nullptr && allocContext->caps().bufferDeviceAddress) {
+    rec.bufferUsage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    rec.allocationFlags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+  }
   rec.logicalDevice = logDev;
   rec.logicalSize   = logicalSize;
+  rec.bufferSize    = storageWordPaddedSize(logicalSize);
   rec.reservedSize  = reservedSize;
   rec.backingMemory = mem;
   rec.backingSize = reservedSize;
   rec.externalShareable = externalShareable;
+  rec.hostAllocation = hostAllocation;
+  rec.failoverPlacement = failoverPlacement;
+  rec.generation = nextGeneration_.fetch_add(1, std::memory_order_relaxed);
 
   {
     std::lock_guard<std::mutex> rlk(registryMtx_);
+    // allocate()/allocateHostVisible() quarantine this placement if it
+    // overlaps a tombstone (allocation identity invariant 1).
     registry_[retPtr] = rec;
+    rangeIndex_[reinterpret_cast<uintptr_t>(retPtr)] = logicalSize;
   }
 
-  VulkanDeviceManager::getInstance().trackAllocation(
-      deviceId, static_cast<size_t>(reservedSize));
+  if (!failover) {
+    VulkanDeviceManager::getInstance().trackAllocation(
+        deviceId, static_cast<size_t>(reservedSize));
+  }
   return retPtr;
 }
 
 // ── allocate (main entry point) ────────────────────────────────────────────
+//
+// CudaMemoryPool::allocate's shape: optional proactive soft-limit route, the
+// per-process device budget route, the local attempt on the device's own
+// memory (with Step 1 trim-and-retry in place), then allocateFailover() when
+// that attempt ran out of memory.
+
+template <typename Place>
+void* VulkanMemoryPool::placeAvoidingTombstones(Place&& place, int deviceId,
+                                                VkDeviceSize bytes,
+                                                const char* entryPoint) {
+  // Allocation identity invariant 1 (see the header): a placement that
+  // overlaps a tombstone is quarantined and the request placed again. Each
+  // quarantined placement keeps its range allocated, so every retry lands
+  // elsewhere; the bound only stops a heap whose every reachable range
+  // overlaps tombstones their owners never release.
+  constexpr int kMaxPlacements = 1024;
+  for (int attempt = 0; attempt < kMaxPlacements; ++attempt) {
+    void* ptr = place();
+    if (ptr == nullptr || !quarantineIfOverlapsTombstone(ptr)) return ptr;
+  }
+  tl_lastAllocationError =
+      std::string(entryPoint) + ": TOMBSTONE_COLLISION device=" + std::to_string(deviceId) +
+      " requested=" + std::to_string(static_cast<unsigned long long>(bytes)) + ": " +
+      std::to_string(kMaxPlacements) +
+      " consecutive placements overlapped allocations invalidated by vulkanSuspend whose "
+      "owners have not released them (" + std::to_string(invalidatedAllocationCount()) +
+      " outstanding); release them (free/releaseInvalidated) before allocating";
+  tl_lastAllocationOutOfMemory = false;
+  return nullptr;
+}
 
 void* VulkanMemoryPool::allocate(int deviceId, VkDeviceSize bytes, VkDeviceSize alignment) {
+  return placeAvoidingTombstones(
+      [&]() { return allocatePlacement(deviceId, bytes, alignment); }, deviceId, bytes,
+      "VulkanMemoryPool::allocate");
+}
+
+void* VulkanMemoryPool::allocateHostVisible(int deviceId, VkDeviceSize bytes) {
+  return placeAvoidingTombstones(
+      [&]() { return allocateHostVisiblePlacement(deviceId, bytes); }, deviceId, bytes,
+      "VulkanMemoryPool::allocateHostVisible");
+}
+
+void* VulkanMemoryPool::allocatePlacement(int deviceId, VkDeviceSize bytes,
+                                          VkDeviceSize alignment) {
+  tl_lastAllocationError.clear();
+  tl_lastAllocationOutOfMemory = false;
+  const VkDeviceSize requestBytes = bytes == 0 ? 1 : bytes;
+  // What a proactive route (soft limit, budget) recorded when its failover
+  // found no placement; the local attempt's outcome is reported after it.
+  std::string routedReport;
+  auto appendRouted = [&routedReport](const std::string& text) {
+    if (text.empty()) return;
+    if (!routedReport.empty()) routedReport += "; ";
+    routedReport += text;
+  };
+
+  // ─── Proactive soft-limit check ─────────────────────────────────────────
+  // When enabled and the device's main heap is at/above the threshold, route
+  // to the failover policy BEFORE the local attempt, skipping the same-device
+  // retry (its success would keep filling the pressured device). If failover
+  // finds no placement, fall through to the local attempt.
+  const int softLimit = softLimitPercent_.load(std::memory_order_relaxed);
+  if (softLimit > 0) {
+    uint64_t freeBytes = 0;
+    uint64_t totalBytes = 0;
+    if (mainDeviceHeapMemory(deviceId, freeBytes, totalBytes) && totalBytes > 0) {
+      const double usagePercent =
+          100.0 * (1.0 - static_cast<double>(freeBytes) / static_cast<double>(totalBytes));
+      if (usagePercent >= static_cast<double>(softLimit)) {
+        if (sd::Environment::getInstance().isVerbose()) {
+          sd_printf("VulkanMemoryPool::allocate: Proactive failover — device %d at %.1f%% usage "
+                    "(soft limit %d%%), routing %llu bytes through the failover policy\n",
+                    deviceId, usagePercent, softLimit, (unsigned long long)bytes);
+        }
+        char trigger[192];
+        std::snprintf(trigger, sizeof(trigger),
+                      "VulkanMemoryPool::allocate: SOFT_LIMIT_REACHED device=%d "
+                      "usage=%.1f%% softLimit=%d%% requested=%llu",
+                      deviceId, usagePercent, softLimit, (unsigned long long)requestBytes);
+        tl_lastAllocationError = trigger;
+        void* routed = allocateFailover(deviceId, bytes, alignment,
+                                        /*skipSameDeviceRetry=*/true);
+        if (routed != nullptr || tl_failoverHardLimitExceeded) return routed;
+        appendRouted(tl_lastAllocationError);
+        if (sd::Environment::getInstance().isVerbose()) {
+          sd_printf("VulkanMemoryPool::allocate: Proactive failover found no alternative, "
+                    "attempting local allocation on device %d\n", deviceId);
+        }
+      }
+    }
+  }
+
+  // ─── Per-process device budget (Environment::maxDeviceMemory) ───────────
+  // CudaMemoryPool's contract: when a bound is set (>0) and serving the
+  // request locally would push this device's pool-used bytes past it, route
+  // to the failover policy (skipping the same-device retry) instead of growing
+  // device usage. Pool-used is this process's own accounting, so co-tenants
+  // on the device do not distort it. If failover finds no placement the
+  // request falls through to a local attempt rather than hard-failing; the
+  // only hard limits are failover Step 3's host and pinned-host limits.
+  const int64_t deviceBudget = sd::Environment::getInstance().maxDeviceMemory();
+  if (deviceBudget > 0) {
+    uint64_t poolUsed = 0;
+    uint64_t poolReserved = 0;
+    getMemoryPoolStats(deviceId, poolUsed, poolReserved);
+    if (poolUsed + static_cast<uint64_t>(requestBytes) >
+        static_cast<uint64_t>(deviceBudget)) {
+      DSP_DIAG(MEMORY,
+               "DEVICE_BUDGET_EXCEEDED: dev=%d poolUsed=%llu + req=%llu > budget=%lld — failover to host/peer",
+               deviceId, (unsigned long long)poolUsed, (unsigned long long)requestBytes,
+               (long long)deviceBudget);
+      tl_lastAllocationError =
+          "VulkanMemoryPool::allocate: DEVICE_BUDGET_EXCEEDED device=" +
+          std::to_string(deviceId) + " poolUsed=" +
+          std::to_string(static_cast<unsigned long long>(poolUsed)) + " requested=" +
+          std::to_string(static_cast<unsigned long long>(requestBytes)) + " budget=" +
+          std::to_string(static_cast<long long>(deviceBudget));
+      void* routed = allocateFailover(deviceId, bytes, alignment,
+                                      /*skipSameDeviceRetry=*/true);
+      // Step 3's host/pinned limits are hard (CUDA throws): no local attempt.
+      if (routed != nullptr || tl_failoverHardLimitExceeded) return routed;
+      appendRouted(tl_lastAllocationError);
+      DSP_DIAG(MEMORY, "DEVICE_BUDGET_EXCEEDED: failover found no home — attempting local (device %d)",
+               deviceId);
+    }
+  }
+
+  bool outOfMemory = false;
+  void* ptr = allocateOnDevice(deviceId, bytes, alignment, outOfMemory);
+  if (ptr != nullptr) {
+    // A proactive route that found no placement ends on the device's own
+    // memory: report that placement after the route's findings.
+    if (!routedReport.empty()) {
+      tl_lastAllocationError =
+          routedReport + "; VulkanMemoryPool::allocate: CHOSEN kind=device-local requestedDevice=" +
+          std::to_string(deviceId) + " actualDeviceId=" + std::to_string(deviceId) +
+          " bytes=" + std::to_string(static_cast<unsigned long long>(requestBytes));
+    }
+    return ptr;
+  }
+  if (!routedReport.empty()) {
+    tl_lastAllocationError = routedReport + "; " + tl_lastAllocationError;
+  }
+  if (!outOfMemory) return nullptr;
+  // The device's own memory is exhausted even after Step 1's trim-and-retry.
+  return allocateFailover(deviceId, bytes, alignment,
+                          /*skipSameDeviceRetry=*/false);
+}
+
+void* VulkanMemoryPool::allocateOnDevice(int deviceId, VkDeviceSize bytes,
+                                         VkDeviceSize alignment,
+                                         bool& outOfMemory) {
+  // Every return reports whether the failure was heap exhaustion.
+  struct OutOfMemoryResult {
+    bool& out;
+    ~OutOfMemoryResult() { out = tl_lastAllocationOutOfMemory; }
+  } outOfMemoryResult{outOfMemory};
+  tl_lastAllocationError.clear();
+  tl_lastAllocationOutOfMemory = false;
   VulkanDeviceManager& mgr = VulkanDeviceManager::getInstance();
   if (!mgr.initialize()) {
-    sd_printf("VulkanMemoryPool::allocate: VulkanDeviceManager initialization failed\n", 0);
+    reportAllocationFailure(
+        "VulkanMemoryPool::allocate: VulkanDeviceManager initialization failed");
     return nullptr;
   }
 
   if (deviceId < 0 || deviceId >= mgr.deviceCount()) {
-    sd_printf("VulkanMemoryPool::allocate: invalid deviceId=%d\n", deviceId);
+    reportAllocationFailure("VulkanMemoryPool::allocate: invalid deviceId=" +
+                            std::to_string(deviceId));
     return nullptr;
   }
 
@@ -497,14 +1397,17 @@ void* VulkanMemoryPool::allocate(int deviceId, VkDeviceSize bytes, VkDeviceSize 
   VkPhysicalDevice phys = context != nullptr ? context->physicalDevice() : VK_NULL_HANDLE;
   VkDevice logDev = context != nullptr ? context->device() : VK_NULL_HANDLE;
   if (phys == VK_NULL_HANDLE || logDev == VK_NULL_HANDLE) {
-    sd_printf("VulkanMemoryPool::allocate: no Vulkan context for deviceId=%d\n", deviceId);
+    reportAllocationFailure(
+        "VulkanMemoryPool::allocate: no Vulkan context for deviceId=" +
+        std::to_string(deviceId));
     return nullptr;
   }
 
   const VkDeviceSize logicalSize = bytes == 0 ? 1 : bytes;
   // Transfer commands operate on four-byte units. The public logical size remains
   // exact; padding is private to the VkBuffer and is never exposed as array data.
-  const VkDeviceSize bufferSize = (logicalSize + 3u) & ~VkDeviceSize(3u);
+  const VkDeviceSize bufferSize = checkedBufferExtent(context, logicalSize);
+  if (bufferSize == 0) return nullptr;
 
   VkExternalMemoryBufferCreateInfo externalBufferInfo = {};
   externalBufferInfo.sType =
@@ -521,21 +1424,31 @@ void* VulkanMemoryPool::allocate(int deviceId, VkDeviceSize bytes, VkDeviceSize 
   bufferInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                      VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+  if (context->caps().bufferDeviceAddress) bufferInfo.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
   bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
   VkBuffer buffer = VK_NULL_HANDLE;
   VkResult result = vkCreateBuffer(logDev, &bufferInfo, nullptr, &buffer);
   if (result != VK_SUCCESS) {
-    sd_printf("VulkanMemoryPool::allocate: vkCreateBuffer failed device=%d bytes=%llu res=%d\n",
-              deviceId, (unsigned long long)logicalSize, static_cast<int>(result));
+    // An out-of-memory result here is the same heap exhaustion the failover
+    // policy handles for vkAllocateMemory (e.g. a request no heap can hold).
+    const bool bufferOutOfMemory = isOutOfMemoryResult(result);
+    reportAllocationFailure(
+        std::string("VulkanMemoryPool::allocate: vkCreateBuffer failed") +
+        (bufferOutOfMemory ? " (out of memory)" : "") + " device=" +
+        std::to_string(deviceId) + " bytes=" +
+        std::to_string(static_cast<unsigned long long>(logicalSize)) + " res=" +
+        vkResultName(result));
+    tl_lastAllocationOutOfMemory = bufferOutOfMemory;
     return nullptr;
   }
 
   VkMemoryRequirements requirements = {};
   vkGetBufferMemoryRequirements(logDev, buffer, &requirements);
   if (requirements.size == 0 || requirements.memoryTypeBits == 0) {
-    sd_printf("VulkanMemoryPool::allocate: invalid buffer memory requirements device=%d\n",
-              deviceId);
+    reportAllocationFailure(
+        "VulkanMemoryPool::allocate: invalid buffer memory requirements device=" +
+        std::to_string(deviceId));
     vkDestroyBuffer(logDev, buffer, nullptr);
     return nullptr;
   }
@@ -545,34 +1458,6 @@ void* VulkanMemoryPool::allocate(int deviceId, VkDeviceSize bytes, VkDeviceSize 
   if (alignment == 0) alignment = 1;
   const VkDeviceSize reservedSize = requirements.size;
 
-  // The configured budget is a hard device-memory limit. Crossing it is OOM;
-  // it must never change the memory placement selected for the allocation.
-  int64_t envBudget = sd::Environment::getInstance().maxDeviceMemory();
-  if (envBudget > 0) {
-    uint64_t trackedUsage = 0;
-    {
-      std::lock_guard<std::mutex> dlk(devicesMtx_);
-      if (static_cast<size_t>(deviceId) < deviceStates_.size() &&
-          deviceStates_[static_cast<size_t>(deviceId)]) {
-        trackedUsage = deviceStates_[static_cast<size_t>(deviceId)]->trackedBytes.load(
-            std::memory_order_relaxed);
-      }
-    }
-    if (trackedUsage + static_cast<uint64_t>(reservedSize) >
-        static_cast<uint64_t>(envBudget)) {
-      sd_printf("VulkanMemoryPool::allocate: device budget exceeded device=%d "
-                "trackedBytes=%llu + req=%llu > budget=%lld\n",
-                deviceId, (unsigned long long)trackedUsage,
-                (unsigned long long)reservedSize, (long long)envBudget);
-      DSP_DIAG(MEMORY,
-        "VulkanMemoryPool: DEVICE_BUDGET_EXCEEDED device=%d trackedBytes=%llu req=%llu budget=%lld",
-        deviceId, (unsigned long long)trackedUsage,
-        (unsigned long long)reservedSize, (long long)envBudget);
-      vkDestroyBuffer(logDev, buffer, nullptr);
-      return nullptr;
-    }
-  }
-
   const bool isDedicated =
       reservedSize >= dedicatedThreshold_ ||
       (context->hasExternalDeviceSharing() &&
@@ -581,33 +1466,41 @@ void* VulkanMemoryPool::allocate(int deviceId, VkDeviceSize bytes, VkDeviceSize 
   VkPhysicalDeviceMemoryProperties memoryProperties = {};
   vkGetPhysicalDeviceMemoryProperties(phys, &memoryProperties);
 
+  // Placement is chosen from this device's own memory model (caps().uma):
+  // UMA maps its host-visible device-local memory; a discrete GPU gets plain
+  // VRAM from its main heap (cudaMalloc) and is never host-mapped, so every
+  // host transfer goes through the stream's staging buffers.
+  const bool uma = context->caps().uma;
   const VkMemoryPropertyFlags hostPreference =
       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-  const uint32_t memTypeIdx = findMemoryType(
-      phys, requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-      hostPreference);
+  const uint32_t memTypeIdx =
+      findDeviceMemoryType(phys, requirements.memoryTypeBits, uma);
   if (memTypeIdx == UINT32_MAX) {
-    sd_printf("VulkanMemoryPool::allocate: no compatible DEVICE_LOCAL memory type device=%d\n",
-              deviceId);
+    reportAllocationFailure(
+        "VulkanMemoryPool::allocate: no compatible DEVICE_LOCAL memory type device=" +
+        std::to_string(deviceId) + " memoryTypeBits=" +
+        std::to_string(requirements.memoryTypeBits));
     vkDestroyBuffer(logDev, buffer, nullptr);
     return nullptr;
   }
 
   const VkMemoryPropertyFlags selectedFlags =
       memoryProperties.memoryTypes[memTypeIdx].propertyFlags;
-  const bool hostVisible = (selectedFlags & hostPreference) == hostPreference;
+  const uint32_t heapIndex = memoryProperties.memoryTypes[memTypeIdx].heapIndex;
+  const bool hostVisible =
+      uma && (selectedFlags & hostPreference) == hostPreference;
   const char* memoryTypeName =
       hostVisible ? "DEVICE_LOCAL|HOST_VISIBLE|COHERENT" : "DEVICE_LOCAL";
 
   if (isDedicated) {
     void* ptr = allocateDedicated(
         deviceId, logDev, buffer, memTypeIdx, selectedFlags, logicalSize,
-        reservedSize, hostVisible, context->hasExternalDeviceSharing());
+        reservedSize, hostVisible, context->hasExternalDeviceSharing(), false);
     if (ptr == nullptr) {
       vkDestroyBuffer(logDev, buffer, nullptr);
       return nullptr;
     }
-    diagPlacement(deviceId, logicalSize, memoryTypeName);
+    diagPlacement(deviceId, logicalSize, memoryTypeName, memTypeIdx, heapIndex);
     return ptr;
   }
 
@@ -623,17 +1516,26 @@ void* VulkanMemoryPool::allocate(int deviceId, VkDeviceSize bytes, VkDeviceSize 
   auto [block, offset] = findOrCreateBlock(
       state, deviceId, memTypeIdx, reservedSize, alignment);
   if (block == nullptr) {
-    sd_printf("VulkanMemoryPool::allocate: DEVICE_LOCAL block allocation failed device=%d\n",
-              deviceId);
+    // findOrCreateBlock/makeBlock recorded the specific cause (out of memory
+    // with heap figures, or Vulkan error).
+    if (tl_lastAllocationError.empty()) {
+      reportAllocationFailure(
+          "VulkanMemoryPool::allocate: DEVICE_LOCAL block allocation failed device=" +
+          std::to_string(deviceId) + " " +
+          describeMemoryType(deviceId, phys, memTypeIdx) + " requested=" +
+          std::to_string(static_cast<unsigned long long>(reservedSize)));
+    }
     vkDestroyBuffer(logDev, buffer, nullptr);
     return nullptr;
   }
 
   result = vkBindBufferMemory(logDev, buffer, block->memory, offset);
   if (result != VK_SUCCESS) {
-    sd_printf("VulkanMemoryPool::allocate: vkBindBufferMemory failed "
-              "device=%d offset=%llu res=%d\n",
-              deviceId, (unsigned long long)offset, static_cast<int>(result));
+    reportAllocationFailure(
+        "VulkanMemoryPool::allocate: vkBindBufferMemory failed device=" +
+        std::to_string(deviceId) + " offset=" +
+        std::to_string(static_cast<unsigned long long>(offset)) + " res=" +
+        vkResultName(result));
     block->reclaim(offset, reservedSize);
     vkDestroyBuffer(logDev, buffer, nullptr);
     return nullptr;
@@ -650,10 +1552,19 @@ void* VulkanMemoryPool::allocate(int deviceId, VkDeviceSize bytes, VkDeviceSize 
   if (hostVisible && block->mappedBase != nullptr) {
     ptr = static_cast<uint8_t*>(block->mappedBase) + offset;
   } else {
-    std::lock_guard<std::mutex> sentLk(sentinelMtx_);
-    auto sentinel = std::make_unique<uint8_t>(0xAB);
-    ptr = sentinel.get();
-    sentinelStore_.push_back(std::move(sentinel));
+    // DEVICE_LOCAL only: reserve a unique token RANGE sized to logicalSize
+    // (never dereferenced) so an interior pointer within it can be resolved
+    // back to this suballocation via rangeIndex_.
+    ptr = reserveTokenRange(logicalSize);
+    if (ptr == nullptr) {
+      reportAllocationFailure(
+          "VulkanMemoryPool::allocate: token range reservation failed device=" +
+          std::to_string(deviceId) + " bytes=" +
+          std::to_string(static_cast<unsigned long long>(logicalSize)));
+      block->reclaim(offset, reservedSize);
+      vkDestroyBuffer(logDev, buffer, nullptr);
+      return nullptr;
+    }
   }
 
   VulkanAllocRecord record;
@@ -666,16 +1577,22 @@ void* VulkanMemoryPool::allocate(int deviceId, VkDeviceSize bytes, VkDeviceSize 
   record.blockKey = blockKey;
   record.offsetInBlock = offset;
   record.buffer = buffer;
+  record.bufferUsage = bufferInfo.usage;
+  record.allocationFlags = context->caps().bufferDeviceAddress ? VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT : 0;
   record.logicalDevice = logDev;
   record.logicalSize = logicalSize;
+  record.bufferSize = storageWordPaddedSize(logicalSize);
   record.reservedSize = reservedSize;
   record.backingMemory = block->memory;
   record.backingSize = block->blockSize;
   record.externalShareable = block->externalShareable;
+  record.generation = nextGeneration_.fetch_add(1, std::memory_order_relaxed);
 
   {
     std::lock_guard<std::mutex> rlk(registryMtx_);
+    // See allocateDedicated(): invariant 1 is enforced by the public entries.
     registry_[ptr] = record;
+    rangeIndex_[reinterpret_cast<uintptr_t>(ptr)] = logicalSize;
   }
 
   state.trackedBytes.fetch_add(
@@ -686,11 +1603,12 @@ void* VulkanMemoryPool::allocate(int deviceId, VkDeviceSize bytes, VkDeviceSize 
   }
   mgr.trackAllocation(deviceId, static_cast<size_t>(reservedSize));
 
-  diagPlacement(deviceId, logicalSize, memoryTypeName);
+  diagPlacement(deviceId, logicalSize, memoryTypeName, memTypeIdx, heapIndex);
   return ptr;
 }
 
-void* VulkanMemoryPool::allocateHostVisible(int deviceId, VkDeviceSize bytes) {
+void* VulkanMemoryPool::allocateHostVisiblePlacement(int deviceId, VkDeviceSize bytes) {
+  tl_lastAllocationError.clear();
   VulkanDeviceManager& manager = VulkanDeviceManager::getInstance();
   if (!manager.initialize() || deviceId < 0 ||
       deviceId >= manager.deviceCount() || bytes == 0) {
@@ -708,21 +1626,23 @@ void* VulkanMemoryPool::allocateHostVisible(int deviceId, VkDeviceSize bytes) {
 
   VkBufferCreateInfo bufferInfo = {};
   bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-  bufferInfo.size = bytes;
+  bufferInfo.size = checkedBufferExtent(context, bytes);
+  if (bufferInfo.size == 0) return nullptr;
   bufferInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                      VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+  if (context->caps().bufferDeviceAddress) bufferInfo.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
   bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
   VkBuffer buffer = VK_NULL_HANDLE;
   VkResult result =
       vkCreateBuffer(logicalDevice, &bufferInfo, nullptr, &buffer);
   if (result != VK_SUCCESS) {
-    sd_printf(
-        "VulkanMemoryPool::allocateHostVisible: vkCreateBuffer failed "
-        "device=%d bytes=%llu res=%d\n",
-        deviceId, static_cast<unsigned long long>(bytes),
-        static_cast<int>(result));
+    reportAllocationFailure(
+        "VulkanMemoryPool::allocateHostVisible: vkCreateBuffer failed device=" +
+        std::to_string(deviceId) + " bytes=" +
+        std::to_string(static_cast<unsigned long long>(bytes)) + " res=" +
+        vkResultName(result));
     return nullptr;
   }
 
@@ -735,10 +1655,10 @@ void* VulkanMemoryPool::allocateHostVisible(int deviceId, VkDeviceSize bytes) {
       physicalDevice, requirements.memoryTypeBits, required,
       VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
   if (memoryType == UINT32_MAX) {
-    sd_printf(
+    reportAllocationFailure(
         "VulkanMemoryPool::allocateHostVisible: no HOST_VISIBLE|HOST_COHERENT "
-        "memory type for device=%d\n",
-        deviceId);
+        "memory type for device=" +
+        std::to_string(deviceId));
     vkDestroyBuffer(logicalDevice, buffer, nullptr);
     return nullptr;
   }
@@ -749,14 +1669,393 @@ void* VulkanMemoryPool::allocateHostVisible(int deviceId, VkDeviceSize bytes) {
       properties.memoryTypes[memoryType].propertyFlags;
   void* ptr = allocateDedicated(
       deviceId, logicalDevice, buffer, memoryType, selectedFlags, bytes,
-      requirements.size, true, false);
+      requirements.size, true, false, true);
   if (ptr == nullptr) {
     vkDestroyBuffer(logicalDevice, buffer, nullptr);
     return nullptr;
   }
 
-  diagPlacement(deviceId, bytes, "HOST_VISIBLE|HOST_COHERENT");
+  diagPlacement(deviceId, bytes, "HOST_VISIBLE|HOST_COHERENT", memoryType,
+                properties.memoryTypes[memoryType].heapIndex);
   return ptr;
+}
+
+// ── Out-of-memory failover (CudaMemoryPool::allocateFailover port) ─────────
+//
+// The device-selection policy — reason naming, candidate admission (10%
+// margin + failover floor), exclusions, ordering, the memory-pressure event
+// and the host-memory limit check, plus their diagnostics — is the shared
+// backend-neutral memory/DeviceFailoverPolicy.h that CudaMemoryPool uses.
+// Only the probes and allocation primitives below are Vulkan-specific.
+
+uint32_t VulkanMemoryPool::findHostResidentMemoryType(VkPhysicalDevice physDev,
+                                                      uint32_t typeFilter) {
+  VkPhysicalDeviceMemoryProperties memProps = {};
+  vkGetPhysicalDeviceMemoryProperties(physDev, &memProps);
+  const VkMemoryPropertyFlags required =
+      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+  uint32_t fallback = UINT32_MAX;
+  for (uint32_t i = 0; i < memProps.memoryTypeCount; ++i) {
+    if ((typeFilter & (1u << i)) == 0) continue;
+    const VkMemoryPropertyFlags flags = memProps.memoryTypes[i].propertyFlags;
+    if ((flags & required) != required) continue;
+    // A host-visible DEVICE_LOCAL type is the device's own memory (the BAR
+    // window on a discrete GPU, the only heap on UMA): not a host fallback.
+    if ((flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) continue;
+    if ((flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0) return i;
+    if (fallback == UINT32_MAX) fallback = i;
+  }
+  return fallback;
+}
+
+bool VulkanMemoryPool::mainDeviceHeapMemory(int deviceId, uint64_t& freeBytes,
+                                            uint64_t& totalBytes) const {
+  freeBytes = 0;
+  totalBytes = 0;
+  VulkanDeviceManager& mgr = VulkanDeviceManager::getInstance();
+  if (!mgr.initialize() || deviceId < 0 || deviceId >= mgr.deviceCount()) {
+    return false;
+  }
+  auto* context = VulkanDeviceContext::getContext(deviceId);
+  const VkPhysicalDevice phys =
+      context != nullptr ? context->physicalDevice() : VK_NULL_HANDLE;
+  if (phys == VK_NULL_HANDLE) return false;
+  const uint32_t memTypeIdx =
+      findDeviceMemoryType(phys, ~0u, context->caps().uma);
+  const uint32_t heapIndex = memoryTypeHeap(phys, memTypeIdx);
+  if (memTypeIdx == UINT32_MAX || heapIndex == UINT32_MAX) return false;
+
+  VkPhysicalDeviceMemoryProperties props = {};
+  vkGetPhysicalDeviceMemoryProperties(phys, &props);
+  uint64_t heapSize = 0;
+  uint64_t budget = 0;
+  uint64_t usage = 0;
+  if (mgr.getHeapBudget(deviceId, heapIndex, heapSize, budget, usage)) {
+    freeBytes = budget > usage ? budget - usage : 0u;
+  } else {
+    freeBytes = mgr.getFreeMemory(deviceId);
+  }
+  totalBytes = heapSize != 0 ? heapSize
+                             : static_cast<uint64_t>(props.memoryHeaps[heapIndex].size);
+  return true;
+}
+
+void* VulkanMemoryPool::allocateHostResident(int deviceId, VkDeviceSize bytes,
+                                             VulkanFailoverPlacement placement) {
+  auto* context = VulkanDeviceContext::getContext(deviceId);
+  const VkPhysicalDevice phys =
+      context != nullptr ? context->physicalDevice() : VK_NULL_HANDLE;
+  const VkDevice logDev = context != nullptr ? context->device() : VK_NULL_HANDLE;
+  if (phys == VK_NULL_HANDLE || logDev == VK_NULL_HANDLE) {
+    reportAllocationFailure(
+        "VulkanMemoryPool::allocateHostResident: no Vulkan context for deviceId=" +
+        std::to_string(deviceId));
+    return nullptr;
+  }
+
+  const VkDeviceSize logicalSize = bytes == 0 ? 1 : bytes;
+  // Host fallback memory is never exported, so the buffer carries no
+  // external-memory info (which could also exclude host memory types).
+  VkBufferCreateInfo bufferInfo = {};
+  bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+  bufferInfo.size = checkedBufferExtent(context, logicalSize);
+  if (bufferInfo.size == 0) return nullptr;
+  bufferInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                     VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                     VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+  if (context->caps().bufferDeviceAddress) bufferInfo.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+  bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+  VkBuffer buffer = VK_NULL_HANDLE;
+  VkResult result = vkCreateBuffer(logDev, &bufferInfo, nullptr, &buffer);
+  if (result != VK_SUCCESS) {
+    reportAllocationFailure(
+        "VulkanMemoryPool::allocateHostResident: vkCreateBuffer failed device=" +
+        std::to_string(deviceId) + " bytes=" +
+        std::to_string(static_cast<unsigned long long>(logicalSize)) + " res=" +
+        vkResultName(result));
+    return nullptr;
+  }
+
+  VkMemoryRequirements requirements = {};
+  vkGetBufferMemoryRequirements(logDev, buffer, &requirements);
+  const uint32_t memTypeIdx =
+      findHostResidentMemoryType(phys, requirements.memoryTypeBits);
+  if (memTypeIdx == UINT32_MAX) {
+    // UMA devices (all memory device-local) have no separate host tier: their
+    // device memory already is host memory.
+    reportAllocationFailure(
+        "VulkanMemoryPool::allocateHostResident: no host-resident "
+        "(HOST_VISIBLE|HOST_COHERENT, not DEVICE_LOCAL) memory type device=" +
+        std::to_string(deviceId) + " memoryTypeBits=" +
+        std::to_string(requirements.memoryTypeBits));
+    vkDestroyBuffer(logDev, buffer, nullptr);
+    return nullptr;
+  }
+
+  VkPhysicalDeviceMemoryProperties props = {};
+  vkGetPhysicalDeviceMemoryProperties(phys, &props);
+  const VkMemoryPropertyFlags selectedFlags =
+      props.memoryTypes[memTypeIdx].propertyFlags;
+  // Mapped like a UMA allocation and owned by deviceId (hostAllocation=false):
+  // consumers bind, copy and fill it as deviceId's memory.
+  void* ptr = allocateDedicated(deviceId, logDev, buffer, memTypeIdx,
+                                selectedFlags, logicalSize, requirements.size,
+                                /*hostVisible=*/true,
+                                /*externalShareable=*/false,
+                                /*hostAllocation=*/false, placement);
+  if (ptr == nullptr) {
+    vkDestroyBuffer(logDev, buffer, nullptr);
+    return nullptr;
+  }
+  diagPlacement(deviceId, logicalSize,
+                placement == VulkanFailoverPlacement::PINNED_HOST
+                    ? "FAILOVER_PINNED_HOST|HOST_VISIBLE|HOST_COHERENT"
+                    : "FAILOVER_HOST_RESIDENT|HOST_VISIBLE|HOST_COHERENT",
+                memTypeIdx, props.memoryTypes[memTypeIdx].heapIndex);
+  return ptr;
+}
+
+void* VulkanMemoryPool::allocateFailover(int deviceId, VkDeviceSize bytes,
+                                         VkDeviceSize alignment,
+                                         bool skipSameDeviceRetry) {
+  // A host-resident dedicated allocation starts at offset 0 of its own
+  // memory object, which satisfies every buffer alignment.
+  (void)alignment;
+  static const char* const kWho = "VulkanMemoryPool::allocateFailover";
+  const VkDeviceSize logicalSize = bytes == 0 ? 1 : bytes;
+  const size_t size = static_cast<size_t>(logicalSize);
+  const char* failoverReason = sd::memory::failoverReasonName(skipSameDeviceRetry);
+  // The device-memory failure that triggered failover (empty on the
+  // proactive soft-limit route).
+  const std::string primaryFailure = tl_lastAllocationError;
+  std::vector<std::string> notes;
+  auto composeError = [&](const std::string& outcome) {
+    std::string text = primaryFailure;
+    for (const auto& note : notes) {
+      if (!text.empty()) text += "; ";
+      text += note;
+    }
+    if (!text.empty()) text += "; ";
+    return text + outcome;
+  };
+  auto fail = [&](const std::string& outcome) -> void* {
+    tl_lastAllocationError = composeError(outcome);
+    tl_lastAllocationOutOfMemory = true;
+    sd_debug("%s: %s\n", kWho, tl_lastAllocationError.c_str());
+    return nullptr;
+  };
+
+  tl_failoverHardLimitExceeded = false;
+  sd::memory::logFailoverBegin(kWho, failoverReason, deviceId, size,
+                               skipSameDeviceRetry, nullptr);
+
+  VulkanDeviceManager& mgr = VulkanDeviceManager::getInstance();
+  if (!mgr.initialize() || deviceId < 0 || deviceId >= mgr.deviceCount()) {
+    return fail(std::string(kWho) + ": invalid deviceId=" + std::to_string(deviceId));
+  }
+
+  uint64_t currentFreeMem = 0;
+  uint64_t currentTotalMem = 0;
+  mainDeviceHeapMemory(deviceId, currentFreeMem, currentTotalMem);
+  if (DSP_DIAG_ENABLED(MEMORY)) {
+    uint64_t poolUsed = 0;
+    uint64_t poolReserved = 0;
+    getMemoryPoolStats(deviceId, poolUsed, poolReserved);
+    const size_t mcHost =
+        sd::memory::MemoryCounter::getInstance().allocatedGroup(sd::memory::MemoryType::HOST);
+    sd_printf("%s: MEMORY DIAGNOSTIC on device %d:\n"
+              "  main heap: free=%llu MB, total=%llu MB\n"
+              "  Pool: used=%llu MB, reserved=%llu MB\n"
+              "  MemoryCounter: hostGroup=%zu MB\n"
+              "  Pinned host fallback: %llu MB\n"
+              "  Requested: %zu bytes (%.2f MB)\n",
+              kWho, deviceId,
+              (unsigned long long)(currentFreeMem >> 20),
+              (unsigned long long)(currentTotalMem >> 20),
+              (unsigned long long)(poolUsed >> 20),
+              (unsigned long long)(poolReserved >> 20), mcHost / (1024 * 1024),
+              (unsigned long long)(pinnedHostBytesUsed_.load() >> 20), size,
+              size / (1024.0 * 1024.0));
+  }
+
+  // Step 1: trim this device's pool and retry on the SAME device. The local
+  // attempt (allocateOnDevice) already did exactly that before failing:
+  // findOrCreateBlock releases this device's unused cached blocks and retries
+  // makeBlock, allocateDedicated trim()s and retries vkAllocateMemory.
+  // Skipped on the proactive soft-limit route (skipSameDeviceRetry), which
+  // reaches here before any local attempt.
+  if (!skipSameDeviceRetry) {
+    DSP_DIAG(MEMORY,
+             "ALLOCATE_FAILOVER_STEP1: device=%d same-device trim-and-retry exhausted by the local attempt",
+             deviceId);
+  }
+
+  // Step 2: every OTHER device with room. Non-peer devices are never blocked.
+  // Vulkan has no peer binding: a buffer on another device cannot be bound by
+  // this device's pipelines (cross-device reads are transfer copies, ADR-0111),
+  // so every candidate is non-peer and — like CUDA's non-peer branch, whose
+  // managed allocation is host-resident for the requesting device — the
+  // allocation becomes host memory mapped for THIS device.
+  const int deviceCount = mgr.deviceCount();
+  std::vector<sd::memory::FailoverCandidate> candidates =
+      sd::memory::collectFailoverCandidates(
+          deviceCount, deviceCount, deviceId, size,
+          [this](int d) { return isDeviceExcludedFromFailover(d); },
+          [this](int d, size_t& freeMem, size_t& totalMem, bool& isPeer) {
+            isPeer = false;
+            // Trim before measuring: cached unused blocks count as used.
+            trim(d);
+            uint64_t freeBytes = 0;
+            uint64_t totalBytes = 0;
+            if (!mainDeviceHeapMemory(d, freeBytes, totalBytes)) {
+              sd::memory::logFailoverCandidateSkip(d, "heap-query-failed");
+              return false;
+            }
+            freeMem = static_cast<size_t>(freeBytes);
+            totalMem = static_cast<size_t>(totalBytes);
+            return true;
+          });
+  sd::memory::sortFailoverCandidates(candidates);
+  sd::memory::logFailoverCandidates(kWho, failoverReason, deviceId, deviceCount,
+                                    candidates, size, "non-peer/host-resident");
+
+  // MEMORY PRESSURE EVENT: record it and let the callback veto failover.
+  const sd::memory::MemoryPressureEvent event = sd::memory::makeMemoryPressureEvent(
+      deviceId, size, static_cast<size_t>(currentFreeMem), candidates);
+  {
+    std::lock_guard<std::mutex> lock(pressureEventMutex_);
+    lastPressureEvent_ = event;
+    memoryPressureDetected_.store(true);
+  }
+  {
+    std::lock_guard<std::mutex> lock(callbackMutex_);
+    if (memoryPressureCallback_ && !memoryPressureCallback_(event)) {
+      return fail(std::string(kWho) +
+                  ": memory-pressure callback rejected failover on device " +
+                  std::to_string(deviceId));
+    }
+  }
+
+  for (const auto& candidate : candidates) {
+    sd_debug("%s: Trying device %d (%s, free: %zu MB) for %zu bytes\n", kWho,
+             candidate.id, "non-peer/host-resident", candidate.freeMem / (1024 * 1024), size);
+    void* ptr = allocateHostResident(deviceId, logicalSize,
+                                     VulkanFailoverPlacement::HOST_RESIDENT);
+    if (ptr != nullptr) {
+      sd::memory::logFailoverChosenHostResident(kWho, failoverReason, "host-resident",
+                                                deviceId, candidate.id, deviceId, size,
+                                                candidate.freeMem);
+      tl_lastAllocationError = composeError(
+          std::string(kWho) + ": CHOSEN kind=host-resident requestedDevice=" +
+          std::to_string(deviceId) + " candidateDevice=" + std::to_string(candidate.id) +
+          " actualDeviceId=" + std::to_string(deviceId) + " bytes=" + std::to_string(size));
+      return ptr;
+    }
+    DSP_DIAG(MEMORY,
+             "ALLOCATE_FAILOVER_CANDIDATE_FAILED: device=%d kind=host-resident message=%s bytes=%zu",
+             candidate.id, tl_lastAllocationError.c_str(), size);
+    notes.push_back("host-resident (candidate device " + std::to_string(candidate.id) +
+                    ") failed: " + tl_lastAllocationError);
+    // Every non-peer candidate yields the same placement (host memory for this
+    // device), so the remaining candidates would fail identically.
+    break;
+  }
+
+  // Step 3: last-resort host memory for the requesting device, admitted
+  // against MemoryCounter's HOST group and the pinned-host limit.
+  const uint64_t limit = pinnedHostBytesLimit_.load();
+  const uint64_t currentUsage = pinnedHostBytesUsed_.load();
+  size_t hostGroupUsed = 0;
+  const sd::memory::HostFallbackVerdict verdict = sd::memory::checkHostFallbackLimits(
+      kWho, deviceId, size, static_cast<size_t>(currentUsage),
+      static_cast<size_t>(limit), &hostGroupUsed);
+  if (verdict != sd::memory::HostFallbackVerdict::ALLOWED) {
+    tl_failoverHardLimitExceeded = true;
+  }
+  if (verdict == sd::memory::HostFallbackVerdict::HOST_LIMIT_EXCEEDED) {
+    return fail(std::string(kWho) +
+                ": all devices exhausted and total host memory (primary buffers + pinned "
+                "fallback) would exceed the host memory limit. Set SD_MAX_PRIMARY_BYTES to "
+                "increase the host limit.");
+  }
+  if (verdict == sd::memory::HostFallbackVerdict::PINNED_LIMIT_EXCEEDED) {
+    return fail(std::string(kWho) +
+                ": all devices exhausted and the pinned host memory limit is exceeded. Set "
+                "SD_CUDA_PINNED_HOST_LIMIT (in MB) to increase the limit.");
+  }
+
+  // Charge before allocating so a concurrent free can never under-count.
+  pinnedHostBytesUsed_.fetch_add(static_cast<uint64_t>(logicalSize));
+  void* ptr = allocateHostResident(deviceId, logicalSize,
+                                   VulkanFailoverPlacement::PINNED_HOST);
+  if (ptr != nullptr) {
+    sd::memory::logFailoverChosenPinnedHost(kWho, failoverReason, deviceId, size,
+                                            static_cast<size_t>(pinnedHostBytesUsed_.load()),
+                                            hostGroupUsed);
+    tl_lastAllocationError = composeError(
+        std::string(kWho) + ": CHOSEN kind=pinned-host requestedDevice=" +
+        std::to_string(deviceId) + " actualDeviceId=" + std::to_string(deviceId) +
+        " bytes=" + std::to_string(size) + " pinnedUsed=" +
+        std::to_string(static_cast<unsigned long long>(pinnedHostBytesUsed_.load() >> 20)) +
+        " MB");
+    return ptr;
+  }
+  pinnedHostBytesUsed_.fetch_sub(static_cast<uint64_t>(logicalSize));
+  notes.push_back("pinned-host failed: " + tl_lastAllocationError);
+
+  DSP_DIAG(MEMORY,
+           "ALLOCATE_FAILOVER_FAILED: reason=%s currentDevice=%d requestedBytes=%zu message=%s",
+           failoverReason, deviceId, size, tl_lastAllocationError.c_str());
+  return fail(std::string(kWho) + ": all allocation attempts failed for " +
+              std::to_string(size) + " bytes on device " + std::to_string(deviceId));
+}
+
+bool VulkanMemoryPool::isPinnedHostAllocation(void* ptr) const {
+  std::lock_guard<std::mutex> rlk(registryMtx_);
+  VulkanAllocRecord record;
+  VkDeviceSize byteOffset = 0;
+  return resolveRecordLocked(ptr, record, byteOffset) &&
+         record.failoverPlacement == VulkanFailoverPlacement::PINNED_HOST;
+}
+
+void VulkanMemoryPool::setSoftLimitPercent(int percent) {
+  if (percent < 0) percent = 0;
+  if (percent > 100) percent = 100;
+  softLimitPercent_.store(percent, std::memory_order_relaxed);
+  if (sd::Environment::getInstance().isVerbose()) {
+    sd_printf("VulkanMemoryPool: Soft limit set to %d%% (0=disabled)\n", percent);
+  }
+}
+
+void VulkanMemoryPool::addExcludedFailoverDevice(int deviceId) {
+  excludedFailoverDevices_.add(deviceId);
+  sd_debug("VulkanMemoryPool: Device %d added to failover exclusion list\n", deviceId);
+}
+
+void VulkanMemoryPool::removeExcludedFailoverDevice(int deviceId) {
+  excludedFailoverDevices_.remove(deviceId);
+  sd_debug("VulkanMemoryPool: Device %d removed from failover exclusion list\n", deviceId);
+}
+
+void VulkanMemoryPool::clearExcludedFailoverDevices() {
+  excludedFailoverDevices_.clear();
+  sd_debug("VulkanMemoryPool: Failover exclusion list cleared\n", "");
+}
+
+bool VulkanMemoryPool::isDeviceExcludedFromFailover(int deviceId) const {
+  return excludedFailoverDevices_.contains(deviceId);
+}
+
+void VulkanMemoryPool::setMemoryPressureCallback(
+    sd::memory::MemoryPressureCallback callback) {
+  std::lock_guard<std::mutex> lock(callbackMutex_);
+  memoryPressureCallback_ = std::move(callback);
+}
+
+sd::memory::MemoryPressureEvent VulkanMemoryPool::getLastMemoryPressureEvent() const {
+  std::lock_guard<std::mutex> lock(pressureEventMutex_);
+  return lastPressureEvent_;
 }
 
 // ── free ──────────────────────────────────────────────────────────────────
@@ -766,12 +2065,41 @@ bool VulkanMemoryPool::free(void* ptr, uint64_t timelineValue) {
 
   VulkanAllocRecord rec;
   bool found = false;
+  bool consumedTombstone = false;
   {
     std::lock_guard<std::mutex> rlk(registryMtx_);
-    auto it = registry_.find(ptr);
-    if (it == registry_.end()) return false;
-    rec   = it->second;
-    found = true;
+    // An allocation invalidated by suspendRelease(): its Vulkan objects are
+    // already gone, only the address reservation is left to drop.
+    consumedTombstone = releaseInvalidatedLocked(ptr);
+    auto it = consumedTombstone ? registry_.end() : registry_.find(ptr);
+    if (consumedTombstone) {
+      // Reclaimed below, once registryMtx_ is released.
+    } else if (it == registry_.end()) {
+      // Unlike CUDA, where the driver itself rejects freeing a non-base
+      // device pointer with cudaErrorInvalidValue, Vulkan has no hardware
+      // equivalent: reject loudly here instead of silently doing nothing.
+      VulkanAllocRecord interiorRecord;
+      VkDeviceSize interiorOffset = 0;
+      if (resolveRecordLocked(ptr, interiorRecord, interiorOffset) &&
+          interiorOffset != 0) {
+        const void* base =
+            static_cast<const uint8_t*>(ptr) - interiorOffset;
+        sd_printf(
+            "ERROR: VulkanMemoryPool::free: refusing to free interior "
+            "pointer %p (base=%p offset=%llu); free the allocation's base "
+            "pointer returned by allocate()/allocateHostVisible() instead\n",
+            ptr, base, (unsigned long long)interiorOffset);
+      }
+      return false;
+    } else {
+      rec   = it->second;
+      found = true;
+    }
+  }
+  if (consumedTombstone) {
+    std::lock_guard<std::mutex> dlk(devicesMtx_);
+    reclaimReleasedQuarantineLocked();
+    return true;
   }
   if (!found) return false;
 
@@ -780,12 +2108,14 @@ bool VulkanMemoryPool::free(void* ptr, uint64_t timelineValue) {
   auto* statePtr = ensureDeviceState(rec.deviceId);
   if (!statePtr) {
     // Shouldn't happen — free allocation without a state?  Reclaim immediately.
-    doReclaim(ptr);
+    doReclaim(ptr, true, rec.generation);
     return true;
   }
   {
     std::lock_guard<std::mutex> slk(statePtr->mtx);
-    statePtr->retireList.push_back({ptr, timelineValue});
+    // The entry carries the identity being freed: the deferred reclaim acts
+    // on exactly this allocation (allocation identity invariant 2).
+    statePtr->retireList.push_back({ptr, timelineValue, rec.generation});
   }
   return true;
 }
@@ -801,9 +2131,9 @@ void VulkanMemoryPool::sweep(int deviceId, uint64_t completedTimeline) {
   std::lock_guard<std::mutex> slk(statePtr->mtx);
   auto& rl = statePtr->retireList;
   while (!rl.empty() && rl.front().timelineStamp <= completedTimeline) {
-    void* ptr = rl.front().ptr;
+    const DeviceState::RetireEntry entry = rl.front();
     rl.pop_front();
-    doReclaim(ptr);
+    doReclaim(entry.ptr, true, entry.generation);
   }
 }
 
@@ -826,8 +2156,31 @@ void VulkanMemoryPool::freeImmediate(void* ptr) {
   }
 }
 
+bool VulkanMemoryPool::freeImmediateIfGeneration(void* ptr, uint64_t generation) {
+  if (ptr == nullptr) return false;
+  if (generation == 0) {
+    freeImmediate(ptr);
+    return true;
+  }
+  std::lock_guard<std::mutex> dlk(devicesMtx_);
+  if (!doReclaim(ptr, true, generation)) return false;
+  // Drop a retire entry queued for this same identity, never another one's.
+  for (auto& statePtr : deviceStates_) {
+    if (!statePtr) continue;
+    std::lock_guard<std::mutex> slk(statePtr->mtx);
+    auto& rl = statePtr->retireList;
+    rl.erase(std::remove_if(rl.begin(), rl.end(),
+                            [ptr, generation](const DeviceState::RetireEntry& e) {
+                              return e.ptr == ptr && e.generation == generation;
+                            }),
+             rl.end());
+  }
+  return true;
+}
+
 bool VulkanMemoryPool::freeSynchronized(void* ptr) {
   if (ptr == nullptr) return true;
+  if (releaseInvalidated(ptr)) return true;
 
   VulkanAllocRecord record;
   if (!queryRecord(ptr, record)) return false;
@@ -849,16 +2202,64 @@ bool VulkanMemoryPool::freeSynchronized(void* ptr) {
 // Bottom line: the caller must hold devicesMtx_ before calling doReclaim().
 // freeImmediate() acquires devicesMtx_ for this purpose.
 
-void VulkanMemoryPool::doReclaim(void* ptr, bool updateManagerAccounting) {
+bool VulkanMemoryPool::doReclaim(void* ptr, bool updateManagerAccounting,
+                                 uint64_t expectedGeneration) {
   // devicesMtx_ must be held by caller.
 
   VulkanAllocRecord rec;
+  bool consumedTombstone = false;
+  {
+    std::lock_guard<std::mutex> rlk(registryMtx_);
+    if (expectedGeneration != 0) {
+      // Allocation identity invariant 2: act on exactly this identity.
+      const int tombstone = releaseInvalidatedIfGenerationLocked(ptr, expectedGeneration);
+      if (tombstone < 0) return false;  // another identity's tombstone (counted)
+      consumedTombstone = tombstone > 0;
+      if (!consumedTombstone) {
+        auto live = registry_.find(ptr);
+        if (live == registry_.end() || live->second.generation != expectedGeneration) {
+          // Already released, or the address belongs to a later allocation.
+          staleGenerationFrees_.fetch_add(1, std::memory_order_relaxed);
+          return false;
+        }
+      }
+    } else {
+      consumedTombstone = releaseInvalidatedLocked(ptr);  // see free()
+    }
+  }
+  if (consumedTombstone) {
+    // A consumed tombstone may have cleared quarantined placements.
+    reclaimReleasedQuarantineLocked();
+    return true;
+  }
   {
     std::lock_guard<std::mutex> rlk(registryMtx_);
     auto it = registry_.find(ptr);
-    if (it == registry_.end()) return;
+    if (it != registry_.end() && expectedGeneration != 0 &&
+        it->second.generation != expectedGeneration) {
+      staleGenerationFrees_.fetch_add(1, std::memory_order_relaxed);
+      return false;
+    }
+    if (it == registry_.end()) {
+      // Same loud-rejection contract as free(): doReclaim() is also reached
+      // directly from freeImmediate(), bypassing free()'s own check.
+      VulkanAllocRecord interiorRecord;
+      VkDeviceSize interiorOffset = 0;
+      if (resolveRecordLocked(ptr, interiorRecord, interiorOffset) &&
+          interiorOffset != 0) {
+        const void* base =
+            static_cast<const uint8_t*>(ptr) - interiorOffset;
+        sd_printf(
+            "ERROR: VulkanMemoryPool::doReclaim: refusing to free interior "
+            "pointer %p (base=%p offset=%llu); free the allocation's base "
+            "pointer returned by allocate()/allocateHostVisible() instead\n",
+            ptr, base, (unsigned long long)interiorOffset);
+      }
+      return false;
+    }
     rec = it->second;
     registry_.erase(it);
+    rangeIndex_.erase(reinterpret_cast<uintptr_t>(ptr));
   }
 
   // VkBuffer lifetime ends only after the caller's retirement proof and
@@ -867,7 +2268,22 @@ void VulkanMemoryPool::doReclaim(void* ptr, bool updateManagerAccounting) {
     vkDestroyBuffer(rec.logicalDevice, rec.buffer, nullptr);
   }
 
-  if (updateManagerAccounting) {
+  // Failover host allocations were never charged to the device (see
+  // allocateDedicated); PINNED_HOST releases its pinned-host bytes instead
+  // (CudaMemoryPool::freePinnedHost's pinnedHostBytesUsed_ decrement).
+  const bool failoverAllocation =
+      rec.failoverPlacement != VulkanFailoverPlacement::NONE;
+  if (rec.failoverPlacement == VulkanFailoverPlacement::PINNED_HOST) {
+    const uint64_t bytes = static_cast<uint64_t>(rec.logicalSize);
+    uint64_t current = pinnedHostBytesUsed_.load(std::memory_order_relaxed);
+    uint64_t desired;
+    do {
+      desired = current >= bytes ? current - bytes : 0u;
+    } while (!pinnedHostBytesUsed_.compare_exchange_weak(
+        current, desired, std::memory_order_relaxed, std::memory_order_relaxed));
+  }
+
+  if (updateManagerAccounting && !failoverAllocation) {
     VulkanDeviceManager::getInstance().untrackAllocation(
         rec.deviceId, static_cast<size_t>(rec.reservedSize));
   }
@@ -885,7 +2301,7 @@ void VulkanMemoryPool::doReclaim(void* ptr, bool updateManagerAccounting) {
     } while (!counter.compare_exchange_weak(
         current, desired, std::memory_order_relaxed, std::memory_order_relaxed));
   };
-  if (owningState != nullptr) {
+  if (owningState != nullptr && !failoverAllocation) {
     subtractAtomic(owningState->trackedBytes,
                    static_cast<uint64_t>(rec.reservedSize));
     if (rec.dedicated) {
@@ -913,15 +2329,11 @@ void VulkanMemoryPool::doReclaim(void* ptr, bool updateManagerAccounting) {
       if (rec.hostVisible) vkUnmapMemory(rec.logicalDevice, dedMem);
       vkFreeMemory(rec.logicalDevice, dedMem, nullptr);
     }
-    // Remove sentinel if device-local.
+    // Release the token range if device-local.
     if (!rec.hostVisible) {
-      std::lock_guard<std::mutex> slk(sentinelMtx_);
-      sentinelStore_.erase(
-        std::remove_if(sentinelStore_.begin(), sentinelStore_.end(),
-                       [ptr](const std::unique_ptr<uint8_t>& p){ return p.get() == ptr; }),
-        sentinelStore_.end());
+      releaseTokenRange(ptr, rec.logicalSize);
     }
-    return;
+    return true;
   }
 
   // Suballocated: return span to the block.
@@ -933,25 +2345,58 @@ void VulkanMemoryPool::doReclaim(void* ptr, bool updateManagerAccounting) {
     blk->reclaim(rec.offsetInBlock, rec.reservedSize);
   }
 
-  // Remove sentinel for device-local suballocations.
+  // Release the token range for device-local suballocations.
   if (!rec.hostVisible) {
-    std::lock_guard<std::mutex> slk(sentinelMtx_);
-    sentinelStore_.erase(
-      std::remove_if(sentinelStore_.begin(), sentinelStore_.end(),
-                     [ptr](const std::unique_ptr<uint8_t>& p){ return p.get() == ptr; }),
-      sentinelStore_.end());
+    releaseTokenRange(ptr, rec.logicalSize);
   }
-
+  return true;
 }
 
-// ── queryRecord ───────────────────────────────────────────────────────────
+// ── resolveRecord / queryRecord ────────────────────────────────────────────
+
+bool VulkanMemoryPool::resolveRecordLocked(const void* ptr, VulkanAllocRecord& record,
+                                           VkDeviceSize& byteOffset) const {
+  if (ptr == nullptr) return false;
+  const auto target = reinterpret_cast<uintptr_t>(ptr);
+  // Same std::map + upper_bound() + decrement + bounds-check pattern
+  // CudaMemoryPool uses to resolve an interior device pointer to its owning
+  // allocation; here it closes the gap Vulkan's opaque tokens otherwise leave
+  // open for view/interior pointers.
+  auto it = rangeIndex_.upper_bound(target);
+  if (it == rangeIndex_.begin()) return false;
+  --it;
+  const uintptr_t base = it->first;
+  const VkDeviceSize size = it->second;
+  const uintptr_t offset = target - base;
+  if (offset >= size) return false;  // past the end of this allocation
+  auto recIt = registry_.find(reinterpret_cast<void*>(base));
+  if (recIt == registry_.end()) return false;
+  record = recIt->second;
+  byteOffset = static_cast<VkDeviceSize>(offset);
+  return true;
+}
+
+bool VulkanMemoryPool::resolveRecord(void* ptr, VulkanAllocRecord& record,
+                                     VkDeviceSize& byteOffset) const {
+  std::lock_guard<std::mutex> rlk(registryMtx_);
+  return resolveRecordLocked(ptr, record, byteOffset);
+}
 
 bool VulkanMemoryPool::queryRecord(void* ptr, VulkanAllocRecord& record) const {
+  VkDeviceSize byteOffset = 0;
+  return resolveRecord(ptr, record, byteOffset);
+}
+
+bool VulkanMemoryPool::isHostAddressable(const void* ptr) const {
   std::lock_guard<std::mutex> rlk(registryMtx_);
-  auto it = registry_.find(ptr);
-  if (it == registry_.end()) return false;
-  record = it->second;
-  return true;
+  VulkanAllocRecord record;
+  VkDeviceSize byteOffset = 0;
+  // Memory the pool does not know is assumed host-addressable (unchanged
+  // existing semantic); a resolved allocation is addressable only if it has
+  // a host mapping, regardless of whether ptr is its base or an interior
+  // pointer into it.
+  if (!resolveRecordLocked(ptr, record, byteOffset)) return true;
+  return record.mappedPtr != nullptr;
 }
 
 // ── checked synchronous transfers ─────────────────────────────────────────
@@ -1197,10 +2642,14 @@ bool VulkanMemoryPool::copyHostToDeviceAsync(
     VkDeviceSize srcOffset) {
   if (bytes == 0) return true;
   VulkanAllocRecord record;
+  VkDeviceSize dstInterior = 0;
+  // dstDevice may itself be an interior pointer; bound-check dstOffset against
+  // the space remaining after dstDevice's own offset into its allocation, and
+  // let enqueueCopy fold both offsets into the actual VkBufferCopy region.
   return dstDevice != nullptr && srcHost != nullptr && stream != nullptr &&
-         queryRecord(dstDevice, record) &&
-         dstOffset <= record.logicalSize &&
-         bytes <= record.logicalSize - dstOffset &&
+         resolveRecord(dstDevice, record, dstInterior) &&
+         dstOffset <= record.logicalSize - dstInterior &&
+         bytes <= (record.logicalSize - dstInterior) - dstOffset &&
          stream->deviceId() == record.deviceId &&
          stream->enqueueCopy(dstDevice, srcHost, bytes, 1, dstOffset, srcOffset);
 }
@@ -1211,10 +2660,11 @@ bool VulkanMemoryPool::copyDeviceToHostAsync(
     VkDeviceSize srcOffset) {
   if (bytes == 0) return true;
   VulkanAllocRecord record;
+  VkDeviceSize srcInterior = 0;
   return dstHost != nullptr && srcDevice != nullptr && stream != nullptr &&
-         queryRecord(srcDevice, record) &&
-         srcOffset <= record.logicalSize &&
-         bytes <= record.logicalSize - srcOffset &&
+         resolveRecord(srcDevice, record, srcInterior) &&
+         srcOffset <= record.logicalSize - srcInterior &&
+         bytes <= (record.logicalSize - srcInterior) - srcOffset &&
          stream->deviceId() == record.deviceId &&
          stream->enqueueCopy(dstHost, srcDevice, bytes, 2, dstOffset, srcOffset);
 }
@@ -1228,26 +2678,102 @@ bool VulkanMemoryPool::copyDeviceToDeviceAsync(
 
   VulkanAllocRecord dstRecord;
   VulkanAllocRecord srcRecord;
-  if (!queryRecord(dstDevice, dstRecord) ||
-      !queryRecord(srcDevice, srcRecord) ||
-      dstOffset > dstRecord.logicalSize ||
-      bytes > dstRecord.logicalSize - dstOffset ||
-      srcOffset > srcRecord.logicalSize ||
-      bytes > srcRecord.logicalSize - srcOffset ||
+  VkDeviceSize dstInterior = 0;
+  VkDeviceSize srcInterior = 0;
+  if (!resolveRecord(dstDevice, dstRecord, dstInterior) ||
+      !resolveRecord(srcDevice, srcRecord, srcInterior) ||
+      dstOffset > dstRecord.logicalSize - dstInterior ||
+      bytes > (dstRecord.logicalSize - dstInterior) - dstOffset ||
+      srcOffset > srcRecord.logicalSize - srcInterior ||
+      bytes > (srcRecord.logicalSize - srcInterior) - srcOffset ||
       stream->deviceId() != dstRecord.deviceId) {
     return false;
   }
 
-  if (dstDevice == srcDevice) {
-    if (dstOffset == srcOffset) return true;
+  // A source this device cannot read directly (another physical device, or
+  // memory not exported for opaque-FD import) is staged through host memory.
+  if (srcRecord.deviceId != dstRecord.deviceId &&
+      !VulkanExecutionStream::canReadDirectly(srcRecord, dstRecord.deviceId)) {
+    return copyDeviceToDeviceThroughHost(dstDevice, srcDevice, bytes, stream,
+                                         dstOffset, srcOffset);
+  }
+
+  // Detect "same underlying allocation" by VkBuffer identity rather than raw
+  // pointer equality: dstDevice/srcDevice may be an interior pointer into the
+  // same allocation as the other side without being bit-identical pointers.
+  if (dstRecord.buffer == srcRecord.buffer) {
+    const VkDeviceSize effectiveDstOffset = dstInterior + dstOffset;
+    const VkDeviceSize effectiveSrcOffset = srcInterior + srcOffset;
+    if (effectiveDstOffset == effectiveSrcOffset) return true;
     const bool overlaps =
-        dstOffset < srcOffset ? bytes > srcOffset - dstOffset
-                              : bytes > dstOffset - srcOffset;
-    if (overlaps) return false;
+        effectiveDstOffset < effectiveSrcOffset
+            ? bytes > effectiveSrcOffset - effectiveDstOffset
+            : bytes > effectiveDstOffset - effectiveSrcOffset;
+    if (overlaps) {
+      // vkCmdCopyBuffer forbids overlapping regions, so the range goes through
+      // a temporary allocation. Both copies run in order on the stream's queue,
+      // and the temporary is released once the queue has passed them.
+      void* temporary = allocate(dstRecord.deviceId, bytes);
+      if (temporary == nullptr) return false;
+      const bool copied =
+          stream->enqueueCopy(temporary, srcDevice, bytes, 3, 0, srcOffset) &&
+          stream->enqueueCopy(dstDevice, temporary, bytes, 3, dstOffset, 0);
+      if (!stream->retireAllocation(temporary)) freeSynchronized(temporary);
+      return copied;
+    }
   }
 
   return stream->enqueueCopy(
       dstDevice, srcDevice, bytes, 3, dstOffset, srcOffset);
+}
+
+bool VulkanMemoryPool::copyDeviceToDeviceThroughHost(
+    void* dstDevice, void* srcDevice, VkDeviceSize bytes,
+    VulkanExecutionStream* stream, VkDeviceSize dstOffset,
+    VkDeviceSize srcOffset) {
+  if (bytes == 0) return true;
+  if (dstDevice == nullptr || srcDevice == nullptr || stream == nullptr) return false;
+
+  VulkanAllocRecord dstRecord;
+  VulkanAllocRecord srcRecord;
+  VkDeviceSize dstInterior = 0;
+  VkDeviceSize srcInterior = 0;
+  if (!resolveRecord(dstDevice, dstRecord, dstInterior) ||
+      !resolveRecord(srcDevice, srcRecord, srcInterior) ||
+      dstOffset > dstRecord.logicalSize - dstInterior ||
+      bytes > (dstRecord.logicalSize - dstInterior) - dstOffset ||
+      srcOffset > srcRecord.logicalSize - srcInterior ||
+      bytes > (srcRecord.logicalSize - srcInterior) - srcOffset ||
+      stream->deviceId() != dstRecord.deviceId ||
+      srcRecord.deviceId == dstRecord.deviceId) {
+    return false;
+  }
+  auto* source = VulkanExecutionStream::defaultCopy(srcRecord.deviceId);
+  if (source == nullptr) return false;
+
+  // Bounds the host memory a copy needs. An upload stages its chunk when it is
+  // enqueued, so the next chunk can reuse the buffer straight away.
+  constexpr VkDeviceSize kChunkBytes = 8ull << 20;
+  std::unique_ptr<uint8_t[]> chunk(
+      new (std::nothrow) uint8_t[static_cast<size_t>(std::min(bytes, kChunkBytes))]);
+  if (chunk == nullptr) return false;
+  for (VkDeviceSize done = 0; done < bytes;) {
+    const VkDeviceSize count = std::min(bytes - done, kChunkBytes);
+    if (!source->enqueueCopy(chunk.get(), srcDevice, count, 2, 0, srcOffset + done)) {
+      return false;
+    }
+    if (!source->synchronize()) {
+      // A wait can fail without the device being lost. The stream then keeps
+      // the read queued, still aimed at the chunk, so the chunk stays allocated.
+      (void)chunk.release();
+      return false;
+    }
+    if (!stream->enqueueCopy(dstDevice, chunk.get(), count, 1, dstOffset + done, 0)) {
+      return false;
+    }
+    done += count;
+  }
+  return true;
 }
 
 bool VulkanMemoryPool::fillAsync(void* dstDevice, int value,
@@ -1255,8 +2781,13 @@ bool VulkanMemoryPool::fillAsync(void* dstDevice, int value,
                                  VulkanExecutionStream* stream) {
   if (bytes == 0) return true;
   VulkanAllocRecord record;
+  VkDeviceSize dstInterior = 0;
+  // enqueueFill() resolves dstDevice itself and folds dstInterior into the
+  // actual fill offset; this bound check only needs to account for the space
+  // remaining after dstDevice's own offset into its allocation.
   return dstDevice != nullptr && stream != nullptr &&
-         queryRecord(dstDevice, record) && bytes <= record.logicalSize &&
+         resolveRecord(dstDevice, record, dstInterior) &&
+         bytes <= record.logicalSize - dstInterior &&
          stream->deviceId() == record.deviceId &&
          stream->enqueueFill(dstDevice, value, bytes);
 }
@@ -1364,6 +2895,13 @@ uint64_t VulkanMemoryPool::trim(int deviceId, uint64_t minimumBytesToKeep) {
 
   DeviceState& state = *deviceStates_[static_cast<size_t>(deviceId)];
   std::lock_guard<std::mutex> stateGuard(state.mtx);
+  return releaseUnusedBlocksLocked(state, minimumBytesToKeep);
+}
+
+uint64_t VulkanMemoryPool::releaseUnusedBlocksLocked(DeviceState& state,
+                                                     uint64_t minimumBytesToKeep) {
+  // Caller holds devicesMtx_ and state.mtx. Only blocks with no live
+  // suballocation are returned to the driver.
   uint64_t released = 0;
   for (auto& poolEntry : state.pools) {
     auto& blocks = poolEntry.second.blocks;
@@ -1404,27 +2942,38 @@ uint64_t VulkanMemoryPool::getFreeMemory(int deviceId) const {
 // ── getDeviceId ────────────────────────────────────────────────────────────
 
 int VulkanMemoryPool::getDeviceId(void* ptr) const {
-  std::lock_guard<std::mutex> rlk(registryMtx_);
-  auto it = registry_.find(ptr);
-  if (it == registry_.end()) return -1;
-  return it->second.deviceId;
+  VulkanAllocRecord record;
+  VkDeviceSize byteOffset = 0;
+  if (!resolveRecord(ptr, record, byteOffset)) return -1;
+  return record.deviceId;
 }
 
 int VulkanMemoryPool::getAllocationMemoryPropertyFlags(void* ptr,
                                                        int deviceId) const {
-  std::lock_guard<std::mutex> rlk(registryMtx_);
-  auto it = registry_.find(ptr);
-  if (it == registry_.end() || it->second.deviceId != deviceId) return -1;
-  return static_cast<int>(it->second.memoryPropertyFlags);
+  VulkanAllocRecord record;
+  VkDeviceSize byteOffset = 0;
+  if (!resolveRecord(ptr, record, byteOffset) || record.deviceId != deviceId) {
+    return -1;
+  }
+  return static_cast<int>(record.memoryPropertyFlags);
+}
+
+int VulkanMemoryPool::getAllocationFailoverPlacement(void* ptr, int deviceId) const {
+  VulkanAllocRecord record;
+  VkDeviceSize byteOffset = 0;
+  if (!resolveRecord(ptr, record, byteOffset) || record.deviceId != deviceId) {
+    return -1;
+  }
+  return static_cast<int>(record.failoverPlacement);
 }
 
 // ── getBuffer ─────────────────────────────────────────────────────────────
 
 VkBuffer VulkanMemoryPool::getBuffer(void* ptr) const {
-  std::lock_guard<std::mutex> rlk(registryMtx_);
-  auto it = registry_.find(ptr);
-  if (it == registry_.end()) return VK_NULL_HANDLE;
-  return it->second.buffer;
+  VulkanAllocRecord record;
+  VkDeviceSize byteOffset = 0;
+  if (!resolveRecord(ptr, record, byteOffset)) return VK_NULL_HANDLE;
+  return record.buffer;
 }
 
 // ── getBlockId (Gap M1) ───────────────────────────────────────────────────

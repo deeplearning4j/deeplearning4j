@@ -39,6 +39,21 @@ SD_LIB_HIDDEN void rmsNorm(
     double epsilon);
 
 /**
+ * Backward of rmsNorm over the last axis. gamma and gradGamma are optional
+ * (gradGamma requires gamma). The arithmetic runs in FLOAT32, or DOUBLE when
+ * a DOUBLE operand participates; gradIn and gradGamma keep their own dtypes
+ * and may alias the inputs. A rank-1 input is one row.
+ */
+SD_LIB_HIDDEN void rmsNormBackward(
+    LaunchContext* context,
+    NDArray* input,
+    NDArray* gradOut,
+    NDArray* gamma,
+    NDArray* gradIn,
+    NDArray* gradGamma,
+    double epsilon);
+
+/**
  * Fused RMSNorm + Linear: output = matmul(rmsNorm(input, gamma, eps), weight)
  *
  * Eliminates the intermediate normalized tensor from global memory.

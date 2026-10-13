@@ -50,7 +50,10 @@ static void splitMKLDNN(NDArray* input, std::vector<NDArray*>& outputs, int axis
   NDArray* in = input;
   NDArray* inContig = nullptr;
   if (!shape::strideDescendingCAscendingF(input->shapeInfo())) {
-    inContig = new NDArray(input->dup('c'));
+    // dup() already returns an owned, populated NDArray*; take it directly. Wrapping it
+    // in `new NDArray(...)` would allocate independent uninitialized storage instead of
+    // the contiguous copy, feeding oneDNN zeros.
+    inContig = input->dup('c');
     in = inContig;
   }
 

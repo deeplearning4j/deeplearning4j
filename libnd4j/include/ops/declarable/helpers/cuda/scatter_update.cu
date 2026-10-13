@@ -38,7 +38,7 @@ namespace ops {
 namespace helpers {
 ///////////////////////////////////////////////////////////////////
 template <typename T>
-SD_KERNEL static void scatterUpdateCuda(const int opCode, const int numOfInd, void* vx, const LongType* xShapeInfo,
+SD_KERNEL static void scatterUpdateCuda(const LongType opCode, const LongType numOfInd, void* vx, const LongType* xShapeInfo,
                                         const LongType* xOffsets, void* vy, const LongType* yShapeInfo,
                                         const LongType* yOffsets, const LongType* indexes) {
   // Shared memory caching for shape and pointers
@@ -64,7 +64,7 @@ SD_KERNEL static void scatterUpdateCuda(const int opCode, const int numOfInd, vo
   __syncthreads();
 
   // Iterate through the number of indices
-  for (int e = 0; e < numOfInd; e++) {
+  for (LongType e = 0; e < numOfInd; e++) {
     const auto xIndex = indexes[e];
     const bool isOwner = xIndex < gridDim.x ? blockIdx.x == xIndex : blockIdx.x == xIndex % gridDim.x;
 
@@ -125,43 +125,69 @@ SD_KERNEL static void scatterUpdateCuda(const int opCode, const int numOfInd, vo
 
 
 template <typename T>
-SD_HOST static void scatterUpdateCudaLauncher(const cudaStream_t* stream, const int opCode, const int numOfInd,
+SD_HOST static void scatterUpdateCudaLauncher(const cudaStream_t* stream, const LongType opCode, const LongType numOfInd,
                                               void* vx, const LongType* xShapeInfo, const LongType* xOffsets,
                                               void* vy, const LongType* yShapeInfo, const LongType* yOffsets,
                                               const LongType* indexes) {
   dim3 launchDims = getLaunchDims("scatter_update");
   scatterUpdateCuda<T><<<launchDims.y, launchDims.x, SD_MAX_NUM_THREADS, *stream>>>(opCode, numOfInd, vx, xShapeInfo, xOffsets, vy,
                                                                   yShapeInfo, yOffsets, indexes);
-  sd::DebugHelper::checkErrorCode(const_cast<cudaStream_t *>(stream), "scatterUpdateCuda failed");
-
+  // capture-aware sticky launch-error check (checkErrorCode would synchronize the stream)
+  if (!DebugHelper::inGraphCapture(const_cast<cudaStream_t*>(stream))) {
+    DebugHelper::checkGlobalErrorCode("scatterUpdateCuda failed");
+  }
 }
 
 //////////////////////////////////////////////////////////////////////////
 void scatterUpdate(LaunchContext* context, NDArray& input, NDArray& updates, const std::vector<LongType>* intArgs) {
-  const int opCode = (*intArgs)[0];
-  const int numOfDims = (*intArgs)[1];
-  const int numOfInd = (*intArgs)[2 + numOfDims];
+  // The IArgs are LongType: read them at full width (an int narrowing would
+  // alias out-of-range counts / op codes onto valid ones) and only after the
+  // vector is known to hold them.
+  const LongType numArgs = static_cast<LongType>(intArgs->size());
+  if (numArgs < 2) THROW_EXCEPTION("scatterUpdate: IArgs need an op code and a TAD dimension count");
+  const LongType opCode = (*intArgs)[0];
+  const LongType numOfDims = (*intArgs)[1];
+  if (numOfDims < 0 || numOfDims > numArgs - 3) {
+    THROW_EXCEPTION("scatterUpdate: IArgs do not hold the declared TAD dimensions and the index count");
+  }
+  const LongType numOfInd = (*intArgs)[2 + numOfDims];
 
-  std::vector<LongType> tadDimensions(numOfDims);
-  for (int e = 2; e < 2 + numOfDims; e++) tadDimensions[e - 2] = (*intArgs)[e];
+  std::vector<LongType> tadDimensions(intArgs->begin() + 2, intArgs->begin() + 2 + numOfDims);
 
   auto packX = ConstantTadHelper::getInstance().tadForDimensions(input.shapeInfo(), &tadDimensions);
   auto packY = ConstantTadHelper::getInstance().tadForDimensions(updates.shapeInfo(), &tadDimensions);
 
-  std::vector<LongType> shape = {numOfInd};
-  NDArray indices(const_cast<LongType*>(intArgs->data()) + numOfDims + 3, 'c', shape, INT32, context);
+  if (numOfInd <= 0) return;
+  // The indices live in the host IArgs: validate them here (no device read) so
+  // the kernel never indexes xOffsets/yOffsets out of range.
+  if (numOfInd > numArgs - 3 - numOfDims) {
+    THROW_EXCEPTION("scatterUpdate: IArgs hold fewer indices than declared");
+  }
+  const LongType* hostIndices = intArgs->data() + numOfDims + 3;
+  if (packY->numberOfTads() < numOfInd) {
+    THROW_EXCEPTION("scatterUpdate: updates have fewer sub-arrays than indices");
+  }
+  for (LongType e = 0; e < numOfInd; e++) {
+    if (hostIndices[e] < 0 || hostIndices[e] >= packX->numberOfTads()) {
+      THROW_EXCEPTION("scatterUpdate: index is outside the operand's sub-array range");
+    }
+  }
 
+  // IArgs are LongType and the kernel reads LongType: upload them as-is.
+  // replicatePointer is stream-ordered (pool allocation/free on the context
+  // stream, pinned staging under capture), so no post-launch sync is needed to
+  // keep the device copy alive for the kernel.
   PointersManager manager(context, "scatterUpdate");
+  auto deviceIndices = reinterpret_cast<LongType*>(
+      manager.replicatePointer(hostIndices, static_cast<size_t>(numOfInd) * sizeof(LongType)));
 
-  NDArray::prepareSpecialUse({&input}, {&input, &updates, &indices});
+  NDArray::prepareSpecialUse({&input}, {&input, &updates});
   BUILD_SINGLE_SELECTOR(input.dataType(), scatterUpdateCudaLauncher,
                         (context->getCudaStream(), opCode, numOfInd, input.specialBuffer(), packX->platformShapeInfo(),
                          packX->platformOffsets(), updates.specialBuffer(), packY->platformShapeInfo(),
-                         packY->platformOffsets(), reinterpret_cast<sd::LongType *>(indices.specialBuffer())),
+                         packY->platformOffsets(), deviceIndices),
                         SD_COMMON_TYPES);
-  NDArray::registerSpecialUse({&input}, {&input, &updates, &indices});
-
-  manager.synchronize();
+  NDArray::registerSpecialUse({&input}, {&input, &updates});
 }
 }  // namespace helpers
 }  // namespace ops

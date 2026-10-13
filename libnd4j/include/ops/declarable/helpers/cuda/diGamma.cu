@@ -83,7 +83,7 @@ static void diGammaCudaLauncher(const int blocksPerGrid, const int threadsPerBlo
                                 const cudaStream_t *stream, const void *vx, const LongType *xShapeInfo, void *vz,
                                 const LongType *zShapeInfo) {
   diGammaCuda<T><<<blocksPerGrid, threadsPerBlock, sharedMemory, *stream>>>(vx, xShapeInfo, vz, zShapeInfo);
-  DebugHelper::checkErrorCode(const_cast<cudaStream_t *>(stream), "crossCuda failed");
+  DebugHelper::checkErrorCode(const_cast<cudaStream_t *>(stream), "diGammaCuda failed");
 }
 
 ///////////////////////////////////////////////////////////////////
@@ -95,7 +95,7 @@ void diGamma(LaunchContext *context, NDArray&x, NDArray &z) {
   // reference-counted and can be freed if evaluated lazily inside the
   // BUILD_SINGLE_SELECTOR argument list (C++ argument evaluation order is
   // unspecified).  Storing in locals keeps the device pointer valid through
-  // the launcher call and the cudaStreamSynchronize inside checkErrorCode.
+  // the launcher call and its (non-blocking) checkErrorCode.
   // Pattern mirrors the TadPack keep-alive fix in NativeOps_shuffle.cu.
   const LongType* xShapeInfoD = x.specialShapeInfo();
   const LongType* zShapeInfoD = z.specialShapeInfo();

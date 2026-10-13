@@ -32,7 +32,9 @@
 #include <cctype>
 #include <cmath>
 #include <limits>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -77,19 +79,112 @@ inline int clampPow2(int value, int minPow2, int maxPow2) {
   return v;
 }
 
-inline std::string normalizeOpToken(const std::string& opName) {
-  std::string out;
-  out.reserve(opName.size());
-  for (unsigned char ch : opName) {
-    if (std::isalnum(ch)) {
-      out.push_back(static_cast<char>(std::tolower(ch)));
-    }
-  }
-  return out;
+// ─── Exact op-name keys ─────────────────────────────────────────────────────
+//
+// slot.ident.opName is the FlatNode opName (NativePlanCompiler copies the Java
+// DifferentialFunction.opName()): a declared custom-op name, one of its
+// DECLARE_SYN spellings, or a legacy op's Java name. Every emitter branch keys
+// on the CANONICAL spelling returned by tritonOpKey: the declared primary name
+// for custom ops, or the opName verbatim for legacy ops and for custom ops that
+// have no synonym. Matching is exact and case-sensitive — no case folding, no
+// '_' stripping, no substring tests — so distinct ops never collide (legacy
+// scalar "pow" vs custom "Pow"; boolean "Equals"/"NotEquals" (eq_scalar /
+// neq_scalar) vs elementwise "equals"/"not_equals"; "reduce_max" vs "maximum").
+//
+// The alias table maps each DECLARE_SYN spelling a capability table admits to
+// its declared primary name. No canonical key appears as an alias, so the key
+// is idempotent: tritonOpKey(tritonOpKey(x)) == tritonOpKey(x). A spelling that
+// is not a declared name, a DECLARE_SYN or a Java opName never reaches a slot
+// and has no entry here or in any branch.
+inline const std::unordered_map<std::string, std::string>& tritonOpAliasTable() {
+  // -fno-threadsafe-statics: build under call_once, like getOpTable().
+  static std::once_flag once;
+  static std::unordered_map<std::string, std::string>* table = nullptr;
+  std::call_once(once, [] {
+    auto* t = new std::unordered_map<std::string, std::string>{
+        // Pairwise comparison (generic/broadcastable/equals.cpp).
+        {"equal", "equals"},
+        // Pairwise arithmetic (generic/broadcastable/*.cpp).
+        {"Sub", "subtract"},
+        {"sub", "subtract"},
+        {"Mul", "multiply"},
+        {"Div", "divide"},
+        {"RDiv", "reversedivide"},
+        {"RSub", "reversesubtract"},
+        {"squareddifference", "squaredsubtract"},
+        {"RealDiv", "realdiv"},
+        // Copies / identity.
+        {"set", "assign"},
+        {"copy", "assign"},
+        {"linear", "identity"},
+        {"StopGradient", "stop_gradient"},
+        // Matrix products (generic/blas/matmul.cpp, tensormmul.cpp).
+        {"mMul", "matmul"},
+        {"mmul", "matmul"},
+        {"gemm", "matmul"},
+        {"gemv", "matmul"},
+        {"dot", "matmul"},
+        {"tensordot", "tensormmul"},
+        // Bias / dtype.
+        {"bias_add", "biasadd"},
+        {"Cast", "cast"},
+        {"BitCast", "bitcast"},
+        // Transforms.
+        {"ClipByValue", "clipbyvalue"},
+        {"floor", "Floor"},
+        {"log1p", "Log1p"},
+        // Shape / data movement.
+        {"ParallelConcat", "concat"},
+        {"concat_v2", "concat"},
+        {"concatv2", "concat"},
+        {"pack", "stack"},
+        {"Pack", "stack"},
+        {"unpack", "unstack"},
+        {"reverse_v2", "reverse"},
+        {"reshape_as", "reshapeas"},
+        {"shape", "shape_of"},
+        {"shape_n", "shapes_of"},
+        {"zeroslike", "zeros_as"},
+        {"zeros_like", "zeros_as"},
+        {"filllike", "fill_as"},
+        {"fill_like", "fill_as"},
+        {"stridedslice", "strided_slice"},
+        {"get_rows", "gather"},
+        // LLM ops.
+        {"gqa_attention", "grouped_query_attention"},
+        {"alibi_position_bias", "apply_alibi"},
+        {"quantized_mul_mat", "quantized_matmul"},
+        // Pooling / normalization.
+        {"AvgPool2D", "avgpool2d"},
+        {"AvgPool", "avgpool2d"},
+        {"avgpool", "avgpool2d"},
+        {"MaxPool2D", "maxpool2d"},
+        {"MaxPool", "maxpool2d"},
+        {"maxpool", "maxpool2d"},
+        {"local_response_normalization", "lrn"},
+    };
+    table = t;
+  });
+  return *table;
+}
+
+// Canonical key of a declared spelling (see tritonOpAliasTable).
+inline std::string tritonOpKey(const std::string& opName) {
+  const auto& aliases = tritonOpAliasTable();
+  auto it = aliases.find(opName);
+  return it == aliases.end() ? opName : it->second;
+}
+
+// Canonical key of a slot. Legacy slots (legacyOpType != 0) carry the legacy
+// op's Java name, which is never a DECLARE_SYN spelling: return it verbatim so
+// a legacy name cannot be redirected onto a custom op's key.
+inline std::string tritonOpKey(const NativeSlot& slot) {
+  if (slot.legacy.legacyOpType != 0) return slot.ident.opName;
+  return tritonOpKey(slot.ident.opName);
 }
 
 inline bool isTritonStridedSliceOp(const NativeSlot& slot) {
-  return normalizeOpToken(slot.ident.opName) == "stridedslice";
+  return tritonOpKey(slot) == "strided_slice";
 }
 
 inline bool isTritonStaticStridedSliceSupported(const NativeSlot& slot) {
@@ -198,7 +293,7 @@ inline bool resolveStridedSliceParams(const NativeSlot& slot,
   // generic/transforms/slice.cpp iArgs: [begin..., size...], a size of -1
   // meaning "to the end of the axis". Bounds native rejects are rejected here
   // so native reports them.
-  if (normalizeOpToken(slot.ident.opName) == "slice") {
+  if (tritonOpKey(slot) == "slice") {
     if (slot.args.iArgs == nullptr || slot.args.numIArgs < 2 * rank) {
       why = "has " + std::to_string(slot.args.numIArgs) + " iArgs for an input of rank " + std::to_string(rank) +
             "; slice needs a begin and a size per axis";
@@ -429,6 +524,19 @@ inline int getFloatBitWidth(mlir::Type type) {
 
 inline mlir::Value castTo(mlir::OpBuilder& builder, mlir::Location loc,
                            mlir::Value val, mlir::Type targetElemType) {
+  // types/float16.h and types/bfloat16.h construct from double and from every
+  // integer type through static_cast<float>, so a 16-bit float is reached from
+  // f64 or an integer by rounding to f32 first and then to the 16-bit type.
+  {
+    auto sourceElemType = getElementType(val);
+    auto targetFloat = mlir::dyn_cast<mlir::FloatType>(targetElemType);
+    auto sourceFloat = mlir::dyn_cast<mlir::FloatType>(sourceElemType);
+    const bool sourceInteger = sourceElemType.isIntOrIndex() && !sourceElemType.isInteger(1);
+    if (targetFloat && targetFloat.getWidth() < 32 &&
+        (sourceInteger || (sourceFloat && sourceFloat.getWidth() > 32))) {
+      return castTo(builder, loc, castTo(builder, loc, val, builder.getF32Type()), targetElemType);
+    }
+  }
   auto tensorTy = mlir::dyn_cast<mlir::RankedTensorType>(val.getType());
   if (!tensorTy) {
     // Scalar (non-tensor) cast path — e.g. scalar i64 loaded from a !tt.ptr<i64>
@@ -442,19 +550,18 @@ inline mlir::Value castTo(mlir::OpBuilder& builder, mlir::Location loc,
     if (srcIsFloat && dstIsFloat) {
       int srcBits = mlir::cast<mlir::FloatType>(srcType).getWidth();
       int dstBits = mlir::cast<mlir::FloatType>(targetElemType).getWidth();
+      if (srcBits == dstBits) {
+        // f16 <-> bf16: neither extends the other; f32 holds both exactly.
+        auto widened = builder.create<mlir::arith::ExtFOp>(loc, builder.getF32Type(), val, nullptr);
+        return builder.create<mlir::arith::TruncFOp>(loc, targetElemType, widened);
+      }
       if (dstBits > srcBits)
         return builder.create<mlir::arith::ExtFOp>(loc, targetElemType, val, nullptr);
       else
         return builder.create<mlir::arith::TruncFOp>(loc, targetElemType, val);
     } else if (srcIsInt && dstIsFloat) {
-      int srcBits = srcType.getIntOrFloatBitWidth();
-      int dstFloatBits = mlir::cast<mlir::FloatType>(targetElemType).getWidth();
-      if (srcBits > 32 && dstFloatBits < 64) {
-        // i64 → f64 → f32 to avoid precision loss
-        auto f64Ty = builder.getF64Type();
-        auto toF64 = builder.create<mlir::arith::SIToFPOp>(loc, f64Ty, val);
-        return builder.create<mlir::arith::TruncFOp>(loc, targetElemType, toF64);
-      }
+      // One rounding, as static_cast<float>(int64_t): an i64 -> f64 -> f32 detour
+      // rounds twice above 2^53.
       return builder.create<mlir::arith::SIToFPOp>(loc, targetElemType, val);
     } else if (srcIsFloat && dstIsInt) {
       return builder.create<mlir::arith::FPToSIOp>(loc, targetElemType, val);
@@ -528,20 +635,9 @@ inline mlir::Value castTo(mlir::OpBuilder& builder, mlir::Location loc,
     if (srcIsBool) {
       return builder.create<mlir::arith::UIToFPOp>(loc, targetTensorType, val);
     } else {
-      int srcBits = srcElemType.getIntOrFloatBitWidth();
-      int dstFloatBits = getFloatBitWidth(targetElemType);
-      if (srcBits > 32) {
-        if (dstFloatBits < 64) {
-          auto f64Type = builder.getF64Type();
-          auto f64TensorType = mlir::RankedTensorType::get(tensorTy.getShape(), f64Type);
-          auto toF64 = builder.create<mlir::arith::SIToFPOp>(loc, f64TensorType, val);
-          return builder.create<mlir::arith::TruncFOp>(loc, targetTensorType, toF64);
-        } else {
-          return builder.create<mlir::arith::SIToFPOp>(loc, targetTensorType, val);
-        }
-      } else {
-        return builder.create<mlir::arith::SIToFPOp>(loc, targetTensorType, val);
-      }
+      // One rounding, as static_cast<float>(int64_t): an i64 -> f64 -> f32 detour
+      // rounds twice above 2^53.
+      return builder.create<mlir::arith::SIToFPOp>(loc, targetTensorType, val);
     }
   } else {
     // integer → integer
@@ -784,10 +880,8 @@ inline bool staticPermutationForSlot(const NativeSlot& slot, const std::vector<L
     for (int d = rank - 1; d >= 0; d--) permutation.push_back(d);
     return true;
   }
-  std::string opLower = slot.ident.opName;
-  std::transform(opLower.begin(), opLower.end(), opLower.begin(), ::tolower);
   const int permRank = slot.args.numIArgs;
-  if (permRank > rank || (opLower != "permute" && permRank != rank)) return false;
+  if (permRank > rank || (tritonOpKey(slot) != "permute" && permRank != rank)) return false;
   const int leading = rank - permRank;
   for (int d = 0; d < leading; d++) {
     if (inputShape[d] != 1) return false;
@@ -816,14 +910,14 @@ inline bool staticPermutationForSlot(const NativeSlot& slot, const std::vector<L
 // form. `input` is the resolved input array, needed where native takes the
 // order from the input itself.
 inline bool shapeCopyIsRowMajor(const NativeSlot& slot, NDArray* input, std::string& why) {
-  const std::string op = normalizeOpToken(slot.ident.opName);
+  const std::string op = tritonOpKey(slot);
   const LongType* iArgs = slot.args.numIArgs > 0 ? slot.args.iArgs : nullptr;
   const int numIArgs = iArgs ? slot.args.numIArgs : 0;
   constexpr LongType kCOrder = -99;   // RESHAPE_NO_COPY_C_ORDER_MARKER, reshape's -'c'
   constexpr LongType kFOrder = -102;  // RESHAPE_NO_COPY_F_ORDER_MARKER, reshape's -'f'
   auto inputOrderIsC = [&]() { return input != nullptr && input->ordering() == 'c'; };
 
-  if (op == "expanddims" || op == "squeeze") return true;
+  if (op == "expand_dims" || op == "squeeze") return true;
   if (op == "reshape") {
     // generic/shape/reshape.cpp: with a shape input the order is -I_ARG(0);
     // otherwise a negative leading iArg is -order (-1 marks an inferred dim).
@@ -833,7 +927,7 @@ inline bool shapeCopyIsRowMajor(const NativeSlot& slot, NDArray* input, std::str
     if (!cOrder) why = "is not a C-order reshape";
     return cOrder;
   }
-  if (op == "reshapenocopy") {
+  if (op == "reshape_no_copy") {
     // generic/shape/reshape_no_copy.cpp: the order marker is I_ARG(0) with a
     // shape input (an unmarked value keeps the input's order) and the last
     // iArg without one.
@@ -853,7 +947,7 @@ inline bool shapeCopyIsRowMajor(const NativeSlot& slot, NDArray* input, std::str
     if (!cOrder) why = "is not a single-input C-order flatten";
     return cOrder;
   }
-  if (op == "flatten2d") {
+  if (op == "flatten_2d") {
     // generic/shape/flatten_2d.cpp reshapes in the input's own order.
     if (!inputOrderIsC()) why = "flattens an input that is not C-ordered";
     return inputOrderIsC();
@@ -873,13 +967,13 @@ struct ScatterNdOperands {
 
 // Returns false for a slot the scatter emitter cannot run: not a scatter_nd
 // op, missing inputs, or index validation requested (B_ARG(1)), which native
-// reports as an op failure and a kernel cannot. Names are matched in the
-// normalized form section routing uses.
+// reports as an op failure and a kernel cannot. Names are matched exactly by
+// tritonOpKey, as section routing does.
 inline bool scatterNdOperandsForSlot(const NativeSlot& slot, ScatterNdOperands& operands) {
-  const std::string op = normalizeOpToken(slot.ident.opName);
-  if (op == "scatternd") {
+  const std::string op = tritonOpKey(slot);
+  if (op == "scatter_nd") {
     operands = {true, -1, 0, 1};
-  } else if (op == "scatterndupdate") {
+  } else if (op == "scatter_nd_update") {
     operands = {false, 0, 1, 2};
   } else {
     return false;
@@ -895,46 +989,35 @@ inline bool isUnsignedIndexType(DataType dtype) {
          dtype == DataType::UINT64;
 }
 
+// rms_norm_linear and fused_gemm_swiglu run dedicated tiled GEMM kernels. Each
+// program contracts whole rows of x against W and writes [blockM, blockN] output
+// tiles, so their output is never lane-consistent with another section's lanes.
+inline bool isTiledGemmOp(const std::string& opName) {
+  return opName == "rms_norm_linear" || opName == "fused_gemm_swiglu";
+}
+
+inline bool rangeHasTiledGemmOp(const NativeSlot* slots, int startSlot, int endSlot) {
+  for (int s = startSlot; s <= endSlot; s++) {
+    if (isTiledGemmOp(slots[s].ident.opName)) return true;
+  }
+  return false;
+}
+
+// Output tile of the tiled GEMM kernels. tt.dot needs every tile dimension to
+// be at least 16, so decode rows (M = 1) take the 16-row tile.
+struct TiledGemmBlocks {
+  int m;
+  int n;
+  int k;
+};
+
+inline TiledGemmBlocks chooseTiledGemmBlocks(LongType M) {
+  int blockM = 16;
+  while (blockM < 128 && blockM < M) blockM <<= 1;
+  return {blockM, 128, 32};
+}
+
 }  // namespace ir_builder_internal
-}  // namespace graph
-}  // namespace sd
-
-// Forward declaration for the multi-output normalization backward emitter.
-// Implemented in TritonIRBuilder_emitters.cpp; called from TritonIRBuilder_module.cpp.
-// Returns false if the op cannot be emitted (wrong opName/missing inputs).
-//
-// Inputs (loaded as padded row-sized tensors, matching the forward norm convention):
-//   dy          — upstream gradient,      shape [paddedRowLen]
-//   x           — forward input,          shape [paddedRowLen]
-//   gamma       — scale (gamma/gain),     shape [paddedRowLen] (nullptr if absent)
-//   mean        — precomputed row mean,   scalar mlir::Value (nullptr if absent)
-//   invStd      — precomputed 1/std,      scalar mlir::Value (nullptr if absent)
-//   epsilon     — small stabilizer for variance
-//   logicalRowLen — actual un-padded row length (for correct reductions)
-//
-// Outputs written directly via tt.store to their respective buffer pointers:
-//   dxPtr       — gradient w.r.t. input  (always required)
-//   dgammaPtr   — gradient w.r.t. gamma  (nullptr → skip dgamma store)
-//   dbetaPtr    — gradient w.r.t. beta   (nullptr → skip dbeta store)
-//
-// All pointers are raw base pointers (scalar mlir::Value of PointerType).
-// The emitter constructs the per-row range and mask internally using rowBase.
-namespace sd {
-namespace graph {
-
-bool emitNormalizationBackwardSection(
-    mlir::OpBuilder& builder, mlir::Location loc,
-    const std::string& opName,
-    mlir::Value dy, mlir::Value x,
-    mlir::Value gamma,
-    mlir::Value mean, mlir::Value invStd,
-    float epsilon,
-    int64_t logicalRowLen,
-    mlir::Value rowBase,
-    mlir::Value dxPtr,
-    mlir::Value dgammaPtr,
-    mlir::Value dbetaPtr);
-
 }  // namespace graph
 }  // namespace sd
 

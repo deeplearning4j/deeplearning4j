@@ -215,12 +215,12 @@ public class DefaultMultiBackendExecutioner implements MultiBackendExecutioner {
             // Log if configured
             if (config.isLogDataTransfers() && bytes >= config.getMinBytesForTransferLogging()) {
                 double bandwidthGBps = transferTimeNanos > 0 ? (bytes / 1e9) / (transferTimeNanos / 1e9) : 0;
-                log.info("[EXEC TRANSFER] {} -> {} | {} bytes | {:.2f} ms | {:.2f} GB/s",
+                log.info("[EXEC TRANSFER] {} -> {} | {} bytes | {} ms | {} GB/s",
                         sourceDevice != null ? sourceDevice.getDeviceId() : "unknown",
                         targetDevice.getDeviceId(),
                         bytes,
-                        transferTimeNanos / 1_000_000.0,
-                        bandwidthGBps);
+                        String.format("%.2f", transferTimeNanos / 1_000_000.0),
+                        String.format("%.2f", bandwidthGBps));
             }
         }
     }
@@ -531,6 +531,11 @@ public class DefaultMultiBackendExecutioner implements MultiBackendExecutioner {
     @Override
     public void setProfilingConfig(ProfilerConfig config) {
         primaryExecutioner.setProfilingConfig(config);
+    }
+
+    @Override
+    public ProfilerConfig getProfilingConfig() {
+        return primaryExecutioner.getProfilingConfig();
     }
 
     @Override

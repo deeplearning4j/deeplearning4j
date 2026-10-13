@@ -23,6 +23,8 @@
 
 #include <execution/AffinityManager.h>
 #include <execution/LaunchContext.h>
+#include <graph/RandomGeneratorDeviceState.h>
+#include <helpers/DebugHelper.h>
 #include <helpers/cublasHelper.h>
 #include <helpers/logger.h>
 
@@ -40,6 +42,21 @@
 // "free(): invalid pointer" crashes. TLS is in a separate memory segment that
 // heap corruption cannot reach. Using `new ContextBuffers()` (heap) triggers
 // this corruption; thread_local objects (TLS) are immune.
+//
+// SWEPT for the thread-exit CUDA-call-in-destructor hazard (see
+// helpers/cuda/ThreadCudaHandleRetirement.h): ContextBuffers::~ContextBuffers() calls release(),
+// which DOES call CUDA APIs directly (cudaGetDevice/cudaSetDevice, CudaMemoryPool::free() x2,
+// cudaFreeHost, removeDirtyStream() x2) from a thread_local destructor — the same category of
+// call this header's facility exists to defer. UNLIKE the sites that were fixed, release()
+// deliberately never calls cudaEventDestroy/cudaStreamDestroy (see its own comment: destroying
+// streams here corrupts the CUDA context with error 900; stream handles are intentionally leaked
+// and reclaimed at process exit instead), and this exact call sequence has run at thread exit for
+// a long time with no observed hang. Left AS IS, not retrofitted with the retire pattern, pending
+// the deterministic multi-threaded repro test (platform-tests, next to CudaDataBufferCopyTest)
+// that exercises ContextBuffers teardown directly — that test is the empirical authority on
+// whether this narrower set of calls (no event/stream destroy) is actually safe, or whether we
+// have just been lucky. If that test ever reproduces a hang through this path, apply the same
+// retire()/drain() pattern here instead of adding a workaround.
 static constexpr int MAX_CUDA_DEVICES = 16;
 thread_local sd::ContextBuffers contextBuffersStorage[MAX_CUDA_DEVICES];
 
@@ -50,9 +67,9 @@ sd::ContextBuffers& contextBuffersForCurrentDevice() {
   cudaGetDevice(&deviceId);
   if (deviceId < 0 || deviceId >= MAX_CUDA_DEVICES) deviceId = 0;
   // NOTE: contextBuffersStorage[N] for a secondary device N can be default-constructed with a
-  // device-0 stream. The multi-GPU segment guard (platformBindSegmentDevice) routes secondary
-  // ops onto cudaStreamPerThread (the driver-resolved current-device stream) instead of relying
-  // on this per-device stream, so we do NOT re-home here — re-homing (release()+initialize())
+  // device-0 stream. The multi-GPU segment bind (platformBindSegmentDevice) routes secondary
+  // ops onto the plan's non-blocking stream for that device instead of relying on this
+  // per-device stream, so we do NOT re-home here — re-homing (release()+initialize())
   // inside this hot getter frees buffers still referenced by in-flight ops and does a cudaSetDevice
   // mid-operation, which corrupted shape/NDArray state. Reduction/scalar buffers for a sharded
   // secondary device are a separate follow-up (BGE reductions), not needed for the current path.
@@ -294,6 +311,8 @@ void* LaunchContext::getCusparseHandle() const { return CublasHelper::getInstanc
 
 ErrorReference* LaunchContext::errorReference() { return contextBuffers.errorReference(); }
 
+ErrorReference* LaunchContext::currentErrorReference() { return contextBuffers.errorReference(); }
+
 void* LaunchContext::engine() { return _engine; }
 
 // ============================================================================
@@ -320,6 +339,8 @@ bool LaunchContext::beginGraphCapture(cudaStreamCaptureMode mode) {
 
   _graphCaptureActive = true;
   _captureMode = mode;
+  // Random ops recorded from here on read and advance their generator's device-resident state.
+  sd::graph::randomStateCaptureBegin(*stream);
   return true;
 }
 
@@ -341,6 +362,12 @@ bool LaunchContext::endGraphCapture(cudaGraph_t* outGraph) {
 
   cudaError_t err = cudaStreamEndCapture(*stream, outGraph);
   _graphCaptureActive = false;
+  // The generator device states this capture recorded are keyed by the captured graph;
+  // instantiateGraph extends the key to the exec that launchGraph/launchGraphAsync flush,
+  // and destroyGraph/destroyGraphExec release them.
+  sd::graph::randomStateCaptureEnd(*stream, err == cudaSuccess && *outGraph != nullptr
+                                                ? static_cast<const void*>(*outGraph)
+                                                : nullptr);
 
   if (err != cudaSuccess) {
     sd_printf("LaunchContext::endGraphCapture failed: %s", cudaGetErrorString(err));
@@ -357,11 +384,12 @@ void LaunchContext::abortGraphCapture() {
 
   cudaStream_t* stream = getCudaStream();
   if (stream != nullptr) {
-    cudaGraph_t discardedGraph;
+    cudaGraph_t discardedGraph = nullptr;
     cudaStreamEndCapture(*stream, &discardedGraph);
     if (discardedGraph != nullptr) {
       cudaGraphDestroy(discardedGraph);
     }
+    sd::graph::randomStateCaptureAbort(*stream);
   }
 
   _graphCaptureActive = false;
@@ -385,7 +413,23 @@ bool LaunchContext::instantiateGraph(cudaGraph_t graph, cudaGraphExec_t* outGrap
     return false;
   }
 
+  // The exec bakes the same generator device states as the graph it was instantiated from.
+  sd::graph::randomStateAliasGraph(graph, *outGraphExec);
   return true;
+}
+
+void LaunchContext::destroyGraph(cudaGraph_t graph) {
+  if (graph == nullptr) return;
+  sd::graph::randomStateForgetGraph(graph);
+  cudaGraphDestroy(graph);
+}
+
+void LaunchContext::destroyGraphExec(cudaGraphExec_t graphExec) {
+  if (graphExec == nullptr) return;
+  // Releases the exec's references: device states of destroyed generators are freed in stream
+  // order after the exec's last launch.
+  sd::graph::randomStateForgetGraph(graphExec);
+  cudaGraphExecDestroy(graphExec);
 }
 
 bool LaunchContext::launchGraph(cudaGraphExec_t graphExec) {
@@ -398,13 +442,25 @@ bool LaunchContext::launchGraph(cudaGraphExec_t graphExec) {
     return false;
   }
 
+  // launchGraph is the BLOCKING variant (it returns once the graph has run); its stream wait is
+  // illegal during a CUDA graph capture, so it is refused there. launchGraphAsync is the
+  // capture-compatible launch.
+  if (DebugHelper::inGraphCapture(stream)) {
+    sd_printf("LaunchContext::launchGraph: a blocking launch cannot run during CUDA graph capture; "
+              "use launchGraphAsync%s", "\n");
+    return false;
+  }
+
+  // Host reseeds of generators this exec reads reach it through an ordered device write.
+  sd::graph::randomStateFlushForLaunch(graphExec, *stream);
   cudaError_t err = cudaGraphLaunch(graphExec, *stream);
   if (err != cudaSuccess) {
     sd_printf("LaunchContext::launchGraph failed: %s", cudaGetErrorString(err));
     return false;
   }
+  sd::graph::randomStateLaunched(graphExec, *stream);
 
-  // Synchronous execution
+  // Blocking-launch contract: wait for this context's launch stream only (never the device).
   err = cudaStreamSynchronize(*stream);
   if (err != cudaSuccess) {
     sd_printf("LaunchContext::launchGraph sync failed: %s", cudaGetErrorString(err));
@@ -424,11 +480,14 @@ bool LaunchContext::launchGraphAsync(cudaGraphExec_t graphExec, cudaEvent_t comp
     return false;
   }
 
+  // Host reseeds of generators this exec reads reach it through an ordered device write.
+  sd::graph::randomStateFlushForLaunch(graphExec, *stream);
   cudaError_t err = cudaGraphLaunch(graphExec, *stream);
   if (err != cudaSuccess) {
     sd_printf("LaunchContext::launchGraphAsync failed: %s", cudaGetErrorString(err));
     return false;
   }
+  sd::graph::randomStateLaunched(graphExec, *stream);
 
   if (completionEvent != nullptr) {
     err = cudaEventRecord(completionEvent, *stream);

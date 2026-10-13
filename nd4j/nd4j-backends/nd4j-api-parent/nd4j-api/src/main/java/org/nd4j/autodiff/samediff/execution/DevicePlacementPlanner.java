@@ -248,6 +248,23 @@ public class DevicePlacementPlanner {
         double headroom = Double.parseDouble(
                 System.getProperty(ND4JSystemProperties.PLACEMENT_MEMORY_HEADROOM, "0.1"));
 
+        // NEVER SPLIT A PLAN THAT ALREADY FITS: the greedy spillover below decides
+        // purely from a crude per-slot byte estimate and the running total on the
+        // CURRENT device, so even a plan whose real weights are trivially small next
+        // to the default device's own budget can spill late slots onto a second device
+        // for no benefit (and, for a short plan, split a single producer from its only
+        // consumer). If the plan's known weight memory already fits the default device
+        // alone, skip the multi-device split entirely and keep everything there.
+        Long defaultDeviceFree = deviceFreeMemory.get(defaultDevice);
+        if (defaultDeviceFree != null && fitsOnOneDevice(plan, sd, defaultDeviceFree, headroom)) {
+            if (logDecisions) {
+                log.info("MEMORY_FIT placement: plan ({} known weight bytes) fits device {} alone — "
+                                + "skipping multi-device split", ModelMemoryEstimator.estimateWeightMemory(sd),
+                        defaultDevice);
+            }
+            return planSingleDevice(plan, sd, defaultDevice, logDecisions);
+        }
+
         // Apply headroom reduction to available memory
         Map<Integer, Long> deviceBudget = new LinkedHashMap<>();
         for (Map.Entry<Integer, Long> entry : deviceFreeMemory.entrySet()) {
@@ -327,6 +344,25 @@ public class DevicePlacementPlanner {
             return planSingleDevice(plan, sd, defaultDevice, logDecisions);
         }
 
+        // NEVER CUT A PRODUCER FROM ITS CONSUMER FOR NO BENEFIT: equal-count boundary
+        // partitioning below cuts at a fixed slot-count boundary regardless of whether
+        // the plan needed multiple devices at all. For a short plan (most obviously two
+        // slots on two devices) that boundary falls exactly on the one data dependency
+        // between them, forcing a cross-device copy that buys nothing. If the plan's
+        // known weight memory already fits the reference device alone, keep the whole
+        // plan there instead of pipelining it.
+        double headroom = Double.parseDouble(
+                System.getProperty(ND4JSystemProperties.PLACEMENT_MEMORY_HEADROOM, "0.1"));
+        Long referenceDeviceFree = deviceFreeMemory.get(referenceDevice);
+        if (referenceDeviceFree != null && fitsOnOneDevice(plan, sd, referenceDeviceFree, headroom)) {
+            if (logDecisions) {
+                log.info("PIPELINE_PARALLEL placement: plan ({} known weight bytes) fits device {} alone — "
+                                + "skipping pipeline split", ModelMemoryEstimator.estimateWeightMemory(sd),
+                        referenceDevice);
+            }
+            return planSingleDevice(plan, sd, referenceDevice, logDecisions);
+        }
+
         int[] slotDevices = new int[numSlots];
         int[][] releaseAtStep = plan.getReleaseAtStep();
 
@@ -364,6 +400,33 @@ public class DevicePlacementPlanner {
 
         return new PlacementPlan(slotDevices, constantDevices, PlacementStrategy.PIPELINE_PARALLEL,
                 deviceEstimates, true);
+    }
+
+    /**
+     * True when the plan's known memory requirement — resident constant/variable
+     * weights (exact, via {@link ModelMemoryEstimator#estimateWeightMemory}) plus a
+     * conservative per-slot activation estimate matching {@link #planMemoryFit}'s own
+     * 1KB-per-output guess — comfortably fits within one device's budget, after the
+     * same headroom margin the greedy MEMORY_FIT fill already applies. Used by
+     * MEMORY_FIT and PIPELINE_PARALLEL to skip a multi-device split (and, for a short
+     * plan, a gratuitous producer/consumer cut) when the plan never needed more than
+     * one device's memory in the first place.
+     *
+     * <p>Deliberately conservative on zero information: a plan with no known weight
+     * bytes at all (e.g. no materialized constants/variables yet) returns false rather
+     * than being read as "trivially fits" — the same distinction
+     * {@link DynamicShapePlan#assignDevices(Map)} draws between "small" and "unknown."</p>
+     */
+    private static boolean fitsOnOneDevice(DynamicShapePlan plan, SameDiff sd,
+                                            long deviceBudgetBytes, double headroom) {
+        if (deviceBudgetBytes <= 0) return false;
+        long weightBytes = ModelMemoryEstimator.estimateWeightMemory(sd);
+        if (weightBytes <= 0) return false;
+        DynamicShapeSlot[] slots = plan.getSlots();
+        long activationEstimate = (slots != null ? slots.length : 0) * 1024L;
+        long required = weightBytes + activationEstimate;
+        long budgetWithHeadroom = (long) (deviceBudgetBytes * (1.0 - headroom));
+        return required <= budgetWithHeadroom;
     }
 
     /**

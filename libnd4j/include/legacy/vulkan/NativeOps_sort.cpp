@@ -92,7 +92,8 @@ void executeSortDescriptor(sd::Pointer* extraPointers,
   Op descriptor;
   std::string errorMessage;
   const auto status = sd::graph::VulkanEagerExecutor::execute(
-      descriptor.getOpHash(), context, *stream, &errorMessage);
+      descriptor.getOpHash(), context, *stream,
+      sd::graph::GraphCompilationPolicy::standaloneEagerOp(), &errorMessage);
   if (status != sd::Status::OK) {
     if (errorMessage.empty()) {
       errorMessage = "Vulkan sorting emitter execution failed";

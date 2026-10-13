@@ -27,6 +27,8 @@ import org.eclipse.deeplearning4j.llm.generation.kvcache.KvCacheStrategy;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.PagedKVCache;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.QuantizedPagedKVCache;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.UnifiedKvCacheManager;
+import org.eclipse.deeplearning4j.llm.generation.sampling.SampledTokenContract;
+import org.eclipse.deeplearning4j.llm.generation.sampling.SamplerUtils;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
 import org.eclipse.deeplearning4j.llm.generation.speculative.Speculator;
 import org.eclipse.deeplearning4j.llm.generation.speculative.NgramSpeculator;
@@ -44,6 +46,9 @@ import org.nd4j.common.config.ND4JSystemProperties;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.TokenSample;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.TopK;
+import org.nd4j.linalg.api.ops.impl.reduce.longer.MatchCondition;
+import org.nd4j.linalg.indexing.conditions.Conditions;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.NDArrayIndex;
 
@@ -115,7 +120,7 @@ public class StaticKvCacheDecodeLoop {
             this.samplingConfig = samplingConfig;
         }
 
-        int sample(INDArray logits) {
+        int sample(INDArray logits, int step) {
             if (logits.wasClosed()) {
                 throw new IllegalStateException(
                     "BUFFER_LIFECYCLE: ReusableTokenSampler.sample() received a CLOSED logits array. " +
@@ -156,7 +161,10 @@ public class StaticKvCacheDecodeLoop {
             // Clear stale native error state from prior DSP graph-capture attempts.
             Nd4j.getNativeOps().clearLastError();
             Nd4j.getExecutioner().exec(tokenSampleOp);
-            return tokenOutput.getInt(0);
+            // token_sample yields V for a fully masked row (no valid candidate): same terminal
+            // check as the native autoregressive_decode readback, before any consumer.
+            return SampledTokenContract.requireCandidate(tokenOutput.getLong(0),
+                    logits.size(logits.rank() - 1), "StaticKvCacheDecodeLoop", step);
         }
 
         void close() {
@@ -573,10 +581,10 @@ public class StaticKvCacheDecodeLoop {
                 if (logitsRaw.closeable()) logitsRaw.close();
                 logitsRaw = floatLogits;
             }
-            // Note: DSP outputs may have isConstant flags. We clear the stale native
-            // error state before token_sample exec instead of calling setCloseable(true),
-            // because setCloseable makes the DSP's frozen output closeable, and closing
-            // it destroys the DSP's internal output slot cache → fallback to Java path.
+            // output() logits are copies this loop owns and closes below. outputDirect() logits
+            // belong to the frozen plan's output cache and are not closeable; never call
+            // setCloseable(true) on them, because closing one destroys the cache entry and the
+            // next step has to rebuild it.
 
             // Diagnostic: top logit values at early steps when explicitly enabled
             if (detailedStepDiagnostics) {
@@ -626,22 +634,14 @@ public class StaticKvCacheDecodeLoop {
                 logDecodePhase("PREFILL_COMPLETE", step,
                         "prefillSeqLen=" + prefillSeqLen + " maxKvLen=" + maxKvLen + " cachePos=" + cachePos);
 
-                // Close prefill KV outputs — but ONLY when DSP native executor is NOT active.
-                // When DSP is active, the C++ slotArrayCache_ still holds raw NDArray* pointers
-                // to these outputs. Java close() calls opaqueNDArray.close() which deletes the
-                // C++ NDArray, leaving slotArrayCache_ with dangling pointers → use-after-free
-                // at the next execution step. The DSP will evict stale arrays naturally when
-                // shapes change (prefill [1,h,679,d] → decode [1,h,699,d]).
-                InferenceSession prefillSession = decoder.getOrCreateSession();
-                boolean prefillDspActive = prefillSession.getDynamicShapePlanExecutor() != null
-                        && prefillSession.getDynamicShapePlanExecutor().getCurrentPlan() != null;
-                if (!prefillDspActive) {
-                    for (String pn : kvNames.keyNames) {
-                        SameDiffMemoryUtils.safeClose(decoderOutputs.get(pn));
-                    }
-                    for (String pn : kvNames.valueNames) {
-                        SameDiffMemoryUtils.safeClose(decoderOutputs.get(pn));
-                    }
+                // Close the prefill KV outputs. Prefill runs output(), never outputDirect(), so
+                // these are copies that belong to this loop and no plan slot references them,
+                // and initializeFromPrefill has already copied them into the static KV buffers.
+                for (String pn : kvNames.keyNames) {
+                    SameDiffMemoryUtils.safeClose(decoderOutputs.get(pn));
+                }
+                for (String pn : kvNames.valueNames) {
+                    SameDiffMemoryUtils.safeClose(decoderOutputs.get(pn));
                 }
 
                 // Recompile DSP plan now that static KV shapes are known.
@@ -753,7 +753,11 @@ public class StaticKvCacheDecodeLoop {
             long tSampStart = System.nanoTime();
             int nextTokenId;
             try {
-                nextTokenId = reusableTokenSampler.sample(logitsRaw);
+                nextTokenId = reusableTokenSampler.sample(logitsRaw, step);
+            } catch (SampledTokenContract.NoValidCandidateException e) {
+                // Terminal no-candidate signal: surfaced as-is (explicit, typed), not as a
+                // generic stage failure.
+                throw e;
             } catch (Exception e) {
                 throw decodeStageFailure("TOKEN_SAMPLE", step, pastSeqLen, currentSeqLen,
                         usingStaticKv, useDirect, cachePos, e);
@@ -1215,7 +1219,12 @@ public class StaticKvCacheDecodeLoop {
 
             // Correction/bonus token at position `accepted`
             if (!hitStop && accepted < numArgmax) {
-                int correctionToken = allArgmax[accepted];
+                // A draft is always in [0, V), so acceptance stops at a no-candidate row and
+                // the no-candidate id can only surface here: terminal error before it is
+                // emitted, scattered or embedded.
+                int correctionToken = SampledTokenContract.requireCandidate(
+                        allArgmax[accepted], logits.size(2),
+                        "StaticKvCacheDecodeLoop speculative", generatedTokens.size() + accepted);
                 newTokens.add(correctionToken);
                 if (stopTokenIds.contains(correctionToken)) {
                     hitStop = true;
@@ -1404,31 +1413,24 @@ public class StaticKvCacheDecodeLoop {
     /**
      * Compute argmax for all sequence positions in logits [1, seqLen, vocab] at once.
      * Returns int[] where result[p] = argmax over vocab dimension for position p.
-     * Transfers the logits slice to host once (bulk D2H) then iterates locally.
+     * ONE native {@code token_sample} greedy launch over the {@code [numPositions, V]} row view
+     * selects every position on the device; only the {@code numPositions} ids are read back -
+     * the vocabulary rows never leave the device.
+     *
+     * <p>Same selection rule as native token_sample greedy: a masked column
+     * ({@link SampledTokenContract#isMasked}) is never a candidate, larger value wins, exact
+     * ties go to the lowest index, and a row with no unmasked column yields {@code vocabSize}
+     * (the no-candidate id) instead of a silent token 0.</p>
      */
-    private int[] argmaxAllPositions(INDArray logits, int numPositions) {
-        int vocabSize = (int) logits.size(2);
-        int[] result = new int[numPositions];
-        // Get the [numPositions, vocab] slice and transfer to host once
+    private static int[] argmaxAllPositions(INDArray logits, int numPositions) {
+        // [numPositions, V] row view, read in place by the op (no copy).
         INDArray slice = logits.get(NDArrayIndex.point(0),
                 NDArrayIndex.interval(0, numPositions),
                 NDArrayIndex.all());
-        // dup() creates contiguous copy of view, data().asFloat() does bulk D2H
-        INDArray contiguous = slice.dup();
-        float[] data = contiguous.data().asFloat();
-        contiguous.close();
+        long[] tokens = SamplerUtils.greedyTokens(slice);
+        int[] result = new int[numPositions];
         for (int p = 0; p < numPositions; p++) {
-            int offset = p * vocabSize;
-            int topId = 0;
-            float topVal = data[offset];
-            for (int v = 1; v < vocabSize; v++) {
-                float val = data[offset + v];
-                if (val > topVal) {
-                    topVal = val;
-                    topId = v;
-                }
-            }
-            result[p] = topId;
+            result[p] = (int) tokens[p];
         }
         return result;
     }
@@ -1523,35 +1525,38 @@ public class StaticKvCacheDecodeLoop {
             INDArray lastLogitsDiag = logits.rank() == 3
                     ? logits.get(NDArrayIndex.point(0), NDArrayIndex.point(logits.size(1) - 1), NDArrayIndex.all())
                     : logits.getRow(0);
-            // Use only getFloat() — CUDA reduction ops (min/max/mean/argmax) fail on
-            // constant-flagged DSP output arrays. getFloat() works on any array.
+            // One device copy (a plain, non-constant buffer the reductions may read), device
+            // reductions, and only scalars plus the first ten values read back - never one
+            // JNI read per vocabulary element.
             int len = (int) lastLogitsDiag.length();
-            int topId = 0;
-            float topVal = lastLogitsDiag.getFloat(0);
-            float logitsMin = topVal, logitsMax = topVal;
-            double logitsSum = topVal;
-            boolean hasNaN = Float.isNaN(topVal);
-            for (int i = 1; i < len; i++) {
-                float v = lastLogitsDiag.getFloat(i);
-                if (Float.isNaN(v)) hasNaN = true;
-                if (v > topVal) { topVal = v; topId = i; }
-                if (v < logitsMin) logitsMin = v;
-                if (v > logitsMax) logitsMax = v;
-                logitsSum += v;
+            INDArray row = lastLogitsDiag.dup();
+            try {
+                INDArray argmax = Nd4j.argMax(row);
+                int topId = argmax.getInt(0);
+                argmax.close();
+                float topVal = row.getFloat(topId);
+                float logitsMin = row.minNumber().floatValue();
+                float logitsMax = row.maxNumber().floatValue();
+                float logitsMean = row.meanNumber().floatValue();
+                INDArray nanCount = Nd4j.getExecutioner().exec(new MatchCondition(row, Conditions.isNan()));
+                boolean hasNaN = nanCount.getLong(0) > 0;
+                nanCount.close();
+                boolean allZero = logitsMax == 0.0f && logitsMin == 0.0f;
+                StringBuilder first10 = new StringBuilder();
+                int show = Math.min(10, len);
+                float[] head = show == 0 ? new float[0] : row.get(NDArrayIndex.interval(0, show)).toFloatVector();
+                for (int i = 0; i < show; i++) {
+                    if (i > 0) first10.append(", ");
+                    first10.append(String.format("%.4f", head[i]));
+                }
+                log.info("  [DIAG] step={} logits: topId={} topVal={} min={} max={} mean={} hasNaN={} allZero={} shape={} first10=[{}]",
+                        step, topId, topVal, logitsMin, logitsMax, logitsMean, hasNaN, allZero,
+                        Arrays.toString(lastLogitsDiag.shape()), first10);
+            } finally {
+                row.close();
             }
-            float logitsMean = (float) (logitsSum / len);
-            boolean allZero = logitsMax == 0.0f && logitsMin == 0.0f;
-            StringBuilder first10 = new StringBuilder();
-            int show = Math.min(10, len);
-            for (int i = 0; i < show; i++) {
-                if (i > 0) first10.append(", ");
-                first10.append(String.format("%.4f", lastLogitsDiag.getFloat(i)));
-            }
-            log.info("  [DIAG] step={} logits: topId={} topVal={} min={} max={} mean={} hasNaN={} allZero={} shape={} first10=[{}]",
-                    step, topId, topVal, logitsMin, logitsMax, logitsMean, hasNaN, allZero,
-                    Arrays.toString(lastLogitsDiag.shape()), first10);
         } catch (Exception e) {
-            log.warn("  [DIAG] step={} logits diagnostics failed: {}", step, e.getMessage());
+            log.warn("  [DIAG] step={} logits diagnostics failed: {}", step, e.getMessage(), e);
         }
     }
 
@@ -1631,9 +1636,9 @@ public class StaticKvCacheDecodeLoop {
      * Per-step tracer: logs the sampled token + top-K logit snapshot when tracing
      * is enabled, and asserts against {@link #referenceTokenStream} when set.
      *
-     * <p>The top-K scan runs on a host-side copy of the logits row only — it is
-     * skipped entirely (no dup, no transfer) when neither tracing nor reference
-     * checking is active, so the hot path stays unaffected.</p>
+     * <p>The top-K ranking runs on the device ({@code top_k}); only the K values and K ids
+     * are read back. It is skipped entirely (no launch, no transfer) when neither tracing
+     * nor reference checking is active, so the hot path stays unaffected.</p>
      *
      * <p>Reads {@code vlm.benchmark.argmaxTrace=true} as a runtime override so a
      * test run can enable tracing without touching caller code.</p>
@@ -1656,38 +1661,31 @@ public class StaticKvCacheDecodeLoop {
             flat = logitsRaw.get(
                     NDArrayIndex.point(0),
                     NDArrayIndex.point(lastSeq),
-                    NDArrayIndex.all()).dup();
+                    NDArrayIndex.all());
         } else if (logitsRaw.rank() == 2) {
             long lastRow = logitsRaw.size(0) - 1;
-            flat = logitsRaw.getRow(lastRow).dup();
+            flat = logitsRaw.getRow(lastRow);
         } else {
-            flat = logitsRaw.dup();
+            flat = logitsRaw.reshape(logitsRaw.length());
         }
 
-        // On-host top-K via a single pass + insertion sort (K is small, V ~50K).
+        // Device top-K (sorted, descending); K values + K ids are the only readback.
         int vocab = (int) flat.length();
+        topK = Math.min(topK, vocab);
         float[] topVals = new float[topK];
         int[] topIdx = new int[topK];
-        Arrays.fill(topVals, Float.NEGATIVE_INFINITY);
-        Arrays.fill(topIdx, -1);
-        // `flat` is already a dup() — single bulk D2H transfer, no per-element JNI overhead.
-        float[] host = flat.data().asFloat();
-        for (int v = 0; v < vocab; v++) {
-            float val = host[v];
-            if (val > topVals[topK - 1]) {
-                int pos = topK - 1;
-                while (pos > 0 && topVals[pos - 1] < val) {
-                    topVals[pos] = topVals[pos - 1];
-                    topIdx[pos] = topIdx[pos - 1];
-                    pos--;
-                }
-                topVals[pos] = val;
-                topIdx[pos] = v;
+        INDArray[] top = Nd4j.exec(new TopK(flat, topK, true));
+        try {
+            double[] vals = top[0].toDoubleVector();
+            long[] ids = top[1].toLongVector();
+            for (int k = 0; k < topK; k++) {
+                topVals[k] = (float) vals[k];
+                topIdx[k] = (int) ids[k];
             }
-        }
-
-        if (flat.closeable()) {
-            flat.close();
+        } finally {
+            for (INDArray out : top) {
+                out.close();
+            }
         }
 
         if (traceEnabled) {

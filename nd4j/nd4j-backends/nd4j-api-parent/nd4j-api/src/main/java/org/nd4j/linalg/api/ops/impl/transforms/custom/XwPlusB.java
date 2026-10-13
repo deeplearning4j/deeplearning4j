@@ -28,6 +28,7 @@ import org.nd4j.imports.NoOpNameFoundException;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.*;
 
@@ -113,8 +114,26 @@ public class XwPlusB extends DynamicCustomOp {
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> dataTypes) {
         Preconditions.checkState(dataTypes != null && dataTypes.size() == 3, "Expected exactly 3 input datatypes, got %s", dataTypes);
-        DataType first = dataTypes.get(0);
-        return Collections.singletonList(first);
+        return Collections.singletonList(nativePairwiseResultType(dataTypes.get(0), dataTypes.get(1)));
+    }
+
+    /**
+     * Native xw_plus_b casts X and W to DataTypeUtils::pickPairwiseResultType(X, W), which is also its output
+     * dtype (the bias is then cast to it): a floating operand wins over an integer one, two floating operands
+     * give the larger native enum id, and two integer operands give X unless precision boost is allowed.
+     * Native enum ids are not ordered by precision (BFLOAT16 = 17 beats DOUBLE = 6), and
+     * Shape.pickPairwiseDataType compares Java ordinals, so the native rule is mirrored here.
+     */
+    private static DataType nativePairwiseResultType(DataType x, DataType w) {
+        if (x == w)
+            return x;
+        boolean floatX = x.isFPType();
+        boolean floatW = w.isFPType();
+        if (floatX != floatW)
+            return floatX ? x : w;
+        if (floatX || Nd4j.isPrecisionBoostAllowed())
+            return x.toInt() >= w.toInt() ? x : w;
+        return x;
     }
 
 }

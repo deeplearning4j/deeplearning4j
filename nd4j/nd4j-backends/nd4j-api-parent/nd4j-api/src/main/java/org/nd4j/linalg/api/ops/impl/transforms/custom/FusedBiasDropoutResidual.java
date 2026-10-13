@@ -37,6 +37,12 @@ import java.util.List;
  * Computes: dropout(input + bias) + residual in a single kernel
  * to minimize memory bandwidth usage.
  *
+ * The bias is a vector of length input.size(-1), broadcast along the last axis;
+ * the residual has the input shape and every operand has the input data type.
+ * In training with dropout probability p, the mask is the {@code dropout} op's
+ * mask for keep probability 1 - p and the same seed, and kept values are
+ * scaled by 1 / (1 - p).
+ *
  * This is a common pattern in transformer attention and FFN blocks.
  *
  * @author Adam Gibson
@@ -53,7 +59,7 @@ public class FusedBiasDropoutResidual extends DynamicCustomOp {
      *
      * @param sameDiff The SameDiff instance
      * @param input Input tensor
-     * @param bias Bias tensor (broadcastable to input)
+     * @param bias Bias vector of length input.size(-1)
      * @param residual Residual connection tensor
      * @param dropoutProb Dropout probability (0 = no dropout)
      * @param seed Random seed for dropout

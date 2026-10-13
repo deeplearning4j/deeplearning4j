@@ -208,7 +208,6 @@ void updaterAmsGrad(LaunchContext* context, NDArray& gradient, NDArray& initStat
                     NDArray& initStateM, NDArray& initStateH, NDArray& update, NDArray& stateV,
                     NDArray& stateM, NDArray& stateH, const double dLr, const double dBeta1, const double dBeta2,
                     const double dEpsilon, const int nIteration) {
-  PointersManager manager(context, "amsGradUpdater");
   dim3 launchDims = updaterDims(gradient.lengthOf());
   NDArray::prepareSpecialUse({&update, &stateV, &stateM, &stateH}, {&gradient, &initStateV, &initStateM, &initStateH});
   BUILD_SINGLE_SELECTOR(
@@ -221,8 +220,6 @@ void updaterAmsGrad(LaunchContext* context, NDArray& gradient, NDArray& initStat
           nIteration),
       SD_FLOAT_TYPES);
   NDArray::registerSpecialUse({&update, &stateV, &stateM, &stateH}, {&gradient, &initStateV, &initStateM, &initStateH});
-
-  manager.synchronize();
 }
 
 }  // namespace helpers

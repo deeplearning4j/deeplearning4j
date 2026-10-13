@@ -30,6 +30,11 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
+/**
+ * @deprecated Use {@link LogicalAnd}. Both execute {@code boolean_and}; only {@link LogicalAnd} is registered
+ * for op-name resolution, so a graph built with this class deserializes as {@link LogicalAnd}.
+ */
+@Deprecated
 public class BooleanAnd extends BaseDynamicTransformOp {
     public BooleanAnd() {}
 

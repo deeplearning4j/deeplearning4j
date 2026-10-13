@@ -102,9 +102,11 @@ predictions->syncToDevice();
 
 
  dim3 conf = getLaunchDims("confusion_matrix");
+ // INT64 conversion temporaries come from the PointersManager: they are freed stream-ordered
+ // on the launch stream when `manager` goes out of scope, after the confusion kernel that
+ // reads them, so no host sync / manual free is needed.
  if (labelsLongBuffer == nullptr) {
-   int devId = 0; cudaGetDevice(&devId);
-   labelsLongBuffer = reinterpret_cast<LongType*>(sd::memory::CudaMemoryPool::getInstance().allocate(labels->lengthOf() * sizeof(LongType), devId, nullptr));
+   labelsLongBuffer = reinterpret_cast<LongType*>(manager.allocateDevMem(labels->lengthOf() * sizeof(LongType)));
    if (labelsLongBuffer == nullptr) THROW_EXCEPTION("Cannot allocate memory for labels long buffer");
    // copy with type conversion
    copyBuffers<X><<<conf.x, conf.y, conf.z, *stream>>>(labelsLongBuffer, labels->specialBuffer(), labels->lengthOf());
@@ -113,8 +115,7 @@ predictions->syncToDevice();
  }
 
  if (predictionLongBuffer == nullptr) {
-   int devId2 = 0; cudaGetDevice(&devId2);
-   predictionLongBuffer = reinterpret_cast<LongType*>(sd::memory::CudaMemoryPool::getInstance().allocate(predictions->lengthOf() * sizeof(LongType), devId2, nullptr));
+   predictionLongBuffer = reinterpret_cast<LongType*>(manager.allocateDevMem(predictions->lengthOf() * sizeof(LongType)));
    if (predictionLongBuffer == nullptr) THROW_EXCEPTION("Cannot allocate memory for predictions long buffer");
    // copy with type conversion
    copyBuffers<X>
@@ -123,28 +124,12 @@ predictions->syncToDevice();
 
  }
 
- manager.synchronize();
-
-
-
  auto bufferLength = labels->lengthOf();
  dim3 launchDims = getLaunchDims("confusionMatrix");
  confusionFunctorKernel<Z><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
      labelsLongBuffer, predictionLongBuffer, bufferLength, weights != nullptr ? weights->specialBuffer() : nullptr,
      output->specialBuffer(), pack->specialShapeInfo(), pack->specialOffsets());
   sd::DebugHelper::checkGlobalErrorCode("confusionFunctorKernel  failed");
-
- manager.synchronize();
-
- if (predictionLongBuffer != predictions->specialBuffer()) {
-   int devIdFree1 = 0; cudaGetDevice(&devIdFree1);
-   sd::memory::CudaMemoryPool::getInstance().free(predictionLongBuffer, devIdFree1, nullptr);
- }
-
- if (labelsLongBuffer != labels->specialBuffer()) {
-   int devIdFree2 = 0; cudaGetDevice(&devIdFree2);
-   sd::memory::CudaMemoryPool::getInstance().free(labelsLongBuffer, devIdFree2, nullptr);
- }
 }
 
 void confusionFunctor(LaunchContext* context, NDArray* labels, NDArray* predictions, NDArray* weights,

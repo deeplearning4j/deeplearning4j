@@ -17,10 +17,12 @@
  ******************************************************************************/
 
 #include <memory/MultiBackendWorkspace.h>
+#include <memory/cuda/CudaMemoryPool.h>
 #include <execution/LaunchContext.h>
 #include <helpers/logger.h>
 #include <system/common.h>
 #include <stdexcept>
+#include <algorithm>
 #include <cstring>
 #include <cuda_runtime.h>
 
@@ -35,10 +37,142 @@ inline void checkCuda(cudaError_t err, const char* msg) {
     }
 }
 
+// The current device's default launch-context stream (the one Workspace allocates,
+// memsets and frees on); nullptr selects the legacy default stream.
+inline cudaStream_t currentCudaStream() {
+    auto stream = LaunchContext::defaultContext()->getCudaStream();
+    return stream != nullptr ? *stream : nullptr;
+}
+
 inline void syncStream() {
     auto stream = LaunchContext::defaultContext()->getCudaStream();
     if (stream != nullptr) {
         checkCuda(cudaStreamSynchronize(*stream), "cudaStreamSynchronize failed");
+    }
+}
+
+inline bool isCuda(const DeviceDescriptor& device) {
+    return device.deviceType == DeviceType::CUDA_GPU;
+}
+
+inline bool isCpu(const DeviceDescriptor& device) {
+    return device.deviceType == DeviceType::CPU;
+}
+
+// The CUDA build hosts CPU (plain-malloc host memory) and CUDA_GPU workspaces only.
+void validateDescriptor(const DeviceDescriptor& device) {
+    if (isCpu(device)) {
+        if (device.deviceIndex != 0) {
+            THROW_EXCEPTION("MultiBackendWorkspace CPU device index must be zero");
+        }
+        return;
+    }
+    if (!isCuda(device)) {
+        THROW_EXCEPTION("CUDA MultiBackendWorkspace supports CPU and CUDA_GPU descriptors");
+    }
+    int deviceCount = 0;
+    checkCuda(cudaGetDeviceCount(&deviceCount), "cudaGetDeviceCount failed");
+    if (device.deviceIndex < 0 || device.deviceIndex >= deviceCount) {
+        THROW_EXCEPTION("CUDA MultiBackendWorkspace device index is out of range");
+    }
+}
+
+// Makes a CUDA device current for the guard's lifetime and restores the caller's device.
+// LaunchContext::defaultContext() is keyed by the current device, so Workspace allocations,
+// frees and syncStream() issued under the guard use that device and its stream. Without
+// peer access, pool memory is addressable only while its own device is current.
+class CudaDeviceGuard {
+public:
+    // Cleanup paths pass throwOnError=false so host memory is still released when the
+    // device cannot be selected (for example during CUDA teardown).
+    explicit CudaDeviceGuard(const DeviceDescriptor& device, bool throwOnError = true) {
+        if (!isCuda(device)) {
+            return;
+        }
+        cudaError_t err = cudaGetDevice(&_previous);
+        if (err == cudaSuccess && _previous != device.deviceIndex) {
+            err = cudaSetDevice(device.deviceIndex);
+            _restore = (err == cudaSuccess);
+        }
+        if (err != cudaSuccess && throwOnError) {
+            checkCuda(err, "MultiBackendWorkspace could not select CUDA device");
+        }
+    }
+
+    ~CudaDeviceGuard() {
+        if (_restore) {
+            cudaSetDevice(_previous);
+        }
+    }
+
+    CudaDeviceGuard(const CudaDeviceGuard&) = delete;
+    CudaDeviceGuard& operator=(const CudaDeviceGuard&) = delete;
+
+private:
+    int _previous = 0;
+    bool _restore = false;
+};
+
+// Waits for the work queued on a device's default launch-context stream.
+void syncDeviceStream(const DeviceDescriptor& device) {
+    if (!isCuda(device)) {
+        return;
+    }
+    CudaDeviceGuard guard(device);
+    syncStream();
+}
+
+inline unsigned char* bytePointer(void* ptr) {
+    return static_cast<unsigned char*>(ptr);
+}
+
+// One region of a mirror target: [0, bytes) must become its allocated prefix so the
+// target's offsets match the source layout. 'reserved' is the prefix it already has.
+struct MirrorRegion {
+    MemoryType type;
+    sd::LongType bytes;
+    sd::LongType reserved;
+};
+
+// A shorter prefix (an empty region, or an earlier mirror of a source that has grown since)
+// is extended by applyMirrorRegion; a longer prefix is a different layout and is refused.
+sd::LongType checkMirrorPrefix(Workspace* target, MemoryType type, sd::LongType bytes) {
+    const bool device = (type == MemoryType::DEVICE);
+    const sd::LongType reserved =
+        device ? target->getCurrentOffset() : target->getCurrentSecondaryOffset();
+    if (reserved > bytes) {
+        THROW_EXCEPTION(device ? "DEVICE mirror allocation layout does not match source"
+                               : "HOST mirror allocation layout does not match source");
+    }
+    return reserved;
+}
+
+// Validates a target region without touching it.
+MirrorRegion planMirrorRegion(Workspace* target, MemoryType type, sd::LongType bytes) {
+    const bool device = (type == MemoryType::DEVICE);
+    const sd::LongType reserved = checkMirrorPrefix(target, type, bytes);
+    const sd::LongType capacity =
+        device ? target->getCurrentSize() : target->getCurrentSecondarySize();
+    if (bytes > capacity) {
+        THROW_EXCEPTION("MultiBackendWorkspace mirror target is smaller than the source layout");
+    }
+    if (bytes > 0 && (device ? target->getDevicePointer() : target->getHostPointer()) == nullptr) {
+        THROW_EXCEPTION("MultiBackendWorkspace mirror target pointer is null");
+    }
+    return MirrorRegion{type, bytes, reserved};
+}
+
+// Caller holds a CudaDeviceGuard for the target device (spills would land on the current one).
+void applyMirrorRegion(Workspace* target, const MirrorRegion& region) {
+    if (region.bytes == region.reserved) {
+        return;
+    }
+    const bool device = (region.type == MemoryType::DEVICE);
+    unsigned char* base =
+        bytePointer(device ? target->getDevicePointer() : target->getHostPointer());
+    void* ptr = target->allocateBytes(region.type, region.bytes - region.reserved);
+    if (ptr != base + region.reserved) {
+        THROW_EXCEPTION("MultiBackendWorkspace mirror requires contiguous workspace storage");
     }
 }
 }  // namespace
@@ -130,16 +264,26 @@ MultiBackendWorkspace& MultiBackendWorkspace::operator=(MultiBackendWorkspace&& 
 // ========================
 
 void MultiBackendWorkspace::initDeviceWorkspace(const DeviceDescriptor& device, sd::LongType size) {
+    validateDescriptor(device);
+    if (size < 0) {
+        THROW_EXCEPTION("MultiBackendWorkspace size must be non-negative");
+    }
     auto it = _deviceAllocations.find(device);
     if (it != _deviceAllocations.end() && it->second.workspace != nullptr) {
-        // Already exists, expand if needed
-        sd::LongType currentSize = (device.deviceType == DeviceType::CPU)
-                ? it->second.workspace->getCurrentSecondarySize()
-                : it->second.workspace->getCurrentSize();
-        if (currentSize < size) {
-            sd::LongType primaryExpand = (device.deviceType == DeviceType::CPU) ? 0 : size;
-            sd::LongType secondaryExpand = size;
-            it->second.workspace->expandTo(primaryExpand, secondaryExpand);
+        // Already exists: grow each region that is short. Workspace::init frees and
+        // reallocates on the CURRENT device with its stream, so select the owning device.
+        // Reallocation does not copy, so a region that holds allocations keeps its storage.
+        Workspace* workspace = it->second.workspace;
+        const bool growDevice = !isCpu(device) && workspace->getCurrentSize() < size &&
+                                workspace->getCurrentOffset() == 0;
+        const bool growHost = workspace->getCurrentSecondarySize() < size &&
+                              workspace->getCurrentSecondaryOffset() == 0;
+        if (growDevice || growHost) {
+            CudaDeviceGuard guard(device);
+            // The regrown device region's zero fill is generation 0 of its storage: later users
+            // wait for it on the GPU (workspace ledger), so no host barrier is needed here.
+            workspace->expandTo(isCpu(device) ? 0 : std::max(size, workspace->getCurrentSize()),
+                                std::max(size, workspace->getCurrentSecondarySize()));
         }
         return;
     }
@@ -156,12 +300,25 @@ void MultiBackendWorkspace::initDeviceWorkspace(const DeviceDescriptor& device, 
     sd::LongType primarySize = isCpu ? 0 : size;
     sd::LongType secondarySize = size;
     bool secondaryUsePlainMalloc = isCpu;
+    // The Workspace constructor allocates its primary on the current device.
+    CudaDeviceGuard guard(device);
     allocation.workspace = new Workspace(primarySize, secondarySize, secondaryUsePlainMalloc);
-    allocation.coherenceState = CoherenceState::EXCLUSIVE;
+    // A fresh region holds none of the data: while another device holds a valid copy it
+    // must be filled by a transfer before it is valid.
+    bool validElsewhere = false;
+    for (const auto& pair : _deviceAllocations) {
+        if (pair.first != device && pair.second.coherenceState != CoherenceState::INVALID) {
+            validElsewhere = true;
+            break;
+        }
+    }
+    allocation.coherenceState = validElsewhere ? CoherenceState::INVALID : CoherenceState::EXCLUSIVE;
     allocation.version = _globalVersion.load();
     allocation.isOwned = true;
 
     _deviceAllocations[device] = allocation;
+    // The device region's zero fill is generation 0 of its storage: later users wait for it on
+    // the GPU (workspace ledger).
 }
 
 void MultiBackendWorkspace::freeDeviceWorkspace(const DeviceDescriptor& device) {
@@ -170,6 +327,8 @@ void MultiBackendWorkspace::freeDeviceWorkspace(const DeviceDescriptor& device) 
     auto it = _deviceAllocations.find(device);
     if (it != _deviceAllocations.end()) {
         if (it->second.isOwned && it->second.workspace != nullptr) {
+            // ~Workspace frees its device memory with the current device's stream.
+            CudaDeviceGuard guard(device, false);
             delete it->second.workspace;
             _totalDeallocations++;
         }
@@ -214,7 +373,12 @@ bool MultiBackendWorkspace::hasDeviceAllocation(const DeviceDescriptor& device) 
 // ========================
 
 void* MultiBackendWorkspace::allocateBytes(sd::LongType numBytes) {
-    return allocateBytes(_primaryDevice, numBytes);
+    DeviceDescriptor primary;
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        primary = _primaryDevice;
+    }
+    return allocateBytes(primary, numBytes);
 }
 
 void* MultiBackendWorkspace::allocateBytes(const DeviceDescriptor& device, sd::LongType numBytes) {
@@ -225,8 +389,17 @@ void* MultiBackendWorkspace::allocateBytes(const DeviceDescriptor& device, sd::L
 
 void* MultiBackendWorkspace::allocateBytes(const DeviceDescriptor& device, MemoryType type,
                                             sd::LongType numBytes) {
-    if (numBytes <= 0) {
+    if (numBytes < 0) {
+        THROW_EXCEPTION("MultiBackendWorkspace allocation size must be non-negative");
+    }
+    if (numBytes == 0) {
         return nullptr;
+    }
+    validateDescriptor(device);
+    // A CPU workspace has no device region: a DEVICE request would spill into the pool
+    // of whichever GPU happens to be current.
+    if (isCpu(device) && type != MemoryType::HOST) {
+        THROW_EXCEPTION("CPU workspace cannot allocate DEVICE memory");
     }
 
     std::lock_guard<std::mutex> lock(_mutex);
@@ -240,17 +413,31 @@ void* MultiBackendWorkspace::allocateBytes(const DeviceDescriptor& device, Memor
         it = _deviceAllocations.find(device);
     }
 
-    // Allocate from workspace
-    void* ptr = it->second.workspace->allocateBytes(type, numBytes);
+    // Allocate from workspace. Spills come from the current device's pool.
+    void* ptr = nullptr;
+    {
+        CudaDeviceGuard guard(device);
+        ptr = it->second.workspace->allocateBytes(type, numBytes);
+    }
     _totalAllocations++;
 
-    // Mark this device as having the exclusive copy
-    it->second.coherenceState = CoherenceState::EXCLUSIVE;
     it->second.version = ++_globalVersion;
 
-    // Invalidate other devices if mirroring is not enabled
     if (!_config.crossDeviceMirroring) {
+        // This device holds the only valid copy
+        it->second.coherenceState = CoherenceState::EXCLUSIVE;
         invalidateOtherDevices(device);
+    } else {
+        // Mirroring keeps the other copies valid, so none may claim sole ownership: every
+        // valid copy is SHARED, and this one is EXCLUSIVE only when no other is valid.
+        bool shared = false;
+        for (auto& pair : _deviceAllocations) {
+            if (pair.first != device && pair.second.coherenceState != CoherenceState::INVALID) {
+                pair.second.coherenceState = CoherenceState::SHARED;
+                shared = true;
+            }
+        }
+        it->second.coherenceState = shared ? CoherenceState::SHARED : CoherenceState::EXCLUSIVE;
     }
 
     return ptr;
@@ -279,12 +466,19 @@ void MultiBackendWorkspace::ensureWorkspaceOnDevice(const DeviceDescriptor& devi
 void MultiBackendWorkspace::scopeIn() {
     std::lock_guard<std::mutex> lock(_mutex);
 
-    _scopeDepth++;
     _scopeActive = true;
+    // Only the outermost scope recycles the workspaces. A nested scope runs while the
+    // outer scope's allocations and spills are live: freeing the spills or regrowing a
+    // region under them would release or move memory still in use.
+    if (++_scopeDepth > 1) {
+        return;
+    }
 
-    // Call scopeIn on all device workspaces
+    // Call scopeIn on all device workspaces; scopeIn may regrow on the current device, and a
+    // regrown region's zero fill orders its later users on the GPU (workspace ledger).
     for (auto& pair : _deviceAllocations) {
         if (pair.second.workspace != nullptr) {
+            CudaDeviceGuard guard(pair.first);
             pair.second.workspace->scopeIn();
         }
     }
@@ -297,13 +491,17 @@ void MultiBackendWorkspace::scopeOut() {
         _scopeDepth--;
     }
 
-    if (_scopeDepth == 0) {
-        _scopeActive = false;
+    // Leaving a nested scope keeps the outer scope's allocations: only the outermost
+    // exit resets the offsets.
+    if (_scopeDepth != 0) {
+        return;
     }
+    _scopeActive = false;
 
     // Call scopeOut on all device workspaces
     for (auto& pair : _deviceAllocations) {
         if (pair.second.workspace != nullptr) {
+            CudaDeviceGuard guard(pair.first);
             pair.second.workspace->scopeOut();
         }
     }
@@ -329,6 +527,16 @@ void MultiBackendWorkspace::setCoherenceState(const DeviceDescriptor& device,
     if (it != _deviceAllocations.end()) {
         it->second.coherenceState = state;
     }
+}
+
+void MultiBackendWorkspace::setCrossDeviceMirroring(bool enabled) {
+    std::lock_guard<std::mutex> lock(_mutex);
+    _config.crossDeviceMirroring = enabled;
+}
+
+bool MultiBackendWorkspace::isCrossDeviceMirroring() const {
+    std::lock_guard<std::mutex> lock(_mutex);
+    return _config.crossDeviceMirroring;
 }
 
 void MultiBackendWorkspace::markModified(const DeviceDescriptor& device) {
@@ -370,144 +578,167 @@ sd::LongType MultiBackendWorkspace::getDeviceVersion(const DeviceDescriptor& dev
 
 void MultiBackendWorkspace::transferTo(const DeviceDescriptor& source,
                                         const DeviceDescriptor& target) {
+    validateDescriptor(source);
+    validateDescriptor(target);
+    if (source == target) {
+        return;
+    }
     std::scoped_lock<std::mutex, std::mutex> lock(_transferMutex, _mutex);
+    transferToLocked(source, target);
+}
 
+void MultiBackendWorkspace::transferToLocked(const DeviceDescriptor& source,
+                                              const DeviceDescriptor& target) {
     auto srcIt = _deviceAllocations.find(source);
     if (srcIt == _deviceAllocations.end() || srcIt->second.workspace == nullptr) {
         THROW_EXCEPTION("Source device has no workspace allocation");
     }
-
-    // Ensure target workspace exists
-    sd::LongType ensureSize = srcIt->second.workspace->getCurrentSize();
-    if (source.deviceType == DeviceType::CUDA_GPU) {
-        ensureSize = std::max(ensureSize, srcIt->second.workspace->getCurrentSecondarySize());
-    }
-    initDeviceWorkspace(target, ensureSize);
-
-    auto tgtIt = _deviceAllocations.find(target);
-
-    Workspace* srcWs = srcIt->second.workspace;
-    Workspace* tgtWs = tgtIt->second.workspace;
-
-    // Transfers with spills are not supported: spilled allocations are not contiguous and
-    // cannot be safely mirrored without per-allocation metadata.
-    if (srcWs->getSpilledSize() > 0 || srcWs->getSpilledSecondarySize() > 0) {
-        THROW_EXCEPTION("MultiBackendWorkspace::transferTo does not support spilled allocations");
+    // An allocation elsewhere invalidated this copy; mirroring it would overwrite newer data.
+    if (srcIt->second.coherenceState == CoherenceState::INVALID) {
+        THROW_EXCEPTION("MultiBackendWorkspace transfer source holds no valid copy");
     }
 
-    // Transfer actual data between workspaces using raw pointers.
-    // getCurrentOffset() tells us how many bytes have been allocated (used) in the workspace.
-    // On CUDA: device data is at getDevicePointer(), host data at getHostPointer().
-    // On CPU: host data is at getHostPointer(), getDevicePointer() is nullptr.
-    bool srcIsCuda = (source.deviceType == DeviceType::CUDA_GPU);
-    bool tgtIsCuda = (target.deviceType == DeviceType::CUDA_GPU);
+    // Spilled allocations are not contiguous with the workspace regions and cannot be
+    // mirrored without per-allocation metadata.
+    Workspace* src = srcIt->second.workspace;
+    if (src->getSpilledSize() > 0 || src->getSpilledSecondarySize() > 0) {
+        THROW_EXCEPTION("MultiBackendWorkspace cannot mirror spilled allocations");
+    }
 
-    sd::LongType primaryBytes = srcIsCuda ? srcWs->getCurrentOffset() : srcWs->getUsedSize();
-    sd::LongType secondaryBytes = srcIsCuda ? srcWs->getCurrentSecondaryOffset() : 0;
+    // Source bytes are the allocated prefixes (offsets), not capacities. A CPU workspace
+    // allocates HOST memory only, so its data is entirely in the secondary region.
+    const bool srcCuda = isCuda(source);
+    const bool tgtCuda = isCuda(target);
+    const sd::LongType hostBytes = src->getCurrentSecondaryOffset();
+    const sd::LongType deviceBytes = srcCuda ? src->getCurrentOffset() : 0;
+    if (hostBytes > 0 && src->getHostPointer() == nullptr) {
+        THROW_EXCEPTION("MultiBackendWorkspace HOST mirror pointer is null");
+    }
+    if (deviceBytes > 0 && src->getDevicePointer() == nullptr) {
+        THROW_EXCEPTION("MultiBackendWorkspace DEVICE mirror pointer is null");
+    }
 
-    if (primaryBytes > 0) {
-        if (srcIsCuda && !tgtIsCuda) {
-            // GPU → CPU: device pointer → host pointer
-            void* srcPtr = srcWs->getDevicePointer();
-            void* tgtPtr = tgtWs->getHostPointer();
-            if (srcPtr != nullptr && tgtPtr != nullptr) {
-                // Force synchronization to avoid cross-stream hazards
-                syncStream();
-                checkCuda(cudaMemcpy(tgtPtr, srcPtr, primaryBytes, cudaMemcpyDeviceToHost),
-                          "cudaMemcpy DeviceToHost failed");
-                syncStream();
-            } else {
-                THROW_EXCEPTION("Null pointer in GPU->CPU transfer");
-            }
-        } else if (!srcIsCuda && tgtIsCuda) {
-            // CPU → GPU: host pointer → device pointer
-            void* srcPtr = srcWs->getHostPointer();
-            void* tgtPtr = tgtWs->getDevicePointer();
-            if (srcPtr != nullptr && tgtPtr != nullptr) {
-                // Force synchronization to avoid cross-stream hazards
-                syncStream();
-                checkCuda(cudaMemcpy(tgtPtr, srcPtr, primaryBytes, cudaMemcpyHostToDevice),
-                          "cudaMemcpy HostToDevice failed");
-                syncStream();
-            } else {
-                THROW_EXCEPTION("Null pointer in CPU->GPU transfer");
-            }
-        } else if (srcIsCuda && tgtIsCuda) {
-            // GPU → GPU: device-to-device copy (peer if needed)
-            void* srcPtr = srcWs->getDevicePointer();
-            void* tgtPtr = tgtWs->getDevicePointer();
-            if (srcPtr != nullptr && tgtPtr != nullptr) {
-                int srcDev = source.deviceIndex;
-                int dstDev = target.deviceIndex;
-                // Force synchronization to avoid cross-stream hazards
-                syncStream();
+    // Target layout, per the transferTo contract in MultiBackendWorkspace.h: CPU offset k and
+    // CUDA DEVICE offset k hold the same allocation. A CUDA target mirrors the source DEVICE
+    // region (a CPU source's HOST region) into its DEVICE region and a CUDA source's HOST
+    // region into its HOST region; a CPU target mirrors a CUDA source's DEVICE region into its
+    // HOST region. CUDA HOST allocations have no CPU counterpart.
+    if (srcCuda && !tgtCuda && hostBytes > 0) {
+        THROW_EXCEPTION("MultiBackendWorkspace cannot mirror CUDA HOST allocations onto a CPU workspace");
+    }
+    const sd::LongType targetDeviceBytes = tgtCuda ? (srcCuda ? deviceBytes : hostBytes) : 0;
+    const sd::LongType targetHostBytes = tgtCuda ? (srcCuda ? hostBytes : 0) : deviceBytes;
+    // A created or grown target region takes the capacity of the source region it mirrors.
+    const sd::LongType deviceCapacity =
+        tgtCuda ? (srcCuda ? src->getCurrentSize() : src->getCurrentSecondarySize()) : 0;
+    const sd::LongType hostCapacity =
+        tgtCuda ? (srcCuda ? src->getCurrentSecondarySize() : 0) : src->getCurrentSize();
 
-                if (srcDev == dstDev) {
-                    checkCuda(cudaSetDevice(srcDev), "cudaSetDevice failed");
-                    checkCuda(cudaMemcpy(tgtPtr, srcPtr, primaryBytes, cudaMemcpyDeviceToDevice),
-                              "cudaMemcpy DeviceToDevice failed");
-                } else {
-                    int canAccess = 0;
-                    checkCuda(cudaDeviceCanAccessPeer(&canAccess, dstDev, srcDev),
-                              "cudaDeviceCanAccessPeer failed");
-                    if (canAccess) {
-                        checkCuda(cudaSetDevice(dstDev), "cudaSetDevice failed");
-                        cudaError_t enableErr = cudaDeviceEnablePeerAccess(srcDev, 0);
-                        if (enableErr != cudaSuccess && enableErr != cudaErrorPeerAccessAlreadyEnabled) {
-                            checkCuda(enableErr, "cudaDeviceEnablePeerAccess failed");
-                        }
-                        checkCuda(cudaMemcpyPeer(tgtPtr, dstDev, srcPtr, srcDev, primaryBytes),
-                                  "cudaMemcpyPeer failed");
-                    } else {
-                        // Fallback: stage through host memory
-                        void* hostPtr = tgtWs->getHostPointer();
-                        if (hostPtr == nullptr) {
-                            THROW_EXCEPTION("Host staging buffer is null for GPU->GPU transfer");
-                        }
-                        checkCuda(cudaSetDevice(srcDev), "cudaSetDevice failed");
-                        checkCuda(cudaMemcpy(hostPtr, srcPtr, primaryBytes, cudaMemcpyDeviceToHost),
-                                  "cudaMemcpy DeviceToHost failed (staging)");
-                        checkCuda(cudaSetDevice(dstDev), "cudaSetDevice failed");
-                        checkCuda(cudaMemcpy(tgtPtr, hostPtr, primaryBytes, cudaMemcpyHostToDevice),
-                                  "cudaMemcpy HostToDevice failed (staging)");
-                    }
-                }
-                syncStream();
-            } else {
-                THROW_EXCEPTION("Null pointer in GPU->GPU transfer");
-            }
-        } else {
-            // CPU → CPU: plain memcpy via host pointers
-            void* srcPtr = srcWs->getHostPointer();
-            void* tgtPtr = tgtWs->getHostPointer();
-            if (srcPtr != nullptr && tgtPtr != nullptr) {
-                std::memcpy(tgtPtr, srcPtr, primaryBytes);
-            } else {
-                THROW_EXCEPTION("Null pointer in CPU->CPU transfer");
-            }
+    auto existing = _deviceAllocations.find(target);
+    if (existing == _deviceAllocations.end() || existing->second.workspace == nullptr) {
+        initDeviceWorkspace(target, std::max({deviceCapacity, hostCapacity, targetDeviceBytes,
+                                              targetHostBytes, _config.initialSize}));
+    } else {
+        // A longer target prefix, or a target allocation that spilled outside the regions, is
+        // a different layout. Growing a region reallocates it without copying, which would
+        // leave its allocations pointing at freed memory, so only an empty region may grow.
+        // All of these are refused before anything changes.
+        Workspace* grown = existing->second.workspace;
+        if (grown->getSpilledSize() > 0 || grown->getSpilledSecondarySize() > 0) {
+            THROW_EXCEPTION("MultiBackendWorkspace mirror target holds spilled allocations");
+        }
+        const sd::LongType reservedDevice =
+            checkMirrorPrefix(grown, MemoryType::DEVICE, targetDeviceBytes);
+        const sd::LongType reservedHost = checkMirrorPrefix(grown, MemoryType::HOST, targetHostBytes);
+        const bool growDevice = targetDeviceBytes > grown->getCurrentSize();
+        const bool growHost = targetHostBytes > grown->getCurrentSecondarySize();
+        if ((growDevice && reservedDevice > 0) || (growHost && reservedHost > 0)) {
+            THROW_EXCEPTION("MultiBackendWorkspace mirror target is smaller than the source layout");
+        }
+        if (growDevice || growHost) {
+            // Workspace::init reallocates on the current device and leaves a region alone
+            // unless it is asked for more than it has.
+            CudaDeviceGuard guard(target);
+            grown->expandTo(growDevice ? std::max(targetDeviceBytes, deviceCapacity) : 0,
+                            growHost ? std::max(targetHostBytes, hostCapacity) : 0);
         }
     }
 
-    // Copy secondary (host) segment for CUDA workspaces if present
-    if (secondaryBytes > 0) {
-        void* srcHost = srcWs->getHostPointer();
-        void* tgtHost = tgtWs->getHostPointer();
-        if (srcHost == nullptr || tgtHost == nullptr) {
-            THROW_EXCEPTION("Null host pointer in secondary transfer");
-        }
-        std::memcpy(tgtHost, srcHost, secondaryBytes);
+    // initDeviceWorkspace may have inserted into the map, which invalidates iterators.
+    srcIt = _deviceAllocations.find(source);
+    auto dstIt = _deviceAllocations.find(target);
+    Workspace* dst = dstIt->second.workspace;
+
+    // Every size, pointer and target layout is validated before the first byte moves.
+    const MirrorRegion deviceRegion = planMirrorRegion(dst, MemoryType::DEVICE, targetDeviceBytes);
+    const MirrorRegion hostRegion = planMirrorRegion(dst, MemoryType::HOST, targetHostBytes);
+
+    // Drain the producers of the source regions and the consumers of the target regions.
+    syncDeviceStream(source);
+    syncDeviceStream(target);
+    {
+        CudaDeviceGuard guard(target);
+        applyMirrorRegion(dst, deviceRegion);
+        applyMirrorRegion(dst, hostRegion);
+    }
+    // A failed copy leaves partial data: the target holds no valid copy until every byte moved.
+    dstIt->second.coherenceState = CoherenceState::INVALID;
+
+    // Test-only fault injection: fail here, before any byte moves, so the source (untouched
+    // above) keeps whatever coherence state it already had and the target stays INVALID.
+    if (_failNextTransfer.exchange(false)) {
+        THROW_EXCEPTION("MultiBackendWorkspace test-injected transfer failure");
     }
 
-    // Update coherence state
-    tgtIt->second.coherenceState = CoherenceState::SHARED;
-    tgtIt->second.version = srcIt->second.version;
+    // Each copy runs on the device that can address its device-side memory, on that device's
+    // launch-context stream, and is drained before the next step.
+    if (srcCuda && tgtCuda) {
+        if (hostBytes > 0) {
+            std::memcpy(dst->getHostPointer(), src->getHostPointer(), static_cast<size_t>(hostBytes));
+        }
+        if (deviceBytes > 0) {
+            // The peer API also works without peer access (the driver stages through host
+            // memory); a plain copy cannot address another device's pool memory.
+            CudaDeviceGuard guard(target);
+            // The pool wrappers order reused workspace storage after the users of its earlier
+            // generations and record the copy as an access of the current one.
+            checkCuda(CudaMemoryPool::memcpyPeerAsync(dst->getDevicePointer(), target.deviceIndex,
+                                                      src->getDevicePointer(), source.deviceIndex,
+                                                      static_cast<size_t>(deviceBytes), currentCudaStream()),
+                      "cudaMemcpyPeerAsync failed");
+            syncStream();
+        }
+    } else if (srcCuda) {
+        if (deviceBytes > 0) {
+            CudaDeviceGuard guard(source);
+            checkCuda(CudaMemoryPool::memcpyAsync(dst->getHostPointer(), src->getDevicePointer(),
+                                                  static_cast<size_t>(deviceBytes), cudaMemcpyDeviceToHost,
+                                                  currentCudaStream()),
+                      "cudaMemcpyAsync DeviceToHost failed");
+            syncStream();
+        }
+    } else if (tgtCuda) {
+        if (hostBytes > 0) {
+            CudaDeviceGuard guard(target);
+            checkCuda(CudaMemoryPool::memcpyAsync(dst->getDevicePointer(), src->getHostPointer(),
+                                                  static_cast<size_t>(hostBytes), cudaMemcpyHostToDevice,
+                                                  currentCudaStream()),
+                      "cudaMemcpyAsync HostToDevice failed");
+            syncStream();
+        }
+    }
+
+    dstIt->second.coherenceState = CoherenceState::SHARED;
+    dstIt->second.version = srcIt->second.version;
     srcIt->second.coherenceState = CoherenceState::SHARED;
-
     _totalTransfers++;
 }
 
 void MultiBackendWorkspace::ensureValidOn(const DeviceDescriptor& device) {
-    std::lock_guard<std::mutex> lock(_mutex);
+    validateDescriptor(device);
+    // Both locks are held across the source choice and the copy, so no other thread can
+    // invalidate the chosen source in between (transferTo would re-lock: use the locked body).
+    std::scoped_lock<std::mutex, std::mutex> lock(_transferMutex, _mutex);
 
     auto it = _deviceAllocations.find(device);
     if (it != _deviceAllocations.end() &&
@@ -515,31 +746,42 @@ void MultiBackendWorkspace::ensureValidOn(const DeviceDescriptor& device) {
         return;  // Already valid
     }
 
-    // Find a valid source device
+    // Mirror the newest valid copy.
+    bool found = false;
+    DeviceDescriptor source;
+    sd::LongType newest = 0;
     for (const auto& pair : _deviceAllocations) {
-        if (pair.first != device &&
-            pair.second.coherenceState != CoherenceState::INVALID) {
-            // Transfer from this device
-            transferTo(pair.first, device);
-            return;
+        if (pair.first != device && pair.second.workspace != nullptr &&
+            pair.second.coherenceState != CoherenceState::INVALID &&
+            (!found || pair.second.version > newest)) {
+            source = pair.first;
+            newest = pair.second.version;
+            found = true;
         }
     }
 
-    // No valid source found, initialize fresh
-    ensureWorkspaceOnDevice(device, _config.initialSize);
+    if (found) {
+        transferToLocked(source, device);
+        return;
+    }
+    // Only a workspace that holds nothing yet may start fresh; otherwise every copy was
+    // invalidated and an empty workspace would pass for the lost data.
+    if (!_deviceAllocations.empty()) {
+        THROW_EXCEPTION("MultiBackendWorkspace has no valid copy to restore");
+    }
+    initDeviceWorkspace(device, _config.initialSize);
 }
 
 void MultiBackendWorkspace::syncDevice(const DeviceDescriptor& device) {
-    if (device.deviceType == DeviceType::CUDA_GPU) {
-        checkCuda(cudaSetDevice(device.deviceIndex), "cudaSetDevice failed");
-        syncStream();
-    }
-    // For CPU, this is a no-op
+    validateDescriptor(device);
+    // Restores the caller's device; a CPU workspace has nothing queued.
+    syncDeviceStream(device);
 }
 
 void MultiBackendWorkspace::syncAllDevices() {
-    for (const auto& pair : _deviceAllocations) {
-        syncDevice(pair.first);
+    // Snapshot under the lock; syncing must not hold it.
+    for (const auto& device : getActiveDevices()) {
+        syncDevice(device);
     }
 }
 
@@ -571,7 +813,12 @@ sd::LongType MultiBackendWorkspace::getAllocatedSizeOnDevice(const DeviceDescrip
 }
 
 sd::LongType MultiBackendWorkspace::getCurrentOffset() const {
-    return getCurrentOffsetOnDevice(_primaryDevice);
+    DeviceDescriptor primary;
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        primary = _primaryDevice;
+    }
+    return getCurrentOffsetOnDevice(primary);
 }
 
 sd::LongType MultiBackendWorkspace::getCurrentOffsetOnDevice(const DeviceDescriptor& device) const {
@@ -605,6 +852,8 @@ void MultiBackendWorkspace::destroy() {
 
     for (auto& pair : _deviceAllocations) {
         if (pair.second.isOwned && pair.second.workspace != nullptr) {
+            // ~Workspace frees its device memory with the current device's stream.
+            CudaDeviceGuard guard(pair.first, false);
             delete pair.second.workspace;
             pair.second.workspace = nullptr;
             _totalDeallocations++;
@@ -727,6 +976,11 @@ void mbwSetCoherenceState(
     handle->setCoherenceState(device, static_cast<CoherenceState>(state));
 }
 
+void mbwSetCrossDeviceMirroring(MultiBackendWorkspaceHandle handle, bool enabled) {
+    if (handle == nullptr) return;
+    handle->setCrossDeviceMirroring(enabled);
+}
+
 void mbwMarkModified(
     MultiBackendWorkspaceHandle handle,
     int deviceType,
@@ -735,6 +989,26 @@ void mbwMarkModified(
     if (handle == nullptr) return;
     DeviceDescriptor device(static_cast<DeviceType>(deviceType), deviceIndex);
     handle->markModified(device);
+}
+
+void mbwInvalidateDevice(
+    MultiBackendWorkspaceHandle handle,
+    int deviceType,
+    int deviceIndex) {
+
+    if (handle == nullptr) return;
+    DeviceDescriptor device(static_cast<DeviceType>(deviceType), deviceIndex);
+    handle->invalidateDevice(device);
+}
+
+void mbwInvalidateAllExcept(
+    MultiBackendWorkspaceHandle handle,
+    int deviceType,
+    int deviceIndex) {
+
+    if (handle == nullptr) return;
+    DeviceDescriptor device(static_cast<DeviceType>(deviceType), deviceIndex);
+    handle->invalidateAllExcept(device);
 }
 
 void mbwTransferTo(
@@ -758,6 +1032,22 @@ void mbwEnsureValidOn(
     handle->ensureValidOn(device);
 }
 
+void mbwSetFailNextTransfer(MultiBackendWorkspaceHandle handle, bool fail) {
+    if (handle == nullptr) return;
+    handle->setFailNextTransfer(fail);
+}
+
+void mbwEnsureWorkspaceOnDevice(
+    MultiBackendWorkspaceHandle handle,
+    int deviceType,
+    int deviceIndex,
+    sd::LongType minSize) {
+
+    if (handle == nullptr) return;
+    DeviceDescriptor device(static_cast<DeviceType>(deviceType), deviceIndex);
+    handle->ensureWorkspaceOnDevice(device, minSize);
+}
+
 sd::LongType mbwGetTotalAllocatedSize(MultiBackendWorkspaceHandle handle) {
     if (handle == nullptr) return 0;
     return handle->getTotalAllocatedSize();
@@ -776,6 +1066,16 @@ sd::LongType mbwGetAllocatedSizeOnDevice(
 sd::LongType mbwGetCurrentOffset(MultiBackendWorkspaceHandle handle) {
     if (handle == nullptr) return 0;
     return handle->getCurrentOffset();
+}
+
+sd::LongType mbwGetCurrentOffsetOnDevice(
+    MultiBackendWorkspaceHandle handle,
+    int deviceType,
+    int deviceIndex) {
+
+    if (handle == nullptr) return 0;
+    DeviceDescriptor device(static_cast<DeviceType>(deviceType), deviceIndex);
+    return handle->getCurrentOffsetOnDevice(device);
 }
 
 void mbwReleaseOnDevice(

@@ -52,6 +52,13 @@ import java.util.List;
 public class CheckpointOffloadD2H extends DynamicCustomOp {
 
     /**
+     * Native op name. The native op writes its output into the HOST buffer (async on CUDA), so
+     * {@link DynamicCustomOp#outputsWrittenOnHost()} reports true for it and device backends do
+     * not mark the output device-written after execution.
+     */
+    public static final String OP_NAME = "checkpoint_offload_d2h";
+
+    /**
      * Construct a D2H offload op for the given input tensor.
      * Uses default settings (no pinned memory, default stream).
      *
@@ -99,7 +106,7 @@ public class CheckpointOffloadD2H extends DynamicCustomOp {
 
     @Override
     public String opName() {
-        return "checkpoint_offload_d2h";
+        return OP_NAME;
     }
 
     @Override

@@ -36,17 +36,22 @@ CONFIGURABLE_OP_IMPL(axpy, 2, 1, false, -2, 0) {
   REQUIRE_TRUE(x->dataType() == y->dataType() && x->dataType() == z->dataType(), 0,
                "Axpy: all arguments must have the same data type");
 
+  // Contract (shared by every platform helper): z = a * INPUT1 + INPUT0.
+  // a comes from the scalar input 2 when present, else T_ARG(0), else 1.0. ExtraArguments hands
+  // it to the kernel cast to the op dtype.
   double a = 1.0;
 
   if (block.width() > 2) {
     auto alpha = INPUT_VARIABLE(2);
     REQUIRE_TRUE(alpha->isScalar(), 0, "Axpy: alpha argument should be scalar or TArg");
+    a = alpha->e<double>(0);
   } else if (block.getTArguments()->size() > 0) {
     a = T_ARG(0);
   }
 
   ExtraArguments arguments({a});
 
+  // Pairwise Axpy(d1, d2) = params[0] * d1 + d2 with d1 = y (this), d2 = x (other).
   y->applyPairwiseTransform(pairwise::Axpy, x, z, &arguments);
 
   return Status::OK;

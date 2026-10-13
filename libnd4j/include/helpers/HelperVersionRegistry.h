@@ -167,7 +167,6 @@ enum class HelperCapability : uint64_t {
   LAYER_NORM = 1ULL << 25,
   RMS_NORM = 1ULL << 26,
   GROUP_NORM = 1ULL << 27,
-  INSTANCE_NORM = 1ULL << 28,
 
   // Activation variants
   GELU = 1ULL << 29,

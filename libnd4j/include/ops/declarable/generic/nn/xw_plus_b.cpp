@@ -145,8 +145,10 @@ CUSTOM_OP_IMPL(xw_plus_b, 3, 1, false, 0, 0) {
   // The bias vector has shape [features] and should broadcast across the batch dimension
   // This is the standard behavior for ONNX Gemm: Y = X @ W + B where B broadcasts
   if (b->rankOf() == 1) {
+    // A view, not a copy: the bias is only read. A copied length-1 bias went through host p(),
+    // which under DSP CUDA-graph capture baked the capture-time bias into every replay.
     std::vector<sd::LongType> bShape2D = {1, b->lengthOf()};
-    bEffective = b->reshape('c', bShape2D);
+    bEffective = b->reshape('c', bShape2D, false);
     deleteB = true;
   } else {
     bEffective = b;
@@ -208,7 +210,9 @@ DECLARE_SHAPE_FN(xw_plus_b) {
     auto matmulOutput = ShapeUtils::matrixProductShape(xShape, const_cast<sd::LongType *>(weightsShape), aTranspose,
                                                       bTranspose,
                                                       outType, block.getWorkspace());
-    std::vector<sd::LongType> outDims = {shape::sizeAt(matmulOutput, 0), shape::sizeAt(matmulOutput, 1)};
+    std::vector<sd::LongType> outDims = cTranspose
+        ? std::vector<sd::LongType>{shape::sizeAt(matmulOutput, 1), shape::sizeAt(matmulOutput, 0)}
+        : std::vector<sd::LongType>{shape::sizeAt(matmulOutput, 0), shape::sizeAt(matmulOutput, 1)};
     auto outputShape = ConstantShapeHelper::getInstance().createShapeInfo(outType, 'c', outDims);
     return SHAPELIST(outputShape);
   }

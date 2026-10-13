@@ -2260,6 +2260,9 @@ class ReleaseValidationTest(unittest.TestCase):
                 "libnd4j/include/ops/declarable/platform/miopen/activations.cpp",
                 "libnd4j/include/ops/declarable/platform/miopen/batchnorm.cpp",
                 "libnd4j/include/ops/declarable/platform/miopen/conv2d.cpp",
+                "libnd4j/include/ops/declarable/platform/miopen/conv3d.cpp",
+                "libnd4j/include/ops/declarable/platform/miopen/depthwiseConv2d.cpp",
+                "libnd4j/include/ops/declarable/platform/miopen/pooling.cpp",
                 "libnd4j/include/ops/declarable/platform/miopen/softmax.cpp",
             )
         )

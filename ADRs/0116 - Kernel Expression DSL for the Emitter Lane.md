@@ -2,15 +2,22 @@
 
 ## Status
 
-**Proposed — foundation landed, deliberately UNWIRED (2026-07-16).** The
-`libnd4j/include/graph/kernelspec/` module exists and compiles in every chip
-build, but no emitter, table, or execution path consults it yet. Existing
-emitters are kept untouched; wiring is gated on the parity tests described in
-§6.
+**Accepted — P0 in progress (2026-10-10).** The
+`libnd4j/include/graph/kernelspec/` module compiles in every chip build. The
+TPU StableHLO lowering (`graph/tpu/StableHloGraphLowering.cpp`) resolves
+expression slots through `KernelSpecRegistry` by canonical op hash, which makes
+it the first consumer. The OpCategoryTable consistency gate is exported through
+`kernelSpecCatalogIssueCount` / `kernelSpecCatalogReport`
+(`dsp/NativeOpsDsp.h`) and asserted by platform-tests
+`KernelSpecCatalogConsistencyTest`. Triton, Vulkan, CPU-MLIR, and MLX do not
+consult the registry yet. Their wiring is gated on the parity tests described in
+the wiring plan.
+
+History: proposed 2026-07-16 with the foundation landed unwired.
 
 ## Date
 
-2026-07-16
+2026-07-16 (proposed), 2026-10-10 (scope, semantics contract, staged pipeline)
 
 ## Context
 
@@ -39,6 +46,39 @@ plus five hand-synced per-op capability catalogs:
    the shared `MLIREngine::buildCPUPipeline()`.
 4. **MLX** (`graph/cpu/MlxIRBuilder`): same category decomposition, but emits
    MLX lazy arrays rather than MLIR.
+
+An Oct-10 follow-up audit added six more emitters that re-derive the same
+per-op math:
+
+5. **NVRTC** (`graph/gpu/NvrtcGraphBackend.cu`) and **PTX**
+   (`graph/gpu/PtxGraphBackend.cu`): CUDA C / PTX source text per slot over
+   the shared `JitGraphBackendCommon.cu` contract (FLOAT32 storage only).
+6. **TPU** (`graph/tpu/StableHloKernelExprEmitter.cpp`): StableHLO, emitted
+   from `KernelExpr`. This is the only emitter that already reads the spec.
+7. **Hexagon** (`graph/hexagon/`): skeleton, with no per-op math yet.
+8. **Eager MLIR** (`mlir/runtime/MLIREngine.cpp`): per-op lowerings outside
+   segment compilation that repeat the CPU-MLIR builder's arithmetic.
+
+The Vulkan rewrites that recur in review come from this duplication. Vulkan
+lowers a textual `linalg.generic` carrier through about 31 `OpRewritePattern`s
+into `gpu.launch` and then SPIR-V. Each pattern re-states math that Triton,
+CPU-MLIR, and MLX also state. When one copy changes, the others drift, and the
+fix lands as another rewrite. The same audit found these divergences from native
+semantics:
+
+- Triton GatedMLP SiLU used raw `exp`, not the clamped `sd_exp`. The GEMM
+  epilogue and the elementwise `silu` were already correct.
+- MLX GELU was not the native `x * sigmoid(1.702 x)`.
+- The pilot specs authored `maximum`, `minimum`, the `reduce_max` combine,
+  `relu`, and `clamp` with the NaN-propagating MIN/MAX nodes. Native uses
+  ordered selects instead.
+- `hardsigmoid` skipped the per-op T rounding.
+- The eager `MLIREngine` layer_norm / rms_norm lowerings dropped gain and
+  bias, ignored the eps tArg, and normalized the whole tensor. No platform
+  helper admitted them, so they were removed. Normalization stays a structural
+  recipe.
+
+All of these were fixed in P0.
 
 The related metadata surfaces are the operations' own `addTraits`
 implementations, `OpCategoryTable.h`, Triton `buildOpTable()`,
@@ -90,6 +130,50 @@ attention, convolution, sorts/scans, scatter, normalization multi-pass
 patterns. These stay hand-written recipes the spec references by name,
 matching ADR-0113's "the IR fills gaps, the hand kernel wins" conclusion.
 
+### Spec semantics contract
+
+Interpreters must not reinterpret op semantics. Each emitter maps the
+`KernelExpr` primitives onto its target in the obvious way. The spec is the
+single place where native behavior is reproduced:
+
+- **Primitives are raw.** `MIN` / `MAX` nodes propagate NaN and order
+  -0 < +0, the same as `arith.minimumf` / `stablehlo.minimum`. `EXP` / `LOG`
+  are the target's own functions.
+- **Native contracts are composite helpers built from primitives.**
+  - `sdMax(a, b)` is `select(a > b, a, b)` and `sdMin(a, b)` is
+    `select(a < b, a, b)`. These match `sd_max` / `sd_min`, which return `b`
+    whenever either compare sees a NaN and keep operand order on ±0 ties.
+  - `clamp(x, lo, hi)` is `x > hi ? hi : x < lo ? lo : x`, the same as
+    `ClipByValue` and `sd_exp`'s argument clamp.
+  - `relu` is `x < t ? t : x`, the same as `scalar::RELU`.
+  - `sdExp`, `sdExpm1`, `sdLog1p`, `sdTanh`, and `softplus` reproduce the
+    clamped and per-dtype native functions.
+
+  Native pairwise, scalar-threshold, clip, and `reduce_max` ops are authored
+  with these composites, never with `MIN` / `MAX`.
+- **`STORAGE_ROUND`** marks every point where native code rounds a
+  T-typed intermediate. Native float16 and bfloat16 round after every
+  arithmetic op. The node is the identity for F32 and F64.
+- **Reduction combine** reads `INPUT(0)` as the accumulator and `INPUT(1)`
+  as the element, matching native `update(old, opOutput)`.
+
+### Staged lowering pipeline
+
+Every emitter is restructured as the same four stages. Only the last two stay
+backend-specific:
+
+| Stage | Owns | Shared across backends |
+|---|---|---|
+| **S1 Semantics** | `KernelSpec` + `KernelExpr` (math, dtypes, scalars, reduction triple) | yes, authored once |
+| **S2 Schedule** | Per-backend layout, tiling, vector width, accumulator dtype, fusion boundaries | the schema is shared and the values are per backend (Layer 3) |
+| **S3 Emission** | One skeleton emitter per category (elementwise, reduction, matmul epilogue) that interprets S1 through a small `MlirEmitPolicy` / text policy | the skeleton is shared per IR family (MLIR, C-source, StableHLO, MLX) |
+| **S4 Target passes** | Triton TTIR→PTX, Vulkan linalg→`gpu.launch`→SPIR-V, CPU LLVM, NVRTC/PTX JIT | no, these are the backend toolchains |
+
+The Vulkan rewrite patterns, Triton category emitters, CPU-MLIR `emit*` API,
+MLX builders, and NVRTC/PTX source writers all collapse their expression-shaped
+cases into S3 skeletons. Structural recipes stay hand-written S3 kernels. The
+spec references them by name, and they keep their precedence.
+
 ## What landed in this change (all unwired)
 
 - `graph/kernelspec/KernelExpr.h` + `impl/KernelExpr.cpp` — dependency-free
@@ -112,11 +196,45 @@ matching ADR-0113's "the IR fills gaps, the hand kernel wins" conclusion.
 Sources are picked up automatically by the `GRAPH_SOURCES` recursive glob
 (`MainBuildFlow.cmake:188`); no build-system or existing-file edits were made.
 
+### Since the foundation (through 2026-10-10)
+
+- `registerPilotKernelSpecs()` became `registerBuiltinKernelSpecs()`; the old
+  name forwards to it. There are now 17 builtin specs: `add`, `subtract`,
+  `multiply`, `divide`, `maximum`, `minimum`, `Pow`, `tanh`, `sigmoid`,
+  `relu`, `swish_mul`, `elu`, `clipbyvalue` (alias `ClipByValue`),
+  `hardsigmoid`, `reduce_sum`, `reduce_mean`, and `reduce_max`.
+  Each resolves by canonical `OpDescriptor` hash. Each spec carries the same
+  `NOT_EXCLUDED(OP_name)` guard as its op, so selective-op builds compile out
+  exactly the specs whose ops they omit. Every compiled-in spec must register.
+  A failed registration is sticky: every later call rethrows the first error
+  (`std::call_once` alone re-runs a throwing callable, and the re-run masked
+  the real defect as "name already registered").
+- The first gate run found two catalog defects. `swish_mul` claimed
+  `OP_TRAIT_ACTIVATION`, which its op-local `addTraits` does not declare; the
+  spec now mirrors the op. `mish` was dead in every build: it exists only as
+  legacy `TRANSFORM_STRICT` 57, so there is no declarable op or canonical
+  descriptor hash to key on. The spec was removed. Keying legacy-transform
+  ops (`mish`, `gelu`, and the rest of the legacy unary family) is an open
+  S1 item.
+- The TPU StableHLO lowering consumes the registry for expression slots. It
+  rejects a slot when the spec family disagrees with the op-local traits, or
+  when the spec is a reduction (no StableHLO reduction recipe exists yet).
+- P0 semantics fixes: the `sdMax` / `sdMin` composites were added; `maximum`,
+  `minimum`, `relu`, the `reduce_max` combine, `clamp`, and `hardSigmoid` were
+  re-authored to the native contract described above; and the divergences
+  listed in Context were fixed.
+- The consistency gate is exported as `kernelSpecCatalogIssueCount()` /
+  `kernelSpecCatalogReport()` (`dsp/NativeOpsDsp.h`,
+  `legacy/impl/NativeOps_dsp_shared.cpp`, `NativeOps.java`). It is asserted
+  by `KernelSpecCatalogConsistencyTest`, which requires zero issues across a
+  non-empty spec set.
+
 ## Wiring plan (future phases, each gated)
 
-1. **P0 consistency gate**: run `crossCheckKernelSpecsWithOpCategoryTable()`
-   in a platform-tests check; extend to `buildOpTable` (needs a small
-   enumeration accessor on `TritonIRBuilder`) and the Vulkan catalog.
+1. **P0 consistency gate**: the OpCategoryTable leg is landed and tested.
+   Still to come: the `buildOpTable` leg, which needs a small enumeration
+   accessor on `TritonIRBuilder`, and the Vulkan catalog leg, keyed by
+   descriptor hash.
 2. **P1 Triton**: one new generic case in
    `emitUnaryElementwise`/`emitBinaryElementwise` that resolves the slot's op
    in the `KernelSpecRegistry` and calls `emitKernelExpr` with a
@@ -136,7 +254,13 @@ Sources are picked up automatically by the `GRAPH_SOURCES` recursive glob
    build-time-generation decision.
 5. **P4 extensions**: matmul epilogues (Triton's `emitMatmulKernel` already
    takes `epilogueOps`), Vulkan push constants for scalar params (removes the
-   baked-tArgs pipeline explosion), MLX interpreter, integer/bool dtype paths.
+   baked-tArgs pipeline explosion), MLX interpreter, integer/bool dtype paths,
+   a C-source policy shared by NVRTC and PTX, and a StableHLO reduction recipe
+   for TPU.
+
+Each phase moves expression-shaped cases into the S3 skeleton of the staged
+pipeline only after a parity test shows that the skeleton matches the
+hand-written case it replaces.
 
 ## Constraints the design respects
 
@@ -161,9 +285,9 @@ Sources are picked up automatically by the `GRAPH_SOURCES` recursive glob
 - Once wired, a new expression-shaped op is a 5-10 line spec that lights up on
   Triton, CPU-MLIR, and Vulkan simultaneously, fuses into segments
   automatically, and cannot desync across the catalogs it generates.
-- Until wired, the module is inert: zero behavior change, zero risk, and the
-  consistency checker already gives a machine-readable drift report between
-  the DSL's view and `OpCategoryTable`.
+- Outside TPU, the module does not change behavior until P1/P2. Spec semantics
+  fixes reach TPU immediately. The consistency gate fails platform-tests when
+  the DSL's view and `OpCategoryTable` drift apart.
 - The MLIR interpreter is compile-verified only on `HAVE_MLIR` builds (mlir
   helper, vulkan chip) and by direct syntax checks; the default CPU/CUDA
   builds compile it out — acceptable while unwired, revisit at P1.

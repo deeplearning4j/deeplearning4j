@@ -372,8 +372,8 @@ DECLARE_CONFIGURABLE_OP(fused_gelu_bp, 2, 1, true, 0, 0);
 /**
  * fused_layer_norm - Fused Layer Normalization
  *
- * Computes layer normalization in a single fused kernel using Welford's
- * algorithm for numerical stability:
+ * Computes last-axis layer normalization through the shared layerNorm helper
+ * (two-pass mean and centered variance, as layer_norm does):
  * output = (input - mean) / sqrt(variance + epsilon) * gain + bias
  *
  * Input:
@@ -450,8 +450,8 @@ DECLARE_CUSTOM_OP(fused_bias_dropout_residual, 3, 1, false, 0, 0);
  * Fuses the FFN computation in LLaMA-style models:
  * output = silu(rms_norm(input) @ W_gate) * (rms_norm(input) @ W_up)
  *
- * This mega-kernel avoids multiple memory passes and is optimized
- * for the feed-forward network pattern in modern LLMs.
+ * Composed from rms_norm_linear and silu_and_mul, so it matches the
+ * unfused graph; the input may have any rank >= 2.
  *
  * Input:
  *   0: input tensor [batch, seq_len, hidden_dim]
@@ -1282,7 +1282,8 @@ DECLARE_CUSTOM_OP(kl_divergence_per_layer, 2, 1, false, 1, 0);
  *   2: timingInfo [10] FLOAT — timing/speculative metrics; negative index 6 means repetition finish
  */
 #if NOT_EXCLUDED(OP_autoregressive_decode)
-DECLARE_CUSTOM_OP(autoregressive_decode, 3, 3, false, 3, 5);
+// NATIVE_HOST_LOOP op: see DECLARE_CUSTOM_OP_NATIVE_HOST_LOOP in op_boilerplate.h.
+DECLARE_CUSTOM_OP_NATIVE_HOST_LOOP(autoregressive_decode, 3, 3, false, 3, 5);
 #endif
 
 /**

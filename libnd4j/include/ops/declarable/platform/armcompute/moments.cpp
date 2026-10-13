@@ -29,7 +29,7 @@ namespace ops {
 namespace platforms {
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_IMPL(moments, ENGINE_CPU) {
+PLATFORM_IMPL(moments, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto meanOutput = OUTPUT_VARIABLE(0);
   auto varianceOutput = OUTPUT_VARIABLE(1);
@@ -143,7 +143,7 @@ PLATFORM_IMPL(moments, ENGINE_CPU) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(moments, ENGINE_CPU) {
+PLATFORM_CHECK(moments, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto meanOutput = OUTPUT_VARIABLE(0);
   auto varianceOutput = OUTPUT_VARIABLE(1);

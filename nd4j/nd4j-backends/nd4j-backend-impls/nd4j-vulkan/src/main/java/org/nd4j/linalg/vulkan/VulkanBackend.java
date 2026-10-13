@@ -28,6 +28,7 @@ import org.nd4j.linalg.api.memory.MemoryManager;
 import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
 import org.nd4j.linalg.factory.Environment;
 import org.nd4j.linalg.factory.Nd4jBackend;
+import org.nd4j.nativeblas.MultiBackendNativeOpsHolder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -98,6 +99,12 @@ public class VulkanBackend extends Nd4jBackend {
     }
 
     private int getAvailableDeviceCount() {
+        // The registry admits Vulkan only when native init succeeded with >= 1 device; probing
+        // through it first keeps canRun()/discoverDevices() non-throwing on device-less hosts
+        // (VulkanRuntime's constructor requires a registered Vulkan backend).
+        if (!MultiBackendNativeOpsHolder.getInstance().isBackendAvailable(DeviceType.VULKAN_GPU)) {
+            return 0;
+        }
         return VulkanRuntime.getInstance().deviceCount();
     }
 

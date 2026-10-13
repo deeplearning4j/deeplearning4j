@@ -9,8 +9,10 @@
 
 #if HAVE_ONEDNN
 
+#include <graph/LegacyOpTypeCodes.h>
 #include <ops/declarable/CustomOperations.h>
 #include <system/op_boilerplate.h>
+#include <system/op_enums.h>
 
 #include <algorithm>
 #include <limits>
@@ -249,8 +251,8 @@ struct CatalogData {
 };
 
 template <typename Op>
-void registerEmitter(CatalogData& catalog, dg::op::kind kind, bool anchor,
-                     OneDnnLowerer lower) {
+size_t registerEmitter(CatalogData& catalog, dg::op::kind kind, bool anchor,
+                       OneDnnLowerer lower) {
   static Op op;
   op.initializeDescriptor();
   auto* descriptor = op.getOpDescriptor();
@@ -261,6 +263,17 @@ void registerEmitter(CatalogData& catalog, dg::op::kind kind, bool anchor,
     throw std::logic_error("duplicate canonical descriptor in oneDNN emitter catalog");
   }
   catalog.entries.push_back(info);
+  return index;
+}
+
+// A legacy slot is identified by its family and op number, not by the
+// declarable descriptor whose kernel it shares. Alias it only where the legacy
+// kernel computes exactly what the entry's lowerer admits.
+void registerLegacyAlias(CatalogData& catalog, int legacyOpType, int legacyOpNum,
+                         size_t index) {
+  if (!catalog.indices.emplace(legacyOpIdentityHash(legacyOpType, legacyOpNum), index).second) {
+    throw std::logic_error("duplicate legacy identity in oneDNN emitter catalog");
+  }
 }
 
 CatalogData& catalogData() {
@@ -285,10 +298,19 @@ CatalogData& catalogData() {
                                               false, lowerBinaryF32);
 #endif
 #if NOT_EXCLUDED(OP_relu)
-    registerEmitter<sd::ops::relu>(*data, dg::op::kind::ReLU, false, lowerRelu);
+    {
+      const size_t relu =
+          registerEmitter<sd::ops::relu>(*data, dg::op::kind::ReLU, false, lowerRelu);
+      // Legacy scalar RELU is max(x, tArg[0]); lowerRelu admits only a zero threshold.
+      registerLegacyAlias(*data, LEGACY_SCALAR, sd::scalar::RELU, relu);
+    }
 #endif
 #if NOT_EXCLUDED(OP_square)
-    registerEmitter<sd::ops::square>(*data, dg::op::kind::Square, false, lowerUnaryF32);
+    {
+      const size_t square =
+          registerEmitter<sd::ops::square>(*data, dg::op::kind::Square, false, lowerUnaryF32);
+      registerLegacyAlias(*data, LEGACY_TRANSFORM_SAME, sd::transform::Square, square);
+    }
 #endif
 #if NOT_EXCLUDED(OP_biasadd)
     registerEmitter<sd::ops::biasadd>(*data, dg::op::kind::BiasAdd, false, lowerBiasAdd);

@@ -97,39 +97,44 @@ void initializeDevicesAndFunctions() {
 ////////////////////////////////////////////////////////////////////////
 void pullRows(sd::Pointer *extraPointers, OpaqueNDArray x, OpaqueNDArray z, sd::LongType n, OpaqueNDArray indexes, sd::LongType dimension) {
   try {
-    x->prepareSpecialUse({z}, {x});
+    // Same operand contract as the Vulkan pullRows (legacy/vulkan/NativeOps_indexing.cpp):
+    // n INT64 pull ids, each clamped on device into [0, numberOfTads - 1].
+    if (x == nullptr || z == nullptr || indexes == nullptr) {
+      THROW_EXCEPTION("pullRows requires non-null arrays");
+    }
+    if (n < 0 || indexes->lengthOf() < n) {
+      THROW_EXCEPTION("pullRows index count is outside the index tensor length");
+    }
+    if (n == 0) return;
+    if (indexes->dataType() != sd::DataType::INT64) {
+      THROW_EXCEPTION("pullRows indexes must use INT64 storage");
+    }
+
+    // The kernel reads the pull ids from the device buffer, so `indexes` is a
+    // read operand too: make its device copy current (copies only when the host
+    // side is newer; no unconditional sync).
+    x->prepareSpecialUse({z}, {x, indexes});
 
     cudaStream_t *stream = reinterpret_cast<cudaStream_t *>(extraPointers[1]);
     dim3 launchDims = getLaunchDims("pullRows");
     auto xType = x->dataType();
 
-    std::vector<void*> xBuffers(n);
-    std::vector<const sd::LongType*> tadShapeInfoBuffers(n);
-    std::vector<const sd::LongType*> tadOffsetsBuffers(n);
-
     auto tadPackX = sd::ConstantTadHelper::getInstance().tadForDimensions(x->shapeInfo(), &dimension, 1);
-
-    void* zBuffer = z->specialBuffer();
-    sd::LongType* zShapeInfo = const_cast<sd::LongType*>(z->specialShapeInfo());
-
     auto tadPackZ = sd::ConstantTadHelper::getInstance().tadForDimensions(z->shapeInfo(), &dimension, 1);
     sd::LongType* zTadShapeInfoBuffer = const_cast<sd::LongType*>(tadPackZ->specialShapeInfo());
     sd::LongType* zTadOffsetsBuffer = const_cast<sd::LongType*>(tadPackZ->specialOffsets());
 
-    sd::LongType* indexesBuffer = reinterpret_cast<sd::LongType*>(indexes->specialBuffer());
-
     BUILD_SINGLE_SELECTOR(xType, sd::pullRowsKernelGeneric,
-                          (launchDims, stream, x->specialBuffer(), zBuffer, n,
-                              indexes->specialBufferasT<sd::LongType>(),
+                          (launchDims, stream, x->specialBuffer(), z->specialBuffer(), n,
+                              indexes->specialBufferasT<sd::LongType>(), indexes->specialShapeInfo(),
+                              tadPackX->numberOfTads(),
                               const_cast<sd::LongType *>(tadPackX->specialShapeInfo()),
                               const_cast<sd::LongType *>(tadPackX->specialOffsets()), zTadShapeInfoBuffer, zTadOffsetsBuffer),
                           SD_COMMON_TYPES);
 
     DEBUG_KERNEL(stream, -1);
 
-    for (int i = 0; i < n; ++i) {
-      x->registerSpecialUse({z}, {x});
-    }
+    x->registerSpecialUse({z}, {x, indexes});
   } catch (std::exception &e) {
     sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
     sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
@@ -146,21 +151,36 @@ SD_KERNEL void tryPointerKernel(void *p, int len) {
   __syncthreads();
 }
 
+// Pointer-accessibility probe. The answer IS the probe kernel's completion status, so the wait
+// below is a genuine host readback (class c), scoped to the probe's private stream — never the
+// device and never a caller stream. A probe cannot be recorded into a CUDA graph (its result is
+// only known on the host after the kernel ran), so it is rejected explicitly during capture.
 void tryPointer(sd::Pointer extra, sd::Pointer p, int len) {
   try {
-    cudaStream_t stream;
-    cudaStreamCreate(&stream);
+    if (sd::DebugHelper::inGraphCapture(nullptr)) {
+      THROW_EXCEPTION("tryPointer: a pointer probe cannot run during CUDA graph capture");
+    }
+    cudaStream_t stream = nullptr;
+    // Non-blocking: the probe must not implicitly order against (or wait on) the legacy stream.
+    if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
+      cudaGetLastError();
+      THROW_EXCEPTION("tryPointer: probe stream creation failed");
+    }
 
     tryPointerKernel<<<256, 512, len + 64, stream>>>(p, len);
-    sd::DebugHelper::checkGlobalErrorCode("try pointer failed(...) failed");
+    try {
+      sd::DebugHelper::checkGlobalErrorCode("try pointer failed(...) failed");
+    } catch (...) {
+      cudaStreamDestroy(stream);
+      throw;
+    }
 
     auto e = cudaStreamSynchronize(stream);
+    cudaStreamDestroy(stream);
 
     if (e != 0) {
       THROW_EXCEPTION("CUDA error");
     }
-
-    cudaStreamDestroy(stream);
   } catch (std::exception &e) {
     sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
     sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());

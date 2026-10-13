@@ -51,6 +51,7 @@ import org.nd4j.common.primitives.Pair;
 import org.deeplearning4j.nn.workspace.LayerWorkspaceMgr;
 import org.deeplearning4j.nn.workspace.ArrayType;
 import org.nd4j.common.util.ArrayUtil;
+import org.nd4j.shade.guava.annotations.VisibleForTesting;
 
 import java.io.Serializable;
 import java.util.Arrays;
@@ -396,6 +397,23 @@ public class Yolo2OutputLayer extends AbstractLayer<org.deeplearning4j.nn.conf.l
     @Override
     public double score(){
         return score;
+    }
+
+    /**
+     * Test/diagnostic hook: the IOU(label, predicted) array that the backprop/score pass derives its
+     * 1_ij^obj mask from, computed by the same code path (the IOU gradients are discarded).
+     * Inputs are in grid units: labelTL/labelBR 4d [mb, 2, H, W]; predictedWH/predictedXYinGridBox
+     * 5d [mb, b, 2, H, W]. The result is 4d [mb, b, H, W].
+     *
+     * @param objectPresentMask     3d [mb, H, W] object-present mask (numeric)
+     * @param objectPresentMaskBool the same mask as {@link DataType#BOOL}
+     * @return IOU, 0 where no object is present
+     */
+    @VisibleForTesting
+    public INDArray calculateIOU(INDArray labelTL, INDArray labelBR, INDArray predictedWH, INDArray predictedXYinGridBox,
+                                 INDArray objectPresentMask, INDArray objectPresentMaskBool) {
+        return calculateIOULabelPredicted(labelTL, labelBR, predictedWH, predictedXYinGridBox,
+                objectPresentMask, objectPresentMaskBool).getIou();
     }
 
     /**

@@ -37,7 +37,7 @@ namespace platforms {
 // REDUCE_VARIANCE - Compute variance using vDSP
 //==============================================================================
 
-PLATFORM_IMPL(reduce_variance, ENGINE_CPU) {
+PLATFORM_IMPL(reduce_variance, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto output = OUTPUT_VARIABLE(0);
 
@@ -92,7 +92,7 @@ PLATFORM_IMPL(reduce_variance, ENGINE_CPU) {
     return Status::OK;
 }
 
-PLATFORM_CHECK(reduce_variance, ENGINE_CPU) {
+PLATFORM_CHECK(reduce_variance, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto output = OUTPUT_VARIABLE(0);
 
@@ -103,14 +103,15 @@ PLATFORM_CHECK(reduce_variance, ENGINE_CPU) {
     // Only support full reduction for now
     reqs.expectTrue(output->isScalar(), RANK_MSG_OUTPUT);
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 //==============================================================================
 // REDUCE_STDEV - Compute standard deviation using vDSP
 //==============================================================================
 
-PLATFORM_IMPL(reduce_stdev, ENGINE_CPU) {
+PLATFORM_IMPL(reduce_stdev, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto output = OUTPUT_VARIABLE(0);
 
@@ -172,7 +173,7 @@ PLATFORM_IMPL(reduce_stdev, ENGINE_CPU) {
     return Status::OK;
 }
 
-PLATFORM_CHECK(reduce_stdev, ENGINE_CPU) {
+PLATFORM_CHECK(reduce_stdev, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto output = OUTPUT_VARIABLE(0);
 
@@ -182,14 +183,15 @@ PLATFORM_CHECK(reduce_stdev, ENGINE_CPU) {
     reqs.expectTrue(accelerateUtils::isAccelerateSupported(input->dataType()), TYPE_MSG_INPUT0);
     reqs.expectTrue(output->isScalar(), RANK_MSG_OUTPUT);
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 //==============================================================================
 // REDUCE_LOGSUMEXP - Compute log(sum(exp(x))) using vForce
 //==============================================================================
 
-PLATFORM_IMPL(reduce_logsumexp, ENGINE_CPU) {
+PLATFORM_IMPL(reduce_logsumexp, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto output = OUTPUT_VARIABLE(0);
 
@@ -241,7 +243,7 @@ PLATFORM_IMPL(reduce_logsumexp, ENGINE_CPU) {
     return Status::OK;
 }
 
-PLATFORM_CHECK(reduce_logsumexp, ENGINE_CPU) {
+PLATFORM_CHECK(reduce_logsumexp, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto output = OUTPUT_VARIABLE(0);
 
@@ -251,14 +253,15 @@ PLATFORM_CHECK(reduce_logsumexp, ENGINE_CPU) {
     reqs.expectTrue(accelerateUtils::isAccelerateSupported(input->dataType()), TYPE_MSG_INPUT0);
     reqs.expectTrue(output->isScalar(), RANK_MSG_OUTPUT);
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 //==============================================================================
 // MOMENTS - Compute mean and variance simultaneously
 //==============================================================================
 
-PLATFORM_IMPL(moments, ENGINE_CPU) {
+PLATFORM_IMPL(moments, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto meanOut = OUTPUT_VARIABLE(0);
     auto varOut = OUTPUT_VARIABLE(1);
@@ -309,7 +312,7 @@ PLATFORM_IMPL(moments, ENGINE_CPU) {
     return Status::OK;
 }
 
-PLATFORM_CHECK(moments, ENGINE_CPU) {
+PLATFORM_CHECK(moments, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto meanOut = OUTPUT_VARIABLE(0);
     auto varOut = OUTPUT_VARIABLE(1);
@@ -321,7 +324,8 @@ PLATFORM_CHECK(moments, ENGINE_CPU) {
     reqs.expectTrue(meanOut->isScalar(), RANK_MSG_OUTPUT);
     reqs.expectTrue(varOut->isScalar(), "Second output must be scalar");
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 }  // namespace platforms

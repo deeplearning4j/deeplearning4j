@@ -77,6 +77,8 @@ if(_sd_mingw_vulkan_static)
         "${_sd_managed_llvm_root}/lib/libMLIRGPUTransforms.a"
         "${_sd_managed_llvm_root}/lib/libMLIRGPUToSPIRV.a"
         "${_sd_managed_llvm_root}/lib/libMLIRMathToSPIRV.a"
+        "${_sd_managed_llvm_root}/lib/libMLIRArithTransforms.a"
+        "${_sd_managed_llvm_root}/lib/libMLIRMathTransforms.a"
         "${_sd_managed_llvm_root}/lib/libMLIRSPIRVTransforms.a"
         "${_sd_managed_llvm_root}/lib/libMLIRSPIRVSerialization.a"
         "${_sd_managed_llvm_root}/lib/libLLVMSupport.a")

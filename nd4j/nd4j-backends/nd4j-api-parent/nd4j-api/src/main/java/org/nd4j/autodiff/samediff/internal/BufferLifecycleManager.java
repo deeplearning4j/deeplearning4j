@@ -93,36 +93,6 @@ public class BufferLifecycleManager {
         return count == null || count <= 1;
     }
 
-    public int closeLatestRequestedOutputBuffers(Map<String, SDValue> latestOutputs,
-                                                  IdentityHashMap<DataBuffer, Boolean> protectedBuffers) {
-        if (latestOutputs == null || latestOutputs.isEmpty()) {
-            return 0;
-        }
-
-        IdentityHashMap<DataBuffer, Boolean> uniqueBuffers = new IdentityHashMap<>();
-        for (SDValue value : latestOutputs.values()) {
-            collectCloseableBuffers(value, uniqueBuffers);
-        }
-
-        int closed = 0;
-        for (DataBuffer buf : uniqueBuffers.keySet()) {
-            if (buf == null || protectedBuffers.containsKey(buf)) {
-                continue;
-            }
-            if (buf.closeable()) {
-                try {
-                    buf.close();
-                    closed++;
-                } catch (Exception e) {
-                    // Buffer may already be deallocated or owned elsewhere.
-                    log.trace("Ignoring exception during buffer cleanup", e);
-                }
-            }
-        }
-        latestOutputs.clear();
-        return closed;
-    }
-
     public int closeNodeValueOutputBuffers(Map<VarId, SDValue> nodeValueOutputs,
                                             IdentityHashMap<DataBuffer, Boolean> protectedBuffers) {
         if (nodeValueOutputs.isEmpty()) {

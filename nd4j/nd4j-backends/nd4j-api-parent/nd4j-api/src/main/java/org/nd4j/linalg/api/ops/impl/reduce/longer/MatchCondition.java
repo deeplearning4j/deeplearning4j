@@ -248,113 +248,89 @@ public class MatchCondition extends BaseReduceLongOp {
 
     public MatchCondition(SameDiff sameDiff, SDVariable i_v, SDVariable i_v2, long[] dimensions, double compare, double eps, int mode) {
         super(sameDiff, i_v, i_v2, dimensions);
-        this.compare = compare;
-        this.eps = eps;
-        this.mode = Conditions.ConditionMode.fromNumber(mode);
+        setCondition(compare, eps, mode);
     }
 
     public MatchCondition(SameDiff sameDiff, SDVariable i_v, boolean keepDims, double compare, double eps, int mode) {
         super(sameDiff, i_v, keepDims);
-        this.compare = compare;
-        this.eps = eps;
-        this.mode = Conditions.ConditionMode.fromNumber(mode);
+        setCondition(compare, eps, mode);
     }
 
     public MatchCondition(SameDiff sameDiff, SDVariable i_v, SDVariable dimensions, boolean keepDims, double compare, double eps, int mode) {
         super(sameDiff, i_v, dimensions, keepDims);
-        this.compare = compare;
-        this.eps = eps;
-        this.mode = Conditions.ConditionMode.fromNumber(mode);
+        setCondition(compare, eps, mode);
     }
 
     public MatchCondition(SameDiff sameDiff, SDVariable i_v, SDVariable i_v2, double compare, double eps, int mode) {
         super(sameDiff, i_v, i_v2);
-        this.compare = compare;
-        this.eps = eps;
-        this.mode = Conditions.ConditionMode.fromNumber(mode);
+        setCondition(compare, eps, mode);
     }
 
     public MatchCondition(SameDiff sameDiff, SDVariable input, long[] dimensions, boolean keepDims, double compare, double eps, int mode) {
         super(sameDiff, input, dimensions, keepDims);
-        this.compare = compare;
-        this.eps = eps;
-        this.mode = Conditions.ConditionMode.fromNumber(mode);
+        setCondition(compare, eps, mode);
     }
 
     public MatchCondition(SameDiff sameDiff, SDVariable i_v, SDVariable i_v2, long[] dimensions, boolean keepDims, double compare, double eps, int mode) {
         super(sameDiff, i_v, i_v2, dimensions, keepDims);
-        this.compare = compare;
-        this.eps = eps;
-        this.mode = Conditions.ConditionMode.fromNumber(mode);
+        setCondition(compare, eps, mode);
     }
 
     public MatchCondition(SameDiff sameDiff, SDVariable i_v, double compare, double eps, int mode) {
         super(sameDiff, i_v);
-        this.compare = compare;
-        this.eps = eps;
-        this.mode = Conditions.ConditionMode.fromNumber(mode);
+        setCondition(compare, eps, mode);
     }
 
     public MatchCondition(SameDiff sameDiff, SDVariable input, double compare, double eps, int mode, long... dimensions) {
         super(sameDiff, input, dimensions);
-        this.compare = compare;
-        this.eps = eps;
-        this.mode = Conditions.ConditionMode.fromNumber(mode);
+        setCondition(compare, eps, mode);
     }
 
     public MatchCondition(INDArray x, double compare, double eps, int mode, long... dimensions) {
         super(x, dimensions);
-        this.compare = compare;
-        this.eps = eps;
-        this.mode = Conditions.ConditionMode.fromNumber(mode);
+        setCondition(compare, eps, mode);
     }
 
     public MatchCondition(INDArray x, boolean keepDims, double compare, double eps, int mode, long... dimensions) {
         super(x, keepDims, dimensions);
-        this.compare = compare;
-        this.eps = eps;
-        this.mode = Conditions.ConditionMode.fromNumber(mode);
+        setCondition(compare, eps, mode);
     }
 
     public MatchCondition(INDArray x, INDArray z, double compare, double eps, int mode, long... dimensions) {
         super(x, z, dimensions);
-        this.compare = compare;
-        this.eps = eps;
-        this.mode = Conditions.ConditionMode.fromNumber(mode);
+        setCondition(compare, eps, mode);
     }
 
     public MatchCondition(INDArray x, INDArray y, INDArray z, double compare, double eps, int mode, long... dimensions) {
         super(x, y, z, dimensions);
-        this.compare = compare;
-        this.eps = eps;
-        this.mode = Conditions.ConditionMode.fromNumber(mode);
+        setCondition(compare, eps, mode);
     }
 
     public MatchCondition(SameDiff sameDiff, double compare, double eps, int mode) {
         super(sameDiff);
-        this.compare = compare;
-        this.eps = eps;
-        this.mode = Conditions.ConditionMode.fromNumber(mode);
+        setCondition(compare, eps, mode);
     }
 
     public MatchCondition(SameDiff sameDiff, SDVariable i_v, SDVariable i_v2, SDVariable dimensions, double compare, double eps, int mode) {
         super(sameDiff, i_v, i_v2, dimensions);
-        this.compare = compare;
-        this.eps = eps;
-        this.mode = Conditions.ConditionMode.fromNumber(mode);
+        setCondition(compare, eps, mode);
     }
 
     public MatchCondition(double compare, double eps, int mode) {
-        this.compare = compare;
-        this.eps = eps;
-        this.mode = Conditions.ConditionMode.fromNumber(mode);
+        setCondition(compare, eps, mode);
     }
 
     public MatchCondition(INDArray x, INDArray y, INDArray z, boolean keepDims, long[] dimensions, double compare, double eps, int mode) {
         super(x, y, z, keepDims, dimensions);
+        setCondition(compare, eps, mode);
+    }
+
+    /** The kernel reads {compare, eps, mode} from the extra arguments; without them it matches nothing. */
+    private void setCondition(double compare, double eps, int mode) {
         this.compare = compare;
         this.eps = eps;
         this.mode = Conditions.ConditionMode.fromNumber(mode);
+        this.extraArgs = new Object[] {compare, eps, (double) mode};
     }
 
     @Override

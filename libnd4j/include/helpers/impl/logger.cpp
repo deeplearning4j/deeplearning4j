@@ -61,6 +61,7 @@ int env_defaultFloatDataType()   { return static_cast<int>(Environment::getInsta
 
 // --- Backend / platform flags ---
 bool env_isUseMPS()     { return Environment::getInstance().isUseMPS(); }
+bool env_isUseAccelerate() { return Environment::getInstance().isUseAccelerate(); }
 bool env_isUseONEDNN()  { return Environment::getInstance().isUseONEDNN(); }
 
 // --- DSP config ---

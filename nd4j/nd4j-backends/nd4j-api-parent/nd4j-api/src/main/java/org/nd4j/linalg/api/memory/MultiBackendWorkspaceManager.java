@@ -25,6 +25,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.nd4j.linalg.api.device.DeviceDescriptor;
 import org.nd4j.linalg.api.memory.abstracts.DefaultMultiBackendWorkspace;
 import org.nd4j.linalg.api.memory.abstracts.DummyWorkspace;
+import org.nd4j.linalg.api.memory.abstracts.NativeBackedMultiBackendWorkspace;
 import org.nd4j.linalg.api.memory.conf.DeviceAwareWorkspaceConfiguration;
 import org.nd4j.linalg.api.memory.conf.WorkspaceConfiguration;
 import org.nd4j.linalg.factory.BackendRegistry;
@@ -90,14 +91,25 @@ public class MultiBackendWorkspaceManager {
      */
     public MultiBackendWorkspace createWorkspace(@NonNull DeviceAwareWorkspaceConfiguration configuration,
                                                   @NonNull String id) {
-        MultiBackendWorkspace workspace = new DefaultMultiBackendWorkspace(configuration, id);
+        // Prefer the native-backed implementation so prefetchTo/transferTo/syncDevice/coherence
+        // queries made through this public API actually move data across devices. tryCreate()
+        // probes backend capability via a real construction attempt and returns null (rather than
+        // throwing) when the active NativeOps backend has not implemented the native
+        // MultiBackendWorkspace exports, in which case DefaultMultiBackendWorkspace's pure-Java,
+        // per-device layout is used instead. Every backend path below only promises what it can:
+        // see NativeBackedMultiBackendWorkspace's per-method javadoc for exactly which calls throw
+        // UnsupportedOperationException there.
+        MultiBackendWorkspace workspace = NativeBackedMultiBackendWorkspace.tryCreate(configuration, id);
+        if (workspace == null) {
+            workspace = new DefaultMultiBackendWorkspace(configuration, id);
+        }
 
         // Register in thread-local storage
         long threadId = Thread.currentThread().getId();
         threadWorkspaces.computeIfAbsent(threadId, k -> new ConcurrentHashMap<>())
                 .put(id, workspace);
 
-        log.debug("Created multi-backend workspace {} on thread {}", id, threadId);
+        log.debug("Created {} {} on thread {}", workspace.getClass().getSimpleName(), id, threadId);
         return workspace;
     }
 

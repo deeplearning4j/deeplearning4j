@@ -22,11 +22,13 @@ package org.nd4j.autodiff.samediff.execution;
 
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.ops.transforms.Transforms;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 
 /**
  * Assertion helpers that let tests pin down WHICH DSP phase failed instead of
@@ -178,6 +180,44 @@ public final class DspPlanAssertions {
         }
     }
 
+    /**
+     * Assert every CUDA device the plan places segments on holds exactly {@code expected}
+     * segments. Segments split at every device change, so a chain the placement policy spreads
+     * over N devices has at least N segments; this asserts the structure within each device.
+     */
+    public static void assertSegmentCountPerDevice(SameDiff sd, int expected) {
+        assertSegmentCountPerDevice(sd, expected, null);
+    }
+
+    public static void assertSegmentCountPerDevice(SameDiff sd, int expected, String context) {
+        DspDebugger.PlanReport report = DspDebugger.attach(sd).analyzePlan();
+        requirePlanAvailable(report, context);
+        Map<Integer, Integer> perDevice = getSegmentCountsByDevice(sd);
+        if (perDevice.isEmpty() || perDevice.values().stream().anyMatch(count -> count != expected)) {
+            fail("assertSegmentCountPerDevice", context,
+                    "expected " + expected + " segment(s) on each device but found " + perDevice
+                            + " (device -> segments)",
+                    report);
+        }
+    }
+
+    /**
+     * Segments per CUDA device, in device order, as the native plan places them now. A segment
+     * placed on -1 (the executing thread's device) counts toward the calling thread's device.
+     */
+    public static Map<Integer, Integer> getSegmentCountsByDevice(SameDiff sd) {
+        var handle = getPlanHandle(sd);
+        var ops = getNativeOps();
+        int threadDevice = Nd4j.getAffinityManager().getDeviceForCurrentThread();
+        Map<Integer, Integer> perDevice = new TreeMap<>();
+        int numSegments = ops.getPlanNumSegments(handle);
+        for (int s = 0; s < numSegments; s++) {
+            int device = ops.getPlanSegmentTargetDevice(handle, s);
+            perDevice.merge(device == -1 ? threadDevice : device, 1, Integer::sum);
+        }
+        return perDevice;
+    }
+
     /** Assert no capturable segment recorded a capture failure. */
     public static void assertNoCaptureFailures(SameDiff sd) {
         assertNoCaptureFailures(sd, null);
@@ -322,6 +362,16 @@ public final class DspPlanAssertions {
     public static final int REPLAY_MODE_NONE = 0;
     public static final int REPLAY_MODE_MONOLITHIC = 1;
     public static final int REPLAY_MODE_COMPOSITE = 2;
+    /**
+     * Every slot of the segment is a frozen constant: its outputs were populated at warmup and,
+     * once shapes freeze, dispatch executes nothing. Neither a replay nor a slot-by-slot fallback.
+     */
+    public static final int REPLAY_MODE_FROZEN_CONSTANT = 3;
+
+    /** True when the mode dispatches through a replay handle (monolithic or composite). */
+    public static boolean isReplayMode(int mode) {
+        return mode == REPLAY_MODE_MONOLITHIC || mode == REPLAY_MODE_COMPOSITE;
+    }
 
     /**
      * Assert that a segment has the expected number of gap units in its
@@ -398,7 +448,8 @@ public final class DspPlanAssertions {
 
     /**
      * Assert the replay mode for a segment.
-     * @param expectedMode one of REPLAY_MODE_NONE, REPLAY_MODE_MONOLITHIC, REPLAY_MODE_COMPOSITE
+     * @param expectedMode one of REPLAY_MODE_NONE, REPLAY_MODE_MONOLITHIC, REPLAY_MODE_COMPOSITE,
+     *                     REPLAY_MODE_FROZEN_CONSTANT
      */
     public static void assertSegmentReplayMode(SameDiff sd, int segmentIndex, int expectedMode) {
         assertSegmentReplayMode(sd, segmentIndex, expectedMode, null);
@@ -491,7 +542,8 @@ public final class DspPlanAssertions {
 
     /**
      * Get the replay mode for a segment (non-asserting query).
-     * @return one of REPLAY_MODE_NONE, REPLAY_MODE_MONOLITHIC, REPLAY_MODE_COMPOSITE
+     * @return one of REPLAY_MODE_NONE, REPLAY_MODE_MONOLITHIC, REPLAY_MODE_COMPOSITE,
+     *         REPLAY_MODE_FROZEN_CONSTANT
      */
     public static int getSegmentReplayMode(SameDiff sd, int segmentIndex) {
         return getNativeOps().getPlanSegmentReplayMode(getPlanHandle(sd), segmentIndex);
@@ -509,6 +561,7 @@ public final class DspPlanAssertions {
             case REPLAY_MODE_NONE: return "NONE";
             case REPLAY_MODE_MONOLITHIC: return "MONOLITHIC";
             case REPLAY_MODE_COMPOSITE: return "COMPOSITE";
+            case REPLAY_MODE_FROZEN_CONSTANT: return "FROZEN_CONSTANT";
             default: return "UNKNOWN(" + mode + ")";
         }
     }
@@ -898,7 +951,8 @@ public final class DspPlanAssertions {
     }
 
     /**
-     * Assert that ext[extIdx] has an allocated staging buffer (non-zero device address).
+     * Assert that ext[extIdx] has an allocated staging buffer (non-zero device address) on at
+     * least one of the devices the plan runs segments on.
      */
     public static void assertExtInputHasStagingBuffer(SameDiff sd, int extIdx) {
         assertExtInputHasStagingBuffer(sd, extIdx, null);
@@ -907,14 +961,30 @@ public final class DspPlanAssertions {
     public static void assertExtInputHasStagingBuffer(SameDiff sd, int extIdx, String context) {
         var handle = getPlanHandle(sd);
         var ops = getNativeOps();
-        long addr = ops.getPlanStagingBufferAddress(handle, extIdx);
-        if (addr == 0) {
+        Map<Integer, Long> byDevice = getStagingAddressesByDevice(sd, extIdx);
+        if (ops.getPlanStagingBufferAddress(handle, extIdx) == 0
+                && byDevice.values().stream().allMatch(addr -> addr == 0)) {
             fail("assertExtInputHasStagingBuffer", context,
-                    "ext[" + extIdx + "] has NO staging buffer — D2D copy will skip this input. "
+                    "ext[" + extIdx + "] has NO staging buffer on any device " + byDevice.keySet()
+                            + " — D2D copy will skip this input. "
                             + "isVariable=" + ops.getPlanIsExternalInputVariable(handle, extIdx)
                             + " numStagingBuffers=" + ops.getPlanNumStagingBuffers(handle),
                     null);
         }
+    }
+
+    /**
+     * ext[extIdx]'s staging buffer address on each device the plan runs segments on (0 = none),
+     * in device order. A multi-device plan keeps one staging table per device.
+     */
+    public static Map<Integer, Long> getStagingAddressesByDevice(SameDiff sd, int extIdx) {
+        var handle = getPlanHandle(sd);
+        var ops = getNativeOps();
+        Map<Integer, Long> byDevice = new TreeMap<>();
+        for (int device : getSegmentCountsByDevice(sd).keySet()) {
+            byDevice.put(device, ops.getPlanStagingBufferAddressOnDevice(handle, extIdx, device));
+        }
+        return byDevice;
     }
 
     /**
@@ -955,12 +1025,20 @@ public final class DspPlanAssertions {
             boolean isPh = ops.getPlanIsExternalInputPlaceholder(handle, i);
             if (isVar || isPh) {
                 long stagingAddr = ops.getPlanStagingBufferAddress(handle, i);
-                long effectiveAddr = ops.getPlanEffectiveExternalAddress(handle, i);
+                // A managed passthrough's effective entry is the caller's array, which may be closed
+                boolean managed = isVar && !isPh;
+                long effectiveAddr = managed ? 0L : ops.getPlanEffectiveExternalAddress(handle, i);
+                StringBuilder byDevice = new StringBuilder();
+                for (Map.Entry<Integer, Long> entry : getStagingAddressesByDevice(sd, i).entrySet()) {
+                    byDevice.append(byDevice.length() == 0 ? "" : ",").append(entry.getKey())
+                            .append("=0x").append(Long.toHexString(entry.getValue()));
+                }
                 sb.append("  ext[").append(i).append("]:")
                         .append(" var=").append(isVar)
                         .append(" ph=").append(isPh)
                         .append(" staging=0x").append(Long.toHexString(stagingAddr))
-                        .append(" effective=0x").append(Long.toHexString(effectiveAddr))
+                        .append(" stagingByDevice={").append(byDevice).append("}")
+                        .append(managed ? " managed passthrough" : " effective=0x" + Long.toHexString(effectiveAddr))
                         .append("\n");
             }
         }
@@ -1006,9 +1084,11 @@ public final class DspPlanAssertions {
     // ═══════════════════════════════════════════════════════════════════════
 
     /**
-     * Assert that D2D copies fired for ALL variable ext inputs with staging buffers.
+     * Assert that D2D copies fired for ALL staged variable ext inputs.
      * Detects the bug where staging buffer == original buffer (copy is a no-op)
-     * or where staging was never allocated.
+     * or where staging was never allocated. Managed passthrough inputs (in-place attention
+     * K/V, inputs marked mutable that are not feeds) are read from the caller's buffer and
+     * have no D2D, so they are excluded.
      */
     public static void assertAllD2DCopiesFired(SameDiff sd) {
         assertAllD2DCopiesFired(sd, null);
@@ -1023,7 +1103,7 @@ public final class DspPlanAssertions {
         List<Integer> failed = snap.failedD2DExtIndices();
         if (!failed.isEmpty()) {
             StringBuilder sb = new StringBuilder();
-            sb.append(failed.size()).append(" variable ext input(s) did NOT get D2D copy:\n");
+            sb.append(failed.size()).append(" staged variable ext input(s) did NOT get D2D copy:\n");
             for (int idx : failed) {
                 DspHandle.D2DStatus s = snap.d2dStatusByExtIdx.get(idx);
                 sb.append("  ").append(s).append("\n");
@@ -1270,7 +1350,8 @@ public final class DspPlanAssertions {
         sb.append("D2D: ").append(snap.d2dStatusByExtIdx.size()).append(" variable inputs, ");
         long fired = snap.d2dStatusByExtIdx.values().stream()
                 .filter(s -> s.fired).count();
-        sb.append(fired).append(" fired");
+        sb.append(fired).append("/").append(snap.stagedInputCount()).append(" staged fired, ")
+                .append(snap.managedPassthroughCount()).append(" managed passthrough");
         if (!snap.driftingExtIndices().isEmpty()) {
             sb.append(", DRIFT at ext").append(snap.driftingExtIndices());
         }
@@ -1428,7 +1509,8 @@ public final class DspPlanAssertions {
 
     /**
      * Assert no segment is executing in SLOT_BY_SLOT fallback mode.
-     * Checks that every segment has a replay mode &gt; 0 (i.e., not slot-by-slot).
+     * Checks that no segment reports {@link #REPLAY_MODE_NONE}; a segment of frozen constants
+     * ({@link #REPLAY_MODE_FROZEN_CONSTANT}) dispatches nothing and is not a fallback.
      */
     public static void assertNoSlotBySlotFallback(SameDiff sd) {
         assertNoSlotBySlotFallback(sd, null);
@@ -1442,7 +1524,7 @@ public final class DspPlanAssertions {
         var ops = getNativeOps();
         for (int i = 0; i < segCount; i++) {
             int replayMode = ops.getPlanSegmentReplayMode(handle, i);
-            if (replayMode == 0) {
+            if (replayMode == REPLAY_MODE_NONE) {
                 fallbackSegs.add(i);
             }
         }

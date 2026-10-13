@@ -1682,8 +1682,11 @@ do
             shift # past argument
             ;;
         -j)
-            MAKEJ="$value"
-            SD_MAKEJ_AUTO=0
+            # An empty value (unset libnd4j.buildthreads) keeps the RAM-capped auto selection.
+            if [[ -n "$value" ]]; then
+                MAKEJ="$value"
+                SD_MAKEJ_AUTO=0
+            fi
             shift # past argument
             ;;
         clean)

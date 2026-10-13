@@ -30,6 +30,8 @@ import org.nd4j.autodiff.samediff.execution.DspPlanAssertions;
 import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.impl.broadcast.BroadcastTo;
+import org.nd4j.linalg.api.ops.impl.shape.ReshapeNoCopy;
 import org.nd4j.linalg.indexing.NDArrayIndex;
 import org.nd4j.linalg.factory.Environment;
 import org.nd4j.linalg.factory.Nd4j;
@@ -2399,15 +2401,14 @@ public class DspExtInputDecoderPatternTest extends DspExtInputTestSupport {
      * alone (imperative), and [1,3,3,N,64]->reshape->permute->merge (DSP). This chains the
      * full expansion from the per-head input through SameDiff execute(), the model's path.
      */
-    @org.junit.jupiter.api.Test
-    @org.junit.jupiter.api.Disabled("SameDiff build-time order=-1 artifact: broadcast_to's shape-fn propagates a placeholder order=-1 at graph-build, so reshape_no_copy throws 'Invalid order: -1' at runtime. The IMPORTED model has resolved orders (imperative broadcast test passes) — this is NOT the decode bug. Kept for reference.")
-    @org.junit.jupiter.api.DisplayName("Full GQA KV-expansion in execute() (per-head -> broadcast -> merge) must not zero")
+    @Test
+    @DisplayName("Full GQA KV-expansion in execute() (per-head -> broadcast -> merge) must not zero")
     void testGqaFullExpansionExecuteNoZeros() {
         final int N = 1142, KV = 3, REP = 3, H = KV * REP, D = 64, Dm = H * D; // 9*64 = 576
         INDArray perHead = Nd4j.arange(1, (long) KV * N * D + 1).castTo(DataType.FLOAT).reshape(1, KV, N, D);
         double perHeadSum = perHead.sumNumber().doubleValue();
         double refSum = perHeadSum * REP;   // each KV head repeated REP times -> sum scales by REP
-        org.junit.jupiter.api.Assertions.assertNotEquals(0.0, perHeadSum, "precondition: per-head input non-zero");
+        assertNotEquals(0.0, perHeadSum, "precondition: per-head input non-zero");
 
         SameDiff sd = SameDiff.create();
         sd.setDspAutoCompileEnabled(false);          // pure execute() — the model's noFreeze path
@@ -2415,25 +2416,25 @@ public class DspExtInputDecoderPatternTest extends DspExtInputTestSupport {
         SDVariable x = sd.var("x", perHead.dup());
         SDVariable ex = sd.expandDims("ex", x, 2);   // [1,3,1,N,64]
         SDVariable shapeC = sd.constant("bshape", Nd4j.createFromArray(new long[]{1, KV, REP, N, D}));
-        SDVariable bc = new org.nd4j.linalg.api.ops.impl.broadcast.BroadcastTo(sd, ex, shapeC).outputVariable();
+        SDVariable bc = new BroadcastTo(sd, ex, shapeC).outputVariable();
         sd.updateVariableNameAndReference(bc, "bc");                 // [1,3,3,N,64]
-        SDVariable r1 = new org.nd4j.linalg.api.ops.impl.shape.ReshapeNoCopy(
+        SDVariable r1 = new ReshapeNoCopy(
                 sd, bc, new long[]{1, H, N, D}, 'c').outputVariable(); // [1,9,N,64]
         sd.updateVariableNameAndReference(r1, "r1");
         SDVariable p = sd.permute("p", r1, 0, 2, 1, 3);             // [1,N,9,64]
-        SDVariable r2 = new org.nd4j.linalg.api.ops.impl.shape.ReshapeNoCopy(
+        SDVariable r2 = new ReshapeNoCopy(
                 sd, p, new long[]{1, N, Dm}, 'c').outputVariable();  // [1,N,576]
         sd.updateVariableNameAndReference(r2, "r2");
 
-        INDArray out = sd.output(new java.util.HashMap<>(), "r2").get("r2");
+        INDArray out = sd.output(new HashMap<>(), "r2").get("r2");
         double sum = out.sumNumber().doubleValue();
         log.info("[GQA_FULL] execute() full-expansion sum={} ref={} (perHead={})", sum, refSum, perHeadSum);
         sd.close();
 
-        org.junit.jupiter.api.Assertions.assertNotEquals(0.0, sum,
+        assertNotEquals(0.0, sum,
                 "Full GQA KV-expansion produced ALL ZEROS in execute() — reproduces the decode K/V=0. "
                         + "Expected ~" + refSum + ".");
-        org.junit.jupiter.api.Assertions.assertEquals(refSum, sum, Math.abs(refSum) * 1e-4,
+        assertEquals(refSum, sum, Math.abs(refSum) * 1e-4,
                 "GQA expansion sum mismatch: got=" + sum + " ref=" + refSum);
     }
 

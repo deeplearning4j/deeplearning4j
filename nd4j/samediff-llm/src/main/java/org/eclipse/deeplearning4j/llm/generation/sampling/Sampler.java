@@ -59,6 +59,74 @@ public interface Sampler {
     int[] sampleBatch(INDArray logits);
 
     /**
+     * Sample the next token with the token penalties of {@code config} applied first, against a
+     * token history that is already on the device (for example the {@code input_ids} the model
+     * just consumed). The penalties run as the native {@code sampling_penalties} op, so neither
+     * the logits nor the history cross to the host; the only readback is the sampled id.
+     *
+     * <p>This default (used by greedy decoding) applies the repetition / frequency / presence
+     * penalties and then {@link #sample(INDArray)}; min-p, typical-p and XTC are sampling
+     * filters and are not applied, exactly like the native greedy policy
+     * ({@code tokenSamplePolicy}'s GREEDY branch).
+     * {@link CompositeSampler} overrides it with the full native chain under one seed.</p>
+     *
+     * @param logits     the raw logits, {@code [V]} or {@code [1, V]}
+     * @param config     sampling configuration carrying the penalties; {@code null} = none
+     * @param historyIds device-resident token ids ({@code [L]} or {@code [1, L]}, INT32/INT64;
+     *                   ids outside {@code [0, V)} are not counted); null or empty = no penalty
+     * @return the sampled token ID
+     */
+    default int sample(INDArray logits, SamplingConfig config, INDArray historyIds) {
+        return sample(logits, config, historyIds, StopTokenSuppression.none());
+    }
+
+    /**
+     * {@link #sample(INDArray, SamplingConfig, INDArray)} preceded by the min-new-tokens stop-token
+     * suppression of this decode step - stage 1 of the native pipeline: while {@code stops} is
+     * open its ids are masked before the penalties, so EOS / stop tokens cannot be picked before
+     * {@code minNewTokens} tokens were generated (unless every other column is masked). The mask
+     * rides on the step's first native launch.
+     *
+     * <p>This default (greedy decoding) runs the suppression and the penalties as ONE
+     * {@code sampling_penalties} launch and then {@link #sample(INDArray)}, exactly like the
+     * native GREEDY policy.</p>
+     *
+     * @param stops this step's suppression; {@link StopTokenSuppression#none()} for none
+     */
+    default int sample(INDArray logits, SamplingConfig config, INDArray historyIds, StopTokenSuppression stops) {
+        final INDArray prepared = SamplerUtils.applyTokenPenalties(logits, historyIds, config, stops);
+        try {
+            return sample(prepared);
+        } finally {
+            if (prepared != logits) prepared.close();
+        }
+    }
+
+    /**
+     * {@link #sample(INDArray, SamplingConfig, INDArray)} for every row of {@code [B, V]} logits.
+     * {@code historyIds} is {@code [L]} / {@code [1, L]} (shared by every row) or {@code [B, L]}
+     * (one history per row; pad with {@code -1}, which is never counted).
+     */
+    default int[] sampleBatch(INDArray logits, SamplingConfig config, INDArray historyIds) {
+        return sampleBatch(logits, config, historyIds, StopTokenSuppression.none());
+    }
+
+    /**
+     * {@link #sampleBatch(INDArray, SamplingConfig, INDArray)} with the min-new-tokens stop-token
+     * suppression of this decode step applied to every row first (all rows share the step's
+     * generated-token offset).
+     */
+    default int[] sampleBatch(INDArray logits, SamplingConfig config, INDArray historyIds,
+                              StopTokenSuppression stops) {
+        final INDArray prepared = SamplerUtils.applyTokenPenalties(logits, historyIds, config, stops);
+        try {
+            return sampleBatch(prepared);
+        } finally {
+            if (prepared != logits) prepared.close();
+        }
+    }
+
+    /**
      * Get the probability distribution after applying this sampler's transformations.
      *
      * <p>This is useful for logging, analysis, or beam search implementations

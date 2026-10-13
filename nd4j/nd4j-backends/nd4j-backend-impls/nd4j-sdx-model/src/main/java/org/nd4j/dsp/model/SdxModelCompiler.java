@@ -40,7 +40,7 @@ import java.util.stream.Stream;
  * Applications never select or parse provider file formats.</p>
  */
 public final class SdxModelCompiler {
-    public static final String COMPILER_ABI = "sdx-model-compiler-v5";
+    public static final String COMPILER_ABI = "sdx-model-compiler-v6";
 
     private final SdxModelCache cache;
 
@@ -597,7 +597,7 @@ public final class SdxModelCompiler {
         }
     }
 
-    private static void validateVulkanDirectory(Path directory) throws IOException {
+    static void validateVulkanDirectory(Path directory) throws IOException {
         List<Path> spirv = filesWithSuffix(directory, ".spv");
         if (spirv.isEmpty()) {
             throw new IOException("Vulkan compiler produced no SPIR-V modules");
@@ -618,7 +618,7 @@ public final class SdxModelCompiler {
             }
             Path metadata = replaceSuffix(module, ".spv", ".meta");
             String text = readSmallText(metadata);
-            if (!text.contains("cacheAbi=vulkan-spirv-disk-cache-v2")) {
+            if (!text.lines().anyMatch("cacheAbi=vulkan-spirv-disk-cache-v4"::equals)) {
                 throw new IOException(
                         "Vulkan artifact has no supported cache ABI: " + metadata);
             }

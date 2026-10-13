@@ -28,12 +28,14 @@ namespace sd {
 
 //////////////////////////////////////////////////////////////////////////
 PointersManager::PointersManager(const sd::LaunchContext* context, const std::string& funcName) {
-  _context = const_cast<sd::LaunchContext*>(context);
+  _context = const_cast<sd::LaunchContext*>(context != nullptr ? context : sd::LaunchContext::defaultContext());
   _funcName = funcName;
+  _workspaceWasActive = _context != nullptr && _context->getWorkspace() != nullptr;
 }
 //////////////////////////////////////////////////////////////////////////
 void* PointersManager::allocateDevMem(const size_t sizeInBytes) {
-  // no-op
+  // CPU backend: host memory is the device memory, there is no separate device allocation.
+  return nullptr;
 }
 //////////////////////////////////////////////////////////////////////////
 void* PointersManager::replicatePointer(const void* src, const size_t numberOfBytes) {

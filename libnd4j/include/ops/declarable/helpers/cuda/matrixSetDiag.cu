@@ -104,7 +104,6 @@ void matrixSetDiag(LaunchContext* context, NDArray& input, NDArray& diagonal, ND
   const int sharedMem = threadsPerBlock * sizeof(LongType) * input.rankOf() + 128;
 
   dim3 launchDims = matrixSetDiagDims(input.lengthOf(),input.rankOf());
-  PointersManager manager(context, "matrixSetDiag");
 
   NDArray::prepareSpecialUse({&output}, {&input, &diagonal});
   BUILD_SINGLE_SELECTOR(input.dataType(), matrixSetDiagCudaLauncher,
@@ -113,8 +112,6 @@ void matrixSetDiag(LaunchContext* context, NDArray& input, NDArray& diagonal, ND
                          output.specialBuffer(), output.specialShapeInfo(), zeroPad),
                         SD_COMMON_TYPES);
   NDArray::registerSpecialUse({&output}, {&input, &diagonal});
-
-  manager.synchronize();
 }
 
 }  // namespace helpers

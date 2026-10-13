@@ -240,9 +240,13 @@ class SD_LIB_HIDDEN ConvolutionUtils {
 
   static inline void calcPadding2D(LongType& pH, LongType& pW, LongType oH, LongType oW, LongType iH, LongType iW, LongType kH, LongType kW, LongType sH, LongType sW,
                                    LongType dH, LongType dW, const int paddingMode = 1 /* default is same mode*/) {
-    if (paddingMode == 0) {  // valid
-      pH = 0;
-      pW = 0;
+    if (paddingMode == 0) {
+      // VALID WITH EXPLICIT PADDING: leave the caller-supplied pH/pW unchanged.
+      // calcOutDimConv() (used by calcOutSizePool2D) treats paddingMode==0 as
+      // "valid with explicit padding" and sizes the output using 2*padding.
+      // Zeroing pH/pW here would silently diverge the padding actually applied
+      // at execution time from the padding used to size the output, corrupting
+      // every caller that passes non-zero explicit padding with mode 0.
     } else if (paddingMode == 1) {  // same
       const int eKH = (kH - 1) * dH + 1;
       const int eKW = (kW - 1) * dW + 1;
@@ -265,9 +269,11 @@ class SD_LIB_HIDDEN ConvolutionUtils {
   // Note: This uses the same approach as regular conv - swap input/output roles
   static inline void calcPaddingDeconv2D(LongType& pH, LongType& pW, LongType oH, LongType oW, LongType iH, LongType iW, LongType kH, LongType kW, LongType sH, LongType sW,
                                    LongType dH, LongType dW, const int paddingMode = 1 /* default is same mode*/) {
-    if (paddingMode == 0) {  // valid
-      pH = 0;
-      pW = 0;
+    if (paddingMode == 0) {
+      // VALID WITH EXPLICIT PADDING: leave the caller-supplied pH/pW unchanged.
+      // Mirrors calcPadding2D's contract above -- the shape-computation siblings
+      // (calcOutDimConv/calcOutSizePool2D) use the explicit padding value for
+      // paddingMode==0, so zeroing it here would desync execution from shape.
     } else if (paddingMode == 1) {  // same
       // For deconv SAME mode, we calculate padding by treating it as the inverse of conv
       // The effective kernel size
@@ -289,10 +295,12 @@ class SD_LIB_HIDDEN ConvolutionUtils {
                                    const LongType iH, const LongType iW, const LongType kD, const LongType kH, const LongType kW, const LongType sD,
                                    const LongType sH, const LongType sW, const LongType dD, const LongType dH, const LongType dW,
                                    const int paddingMode = 1 /* default is same mode*/) {
-    if (paddingMode == 0) {  // valid
-      pD = 0;
-      pH = 0;
-      pW = 0;
+    if (paddingMode == 0) {
+      // VALID WITH EXPLICIT PADDING: leave the caller-supplied pD/pH/pW unchanged.
+      // Mirrors calcPadding2D's contract above -- the shape-computation sibling
+      // calcOutSizePool3D() treats paddingMode==0 as "valid with explicit padding"
+      // and uses 2*p in its formula, so zeroing p here would desync execution
+      // from the shape that was already computed from the explicit padding.
     } else if (paddingMode == 1) {  // same
       const int eKD = (kD - 1) * dD + 1;
       const int eKH = (kH - 1) * dH + 1;

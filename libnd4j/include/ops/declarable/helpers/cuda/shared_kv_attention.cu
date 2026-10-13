@@ -224,8 +224,6 @@ static void sharedKvAttentionCuda_(LaunchContext* context,
     const int numWarps = (blockSize + SKV_WARP_SIZE - 1) / SKV_WARP_SIZE;
     const size_t sharedMemSize = (numWarps + kvSeqLen) * sizeof(AccT);
 
-    PointersManager manager(context, "sharedKvAttention");
-
     // Strides
     const auto qBatchStride = query->strideAt(0);
     const auto qHeadStride  = query->strideAt(1);
@@ -271,9 +269,7 @@ static void sharedKvAttentionCuda_(LaunchContext* context,
         mBatchStride, mSeqStride, mKvStride,
         oBatchStride, oHeadStride, oSeqStride, oDimStride);
 
-    DebugHelper::checkGlobalErrorCode("sharedKvAttentionKernel failed");
-
-    manager.synchronize();
+    DebugHelper::checkErrorCode(context->getCudaStream(), "sharedKvAttentionKernel failed");
 }
 
 BUILD_SINGLE_TEMPLATE(void sharedKvAttentionCuda_,

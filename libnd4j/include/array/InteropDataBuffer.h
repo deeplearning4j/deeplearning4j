@@ -214,15 +214,27 @@ class SD_LIB_EXPORT InteropDataBuffer {
     // Load the pointer atomically before checking/deleting
     DataBuffer* db = _dataBuffer.load(std::memory_order_acquire);
 
-    // Only delete if:
+    // Release if:
     // 1. WE won the close race (tryClose() returned true)
     // 2. We own the DataBuffer
     // 3. It's not marked constant
     // 4. The pointer is not null
     // If dbClose() won the close race, it will handle deletion after waiting
     // for readers and syncing the device.
+    //
+    // DataBuffer::releaseForOwner() replaces a direct `delete db`: this
+    // destructor runs whenever the LAST Java (or native) reference to the
+    // InteropDataBuffer goes away, including via GC finalization with no
+    // explicit close() -- exactly the path where a frozen DSP plan compiled
+    // on a since-abandoned SameDiff can still be replaying against this
+    // buffer's baked-in device addresses. If so, releaseForOwner() defers
+    // the free and the `delete db` below until the plan's last
+    // removeFrozenRef() drains the pin count to zero, instead of freeing out
+    // from under it. See DataBuffer.h.
     if (weOwnClose && owner && !bufferIsConstant && db != nullptr) {
-      delete db;
+      if (db->releaseForOwner(DataBuffer::ReleaseKind::CLOSE)) {
+        delete db;
+      }
     }
 
     if (!bufferIsConstant) {
@@ -325,7 +337,9 @@ class SD_LIB_EXPORT InteropDataBuffer {
 
   /**
    * Set the multi-backend workspace for coherence tracking.
-   * This enables cross-device coherence state optimization during sync operations.
+   * registerSpecialUse and registerPrimaryUse record this buffer's writes in the workspace's
+   * coherence state. That state covers all of the workspace's allocations at once, so it never
+   * decides whether this buffer is synced; the DataBuffer's own counters do.
    */
   void setMultiBackendWorkspace(memory::MultiBackendWorkspace* mbw) { _multiBackendWorkspace = mbw; }
 

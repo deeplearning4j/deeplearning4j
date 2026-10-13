@@ -32,7 +32,7 @@ namespace ops {
 namespace platforms {
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_IMPL(maxpool2d, ENGINE_CPU) {
+PLATFORM_IMPL(maxpool2d, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 
@@ -85,7 +85,7 @@ PLATFORM_IMPL(maxpool2d, ENGINE_CPU) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(maxpool2d, ENGINE_CPU) {
+PLATFORM_CHECK(maxpool2d, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
   const int dH = INT_ARG(6);

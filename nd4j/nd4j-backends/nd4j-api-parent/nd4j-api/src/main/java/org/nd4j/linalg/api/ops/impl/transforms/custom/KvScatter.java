@@ -115,6 +115,14 @@ public class KvScatter extends DynamicCustomOp {
         return "kv_scatter";
     }
 
+    /**
+     * Every static buffer (even position of each (static, present) pair) is written in place.
+     */
+    @Override
+    public boolean writesInputInPlace(int index, int wiredInputs) {
+        return wiredInputs >= 2 && index >= 0 && index < wiredInputs && index % 2 == 0;
+    }
+
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
         return Collections.singletonList(inputDataTypes.get(0));

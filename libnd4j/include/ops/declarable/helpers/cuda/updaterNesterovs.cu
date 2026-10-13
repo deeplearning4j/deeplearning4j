@@ -131,8 +131,6 @@ BUILD_SINGLE_TEMPLATE(void nesterovsUpdaterCudaLauncher, (const int blocksPerGri
 ///////////////////////////////////////////////////////////////////
 void updaterNesterovs(LaunchContext* context, NDArray& gradient, NDArray& initState, NDArray& update,
                       NDArray& stateV, const double dLr, const double dMomentum) {
-  PointersManager manager(context, "nesterovsUpdater");
-
   dim3 launchDims = updaterDims(gradient.lengthOf());
   NDArray::prepareSpecialUse({&update, &stateV}, {&gradient, &initState});
   BUILD_SINGLE_SELECTOR(
@@ -142,8 +140,6 @@ void updaterNesterovs(LaunchContext* context, NDArray& gradient, NDArray& initSt
        stateV.specialBuffer(), stateV.specialShapeInfo(), dLr, dMomentum),
       SD_FLOAT_TYPES);
   NDArray::registerSpecialUse({&update, &stateV}, {&gradient, &initState});
-
-  manager.synchronize();
 }
 
 }  // namespace helpers

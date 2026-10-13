@@ -22,6 +22,9 @@
 
 #include <execution/PipelineScheduler.h>
 #include <execution/DataTransferManager.h>
+#include <execution/AffinityManager.h>
+#include <execution/LaunchContext.h>
+#include <array/NDArrayFactory.h>
 #include <system/Environment.h>
 
 #include <chrono>
@@ -31,6 +34,83 @@
 
 namespace sd {
 namespace modelparallel {
+
+namespace {
+
+// Allocates a dense NDArray with the shape, dtype and order of `source` on `targetDevice`. NDArray and
+// DataBuffer allocation lands on the calling thread's AffinityManager::currentDeviceId(), so the
+// current device is switched for the allocation only and restored afterwards, also when it throws.
+// The array owns its DataBuffer (this constructor allocates it), so deleting the array frees the device
+// memory. NDArrayFactory::create(order, shape, dtype, ctx) is not used: it wraps a separately allocated
+// DataBuffer with a constructor that does not take ownership, which would leak every received copy.
+NDArray* allocateLikeOnDevice(NDArray* source, int targetDevice) {
+    const int callerDevice = AffinityManager::currentDeviceId();
+    const bool switchDevice = callerDevice != targetDevice;
+    if (switchDevice) AffinityManager::setCurrentDevice(targetDevice);
+
+    NDArray* result = nullptr;
+    try {
+        std::vector<LongType> shape(source->rankOf());
+        for (int i = 0; i < source->rankOf(); ++i) shape[i] = source->sizeAt(i);
+        result = new NDArray(source->ordering(), shape, source->dataType(), LaunchContext::defaultContext());
+    } catch (...) {
+        if (switchDevice) AffinityManager::setCurrentDevice(callerDevice);
+        throw;
+    }
+
+    if (switchDevice) AffinityManager::setCurrentDevice(callerDevice);
+    return result;
+}
+
+// Hands `source` (the producing stage's tensors on `srcDevice`) to the consuming stage on `dstDevice`
+// as `dest`. On the same device `dest` aliases `source`. Otherwise every tensor is copied with
+// DataTransferManager::p2pCopy into a new array on `dstDevice`, which `owned` takes over as soon as it
+// is allocated, so nothing leaks when a later copy fails. p2pCopy (async = false) has finished the
+// copy on return. A failed copy throws and leaves `dest` unchanged. `what` labels the error.
+void transferTensors(const std::vector<NDArray*>& source, std::vector<NDArray*>& dest,
+                     std::vector<NDArray*>& owned, int srcDevice, int dstDevice, const char* what) {
+    if (srcDevice == dstDevice) {
+        dest = source;
+        return;
+    }
+
+    auto& transferMgr = DataTransferManager::getInstance();
+    std::vector<NDArray*> received;
+    received.reserve(source.size());
+
+    for (auto* tensor : source) {
+        if (tensor == nullptr) {
+            received.push_back(nullptr);
+            continue;
+        }
+        NDArray* copy = allocateLikeOnDevice(tensor, dstDevice);
+        owned.push_back(copy);
+        auto result = transferMgr.p2pCopy(tensor, copy, srcDevice, dstDevice);
+        if (!result.success) {
+            std::string msg = std::string("PipelineScheduler: transferring ") + what + " from device " +
+                              std::to_string(srcDevice) + " to device " + std::to_string(dstDevice) +
+                              " failed: " + result.errorMessage;
+            THROW_EXCEPTION(msg.c_str());
+        }
+        received.push_back(copy);
+    }
+
+    dest = std::move(received);
+}
+
+// Deletes the arrays a micro-batch's cross-device hand-offs allocated and drops every tensor list
+// that could still point at them.
+void resetMicroBatchTensors(MicroBatch& batch) {
+    for (auto* copy : batch.receivedCopies) delete copy;
+    batch.receivedCopies.clear();
+    batch.inputs.clear();
+    batch.outputs.clear();
+    batch.activations.clear();
+    batch.gradInputs.clear();
+    batch.gradOutputs.clear();
+}
+
+}  // namespace
 
 PipelineScheduler::PipelineScheduler(const ModelParallelConfig& config)
     : _config(config)
@@ -145,71 +225,67 @@ std::vector<ScheduleEntry> PipelineScheduler::generateGPipeSchedule() {
 
 std::vector<ScheduleEntry> PipelineScheduler::generate1F1BSchedule() {
     std::vector<ScheduleEntry> schedule;
-    int numStages = static_cast<int>(_stages.size());
+    const int numStages = static_cast<int>(_stages.size());
+    const int numMicroBatches = _numMicroBatches;
+    if (numStages <= 0 || numMicroBatches <= 0) return schedule;
 
-    // 1F1B: Warm-up, steady state, cool-down
-    int timeStep = 0;
-
-    // Warm-up phase: forward passes to fill pipeline
-    for (int warmup = 0; warmup < numStages; ++warmup) {
-        for (int stage = 0; stage <= warmup && stage < numStages; ++stage) {
-            ScheduleEntry entry;
-            entry.timeStep = timeStep;
-            entry.stageId = stage;
-            entry.microBatchId = warmup - stage;
-            entry.isForward = true;
-
-            if (entry.microBatchId >= 0 && entry.microBatchId < _numMicroBatches) {
-                schedule.push_back(entry);
-            }
+    // Each stage's 1F1B program: min(numStages - stage - 1, numMicroBatches) warm-up forwards, then one
+    // forward and one backward per step, then the remaining backwards (cool-down).
+    struct Pass {
+        int microBatch;
+        bool forward;
+    };
+    std::vector<std::vector<Pass>> programs(numStages);
+    for (int stage = 0; stage < numStages; ++stage) {
+        const int warmup = std::min(numStages - stage - 1, numMicroBatches);
+        auto& program = programs[stage];
+        program.reserve(2 * static_cast<size_t>(numMicroBatches));
+        for (int mb = 0; mb < warmup; ++mb) program.push_back({mb, true});
+        for (int i = 0; i < numMicroBatches - warmup; ++i) {
+            program.push_back({warmup + i, true});
+            program.push_back({i, false});
         }
-        timeStep++;
+        for (int mb = numMicroBatches - warmup; mb < numMicroBatches; ++mb) program.push_back({mb, false});
     }
 
-    // Steady state: 1F1B pattern
-    for (int steady = 0; steady < _numMicroBatches - numStages; ++steady) {
+    // Step through time slots. In each slot every stage runs its next pass if what it depends on finished in an
+    // earlier slot: F(s, mb) needs F(s - 1, mb), B(s, mb) needs B(s + 1, mb); F(s, mb) before B(s, mb) is the
+    // program order. The list is ordered by slot, so it is a valid execution order for forward() and backward().
+    const auto index = [numMicroBatches](int stage, int mb) {
+        return static_cast<size_t>(stage) * numMicroBatches + mb;
+    };
+    std::vector<char> forwardDone(static_cast<size_t>(numStages) * numMicroBatches, 0);
+    std::vector<char> backwardDone(forwardDone.size(), 0);
+    std::vector<size_t> next(numStages, 0);
+    const size_t total = 2 * forwardDone.size();
+    schedule.reserve(total);
+
+    for (int timeStep = 0; schedule.size() < total; ++timeStep) {
+        const size_t slotStart = schedule.size();
         for (int stage = 0; stage < numStages; ++stage) {
-            // Forward
-            ScheduleEntry fwd;
-            fwd.timeStep = timeStep;
-            fwd.stageId = stage;
-            fwd.microBatchId = numStages + steady - stage;
-            fwd.isForward = true;
+            if (next[stage] == programs[stage].size()) continue;
+            const Pass& pass = programs[stage][next[stage]];
+            const bool ready = pass.forward
+                ? (stage == 0 || forwardDone[index(stage - 1, pass.microBatch)])
+                : (stage == numStages - 1 || backwardDone[index(stage + 1, pass.microBatch)]);
+            if (!ready) continue;
 
-            if (fwd.microBatchId < _numMicroBatches) {
-                schedule.push_back(fwd);
-            }
-
-            // Backward
-            ScheduleEntry bwd;
-            bwd.timeStep = timeStep;
-            bwd.stageId = stage;
-            bwd.microBatchId = steady + stage;
-            bwd.isForward = false;
-
-            if (bwd.microBatchId < _numMicroBatches) {
-                schedule.push_back(bwd);
-            }
-        }
-        timeStep++;
-    }
-
-    // Cool-down phase: remaining backward passes
-    for (int cooldown = 0; cooldown < numStages; ++cooldown) {
-        for (int stage = numStages - 1 - cooldown; stage < numStages; ++stage) {
             ScheduleEntry entry;
             entry.timeStep = timeStep;
             entry.stageId = stage;
-            entry.microBatchId = _numMicroBatches - numStages + cooldown + (stage - (numStages - 1 - cooldown));
-            entry.isForward = false;
-
-            if (entry.microBatchId >= 0 && entry.microBatchId < _numMicroBatches) {
-                schedule.push_back(entry);
-            }
+            entry.microBatchId = pass.microBatch;
+            entry.isForward = pass.forward;
+            schedule.push_back(entry);
         }
-        timeStep++;
-    }
+        if (schedule.size() == slotStart) THROW_EXCEPTION("PipelineScheduler: the 1F1B schedule made no progress");
 
+        // Passes of this slot count as finished only from the next slot on.
+        for (size_t i = slotStart; i < schedule.size(); ++i) {
+            const auto& entry = schedule[i];
+            (entry.isForward ? forwardDone : backwardDone)[index(entry.stageId, entry.microBatchId)] = 1;
+            ++next[entry.stageId];
+        }
+    }
     return schedule;
 }
 
@@ -456,57 +532,39 @@ void PipelineScheduler::executeStageBackward(int stageId, MicroBatch& batch) {
 }
 
 void PipelineScheduler::sendActivations(int srcStage, int dstStage, MicroBatch& batch) {
-    auto& transferMgr = DataTransferManager::getInstance();
-
     int srcDevice = _stages[srcStage].deviceId;
     int dstDevice = _stages[dstStage].deviceId;
 
     if (srcDevice != dstDevice) {
-        // Transfer each output tensor to the next stage
-        for (auto* tensor : batch.outputs) {
-            // In practice, would need to allocate on destination device
-            // For now, just synchronize
-            transferMgr.synchronizeDevice(srcDevice);
-        }
+        // The cross-device copy itself runs in receiveActivations, once the consuming stage is
+        // about to read it. Make sure the producer's writes are complete first.
+        DataTransferManager::getInstance().synchronizeDevice(srcDevice);
     }
 }
 
 void PipelineScheduler::receiveActivations(int srcStage, int dstStage, MicroBatch& batch) {
-    auto& transferMgr = DataTransferManager::getInstance();
-
     int srcDevice = _stages[srcStage].deviceId;
     int dstDevice = _stages[dstStage].deviceId;
 
-    if (srcDevice != dstDevice) {
-        transferMgr.synchronizeDevice(dstDevice);
-    }
-
-    // Copy outputs from previous stage to inputs for this stage
-    batch.inputs = batch.outputs;
+    transferTensors(batch.outputs, batch.inputs, batch.receivedCopies, srcDevice, dstDevice, "activations");
 }
 
 void PipelineScheduler::sendGradients(int srcStage, int dstStage, MicroBatch& batch) {
-    auto& transferMgr = DataTransferManager::getInstance();
-
     int srcDevice = _stages[srcStage].deviceId;
     int dstDevice = _stages[dstStage].deviceId;
 
     if (srcDevice != dstDevice) {
-        transferMgr.synchronizeDevice(srcDevice);
+        // The cross-device copy itself runs in receiveGradients. Make sure the producer's writes
+        // are complete first.
+        DataTransferManager::getInstance().synchronizeDevice(srcDevice);
     }
 }
 
 void PipelineScheduler::receiveGradients(int srcStage, int dstStage, MicroBatch& batch) {
-    auto& transferMgr = DataTransferManager::getInstance();
-
     int srcDevice = _stages[srcStage].deviceId;
     int dstDevice = _stages[dstStage].deviceId;
 
-    if (srcDevice != dstDevice) {
-        transferMgr.synchronizeDevice(dstDevice);
-    }
-
-    batch.gradInputs = batch.gradOutputs;
+    transferTensors(batch.gradOutputs, batch.gradInputs, batch.receivedCopies, srcDevice, dstDevice, "gradients");
 }
 
 void PipelineScheduler::synchronizeStage(int stageId) {
@@ -602,13 +660,12 @@ bool PipelineScheduler::isBusy() const {
 }
 
 float PipelineScheduler::estimateBubbleRatio() const {
-    int numStages = static_cast<int>(_stages.size());
-    int warmupSteps = numStages - 1;
-    int cooldownSteps = numStages - 1;
-    int totalSteps = _numMicroBatches + warmupSteps + cooldownSteps;
+    const int numStages = static_cast<int>(_stages.size());
+    if (numStages <= 0 || _numMicroBatches <= 0) return 0.0f;
 
-    // Bubble ratio = (warmup + cooldown) / total
-    return static_cast<float>(warmupSteps + cooldownSteps) / static_cast<float>(totalSteps);
+    // Each stage is busy for 2M of the 2(M + S - 1) slots a 1F1B or GPipe schedule takes, so it idles
+    // (S - 1) / (M + S - 1) of the time.
+    return static_cast<float>(numStages - 1) / static_cast<float>(_numMicroBatches + numStages - 1);
 }
 
 float PipelineScheduler::estimateEfficiency() const {
@@ -666,6 +723,8 @@ MicroBatch& PipelineScheduler::getMicroBatch(int id) {
 }
 
 void PipelineScheduler::initializeMicroBatches(const std::vector<std::vector<NDArray*>>& inputs) {
+    // A new step: the previous step's hand-off copies, and every tensor list that may point at them, go.
+    for (auto& batch : _microBatches) resetMicroBatchTensors(batch);
     _microBatches.resize(_numMicroBatches);
 
     for (int mb = 0; mb < _numMicroBatches; ++mb) {
@@ -680,6 +739,7 @@ void PipelineScheduler::initializeMicroBatches(const std::vector<std::vector<NDA
 }
 
 void PipelineScheduler::clearMicroBatches() {
+    for (auto& batch : _microBatches) resetMicroBatchTensors(batch);
     _microBatches.clear();
 }
 

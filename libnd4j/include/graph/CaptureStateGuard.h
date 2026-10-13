@@ -22,8 +22,10 @@
 #include <system/common.h>
 
 #ifdef SD_CUDA
+#include <cuda.h>
 #include <cuda_runtime.h>
 #include <array/DataBuffer.h>
+#include <graph/gpu/CapturedModuleRegistry.h>
 
 namespace sd {
 namespace graph {
@@ -33,9 +35,10 @@ namespace graph {
  *
  * On construction, saves all capture-related TLS variables and installs
  * the new capture state. On destruction, restores the previous state.
- * If commit() was NOT called, captured host pointers are freed (capture
- * failed). If commit() WAS called, host pointer ownership has been
- * transferred to the replay handle by the caller.
+ * If commit() was NOT called, captured host pointers are freed and captured
+ * module retains are released (capture failed). If commit() WAS called, host
+ * pointer and module ownership has been transferred to the replay handle by
+ * the caller.
  *
  * This eliminates the 6+ duplicated cleanup code blocks across
  * _cudagraph.cu and _gpubackend.cpp. Exception-safe: if any code
@@ -89,7 +92,18 @@ class CaptureStateGuard {
       for (auto* ptr : tl_capturedHostPtrs) {
         if (ptr != nullptr) cudaFreeHost(ptr);
       }
+      // Discarded capture: no graph bakes these modules any more, so drop the
+      // retain each Triton launch took under this capture. Unload only when
+      // this was the last holder and the compile cache already released it.
+      // On commit the caller moved them to the replay handle (and cleared
+      // the list); that handle releases them when its graph dies.
+      for (auto* mod : tl_capturedModules) {
+        if (mod != nullptr && sd::graph::modreg::releaseFromHandle(mod)) {
+          cuModuleUnload(static_cast<CUmodule>(mod));
+        }
+      }
     }
+    tl_capturedModules.clear();
     tl_capturedHostPtrs.clear();
     tl_captureReplicateCache.clear();
   }

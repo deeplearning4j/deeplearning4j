@@ -29,7 +29,7 @@ namespace ops {
 namespace platforms {
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_IMPL(boolean_not, ENGINE_CPU) {
+PLATFORM_IMPL(boolean_not, ENGINE_ARM) {
   auto x = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 
@@ -73,7 +73,7 @@ PLATFORM_IMPL(boolean_not, ENGINE_CPU) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(boolean_not, ENGINE_CPU) {
+PLATFORM_CHECK(boolean_not, ENGINE_ARM) {
   auto x = INPUT_VARIABLE(0);
 
   Requirements req("ARMCOMPUTE BOOLEAN_NOT OP");

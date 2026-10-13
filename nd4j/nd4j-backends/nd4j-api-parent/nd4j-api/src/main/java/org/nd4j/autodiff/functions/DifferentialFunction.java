@@ -698,9 +698,14 @@ public abstract class DifferentialFunction {
      * @param args
      */
     public DifferentialFunction(SameDiff sameDiff, boolean inPlace, SDVariable[] args) {
+        this(sameDiff, inPlace, args, null);
+    }
+
+    /** Register explicitly named ops without invoking an uninitialized subclass's opName(). */
+    protected DifferentialFunction(SameDiff sameDiff, boolean inPlace, SDVariable[] args, String baseOpName) {
         this.sameDiff = sameDiff;
         this.inPlace = inPlace;
-        setInstanceId();
+        setInstanceId(baseOpName);
         if(sameDiff != null && args != null) {
             sameDiff.addArgsFor(args, this);
         }
@@ -891,12 +896,16 @@ public abstract class DifferentialFunction {
      *
      */
     public void setInstanceId() {
+        setInstanceId(null);
+    }
+
+    private void setInstanceId(String baseOpName) {
         if(ownName == null) {
             ownNameSetWithDefault = true;
             if(sameDiff == null)
                 this.ownName = UUID.randomUUID().toString();
             else {
-                String n = sameDiff.getOpName(opName());
+                String n = sameDiff.getOpName(baseOpName == null ? opName() : baseOpName);
                 this.ownName = n;
             }
 

@@ -101,8 +101,7 @@ static void flatten_(LaunchContext *context, std::vector<NDArray *> &inputs, NDA
   flattenKernel<T><<<launchDims.x, launchDims.y, launchDims.z, *context->getCudaStream()>>>(
       dBuffers, dShapes, dOffsets, inputs.size(), output->specialBuffer(), output->specialShapeInfo(), order);
   DebugHelper::checkErrorCode(context->getCudaStream(),"flattenKernel failed");
-
-  pm.synchronize();
+  // Staged pointer/offset tables are freed stream-ordered when `pm` goes out of scope.
 }
 
 void flatten(LaunchContext *context, std::vector<NDArray *> &inputs, NDArray *output, char order) {
@@ -110,7 +109,8 @@ void flatten(LaunchContext *context, std::vector<NDArray *> &inputs, NDArray *ou
   //prepareSpecialUse requires const
   NDArray::prepareSpecialUse({output}, v, {});
   BUILD_SINGLE_SELECTOR(output->dataType(), flatten_, (context, inputs, output, order), SD_COMMON_TYPES);
-  NDArray::registerSpecialUse({output}, {});
+  // Register the inputs as reads too so their frees are ordered after this kernel.
+  NDArray::registerSpecialUse({output}, v);
 }
 }  // namespace helpers
 }  // namespace ops

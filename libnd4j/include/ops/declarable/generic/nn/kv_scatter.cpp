@@ -101,6 +101,10 @@ CUSTOM_OP_IMPL(kv_scatter, 2, 1, false, 0, 1) {
 DECLARE_TYPES(kv_scatter) {
   getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT);
   getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS})->setSameMode(true);
+  // Every static input (group position 0 of each (static, present) pair) is
+  // written in place: batched mode scatters into it directly and single-pair
+  // mode writes output 0, which aliases input 0 (ARRAY_COPY_OFFSET_INPUT_0).
+  getOpDescriptor()->setInPlaceWrittenInputs({0}, 2, 2);
 }
 
 DECLARE_SHAPE_FN(kv_scatter) {
@@ -119,6 +123,87 @@ DECLARE_SHAPE_FN(kv_scatter) {
   auto result = ConstantShapeHelper::getInstance().createFromExisting(newShapeInfo);
   delete[] newShapeInfo;
   return SHAPELIST(result);
+}
+
+}  // namespace ops
+}  // namespace sd
+
+#endif
+
+#if NOT_EXCLUDED(OP_kv_scatter_dynamic)
+
+#include <ops/declarable/headers/nn.h>
+#include <ops/declarable/helpers/kv_scatter.h>
+
+#include <vector>
+
+namespace sd {
+namespace ops {
+
+// kv_scatter_dynamic: checked scatter at a device-resident cache position
+// (see headers/nn.h). Inputs are (static_i, present_i, position) groups; the
+// position array is shared by every group.
+CUSTOM_OP_IMPL(kv_scatter_dynamic, 3, 1, false, 0, 1) {
+  const auto mode = INT_ARG(0);
+  const int numInputs = static_cast<int>(block.width());
+  auto status = OUTPUT_VARIABLE(0);
+
+  REQUIRE_TRUE(numInputs >= 3 && numInputs % 3 == 0, 0,
+               "kv_scatter_dynamic: needs (static, present, position) groups, got %d inputs", numInputs);
+  REQUIRE_TRUE(status->dataType() == DataType::FLOAT32 &&
+                   status->lengthOf() == helpers::KV_SCATTER_STATUS_WORDS,
+               0, "kv_scatter_dynamic: output 0 must be the FLOAT32 [%d] status record",
+               helpers::KV_SCATTER_STATUS_WORDS);
+
+  auto position = INPUT_VARIABLE(2);
+  REQUIRE_TRUE(position->dataType() == DataType::INT64 && position->lengthOf() == 1, 0,
+               "kv_scatter_dynamic: position must be one INT64 element");
+  const int groups = numInputs / 3;
+  for (int g = 1; g < groups; ++g) {
+    auto groupPosition = INPUT_VARIABLE(3 * g + 2);
+    REQUIRE_TRUE(groupPosition->dataBuffer() == position->dataBuffer() &&
+                     groupPosition->offset() == position->offset(),
+                 0, "kv_scatter_dynamic: group %d must pass the shared position array", g);
+  }
+
+  if (mode == 1) {
+    REQUIRE_TRUE(groups == 1, 0, "kv_scatter_dynamic advance takes exactly one group, got %d", groups);
+    helpers::kvScatterAdvance(position, block.launchContext());
+    return Status::OK;
+  }
+  REQUIRE_TRUE(mode == 0, 0, "kv_scatter_dynamic: mode must be 0 (scatter) or 1 (advance), got %lld",
+               (long long)mode);
+
+  std::vector<NDArray*> statics(static_cast<size_t>(groups));
+  std::vector<NDArray*> presents(static_cast<size_t>(groups));
+  for (int g = 0; g < groups; ++g) {
+    auto staticBuf = INPUT_VARIABLE(3 * g);
+    auto present = INPUT_VARIABLE(3 * g + 1);
+    REQUIRE_TRUE(staticBuf->rankOf() == 4 && present->rankOf() == 4, 0,
+                 "kv_scatter_dynamic: group %d operands must be rank 4", g);
+    REQUIRE_TRUE(DataTypeUtils::isR(staticBuf->dataType()) && present->dataType() == staticBuf->dataType(), 0,
+                 "kv_scatter_dynamic: group %d must share one floating dtype", g);
+    REQUIRE_TRUE(present->sizeAt(0) == staticBuf->sizeAt(0) && present->sizeAt(1) == staticBuf->sizeAt(1) &&
+                     present->sizeAt(3) == staticBuf->sizeAt(3) && present->sizeAt(2) >= 1,
+                 0, "kv_scatter_dynamic: group %d batch/heads/dim mismatch", g);
+    statics[static_cast<size_t>(g)] = staticBuf;
+    presents[static_cast<size_t>(g)] = present;
+  }
+  helpers::kvScatterDynamic(position, status, statics.data(), presents.data(), groups, block.launchContext());
+  return Status::OK;
+}
+
+DECLARE_TYPES(kv_scatter_dynamic) {
+  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT);
+  getOpDescriptor()->setAllowedInputTypes(DataType::ANY)->setAllowedOutputTypes({DataType::FLOAT32});
+  // Group position 0 (the static cache) is written by a scatter, group
+  // position 2 (the shared position scalar) by an advance.
+  getOpDescriptor()->setInPlaceWrittenInputs({0, 2}, 3, 3);
+}
+
+DECLARE_SHAPE_FN(kv_scatter_dynamic) {
+  return SHAPELIST(ConstantShapeHelper::getInstance().vectorShapeInfo(helpers::KV_SCATTER_STATUS_WORDS,
+                                                                      DataType::FLOAT32));
 }
 
 }  // namespace ops

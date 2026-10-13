@@ -115,16 +115,12 @@ static void affineGrid2D_(LaunchContext* context, NDArray* theta, NDArray* size,
     const int blockSize = 256;
     const int numBlocks = (totalElements + blockSize - 1) / blockSize;
 
-    PointersManager manager(context, "affineGrid2D");
-
     affineGrid2DKernel<T><<<numBlocks, blockSize, 0, *context->getCudaStream()>>>(
         reinterpret_cast<const T*>(theta->specialBuffer()),
         reinterpret_cast<const sd::LongType*>(size->specialBuffer()),
         alignCorners,
         reinterpret_cast<T*>(output->specialBuffer()),
         batchSize, H, W);
-
-    manager.synchronize();
 }
 
 template <typename T>
@@ -139,16 +135,12 @@ static void affineGrid3D_(LaunchContext* context, NDArray* theta, NDArray* size,
     const int blockSize = 256;
     const int numBlocks = (totalElements + blockSize - 1) / blockSize;
 
-    PointersManager manager(context, "affineGrid3D");
-
     affineGrid3DKernel<T><<<numBlocks, blockSize, 0, *context->getCudaStream()>>>(
         reinterpret_cast<const T*>(theta->specialBuffer()),
         reinterpret_cast<const sd::LongType*>(size->specialBuffer()),
         alignCorners,
         reinterpret_cast<T*>(output->specialBuffer()),
         batchSize, D, H, W);
-
-    manager.synchronize();
 }
 
 void affineGrid(LaunchContext* context, NDArray* theta, NDArray* size,
@@ -260,16 +252,12 @@ static void gridSample2D_(LaunchContext* context, NDArray* input, NDArray* grid,
     const int blockSize = 256;
     const int numBlocks = (totalElements + blockSize - 1) / blockSize;
 
-    PointersManager manager(context, "gridSample2D");
-
     gridSample2DKernel<T><<<numBlocks, blockSize, 0, *context->getCudaStream()>>>(
         reinterpret_cast<const T*>(input->specialBuffer()),
         reinterpret_cast<const T*>(grid->specialBuffer()),
         reinterpret_cast<T*>(output->specialBuffer()),
         mode, paddingMode, alignCorners,
         batchSize, channels, inH, inW, outH, outW);
-
-    manager.synchronize();
 }
 
 void gridSample(LaunchContext* context, NDArray* input, NDArray* grid,

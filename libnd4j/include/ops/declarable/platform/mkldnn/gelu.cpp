@@ -19,9 +19,17 @@
  */
 
 //
-// OneDNN implementation of GELU (Gaussian Error Linear Unit) activation
-// GELU(x) = x * 0.5 * (1 + erf(x / sqrt(2)))
+// OneDNN implementation of legacy TRANSFORM_STRICT GELU (53).
+// Native GELU is the SIGMOID approximation x * sigmoid(1.702 * x) (ops.h GELU), not the erf form
+// x * 0.5 * (1 + erf(x / sqrt(2))) that eltwise_gelu_erf computes (they differ by up to ~2e-2 in
+// absolute terms), so the erf primitive matches neither GELU nor PreciseGELU. eltwise_swish with
+// alpha = 1.702 is s * logistic(1.702 * s) -- exactly the native formula (same float product
+// 1.702f * s). The native sigmoid's sd_exp clamp bites once 1.702 * x <= -88, so x <= -51, NaN,
+// +-inf and subnormals are recomputed with simdOps::GELU. (PreciseGELU, the tanh form, is
+// eltwise_gelu_tanh in eltwise_ext.cpp.)
 //
+
+#include <ops/declarable/platform/legacy_transform_edges.h>
 
 #include "mkldnnEltwise.h"
 
@@ -29,8 +37,11 @@ namespace sd {
 namespace ops {
 namespace platforms {
 
-DEFINE_MKLDNN_ELTWISE_FWD(gelu, "GELU", dnnl::algorithm::eltwise_gelu_erf, 0.f, 0.f)
-DEFINE_MKLDNN_ELTWISE_BP(gelu_bp, "GELU", dnnl::algorithm::eltwise_gelu_erf, 0.f, 0.f)
+DEFINE_MKLDNN_LEGACY_ELTWISE_FWD_FIXUP(
+    TRANSFORM_STRICT, GELU, "GELU", dnnl::algorithm::eltwise_swish, 1.702f, 0.f,
+    legacyedges::fixupEdges<float>(*input, *output,
+                                   [](float v) { return legacyedges::sigmoidTailTrusted(v, -51.0f); },
+                                   [](float v) { return simdOps::GELU<float>::op(v, nullptr); }))
 
 }  // namespace platforms
 }  // namespace ops

@@ -11,19 +11,28 @@
 
 package org.eclipse.deeplearning4j.nd4j.linalg.api;
 
+import org.eclipse.deeplearning4j.nd4j.backends.RegisteredBackends;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
 import org.nd4j.common.tests.tags.TagNames;
+import org.nd4j.linalg.api.environment.Nd4jEnvironment;
 import org.nd4j.linalg.api.ops.OpContext;
+import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
+import org.nd4j.linalg.factory.Nd4jBackend;
 import org.nd4j.nativeblas.NativeOps;
 
+import java.util.Properties;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Java contracts required by the native TPU replay lifecycle. */
 @Tag(TagNames.TPU)
 public class TpuReplayHandleTest {
+
+    private static final String TPU_BACKEND_CLASS = "org.nd4j.linalg.jtpu.JTpuBackend";
 
     @Test
     public void testTpuModeRoundTrip() {
@@ -33,20 +42,27 @@ public class TpuReplayHandleTest {
 
     @Test
     public void testTpuExecutionerUsesNativeControlPlane() throws Exception {
-        Class<?> executioner = Class.forName("org.nd4j.linalg.jtpu.ops.TpuExecutioner");
-        Class<?> context = Class.forName("org.nd4j.linalg.jtpu.ops.TpuOpContext");
-        Class<?> binding = Class.forName("org.nd4j.linalg.jtpu.bindings.Nd4jTpu");
+        Nd4jBackend backend = RegisteredBackends.require(TPU_BACKEND_CLASS,
+                "nd4j-tpu is not on the classpath; run from platform-tests with -Ptest-tpu");
 
-        assertTrue(hasSuperclass(executioner,
-                "org.nd4j.linalg.cpu.nativecpu.ops.NativeOpExecutioner"));
-        assertTrue(OpContext.class.isAssignableFrom(context));
-        assertTrue(NativeOps.class.isAssignableFrom(binding));
-    }
+        OpExecutioner executioner = backend.createExecutioner();
+        assertNotNull(executioner, "JTpuBackend must create a TPU executioner");
+        assertEquals(OpExecutioner.ExecutionerType.TPU, executioner.type());
+        assertEquals("org.nd4j.linalg.jtpu.ops.TpuExecutioner", executioner.getClass().getName());
 
-    private static boolean hasSuperclass(Class<?> type, String expectedName) {
-        for (Class<?> current = type; current != null; current = current.getSuperclass()) {
-            if (expectedName.equals(current.getName())) return true;
+        // Host-native control plane: only NativeOpExecutioner (not DefaultOpExecutioner)
+        // publishes the native OpenMP thread count; TpuExecutioner then relabels the backend.
+        Properties environment = executioner.getEnvironmentInformation();
+        assertEquals("TPU", environment.get(Nd4jEnvironment.BACKEND_KEY));
+        assertTrue(environment.containsKey(Nd4jEnvironment.OMP_THREADS_KEY),
+                "TpuExecutioner must inherit the host-native NativeOpExecutioner control plane");
+
+        try (OpContext context = executioner.buildContext()) {
+            assertNotNull(context);
+            assertEquals("org.nd4j.linalg.jtpu.ops.TpuOpContext", context.getClass().getName());
         }
-        return false;
+
+        NativeOps binding = backend.createNativeOps();
+        assertEquals("org.nd4j.linalg.jtpu.bindings.Nd4jTpu", binding.getClass().getName());
     }
 }

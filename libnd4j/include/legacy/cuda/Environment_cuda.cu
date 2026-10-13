@@ -29,6 +29,7 @@
 #include <helpers/logger.h>
 #include <system/CudaLimitType.h>
 #include <system/BlasVersionHelper.h>
+#include <system/common.h>
 #include <legacy/cuda/Environment_cuda.h>
 
 namespace sd {
@@ -63,6 +64,7 @@ void Environment_initCuda(int& deviceCount,
     try {
       devProperties = new cudaDeviceProp[devCnt];
     } catch (...) {
+      safeSetErrorContext(1, "Environment_initCuda: failed to allocate device properties array");
       sd_printf("Environment_initCuda: ERROR - Failed to allocate device properties array\n");
       devCnt = 0;
     }
@@ -82,6 +84,7 @@ void Environment_initCuda(int& deviceCount,
             Pair p(devProperties[i].major, devProperties[i].minor);
             capabilities.emplace_back(p);
           } catch (...) {
+            safeSetErrorContext(1, "Environment_initCuda: failed to add device capability");
             sd_printf("Environment_initCuda: WARNING - Failed to add capability for device %d\n", i);
           }
         }
@@ -97,6 +100,7 @@ void Environment_initCuda(int& deviceCount,
     blasMinor = ver._blasMinorVersion;
     blasPatch = ver._blasPatchVersion;
   } catch (...) {
+    safeSetErrorContext(1, "Environment_initCuda: BlasVersionHelper initialization failed");
     sd_printf("Environment_initCuda: WARNING - BlasVersionHelper initialization failed\n");
     blasMajor = 0;
     blasMinor = 0;

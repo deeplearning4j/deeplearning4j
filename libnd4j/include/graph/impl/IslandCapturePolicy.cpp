@@ -44,11 +44,12 @@ bool IslandCapturePolicy::isExcluded(const NativeSlot* slots, int i,
   if (profile.excludeHostCallback) {
     // OP_TRAIT_EXTERNAL_WORKSPACE: op uses external library workspace (cuBLAS,
     // cuDNN, etc.) that performs host calls during GPU graph capture.
-    // OP_TRAIT_DYNAMIC_OUTPUT_SIZE: output size determined by runtime data —
-    // requires host sync, which invalidates a capture stream.
+    // requiresLiveHostExecution(): dynamic output size, host readback or a
+    // host-orchestrated loop — a host sync/decision invalidates a capture
+    // stream. isCapturable() already gaps these; kept so the profile answer
+    // is self-contained for callers that query isExcluded directly.
     const bool externalWs = (traits & sd::ops::OP_TRAIT_EXTERNAL_WORKSPACE) != 0;
-    const bool dynamicOut = (traits & sd::ops::OP_TRAIT_DYNAMIC_OUTPUT_SIZE) != 0;
-    if (externalWs || dynamicOut) return true;
+    if (externalWs || slot.requiresLiveHostExecution()) return true;
   }
 
   // ── Dynamic-index ops ────────────────────────────────────────────────────
@@ -94,7 +95,8 @@ std::vector<IslandRange> IslandCapturePolicy::partition(
     // ── Check if this slot is capturable at all (non-negotiable) ─────────
     // isCapturable() returns false for:
     //   - control-flow nodes (CF_NONE check fails)
-    //   - hasDynamicOutputSize() — always a gap regardless of profile
+    //   - requiresLiveHostExecution() (dynamic output size, host readback,
+    //     native host loop) — always a gap regardless of profile
     const bool capturable = slot.isCapturable(/*mergeViews=*/true);
 
     // ── Check profile-based exclusion ─────────────────────────────────────

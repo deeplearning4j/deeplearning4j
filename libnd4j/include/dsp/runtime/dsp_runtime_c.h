@@ -78,6 +78,8 @@ typedef enum {
   SDX_BACKEND_MLX = 6,
   SDX_BACKEND_ARM_HYBRID = 7,
   SDX_BACKEND_NNAPI = 8,
+  /* Reserved: the HIP backend was removed (AMD GPUs run through the ZLUDA CUDA
+   * build) and requesting it fails closed. */
   SDX_BACKEND_HIP_GRAPHS = 9,
   SDX_BACKEND_LEVEL_ZERO = 10,
   SDX_BACKEND_VULKAN = 11,

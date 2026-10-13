@@ -20,6 +20,7 @@ package org.eclipse.deeplearning4j.nd4j.autodiff.samediff;
 
 import lombok.extern.slf4j.Slf4j;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
@@ -452,6 +453,10 @@ public class DspHandleTest {
         SDVariable weights = sd.var("weights", Nd4j.randn(DataType.FLOAT, 7, 11));
         SDVariable output = sd.mmul("output", posInput, weights);
 
+        boolean cudaCapture = Nd4j.backends().isCudaAvailable();
+        if (cudaCapture) {
+            sd.setGraphExecutionMode(GraphExecutionMode.CUDA_GRAPHS);
+        }
         sd.setDspAutoCompileEnabled(true);
         sd.setDspNativeAutoCompileEnabled(true);
 
@@ -464,10 +469,7 @@ public class DspHandleTest {
         assertNotNull(step0Out.get("output"));
 
         DspHandle h = sd.dsp();
-        if (!h.isCompiled()) {
-            log.warn("Plan not compiled — skipping D2D staging test (CPU backend without graph capture?)");
-            return;
-        }
+        DspPlanCompilation.requireCompiled(h, "D2D staging test warm-up");
 
         // Mark pos_input as variable — this triggers staging buffer allocation
         int posExtIdx = h.extInputIndex("pos_input");
@@ -488,6 +490,7 @@ public class DspHandleTest {
         List<INDArray> stepOutputs = new ArrayList<>(numSteps);
         List<INDArray> stepStagingContents = new ArrayList<>(numSteps);
         List<DspHandle.StepSnapshot> stepSnapshots = new ArrayList<>(numSteps);
+        List<Integer> stepCapturedSegments = new ArrayList<>(numSteps);
 
         for (int step = 0; step < numSteps; step++) {
             // Overwrite the SAME array's content — stable pointer, changing data
@@ -502,6 +505,7 @@ public class DspHandleTest {
             // Capture snapshot
             DspHandle.StepSnapshot snap = h.captureStepSnapshot();
             stepSnapshots.add(snap);
+            stepCapturedSegments.add(h.numCapturedGraphSegments());
 
             // Capture staging buffer content — only after staging is allocated
             // (staging is created during capture, so it doesn't exist during warmup steps)
@@ -544,44 +548,43 @@ public class DspHandleTest {
         assertFalse(allOutputsSame,
                 "All outputs are the same — D2D staging is NOT bringing fresh data!");
 
-        // 2. Check staging buffer content for diagnostic purposes.
-        // NOTE: For simple single-op graphs WITHOUT Triton kernels, CUDA graph
-        // capture never completes (segment stays at BUILDING:CAPTURING because
-        // there are no sub-kernels to capture). In this case, staging is allocated
-        // but never updated after the initial allocation, because the fast-path
-        // D2D only fires as part of performPreReplaySync which requires actual
-        // graph replay. The outputs are still correct because slot-by-slot fallback
-        // reads directly from the ext input arrays.
-        //
-        // The VLM decode bug occurs in graphs WITH Triton kernels where CUDA graph
-        // capture SUCCEEDS — then the replayed graph reads from stale staging buffers.
-        boolean stagingStale = false;
+        // 2. Once a graph is captured, the replayed graph reads pos_input from its staging
+        // buffer, so from that step on the staging buffer must hold the value written for
+        // the step (the pre-replay D2D copy). A stale buffer here is the VLM stuck-token bug.
+        int firstCapturedStep = -1;
         for (int step = 0; step < numSteps; step++) {
-            INDArray staging = stepStagingContents.get(step);
-            if (staging != null) {
-                double expectedSum = (step + 1) * 7.0; // 7 elements each = (step+1)
-                double actualSum = staging.sumNumber().doubleValue();
-                log.info("[D2D-TEST] step={} staging sum expected={} actual={} delta={}",
-                        step, String.format("%.1f", expectedSum),
-                        String.format("%.4f", actualSum),
-                        String.format("%.6f", Math.abs(expectedSum - actualSum)));
-
-                if (step >= 3 && Math.abs(expectedSum - actualSum) > 1e-3) {
-                    stagingStale = true;
-                }
+            if (stepCapturedSegments.get(step) == 0) {
+                continue;
             }
+            if (firstCapturedStep < 0) {
+                firstCapturedStep = step;
+            }
+            INDArray staging = stepStagingContents.get(step);
+            assertNotNull(staging, "step " + step + ": " + stepCapturedSegments.get(step)
+                    + " segment(s) captured but pos_input has no readable staging buffer");
+            double expectedSum = (step + 1) * 7.0; // 7 elements each = (step+1)
+            double actualSum = staging.sumNumber().doubleValue();
+            log.info("[D2D-TEST] step={} staging sum expected={} actual={}",
+                    step, String.format("%.1f", expectedSum), String.format("%.4f", actualSum));
+            assertEquals(expectedSum, actualSum, 1e-3,
+                    "step " + step + ": staging buffer read by the captured graph is stale "
+                            + "(pre-replay D2D copy did not deliver this step's input)");
         }
-
-        if (stagingStale) {
-            // For non-Triton graphs, stale staging is expected (no capture → no replay → no D2D).
-            // Log but don't fail — the outputs being correct proves slot-by-slot fallback works.
-            log.info("[D2D-TEST] Staging buffer stale (expected for non-Triton single-op graph). " +
-                    "CUDA graph capture never completed (no sub-kernels to capture). " +
-                    "Outputs are correct via slot-by-slot fallback reading raw ext arrays.");
+        if (cudaCapture) {
+            assertTrue(firstCapturedStep >= 0,
+                    "CUDA_GRAPHS mode captured no segment in " + numSteps + " steps after markVariable, "
+                            + "so the staging/D2D path was never exercised. captureStats=" + h.captureStats());
         }
 
         // 3. DspPlanAssertions structural checks on the final step
         DspHandle.StepSnapshot finalSnap = stepSnapshots.get(stepSnapshots.size() - 1);
+        if (cudaCapture) {
+            assertTrue(finalSnap.d2dStatusByExtIdx.containsKey(posExtIdx),
+                    "Final step: pos_input (ext " + posExtIdx + ") missing from the D2D status map "
+                            + "after capture on a CUDA binding");
+            assertNotEquals(0L, finalSnap.d2dStatusByExtIdx.get(posExtIdx).stagingAddr,
+                    "Final step: pos_input has no staging buffer after capture on a CUDA binding");
+        }
         if (finalSnap.d2dStatusByExtIdx.containsKey(posExtIdx)) {
             DspHandle.D2DStatus d2d = finalSnap.d2dStatusByExtIdx.get(posExtIdx);
             if (d2d.stagingAddr != 0) {
@@ -633,10 +636,7 @@ public class DspHandleTest {
         }
 
         DspHandle h = sd.dsp();
-        if (!h.isCompiled()) {
-            log.warn("Plan not compiled, skipping");
-            return;
-        }
+        DspPlanCompilation.requireCompiled(h, "mid-lifecycle markVariable warm-up");
 
         int initialExecCount = h.executeCount();
         log.info("[MID-LIFECYCLE] After initial warmup: execCount={}", initialExecCount);
@@ -678,17 +678,6 @@ public class DspHandleTest {
                             "sums=[" + outputSums.get(i - 1) + ", " + outputSums.get(i) + "]");
         }
 
-        // Verify monotonic scaling (since input values are monotonically increasing and positive,
-        // and the weights are fixed, sum(output) should change monotonically)
-        boolean scalesWithInput = true;
-        for (int i = 2; i < outputSums.size(); i++) {
-            // The sign depends on weights, but the MAGNITUDE should change
-            double prevDelta = Math.abs(outputSums.get(i) - outputSums.get(0));
-            double currDelta = Math.abs(outputSums.get(i - 1) - outputSums.get(0));
-            // Not checking monotonicity since weights can be negative,
-            // just that they're all different
-        }
-
         log.info("[MID-LIFECYCLE] PASSED — outputs differ at every step, " +
                 "D2D staging works correctly after markVariable invalidation");
     }
@@ -700,6 +689,9 @@ public class DspHandleTest {
     @Test
     @DisplayName("DspPlanAssertions D2D checks pass during replay")
     void testDspPlanAssertionsD2DChecks() {
+        Assumptions.assumeTrue(Nd4j.backends().isCudaAvailable(),
+                "D2D staging copies are a CUDA graph-capture contract; backend "
+                        + DspPlanCompilation.backendName() + " has no CUDA capture binding");
         sd = SameDiff.create();
 
         // Use unique shapes (1x9, 9x6) to avoid plan cache collisions
@@ -707,6 +699,7 @@ public class DspHandleTest {
         SDVariable weights = sd.var("weights", Nd4j.randn(DataType.FLOAT, 9, 6));
         SDVariable output = sd.mmul("output", input, weights);
 
+        sd.setGraphExecutionMode(GraphExecutionMode.CUDA_GRAPHS);
         sd.setDspAutoCompileEnabled(true);
         sd.setDspNativeAutoCompileEnabled(true);
 
@@ -717,10 +710,7 @@ public class DspHandleTest {
         sd.output(placeholders, "output");
 
         DspHandle h = sd.dsp();
-        if (!h.isCompiled()) {
-            log.warn("Plan not compiled, skipping assertions test");
-            return;
-        }
+        DspPlanCompilation.requireCompiled(h, "DspPlanAssertions D2D warm-up");
 
         // Mark as variable to trigger staging
         int extIdx = h.extInputIndex("input");
@@ -738,23 +728,19 @@ public class DspHandleTest {
         log.info("[ASSERTIONS] execCount={} phase={} numD2D={}",
                 snap.executeCount, snap.planPhase, snap.d2dStatusByExtIdx.size());
 
-        if (snap.d2dStatusByExtIdx.containsKey(extIdx)) {
-            DspHandle.D2DStatus d2d = snap.d2dStatusByExtIdx.get(extIdx);
-            log.info("[ASSERTIONS] ext[{}] staging=0x{} effective=0x{} fired={} drift={}",
-                    extIdx, Long.toHexString(d2d.stagingAddr),
-                    Long.toHexString(d2d.effectiveAddr), d2d.fired, d2d.addressDrift);
-
-            if (d2d.stagingAddr != 0) {
-                // If staging is allocated, these assertions should pass
-                DspPlanAssertions.assertAllD2DCopiesFired(sd, "after 6 replay steps");
-                DspPlanAssertions.assertNoStagingAddressDrift(sd, "after 6 replay steps");
-                log.info("[ASSERTIONS] PASSED — D2D fired, no address drift");
-            } else {
-                log.info("[ASSERTIONS] No staging buffer allocated — backend may not use CUDA graphs");
-            }
-        } else {
-            log.info("[ASSERTIONS] ext[{}] not in D2D status map — may not be in cached list", extIdx);
-        }
+        assertTrue(h.numCapturedGraphSegments() > 0,
+                "CUDA_GRAPHS mode captured no segment in 6 steps after markVariable. captureStats="
+                        + h.captureStats());
+        assertTrue(snap.d2dStatusByExtIdx.containsKey(extIdx),
+                "ext[" + extIdx + "] (marked variable) is missing from the D2D status map after capture");
+        DspHandle.D2DStatus d2d = snap.d2dStatusByExtIdx.get(extIdx);
+        log.info("[ASSERTIONS] ext[{}] staging=0x{} effective=0x{} fired={} drift={}",
+                extIdx, Long.toHexString(d2d.stagingAddr),
+                Long.toHexString(d2d.effectiveAddr), d2d.fired, d2d.addressDrift);
+        assertNotEquals(0L, d2d.stagingAddr,
+                "ext[" + extIdx + "] has no staging buffer after capture");
+        DspPlanAssertions.assertAllD2DCopiesFired(sd, "after 6 replay steps");
+        DspPlanAssertions.assertNoStagingAddressDrift(sd, "after 6 replay steps");
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -814,10 +800,7 @@ public class DspHandleTest {
         }
 
         DspHandle h = sd.dsp();
-        if (!h.isCompiled()) {
-            log.warn("[STUCK-TEST] Plan not compiled — skipping (likely CPU without graph capture)");
-            return;
-        }
+        DspPlanCompilation.requireCompiled(h, "[STUCK-TEST] CUDA_GRAPHS warm-up");
 
         DspHandle.StepSnapshot preMarkSnap = h.captureStepSnapshot();
         log.info("[STUCK-TEST] Pre-markVariable: execCount={} phase={}",
@@ -962,10 +945,7 @@ public class DspHandleTest {
         }
 
         DspHandle h = sd.dsp();
-        if (!h.isCompiled()) {
-            log.warn("[TRITON-STUCK] Plan not compiled — skipping");
-            return;
-        }
+        DspPlanCompilation.requireCompiled(h, "[TRITON-STUCK] TRITON warm-up");
 
         // Phase 2: markVariable
         int posExtIdx = h.extInputIndex("position_ids");
@@ -1048,10 +1028,7 @@ public class DspHandleTest {
         }
 
         DspHandle h = sd.dsp();
-        if (!h.isCompiled()) {
-            log.warn("[GATE-TEST] Plan not compiled — skipping");
-            return;
-        }
+        DspPlanCompilation.requireCompiled(h, "[GATE-TEST] CUDA_GRAPHS warm-up");
 
         DspHandle.StepSnapshot preSnap = h.captureStepSnapshot();
         log.info("[GATE-TEST] Before markVariable: execCount={} phase={}",
@@ -1120,11 +1097,18 @@ public class DspHandleTest {
         assertEquals(0, stuckCount,
                 "Outputs stuck during lifecycle gate test — D2D broken after re-entering REPLAYING");
 
-        if (reachedReplaying) {
-            log.info("[GATE-TEST] PASSED — plan returned to REPLAYING and outputs kept changing");
+        // On a binding with CUDA graph capture the gate must actually reopen: a plan that
+        // never returns to REPLAYING after markVariable is a lifecycle regression, even if
+        // the execute() fallback keeps outputs correct.
+        if (Nd4j.backends().isCudaAvailable()) {
+            assertTrue(reachedReplaying,
+                    "[GATE-TEST] plan did not return to REPLAYING within 12 steps after markVariable "
+                            + "on a CUDA capture binding. final phase=" + h.captureStepSnapshot().planPhase
+                            + " captureStats=" + h.captureStats());
         } else {
-            log.info("[GATE-TEST] PASSED (partial) — plan did not reach REPLAYING in 12 steps " +
-                    "but outputs kept changing correctly via execute() fallback");
+            log.info("[GATE-TEST] backend {} has no CUDA capture binding; reachedReplaying={} "
+                    + "(outputs-changing check above still applies)",
+                    DspPlanCompilation.backendName(), reachedReplaying);
         }
     }
 }

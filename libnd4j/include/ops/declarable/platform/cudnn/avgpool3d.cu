@@ -69,8 +69,7 @@ PLATFORM_IMPL(avgpool3dnew, ENGINE_CUDA) {
   if (paddingMode)  // SAME
     ConvolutionUtils::calcPadding3D(pD, pH, pW, oD, oH, oW, iD, iH, iW, kD, kH, kW, sD, sH, sW, dD, dH, dW);
 
-  const cudnnPoolingMode_t mode =
-      (extraParam0 == 0) ? CUDNN_POOLING_AVERAGE_COUNT_EXCLUDE_PADDING : CUDNN_POOLING_AVERAGE_COUNT_INCLUDE_PADDING;
+  const cudnnPoolingMode_t mode = cudnnAvgPoolingMode(extraParam0);
 
   pooling3dCUDNN(block.launchContext(), input, output, kD, kH, kW, sD, sH, sW, pD, pH, pW, dD, dH, dW, isNCDHW, mode);
 
@@ -79,16 +78,7 @@ PLATFORM_IMPL(avgpool3dnew, ENGINE_CUDA) {
 
 //////////////////////////////////////////////////////////////////////////
 PLATFORM_CHECK(avgpool3dnew, ENGINE_CUDA) {
-  auto input = INPUT_VARIABLE(0);
-  auto output = OUTPUT_VARIABLE(0);
-
-  Requirements req("CUDNN AVGPOOL3d OP");
-  req.expectEq(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT),
-               makeInfoVariable(output->dataType(), TYPE_MSG_OUTPUT)) &&
-      req.expectIn(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT),
-                   {INT32, HALF, FLOAT32, DOUBLE});
-  req.logTheSuccess();
-  return req;
+  return pooling3dCudnnUsable("CUDNN AVGPOOL3d OP", block, INPUT_VARIABLE(0), OUTPUT_VARIABLE(0), nullptr, true);
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -140,8 +130,7 @@ PLATFORM_IMPL(avgpool3dnew_bp, ENGINE_CUDA) {
   if (isSameMode)  // SAME
     ConvolutionUtils::calcPadding3D(pD, pH, pW, oD, oH, oW, iD, iH, iW, kD, kH, kW, sD, sH, sW, dD, dH, dW);
 
-  const cudnnPoolingMode_t mode =
-      (extraParam0 == 0) ? CUDNN_POOLING_AVERAGE_COUNT_EXCLUDE_PADDING : CUDNN_POOLING_AVERAGE_COUNT_INCLUDE_PADDING;
+  const cudnnPoolingMode_t mode = cudnnAvgPoolingMode(extraParam0);
 
   pooling3dBpCUDNN(block.launchContext(), input, gradO, gradI, kD, kH, kW, sD, sH, sW, pD, pH, pW, dD, dH, dW, isNCDHW,
                    mode);
@@ -154,21 +143,7 @@ PLATFORM_CHECK(avgpool3dnew_bp, ENGINE_CUDA) {
   auto gradO = INPUT_VARIABLE(1);   // [bS, oD, oH, oW, oC] (NDHWC) or [bS, oC, oD, oH, oW] (NCDHW), epsilon_next
   auto gradI = OUTPUT_VARIABLE(0);  // [bS, iD, iH, iW, iC] (NDHWC) or [bS, iC, iD, iH, iW] (NCDHW), epsilon
 
-  Requirements req("CUDNN AVGPOOL3d_BP OP");
-  req.expectEq(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0),
-               makeInfoVariable(gradO->dataType(), TYPE_MSG_INPUT1)) &&
-      req.expectEq(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT),
-                   makeInfoVariable(gradI->dataType(), TYPE_MSG_OUTPUT)) &&
-      req.expectIn(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT),
-                   {INT32, HALF, FLOAT32, DOUBLE}) &&
-      req.expect(
-          makeShapeInfoVariable(input, SHAPE_MSG_INPUT0), makeShapeInfoVariable(gradI, SHAPE_MSG_OUTPUT),
-          [](const decltype(input)& l, const decltype(gradI)& r) {
-            return shape::haveSameShapeAndStrides(l->shapeInfo(), r->shapeInfo());
-          },
-          EXPECTED_EQ_MSG);
-  req.logTheSuccess();
-  return req;
+  return pooling3dCudnnUsable("CUDNN AVGPOOL3d_BP OP", block, input, gradO, gradI, true);
 }
 
 }  // namespace platforms

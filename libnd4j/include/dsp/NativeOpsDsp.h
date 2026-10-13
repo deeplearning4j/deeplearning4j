@@ -43,6 +43,7 @@ typedef sd::graph::Context OpaqueContext;
 typedef sd::NDArray* OpaqueNDArray;
 typedef sd::NDArray** OpaqueNDArrayArr;
 typedef sd::InteropDataBuffer OpaqueDataBuffer;
+typedef sd::graph::RandomGenerator OpaqueRandomGenerator;
 
 // ========================
 // Native Graph Executor API
@@ -109,6 +110,31 @@ SD_LIB_EXPORT void freeNativePlanCache(sd::Pointer cacheHandle);
  * Clear all entries from a cache (does NOT delete the cache itself).
  */
 SD_LIB_EXPORT void clearNativePlanCacheHandle(sd::Pointer cacheHandle);
+
+/**
+ * Owner-gone destruction of a cache created by createNativePlanCache(). Called by the
+ * GC cleaner of the owning SameDiff once it is unreachable: every borrower lease died
+ * with it, so all leases are dropped and every plan is torn down through the normal
+ * release + destructor path before the cache itself is deleted. Unlike
+ * freeNativePlanCache(), this never refuses because of outstanding leases.
+ * Must not be called while any executor of the owning SameDiff is still reachable.
+ */
+SD_LIB_EXPORT void releaseOrphanedNativePlanCache(sd::Pointer cacheHandle);
+
+/**
+ * Process-lifetime count of failed persistent (capture-safe) device allocations on
+ * deviceId (CudaMemoryPool::allocateDirect). deviceId < 0 sums all devices.
+ * Always 0 on backends without a device pool.
+ */
+SD_LIB_EXPORT sd::LongType getDirectAllocationFailureCount(int deviceId);
+
+/**
+ * Process-lifetime count of per-plan cuBLAS capture-workspace allocations that failed
+ * on deviceId. The plan then runs without an explicit workspace (cuBLAS falls back to
+ * its own allocations), so execution continues; this counter is how callers and tests
+ * observe that degraded state. deviceId < 0 sums all devices.
+ */
+SD_LIB_EXPORT sd::LongType getCublasWorkspaceAllocationFailureCount(int deviceId);
 
 /**
  * Get-or-build a NativeDynamicShapePlan keyed by (outputSet, placeholder shape-info, mode).
@@ -257,6 +283,19 @@ SD_LIB_EXPORT int getPlanSegmentCount(sd::Pointer planHandle);
  * @param planHandle  Handle from compileDynamicShapePlan()
  */
 SD_LIB_EXPORT int isPlanCompilationSealed(sd::Pointer planHandle);
+
+/**
+ * Bind every slot context of the plan to the framework random generator (the caller's
+ * Nd4j.getRandom() state), so random slots draw from and advance the same stream as eager
+ * execution. On CUDA the generator's state then lives on the device while captured graphs use
+ * it: replays advance it in-graph and host reseeds reach the next replay through an ordered
+ * device write. Call before every execution; rebinding the same generator is O(1).
+ * A null generator is ignored. The Vulkan backend keeps its per-slot generators (no-op).
+ *
+ * @param planHandle  Handle from compileDynamicShapePlan()
+ * @param rng         Generator from createRandomGenerator()
+ */
+SD_LIB_EXPORT void setPlanRandomGenerator(sd::Pointer planHandle, OpaqueRandomGenerator* rng);
 
 /**
  * Returns the count of compileSegment() calls that happened AFTER compilation
@@ -521,7 +560,8 @@ SD_LIB_EXPORT void setPlanRuntimeArtifactDirectory(sd::Pointer planHandle,
  * Controls which backend is used for segment execution.
  * @param planHandle  Handle from compileDynamicShapePlan()
  * @param mode  0=AUTO, 1=SLOT_BY_SLOT, 2=CUDA_GRAPHS, 3=NVRTC_JIT, 4=PTX_JIT, 5=TRITON,
- *              6=MLX, 7=ARM_HYBRID, 8=NNAPI, 9=HIP_GRAPHS, 10=LEVEL_ZERO, 11=VULKAN,
+ *              6=MLX, 7=ARM_HYBRID, 8=NNAPI, 9=HIP_GRAPHS (reserved, fails closed),
+ *              10=LEVEL_ZERO, 11=VULKAN,
  *              12=METAL, 13=TPU, 14=HEXAGON, 15=OPENVINO, 16=TVM (deprecated),
  *              17=EMULATED_REPLAY, 18=SHAPE_INFERENCE_ONLY, 19=PORTABLE_REPLAY, 20=ONEDNN
  */
@@ -750,6 +790,17 @@ SD_LIB_EXPORT const char* getPlanSlotOpName(sd::Pointer planHandle, int slotIdx)
  * Returns -1 if invalid.
  */
 SD_LIB_EXPORT int getPlanSlotFlags(sd::Pointer planHandle, int slotIdx);
+
+/**
+ * CUDA device the slot is placed on. -1 = the executing thread's device, -2 = invalid slot.
+ */
+SD_LIB_EXPORT int getPlanSlotTargetDevice(sd::Pointer planHandle, int slotIdx);
+
+/**
+ * CUDA device the segment binds before it runs (its first slot's placement).
+ * -1 = the executing thread's device, -2 = invalid segment.
+ */
+SD_LIB_EXPORT int getPlanSegmentTargetDevice(sd::Pointer planHandle, int segmentIdx);
 
 /**
  * Get input/output counts for a slot. Returns via out params.
@@ -1030,6 +1081,68 @@ SD_LIB_EXPORT sd::LongType getTritonCacheHitCount();
 SD_LIB_EXPORT void resetTritonCounters();
 
 /**
+ * Vulkan pipeline-cache compile counters (process-wide, every device).
+ * getVulkanPipelineCompileCount(): in-memory cache misses that built a new
+ * VkPipeline (any SPIR-V source). getVulkanSpirvCompileCount(): the subset
+ * that ran the MLIR -> SPIR-V lowering. A warmed-up steady-state eager or
+ * replay loop must leave both unchanged. resetVulkanPipelineCompileCount()
+ * zeroes both. A negative value means "not applicable": CPU/CUDA builds
+ * return -1 for both (no Vulkan pipeline cache; reset is a no-op), and a
+ * Vulkan build without the MLIR compiler returns -1 for the SPIR-V count
+ * while still counting pipelines created from precompiled bundle SPIR-V.
+ */
+SD_LIB_EXPORT sd::LongType getVulkanPipelineCompileCount();
+SD_LIB_EXPORT sd::LongType getVulkanSpirvCompileCount();
+SD_LIB_EXPORT void resetVulkanPipelineCompileCount();
+
+/**
+ * Bytes of compiled device modules currently resident on ND4J device
+ * `deviceId` — the quantity the backend-neutral module-residency budget
+ * (Environment triton().moduleResidencyBudgetBytes) and its LRU eviction
+ * apply to. CUDA: Triton CUmodule bytes on that device (as tracked by the
+ * Triton residency LRU). Vulkan: SPIR-V bytes behind every resident VkPipeline
+ * of that device's pipeline cache, retired-but-pinned ones included. -1 =
+ * not applicable (CPU, or a CUDA build without Triton).
+ */
+SD_LIB_EXPORT sd::LongType getModuleResidencyBytes(int deviceId);
+
+/**
+ * The pinned subset of getModuleResidencyBytes(deviceId): bytes of resident
+ * compiled modules on ND4J device `deviceId` that are held by a live capture
+ * or recording and therefore cannot be evicted. CUDA: shared Triton CUmodules
+ * with at least one capture-handle reference (CapturedModuleRegistry). Vulkan:
+ * resident VkPipelines (live or retired) with at least one pin. Once every
+ * plan and replay handle holding them is released this returns to its
+ * pre-plan value regardless of the residency budget. -1 = not applicable
+ * (CPU, or a CUDA build without Triton).
+ */
+SD_LIB_EXPORT sd::LongType getModuleResidencyPinnedBytes(int deviceId);
+
+/**
+ * Explicit module-residency LRU flush on ND4J device `deviceId`: runs the same
+ * budget sweep a module load/acquire runs (unpinned modules are evicted while
+ * the device exceeds the current budget; pinned ones never are), with no
+ * module excluded. Vulkan first retires every deferred pin release whose
+ * submission completed. Never waits on the device. Under a budget smaller than
+ * any module this leaves exactly the pinned set resident, which makes resident
+ * bytes/keys deterministic for tests. Returns getModuleResidencyBytes(deviceId)
+ * afterwards; -1 = not applicable (CPU, or a CUDA build without Triton).
+ */
+SD_LIB_EXPORT sd::LongType enforceModuleResidencyBudget(int deviceId);
+
+/**
+ * Read-only diagnostic: the content identity of every compiled module resident
+ * on ND4J device `deviceId` -- exactly the modules getModuleResidencyBytes()
+ * sums -- one line per module, sorted, each "<content-key> pinned=<0|1>".
+ * CUDA: the Triton disk-cache content hash of each loaded shared CUmodule.
+ * Vulkan: "<spirv-hash>/<push-constant-bytes>" of each resident VkPipeline.
+ * Empty when none is resident; nullptr = not applicable (CPU, or a CUDA build
+ * without Triton). The returned string is owned by the calling thread and
+ * valid until its next call.
+ */
+SD_LIB_EXPORT const char* getModuleResidencyKeys(int deviceId);
+
+/**
  * Invalidate all cached Triton compiled kernels (frees CUmodule GPU memory).
  */
 SD_LIB_EXPORT void invalidateTritonCache();
@@ -1117,6 +1230,21 @@ SD_LIB_EXPORT const char* dspDiagGetJsonReport();
 SD_LIB_EXPORT void dspDiagFlushJson();
 
 /**
+ * KernelSpec catalog cross-check (ADR-0116): every registered expression spec's
+ * name and aliases against the shared OpCategoryTable. Registers the builtin
+ * specs first. Returns the issue count, or -1 if registration or the check
+ * threw (kernelSpecCatalogReport carries the message).
+ */
+SD_LIB_EXPORT int kernelSpecCatalogIssueCount();
+
+/**
+ * The formatted KernelSpec catalog cross-check report, re-run on each call (see
+ * kernelSpecCatalogIssueCount). The pointer is thread-local and valid until the
+ * calling thread's next call.
+ */
+SD_LIB_EXPORT const char* kernelSpecCatalogReport();
+
+/**
  * Clear all diagnostic state (ring buffer, stats, snapshots).
  */
 SD_LIB_EXPORT void dspDiagClear();
@@ -1166,6 +1294,17 @@ SD_LIB_EXPORT bool getDspFreezeMergeSegments();
 SD_LIB_EXPORT bool getDspFreezeRecompile();
 
 // =============================================================================
+// autoregressive_decode MTP multi-row commit (EXPERIMENTAL, default OFF)
+// =============================================================================
+
+/**
+ * Process-wide sd::Environment setting (dsp().mtpMultiRowCommit()) consumed by every
+ * autoregressive_decode call. Initial value: SD_MTP_MULTI_ROW_COMMIT (on iff it starts with '1').
+ */
+SD_LIB_EXPORT void setMtpMultiRowCommit(bool enable);
+SD_LIB_EXPORT bool getMtpMultiRowCommit();
+
+// =============================================================================
 // Per-Segment Summary
 // =============================================================================
 
@@ -1184,9 +1323,17 @@ SD_LIB_EXPORT const char* getPlanSegmentsSummaryJson(sd::Pointer planHandle);
 SD_LIB_EXPORT int getPlanNumStagingBuffers(sd::Pointer planHandle);
 
 /**
- * Device address of the staging buffer for ext[extIdx], or 0.
+ * Device address of the staging buffer for ext[extIdx] in the table of the device whose
+ * segment staged last, or 0. Staging is owned per CUDA device; use
+ * getPlanStagingBufferAddressOnDevice for a specific device.
  */
 SD_LIB_EXPORT long long getPlanStagingBufferAddress(sd::Pointer planHandle, int extIdx);
+
+/**
+ * Device address of the staging buffer for ext[extIdx] on CUDA device deviceId, or 0 if
+ * that device holds none. deviceId &lt; 0 means the calling thread's current device.
+ */
+SD_LIB_EXPORT long long getPlanStagingBufferAddressOnDevice(sd::Pointer planHandle, int extIdx, int deviceId);
 
 /**
  * Device address the CUDA graph reads from for ext[extIdx].
@@ -1221,6 +1368,14 @@ SD_LIB_EXPORT int copyPlanStagingToBuffer(sd::Pointer planHandle, int extIdx, Op
 SD_LIB_EXPORT OpaqueNDArray getPlanSlotOutputArray(sd::Pointer planHandle, int slotIdx);
 
 /**
+ * Bytes of the arrays the plan itself allocated (slot intermediates, staging,
+ * migration and delivery copies). Workspaces and compiled artifacts are not
+ * included. Counts owners only, so it is safe between calls, when a slot may
+ * still reference a caller's input that the caller has freed.
+ */
+SD_LIB_EXPORT sd::LongType getPlanOwnedArrayBytes(sd::Pointer planHandle);
+
+/**
  * Get the total number of output slots.
  */
 SD_LIB_EXPORT int getTotalPlanOutputSlots(sd::Pointer planHandle);
@@ -1238,6 +1393,32 @@ SD_LIB_EXPORT int getPlanSlotGeneration(sd::Pointer planHandle, int slotIdx);
  * Replay mode: 0=NONE, 1=MONOLITHIC, 2=COMPOSITE.
  */
 SD_LIB_EXPORT int getPlanSegmentReplayMode(sd::Pointer planHandle, int segIdx);
+
+/**
+ * Number of GAP units in the segment's composite replay schedule (0 without one).
+ */
+SD_LIB_EXPORT int getPlanSegmentGapUnitCount(sd::Pointer planHandle, int segIdx);
+
+/**
+ * Number of TRITON_ISLAND units in the segment's composite replay schedule (0 without one).
+ */
+SD_LIB_EXPORT int getPlanSegmentIslandUnitCount(sd::Pointer planHandle, int segIdx);
+
+/**
+ * Number of slots covered by the GAP units of the segment's composite replay schedule.
+ */
+SD_LIB_EXPORT int getPlanSegmentGapSlotCount(sd::Pointer planHandle, int segIdx);
+
+/**
+ * Whether an island's replay handle (its merged group's handle, for a merged island) is ready:
+ * 1=ready, 0=not ready or missing, -1=invalid segment or island index.
+ */
+SD_LIB_EXPORT int getPlanSegmentIslandHandleReady(sd::Pointer planHandle, int segIdx, int islandIdx);
+
+/**
+ * Whether the segment's monolithic replay handle is ready: 1=ready, 0=not ready, -1=invalid.
+ */
+SD_LIB_EXPORT int getPlanSegmentMonolithicHandleReady(sd::Pointer planHandle, int segIdx);
 
 /**
  * Current arg generation counter for a segment.
@@ -1331,7 +1512,10 @@ SD_LIB_EXPORT void ncclCommDestroy(sd::Pointer commHandle);
  * @param sendBuf      Send buffer (OpaqueDataBuffer*)
  * @param recvBuf      Receive buffer (OpaqueDataBuffer*), can be same as sendBuf for in-place
  * @param numElements  Number of elements
- * @param dataType     Data type (sd::DataType ordinal)
+ * @param dataType     NCCL datatype code, NOT an sd::DataType ordinal (the codes
+ *                     NcclCommunicator writes): 1 HALF, 2 INT8, 3 INT32,
+ *                     5 FLOAT, 6 UINT8, 7 DOUBLE, 9 INT64, 16 BFLOAT16. The
+ *                     same codes apply to every ncclDo* entry point.
  * @param reduceOp     Reduction operation (0=SUM, 1=PROD, 2=MAX, 3=MIN, 4=AVG)
  * @param stream       CUDA stream pointer (nullptr for default stream)
  * @return 0 on success, non-zero on failure

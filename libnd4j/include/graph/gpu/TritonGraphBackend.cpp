@@ -37,6 +37,7 @@
 #include <graph/DspAnalysisUtils.h>
 #include <graph/gpu/TritonMatmulContract.h>
 #include <graph/gpu/TritonIRBuilder.h>
+#include <graph/gpu/TritonIRBuilder_internal.h>
 #include <graph/DspDiagnostics.h>
 #include <graph/DspHashUtils.h>
 #include <helpers/logger.h>
@@ -302,6 +303,19 @@ size_t TritonGraphBackend::computeSegInternalDtypeHash(NativeSlot* slots,
   if (sawInt8) {
     DSP_DIAG(JIT, "computeSegInternalDtypeHash: seg[%d-%d] INT8 cross-input -> dtypeHash=%zu",
              startSlot, endSlot, static_cast<size_t>(hash));
+  }
+
+  // Seven-input ONNX MHA carries cache_position and mutates the past-KV inputs.
+  // Distinguish this native-gap contract from older cached segments that compiled
+  // the same shapes as pure attention and silently dropped the side effect. Mixed
+  // here rather than at the compile site so compile, execute and capture-lease
+  // lookups all reconstruct the same SegmentCacheKey.
+  for (int s = startSlot; s <= endSlot; s++) {
+    if (slots[s].wiring.numInputs > 6
+        && ir_builder_internal::tritonOpKey(slots[s]) == "onnx_multi_head_attention") {
+      hash ^= 0x4f4e4e584b565031ULL;
+      break;
+    }
   }
   return static_cast<size_t>(hash);
 }

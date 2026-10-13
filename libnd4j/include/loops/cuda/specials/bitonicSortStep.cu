@@ -36,7 +36,6 @@
 
   auto x           = static_cast<X*>(vx);
   auto y           = static_cast<Y*>(vy);
-  const unsigned int i = threadIdx.x + blockDim.x * blockIdx.x;
 
   __shared__ sd::LongType xRank;
   __shared__ const sd::LongType* xShapePtr;
@@ -61,10 +60,12 @@
   }
   __syncthreads();
 
-  if (i >= static_cast<unsigned int>(length)) return;
-
+  // Grid-stride: a launch narrower than `length` (the host caps the grid)
+  // still visits every element of the step.
+  for (unsigned int i = threadIdx.x + blockDim.x * blockIdx.x;
+       i < static_cast<unsigned int>(length); i += blockDim.x * gridDim.x) {
   const unsigned int ixj = i ^ j;
-  if (ixj <= i) return;
+  if (ixj <= i) continue;
 
   sd::LongType iCoords[SD_MAX_RANK];
   sd::LongType ixjCoords[SD_MAX_RANK];
@@ -127,6 +128,7 @@
       y[ixjOffsetY] = yi;
     }
   }
+  }
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -140,7 +142,6 @@ SD_KERNEL SD_INLINE void bitonicSortStepKernel(
     bool descending) {
 
   auto x           = static_cast<T*>(vx);
-  const unsigned int i = threadIdx.x + blockDim.x * blockIdx.x;
 
   __shared__ sd::LongType xRank;
   __shared__ const sd::LongType* xShapePtr;
@@ -156,10 +157,12 @@ SD_KERNEL SD_INLINE void bitonicSortStepKernel(
   }
   __syncthreads();
 
-  if (i >= static_cast<unsigned int>(length)) return;
-
+  // Grid-stride: a launch narrower than `length` (the host caps the grid)
+  // still visits every element of the step.
+  for (unsigned int i = threadIdx.x + blockDim.x * blockIdx.x;
+       i < static_cast<unsigned int>(length); i += blockDim.x * gridDim.x) {
   const unsigned int ixj = i ^ j;
-  if (ixj <= i) return;
+  if (ixj <= i) continue;
 
   sd::LongType iCoords[SD_MAX_RANK];
   sd::LongType ixjCoords[SD_MAX_RANK];
@@ -190,6 +193,7 @@ SD_KERNEL SD_INLINE void bitonicSortStepKernel(
       x[ixjOffset]  = xi;
     }
   }
+  }
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -213,7 +217,8 @@ SD_HOST void bitonicSortStepGeneric(
           length,
           descending);
 
-  sd::DebugHelper::checkErrorCode(stream, "bitonicSortStepGeneric failed");
+  // Per-step launch-error check only (no stream sync); the sort entry point checks once.
+  sd::DebugHelper::checkGlobalErrorCode("bitonicSortStepGeneric failed");
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -241,7 +246,8 @@ SD_HOST void bitonicSortStepGenericKey(
           length,
           descending);
 
-  sd::DebugHelper::checkErrorCode(stream, "bitonicSortStepGenericKey failed");
+  // Per-step launch-error check only (no stream sync); the sort entry point checks once.
+  sd::DebugHelper::checkGlobalErrorCode("bitonicSortStepGenericKey failed");
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -259,7 +265,6 @@ SD_KERNEL SD_INLINE void bitonicSortStepKernelValue(
 
   auto x           = static_cast<X*>(vx);
   auto y           = static_cast<Y*>(vy);
-  const unsigned int i = threadIdx.x + blockDim.x * blockIdx.x;
 
   __shared__ sd::LongType xRank;
   __shared__ const sd::LongType* xShapePtr;
@@ -284,10 +289,12 @@ SD_KERNEL SD_INLINE void bitonicSortStepKernelValue(
   }
   __syncthreads();
 
-  if (i >= static_cast<unsigned int>(length)) return;
-
+  // Grid-stride: a launch narrower than `length` (the host caps the grid)
+  // still visits every element of the step.
+  for (unsigned int i = threadIdx.x + blockDim.x * blockIdx.x;
+       i < static_cast<unsigned int>(length); i += blockDim.x * gridDim.x) {
   const unsigned int ixj = i ^ j;
-  if (ixj <= i) return;
+  if (ixj <= i) continue;
 
   sd::LongType iCoordsY[SD_MAX_RANK];
   sd::LongType ixjCoordsY[SD_MAX_RANK];
@@ -350,6 +357,7 @@ SD_KERNEL SD_INLINE void bitonicSortStepKernelValue(
       x[ixjOffsetX] = xi;
     }
   }
+  }
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -377,7 +385,8 @@ SD_HOST void bitonicSortStepGenericValue(
           length,
           descending);
 
-  sd::DebugHelper::checkErrorCode(stream, "bitonicSortStepGenericValue failed");
+  // Per-step launch-error check only (no stream sync); the sort entry point checks once.
+  sd::DebugHelper::checkGlobalErrorCode("bitonicSortStepGenericValue failed");
 }
 
 #ifdef SD_SPLIT_TYPE_INDEX

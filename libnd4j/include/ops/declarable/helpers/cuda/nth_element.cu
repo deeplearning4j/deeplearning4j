@@ -20,10 +20,12 @@
 //  @author sgazeos@gmail.com
 //
 #include <helpers/ConstantTadHelper.h>
+#include <helpers/MmulHelper.h>
 #include <helpers/PointersManager.h>
 #include <helpers/ShapeUtils.h>
 
 #include <legacy/NativeOps.h>
+#include <memory/cuda/CudaMemoryPool.h>
 #include <ops/declarable/helpers/nth_element.h>
 
 #include "array/NDArrayFactory.h"
@@ -81,42 +83,47 @@ static SD_KERNEL SD_INLINE void fillUpElementKernel(void* outputBuffer, const Lo
 template <typename T>
 void nthElementFunctor_(LaunchContext* context, NDArray* input, LongType n, NDArray* output, bool reverse) {
   NDArray::prepareSpecialUse({output}, {input});
-  NDArray sortedVals(*input);
+  // Sort a private copy: the copy constructor would make a view, and sorting it reordered the caller's input.
+  NDArray *sortedVals = input->dup();
   Pointer params[2];
   params[0] = context;
   params[1] = context->getCudaStream();
   auto stream = context->getCudaStream();
   // Nth element in sorted sequence : basic algorithm sort and retrieve nth element in sorted
   if (input->isVector()) {
-    sort(params, &sortedVals, reverse);
+    sort(params, sortedVals, reverse);
 
-    cudaMemcpyAsync(reinterpret_cast<T*>(output->specialBuffer()), reinterpret_cast<T*>(sortedVals.specialBuffer()) + n,
-               sizeof(T), cudaMemcpyDeviceToDevice, *stream);
+    const cudaError_t copyStatus = sd::memory::CudaMemoryPool::memcpyAsync(
+        reinterpret_cast<T*>(output->specialBuffer()), reinterpret_cast<T*>(sortedVals->specialBuffer()) + n,
+        sizeof(T), cudaMemcpyDeviceToDevice, *stream);
+    if (copyStatus != cudaSuccess)
+      THROW_EXCEPTION(("nth_element: device copy of the selected element failed: " +
+                       std::string(cudaGetErrorString(copyStatus))).c_str());
   } else {  // rank greater than 1
     std::vector<LongType> lastDims(
         {input->rankOf() - 1});
-    NDArray *dimData = NDArrayFactory::create_<LongType>('c',{2},lastDims, context);
-    auto packX = ConstantTadHelper::getInstance().tadForDimensions(sortedVals.shapeInfo(), &lastDims);
+    auto packX = ConstantTadHelper::getInstance().tadForDimensions(sortedVals->shapeInfo(), &lastDims);
 
     auto pTadShape = packX->specialShapeInfo();
     auto pTadShapeH = packX->primaryShapeInfo();
     auto pTadOffsets = packX->specialOffsets();
-    sortTad(params, &sortedVals,
+    sortTad(params, sortedVals,
             reinterpret_cast<sd::LongType *>(lastDims.data()),
            lastDims.size(),
             const_cast<sd::LongType *>(pTadShape),
             const_cast<sd::LongType *>(pTadOffsets),
             reverse);
-    sortedVals.tickWriteDevice();
-    sortedVals.syncToHost();
+    sortedVals->tickWriteDevice();
     dim3 launchDims = getLaunchDims("nth_element_fill");
     fillUpElementKernel<T><<<launchDims.y, launchDims.x, launchDims.z, *stream>>>(output->specialBuffer(), output->specialShapeInfo(),
-                                                      sortedVals.specialBuffer(), sortedVals.specialShapeInfo(),
+                                                      sortedVals->specialBuffer(), sortedVals->specialShapeInfo(),
                                                       pTadShape, pTadOffsets, n);
     sd::DebugHelper::checkErrorCode(stream, "fillUpElementKernel failed");
 
   }
   NDArray::registerSpecialUse({output}, {input});
+  // the copy is still read by work queued on this context's stream; free it there
+  MmulHelper::deleteTemporary(sortedVals);
 }
 BUILD_SINGLE_TEMPLATE(void nthElementFunctor_, (LaunchContext* context, NDArray* input, LongType n, NDArray* output, bool reverse), SD_COMMON_TYPES);
 

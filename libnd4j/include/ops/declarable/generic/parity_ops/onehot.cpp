@@ -103,7 +103,12 @@ DECLARE_TYPES(onehot) {
       ->setAllowedInputTypes(ANY)
       ->setAllowedOutputTypes({ALL_FLOATS, ALL_INTS})
       ->setNumberOfStructuralIArgs(2);
-  getOpDescriptor()->addTraits(OP_TRAIT_CONSTANT_GENERATION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE | OP_TRAIT_DATA_DEPENDENT);
+  // OP_TRAIT_ONEHOT (bit >= 32, applied here rather than via the uint32_t
+  // OpTraitTable to avoid truncation) distinguishes this op so the DSP
+  // compiler can resolve OP_TRAIT_VALUE_DEPENDENT_SHAPE away per-instance when
+  // depth is frozen as iArgs[1] instead of wired as INPUT_VARIABLE(1) — see
+  // NativePlanCompiler's argumentShapedOneHot.
+  getOpDescriptor()->addTraits(OP_TRAIT_CONSTANT_GENERATION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE | OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_ONEHOT);
 }
 }  // namespace ops
 }  // namespace sd

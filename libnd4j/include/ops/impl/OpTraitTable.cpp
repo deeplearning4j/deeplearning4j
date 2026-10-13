@@ -160,7 +160,6 @@ static const std::unordered_map<std::string, uint32_t>& getTraitTable() {
 
         // ── Logical unary ──────────────────────────────────────────────────
         {"boolean_not",    UNARY_EW | OP_TRAIT_LOGICAL},
-        {"logical_not",    UNARY_EW | OP_TRAIT_LOGICAL},
 
         // ── Identity / copy ────────────────────────────────────────────────
         {"identity",       IDENT},
@@ -187,22 +186,18 @@ static const std::unordered_map<std::string, uint32_t>& getTraitTable() {
         {"reversesubtract", BINARY_EW},
         {"squaredsubtract", BINARY_EW},
         {"add_scalar",     BINARY_EW},
-        {"subtract_scalar", BINARY_EW},
         {"sub_scalar",     BINARY_EW},
-        {"multiply_scalar", BINARY_EW},
         {"mul_scalar",     BINARY_EW},
-        {"divide_scalar",  BINARY_EW},
         {"div_scalar",     BINARY_EW},
         {"rsub_scalar",    BINARY_EW},
         {"rdiv_scalar",    BINARY_EW},
-        {"pow",            BINARY_EW},
+        {"Pow",            BINARY_EW},  // two-input declarable op
+        {"pow",            UNARY_EW},   // legacy scalar exponent (SCALAR #31)
         {"min_pairwise",   BINARY_EW},
         {"max_pairwise",   BINARY_EW},
-        {"atan2",          BINARY_EW},
         {"maximum",        BINARY_EW},
         {"minimum",        BINARY_EW},
         {"mod",            BINARY_EW},
-        {"multiply_no_nan", BINARY_EW},
         {"swish_mul",      BINARY_EW},
 
         // ── Binary comparison ──────────────────────────────────────────────
@@ -218,8 +213,6 @@ static const std::unordered_map<std::string, uint32_t>& getTraitTable() {
         {"boolean_and",    BINARY_LOG},
         {"boolean_or",     BINARY_LOG},
         {"boolean_xor",    BINARY_LOG},
-        {"logical_and",    BINARY_LOG},
-        {"logical_or",     BINARY_LOG},
 
         // ── Ternary elementwise ────────────────────────────────────────────
         {"where",          TERNARY_EW | OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_DYNAMIC_OUTPUT_SIZE},
@@ -244,7 +237,6 @@ static const std::unordered_map<std::string, uint32_t>& getTraitTable() {
         {"multi_lora_matmul",      MATMUL},
         {"xw_plus_b",              MATMUL},
         {"fused_gemm_swiglu",      MATMUL},
-        {"fused_two_layer_mlp",    MATMUL},
 
         // ── Reduction ops ──────────────────────────────────────────────────
         // NOTE: Many are DeclarableReductionOp subclasses → auto-derived.
@@ -274,7 +266,6 @@ static const std::unordered_map<std::string, uint32_t>& getTraitTable() {
         {"log_softmax",    NORM},
         {"layer_norm",     NORM},
         {"fused_layer_norm", NORM},
-        {"batch_norm",     NORM},
         {"batchnorm",      NORM},
         {"rms_norm",       NORM},
         {"rms_norm_linear", NORM | MATMUL},
@@ -338,7 +329,7 @@ static const std::unordered_map<std::string, uint32_t>& getTraitTable() {
         {"unique",                      DATADEP | OP_TRAIT_DYNAMIC_OUTPUT_SIZE},
         {"non_max_suppression",         DATADEP | OP_TRAIT_DYNAMIC_OUTPUT_SIZE},
         {"non_max_suppression_v3",      DATADEP | OP_TRAIT_DYNAMIC_OUTPUT_SIZE},
-        {"non_max_suppression_overlaps", DATADEP | OP_TRAIT_DYNAMIC_OUTPUT_SIZE},  // shape fn runs full NMS to determine output length
+        {"non_max_suppression_overlaps", DATADEP | OP_TRAIT_DYNAMIC_OUTPUT_SIZE},  // capacity shape; the op narrows to the selected count
         // Space/batch transforms: shape fn reads block shape, crop, and pad tensor values
         {"batch_to_space",    DATA_MOVE | DATADEP},
         {"space_to_batch",    DATA_MOVE | DATADEP},
@@ -350,7 +341,15 @@ static const std::unordered_map<std::string, uint32_t>& getTraitTable() {
         {"evaluate_reduction_shape", SHAPE_ONLY | CONST_GEN | DATADEP},  // reads axes from INPUT_VARIABLE(1)->asVectorT()
         // Ops whose output shape depends on k/depth/class-count tensor values
         {"top_k",       OP_TRAIT_FULLY_WRITING | DATADEP},  // shape fn reads k from INPUT_VARIABLE(1)
-        {"onehot",      CONST_GEN_VALDEP | DATADEP},        // shape fn reads depth from INPUT_VARIABLE(1)
+        // onehot's depth is either a frozen iArg (block.numI() > 1) or, only when no
+        // depth iArg is present, INPUT_VARIABLE(1) (block.width() > 1) — never both.
+        // OP_TRAIT_ONEHOT (bit 33) distinguishes the argument-driven form so
+        // NativePlanCompiler can resolve VALDEP away per-instance (see
+        // argumentShapedOneHot); it is set directly in onehot.cpp's DECLARE_TYPES,
+        // NOT here, because this table's value type is uint32_t and would silently
+        // truncate any trait bit >= 32 to 0 (the same reason OP_TRAIT_STATEFUL is
+        // always applied per-op rather than through this table).
+        {"onehot",      CONST_GEN_VALDEP | DATADEP},  // shape fn reads depth from iArgs[1] or INPUT_VARIABLE(1)
         {"bincount",    REDUCE | DATADEP | VALDEP},           // shape fn calls argMax() + reads min/max element values from INPUT_VARIABLE(1/2)
         // Unsorted segment ops: shape fn reads numOfClasses from INPUT_VARIABLE(2)
         {"unsorted_segment_max",    REDUCE | DATADEP},
@@ -405,7 +404,7 @@ static const std::unordered_map<std::string, uint32_t>& getTraitTable() {
         {"relative_position_bias",              ATTN},
 
         // ── KV cache management ────────────────────────────────────────────
-        {"kv_cache_update",     DATA_MOVE_VALDEP},
+        {"kv_cache_update",     DATA_MOVE},  // shape fn returns the cache shapes — not value-dependent
         {"kv_cache_quantize",   CONST_GEN_VALDEP},
         {"kv_cache_dequantize", UNARY_EW},
         {"paged_kv_append",     DATA_MOVE},  // output is a VIEW of input 0 — not value-dependent
@@ -517,6 +516,7 @@ static const std::unordered_map<std::string, uint32_t>& getTraitTable() {
         {"weighted_cross_entropy_with_logits",                      REDUCE},
 
         // ── Activation backward ops ────────────────────────────────────────
+        {"alpha_dropout",       UNARY_ACT},
         {"alpha_dropout_bp",    UNARY_ACT | BP},
         {"crelu",               UNARY_ACT},
         {"crelu_bp",            UNARY_ACT | BP},
@@ -584,7 +584,7 @@ static const std::unordered_map<std::string, uint32_t>& getTraitTable() {
         {"minimum_bp",          BINARY_EW | BP},
         {"mod_bp",              BINARY_EW | BP},
         {"multiply_bp",         BINARY_EW | BP},
-        {"pow_bp",              BINARY_EW | BP},
+        {"Pow_bp",              BINARY_EW | BP},
         {"realdiv_bp",          BINARY_EW | BP},
         {"reversedivide_bp",    BINARY_EW | BP},
         {"reversemod_bp",       BINARY_EW | BP},
@@ -881,9 +881,16 @@ static const std::unordered_map<std::string, uint32_t>& getTraitTable() {
         {"tile_to_shape_bp",    DATA_MOVE_VALDEP | BP},
         {"slice_bp",            SLICE | BP},
         {"linear_copy",         DATA_MOVE},
-        {"fill_as",             CONST_GEN_VALDEP},
-        {"fill_like",           CONST_GEN_VALDEP},
-        {"filllike",            CONST_GEN_VALDEP},
+        // fill_as/fill_like: CONFIGURABLE_OP_IMPL's default calculateOutputShape
+        // always copies input[0]'s shapeInfo verbatim (opLimit==getNumberOfOutputs()==1,
+        // so inputShapeIdx is pinned to 0 regardless of block.width()). The TArg/IArg/
+        // second-input donor only supplies the fill VALUE, never the shape — so these
+        // must NOT carry VALDEP. (Previously only removed from the per-op DECLARE_TYPES
+        // in fill_as.cpp, which initOpTraits() silently re-ORs from here — this table is
+        // the single source of truth and must agree.)
+        {"fill_as",             CONST_GEN},
+        {"fill_like",           CONST_GEN},
+        {"filllike",            CONST_GEN},
         {"reshape_as",          VIEW | DATADEP},
         {"reshapeas",           VIEW | DATADEP},
         {"create_view",         VIEW | DATADEP},
@@ -983,6 +990,7 @@ static const std::unordered_map<std::string, uint32_t>& getTraitTable() {
         {"vlm_vision_encode",         OP_TRAIT_FULLY_WRITING},
         {"vlm_vision_projection",     OP_TRAIT_FULLY_WRITING},
         {"kv_scatter",                SCATTER_PARTIAL},
+        {"kv_scatter_dynamic",        SCATTER_PARTIAL},
         {"sampling_penalties",        BINARY_EW},
         {"top_k_renorm",              OP_TRAIT_FULLY_WRITING | DATADEP},
         {"top_p_renorm",              OP_TRAIT_FULLY_WRITING | DATADEP},
@@ -1105,8 +1113,8 @@ static const std::unordered_map<std::string, uint32_t>& getTraitTable() {
         {"argamin",             REDUCE | DATADEP},
 
         // ── Aliases (registered with different casing/spacing) ─────────────
-        // These are needed because normalizeOpName lowercases but doesn't
-        // insert underscores, so e.g. "DiagPart" → "diagpart" ≠ "diag_part".
+        // Legacy spellings retained as explicit table rows; declared mixed-case
+        // synonyms resolve through traitKey, never through case folding.
         {"conditional",         DATADEP},                           // alias: Conditional
         {"diagpart",            DATA_MOVE},                         // alias: DiagPart
         {"invertpermutation",   DATA_MOVE | DATADEP},               // alias: InvertPermutation
@@ -1150,11 +1158,51 @@ static const std::unordered_map<std::string, int>& getStructuralIArgTable() {
     return TABLE;
 }
 
-static std::string normalizeOpName(const std::string& opName) {
-    std::string normalized = opName;
-    std::transform(normalized.begin(), normalized.end(), normalized.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return normalized;
+// Only declared synonyms and mixed-case registered ops may share a trait key.
+// Case folding conflates distinct contracts (notably unary pow / binary Pow,
+// and scalar Equals / elementwise equals). Unknown casing remains unknown.
+static std::string traitKey(const std::string& opName) {
+    struct Alias { const char* name; const char* key; };
+    static constexpr Alias aliases[] = {
+        {"Equals", "eq_scalar"}, {"NotEquals", "neq_scalar"},
+        {"GreaterOrEquals", "gte_scalar"}, {"LessOrEquals", "lte_scalar"},
+        {"Div", "divide"}, {"Mul", "multiply"}, {"Sub", "subtract"},
+        {"RDiv", "reversedivide"}, {"RSub", "reversesubtract"}, {"RealDiv", "realdiv"},
+        {"BitCast", "bitcast"}, {"Cast", "cast"},
+        {"BroadcastGradientArgs", "broadcastgradientargs"},
+        {"BetaInc", "betainc"}, {"MatrixDiag", "diag"}, {"DiagPart", "diag_part"},
+        {"MatrixSolveLs", "lstsq"}, {"MatrixSetDiag", "matrix_set_diag"},
+        {"PolyGamma", "polygamma"}, {"Zeta", "zeta"},
+        {"TensorArrayIdentityV3", "clone_list"}, {"TensorArrayV3", "create_list"},
+        {"TensorArrayCreateV3", "create_list"}, {"TensorArrayGatherV3", "gather_list"},
+        {"TensorArrayReadV3", "read_list"}, {"TensorArrayScatterV3", "scatter_list"},
+        {"TensorArraySizeV3", "size_list"}, {"TensorArraySplitV3", "split_list"},
+        {"TensorArrayConcatV3", "stack_list"}, {"TensorArrayWriteV3", "write_list"},
+        {"LinearGrad", "identity_bp"}, {"ReluGrad", "relu_bp"},
+        {"SoftplusGrad", "softplus_bp"}, {"SoftsignGrad", "softsign_bp"},
+        {"TanhGrad", "tanh_bp"}, {"IsMax", "ismax"},
+        {"AvgPool2D", "avgpool2d"}, {"AvgPool", "avgpool2d"},
+        {"MaxPool2D", "maxpool2d"}, {"MaxPool", "maxpool2d"},
+        {"MaxPool2D_bp", "maxpool2d_bp"}, {"MaxPool_bp", "maxpool2d_bp"},
+        {"PnormPool2D", "pnormpool2d"}, {"PnormPool", "pnormpool2d"},
+        {"ApplyGradientDescent", "apply_sgd"}, {"BiasAddGrad", "biasadd_bp"},
+        {"Enter", "expose"}, {"StopGradient", "stop_gradient"},
+        {"TestOp2i2o", "testop2i2o"}, {"ClipByValue", "clipbyvalue"},
+        {"ParallelConcat", "concat"}, {"InvertPermutation", "invert_permutation"},
+        {"MergeMax", "mergemax"}, {"MergeMaxIndex", "mergemaxindex"},
+        {"Pack", "stack"}, {"ScatterAdd", "scatter_add"}, {"ScatterSub", "scatter_sub"},
+        {"ScatterMul", "scatter_mul"}, {"ScatterDiv", "scatter_div"},
+        {"ScatterMax", "scatter_max"}, {"ScatterMin", "scatter_min"},
+        {"ScatterUpdate", "scatter_upd"},
+        {"Where", "where"}, {"Switch", "switch"}, {"While", "while"},
+        {"OpScope", "opscope"}, {"Conditional", "conditional"}, {"Return", "return"},
+        {"Log1p", "log1p"}, {"Assert", "assert"}, {"Floor", "floor"},
+        {"Reciprocal", "reciprocal"}
+    };
+    for (const auto& alias : aliases) {
+        if (opName == alias.name) return alias.key;
+    }
+    return opName;
 }
 
 // ─── Init function ─────────────────────────────────────────────────────────
@@ -1166,12 +1214,10 @@ void initOpTraits() {
         auto& table = getTraitTable();
         auto& registrator = OpRegistrator::getInstance();
 
-        // Iterate all registered op names and apply traits by normalized (lowercase) name lookup.
-        // This is necessary because ops can be registered with mixed case (e.g., "Where" capital W)
-        // while the trait table uses lowercase keys (e.g., "where").  A direct lookup by the
-        // table key would miss ops whose registered name has a different case.
+        // Match registered names exactly, resolving only explicitly declared
+        // synonyms. Never merge distinct op contracts by case folding.
         for (const auto& opName : registrator.getAllRegisteredOpNames()) {
-            std::string normalized = normalizeOpName(opName);
+            std::string normalized = traitKey(opName);
             auto it = table.find(normalized);
             if (it != table.end()) {
                 auto* op = registrator.getOperation(opName.c_str());
@@ -1186,13 +1232,13 @@ void initOpTraits() {
 
 uint32_t getOpTraitsByName(const std::string& opName) {
     auto& table = getTraitTable();
-    auto it = table.find(normalizeOpName(opName));
+    auto it = table.find(traitKey(opName));
     return (it != table.end()) ? it->second : 0;
 }
 
 int getStructuralIArgCount(const std::string& opName) {
     auto& table = getStructuralIArgTable();
-    auto it = table.find(normalizeOpName(opName));
+    auto it = table.find(traitKey(opName));
     return (it != table.end()) ? it->second : -1;
 }
 

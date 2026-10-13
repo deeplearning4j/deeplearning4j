@@ -32,6 +32,7 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.api.ops.impl.reduce.bp.CumProdBp;
+import org.nd4j.shade.guava.primitives.Longs;
 import org.tensorflow.framework.AttrValue;
 import org.tensorflow.framework.GraphDef;
 import org.tensorflow.framework.NodeDef;
@@ -59,6 +60,16 @@ public class CumProd extends DynamicCustomOp {
 
         tArguments.clear();
         iArguments.clear();
+        addArgs();
+    }
+
+    /**
+     * Axis given as a second input (the form imported graphs use) rather than as integer arguments.
+     */
+    public CumProd(SameDiff sameDiff, SDVariable x, SDVariable axis, boolean exclusive, boolean reverse) {
+        super(null, sameDiff, new SDVariable[]{x, axis});
+        this.exclusive = exclusive;
+        this.reverse = reverse;
         addArgs();
     }
 
@@ -145,7 +156,21 @@ public class CumProd extends DynamicCustomOp {
     }
 
     @Override
+    public void configureFromArguments() {
+        // Same layout as addArgs(): exclusive, reverse, then the axes.
+        if(iArguments.size() >= 2) {
+            this.exclusive = iArguments.get(0) > 0;
+            this.reverse = iArguments.get(1) > 0;
+            this.jaxis = Longs.toArray(iArguments.subList(2, iArguments.size()));
+        }
+    }
+
+    @Override
     public List<SDVariable> doDiff(List<SDVariable> grad) {
+        if (args().length > 1) {
+            // Axis given as the second input: cumprod_bp takes (input, axis, gradient).
+            return new CumProdBp(sameDiff, arg(0), arg(1), grad.get(0), false, exclusive, reverse).outputs();
+        }
         return new CumProdBp(sameDiff, arg(0), grad.get(0), exclusive, reverse, jaxis).outputs();
     }
 

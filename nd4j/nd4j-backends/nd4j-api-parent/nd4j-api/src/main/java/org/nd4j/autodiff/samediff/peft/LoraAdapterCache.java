@@ -246,8 +246,8 @@ public class LoraAdapterCache implements AutoCloseable {
             hotSwapTimeNs += System.nanoTime() - startNs;
             hotSwapCount++;
             activeAdapterName = adapterName;
-            log.debug("Hot-swapped adapter '{}' (GPU): {:.2f}ms",
-                    adapterName, (System.nanoTime() - startNs) / 1_000_000.0);
+            log.debug("Hot-swapped adapter '{}' (GPU): {}ms",
+                    adapterName, String.format("%.2f", (System.nanoTime() - startNs) / 1_000_000.0));
             return;
         }
 
@@ -266,8 +266,8 @@ public class LoraAdapterCache implements AutoCloseable {
             warmSwapTimeNs += System.nanoTime() - startNs;
             warmSwapCount++;
             activeAdapterName = adapterName;
-            log.debug("Warm-swapped adapter '{}' (Host->GPU): {:.2f}ms",
-                    adapterName, (System.nanoTime() - startNs) / 1_000_000.0);
+            log.debug("Warm-swapped adapter '{}' (Host->GPU): {}ms",
+                    adapterName, String.format("%.2f", (System.nanoTime() - startNs) / 1_000_000.0));
             return;
         }
 

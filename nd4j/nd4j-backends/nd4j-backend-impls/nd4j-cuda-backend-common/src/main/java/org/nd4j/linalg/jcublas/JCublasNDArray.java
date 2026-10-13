@@ -554,10 +554,36 @@ public class JCublasNDArray extends BaseNDArray {
         boolean p2pAvailable = NativeOpsHolder.getInstance().getDeviceNativeOps().isP2PAvailable()
                 && CudaEnvironment.getInstance().getConfiguration().isCrossDeviceAccessAllowed();
 
-        if (srcPoint.isActualOnDeviceSide() && (!crossDevice || p2pAvailable)) {
+        // A destination with no device pointer is a HOST_ONLY (or not-yet-device-allocated)
+        // workspace buffer: MirroringPolicy.HOST_ONLY intentionally withholds the device
+        // allocation (see CudaWorkspace#alloc, which returns null for MemoryKind.DEVICE under
+        // HOST_ONLY). Routing a D2D/H2D memcpyAsync at a null device pointer fails immediately
+        // with cudaErrorInvalidValue, and unconditionally ticking the device side afterwards
+        // would mark the (nonexistent) special buffer as authoritative - permanently defeating
+        // DataBuffer::syncToSpecial()'s lazy self-heal (isSpecialActual() would short-circuit),
+        // so the next op operand dereferences a null device pointer and crashes with an
+        // illegal memory access. Copy host-to-host instead and let the normal lazy device sync
+        // (NDArray::specialBuffer() -> allocateSpecial()/syncToSpecial()) materialize the real
+        // device copy on first actual use.
+        boolean dstHasDevicePointer = dstPoint.getDevicePointer() != null;
+
+        int result;
+        if (!dstHasDevicePointer) {
+            route = 4;
+            if (!srcPoint.isActualOnHostSide()) {
+                AtomicAllocator.getInstance().synchronizeHostData(this);
+            }
+            result = NativeOpsHolder.getInstance().getDeviceNativeOps().memcpyAsync(dstPoint.getHostPointer(), srcPoint.getHostPointer(), this.data.length() * this.data.getElementSize(), CudaConstants.cudaMemcpyHostToHost, blocking ? context.getOldStream() : context.getSpecialStream());
+            if (result == 0)
+                throw new ND4JIllegalStateException("unsafeDuplication: host-to-host memcpyAsync failed for a HOST_ONLY destination");
+            dstPoint.tickHostWrite();
+            direction = MemcpyDirection.HOST_TO_HOST;
+        } else if (srcPoint.isActualOnDeviceSide() && (!crossDevice || p2pAvailable)) {
             // Same device or P2P available - direct D2D copy is safe
             route = 1;
-            NativeOpsHolder.getInstance().getDeviceNativeOps().memcpyAsync(dstPoint.getDevicePointer(), srcPoint.getDevicePointer(), this.data.length() * this.data.getElementSize(), CudaConstants.cudaMemcpyDeviceToDevice, blocking ? context.getOldStream() : context.getSpecialStream());
+            result = NativeOpsHolder.getInstance().getDeviceNativeOps().memcpyAsync(dstPoint.getDevicePointer(), srcPoint.getDevicePointer(), this.data.length() * this.data.getElementSize(), CudaConstants.cudaMemcpyDeviceToDevice, blocking ? context.getOldStream() : context.getSpecialStream());
+            if (result == 0)
+                throw new ND4JIllegalStateException("unsafeDuplication: device-to-device memcpyAsync failed");
             dstPoint.tickDeviceWrite();
             direction = MemcpyDirection.DEVICE_TO_DEVICE;
         } else if (crossDevice && !p2pAvailable && srcPoint.isActualOnDeviceSide()) {
@@ -566,12 +592,16 @@ public class JCublasNDArray extends BaseNDArray {
             if (!srcPoint.isActualOnHostSide()) {
                 AtomicAllocator.getInstance().synchronizeHostData(this);
             }
-            NativeOpsHolder.getInstance().getDeviceNativeOps().memcpyAsync(dstPoint.getDevicePointer(), srcPoint.getHostPointer(), this.data.length() * this.data.getElementSize(), CudaConstants.cudaMemcpyHostToDevice, blocking ? context.getOldStream() : context.getSpecialStream());
+            result = NativeOpsHolder.getInstance().getDeviceNativeOps().memcpyAsync(dstPoint.getDevicePointer(), srcPoint.getHostPointer(), this.data.length() * this.data.getElementSize(), CudaConstants.cudaMemcpyHostToDevice, blocking ? context.getOldStream() : context.getSpecialStream());
+            if (result == 0)
+                throw new ND4JIllegalStateException("unsafeDuplication: cross-device host-to-device memcpyAsync failed");
             dstPoint.tickDeviceWrite();
             direction = MemcpyDirection.HOST_TO_DEVICE;
         } else {
             route = 3;
-            NativeOpsHolder.getInstance().getDeviceNativeOps().memcpyAsync(dstPoint.getDevicePointer(), srcPoint.getHostPointer(), this.data.length() * this.data.getElementSize(), CudaConstants.cudaMemcpyHostToDevice, blocking ? context.getOldStream() : context.getSpecialStream());
+            result = NativeOpsHolder.getInstance().getDeviceNativeOps().memcpyAsync(dstPoint.getDevicePointer(), srcPoint.getHostPointer(), this.data.length() * this.data.getElementSize(), CudaConstants.cudaMemcpyHostToDevice, blocking ? context.getOldStream() : context.getSpecialStream());
+            if (result == 0)
+                throw new ND4JIllegalStateException("unsafeDuplication: host-to-device memcpyAsync failed");
             dstPoint.tickDeviceWrite();
             direction = MemcpyDirection.HOST_TO_DEVICE;
         }

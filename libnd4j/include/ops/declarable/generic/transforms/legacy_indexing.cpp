@@ -8,6 +8,7 @@
 #include <system/op_boilerplate.h>
 
 #include <array/ArrayOptions.h>
+#include <execution/Threads.h>
 #include <helpers/ConstantTadHelper.h>
 #include <helpers/shape.h>
 #include <ops/declarable/headers/legacy_indexing.h>
@@ -49,6 +50,13 @@ void requireDimensionVector(NDArray* array,
   }
 }
 
+// Gather-family out-of-range contract: clamp into [0, extent - 1]; negative
+// indices are not wrapped. Callers guarantee extent > 0 whenever count > 0.
+SD_INLINE sd::LongType clampLegacyPullIndex(sd::LongType value,
+                                            sd::LongType extent) {
+  return value < 0 ? 0 : (value >= extent ? extent - 1 : value);
+}
+
 template <typename T>
 void pullIndexedElements(NDArray* source, NDArray* destination,
                          const NDArray* indexes, sd::LongType count) {
@@ -61,6 +69,7 @@ void pullIndexedElements(NDArray* source, NDArray* destination,
   const auto* destinationShape = shape::shapeOf(destinationShapeInfo);
   const auto* sourceStride = shape::stride(sourceShapeInfo);
   const auto* destinationStride = shape::stride(destinationShapeInfo);
+  const auto sourceLength = shape::length(sourceShapeInfo);
 
   for (sd::LongType pullIndex = 0; pullIndex < count; ++pullIndex) {
     sd::LongType sourceCoordinates[SD_MAX_RANK];
@@ -68,7 +77,9 @@ void pullIndexedElements(NDArray* source, NDArray* destination,
     sd::LongType sourceOffset;
     sd::LongType destinationOffset;
 
-    INDEX2COORDS(indexBuffer[pullIndex], 1, sourceShape, sourceCoordinates);
+    const auto sourceElement =
+        clampLegacyPullIndex(indexBuffer[pullIndex], sourceLength);
+    INDEX2COORDS(sourceElement, 1, sourceShape, sourceCoordinates);
     COORDS2INDEX(1, sourceStride, sourceCoordinates, sourceOffset);
     INDEX2COORDS(pullIndex, 1, destinationShape,
                  destinationCoordinates);
@@ -99,9 +110,11 @@ void pullIndexedTads(
   const auto* destinationTadShape = shape::shapeOf(destinationTadShapeInfo);
   const auto* sourceTadStride = shape::stride(sourceTadShapeInfo);
   const auto* destinationTadStride = shape::stride(destinationTadShapeInfo);
+  const auto sourceTadCount = sourceTads->numberOfTads();
 
   for (sd::LongType pullIndex = 0; pullIndex < count; ++pullIndex) {
-    const auto sourceTad = indexBuffer[pullIndex];
+    const auto sourceTad =
+        clampLegacyPullIndex(indexBuffer[pullIndex], sourceTadCount);
     const auto sourceBase = sourceTadOffsets[sourceTad];
     const auto destinationBase = destinationTadOffsets[pullIndex];
 
@@ -126,109 +139,184 @@ void pullIndexedTads(
   }
 }
 
-template <typename T>
-void shuffleRankOne(NDArray* source, const int* shuffleMap) {
-  auto* sourceBuffer = source->bufferAsT<T>();
-  const auto* sourceShapeInfo = source->shapeInfo();
-  const auto* sourceShape = shape::shapeOf(sourceShapeInfo);
-  const auto* sourceStride = shape::stride(sourceShapeInfo);
-  const auto sourceRank = shape::rank(sourceShapeInfo);
-
-  for (sd::LongType element = 0; element < source->lengthOf(); ++element) {
-    const auto target = shuffleMap[element];
-    if (target < 0) continue;
-
-    sd::LongType sourceCoordinates[SD_MAX_RANK];
-    sd::LongType targetCoordinates[SD_MAX_RANK];
-    sd::LongType sourceOffset;
-    sd::LongType targetOffset;
-
-    INDEX2COORDS(element, sourceRank, sourceShape, sourceCoordinates);
-    COORDS2INDEX(sourceRank, sourceStride, sourceCoordinates, sourceOffset);
-    INDEX2COORDS(target, sourceRank, sourceShape, targetCoordinates);
-    COORDS2INDEX(sourceRank, sourceStride, targetCoordinates, targetOffset);
-
-    const T oldValue = sourceBuffer[sourceOffset];
-    sourceBuffer[sourceOffset] = sourceBuffer[targetOffset];
-    sourceBuffer[targetOffset] = oldValue;
+// Offset of element `element` of slot `slot` (view-safe: logical coordinates
+// through the slot shape/strides). Without TAD offsets the slot is one element
+// of a rank-1 array described by slotShapeInfo.
+SD_INLINE sd::LongType shuffleSlotElementOffset(
+    const sd::LongType* slotShapeInfo, const sd::LongType* tadOffsets,
+    sd::LongType slot, sd::LongType element) {
+  const auto rank = shape::rank(slotShapeInfo);
+  const auto* slotShape = shape::shapeOf(slotShapeInfo);
+  const auto* slotStride = shape::stride(slotShapeInfo);
+  sd::LongType coordinates[SD_MAX_RANK];
+  sd::LongType offset;
+  if (tadOffsets == nullptr) {
+    INDEX2COORDS(slot, rank, slotShape, coordinates);
+    COORDS2INDEX(rank, slotStride, coordinates, offset);
+    return offset;
   }
+  INDEX2COORDS(element, rank, slotShape, coordinates);
+  COORDS2INDEX(rank, slotStride, coordinates, offset);
+  return tadOffsets[slot] + offset;
 }
 
+// Reads the INT32 slot-move vector [sources..., destinations...] honouring its
+// own view.
+std::vector<sd::LongType> readSlotMoves(NDArray* moves) {
+  std::vector<sd::LongType> values(static_cast<size_t>(moves->lengthOf()));
+  if (values.empty()) return values;
+  const auto* buffer = moves->bufferAsT<int>();
+  const auto* movesShapeInfo = moves->shapeInfo();
+  const auto rank = shape::rank(movesShapeInfo);
+  const auto* movesShape = shape::shapeOf(movesShapeInfo);
+  const auto* movesStride = shape::stride(movesShapeInfo);
+  for (sd::LongType position = 0; position < moves->lengthOf(); ++position) {
+    sd::LongType coordinates[SD_MAX_RANK];
+    sd::LongType offset;
+    INDEX2COORDS(position, rank, movesShape, coordinates);
+    COORDS2INDEX(rank, movesStride, coordinates, offset);
+    values[static_cast<size_t>(position)] = buffer[offset];
+  }
+  return values;
+}
+
+// Exact same view: same first element, same logical shape and strides.
+bool sameShuffleView(NDArray* left, NDArray* right) {
+  return left->buffer() == right->buffer() &&
+         shape::haveSameShapeAndStrides(left->shapeInfo(), right->shapeInfo());
+}
+
+// The slot geometry of one shuffled array: a TAD per slot along the encoded
+// dimensions (TadPack order), or one element per slot of a rank-1 array
+// (tadOffsets == nullptr, shapeInfo = the array's own view).
+struct ShuffleSlotView {
+  std::shared_ptr<sd::TadPack> pack;
+  const sd::LongType* shapeInfo = nullptr;
+  const sd::LongType* tadOffsets = nullptr;
+};
+
+ShuffleSlotView shuffleSlotView(NDArray* array,
+                                std::vector<sd::LongType>& dimensions) {
+  ShuffleSlotView view;
+  view.shapeInfo = array->shapeInfo();
+  if (array->rankOf() > 1) {
+    view.pack = ConstantTadHelper::getInstance().tadForDimensions(
+        array->shapeInfo(), &dimensions);
+    view.shapeInfo = view.pack->primaryShapeInfo();
+    view.tadOffsets = view.pack->primaryOffsets();
+  }
+  return view;
+}
+
+// destination = source over the logical shape (each through its own strides),
+// in parallel over all elements.
 template <typename T>
-void shuffleTadsFromSource(
-    NDArray* source, NDArray* destination, const int* shuffleMap,
-    const std::shared_ptr<sd::TadPack>& sourceTads,
-    const std::shared_ptr<sd::TadPack>& destinationTads) {
+void copyShuffleView(NDArray* source, NDArray* destination) {
   const auto* sourceBuffer = source->bufferAsT<T>();
   auto* destinationBuffer = destination->bufferAsT<T>();
-
-  const auto* sourceTadShapeInfo = sourceTads->primaryShapeInfo();
-  const auto* destinationTadShapeInfo = destinationTads->primaryShapeInfo();
-  const auto* sourceTadOffsets = sourceTads->primaryOffsets();
-  const auto* destinationTadOffsets = destinationTads->primaryOffsets();
-
-  const auto tadLength = shape::length(sourceTadShapeInfo);
-  const auto sourceTadRank = shape::rank(sourceTadShapeInfo);
-  const auto destinationTadRank = shape::rank(destinationTadShapeInfo);
-  const auto* sourceTadShape = shape::shapeOf(sourceTadShapeInfo);
-  const auto* destinationTadShape = shape::shapeOf(destinationTadShapeInfo);
-  const auto* sourceTadStride = shape::stride(sourceTadShapeInfo);
-  const auto* destinationTadStride = shape::stride(destinationTadShapeInfo);
-
-  for (sd::LongType sourceTad = 0; sourceTad < sourceTads->numberOfTads();
-       ++sourceTad) {
-    const auto targetTad = shuffleMap[sourceTad];
-    if (targetTad < 0) continue;
-
-    const auto sourceBase = sourceTadOffsets[sourceTad];
-    const auto targetSourceBase = sourceTadOffsets[targetTad];
-    const auto destinationBase = destinationTadOffsets[sourceTad];
-    const auto targetDestinationBase = destinationTadOffsets[targetTad];
-
-    for (sd::LongType element = 0; element < tadLength; ++element) {
-      sd::LongType sourceCoordinates[SD_MAX_RANK];
-      sd::LongType destinationCoordinates[SD_MAX_RANK];
+  const auto* sourceShapeInfo = source->shapeInfo();
+  const auto rank = shape::rank(sourceShapeInfo);
+  const auto* logicalShape = shape::shapeOf(sourceShapeInfo);
+  const auto* sourceStride = shape::stride(sourceShapeInfo);
+  const auto* destinationStride = shape::stride(destination->shapeInfo());
+  auto copy = PRAGMA_THREADS_FOR {
+    for (auto element = start; element < stop; element += increment) {
+      sd::LongType coordinates[SD_MAX_RANK];
       sd::LongType sourceOffset;
       sd::LongType destinationOffset;
-
-      INDEX2COORDS(element, sourceTadRank, sourceTadShape,
-                   sourceCoordinates);
-      COORDS2INDEX(sourceTadRank, sourceTadStride, sourceCoordinates,
-                   sourceOffset);
-      INDEX2COORDS(element, destinationTadRank, destinationTadShape,
-                   destinationCoordinates);
-      COORDS2INDEX(destinationTadRank, destinationTadStride,
-                   destinationCoordinates, destinationOffset);
-
-      const T oldValue = sourceBuffer[sourceBase + sourceOffset];
-      destinationBuffer[destinationBase + destinationOffset] =
-          sourceBuffer[targetSourceBase + sourceOffset];
-      destinationBuffer[targetDestinationBase + destinationOffset] = oldValue;
+      INDEX2COORDS(element, rank, logicalShape, coordinates);
+      COORDS2INDEX(rank, sourceStride, coordinates, sourceOffset);
+      COORDS2INDEX(rank, destinationStride, coordinates, destinationOffset);
+      destinationBuffer[destinationOffset] = sourceBuffer[sourceOffset];
     }
-  }
+  };
+  samediff::Threads::parallel_for(copy, 0, source->lengthOf());
 }
 
+// One array's legacy shuffle over the slot id space [x slots..., z slots...]
+// (helpers/ShuffleSlotPlan.h): slot id s < slots is x slot s, otherwise z slot
+// s - slots. When x and z are one payload (the in-place NativeOps form) every
+// id is an x slot. moves = [sources..., destinations...].
+//
+//   1. gather   staged[m, e] = slot moves[m], element e  (read from x / z)
+//   2. copy     xOutput = x, zOutput = z when an output is not its input's view
+//   3. scatter  slot moves[moveCount + m], element e = staged[m, e]
+//               (written to xOutput / zOutput)
+//   4. one payload: zOutput = xOutput when zOutput is a distinct view
+//
+// Every phase is order-free and runs in parallel (samediff::Threads) over all
+// moved TAD elements; the gather finishes before anything is written, so the
+// result is exact when outputs alias their inputs (the NativeOps case).
+// Destination ids are distinct (validated), so the scatter never races.
 template <typename T>
-void shuffleIndexedTads(
-    const NDArray* shuffleMap, NDArray* source, NDArray* destination,
-    const std::vector<sd::LongType>& dimensions) {
-  const auto* mapBuffer =
-      const_cast<NDArray*>(shuffleMap)->bufferAsT<int>();
+void applyShuffleMoves(NDArray* x, NDArray* z, NDArray* xOutput,
+                       NDArray* zOutput, bool onePayload,
+                       const std::vector<sd::LongType>& moves,
+                       const ShuffleSlotView& xView,
+                       const ShuffleSlotView& zView,
+                       const ShuffleSlotView& xOutputView,
+                       const ShuffleSlotView& zOutputView,
+                       sd::LongType slots, sd::LongType slotLength) {
+  const auto moveCount = static_cast<sd::LongType>(moves.size() / 2);
+  const auto total = moveCount * slotLength;
+  const sd::LongType* sourceSlots = moves.data();
+  const sd::LongType* destinationSlots = moves.data() + moveCount;
 
-  if (source->rankOf() == 1) {
-    shuffleRankOne<T>(source, mapBuffer);
-    return;
+  // unique_ptr<T[]> rather than std::vector<T>: vector<bool> packs bits and
+  // cannot take concurrent writes.
+  std::unique_ptr<T[]> scratch(total > 0 ? new T[static_cast<size_t>(total)]
+                                         : nullptr);
+  T* staged = scratch.get();
+  if (total > 0) {
+    const auto* xBuffer = x->bufferAsT<T>();
+    const auto* zBuffer = z->bufferAsT<T>();
+    auto gather = PRAGMA_THREADS_FOR {
+      for (auto linear = start; linear < stop; linear += increment) {
+        const sd::LongType move = linear / slotLength;
+        const sd::LongType element = linear - move * slotLength;
+        const sd::LongType slot = sourceSlots[move];
+        staged[linear] =
+            slot < slots
+                ? xBuffer[shuffleSlotElementOffset(xView.shapeInfo,
+                                                   xView.tadOffsets, slot,
+                                                   element)]
+                : zBuffer[shuffleSlotElementOffset(zView.shapeInfo,
+                                                   zView.tadOffsets,
+                                                   slot - slots, element)];
+      }
+    };
+    samediff::Threads::parallel_for(gather, 0, total);
   }
 
-  std::vector<sd::LongType> tadDimensions(dimensions);
-  auto sourceTads =
-      ConstantTadHelper::getInstance().tadForDimensions(
-          source->shapeInfo(), &tadDimensions);
-  auto destinationTads =
-      ConstantTadHelper::getInstance().tadForDimensions(
-          destination->shapeInfo(), &tadDimensions);
-  shuffleTadsFromSource<T>(source, destination, mapBuffer, sourceTads,
-                           destinationTads);
+  if (!sameShuffleView(x, xOutput)) copyShuffleView<T>(x, xOutput);
+  if (!onePayload && !sameShuffleView(z, zOutput)) copyShuffleView<T>(z, zOutput);
+
+  if (total > 0) {
+    auto* xOutputBuffer = xOutput->bufferAsT<T>();
+    auto* zOutputBuffer = zOutput->bufferAsT<T>();
+    auto scatter = PRAGMA_THREADS_FOR {
+      for (auto linear = start; linear < stop; linear += increment) {
+        const sd::LongType move = linear / slotLength;
+        const sd::LongType element = linear - move * slotLength;
+        const sd::LongType slot = destinationSlots[move];
+        if (slot < slots) {
+          xOutputBuffer[shuffleSlotElementOffset(xOutputView.shapeInfo,
+                                                 xOutputView.tadOffsets, slot,
+                                                 element)] = staged[linear];
+        } else {
+          zOutputBuffer[shuffleSlotElementOffset(zOutputView.shapeInfo,
+                                                 zOutputView.tadOffsets,
+                                                 slot - slots, element)] =
+              staged[linear];
+        }
+      }
+    };
+    samediff::Threads::parallel_for(scatter, 0, total);
+  }
+
+  if (onePayload && !sameShuffleView(xOutput, zOutput)) {
+    copyShuffleView<T>(xOutput, zOutput);
+  }
 }
 
 }  // namespace
@@ -256,20 +344,27 @@ CUSTOM_OP_IMPL(legacy_pull_rows, 2, 1, false, 0, 2) {
                "legacy_pull_rows: dimension %lld is outside source rank %i",
                static_cast<long long>(dimension), source->rankOf());
 
-  const auto* indexBuffer = const_cast<NDArray*>(indexes)->bufferAsT<sd::LongType>();
+  // Out-of-range row ids are clamped into [0, extent - 1] by the copy loops
+  // (gather-family contract), so only the metadata that makes the clamp
+  // well-defined is validated here; index values are never rejected.
+  //
+  // This op body is the host implementation in every artifact that runs it
+  // eagerly (the CUDA artifact compiles this TU with the host compiler and has
+  // no device helper for it). The primary-use bracket below makes the host
+  // buffers current and marks the destination host-written; it copies only
+  // when the device copy is newer and is a no-op on CPU.
   if (source->rankOf() == 1) {
     REQUIRE_TRUE(destination->lengthOf() == count, 0,
                  "legacy_pull_rows: rank-1 destination length must equal count");
-    for (sd::LongType index = 0; index < count; ++index) {
-      REQUIRE_TRUE(indexBuffer[index] >= 0 &&
-                       indexBuffer[index] < source->lengthOf(),
-                   0, "legacy_pull_rows: source element index %lld is out of range",
-                   static_cast<long long>(indexBuffer[index]));
-    }
+    REQUIRE_TRUE(count == 0 || source->lengthOf() > 0, 0,
+                 "legacy_pull_rows: cannot pull %lld elements from an empty source",
+                 static_cast<long long>(count));
 
+    NDArray::preparePrimaryUse({destination}, {source, indexes});
     BUILD_SINGLE_SELECTOR(
         source->dataType(), pullIndexedElements,
         (source, destination, indexes, count), SD_COMMON_TYPES);
+    NDArray::registerPrimaryUse({destination}, {source, indexes});
     return Status::OK;
   }
 
@@ -285,18 +380,16 @@ CUSTOM_OP_IMPL(legacy_pull_rows, 2, 1, false, 0, 2) {
   REQUIRE_TRUE(destinationTads->numberOfTads() == count, 0,
                "legacy_pull_rows: destination TAD count must equal %lld",
                static_cast<long long>(count));
+  REQUIRE_TRUE(count == 0 || sourceTads->numberOfTads() > 0, 0,
+               "legacy_pull_rows: cannot pull %lld TADs from a source with no TADs",
+               static_cast<long long>(count));
 
-  for (sd::LongType index = 0; index < count; ++index) {
-    REQUIRE_TRUE(indexBuffer[index] >= 0 &&
-                     indexBuffer[index] < sourceTads->numberOfTads(),
-                 0, "legacy_pull_rows: source TAD index %lld is out of range",
-                 static_cast<long long>(indexBuffer[index]));
-  }
-
+  NDArray::preparePrimaryUse({destination}, {source, indexes});
   BUILD_SINGLE_SELECTOR(
       source->dataType(), pullIndexedTads,
       (source, destination, indexes, count, sourceTads, destinationTads),
       SD_COMMON_TYPES);
+  NDArray::registerPrimaryUse({destination}, {source, indexes});
   return Status::OK;
 }
 
@@ -351,20 +444,27 @@ CUSTOM_OP_IMPL(legacy_shuffle, -1, -1, true, 0, -1) {
                "legacy_shuffle: array count argument is required");
   const auto& arguments = *integerArguments;
 
+  // The NativeOps::shuffle contract (x[i] slot r swapped with z[i] slot
+  // map[r], in r order) as a descriptor; see headers/legacy_indexing.h.
+  //   IArgs:   [N, (dimCount, dims...) x N]
+  //   Inputs:  x [0, N), z [N, 2N), INT32 slot moves [2N, 3N)
+  //   Outputs: x [0, N), z [N, 2N) (NativeOps passes them aliased to inputs)
+  // Moves are [sources..., destinations...] over the slot id space
+  // [x slots..., z slots...] (helpers/ShuffleSlotPlan.h: NativeOps composes the
+  // ordered swaps of any valid map on the host). When x and z are one view
+  // (in-place NativeOps) every id is an x slot and output z equals output x.
+  // Slots are TADs along the encoded dimensions, or elements of a rank-1 array.
   const auto arrayCount = arguments[0];
   REQUIRE_TRUE(arrayCount > 0, 0,
                "legacy_shuffle: array count must be positive");
-  REQUIRE_TRUE(block.width() == static_cast<size_t>(arrayCount + 1), 0,
-               "legacy_shuffle: expected map plus %lld source arrays",
+  const sd::LongType movesOffset = 2 * arrayCount;
+  REQUIRE_TRUE(block.width() == static_cast<size_t>(3 * arrayCount), 0,
+               "legacy_shuffle: expected %lld x arrays, %lld z arrays and %lld slot-move vectors",
+               static_cast<long long>(arrayCount),
+               static_cast<long long>(arrayCount),
                static_cast<long long>(arrayCount));
 
-  auto* shuffleMap = INPUT_VARIABLE(static_cast<int>(arrayCount));
-  REQUIRE_TRUE(shuffleMap->dataType() == DataType::INT32, 0,
-               "legacy_shuffle: shuffle map must use INT32 storage");
-
   size_t argumentOffset = 1;
-  const auto* mapBuffer =
-      const_cast<NDArray*>(shuffleMap)->bufferAsT<int>();
 
   for (sd::LongType arrayIndex = 0; arrayIndex < arrayCount; ++arrayIndex) {
     REQUIRE_TRUE(argumentOffset < arguments.size(), 0,
@@ -383,47 +483,73 @@ CUSTOM_OP_IMPL(legacy_shuffle, -1, -1, true, 0, -1) {
             static_cast<ptrdiff_t>(argumentOffset + dimensionCount));
     argumentOffset += static_cast<size_t>(dimensionCount);
 
-    auto* source = INPUT_VARIABLE(static_cast<int>(arrayIndex));
-    auto* destination = OUTPUT_VARIABLE(static_cast<int>(arrayIndex));
-    REQUIRE_TRUE(source->dataType() == destination->dataType(), 0,
-                 "legacy_shuffle: source and destination data types differ");
-    REQUIRE_TRUE(source->rankOf() == destination->rankOf(), 0,
-                 "legacy_shuffle: source and destination ranks differ");
-    requireDimensionVector(source, arrayDimensions, "legacy_shuffle");
-    requireDimensionVector(destination, arrayDimensions, "legacy_shuffle");
+    auto* x = INPUT_VARIABLE(static_cast<int>(arrayIndex));
+    auto* z = INPUT_VARIABLE(static_cast<int>(arrayCount + arrayIndex));
+    auto* moves = INPUT_VARIABLE(static_cast<int>(movesOffset + arrayIndex));
+    auto* xOutput = OUTPUT_VARIABLE(static_cast<int>(arrayIndex));
+    auto* zOutput = OUTPUT_VARIABLE(static_cast<int>(arrayCount + arrayIndex));
+    const auto payloadType = x->dataType();
+    REQUIRE_TRUE(z->dataType() == payloadType && xOutput->dataType() == payloadType &&
+                     zOutput->dataType() == payloadType,
+                 0, "legacy_shuffle: x, z and output data types differ");
+    REQUIRE_TRUE(sameLogicalShape(x->shapeInfo(), z->shapeInfo()) &&
+                     sameLogicalShape(x->shapeInfo(), xOutput->shapeInfo()) &&
+                     sameLogicalShape(x->shapeInfo(), zOutput->shapeInfo()),
+                 0, "legacy_shuffle: x, z and output shapes differ");
+    requireDimensionVector(x, arrayDimensions, "legacy_shuffle");
+    REQUIRE_TRUE(moves->dataType() == DataType::INT32 && moves->rankOf() <= 1 &&
+                     moves->lengthOf() % 2 == 0,
+                 0, "legacy_shuffle: slot moves must be an even-length INT32 vector");
+    if (x->lengthOf() == 0) continue;
 
-    sd::LongType itemCount;
-    if (source->rankOf() == 1) {
-      REQUIRE_TRUE(source->lengthOf() == destination->lengthOf(), 0,
-                   "legacy_shuffle: rank-1 source and destination lengths differ");
-      itemCount = source->lengthOf();
-    } else {
-      auto sourceTads = ConstantTadHelper::getInstance().tadForDimensions(
-          source->shapeInfo(), &arrayDimensions);
-      auto destinationTads =
-          ConstantTadHelper::getInstance().tadForDimensions(
-              destination->shapeInfo(), &arrayDimensions);
-      REQUIRE_TRUE(sameLogicalShape(sourceTads->primaryShapeInfo(),
-                                    destinationTads->primaryShapeInfo()),
-                   0, "legacy_shuffle: source and destination TAD shapes differ");
-      REQUIRE_TRUE(sourceTads->numberOfTads() ==
-                       destinationTads->numberOfTads(),
-                   0, "legacy_shuffle: source and destination TAD counts differ");
-      itemCount = sourceTads->numberOfTads();
+    NDArray::preparePrimaryUse({xOutput, zOutput}, {x, z, moves});
+
+    // x and z as one view: the in-place form, whose ids address x slots only.
+    const bool onePayload = sameShuffleView(x, z);
+    const auto xView = shuffleSlotView(x, arrayDimensions);
+    const auto zView = shuffleSlotView(z, arrayDimensions);
+    const auto xOutputView = shuffleSlotView(xOutput, arrayDimensions);
+    const auto zOutputView = shuffleSlotView(zOutput, arrayDimensions);
+    sd::LongType slots = x->lengthOf();
+    sd::LongType slotLength = 1;
+    if (xView.pack != nullptr) {
+      const auto tadCount = xView.pack->numberOfTads();
+      for (const auto* view : {&zView, &xOutputView, &zOutputView}) {
+        REQUIRE_TRUE(sameLogicalShape(xView.shapeInfo, view->shapeInfo) &&
+                         view->pack->numberOfTads() == tadCount,
+                     0, "legacy_shuffle: x, z and output TAD layouts differ");
+      }
+      slots = tadCount;
+      slotLength = shape::length(xView.shapeInfo);
     }
 
-    REQUIRE_TRUE(shuffleMap->lengthOf() >= itemCount, 0,
-                 "legacy_shuffle: map is shorter than the TAD count");
-    for (sd::LongType item = 0; item < itemCount; ++item) {
-      REQUIRE_TRUE(mapBuffer[item] < 0 || mapBuffer[item] < itemCount, 0,
-                   "legacy_shuffle: target %i is outside the TAD range",
-                   mapBuffer[item]);
+    const auto slotMoves = readSlotMoves(moves);
+    const auto moveCount = static_cast<sd::LongType>(slotMoves.size() / 2);
+    const sd::LongType slotIds = onePayload ? slots : 2 * slots;
+    REQUIRE_TRUE(moveCount <= slotIds, 0,
+                 "legacy_shuffle: more slot moves than slots");
+    std::vector<char> written(static_cast<size_t>(slotIds), 0);
+    for (sd::LongType position = 0;
+         position < static_cast<sd::LongType>(slotMoves.size()); ++position) {
+      const auto slot = slotMoves[static_cast<size_t>(position)];
+      REQUIRE_TRUE(slot >= 0 && slot < slotIds, 0,
+                   "legacy_shuffle: slot move %lld is outside the slot range %lld",
+                   static_cast<long long>(slot), static_cast<long long>(slotIds));
+      if (position >= moveCount) {
+        REQUIRE_TRUE(written[static_cast<size_t>(slot)] == 0, 0,
+                     "legacy_shuffle: destination slot %lld is written twice",
+                     static_cast<long long>(slot));
+        written[static_cast<size_t>(slot)] = 1;
+      }
     }
 
     BUILD_SINGLE_SELECTOR(
-        source->dataType(), shuffleIndexedTads,
-        (shuffleMap, source, destination, arrayDimensions),
+        payloadType, applyShuffleMoves,
+        (x, z, xOutput, zOutput, onePayload, slotMoves, xView, zView,
+         xOutputView, zOutputView, slots, slotLength),
         SD_COMMON_TYPES);
+
+    NDArray::registerPrimaryUse({xOutput, zOutput}, {x, z, moves});
   }
 
   REQUIRE_TRUE(argumentOffset == arguments.size(), 0,
@@ -433,8 +559,8 @@ CUSTOM_OP_IMPL(legacy_shuffle, -1, -1, true, 0, -1) {
 
 DECLARE_TYPES(legacy_shuffle) {
   getOpDescriptor()
-      ->setAllowedInputTypes({ALL_INTS, ALL_FLOATS})
-      ->setAllowedOutputTypes({ALL_INTS, ALL_FLOATS})
+      ->setAllowedInputTypes({ALL_INTS, ALL_FLOATS, DataType::BOOL})
+      ->setAllowedOutputTypes({ALL_INTS, ALL_FLOATS, DataType::BOOL})
       ->setSameMode(false);
   getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT |
                                OP_TRAIT_DATA_DEPENDENT);
@@ -449,8 +575,8 @@ DECLARE_SHAPE_FN(legacy_shuffle) {
   REQUIRE_TRUE(arrayCount > 0, 0,
                "legacy_shuffle shape inference requires a positive array count");
   REQUIRE_TRUE(inputShape != nullptr &&
-                   inputShape->size() == static_cast<size_t>(arrayCount + 1),
-               0, "legacy_shuffle shape inference received the wrong input count");
+                   inputShape->size() == static_cast<size_t>(3 * arrayCount),
+               0, "legacy_shuffle shape inference expects x arrays, z arrays and slot-move vectors");
 
   size_t argumentOffset = 1;
   for (sd::LongType arrayIndex = 0; arrayIndex < arrayCount; ++arrayIndex) {
@@ -467,10 +593,11 @@ DECLARE_SHAPE_FN(legacy_shuffle) {
   REQUIRE_TRUE(argumentOffset == arguments->size(), 0,
                "legacy_shuffle shape inference has trailing dimensions");
 
+  // Outputs: x [0, N) shaped as the x inputs, then z [N, 2N) as the z inputs.
   auto result = SHAPELIST();
-  for (sd::LongType arrayIndex = 0; arrayIndex < arrayCount; ++arrayIndex) {
+  for (sd::LongType outputIndex = 0; outputIndex < 2 * arrayCount; ++outputIndex) {
     result->push_back(ConstantShapeHelper::getInstance().createFromExisting(
-        inputShape->at(static_cast<size_t>(arrayIndex))));
+        inputShape->at(static_cast<size_t>(outputIndex))));
   }
   return result;
 }

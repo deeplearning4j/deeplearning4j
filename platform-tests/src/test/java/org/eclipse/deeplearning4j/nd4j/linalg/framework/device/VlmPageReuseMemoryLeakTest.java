@@ -884,12 +884,9 @@ public class VlmPageReuseMemoryLeakTest {
 
         try {
             // Model the decoder's frozen A/B plan switch without requiring a native backend:
-            // handle 0xdec owns the decode mask and handle 0xpre owns the active prefill input.
-            java.lang.reflect.Method retainForPlan = DynamicShapePlanExecutor.class
-                    .getDeclaredMethod("retainExternalInputsForPlan", long.class, INDArray[].class);
-            retainForPlan.setAccessible(true);
-            retainForPlan.invoke(executor, 0xdecL, (Object) new INDArray[]{retainedDecoderMask});
-            retainForPlan.invoke(executor, 0xfeeL, (Object) new INDArray[]{activePrefillInput});
+            // handle 0xdec owns the decode mask and handle 0xfee owns the active prefill input.
+            executor.retainExternalInputsForPlanHandle(0xdecL, new INDArray[]{retainedDecoderMask});
+            executor.retainExternalInputsForPlanHandle(0xfeeL, new INDArray[]{activePrefillInput});
 
             assertTrue(executor.isRetainedExternalInput(retainedDecoderMask),
                     "Pending cast cleanup must recognize the inactive decode-plan input by identity");

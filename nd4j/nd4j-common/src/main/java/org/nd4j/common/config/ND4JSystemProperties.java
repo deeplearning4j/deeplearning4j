@@ -611,8 +611,10 @@ public class ND4JSystemProperties {
      * Applicability: DSP execution engine<br>
      * Description: Graph execution mode controlling which backend is used.<br>
      * Values: "AUTO" (default), "SLOT_BY_SLOT", "CUDA_GRAPHS", "NVRTC_JIT", "PTX_JIT", "TRITON",
-     *         "MLX", "ARM_HYBRID", "NNAPI", "HIP_GRAPHS", "LEVEL_ZERO", "VULKAN", "METAL",
-     *         "TPU", "HEXAGON", "OPENVINO", "TVM"
+     *         "MLX", "ARM_HYBRID", "NNAPI", "LEVEL_ZERO", "VULKAN", "METAL",
+     *         "TPU", "HEXAGON", "OPENVINO", "EMULATED_REPLAY", "SHAPE_INFERENCE_ONLY",
+     *         "PORTABLE_REPLAY", "ONEDNN". Deprecated: "HIP_GRAPHS" (removed; fails closed),
+     *         "TVM" (removed)
      */
     public static final String DSP_GRAPH_EXECUTION_MODE = "nd4j.dsp.graphExecutionMode";
 

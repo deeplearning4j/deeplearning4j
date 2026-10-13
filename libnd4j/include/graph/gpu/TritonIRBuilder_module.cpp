@@ -18,7 +18,7 @@
 
 //
 // TritonIRBuilder — Main module builders:
-//   buildModule, buildSectionedModule, buildMatmulModule
+//   buildModule, buildSectionedModule
 //
 
 #include <config.h>
@@ -31,12 +31,16 @@
 #include <graph/DspAnalysisUtils.h>
 #include <graph/gpu/TritonMatmulContract.h>
 #include <graph/DspDiagnostics.h>
+#include <graph/LegacyOpTypeCodes.h>
 #include <array/ArrayOptions.h>
+#include <array/DataTypeUtils.h>
 #include <helpers/logger.h>
 #include <helpers/shape.h>
 #include <math/templatemath.h>
 #include <system/Environment.h>
 #include <system/common.h>
+#include <system/type_boilerplate.h>
+#include <types/types.h>
 
 #include <algorithm>
 #include <cmath>
@@ -48,6 +52,7 @@
 #include <mutex>
 #include <sstream>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -92,8 +97,14 @@ static mlir::Value emitDtypeCast(mlir::OpBuilder& builder, mlir::Location loc,
   };
   auto targetType = shapedType(targetElemType);
   if (sourceElemType.isIntOrIndex() && DataTypeUtils::isU(sourceDtype)) {
-    if (mlir::isa<mlir::FloatType>(targetElemType)) {
+    if (auto targetFloat = mlir::dyn_cast<mlir::FloatType>(targetElemType)) {
       // Convert directly, avoiding a double-rounded uint64 -> double -> float.
+      // float16/bfloat16 are built from an unsigned value through
+      // static_cast<float> (types/float16.h, types/bfloat16.h): f32 first.
+      if (targetFloat.getWidth() < 32) {
+        auto asFloat = builder.create<mlir::arith::UIToFPOp>(loc, shapedType(builder.getF32Type()), value);
+        return castTo(builder, loc, asFloat, targetElemType);
+      }
       return builder.create<mlir::arith::UIToFPOp>(loc, targetType, value);
     }
     if (targetElemType.isIntOrIndex() &&
@@ -118,6 +129,292 @@ static mlir::Value emitDtypeCast(mlir::OpBuilder& builder, mlir::Location loc,
   return castTo(builder, loc, value, targetElemType);
 }
 
+// The forward normalization emitters replay one native CUDA kernel each
+// (activations.cu softMaxCuda, rms_norm.cu rmsNormKernel, layer_norm.cu
+// layerNormKernel) over a contiguous trailing row. A slot the native op
+// computes some other way has no bit-exact lowering. Returns why the slot is
+// rejected, or an empty string when the emitters reproduce it.
+static std::string normalizationRejection(const NativeSlot& slot, const std::string& normKey, int inputRank,
+                                          DataType inputType, DataType gainType, DataType biasType) {
+  auto trailingAxis = [&](LongType axis) { return (axis < 0 ? axis + inputRank : axis) == inputRank - 1; };
+  if (normKey == "softmax" || normKey == "log_softmax") {
+    if (slot.args.numIArgs > 0 && slot.args.iArgs && !trailingAxis(slot.args.iArgs[0]))
+      return "normalizes dimension " + std::to_string(slot.args.iArgs[0]) + ", not the trailing one";
+    return "";
+  }
+  if (normKey == "layer_norm") {
+    // layer_norm.cpp takes the fused kernel only for exactly one trailing
+    // axis with FLOAT32/DOUBLE/HALF input, gain and bias; everything else
+    // runs the decomposed mean/variance broadcast path.
+    if (slot.args.numIArgs != 1 || !slot.args.iArgs || !trailingAxis(slot.args.iArgs[0]))
+      return "does not normalize exactly the trailing axis (native runs the decomposed path)";
+    auto fusedType = [](DataType t) { return t == DataType::FLOAT32 || t == DataType::DOUBLE || t == DataType::HALF; };
+    if (!fusedType(inputType) || !fusedType(gainType) || (biasType != DataType::UNKNOWN && !fusedType(biasType)))
+      return "has an input, gain or bias type outside the fused kernel's FLOAT32/DOUBLE/HALF";
+    return "";
+  }
+  if (normKey == "rms_norm" || normKey == "skip_rms_norm") {
+    // rmsNormKernel accumulates in double when input or gamma is double and
+    // adds epsilon at double precision; the emitter carries epsilon as float.
+    const bool doubleAcc = inputType == DataType::DOUBLE || gainType == DataType::DOUBLE;
+    if (doubleAcc && slot.args.numTArgs > 0 && slot.args.tArgs) {
+      const double epsilon = slot.args.tArgs[0];
+      if (static_cast<double>(static_cast<float>(epsilon)) != epsilon)
+        return "accumulates in double with an epsilon that a float cannot carry exactly";
+    }
+    return "";
+  }
+  return "has no forward emitter that replays its native kernel";
+}
+
+// rms_norm.cu rmsNormKernel builds the pre-norm row in its accumulator type
+// (AggregateType<promote_type3<T, G, Z>>: double when input or gamma is
+// double, float otherwise): v = x + skip, then v += bias, and only then
+// squares and normalizes v. Returns v; `hidden` receives T(v), the kernel's
+// second output. The bias is consumed here and must not reach the emitter.
+static mlir::Value emitSkipRmsResidual(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value input,
+                                       mlir::Value skip, mlir::Value bias, mlir::Value gamma,
+                                       mlir::Type storageType, mlir::Value& hidden) {
+  if (!mlir::isa<mlir::FloatType>(storageType)) {
+    THROW_EXCEPTION("TritonIRBuilder: skip_rms_norm input must be a float type (native selects SD_FLOAT_TYPES)");
+  }
+  const bool doubleAcc = storageType.isF64() || getElementType(input).isF64() ||
+                         (gamma && getElementType(gamma).isF64());
+  mlir::Type accType = doubleAcc ? builder.getF64Type() : builder.getF32Type();
+  mlir::Value v = castTo(builder, loc, input, accType);
+  if (skip) v = builder.create<mlir::arith::AddFOp>(loc, v, castTo(builder, loc, skip, accType));
+  if (bias) v = builder.create<mlir::arith::AddFOp>(loc, v, castTo(builder, loc, bias, accType));
+  hidden = castTo(builder, loc, v, storageType);
+  return v;
+}
+
+// TRANSFORM_SAME op number of ops.h ClipByValue (loops/legacy_ops.h TRANSFORM_SAME_OPS).
+static constexpr int kLegacyTransformSameClipByValue = 19;
+
+// The declared custom op clipbyvalue (ops/declarable/headers/transforms.h), matched
+// exactly on a declarable slot: its registered name or the one synonym it declares,
+// DECLARE_SYN(ClipByValue, clipbyvalue) (generic/transforms/clip_by_value.cpp), which
+// is the name the Java ClipByValue op sends. No case folding: a legacy slot named
+// "ClipByValue" is the legacy transform, and the plan loader resolves it to the
+// legacy wrapper, not to this op.
+static bool isDeclarableClipByValueSlot(const NativeSlot& slot) {
+  return slot.legacy.legacyOpType == LEGACY_NOT_SET &&
+         (slot.ident.opName == "clipbyvalue" || slot.ident.opName == "ClipByValue");
+}
+
+// The legacy transform ops.h ClipByValue, identified by its op family and number
+// (its slot name is whatever the frontend called it). Its bounds are extraParams
+// (the slot's tArgs), never inputs, and it has its own contract (see
+// emitClipByValueSlot).
+static bool isLegacyClipByValueSlot(const NativeSlot& slot) {
+  return slot.legacy.legacyOpType == LEGACY_TRANSFORM_SAME &&
+         slot.legacy.legacyOpNum == kLegacyTransformSameClipByValue;
+}
+
+static bool isClipByValueSlot(const NativeSlot& slot) {
+  return isDeclarableClipByValueSlot(slot) || isLegacyClipByValueSlot(slot);
+}
+
+// True when slot output srcIdx is written by a slot of [startSlot, endSlot]: its
+// buffer does not hold the value until this kernel stores it.
+static bool isSlotProducedInRange(const NativeSlot* slots, int startSlot, int endSlot, int srcIdx) {
+  if (srcIdx < 0) return false;
+  for (int s = startSlot; s <= endSlot; ++s) {
+    for (int o = 0; o < slots[s].wiring.numOutputs; ++o) {
+      if (slots[s].wiring.outputSlotIndices[o] == srcIdx) return true;
+    }
+  }
+  return false;
+}
+
+// clip_by_value with the native contract (generic/transforms/clip_by_value.cpp and
+// helpers/{cpu,cuda}/clip):
+//   z = x > hi ? (T)hi : (x < lo ? (T)lo : x)      compared in double
+// lo/hi are ELEMENT 0 of inputs 1 and 2 when the op has three or more inputs
+// (left->e<T>(0) for floating T, left->e<double>(0) for integer T) whatever the
+// bound shapes are, otherwise the two tArgs (which eager requires to satisfy lo < hi).
+//
+// rawLo/rawHi are scalars holding the bounds in loDtype/hiDtype. Floating T: the
+// bound is narrowed to T and compared in the SSA compute type; rounding is monotonic,
+// so this selects the same lanes and produces the same (T)bound as the native
+// double comparison. Integer T: x and the double bounds are compared in f64 and the
+// result is (T)bound, exactly as native. Select semantics, not maximumf/minimumf,
+// keep the native results for NaN bounds and signed zeros. Returns a null value when
+// the contract cannot be expressed; the caller must then fail the module build.
+static mlir::Value emitNativeClipByValue(mlir::OpBuilder& builder, mlir::Location loc,
+                                         mlir::Value x, DataType xDtype, mlir::Type xStorageType,
+                                         mlir::Value rawLo, DataType loDtype,
+                                         mlir::Value rawHi, DataType hiDtype) {
+  auto xType = mlir::dyn_cast<mlir::RankedTensorType>(x.getType());
+  if (!xType || !rawLo || !rawHi || !xStorageType) return {};
+  const bool floatingT = DataTypeUtils::isR(xDtype);
+  const bool integerT = DataTypeUtils::isZ(xDtype) && xDtype != DataType::BOOL;
+  if (!floatingT && !integerT) return {};
+  if (xStorageType.isInteger(1)) return {};
+  auto elemType = xType.getElementType();
+  if (elemType.isInteger(1)) return {};
+  if (floatingT && !mlir::isa<mlir::FloatType>(elemType)) return {};
+
+  // (T)bound in the SSA compute type, splat across x's tensor type. float16 and
+  // bfloat16 are constructed from every non-float source through static_cast<float>
+  // (types/float16.h, types/bfloat16.h), so a double/integer bound is rounded to
+  // float first and then to the 16-bit type, never in one step.
+  auto boundAsResult = [&](mlir::Value bound, DataType boundDtype) -> mlir::Value {
+    if ((xDtype == DataType::HALF || xDtype == DataType::BFLOAT16) && boundDtype != DataType::FLOAT32 &&
+        boundDtype != xDtype) {
+      bound = emitDtypeCast(builder, loc, bound, builder.getF32Type(), boundDtype, DataType::FLOAT32);
+      boundDtype = DataType::FLOAT32;
+    }
+    auto stored = emitDtypeCast(builder, loc, bound, xStorageType, boundDtype, xDtype);
+    auto widened = emitDtypeCast(builder, loc, stored, elemType, xDtype, xDtype);
+    return builder.create<mlir::triton::SplatOp>(loc, xType, widened);
+  };
+
+  mlir::Value loResult;
+  mlir::Value hiResult;
+  mlir::Value aboveHi;
+  mlir::Value belowLo;
+  if (floatingT) {
+    loResult = boundAsResult(rawLo, loDtype);
+    hiResult = boundAsResult(rawHi, hiDtype);
+    aboveHi = builder.create<mlir::arith::CmpFOp>(loc, mlir::arith::CmpFPredicate::OGT, x, hiResult);
+    belowLo = builder.create<mlir::arith::CmpFOp>(loc, mlir::arith::CmpFPredicate::OLT, x, loResult);
+  } else {
+    auto f64Type = builder.getF64Type();
+    auto loDouble = emitDtypeCast(builder, loc, rawLo, f64Type, loDtype, DataType::DOUBLE);
+    auto hiDouble = emitDtypeCast(builder, loc, rawHi, f64Type, hiDtype, DataType::DOUBLE);
+    auto xDouble = emitDtypeCast(builder, loc, x, f64Type, xDtype, DataType::DOUBLE);
+    auto loSplat = builder.create<mlir::triton::SplatOp>(loc, xDouble.getType(), loDouble);
+    auto hiSplat = builder.create<mlir::triton::SplatOp>(loc, xDouble.getType(), hiDouble);
+    aboveHi = builder.create<mlir::arith::CmpFOp>(loc, mlir::arith::CmpFPredicate::OGT, xDouble, hiSplat);
+    belowLo = builder.create<mlir::arith::CmpFOp>(loc, mlir::arith::CmpFPredicate::OLT, xDouble, loSplat);
+    loResult = boundAsResult(loDouble, DataType::DOUBLE);
+    hiResult = boundAsResult(hiDouble, DataType::DOUBLE);
+  }
+  auto lowerClipped = builder.create<mlir::arith::SelectOp>(loc, belowLo, loResult, x);
+  return builder.create<mlir::arith::SelectOp>(loc, aboveHi, hiResult, lowerClipped);
+}
+
+// Resolves both calling conventions of clip_by_value for slot si and emits it with
+// emitNativeClipByValue. Tensor bounds are read as element 0 straight from their
+// kernel buffers (a scalar tt.load), never from the per-lane broadcast preload,
+// which would hand each lane its own bound element whenever a bound has more than
+// one element. On failure returns null and sets reason.
+static mlir::Value emitClipByValueSlot(
+    mlir::OpBuilder& builder, mlir::Location loc, const NativeSlot* slots, int startSlot,
+    int endSlot, int si, mlir::Value x, DataType xDtype, mlir::Type xStorageType,
+    const std::function<mlir::Value(int)>& boundPointer,
+    const std::function<DataType(int)>& dtypeOf,
+    const std::function<LongType(int)>& lengthOf, std::string& reason) {
+  const auto& slot = slots[si];
+  if (xDtype == DataType::UNKNOWN || !xStorageType) {
+    reason = "input dtype is unknown";
+    return {};
+  }
+  mlir::Value rawBounds[2];
+  DataType boundDtypes[2] = {DataType::UNKNOWN, DataType::UNKNOWN};
+  if (isLegacyClipByValueSlot(slot)) {
+    // Legacy transform ops.h ClipByValue (LegacyTransformSameOp): params =
+    // ExtraArguments(tArgs).argumentsAsT(T), i.e. params[i] = static_cast<T>(tArg i),
+    // and z = d1 > params[1] ? params[1] : (d1 < params[0] ? params[0] : d1) in T.
+    // Only input 0 is read and there is no lo < hi requirement.
+    if (slot.wiring.numInputs != 1) {
+      reason = "the legacy ClipByValue transform reads exactly one input";
+      return {};
+    }
+    if (slot.args.numTArgs < 2 || slot.args.tArgs == nullptr) {
+      reason = "the legacy ClipByValue transform needs its bounds as two extraParams (tArgs)";
+      return {};
+    }
+    auto f64Type = builder.getF64Type();
+    for (int b = 0; b < 2; ++b) {
+      double bound = slot.args.tArgs[b];
+      if (DataTypeUtils::isZ(xDtype) && xDtype != DataType::BOOL) {
+        // static_cast<T>(double) truncates toward zero (undefined out of range), and
+        // the integer comparison in T is exact in f64 only up to 32-bit T.
+        if (DataTypeUtils::sizeOf(xDtype) > 4) {
+          reason = "the legacy ClipByValue transform on 64-bit integers compares in T, which the f64 "
+                   "comparison does not reproduce";
+          return {};
+        }
+        if (!std::isfinite(bound)) {
+          reason = "a legacy ClipByValue bound is not finite (static_cast to an integer T is undefined)";
+          return {};
+        }
+        bound = std::trunc(bound);
+        const bool isUnsigned = DataTypeUtils::isU(xDtype);
+        const double bits = 8.0 * static_cast<double>(DataTypeUtils::sizeOf(xDtype));
+        const double minT = isUnsigned ? 0.0 : -std::ldexp(1.0, static_cast<int>(bits) - 1);
+        const double maxT = isUnsigned ? std::ldexp(1.0, static_cast<int>(bits)) - 1.0
+                                       : std::ldexp(1.0, static_cast<int>(bits) - 1) - 1.0;
+        if (bound < minT || bound > maxT) {
+          reason = "a legacy ClipByValue bound is out of range for T (static_cast is undefined)";
+          return {};
+        }
+      } else if (!DataTypeUtils::isR(xDtype)) {
+        reason = "the legacy ClipByValue transform has no lowering for this input dtype";
+        return {};
+      }
+      // Floating T: emitNativeClipByValue rounds the double bound to T exactly as
+      // static_cast<T>(double) does and compares in the exact widening of T.
+      rawBounds[b] = builder.create<mlir::arith::ConstantOp>(loc, builder.getFloatAttr(f64Type, bound));
+      boundDtypes[b] = DataType::DOUBLE;
+    }
+  } else if (!isDeclarableClipByValueSlot(slot)) {
+    reason = "slot is neither the clipbyvalue custom op nor the legacy ClipByValue transform";
+    return {};
+  } else if (slot.wiring.numInputs >= 3) {
+    // Native uses the bound inputs whenever there are three of them, even if tArgs exist.
+    for (int b = 0; b < 2; ++b) {
+      const int src = slot.wiring.inputSourceIndices[1 + b];
+      if (isSlotProducedInRange(slots, startSlot, endSlot, src)) {
+        reason = "a bound is produced inside this kernel; element 0 is not readable before it is stored";
+        return {};
+      }
+      if (lengthOf(src) < 1) {
+        reason = "a bound has unknown or zero length";
+        return {};
+      }
+      boundDtypes[b] = dtypeOf(src);
+      if (boundDtypes[b] == DataType::UNKNOWN || boundDtypes[b] == DataType::BOOL ||
+          !(DataTypeUtils::isR(boundDtypes[b]) || DataTypeUtils::isZ(boundDtypes[b]))) {
+        reason = "a bound has an unsupported dtype";
+        return {};
+      }
+      mlir::Value ptr = boundPointer(src);
+      if (!ptr) {
+        reason = "a bound has no kernel buffer argument";
+        return {};
+      }
+      rawBounds[b] = builder.create<mlir::triton::LoadOp>(loc, /*ptr=*/ptr,
+                                                          /*cache=*/mlir::triton::CacheModifier::NONE,
+                                                          /*evict=*/mlir::triton::EvictionPolicy::NORMAL,
+                                                          /*isVolatile=*/false);
+    }
+  } else {
+    if (slot.args.numTArgs < 2 || slot.args.tArgs == nullptr) {
+      reason = "needs two tArgs or three inputs";
+      return {};
+    }
+    const double lo = slot.args.tArgs[0];
+    const double hi = slot.args.tArgs[1];
+    if (!(lo < hi)) {
+      // Eager REQUIRE_TRUE(left < right) rejects this call.
+      reason = "left bound is not less than right bound";
+      return {};
+    }
+    auto f64Type = builder.getF64Type();
+    rawBounds[0] = builder.create<mlir::arith::ConstantOp>(loc, builder.getFloatAttr(f64Type, lo));
+    rawBounds[1] = builder.create<mlir::arith::ConstantOp>(loc, builder.getFloatAttr(f64Type, hi));
+    boundDtypes[0] = DataType::DOUBLE;
+    boundDtypes[1] = DataType::DOUBLE;
+  }
+  auto clipped = emitNativeClipByValue(builder, loc, x, xDtype, xStorageType, rawBounds[0],
+                                       boundDtypes[0], rawBounds[1], boundDtypes[1]);
+  if (!clipped) reason = "input dtype or compute type cannot express the native clip";
+  return clipped;
+}
+
 // The register RoPE emitter gathers each element's partner from the current SSA
 // tile. A tile is safe when it contains whole heads, or when head-aligned sub-tiles
 // still contain every possible pair. Split-half RoPE needs the entire rotary prefix
@@ -130,6 +427,71 @@ static bool hasBlockLocalRoPEPairs(int blockSize, int headDim,
   if (headDim % blockSize != 0) return false;
   if (ropeType == 1) return blockSize % 2 == 0;
   return rotateDims <= blockSize;
+}
+
+template <typename T>
+static void selectDatatypeLimit(mlir::OpBuilder& builder, mlir::Type elemType, bool maximum,
+                                mlir::TypedAttr& limit) {
+  const T value = maximum ? DataTypeUtils::max<T>() : DataTypeUtils::min<T>();
+  if constexpr (std::is_integral_v<T>) {
+    auto intType = mlir::dyn_cast<mlir::IntegerType>(elemType);
+    if (intType && intType.getWidth() == sizeof(T) * 8)
+      limit = builder.getIntegerAttr(intType, llvm::APInt(intType.getWidth(), static_cast<uint64_t>(value),
+                                                          std::is_signed_v<T>));
+  } else if (auto floatType = mlir::dyn_cast<mlir::FloatType>(elemType)) {
+    if constexpr (std::is_same_v<T, double>) {
+      limit = builder.getFloatAttr(floatType, value);
+    } else {
+      limit = builder.getFloatAttr(floatType, static_cast<double>(static_cast<float>(value)));
+    }
+  }
+}
+
+// min_max_datatype writes one limit of the dtype in its iArg 0: the min when iArg 1
+// is 0, otherwise the max. The splat is built in the output's own element type,
+// since an f32 splat cannot hold most integer limits.
+static mlir::Value emitDatatypeLimitSplat(mlir::OpBuilder& builder, mlir::Location loc,
+                                          mlir::RankedTensorType tensorType, const NativeSlot& slot,
+                                          DataType outDtype, int si) {
+  const std::string where = "TritonIRBuilder: min_max_datatype at slot " + std::to_string(si);
+  if (slot.args.numIArgs < 2 || !slot.args.iArgs) {
+    THROW_EXCEPTION((where + " needs iArgs {dtype, min|max}").c_str());
+  }
+  const DataType limitType = DataTypeUtils::fromInt(static_cast<int>(slot.args.iArgs[0]));
+  if (limitType != outDtype) {
+    THROW_EXCEPTION((where + " limit dtype " + DataTypeUtils::asString(limitType) + " differs from output dtype " +
+                     DataTypeUtils::asString(outDtype)).c_str());
+  }
+  mlir::TypedAttr limit;
+  BUILD_SINGLE_SELECTOR(limitType, selectDatatypeLimit,
+                        (builder, tensorType.getElementType(), slot.args.iArgs[1] != 0, limit), SD_COMMON_TYPES);
+  if (!limit) {
+    THROW_EXCEPTION((where + " limit of " + DataTypeUtils::asString(limitType) +
+                     " has no constant in its element type").c_str());
+  }
+  auto scalar = builder.create<mlir::arith::ConstantOp>(loc, tensorType.getElementType(), limit);
+  return builder.create<mlir::triton::SplatOp>(loc, tensorType, scalar);
+}
+
+// range's {start, delta}, chosen as the op chooses them: input tensors first, then
+// iArgs, then tArgs. One value is the limit, two are {start, limit}, three are
+// {start, limit, delta}; the length comes from the output shape. A start or delta
+// held in a tensor is data this kernel does not load.
+static std::pair<float, float> rangeStartAndDelta(const NativeSlot& slot, int si) {
+  const std::string where = "TritonIRBuilder: range at slot " + std::to_string(si);
+  if (slot.wiring.numInputs > 0) {
+    if (slot.wiring.numInputs == 1) return {0.0f, 1.0f};
+    THROW_EXCEPTION((where + " takes start and delta from input tensors. Cannot compile.").c_str());
+  }
+  const bool fromIArgs = slot.args.numIArgs > 0;
+  const int count = fromIArgs ? slot.args.numIArgs : slot.args.numTArgs;
+  if (count <= 0 || (fromIArgs ? slot.args.iArgs == nullptr : slot.args.tArgs == nullptr)) {
+    THROW_EXCEPTION((where + " has no inputs or args. Cannot compile.").c_str());
+  }
+  auto arg = [&](int i) {
+    return static_cast<float>(fromIArgs ? static_cast<double>(slot.args.iArgs[i]) : slot.args.tArgs[i]);
+  };
+  return {count >= 2 ? arg(0) : 0.0f, count >= 3 ? arg(2) : 1.0f};
 }
 
 // ── Thread-safe MLIR context factory ──────────────────────────────────────────
@@ -184,11 +546,14 @@ static mlir::Value emitNativeOrderedReduction(
     int outputLength, int reductionSize, float identityValue,
     bool isMax, bool isMin, bool isProd,
     LoadValueFn&& loadValue) {
+  // Native reduce Max/Min update as sd_max(x, acc) = x > acc ? x : acc from a +-inf identity, so
+  // a NaN element never replaces the accumulator and NaN never enters a partial: the result
+  // ignores NaN. maxnumf/minnumf return the non-NaN operand; maximumf/minimumf would propagate it.
   auto combine = [&](mlir::Value lhs, mlir::Value rhs) -> mlir::Value {
     if (isMax)
-      return builder.create<mlir::arith::MaximumFOp>(loc, lhs, rhs).getResult();
+      return builder.create<mlir::arith::MaxNumFOp>(loc, lhs, rhs).getResult();
     if (isMin)
-      return builder.create<mlir::arith::MinimumFOp>(loc, lhs, rhs).getResult();
+      return builder.create<mlir::arith::MinNumFOp>(loc, lhs, rhs).getResult();
     if (isProd)
       return builder.create<mlir::arith::MulFOp>(loc, lhs, rhs).getResult();
     return builder.create<mlir::arith::AddFOp>(loc, lhs, rhs).getResult();
@@ -309,48 +674,124 @@ struct OrderedReductionSpec {
 
 template <typename SlotT>
 static OrderedReductionSpec classifyOrderedReduction(const SlotT& slot) {
-  std::string opLower = slot.ident.opName;
-  std::transform(opLower.begin(), opLower.end(), opLower.begin(), ::tolower);
+  // Exact declared names (C++ op names / Java opName()); none of these has a
+  // synonym in tritonOpAliasTable(), and no case folding is applied.
+  const std::string& op = slot.ident.opName;
 
   OrderedReductionSpec spec;
-  if (opLower == "reduce_sum" || opLower == "sum")
+  if (op == "reduce_sum")
     spec.kind = OrderedReductionKind::SUM;
-  else if (opLower == "reduce_mean" || opLower == "mean")
+  else if (op == "reduce_mean")
     spec.kind = OrderedReductionKind::MEAN;
-  else if (opLower == "reduce_max" || opLower == "max")
+  else if (op == "reduce_max")
     spec.kind = OrderedReductionKind::MAX;
-  else if (opLower == "reduce_min" || opLower == "min")
+  else if (op == "reduce_min")
     spec.kind = OrderedReductionKind::MIN;
-  else if (opLower == "reduce_prod" || opLower == "prod")
+  else if (op == "reduce_prod")
     spec.kind = OrderedReductionKind::PROD;
-  else if (opLower == "reduce_norm1" || opLower == "norm1")
+  else if (op == "reduce_norm1")
     spec.kind = OrderedReductionKind::NORM1;
-  else if (opLower == "reduce_norm2" || opLower == "norm2")
+  else if (op == "reduce_norm2")
     spec.kind = OrderedReductionKind::NORM2;
-  else if (opLower == "norm_max" || opLower == "normmax" ||
-           opLower == "reduce_norm_max" || opLower == "reduce_normmax")
+  else if (op == "reduce_norm_max" || op == "reduce_normmax")
     spec.kind = OrderedReductionKind::NORM_MAX;
-  else if (opLower == "reduce_variance")
+  else if (op == "reduce_variance")
     spec.kind = OrderedReductionKind::VARIANCE;
-  else if (opLower == "reduce_stdev")
+  else if (op == "reduce_stdev")
     spec.kind = OrderedReductionKind::STDEV;
-  else if (opLower == "reduce_logsumexp" || opLower == "logsumexp")
+  else if (op == "reduce_logsumexp")
     spec.kind = OrderedReductionKind::LOGSUMEXP;
-  else if (opLower == "argmax")
+  else if (op == "argmax")
     spec.kind = OrderedReductionKind::ARGMAX;
-  else if (opLower == "argmin")
+  else if (op == "argmin")
     spec.kind = OrderedReductionKind::ARGMIN;
 
   if (spec.kind == OrderedReductionKind::VARIANCE ||
       spec.kind == OrderedReductionKind::STDEV) {
-    // Same argument resolution as reduce_variance/reduce_stdev: bArgs are
-    // {keepDims, biasCorrected}; older graphs pass the pair through tArgs.
-    if (slot.args.numBArgs > 1 && slot.args.bArgs)
-      spec.biasCorrected = slot.args.bArgs[1];
-    else if (slot.args.numTArgs > 1 && slot.args.tArgs)
-      spec.biasCorrected = slot.args.tArgs[1] != 0.0;
+    // Identical to reduce_variance/reduce_stdev: when ANY bArg is present the
+    // bArgs {keepDims, biasCorrected} decide (a lone keepDims bArg means
+    // biasCorrected = false, even if tArgs carry a second value); only a graph
+    // without bArgs reads the {keepDims, biasCorrected} pair from tArgs.
+    if (slot.args.numBArgs > 0) {
+      if (slot.args.numBArgs > 1 && slot.args.bArgs) spec.biasCorrected = slot.args.bArgs[1];
+    } else if (slot.args.numTArgs > 1 && slot.args.tArgs) {
+      spec.biasCorrected = static_cast<bool>(slot.args.tArgs[1]);
+    }
   }
   return spec;
+}
+
+// Resolves a reduction's axes the way the native reduce ops do. When the op
+// receives its axes as input 1 (block.width() > 1), helpers::adjustAxis REPLACES
+// the iArgs with that tensor's values, each negative value shifted by the input
+// rank. The kernel bakes its axes at build time, so `axesArrayOf` only yields a
+// tensor whose values cannot change between executions (a graph constant or a
+// frozen constant slot); anything else declines. An empty axes tensor means "no
+// reduction" natively (output = input), which a reduction layout does not
+// express, so it declines too. Out-of-range axes fail the native op and decline.
+template <typename SlotT, typename AxesArrayFn>
+static bool resolveReductionAxesInput(const SlotT& slot, int rank, AxesArrayFn&& axesArrayOf,
+                                      std::vector<int>& axes, bool& fromInput, std::string& reason) {
+  axes.clear();
+  fromInput = false;
+  if (slot.wiring.numInputs <= 1) return true;
+  fromInput = true;
+  NDArray* axesArr = axesArrayOf(slot, reason);
+  if (axesArr == nullptr) {
+    if (reason.empty()) reason = "axes input tensor is not resolvable at build time";
+    return false;
+  }
+  const LongType count = axesArr->lengthOf();
+  if (count <= 0) {
+    reason = "empty axes input (native: output = input, no reduction)";
+    return false;
+  }
+  for (LongType e = 0; e < count; e++) {
+    LongType axis = axesArr->e<LongType>(e);
+    if (axis < 0) axis += rank;
+    if (axis < 0 || axis >= rank) {
+      reason = "axes input value " + std::to_string(axesArr->e<LongType>(e)) +
+               " is out of range for rank " + std::to_string(rank);
+      return false;
+    }
+    axes.push_back(static_cast<int>(axis));
+  }
+  return true;
+}
+
+// The build-time view of a reduction's axes tensor (input 1): only a graph
+// constant (external source typed SOURCE_CONSTANT) or the output of a frozen
+// constant slot holds values every later execution shares.
+template <typename SlotT, typename ResolveArrFn>
+static NDArray* resolveConstantAxesArray(const SlotT* slots, int totalSlots, const SlotT& slot,
+                                         ResolveArrFn&& resolveArray, std::string& reason) {
+  const int src = slot.wiring.inputSourceIndices[1];
+  if (src < 0) {
+    const bool constant = slot.wiring.inputSourceTypes != nullptr &&
+                          slot.wiring.inputSourceTypes[1] == SOURCE_CONSTANT;
+    if (!constant) {
+      reason = "axes input is a placeholder/variable whose values can change between executions";
+      return nullptr;
+    }
+  } else {
+    bool frozen = false;
+    for (int s = 0; s < totalSlots && !frozen; s++) {
+      for (int o = 0; o < slots[s].wiring.numOutputs; o++) {
+        if (slots[s].wiring.outputSlotIndices[o] == src) {
+          frozen = slots[s].frozenConstantSlot();
+          break;
+        }
+      }
+    }
+    if (!frozen) {
+      reason = "axes input is computed by slot output " + std::to_string(src) +
+               ", which is not a frozen constant";
+      return nullptr;
+    }
+  }
+  NDArray* arr = resolveArray(src);
+  if (arr == nullptr) reason = "axes input array is not materialized at build time";
+  return arr;
 }
 
 struct OrderedReductionLayout {
@@ -381,9 +822,13 @@ struct OrderedReductionLayout {
   }
 };
 
+// `inputAxes`, when non-null, are the normalized axes resolved from the op's
+// axes input tensor (resolveReductionAxesInput); they replace the iArgs exactly
+// as helpers::adjustAxis does natively.
 template <typename SlotT>
 static OrderedReductionLayout buildOrderedReductionLayout(
-    const std::vector<LongType>& inputShape, const SlotT& slot) {
+    const std::vector<LongType>& inputShape, const SlotT& slot,
+    const std::vector<int>* inputAxes = nullptr) {
   OrderedReductionLayout layout;
   const int rank = static_cast<int>(inputShape.size());
   if (rank <= 0) return layout;
@@ -393,7 +838,13 @@ static OrderedReductionLayout buildOrderedReductionLayout(
   }
 
   std::vector<bool> reduced(rank, false);
-  if (slot.args.numIArgs > 0 && slot.args.iArgs != nullptr) {
+  if (inputAxes != nullptr) {
+    if (inputAxes->empty()) return layout;
+    for (int axis : *inputAxes) {
+      if (axis < 0 || axis >= rank) return layout;
+      reduced[axis] = true;
+    }
+  } else if (slot.args.numIArgs > 0 && slot.args.iArgs != nullptr) {
     for (int i = 0; i < slot.args.numIArgs; i++) {
       int axis = static_cast<int>(slot.args.iArgs[i]);
       if (axis < 0) axis += rank;
@@ -509,7 +960,11 @@ static mlir::Value emitNativeOrderedArgReduction(
   else
     blockWidth = 256;
 
-  const float identityValue = isArgMin ? 3.4028235e+38f : -3.4028235e+38f;
+  // Native IndexMax/IndexMin start from (-inf / +inf, index 0) (ops.h DECLARE_INDEX_REDUCE_OP). A
+  // finite +-FLT_MAX identity would beat a real element equal to -FLT_MAX / +FLT_MAX on the
+  // smaller-index tie rule and return index 0 where native returns that element's index.
+  const float identityValue = isArgMin ? std::numeric_limits<float>::infinity()
+                                       : -std::numeric_limits<float>::infinity();
   int activeLanes = std::min(blockWidth, reductionSize);
   if (activeLanes <= 0) return splatIndex(0);
 
@@ -555,7 +1010,10 @@ static mlir::Value emitOrderedReductionValue(
     int outputLength, int reductionSize,
     const OrderedReductionSpec& spec,
     LoadValueFn&& loadValue) {
-  constexpr float kFloatMax = 3.4028235e+38f;
+  // MAX/MIN identities are the TRUE identities (+-inf), as in native reduce Max/Min
+  // (ops.h: -infOrMax / +infOrMax): a row of all -inf (max) or all +inf (min) must reduce to that
+  // infinity, not to +-FLT_MAX.
+  constexpr float kFloatInf = std::numeric_limits<float>::infinity();
   auto splatF32 = [&](float v) -> mlir::Value {
     auto elemType = f32TensorType.getElementType();
     auto scalarAttr = builder.getFloatAttr(elemType, static_cast<double>(v));
@@ -581,11 +1039,11 @@ static mlir::Value emitOrderedReductionValue(
     }
     case OrderedReductionKind::MAX:
       return emitNativeOrderedReduction(builder, loc, f32TensorType, outputLength,
-                                        reductionSize, -kFloatMax, true, false, false,
+                                        reductionSize, -kFloatInf, true, false, false,
                                         loadValue);
     case OrderedReductionKind::MIN:
       return emitNativeOrderedReduction(builder, loc, f32TensorType, outputLength,
-                                        reductionSize, kFloatMax, false, true, false,
+                                        reductionSize, kFloatInf, false, true, false,
                                         loadValue);
     case OrderedReductionKind::PROD:
       return emitNativeOrderedReduction(builder, loc, f32TensorType, outputLength,
@@ -603,7 +1061,8 @@ static mlir::Value emitOrderedReductionValue(
         return builder.create<mlir::arith::MulFOp>(loc, x, x).getResult();
       };
       mlir::Value acc = sumOf(squareLoad);
-      return builder.create<mlir::math::SqrtOp>(loc, acc).getResult();
+      // math.sqrt lowers to approximate sqrt.approx.f32; native norm2 post-processes with sqrtf.
+      return builder.create<mlir::triton::PreciseSqrtOp>(loc, acc).getResult();
     }
     case OrderedReductionKind::NORM_MAX: {
       auto absLoad = [&](mlir::Value k) -> mlir::Value {
@@ -618,8 +1077,10 @@ static mlir::Value emitOrderedReductionValue(
     case OrderedReductionKind::STDEV: {
       // Two-pass mean-centered deviations: numerically stabler than
       // E[x^2] - E[x]^2 and matches the native summary-stats semantics.
+      // Rounded division and sqrt, as in the MEAN case: arith.divf and math.sqrt lower to
+      // approximate PTX, while native summary stats divide and take sqrtf exactly.
       mlir::Value sum = sumOf(loadValue);
-      mlir::Value mean = builder.create<mlir::arith::DivFOp>(
+      mlir::Value mean = builder.create<mlir::triton::PreciseDivFOp>(
           loc, sum, splatF32(static_cast<float>(std::max(reductionSize, 1)))).getResult();
       auto deviationLoad = [&](mlir::Value k) -> mlir::Value {
         auto centered = builder.create<mlir::arith::SubFOp>(loc, loadValue(k), mean);
@@ -629,24 +1090,34 @@ static mlir::Value emitOrderedReductionValue(
       const float divisor = spec.biasCorrected
                                 ? static_cast<float>(reductionSize - 1)
                                 : static_cast<float>(reductionSize);
-      mlir::Value variance = builder.create<mlir::arith::DivFOp>(
+      mlir::Value variance = builder.create<mlir::triton::PreciseDivFOp>(
           loc, devSum, splatF32(divisor)).getResult();
       if (spec.kind == OrderedReductionKind::STDEV)
-        variance = builder.create<mlir::math::SqrtOp>(loc, variance).getResult();
+        variance = builder.create<mlir::triton::PreciseSqrtOp>(loc, variance).getResult();
       return variance;
     }
     case OrderedReductionKind::LOGSUMEXP: {
-      // Max-shifted for numerical stability: log(sum(exp(x - m))) + m.
+      // Max-shifted for numerical stability: log(sum(exp(x - s))) + s, with s = m when m is
+      // finite and s = 0 otherwise (TF semantics, mirrored by native reduce_logsumexp): an
+      // infinite shift would give inf - inf = NaN, so an all -inf row reduces to -inf and a row
+      // holding +inf reduces to +inf.
       mlir::Value maxVal = emitNativeOrderedReduction(
-          builder, loc, f32TensorType, outputLength, reductionSize, -kFloatMax,
+          builder, loc, f32TensorType, outputLength, reductionSize, -kFloatInf,
           true, false, false, loadValue);
+      auto selfDelta = builder.create<mlir::arith::SubFOp>(loc, maxVal, maxVal);
+      auto maxIsFinite = builder.create<mlir::arith::CmpFOp>(
+          loc, mlir::arith::CmpFPredicate::ORD, selfDelta, selfDelta);
+      mlir::Value shift = builder.create<mlir::arith::SelectOp>(
+          loc, maxIsFinite, maxVal, splatF32(0.0f)).getResult();
+      // Native reduce_logsumexp applies transform::Exp and transform::Log (sd_exp / sd_log:
+      // clamped expf, epsilon-guarded logf), not the approximate math.exp / math.log lowering.
       auto shiftedExpLoad = [&](mlir::Value k) -> mlir::Value {
-        auto shifted = builder.create<mlir::arith::SubFOp>(loc, loadValue(k), maxVal);
-        return builder.create<mlir::math::ExpOp>(loc, shifted).getResult();
+        auto shifted = builder.create<mlir::arith::SubFOp>(loc, loadValue(k), shift);
+        return TritonIRBuilder::emitNativeCudaExp(builder, loc, shifted);
       };
       mlir::Value expSum = sumOf(shiftedExpLoad);
-      auto logSum = builder.create<mlir::math::LogOp>(loc, expSum);
-      return builder.create<mlir::arith::AddFOp>(loc, logSum, maxVal).getResult();
+      auto logSum = TritonIRBuilder::emitNativeCudaLog(builder, loc, expSum);
+      return builder.create<mlir::arith::AddFOp>(loc, logSum, shift).getResult();
     }
     case OrderedReductionKind::ARGMAX:
       return emitNativeOrderedArgReduction(builder, loc, f32TensorType, i32TensorType,
@@ -672,11 +1143,17 @@ static mlir::Value emitOrderedReductionValue(
 //
 // Returns empty vector if the op is not a view-producing op or strides can't
 // be computed (caller should fall back to C-contiguous assumption).
+//
+// outputSlotIdx is a plan output-slot index (the value of an inputSourceIndices entry),
+// not a step index: multi-output ops shift the two apart, so the producing step is
+// resolved from the output wiring.
 static std::vector<LongType> computeViewStridesFromOp(
-    NativeSlot* slots, int slotIdx, int totalSlots,
+    NativeSlot* slots, int outputSlotIdx, int totalSlots,
     NDArray** outputSlots, int totalOutputSlots,
     const std::unordered_map<int, const LongType*>& cachedShapeInfoMap) {
 
+  const int slotIdx = dsp::findProducingStepForOutputSlot(slots, totalSlots, outputSlotIdx);
+  if (slotIdx < 0) return {};
   const auto& opName = slots[slotIdx].ident.opName;
 
   // Only handle permute and transpose — these are the view ops that produce
@@ -864,14 +1341,12 @@ AttentionContract TritonIRBuilder::describeAttentionContract(
     return s + "]";
   };
 
-  std::string opLower = slot.ident.opName;
-  std::transform(opLower.begin(), opLower.end(), opLower.begin(), ::tolower);
-  if (opLower.size() > 2 && opLower.compare(opLower.size() - 2, 2, "bp") == 0) {
-    return reject("backward attention: the backward emitter's (dO, Q, K, V, O, L) BHSD inputs "
-                  "match no native backward op");
-  }
-  const bool dpa = opLower == "dot_product_attention_v2" || opLower == "dotproductattentionv2";
-  const bool onnx = opLower == "onnx_multi_head_attention" || opLower == "onnxmultiheadattention";
+  // Exactly two forward ops have an emitter contract. Every other attention op
+  // (v1, the multi-head and flash/GQA variants, and all *_bp backward ops, whose
+  // native inputs match no (dO, Q, K, V, O, L) BHSD backward emitter) is rejected.
+  const std::string opKey = tritonOpKey(slot);
+  const bool dpa = opKey == "dot_product_attention_v2";
+  const bool onnx = opKey == "onnx_multi_head_attention";
   if (!dpa && !onnx) return reject("no emitter contract for this attention op");
   if (n < 3 || slot.wiring.numOutputs < 1) return reject("needs Q, K, V and an output");
   for (int i = 0; i < n; i++) {
@@ -1145,10 +1620,9 @@ TritonIRModule TritonIRBuilder::buildModule(NativeSlot* slots, int startSlot, in
          cat == TritonOpCategory::COMPARISON || cat == TritonOpCategory::LOGICAL ||
          cat == TritonOpCategory::TERNARY || cat == TritonOpCategory::CAST);
     if (slot.wiring.numOutputs == 1 && cat == TritonOpCategory::IDENTITY) {
-      std::string name = slot.ident.opName;
-      std::transform(name.begin(), name.end(), name.begin(), ::tolower);
-      purePointwise = name != "assign" && (slot.wiring.numInputs == 1 ||
-          name == "broadcast_to" || name == "broadcastto");
+      const std::string opKey = tritonOpKey(slot);
+      purePointwise = opKey != "assign" && (slot.wiring.numInputs == 1 ||
+          opKey == "broadcast_to");
     }
   }
   if (purePointwise) {
@@ -1157,18 +1631,12 @@ TritonIRModule TritonIRBuilder::buildModule(NativeSlot* slots, int startSlot, in
         requestedOutputSlotIndices, numRequestedOutputs);
   }
 
-  // Route small, pure matmul segments to the dedicated 2D tiled builder.
   auto pattern = analysis.pattern;
-  bool isSmallPureMatmul = (pattern == SegmentKernelPattern::MATMUL_2D ||
-                             pattern == SegmentKernelPattern::MATMUL_EPILOGUE) && segSize <= 10;
-  if (isSmallPureMatmul) {
-    return buildMatmulModule(slots, startSlot, endSlot, totalSlots,
-                              externalInputs, numExternalInputs,
-                              outputSlots, totalOutputSlots,
-                              requestedOutputSlotIndices, numRequestedOutputs);
-  }
 
   // Mixed segments with non-element-wise ops → sectioned cooperative kernel.
+  // Matmul ranges, MATMUL_EPILOGUE included, lower here: the matmul section's
+  // K-loop projects transposes, batch, strides and alpha/beta, and every epilogue
+  // op stores its own output.
   // This handles mega-segments (WHOLE_GRAPH) and segments containing matmul,
   // attention, data movement, convolution, constant generation, or shape
   // manipulation ops that need their own grid mapping and cannot be fused
@@ -1427,9 +1895,7 @@ TritonIRModule TritonIRBuilder::buildModule(NativeSlot* slots, int startSlot, in
     if (slots[i].wiring.numInputs == 2) {
       auto cat = getOpCategoryFromName(slots[i].ident.opName);
       if (cat == TritonOpCategory::IDENTITY) {
-        std::string opL = slots[i].ident.opName;
-        std::transform(opL.begin(), opL.end(), opL.begin(), ::tolower);
-        isBroadcastToSlot = (opL == "broadcast_to" || opL == "broadcastto");
+        isBroadcastToSlot = slots[i].ident.opName == "broadcast_to";
       }
     }
     for (int inp = 0; inp < slots[i].wiring.numInputs; inp++) {
@@ -1502,7 +1968,7 @@ TritonIRModule TritonIRBuilder::buildModule(NativeSlot* slots, int startSlot, in
             // For view-producing ops (permute/transpose), compute actual strides
             // from the op's parameters — cachedShapeInfoMap has C-contiguous strides
             // from shape calculation, which is WRONG for views.
-            if (srcIdx >= 0 && srcIdx < totalSlots) {
+            if (srcIdx >= 0) {
               auto viewStrides = computeViewStridesFromOp(
                   slots, srcIdx, totalSlots, outputSlots, totalOutputSlots, cachedShapeInfoMap);
               if (!viewStrides.empty()) {
@@ -1573,7 +2039,7 @@ TritonIRModule TritonIRBuilder::buildModule(NativeSlot* slots, int startSlot, in
       for (int d = 0; d < arr.rankOf(); d++) {
         arg.strides.push_back(arr.strideAt(d));
       }
-    } else if (outIdx >= 0 && outIdx < totalSlots) {
+    } else if (outIdx >= 0) {
       auto viewStrides = computeViewStridesFromOp(
           slots, outIdx, totalSlots, outputSlots, totalOutputSlots, cachedShapeInfoMap);
       if (!viewStrides.empty()) {
@@ -1840,31 +2306,9 @@ TritonIRModule TritonIRBuilder::buildModule(NativeSlot* slots, int startSlot, in
             int64_t totalElements = 1;
             for (auto d : inputShape) totalElements *= static_cast<int64_t>(d);
 
-            // For layer_norm / layer_norm_bp with explicit axis iArgs, the normalization
-            // may span multiple axes (e.g. {1,2,3} for NCHW 4D input).
-            // rowLen = product of inputShape[axis] for each axis in iArgs.
-            // For other norm ops (softmax, rms_norm, etc.), use the last dimension.
+            // Every admitted normalization runs over the trailing axis
+            // (normalizationRejection fails the module otherwise).
             int64_t rowLen = inputShape.back();
-            {
-              std::string normSlotKey = normalizeOpToken(slots[i].ident.opName);
-              // Match both forward and backward layer_norm to get correct multi-axis rowLen.
-              // layer_norm_bp / fused_layer_norm_bp have the same iArgs axes as the forward op.
-              bool isLayerNormFwd = (normSlotKey == "layernorm"        || normSlotKey == "layernormalization" ||
-                                     normSlotKey == "layernormbp"       || normSlotKey == "layernormalizationbp" ||
-                                     normSlotKey == "fusedlayernormbp");
-              if (isLayerNormFwd && slots[i].args.numIArgs > 0 && slots[i].args.iArgs) {
-                int64_t axisRowLen = 1;
-                int inputRank = static_cast<int>(inputShape.size());
-                for (int a = 0; a < slots[i].args.numIArgs; a++) {
-                  int ax = static_cast<int>(slots[i].args.iArgs[a]);
-                  if (ax < 0) ax += inputRank;
-                  if (ax >= 0 && ax < inputRank) {
-                    axisRowLen *= static_cast<int64_t>(inputShape[ax]);
-                  }
-                }
-                if (axisRowLen > 1) rowLen = axisRowLen;
-              }
-            }
             int64_t nRows = (rowLen > 0) ? totalElements / rowLen : 1;
             // Compute paddedRowLen for ALL normalization kernels (single-row AND multi-row).
             // The normalization emitter always creates paddedRowLen-wide tensors, so blockSize
@@ -1914,8 +2358,27 @@ TritonIRModule TritonIRBuilder::buildModule(NativeSlot* slots, int startSlot, in
     // Do not apply this to fused ranges: their intermediate-buffer barrier is
     // block-local, so their producer/reduction dependencies need phase boundaries.
     if (hasReduction && startSlot == endSlot && slots[startSlot].wiring.numInputs > 0) {
-      const auto layout = buildOrderedReductionLayout(
-          resolveShapeLocal(slots[startSlot].wiring.inputSourceIndices[0]), slots[startSlot]);
+      // Same axes the emission resolves (an axes input tensor replaces iArgs);
+      // when they cannot be resolved the emission fails the module anyway.
+      auto gridAxesArray = [&](const NativeSlot& reductionSlot, std::string& why) -> NDArray* {
+        return resolveConstantAxesArray(slots, totalSlots, reductionSlot, [&](int src) -> NDArray* {
+          if (src < 0) {
+            const int ext = -(src + 1);
+            return (ext < numExternalInputs && externalInputs) ? externalInputs[ext] : nullptr;
+          }
+          return (src < totalOutputSlots && outputSlots) ? outputSlots[src] : nullptr;
+        }, why);
+      };
+      const auto gridInputShape = resolveShapeLocal(slots[startSlot].wiring.inputSourceIndices[0]);
+      std::vector<int> gridAxes;
+      bool gridAxesFromInput = false;
+      std::string gridAxesReason;
+      const bool gridAxesResolved =
+          resolveReductionAxesInput(slots[startSlot], static_cast<int>(gridInputShape.size()), gridAxesArray,
+                                    gridAxes, gridAxesFromInput, gridAxesReason);
+      const auto layout = gridAxesResolved
+          ? buildOrderedReductionLayout(gridInputShape, slots[startSlot], gridAxesFromInput ? &gridAxes : nullptr)
+          : OrderedReductionLayout{};
       if (layout.valid) {
         result.gridX = static_cast<int>(std::max<int64_t>(1,
             (static_cast<int64_t>(layout.outputLength) + blockSize - 1) / blockSize));
@@ -2014,6 +2477,23 @@ TritonIRModule TritonIRBuilder::buildModule(NativeSlot* slots, int startSlot, in
     auto it = inputHasNonRoPEAuxiliaryConsumer.find(src);
     return it != inputHasNonRoPEAuxiliaryConsumer.end() && !it->second;
   };
+  // clipbyvalue with bound inputs reads ELEMENT 0 of inputs 1 and 2 as scalars
+  // (emitClipByValueSlot loads them from their buffers). An operand read only that
+  // way is not a per-lane broadcast operand: it neither enters the generic preload
+  // nor defines the broadcast reference shape.
+  std::unordered_map<int, bool> inputHasNonClipBoundConsumer;
+  for (int si = startSlot; si <= endSlot; si++) {
+    const bool clipBounds = isDeclarableClipByValueSlot(slots[si]) && slots[si].wiring.numInputs >= 3;
+    for (int inp = 0; inp < slots[si].wiring.numInputs; inp++) {
+      const bool general = !clipBounds || inp == 0;
+      auto inserted = inputHasNonClipBoundConsumer.emplace(slots[si].wiring.inputSourceIndices[inp], general);
+      if (!inserted.second && general) inserted.first->second = true;
+    }
+  }
+  auto isClipBoundOnlyInput = [&](int src) {
+    auto it = inputHasNonClipBoundConsumer.find(src);
+    return it != inputHasNonClipBoundConsumer.end() && !it->second;
+  };
   DSP_DIAG(COMPILE,
             "TritonIRBuilder::buildModule: hasNormalization=%d normalizationTrackedInputs=%d inputArgs.size=%d",
             hasNormalization ? 1 : 0, (int)inputHasNonNormalizationConsumer.size(), (int)inputArgs.size());
@@ -2032,7 +2512,9 @@ TritonIRModule TritonIRBuilder::buildModule(NativeSlot* slots, int startSlot, in
   // Fallback: if output shapes are unavailable (empty), use max input element count/shape
   if (maxOutputElements <= 1) {
     for (auto& iarg : inputArgs) {
-      if (isNormalizationOnlyInput(iarg.slotIndex) || isRoPEAuxiliaryOnlyInput(iarg.slotIndex)) continue;
+      if (isNormalizationOnlyInput(iarg.slotIndex) || isRoPEAuxiliaryOnlyInput(iarg.slotIndex) ||
+          isClipBoundOnlyInput(iarg.slotIndex))
+        continue;
       LongType iElems = 1;
       for (auto d : iarg.shape) iElems *= d;
       if (iElems > maxOutputElements) {
@@ -2064,6 +2546,7 @@ TritonIRModule TritonIRBuilder::buildModule(NativeSlot* slots, int startSlot, in
       continue;
     }
     if (isRoPEAuxiliaryOnlyInput(arg.slotIndex)) continue;
+    if (isClipBoundOnlyInput(arg.slotIndex)) continue;
     
     auto funcArg = getBufferArg(a);  // tt.ptr<elemType>
 
@@ -2248,6 +2731,10 @@ TritonIRModule TritonIRBuilder::buildModule(NativeSlot* slots, int startSlot, in
     }
     return (srcIdx >= 0 && srcIdx < totalOutputSlots && outputSlots) ? outputSlots[srcIdx] : nullptr;
   };
+  // A reduction's axes tensor (input 1) when its values are fixed for every execution.
+  auto getSlotAxesArray = [&](const NativeSlot& reductionSlot, std::string& why) -> NDArray* {
+    return resolveConstantAxesArray(slots, totalSlots, reductionSlot, resolveArr, why);
+  };
 
   // Helper lambda: get kernel arg pointer for a given slot index
   auto getSlotArgPtr = [&](int slotIdx) -> mlir::Value {
@@ -2336,7 +2823,42 @@ TritonIRModule TritonIRBuilder::buildModule(NativeSlot* slots, int startSlot, in
     return val;
   };
 
+  // Every output a later slot in this range reads, and every output this kernel
+  // stores, must carry an SSA value once its producing slot has been lowered. A
+  // slot that leaves one unset (missing op-table row, missing operand value, a
+  // branch without a lowering) was not computed by this kernel, so the module is
+  // discarded and the segment runs natively — never a kernel that skips an op.
+  std::unordered_set<int> requiredSlotOutputs;
+  for (const auto& arg : outputArgs) requiredSlotOutputs.insert(arg.slotIndex);
+  for (int s = startSlot; s <= endSlot; s++) {
+    for (int inp = 0; inp < slots[s].wiring.numInputs; inp++) {
+      requiredSlotOutputs.insert(slots[s].wiring.inputSourceIndices[inp]);
+    }
+  }
+  int pendingLoweredSlot = -1;
+  auto lowerSlotLeftOutputUnset = [&](int sIdx) -> int {
+    for (int o = 0; o < slots[sIdx].wiring.numOutputs; o++) {
+      const int outIdx = slots[sIdx].wiring.outputSlotIndices[o];
+      if (!requiredSlotOutputs.count(outIdx)) continue;
+      if (normInlineStoredOutputs.count(outIdx)) continue;
+      if (ssaValues.find(outIdx) == ssaValues.end()) return outIdx;
+    }
+    return -1;
+  };
+
   for (int si = startSlot; si <= endSlot; si++, catIdx++) {
+    if (pendingLoweredSlot >= 0) {
+      const int unsetOut = lowerSlotLeftOutputUnset(pendingLoweredSlot);
+      if (unsetOut >= 0) {
+        DSP_DIAG_SLOT(FALLBACK, pendingLoweredSlot,
+                      "TritonIRBuilder::buildModule: slot %d (%s) produced no value for output slot %d. "
+                      "Failing module build so the segment runs natively.",
+                      pendingLoweredSlot, slots[pendingLoweredSlot].ident.opName.c_str(), unsetOut);
+        result.valid = false;
+        return result;
+      }
+      pendingLoweredSlot = -1;
+    }
     auto& slot = slots[si];
     auto cat = categories[catIdx];
 
@@ -2358,8 +2880,10 @@ TritonIRModule TritonIRBuilder::buildModule(NativeSlot* slots, int startSlot, in
       for (int inp = 0; inp < slot.wiring.numInputs; inp++) {
         int srcIdx = slot.wiring.inputSourceIndices[inp];
         auto srcShape = resolveShapeLocal(srcIdx);
-        const char* srcOp = "EXT";
-        if (srcIdx >= 0 && srcIdx < totalSlots) srcOp = slots[srcIdx].ident.opName.c_str();
+        // srcIdx is an output-slot index, not a step index: label it with the producing op.
+        const char* srcOp = srcIdx < 0 ? "EXT" : "?";
+        const int srcStep = dsp::findProducingStepForOutputSlot(slots, totalSlots, srcIdx);
+        if (srcStep >= 0) srcOp = slots[srcStep].ident.opName.c_str();
         bool exists = false;
         LongType len = -1;
         if (srcIdx >= 0 && srcIdx < totalOutputSlots && outputSlots && outputSlots[srcIdx]) {
@@ -2398,8 +2922,20 @@ TritonIRModule TritonIRBuilder::buildModule(NativeSlot* slots, int startSlot, in
       }
     }
 
+    // Every slot of the range is lowered or the module is discarded: a mappable op
+    // with no op-table row has no lowering here, so skipping it would ship a kernel
+    // that never computes it. Frozen slots are loaded from their buffers, not lowered.
+    pendingLoweredSlot = si;
     auto it = opTable.find(slot.ident.opName);
-    if (it == opTable.end()) continue;
+    if (it == opTable.end()) {
+      if (slot.frozenConstantSlot() && lowerSlotLeftOutputUnset(si) < 0) continue;
+      DSP_DIAG_SLOT(FALLBACK, si,
+                    "TritonIRBuilder::buildModule: op '%s' at slot %d has no Triton op-table row. "
+                    "Failing module build so the segment runs natively.",
+                    slot.ident.opName.c_str(), si);
+      result.valid = false;
+      return result;
+    }
     const auto& mapping = it->second;
     opsEmitted++;
 
@@ -2429,29 +2965,14 @@ TritonIRModule TritonIRBuilder::buildModule(NativeSlot* slots, int startSlot, in
     }
 
     if (cat == TritonOpCategory::BINARY_ELEMENTWISE) {
-      // Binary: needs two inputs (except pow which can be unary with scalar exponent in tArgs)
+      // Binary: needs two inputs. The scalar-exponent pow is the separate UNARY
+      // "pow" row, so a BINARY slot with fewer inputs has no exact lowering:
+      // fail the module build so the segment runs natively.
       if (slot.wiring.numInputs < 2) {
-        // Special case: pow with scalar exponent in tArgs (unary mode)
-        std::string opLower2 = slot.ident.opName;
-        std::transform(opLower2.begin(), opLower2.end(), opLower2.begin(), ::tolower);
-        if (opLower2 == "pow" && slot.wiring.numInputs >= 1) {
-          int inputSrc = slot.wiring.inputSourceIndices[0];
-          auto inputIt = ssaValues.find(inputSrc);
-          if (inputIt != ssaValues.end()) {
-            auto opResult = emitUnaryElementwise(builder, loc, mapping, slot, inputIt->second, blockSize);
-            opResult = emulateNativePrecision(opResult, si);
-            for (int o = 0; o < slot.wiring.numOutputs; o++) {
-              ssaValues[slot.wiring.outputSlotIndices[o]] = opResult;
-            }
-          } else {
-            DSP_DIAG_SLOT(FALLBACK, si, "TritonIRBuilder: missing SSA value for unary pow at slot %d (src=%d)",
-                      si, inputSrc);
-          }
-          continue;
-        }
-        DSP_DIAG_SLOT(FALLBACK, si, "TritonIRBuilder: binary op '%s' at slot %d has < 2 inputs",
+        DSP_DIAG_SLOT(FALLBACK, si, "TritonIRBuilder: binary op '%s' at slot %d has < 2 inputs — "
+                      "failing module build",
                   slot.ident.opName.c_str(), si);
-        continue;
+        return result;  // valid = false; frees the owned context
       }
 
       int lhsSrc = slot.wiring.inputSourceIndices[0];
@@ -2495,29 +3016,33 @@ TritonIRModule TritonIRBuilder::buildModule(NativeSlot* slots, int startSlot, in
       }
 
       mlir::Value opResult;
-      // ClipByValue with tensor min/max: use loaded SSA inputs, not tArgs
-      {
-        std::string ol = slot.ident.opName;
-        std::transform(ol.begin(), ol.end(), ol.begin(), ::tolower);
-        if ((ol == "clipbyvalue" || ol == "clip_by_value" || ol == "clamp")
-            && slot.wiring.numInputs >= 3) {
-          auto minIt = ssaValues.find(slot.wiring.inputSourceIndices[1]);
-          auto maxIt = ssaValues.find(slot.wiring.inputSourceIndices[2]);
-          if (minIt != ssaValues.end() && maxIt != ssaValues.end()) {
-            auto elTy = mlir::cast<mlir::RankedTensorType>(
-                inputIt->second.getType()).getElementType();
-            if (mlir::isa<mlir::FloatType>(elTy)) {
-              auto cl = builder.create<mlir::arith::MaximumFOp>(loc, inputIt->second, minIt->second);
-              opResult = builder.create<mlir::arith::MinimumFOp>(loc, cl, maxIt->second);
-            } else {
-              auto cl = builder.create<mlir::arith::MaxSIOp>(loc, inputIt->second, minIt->second);
-              opResult = builder.create<mlir::arith::MinSIOp>(loc, cl, maxIt->second);
-            }
-          }
+      if (isClipByValueSlot(slot)) {
+        // Both clip_by_value calling conventions (and the legacy ClipByValue transform) with the native bound contract
+        // (emitNativeClipByValue). A form that cannot be expressed exactly fails the
+        // module build so the segment runs natively — never a different clip.
+        auto dtypeOf = [&](int src) -> DataType {
+          if (auto* arr = resolveArr(src)) return arr->dataType();
+          auto argIt = slotToArgIdx.find(src);
+          return argIt != slotToArgIdx.end() ? result.args[argIt->second].dtype : DataType::UNKNOWN;
+        };
+        const DataType xDtype = dtypeOf(inputSrc);
+        mlir::Type xStorageType;
+        if (xDtype != DataType::UNKNOWN) xStorageType = getMLIRType(builder, xDtype);
+        std::string reason;
+        opResult = emitClipByValueSlot(builder, loc, slots, startSlot, endSlot, si, inputIt->second,
+                                       xDtype, xStorageType, getSlotArgPtr, dtypeOf,
+                                       getSlotElementCount, reason);
+        if (!opResult) {
+          DSP_DIAG_SLOT(FALLBACK, si,
+                        "TritonIRBuilder::buildModule: clip_by_value at slot %d cannot be lowered with "
+                        "native semantics (%s). Failing module build.",
+                        si, reason.c_str());
+          result.valid = false;
+          return result;
         }
-      }
-      if (!opResult)
+      } else {
         opResult = emitUnaryElementwise(builder, loc, mapping, slot, inputIt->second, blockSize);
+      }
       opResult = emulateNativePrecision(opResult, si);
 
       for (int o = 0; o < slot.wiring.numOutputs; o++) {
@@ -2631,10 +3156,8 @@ TritonIRModule TritonIRBuilder::buildModule(NativeSlot* slots, int startSlot, in
       // For assign(target, source): output = source = input[1]
       // For identity(x): output = x = input[0]
       // For broadcast_to(data, shape): output = data = input[0]
-      std::string identOpL = slot.ident.opName;
-      std::transform(identOpL.begin(), identOpL.end(), identOpL.begin(), ::tolower);
       int inputIdx;
-      if (identOpL == "broadcast_to" || identOpL == "broadcastto") {
+      if (slot.ident.opName == "broadcast_to") {
         inputIdx = 0;  // forward data tensor, not shape tensor
       } else {
         inputIdx = (slot.wiring.numInputs >= 2) ? 1 : 0;
@@ -2706,9 +3229,10 @@ TritonIRModule TritonIRBuilder::buildModule(NativeSlot* slots, int startSlot, in
       // Unlike elementwise ops, reduction changes tensor size, so we can't use the SSA value
       // (which was loaded using output offsets). Instead, directly load from input buffer.
       if (slot.wiring.numInputs < 1) {
-        DSP_DIAG_SLOT(FALLBACK, si, "TritonIRBuilder: reduction op '%s' at slot %d has no inputs",
-                  slot.ident.opName.c_str(), si);
-        continue;
+        DSP_DIAG_SLOT(FALLBACK, si, "TritonIRBuilder: reduction op '%s' at slot %d has no inputs. "
+                      "Failing module build.", slot.ident.opName.c_str(), si);
+        result.valid = false;
+        return result;
       }
       int inputSrc = slot.wiring.inputSourceIndices[0];
 
@@ -2716,11 +3240,24 @@ TritonIRModule TritonIRBuilder::buildModule(NativeSlot* slots, int startSlot, in
       auto inputShape = resolveShapeLocal(inputSrc);
       int inputRank = static_cast<int>(inputShape.size());
       if (inputRank == 0) {
-        DSP_DIAG_SLOT(SHAPE, si, "TritonIRBuilder: reduction op '%s' has no input shape info", slot.ident.opName.c_str());
-        continue;
+        DSP_DIAG_SLOT(FALLBACK, si, "TritonIRBuilder: reduction op '%s' has no input shape info. "
+                      "Failing module build.", slot.ident.opName.c_str());
+        result.valid = false;
+        return result;
+      }
+      std::vector<int> inputReductionAxes;
+      bool axesFromInput = false;
+      std::string axesReason;
+      if (!resolveReductionAxesInput(slot, inputRank, getSlotAxesArray, inputReductionAxes,
+                                     axesFromInput, axesReason)) {
+        DSP_DIAG_SLOT(FALLBACK, si,
+                      "TritonIRBuilder: reduction op '%s' at slot %d: %s. Failing module build.",
+                      slot.ident.opName.c_str(), si, axesReason.c_str());
+        result.valid = false;
+        return result;
       }
       const OrderedReductionLayout reductionLayout =
-          buildOrderedReductionLayout(inputShape, slot);
+          buildOrderedReductionLayout(inputShape, slot, axesFromInput ? &inputReductionAxes : nullptr);
       if (!reductionLayout.valid) {
         DSP_DIAG_SLOT(FALLBACK, si,
                       "TritonIRBuilder: reduction op '%s' at slot %d has invalid axes/shape",
@@ -2740,8 +3277,10 @@ TritonIRModule TritonIRBuilder::buildModule(NativeSlot* slots, int startSlot, in
       // (reductionInputSlots), store the SSA value to the buffer first.
       auto inputArgIt = slotToArgIdx.find(inputSrc);
       if (inputArgIt == slotToArgIdx.end()) {
-        DSP_DIAG_SLOT(FALLBACK, si, "TritonIRBuilder: reduction input slot %d not found in kernel args — cannot compile segmented reduction", inputSrc);
-        continue;
+        DSP_DIAG_SLOT(FALLBACK, si, "TritonIRBuilder: reduction input slot %d not found in kernel args — cannot "
+                      "compile segmented reduction. Failing module build.", inputSrc);
+        result.valid = false;
+        return result;
       }
       // If this is a reduction input slot (internal intermediate forced to have a buffer),
       // store the SSA value to the buffer NOW so we can load from it with proper offsets
@@ -3134,161 +3673,23 @@ TritonIRModule TritonIRBuilder::buildModule(NativeSlot* slots, int startSlot, in
           outputType = mlir::RankedTensorType::get(outShape64, elemType);
         }
       }
-      std::string normKey = normalizeOpToken(slot.ident.opName);
-
-      // ── Normalization backward ops (rms_norm_bp, layer_norm_bp, fused_layer_norm_bp) ──
-      // These produce MULTIPLE outputs (dx + dgamma [+ dbeta]) and write them directly
-      // via tt.store/tt.atomic_add.  They do NOT go through the forward emitNormalizationOp path.
+      const std::string normKey = tritonOpKey(slot);
       {
-        // normalizeOpToken strips underscores and lowercases: rms_norm_bp -> rmsnormbp
-        bool isNormBp = (normKey == "rmsnormbp"           ||
-                         normKey == "layernormbp"          ||
-                         normKey == "layernormalizationbp" ||
-                         normKey == "fusedlayernormbp");
-        if (isNormBp) {
-          // Helper: load a row-tensor from a slot index.
-          // rowWise=true  -> x / dy (offset by pid * logicalRowLen)
-          // rowWise=false -> gamma / beta (column-indexed, no row offset)
-          auto loadBpInput = [&](int inputPos, bool rowWise) -> mlir::Value {
-            if (inputPos >= slot.wiring.numInputs) return mlir::Value();
-            int src = slot.wiring.inputSourceIndices[inputPos];
-
-            auto buildLoad = [&](mlir::Value bufArg, mlir::Type elemTy, int64_t logLen) -> mlir::Value {
-              int64_t padLen = 1;
-              while (padLen < logLen) padLen <<= 1;
-              auto i32Ty    = builder.getI32Type();
-              auto idxTy    = mlir::RankedTensorType::get({padLen}, i32Ty);
-              auto ptrTy    = mlir::cast<mlir::triton::PointerType>(bufArg.getType());
-              auto ptrTenTy = mlir::RankedTensorType::get({padLen}, ptrTy);
-              auto dataTy   = mlir::RankedTensorType::get({padLen}, elemTy);
-
-              auto range = builder.create<mlir::triton::MakeRangeOp>(loc, idxTy, 0, padLen);
-              mlir::Value baseOff;
-              if (rowWise && normMultiRow && normRowOffset) {
-                auto splatOff = builder.create<mlir::triton::SplatOp>(loc, idxTy, normRowOffset);
-                baseOff = builder.create<mlir::arith::AddIOp>(loc, splatOff, range);
-              } else {
-                baseOff = range;
-              }
-
-              auto lenConst = builder.create<mlir::arith::ConstantIntOp>(loc, logLen, 32);
-              auto lenSplat = builder.create<mlir::triton::SplatOp>(loc, idxTy, lenConst);
-              auto localMask = builder.create<mlir::arith::CmpIOp>(
-                  loc, mlir::arith::CmpIPredicate::slt, range, lenSplat);
-
-              auto splatPtr = builder.create<mlir::triton::SplatOp>(loc, ptrTenTy, bufArg);
-              auto ptrs    = builder.create<mlir::triton::AddPtrOp>(loc, ptrTenTy, splatPtr, baseOff);
-              // Build a zero constant compatible with the element type
-              mlir::Value zero;
-              if (mlir::isa<mlir::FloatType>(elemTy)) {
-                zero = builder.create<mlir::arith::ConstantOp>(
-                    loc, builder.getFloatAttr(elemTy, 0.0));
-              } else {
-                zero = builder.create<mlir::arith::ConstantOp>(
-                    loc, builder.getIntegerAttr(elemTy, 0));
-              }
-              auto zeroTen = builder.create<mlir::triton::SplatOp>(loc, dataTy, zero);
-              return builder.create<mlir::triton::LoadOp>(
-                  loc, ptrs, localMask, zeroTen,
-                  mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
-            };
-
-            // External input
-            if (src < 0) {
-              int extIdx2 = -(src + 1);
-              if (extIdx2 >= numExternalInputs || !externalInputs[extIdx2]) return mlir::Value();
-              auto argIt = std::find_if(result.args.begin(), result.args.end(),
-                  [src](const TritonKernelArg& a){ return a.slotIndex == src; });
-              if (argIt == result.args.end()) return mlir::Value();
-              auto bufArg = getBufferArg(static_cast<int>(argIt - result.args.begin()));
-              if (!bufArg) return mlir::Value();
-              auto sideShape = resolveShapeLocal(src);
-              if (sideShape.empty()) return mlir::Value();
-              // rowWise (x/dy): use logicalRowLen.
-              // non-rowWise (gamma/beta): use last dim (1-D column vector length = logicalRowLen).
-              int64_t logLen = rowWise ? logicalRowLen : static_cast<int64_t>(sideShape.back());
-              auto elemTy2 = getMLIRType(builder, externalInputs[extIdx2]->dataType());
-              return buildLoad(bufArg, elemTy2, logLen);
-            }
-            // Internal SSA
-            auto ssaIt = ssaValues.find(src);
-            if (ssaIt != ssaValues.end()) return ssaIt->second;
-            // Try from kernel args
-            auto argIt = slotToArgIdx.find(src);
-            if (argIt == slotToArgIdx.end()) return mlir::Value();
-            auto bufArg = getBufferArg(argIt->second);
-            if (!bufArg) return mlir::Value();
-            auto ptrTy = mlir::cast<mlir::triton::PointerType>(bufArg.getType());
-            return buildLoad(bufArg, ptrTy.getPointeeType(), logicalRowLen);
-          };
-
-          // Input positions:
-          //   rms_norm_bp:         x=input[0], dy=input[1]
-          //   layer_norm_bp:       x=input[0], gamma=input[1], dy=last
-          //   fused_layer_norm_bp: x=input[0], gamma=input[1], dy=input[2]
-          bool isRmsBp = (normKey == "rmsnormbp");
-          bool isFusedLayerNormBp = (normKey == "fusedlayernormbp");
-          mlir::Value bpX     = inputValue;                         // input[0] always = x
-          // dy (upstream gradient) position:
-          //   rms_norm_bp:         input[1]
-          //   fused_layer_norm_bp: input[2] (dy always at 2, bias at 3 if present)
-          //   layer_norm_bp:       last input (input[2] without bias, input[3] with bias)
-          int dyInputIdx;
-          if (isRmsBp) {
-            dyInputIdx = 1;
-          } else if (isFusedLayerNormBp) {
-            dyInputIdx = 2;
-          } else {
-            // layer_norm_bp: dy is the last input (numInputs - 1)
-            dyInputIdx = slot.wiring.numInputs - 1;
-          }
-          mlir::Value bpDy    = loadBpInput(dyInputIdx, /*rowWise=*/true);
-          mlir::Value bpGamma = isRmsBp ? mlir::Value() : loadBpInput(1, /*rowWise=*/false);
-
-          if (!bpX || !bpDy) {
-            DSP_DIAG_SLOT(FALLBACK, si, "TritonIRBuilder: backward norm '%s' at slot %d: missing dy or x",
-                          slot.ident.opName.c_str(), si);
-            continue;
-          }
-
-          // Output pointers: dx=output[0], dgamma=output[1], dbeta=output[2]
-          auto getOutPtr = [&](int outPos) -> mlir::Value {
-            if (outPos >= slot.wiring.numOutputs) return mlir::Value();
-            return getSlotArgPtr(slot.wiring.outputSlotIndices[outPos]);
-          };
-          mlir::Value bpDxPtr     = getOutPtr(0);
-          mlir::Value bpDgammaPtr = getOutPtr(1);
-          mlir::Value bpDbetaPtr  = getOutPtr(2);
-
-          float bpEps = (slot.args.numTArgs > 0 && slot.args.tArgs)
-                        ? static_cast<float>(slot.args.tArgs[0]) : 1e-5f;
-
-          // rowBase: for multiRow = pid * logicalRowLen; else 0
-          mlir::Value bpRowBase = (normMultiRow && normRowOffset)
-              ? normRowOffset
-              : builder.create<mlir::arith::ConstantIntOp>(loc, 0, 32).getResult();
-
-          bool bpOk = emitNormalizationBackwardSection(
-              builder, loc, slot.ident.opName,
-              bpDy, bpX, bpGamma,
-              /*mean=*/mlir::Value(), /*invStd=*/mlir::Value(),
-              bpEps, logicalRowLen, bpRowBase,
-              bpDxPtr, bpDgammaPtr, bpDbetaPtr);
-
-          if (!bpOk) {
-            DSP_DIAG_SLOT(FALLBACK, si, "TritonIRBuilder: emitNormalizationBackwardSection failed for '%s' at slot %d",
-                          slot.ident.opName.c_str(), si);
-            continue;
-          }
-
-          // Mark all outputs as inline-stored (skip generic store loop)
-          for (int o = 0; o < slot.wiring.numOutputs; o++) {
-            int outS = slot.wiring.outputSlotIndices[o];
-            normInlineStoredOutputs.insert(outS);
-            // Provide a placeholder SSA value for downstream consumers
-            ssaValues[outS] = inputValue;  // same shape as x/dx
-          }
-          continue;  // Skip the forward normalization path below
+        const bool isSkipRms = normKey == "skip_rms_norm";
+        auto operandType = [&](int pos) {
+          return pos < slot.wiring.numInputs ? resolveDtypeLocal(slot.wiring.inputSourceIndices[pos])
+                                             : DataType::UNKNOWN;
+        };
+        const std::string rejection = normalizationRejection(
+            slot, normKey, static_cast<int>(inputShape.size()), resolveDtypeLocal(inputSrc),
+            operandType(isSkipRms ? 2 : 1), operandType(isSkipRms ? 3 : 2));
+        if (!rejection.empty()) {
+          DSP_DIAG_SLOT(FALLBACK, si,
+                        "TritonIRBuilder::buildModule: normalization '%s' at slot %d %s. "
+                        "Failing module build so the segment runs natively.",
+                        slot.ident.opName.c_str(), si, rejection.c_str());
+          result.valid = false;
+          return result;
         }
       }
 
@@ -3363,12 +3764,9 @@ TritonIRModule TritonIRBuilder::buildModule(NativeSlot* slots, int startSlot, in
 
       mlir::Value scaleVal, biasVal, meanVal, varianceVal;
       mlir::Value hiddenValue;  // pre-norm hidden for skip_rms_norm output[1]
-      if (normKey == "batchnorm") {
-        meanVal = getNormInput(1);
-        varianceVal = getNormInput(2);
-        scaleVal = getNormInput(3);
-        biasVal = getNormInput(4);
-      } else if (normKey == "skiprmsnorm") {
+      // batchnorm has no op-table row (no NORMALIZATION emitter), so no slot
+      // here needs mean/variance operands.
+      if (normKey == "skip_rms_norm") {
         // skip_rms_norm: input[0]=x, input[1]=skip, input[2]=gamma, input[3]=bias(optional)
         // The skip tensor has the SAME shape as x (full row), so it must be loaded
         // with row-wise addressing (paddedRowLen, makeRowOffsetRange), NOT via
@@ -3425,8 +3823,8 @@ TritonIRModule TritonIRBuilder::buildModule(NativeSlot* slots, int startSlot, in
               int intArgIdx = intArgIt - result.args.begin();
               auto intBufArg = getBufferArg(intArgIdx);
               if (intBufArg) {
-                auto skipElemType = getElementType(inputValue);
                 auto skipPtrType = mlir::cast<mlir::triton::PointerType>(intBufArg.getType());
+                auto skipElemType = skipPtrType.getPointeeType();
                 auto skipRange = builder.create<mlir::triton::MakeRangeOp>(loc,
                     mlir::RankedTensorType::get({paddedRowLen}, builder.getI32Type()), 0, paddedRowLen);
                 auto skipRowOffsets = makeRowOffsetRange(skipRange);
@@ -3448,25 +3846,37 @@ TritonIRModule TritonIRBuilder::buildModule(NativeSlot* slots, int startSlot, in
               }
             }
           }
-          if (skipVal) {
-            // Cast both operands to a common float type before adding.
-            // inputValue and skipVal may be integer (e.g. i64) when the skip
-            // connection comes from a strided_slice output of an INT64 array.
-            // arith.addf requires floating-point operands — promote to f32 if needed.
-            auto commonFTy = mlir::isa<mlir::FloatType>(getElementType(inputValue))
-                                 ? getElementType(inputValue)
-                                 : builder.getF32Type();
-            inputValue = castTo(builder, loc, inputValue, commonFTy);
-            skipVal = castTo(builder, loc, skipVal, commonFTy);
-            inputValue = builder.create<mlir::arith::AddFOp>(loc, inputValue, skipVal);
+          if (!skipVal) {
+            DSP_DIAG_SLOT(FALLBACK, si,
+                          "TritonIRBuilder::buildModule: skip_rms_norm at slot %d has no loadable skip operand. "
+                          "Failing module build so the segment runs natively.", si);
+            result.valid = false;
+            return result;
           }
+          scaleVal = getNormInput(2);
+          mlir::Value skipBias = getNormInput(3);
+          if (!scaleVal || (slot.wiring.numInputs > 3 && !skipBias)) {
+            DSP_DIAG_SLOT(FALLBACK, si,
+                          "TritonIRBuilder::buildModule: skip_rms_norm at slot %d has no loadable gamma or bias. "
+                          "Failing module build so the segment runs natively.", si);
+            result.valid = false;
+            return result;
+          }
+          // inputValue was loaded from its buffer, so its element type is the storage type T.
+          inputValue = emitSkipRmsResidual(builder, loc, inputValue, skipVal, skipBias, scaleVal,
+                                           getElementType(inputValue), hiddenValue);
         }
-        hiddenValue = inputValue;  // save pre-norm hidden for output[1]
-        scaleVal = getNormInput(2);
-        biasVal = getNormInput(3);
       } else {
         scaleVal = getNormInput(1);
         biasVal = getNormInput(2);
+        if ((slot.wiring.numInputs > 1 && !scaleVal) || (slot.wiring.numInputs > 2 && !biasVal)) {
+          DSP_DIAG_SLOT(FALLBACK, si,
+                        "TritonIRBuilder::buildModule: normalization '%s' at slot %d has no loadable gain or bias. "
+                        "Failing module build so the segment runs natively.",
+                        slot.ident.opName.c_str(), si);
+          result.valid = false;
+          return result;
+        }
       }
 
       // Read epsilon from tArgs (first float argument), default 1e-5 if not set
@@ -3502,9 +3912,10 @@ TritonIRModule TritonIRBuilder::buildModule(NativeSlot* slots, int startSlot, in
             int outArgIdx = outArgIt - result.args.begin();
             auto outBufArg = getBufferArg(outArgIdx);
             if (outBufArg) {
-              auto elemType = getElementType(outVal);
-              auto ptrType = mlir::triton::PointerType::get(elemType, 1);
+              // Store in the buffer's dtype: the normalized value is computed in AccT.
+              auto ptrType = mlir::cast<mlir::triton::PointerType>(outBufArg.getType());
               auto ptrTensorType = mlir::RankedTensorType::get({paddedRowLen}, ptrType);
+              mlir::Value storeVal = castTo(builder, loc, outVal, ptrType.getPointeeType());
 
               // Offsets: row offset + range[0..paddedRowLen)
               auto storeRange = builder.create<mlir::triton::MakeRangeOp>(loc,
@@ -3520,7 +3931,7 @@ TritonIRModule TritonIRBuilder::buildModule(NativeSlot* slots, int startSlot, in
               auto storeMask = builder.create<mlir::arith::CmpIOp>(loc,
                   mlir::arith::CmpIPredicate::slt, storeRange, storeMaskSplat);
 
-              builder.create<mlir::triton::StoreOp>(loc, outPtrs, outVal, storeMask,
+              builder.create<mlir::triton::StoreOp>(loc, outPtrs, storeVal, storeMask,
                   mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL);
               normInlineStoredOutputs.insert(outSlot);
             }
@@ -3547,9 +3958,10 @@ TritonIRModule TritonIRBuilder::buildModule(NativeSlot* slots, int startSlot, in
             int outArgIdx = outArgIt - result.args.begin();
             auto outBufArg = getBufferArg(outArgIdx);
             if (outBufArg) {
-              auto elemType = getElementType(outVal);
-              auto ptrType = mlir::triton::PointerType::get(elemType, 1);
+              // Store in the buffer's dtype: the normalized value is computed in AccT.
+              auto ptrType = mlir::cast<mlir::triton::PointerType>(outBufArg.getType());
               auto ptrTensorType = mlir::RankedTensorType::get({paddedRowLen}, ptrType);
+              mlir::Value storeVal = castTo(builder, loc, outVal, ptrType.getPointeeType());
 
               // Offsets: range[0..paddedRowLen)
               auto storeRange = builder.create<mlir::triton::MakeRangeOp>(loc,
@@ -3564,7 +3976,7 @@ TritonIRModule TritonIRBuilder::buildModule(NativeSlot* slots, int startSlot, in
               auto storeMask = builder.create<mlir::arith::CmpIOp>(loc,
                   mlir::arith::CmpIPredicate::slt, storeRange, storeMaskSplat);
 
-              builder.create<mlir::triton::StoreOp>(loc, outPtrs, outVal, storeMask,
+              builder.create<mlir::triton::StoreOp>(loc, outPtrs, storeVal, storeMask,
                   mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL);
               normInlineStoredOutputs.insert(outSlot);
             }
@@ -3575,22 +3987,8 @@ TritonIRModule TritonIRBuilder::buildModule(NativeSlot* slots, int startSlot, in
       }
 
     } else if (cat == TritonOpCategory::MATMUL) {
-      // ── Check for fused_two_layer_mlp before generic matmul path ──
-      {
-        std::string opLower = slot.ident.opName;
-        std::transform(opLower.begin(), opLower.end(), opLower.begin(), ::tolower);
-        if ((opLower == "fused_two_layer_mlp" || opLower == "fusedtwolayermlp") &&
-            slot.wiring.numInputs >= 5 && slot.wiring.numOutputs >= 1) {
-          // This op needs the sectioned module builder; mark unsupported in 1D path
-          // so it falls through to native execution rather than crashing.
-          DSP_DIAG(FALLBACK, "fused_two_layer_mlp at slot %d — requires sectioned module, "
-                   "skipping in 1D elementwise builder", si);
-          goto next_slot;
-        }
-      }
       // ─── MATMUL: per-element scalar K-loop matmul (correct, no tensor cores) ───
       // For standalone matmul ops within a 1D element-wise segment.
-      // Small pure-matmul segments go through buildMatmulModule instead.
       if (slot.wiring.numInputs >= 2 && slot.wiring.numOutputs >= 1) {
         int aSrc = slot.wiring.inputSourceIndices[0];
         int bSrc = slot.wiring.inputSourceIndices[1];
@@ -3761,8 +4159,9 @@ TritonIRModule TritonIRBuilder::buildModule(NativeSlot* slots, int startSlot, in
 
     } else if (cat == TritonOpCategory::CONSTANT_GENERATION) {
       // Constant generation ops (shape_of, create, set_scalar, ones_as, range):
-      // These produce constant or computed values independent of input data.
       // In the 1D kernel, emit appropriate constant splats or ranges.
+      // Values come from op args and operand metadata, never from a buffer: by
+      // build time a warmup color may have given the output's storage to a later slot.
       DataType outDtype = FLOAT32;
       if (slot.wiring.numOutputs > 0) {
         int outIdx = slot.wiring.outputSlotIndices[0];
@@ -3771,39 +4170,26 @@ TritonIRModule TritonIRBuilder::buildModule(NativeSlot* slots, int startSlot, in
       auto elemType = getMLIRType(builder, outDtype);
       auto tensorType = mlir::RankedTensorType::get({blockSize}, elemType);
 
-      std::string opLower = slot.ident.opName;
-      std::transform(opLower.begin(), opLower.end(), opLower.begin(), ::tolower);
+      // Exact declared names; tritonOpKey maps the zeros_like/zeroslike synonyms to zeros_as.
+      const std::string opKey = tritonOpKey(slot);
 
       mlir::Value opResult;
-      if (opLower == "ones_as" || opLower == "oneslike" || opLower == "ones_like") {
+      if (opKey == "ones_as") {
         // Fill with 1.0 / 1
         opResult = splatConstantF32(builder, loc, tensorType, 1.0f);
-      } else if (opLower == "create" || opLower == "set_scalar") {
-        // create/set_scalar: produce constant fill value.
-        // Try tArgs first, then fall back to reading from the warmup output array.
-        float fillVal = 0.0f;
-        bool foundVal = false;
-        if (slot.args.numTArgs > 0 && slot.args.tArgs) {
-          fillVal = static_cast<float>(slot.args.tArgs[0]);
-          foundVal = true;
-        }
-        if (!foundVal && slot.wiring.numOutputs > 0) {
-          int outIdx = slot.wiring.outputSlotIndices[0];
-          auto* arr = resolveArr(outIdx);
-          if (arr && arr->lengthOf() > 0) {
-            arr->syncToHost();
-            fillVal = arr->e<float>(0);
-            foundVal = true;
-          }
-        }
+      } else if (opKey == "create" || opKey == "set_scalar") {
+        // create zero-fills its output (or leaves it unset when not initialized),
+        // so the fill is 0 unless a tArg supplies it.
+        const float fillVal =
+            (slot.args.numTArgs > 0 && slot.args.tArgs) ? static_cast<float>(slot.args.tArgs[0]) : 0.0f;
         opResult = splatConstantF32(builder, loc, tensorType, fillVal);
-      } else if (opLower == "range") {
+      } else if (opKey == "min_max_datatype") {
+        opResult = emitDatatypeLimitSplat(builder, loc, tensorType, slot, outDtype, si);
+      } else if (opKey == "range") {
         // range(start, stop, step): produce broadcast-safe values using global offsets.
         // The range output has rangeLen elements; when downstream ops have more elements,
         // we use modular indexing: value[i] = start + step * (offsets % rangeLen).
-        float start = 0.0f, step = 1.0f;
-        if (slot.args.numTArgs >= 1 && slot.args.tArgs) start = static_cast<float>(slot.args.tArgs[0]);
-        if (slot.args.numTArgs >= 3 && slot.args.tArgs) step = static_cast<float>(slot.args.tArgs[2]);
+        const auto [start, step] = rangeStartAndDelta(slot, si);
 
         // Determine range output length from the output array's shape
         int rangeLen = blockSize;
@@ -3828,54 +4214,71 @@ TritonIRModule TritonIRBuilder::buildModule(NativeSlot* slots, int startSlot, in
         auto scaled = builder.create<mlir::arith::MulFOp>(loc, floatOffsets, stepSplat);
         opResult = builder.create<mlir::arith::AddFOp>(loc, startSplat, scaled);
         opResult = castTo(builder, loc, opResult, elemType);
-      } else if (opLower == "shape_of") {
-        // shape_of(x): output = shape dimensions of x as a tensor.
-        // Read the pre-computed values from the warmup output array and use
-        // broadcast-safe indexing (offsets % outputLen) since the output is tiny.
-        bool emitted = false;
-        if (slot.wiring.numOutputs > 0) {
-          int outIdx = slot.wiring.outputSlotIndices[0];
-          auto* arr = resolveArr(outIdx);
-          if (arr && arr->lengthOf() > 0) {
-            arr->syncToHost();
-            int outLen = static_cast<int>(arr->lengthOf());
-            // Emit the shape values as: load from constant index within [0, outLen)
-            // Use the same broadcast-safe pattern as range: offsets % outLen
-            auto i32TensorTy = mlir::RankedTensorType::get({blockSize}, builder.getI32Type());
-            auto outLenConst = builder.create<mlir::arith::ConstantIntOp>(loc, outLen, 32);
-            auto splatOutLen = builder.create<mlir::triton::SplatOp>(loc, i32TensorTy, outLenConst);
-            auto modOffsets = builder.create<mlir::arith::RemUIOp>(loc, offsets, splatOutLen);
-
-            // Build a lookup table: for each dimension d, shape_val[d]
-            // Since outLen is small (typically 2-6), use chained selects
-            auto f32TensorTy = mlir::RankedTensorType::get({blockSize}, builder.getF32Type());
-            opResult = splatConstantF32(builder, loc, f32TensorTy, 0.0f);
-            for (int d = outLen - 1; d >= 0; d--) {
-              float dimVal = static_cast<float>(arr->e<float>(d));
-              auto dimConst = builder.create<mlir::arith::ConstantIntOp>(loc, d, 32);
-              auto splatDim = builder.create<mlir::triton::SplatOp>(loc, i32TensorTy, dimConst);
-              auto cmp = builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::eq,
-                                                               modOffsets, splatDim);
-              auto dimValSplat = splatConstantF32(builder, loc, f32TensorTy, dimVal);
-              opResult = builder.create<mlir::arith::SelectOp>(loc, cmp, dimValSplat, opResult);
-            }
-            opResult = castTo(builder, loc, opResult, elemType);
-            emitted = true;
-          }
+      } else if (opKey == "shape_of") {
+        // shape_of(x): output = shape dimensions of x as a tensor, taken from x's
+        // metadata. Broadcast-safe indexing (offsets % outputLen) since the output is tiny.
+        const auto outShape = slot.wiring.numOutputs > 0
+            ? resolveShapeLocal(slot.wiring.outputSlotIndices[0]) : std::vector<LongType>{};
+        const auto inShape = slot.wiring.numInputs > 0
+            ? resolveShapeLocal(slot.wiring.inputSourceIndices[0]) : std::vector<LongType>{};
+        if (outShape.size() != 1 || outShape[0] != static_cast<LongType>(inShape.size())) {
+          std::string msg = "TritonIRBuilder: shape_of at slot " + std::to_string(si) + " — input rank " +
+              std::to_string(inShape.size()) + " does not match output length " +
+              (outShape.size() == 1 ? std::to_string(outShape[0]) : std::string("(unresolved)")) +
+              ". Cannot compile.";
+          THROW_EXCEPTION(msg.c_str());
         }
-        if (!emitted) {
+        const int outLen = static_cast<int>(inShape.size());
+        if (outLen == 0) {
           opResult = splatConstantF32(builder, loc, tensorType, 0.0f);
+        } else {
+          // Emit the shape values as: load from constant index within [0, outLen)
+          // Use the same broadcast-safe pattern as range: offsets % outLen
+          auto i32TensorTy = mlir::RankedTensorType::get({blockSize}, builder.getI32Type());
+          auto outLenConst = builder.create<mlir::arith::ConstantIntOp>(loc, outLen, 32);
+          auto splatOutLen = builder.create<mlir::triton::SplatOp>(loc, i32TensorTy, outLenConst);
+          auto modOffsets = builder.create<mlir::arith::RemUIOp>(loc, offsets, splatOutLen);
+
+          // Build a lookup table: for each dimension d, shape_val[d]
+          // Since outLen is small (typically 2-6), use chained selects
+          auto f32TensorTy = mlir::RankedTensorType::get({blockSize}, builder.getF32Type());
+          opResult = splatConstantF32(builder, loc, f32TensorTy, 0.0f);
+          for (int d = outLen - 1; d >= 0; d--) {
+            float dimVal = static_cast<float>(inShape[d]);
+            auto dimConst = builder.create<mlir::arith::ConstantIntOp>(loc, d, 32);
+            auto splatDim = builder.create<mlir::triton::SplatOp>(loc, i32TensorTy, dimConst);
+            auto cmp = builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::eq,
+                                                             modOffsets, splatDim);
+            auto dimValSplat = splatConstantF32(builder, loc, f32TensorTy, dimVal);
+            opResult = builder.create<mlir::arith::SelectOp>(loc, cmp, dimValSplat, opResult);
+          }
+          opResult = castTo(builder, loc, opResult, elemType);
         }
-      } else {
-        // Default: zero fill
+      } else if (opKey == "zeros_as") {
         opResult = splatConstantF32(builder, loc, tensorType, 0.0f);
+      } else {
+        // onehot, eye, linspace, fill, size, size_at, rank, sequence_mask: no lowering
+        // here, and a zero fill would be silently wrong.
+        std::string msg = "TritonIRBuilder: " + slot.ident.opName + " at slot " + std::to_string(si) +
+            " has no constant-generation lowering. Cannot compile.";
+        THROW_EXCEPTION(msg.c_str());
       }
 
       for (int o = 0; o < slot.wiring.numOutputs; o++) {
         ssaValues[slot.wiring.outputSlotIndices[o]] = opResult;
       }
     }
-    next_slot: ;  // NOLINT — target for goto in backward attention dispatch
+  }
+  if (pendingLoweredSlot >= 0) {
+    const int unsetOut = lowerSlotLeftOutputUnset(pendingLoweredSlot);
+    if (unsetOut >= 0) {
+      DSP_DIAG_SLOT(FALLBACK, pendingLoweredSlot,
+                    "TritonIRBuilder::buildModule: slot %d (%s) produced no value for output slot %d. "
+                    "Failing module build so the segment runs natively.",
+                    pendingLoweredSlot, slots[pendingLoweredSlot].ident.opName.c_str(), unsetOut);
+      result.valid = false;
+      return result;
+    }
   }
 
   // 2d: Store outputs — tt.store for each output arg
@@ -4342,6 +4745,14 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
     sectionMaxOutputElements[secIdx] = computeSectionMaxOutputElements(sections[secIdx]);
   }
 
+  // The element-count shortcut below assumes each produced element is read back by the
+  // same program lane that stored it, which only holds for the LINEAR_1D pointwise
+  // domain. A MATMUL section contracts over its operands, so every program reads whole
+  // rows/columns written by other programs and must sit behind a grid-wide barrier.
+  auto readsCrossSectionInputsPointwise = [](KernelSectionType type) -> bool {
+    return type == KernelSectionType::ELEMENTWISE || type == KernelSectionType::IDENTITY;
+  };
+
   std::vector<uint8_t> sectionNeedsBarrier(sections.size(), 0);
   for (size_t secIdx = 1; secIdx < sections.size(); secIdx++) {
     bool needsBarrier = false;
@@ -4361,6 +4772,18 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
         const auto& producerSection = sections[producerSectionIdx];
         if (getSectionTypeConfig(producerSection.type).needsGlobalBarrier ||
             getSectionTypeConfig(consumerSection.type).needsGlobalBarrier) {
+          needsBarrier = true;
+          break;
+        }
+
+        // A tiled GEMM stores whole output tiles from whichever program owns the
+        // tile, so no consumer lane can rely on having stored its own element.
+        if (rangeHasTiledGemmOp(slots, producerSection.startSlot, producerSection.endSlot)) {
+          needsBarrier = true;
+          break;
+        }
+
+        if (!readsCrossSectionInputsPointwise(consumerSection.type)) {
           needsBarrier = true;
           break;
         }
@@ -4440,9 +4863,7 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
     if (slots[i].wiring.numInputs == 2) {
       auto cat = getOpCategoryFromName(slots[i].ident.opName);
       if (cat == TritonOpCategory::IDENTITY) {
-        std::string opL = slots[i].ident.opName;
-        std::transform(opL.begin(), opL.end(), opL.begin(), ::tolower);
-        isBroadcastToSlot = (opL == "broadcast_to" || opL == "broadcastto");
+        isBroadcastToSlot = slots[i].ident.opName == "broadcast_to";
       }
     }
     for (int inp = 0; inp < slots[i].wiring.numInputs; inp++) {
@@ -4486,7 +4907,7 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
             for (int d = 0; d < arr.rankOf(); d++) {
               arg.strides.push_back(arr.strideAt(d));
             }
-          } else if (srcIdx >= 0 && srcIdx < totalSlots) {
+          } else {
             // Live array not available — compute view strides from op parameters
             auto viewStrides = computeViewStridesFromOp(
                 slots, srcIdx, totalSlots, outputSlots, totalOutputSlots, cachedShapeInfoMap);
@@ -4532,8 +4953,9 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
   // emitPerElementMatmul stores results via getSlotArgPtr which requires an arg entry.
   // Without this, matmul outputs in fused sections get cPtr=NULL and compilation fails.
   for (int i = startSlot; i <= endSlot; i++) {
-    const auto& opName = slots[i].ident.opName;
-    if (opName == "matmul" || opName == "mmul" || opName == "batched_gemm") {
+    // tritonOpKey folds the mmul DECLARE_SYN into matmul (legacy slots verbatim).
+    const std::string opKey = tritonOpKey(slots[i]);
+    if (opKey == "matmul") {
       for (int o = 0; o < slots[i].wiring.numOutputs; o++) {
         int outIdx = slots[i].wiring.outputSlotIndices[o];
         if (outIdx >= 0 && outIdx < totalSlots) {
@@ -4822,7 +5244,89 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
     return {gridX, gridY};
   };
 
+  // Geometry of an rms_norm_linear / fused_gemm_swiglu slot as its tiled kernel
+  // indexes it: x is a dense [M, K] matrix with M = length(x) / K, W (and W_gate)
+  // a dense [K, N] matrix, gamma a dense [K] vector, and the output a dense
+  // [M, N] matrix. A slot outside that contract fails the compile, so the range
+  // runs natively.
+  struct TiledGemmSlot {
+    int x, mid, w, out;  // mid is gamma (rms_norm_linear) or W_gate (fused_gemm_swiglu)
+    int M, N, K;
+    TiledGemmBlocks blocks;
+  };
+  auto resolveTiledGemm = [&](int si) -> TiledGemmSlot {
+    const auto& slot = slots[si];
+    auto reject = [&](const std::string& why) {
+      std::string msg = "TritonIRBuilder::buildSectionedModule: " + slot.ident.opName + " at slot " +
+                        std::to_string(si) + " " + why;
+      THROW_EXCEPTION(msg.c_str());
+    };
+    if (slot.wiring.numInputs != 3 || slot.wiring.numOutputs != 1)
+      reject("needs three inputs and one output");
+    TiledGemmSlot g{slot.wiring.inputSourceIndices[0], slot.wiring.inputSourceIndices[1],
+                    slot.wiring.inputSourceIndices[2], slot.wiring.outputSlotIndices[0], 0, 0, 0, {}};
+    for (int operand : {g.x, g.mid, g.w, g.out}) {
+      const auto dims = resolveShape(operand);
+      const auto strides = resolveStrides(operand);
+      const std::string name = "operand " + std::to_string(operand);
+      if (dims.empty()) reject("has no resolved shape for " + name);
+      const DataType dtype = resolveDtype(operand);
+      if (dtype != FLOAT32 && dtype != HALF && dtype != BFLOAT16)
+        reject("has " + name + " of dtype " + DataTypeUtils::asString(dtype) + "; the tiled kernel takes FLOAT, HALF or BFLOAT16");
+      if (strides.size() != dims.size() || !operandIsRowMajor(dims, strides))
+        reject("has " + name + " that is not dense C-order");
+      if (shapeLength(dims) > static_cast<LongType>(std::numeric_limits<int>::max()))
+        reject("has " + name + " beyond i32 addressing");
+    }
+    const auto xDims = resolveShape(g.x);
+    const auto midDims = resolveShape(g.mid);
+    const auto wDims = resolveShape(g.w);
+    if (xDims.size() < 2) reject("needs an input of rank >= 2");
+    const LongType K = xDims.back();
+    const LongType xLength = shapeLength(xDims);
+    if (K <= 0 || xLength <= 0) reject("has an empty input");
+    if (wDims.size() != 2 || wDims[0] != K || wDims[1] <= 0)
+      reject("needs a nonempty [" + std::to_string(K) + ", N] weight");
+    const LongType M = xLength / K;
+    const LongType N = wDims[1];
+    if (slot.ident.opName == "rms_norm_linear") {
+      if (midDims.size() != 1 || midDims[0] != K) reject("needs gamma of length " + std::to_string(K));
+      if (resolveDtype(g.out) != resolveDtype(g.x)) reject("needs the output dtype to match the input");
+    } else {
+      if (midDims != wDims) reject("needs W_gate and W_up of the same shape");
+      if (resolveDtype(g.mid) != resolveDtype(g.w)) reject("needs W_gate and W_up of the same dtype");
+    }
+    if (shapeLength(resolveShape(g.out)) != M * N) reject("has an output that is not [M, N]");
+    g.M = static_cast<int>(M);
+    g.N = static_cast<int>(N);
+    g.K = static_cast<int>(K);
+    g.blocks = chooseTiledGemmBlocks(M);
+    return g;
+  };
+
   auto computeSectionBlocks = [&](const KernelSection& sec) -> int {
+    // Every output tile needs an active program: the section guard idles
+    // programs at or past the grid requirement.
+    if (sec.type == KernelSectionType::MATMUL && rangeHasTiledGemmOp(slots, sec.startSlot, sec.endSlot)) {
+      LongType tiles = 1;
+      bool laneIndexedMatmul = false;
+      for (int si = sec.startSlot; si <= sec.endSlot; si++) {
+        if (!isTiledGemmOp(slots[si].ident.opName)) {
+          laneIndexedMatmul |= getOpCategory(slots[si].ident.opName) == TritonOpCategory::MATMUL;
+          continue;
+        }
+        const auto g = resolveTiledGemm(si);
+        const LongType sectionTiles = static_cast<LongType>((g.M + g.blocks.m - 1) / g.blocks.m) *
+                                      ((g.N + g.blocks.n - 1) / g.blocks.n);
+        tiles = std::max(tiles, sectionTiles);
+      }
+      // A lane-indexed matmul sharing the section still needs its element blocks;
+      // without one, extra programs would only idle at every phase barrier.
+      if (laneIndexedMatmul)
+        tiles = std::max(tiles, (sectionMaxElements(sec) + blockSize - 1) / blockSize);
+      return static_cast<int>(std::min<LongType>(tiles, std::numeric_limits<int>::max()));
+    }
+
     if (sec.type == KernelSectionType::FUSED_ATTENTION) {
       auto attnGrid = deriveAttentionGrid(sec);
       LongType blocks64 = static_cast<LongType>(attnGrid.first) * attnGrid.second;
@@ -4974,6 +5478,37 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
     }
     return (srcIdx >= 0 && srcIdx < totalOutputSlots && outputSlots) ? outputSlots[srcIdx] : nullptr;
   };
+  // A reduction's axes tensor (input 1) when its values are fixed for every execution.
+  auto getSlotAxesArray = [&](const NativeSlot& reductionSlot, std::string& why) -> NDArray* {
+    return resolveConstantAxesArray(slots, totalSlots, reductionSlot, resolveArr, why);
+  };
+
+  // clip_by_value with the native contract for every section emitter (pointwise,
+  // demand-driven domains, normalization and matmul epilogues); see
+  // emitNativeClipByValue. Returns null and sets reason when the form cannot be
+  // expressed exactly; callers then fail the module build. Unlike resolveDtype this
+  // never guesses FLOAT32 for an unknown dtype.
+  auto emitSectionClipByValue = [&](int si, mlir::Value x, std::string& reason) -> mlir::Value {
+    auto dtypeOf = [&](int src) -> DataType {
+      if (auto* arr = resolveArr(src)) return arr->dataType();
+      auto cit = cachedShapeInfoMap.find(src);
+      if (cit != cachedShapeInfoMap.end() && cit->second) return ArrayOptions::dataType(cit->second);
+      auto argIt = slotToArgIdx.find(src);
+      return argIt != slotToArgIdx.end() ? result.args[argIt->second].dtype : DataType::UNKNOWN;
+    };
+    auto lengthOf = [&](int src) -> LongType {
+      if (auto* arr = resolveArr(src)) return arr->lengthOf();
+      auto cit = cachedShapeInfoMap.find(src);
+      if (cit != cachedShapeInfoMap.end() && cit->second)
+        return shape::isEmptyConst(cit->second) ? 0 : shape::length(cit->second);
+      return 0;
+    };
+    const DataType xDtype = dtypeOf(slots[si].wiring.inputSourceIndices[0]);
+    mlir::Type xStorageType;
+    if (xDtype != DataType::UNKNOWN) xStorageType = getMLIRType(builder, xDtype);
+    return emitClipByValueSlot(builder, loc, slots, startSlot, endSlot, si, x, xDtype, xStorageType,
+                               getSlotArgPtr, dtypeOf, lengthOf, reason);
+  };
 
   // Helper: load a buffer into a 1D block-sized tensor
   auto loadBlock = [&](int slotIdx, DataType /*dtype*/) -> mlir::Value {
@@ -5034,6 +5569,22 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
     if (computeType == storageType) return value;
     auto stored = castTo(builder, loc, value, storageType);
     return castTo(builder, loc, stored, computeType);
+  };
+
+  // Absorbed matmul and normalization epilogues run in their producer's lane
+  // space: lane i is element i of `laneShape` in row-major order. An operand
+  // loaded from memory is addressed through its own broadcast and strides (a
+  // bias or scalar included); an output must span the lane space and is stored
+  // through its own strides. A null offset means the operand cannot be
+  // addressed that way, and the caller fails the module.
+  auto epilogueOffsets = [&](int src, mlir::Value lanes, const std::vector<LongType>& laneShape,
+                             bool output) -> mlir::Value {
+    if (resolveLength(src) <= 0) return {};
+    const auto shape = resolveShape(src);
+    const auto strides = resolveStrides(src);
+    if (!output) return emitBroadcastOperandOffset(builder, loc, lanes, laneShape, shape, strides);
+    if (shapeElements(shape) != shapeElements(laneShape) || !broadcastsTo(shape, laneShape)) return {};
+    return emitOperandOffset(builder, loc, lanes, shape, strides);
   };
 
   // Data-movement and convolution sections bake a slot's geometry into the
@@ -5176,8 +5727,10 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
         for (int inp = 0; inp < slot.wiring.numInputs; inp++) {
           int srcIdx = slot.wiring.inputSourceIndices[inp];
           auto srcShape = resolveShape(srcIdx);
-          const char* srcOp = "EXT";
-          if (srcIdx >= 0 && srcIdx < totalSlots) srcOp = slots[srcIdx].ident.opName.c_str();
+          // srcIdx is an output-slot index, not a step index: label it with the producing op.
+          const char* srcOp = srcIdx < 0 ? "EXT" : "?";
+          const int srcStep = dsp::findProducingStepForOutputSlot(slots, totalSlots, srcIdx);
+          if (srcStep >= 0) srcOp = slots[srcStep].ident.opName.c_str();
           bool exists = false;
           LongType len = -1;
           if (srcIdx >= 0 && srcIdx < totalOutputSlots && outputSlots && outputSlots[srcIdx]) {
@@ -5317,10 +5870,9 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
           auto cat = getOpCategory(slot.ident.opName);
           if (slot.wiring.numOutputs != 1) return false;
           if (cat == TritonOpCategory::IDENTITY) {
-            std::string name = slot.ident.opName;
-            std::transform(name.begin(), name.end(), name.begin(), ::tolower);
-            return name != "assign" && (slot.wiring.numInputs == 1 ||
-                name == "broadcast_to" || name == "broadcastto");
+            const std::string opKey = tritonOpKey(slot);
+            return opKey != "assign" && (slot.wiring.numInputs == 1 ||
+                opKey == "broadcast_to");
           }
           return cat == TritonOpCategory::BINARY_ELEMENTWISE ||
                  cat == TritonOpCategory::UNARY_ELEMENTWISE ||
@@ -5344,13 +5896,17 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
             auto slotCat = getOpCategoryFromName(slots[si].ident.opName);
             bool isBroadcastTo = false;
             if (slotCat == TritonOpCategory::IDENTITY && slots[si].wiring.numInputs == 2) {
-              std::string opLower = slots[si].ident.opName;
-              std::transform(opLower.begin(), opLower.end(), opLower.begin(), ::tolower);
-              isBroadcastTo = (opLower == "broadcast_to" || opLower == "broadcastto");
+              isBroadcastTo = slots[si].ident.opName == "broadcast_to";
             }
+            // clipbyvalue with bound inputs reads ELEMENT 0 of inputs 1 and 2 as scalars
+            // (emitClipByValueSlot loads them from their buffers); they are not
+            // per-lane broadcast operands, whatever their shapes.
+            const bool clipScalarBounds =
+                isDeclarableClipByValueSlot(slots[si]) && slots[si].wiring.numInputs >= 3;
             for (int inp = 0; inp < slots[si].wiring.numInputs; inp++) {
               // Skip shape tensor (input[1]) for broadcast_to
               if (isBroadcastTo && inp == 1) continue;
+              if (clipScalarBounds && inp >= 1) continue;
               int srcIdx = slots[si].wiring.inputSourceIndices[inp];
               if (ssaValues.count(srcIdx)) continue;
               auto argIt = slotToArgIdx.find(srcIdx);
@@ -5525,28 +6081,41 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
         // Reuse exactly the same math emitters for ordinary section emission
         // and demand-driven evaluation. Demand-driven calls provide a fresh
         // operand map for ONE requested domain, not section-global values.
+        // Set when an op cannot be lowered with its native semantics; every
+        // caller then fails the module build.
+        bool pointwiseLoweringFailed = false;
         auto emitPointwise = [&](int si, std::unordered_map<int, mlir::Value>& ssaValues) {
+          // Values the outputs held before lowering: an output still holding its
+          // prior value (or none) afterwards was not computed by this slot.
+          std::vector<std::pair<bool, mlir::Value>> priorOutputValues;
+          for (int o = 0; o < slots[si].wiring.numOutputs; o++) {
+            auto prior = ssaValues.find(slots[si].wiring.outputSlotIndices[o]);
+            priorOutputValues.emplace_back(prior != ssaValues.end(),
+                                           prior != ssaValues.end() ? prior->second : mlir::Value());
+          }
           do {
           auto& slot = slots[si];
           auto cat = getOpCategory(slot.ident.opName);
           auto it = opTable.find(slot.ident.opName);
-          if (it == opTable.end()) continue;
+          if (it == opTable.end()) {
+            DSP_DIAG_SLOT(FALLBACK, si,
+                          "TritonIRBuilder::buildSectionedModule: op '%s' at slot %d has no Triton "
+                          "op-table row. Failing module build so the segment runs natively.",
+                          slot.ident.opName.c_str(), si);
+            pointwiseLoweringFailed = true;
+            continue;
+          }
           const auto& mapping = it->second;
 
           if (cat == TritonOpCategory::BINARY_ELEMENTWISE) {
             if (slot.wiring.numInputs < 2) {
-              // Unary pow fallback: pow with scalar exponent in tArgs
-              std::string opLower2 = slot.ident.opName;
-              std::transform(opLower2.begin(), opLower2.end(), opLower2.begin(), ::tolower);
-              if (opLower2 == "pow" && slot.wiring.numInputs >= 1) {
-                auto inputIt = ssaValues.find(slot.wiring.inputSourceIndices[0]);
-                if (inputIt != ssaValues.end()) {
-                  auto opResult = emitUnaryElementwise(builder, loc, mapping, slot, inputIt->second, blockSize);
-                  for (int o = 0; o < slot.wiring.numOutputs; o++)
-                    ssaValues[slot.wiring.outputSlotIndices[o]] =
-                        roundSectionOutput(opResult, slot.wiring.outputSlotIndices[o]);
-                }
-              }
+              // The scalar-exponent pow is the separate UNARY "pow" row; a BINARY
+              // slot with fewer than two inputs has no exact lowering.
+              DSP_DIAG_SLOT(FALLBACK, si,
+                            "TritonIRBuilder::buildSectionedModule: binary op '%s' at slot %d has < 2 "
+                            "inputs. Failing module build so the segment runs natively.",
+                            slot.ident.opName.c_str(), si);
+              pointwiseLoweringFailed = true;
               continue;
             }
             auto lhsIt = ssaValues.find(slot.wiring.inputSourceIndices[0]);
@@ -5562,29 +6131,22 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
             auto inputIt = ssaValues.find(slot.wiring.inputSourceIndices[0]);
             if (inputIt == ssaValues.end()) continue;
             mlir::Value opResult;
-            // ClipByValue with tensor min/max: use loaded SSA inputs, not tArgs
-            {
-              std::string ol = slot.ident.opName;
-              std::transform(ol.begin(), ol.end(), ol.begin(), ::tolower);
-              if ((ol == "clipbyvalue" || ol == "clip_by_value" || ol == "clamp")
-                  && slot.wiring.numInputs >= 3) {
-                auto minIt = ssaValues.find(slot.wiring.inputSourceIndices[1]);
-                auto maxIt = ssaValues.find(slot.wiring.inputSourceIndices[2]);
-                if (minIt != ssaValues.end() && maxIt != ssaValues.end()) {
-                  auto elTy = mlir::cast<mlir::RankedTensorType>(
-                      inputIt->second.getType()).getElementType();
-                  if (mlir::isa<mlir::FloatType>(elTy)) {
-                    auto cl = builder.create<mlir::arith::MaximumFOp>(loc, inputIt->second, minIt->second);
-                    opResult = builder.create<mlir::arith::MinimumFOp>(loc, cl, maxIt->second);
-                  } else {
-                    auto cl = builder.create<mlir::arith::MaxSIOp>(loc, inputIt->second, minIt->second);
-                    opResult = builder.create<mlir::arith::MinSIOp>(loc, cl, maxIt->second);
-                  }
-                }
+            if (isClipByValueSlot(slot)) {
+              // Both calling conventions (or the legacy transform), native bound contract; the bound inputs are
+              // read as element 0 from their buffers, not from these per-lane values.
+              std::string reason;
+              opResult = emitSectionClipByValue(si, inputIt->second, reason);
+              if (!opResult) {
+                DSP_DIAG_SLOT(FALLBACK, si,
+                              "TritonIRBuilder::buildSectionedModule: clip_by_value at slot %d cannot be "
+                              "lowered with native semantics (%s). Failing module build.",
+                              si, reason.c_str());
+                pointwiseLoweringFailed = true;
+                continue;
               }
-            }
-            if (!opResult)
+            } else {
               opResult = emitUnaryElementwise(builder, loc, mapping, slot, inputIt->second, blockSize);
+            }
             for (int o = 0; o < slot.wiring.numOutputs; o++)
                     ssaValues[slot.wiring.outputSlotIndices[o]] =
                         roundSectionOutput(opResult, slot.wiring.outputSlotIndices[o]);
@@ -5641,10 +6203,8 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
             if (slot.wiring.numInputs < 1) continue;
             // assign(target, source): forward input[1]; identity(x): forward input[0]
             // broadcast_to(data, shape): forward input[0] — shape tensor is metadata only
-            std::string identOpLower = slot.ident.opName;
-            std::transform(identOpLower.begin(), identOpLower.end(), identOpLower.begin(), ::tolower);
             int identIdx;
-            if (identOpLower == "broadcast_to" || identOpLower == "broadcastto") {
+            if (slot.ident.opName == "broadcast_to") {
               identIdx = 0;  // forward data tensor, not shape tensor
             } else {
               identIdx = (slot.wiring.numInputs >= 2) ? 1 : 0;
@@ -5680,6 +6240,22 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
             }
           }
           } while (false);
+          if (pointwiseLoweringFailed) return;
+          for (int o = 0; o < slots[si].wiring.numOutputs; o++) {
+            const int outIdx = slots[si].wiring.outputSlotIndices[o];
+            auto now = ssaValues.find(outIdx);
+            const bool produced = now != ssaValues.end() &&
+                                  !(priorOutputValues[o].first && priorOutputValues[o].second == now->second);
+            if (!produced) {
+              DSP_DIAG_SLOT(FALLBACK, si,
+                            "TritonIRBuilder::buildSectionedModule: %s at slot %d produced no value for "
+                            "output slot %d (missing operand value or no lowering for its category). "
+                            "Failing module build so the segment runs natively.",
+                            slots[si].ident.opName.c_str(), si, outIdx);
+              pointwiseLoweringFailed = true;
+              return;
+            }
+          }
         };
 
         // Mapping identity is an SSA logical-index value, not a shape or a
@@ -5862,6 +6438,9 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
             int inputCount = slot.wiring.numInputs;
             // broadcast_to's second input describes shape, not tensor data.
             if (getOpCategory(slot.ident.opName) == TritonOpCategory::IDENTITY) inputCount = 1;
+            // clip_by_value reads element 0 of its bound buffers itself (native
+            // contract); its bounds are not broadcast operands of this domain.
+            if (isClipByValueSlot(slot)) inputCount = 1;
             for (int inp = 0; inp < inputCount; ++inp) {
               int input = slot.wiring.inputSourceIndices[inp];
               if (!hasShape(input)) return domainError(input, "missing operand shape metadata");
@@ -5914,11 +6493,18 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
           auto cat = getOpCategory(slot.ident.opName);
           auto it = opTable.find(slot.ident.opName);
           if (it == opTable.end()) {
+            // A mappable op without an op-table row has no lowering in this
+            // section; skipping it would ship a kernel that never computes it.
             if (domainEvaluation) {
               domainError(si, "missing pointwise emitter mapping");
               return result;
             }
-            continue;
+            DSP_DIAG_SLOT(FALLBACK, si,
+                          "TritonIRBuilder::buildSectionedModule: op '%s' at slot %d has no Triton "
+                          "op-table row. Failing module build so the segment runs natively.",
+                          slot.ident.opName.c_str(), si);
+            result.valid = false;
+            return result;
           }
           const auto& mapping = it->second;
           if (domainEvaluation) {
@@ -5943,24 +6529,47 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
                      cat == TritonOpCategory::TERNARY || cat == TritonOpCategory::IDENTITY ||
                      cat == TritonOpCategory::CAST) {
             emitPointwise(si, ssaValues);
+            if (pointwiseLoweringFailed) {
+              result.valid = false;
+              return result;
+            }
           } else if (cat == TritonOpCategory::REDUCTION) {
             // Segmented reduction: same approach as buildModule (lines 4159-4449).
-            // Cannot use emitReductionOp/tt.reduce because sectioned module uses flat 1D
+            // Cannot use tt.reduce because sectioned module uses flat 1D
             // tensors — tt.reduce would reduce the entire tensor to a scalar, but we need
             // partial reduction along a specific axis of the original multi-dimensional shape.
-            if (slot.wiring.numInputs < 1) continue;
+            if (slot.wiring.numInputs < 1) {
+              DSP_DIAG_SLOT(FALLBACK, si,
+                            "TritonIRBuilder::buildSectionedModule: reduction op '%s' at slot %d has no "
+                            "inputs. Failing module build.", slot.ident.opName.c_str(), si);
+              result.valid = false;
+              return result;
+            }
             int inputSrc = slot.wiring.inputSourceIndices[0];
 
             // Resolve original input shape (multi-dimensional)
             auto inputShape = resolveShape(inputSrc);
             int inputRank = static_cast<int>(inputShape.size());
             if (inputRank == 0) {
-              DSP_DIAG_SLOT(SHAPE, si, "TritonIRBuilder::buildSectionedModule: reduction op '%s' at slot %d has no input shape",
-                        slot.ident.opName.c_str(), si);
-              continue;
+              DSP_DIAG_SLOT(FALLBACK, si, "TritonIRBuilder::buildSectionedModule: reduction op '%s' at slot %d has no "
+                        "input shape. Failing module build.", slot.ident.opName.c_str(), si);
+              result.valid = false;
+              return result;
+            }
+            std::vector<int> sectionReductionAxes;
+            bool sectionAxesFromInput = false;
+            std::string sectionAxesReason;
+            if (!resolveReductionAxesInput(slot, inputRank, getSlotAxesArray, sectionReductionAxes,
+                                           sectionAxesFromInput, sectionAxesReason)) {
+              DSP_DIAG_SLOT(FALLBACK, si,
+                            "TritonIRBuilder::buildSectionedModule: reduction op '%s' at slot %d: %s. "
+                            "Failing module build.", slot.ident.opName.c_str(), si, sectionAxesReason.c_str());
+              result.valid = false;
+              return result;
             }
             const OrderedReductionLayout reductionLayout =
-                buildOrderedReductionLayout(inputShape, slot);
+                buildOrderedReductionLayout(inputShape, slot,
+                                            sectionAxesFromInput ? &sectionReductionAxes : nullptr);
             if (!reductionLayout.valid) {
               DSP_DIAG_SLOT(FALLBACK, si,
                             "TritonIRBuilder::buildSectionedModule: reduction op '%s' "
@@ -5980,8 +6589,10 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
             // Find input buffer arg
             auto inputArgIt = slotToArgIdx.find(inputSrc);
             if (inputArgIt == slotToArgIdx.end()) {
-              DSP_DIAG_SLOT(FALLBACK, si, "TritonIRBuilder::buildSectionedModule: reduction input slot %d not in kernel args", inputSrc);
-              continue;
+              DSP_DIAG_SLOT(FALLBACK, si, "TritonIRBuilder::buildSectionedModule: reduction input slot %d not in "
+                            "kernel args. Failing module build.", inputSrc);
+              result.valid = false;
+              return result;
             }
 
             // If input is from SSA (internal intermediate), store it to buffer first
@@ -6095,35 +6706,61 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
           } else if (cat == TritonOpCategory::NORMALIZATION) {
             // Normalization uses one program per logical row so RMS/softmax/layer-norm
             // operate over the last dimension instead of flattening the whole tensor.
-            if (slot.wiring.numInputs < 1) continue;
+            // A normalization this section cannot lower fails the module: skipping
+            // it would ship a kernel that never computes its output.
+            auto rejectNormalization = [&](const char* why) {
+              DSP_DIAG_SLOT(FALLBACK, si,
+                            "TritonIRBuilder::buildSectionedModule: normalization '%s' at slot %d %s. "
+                            "Failing module build so the segment runs natively.",
+                            slot.ident.opName.c_str(), si, why);
+              result.valid = false;
+            };
+            if (slot.wiring.numInputs < 1) { rejectNormalization("has no inputs"); return result; }
             int inputSrc = slot.wiring.inputSourceIndices[0];
             auto inputShape = resolveShape(inputSrc);
-            if (inputShape.empty()) continue;
+            if (inputShape.empty()) { rejectNormalization("has no input shape"); return result; }
 
             int64_t actualNumElements = shapeLength(inputShape);
-            // For layer_norm with multi-axis iArgs, compute rowLen from the product of
-            // normalized dimensions rather than just the last dimension.
+            // Every admitted normalization runs over the trailing axis
+            // (normalizationRejection below fails the module otherwise).
             int64_t logicalRowLen = inputShape.back();
+            if (actualNumElements <= 0 || logicalRowLen <= 0) {
+              rejectNormalization("has an empty input or row");
+              return result;
+            }
             {
-              std::string normSlotKey2 = normalizeOpToken(slot.ident.opName);
-              // Match forward and backward layer_norm ops for multi-axis rowLen.
-              bool isLayerNormFwd2 = (normSlotKey2 == "layernorm"        || normSlotKey2 == "layernormalization" ||
-                                      normSlotKey2 == "layernormbp"       || normSlotKey2 == "layernormalizationbp" ||
-                                      normSlotKey2 == "fusedlayernormbp");
-              if (isLayerNormFwd2 && slot.args.numIArgs > 0 && slot.args.iArgs) {
-                int64_t axisRowLen2 = 1;
-                int inputRank2 = static_cast<int>(inputShape.size());
-                for (int a = 0; a < slot.args.numIArgs; a++) {
-                  int ax = static_cast<int>(slot.args.iArgs[a]);
-                  if (ax < 0) ax += inputRank2;
-                  if (ax >= 0 && ax < inputRank2) {
-                    axisRowLen2 *= static_cast<int64_t>(inputShape[ax]);
-                  }
-                }
-                if (axisRowLen2 > 1) logicalRowLen = axisRowLen2;
+              const std::string admitKey = tritonOpKey(slot);
+              const bool isSkipRms = admitKey == "skip_rms_norm";
+              auto operandType = [&](int pos) {
+                return pos < slot.wiring.numInputs ? resolveDtype(slot.wiring.inputSourceIndices[pos])
+                                                   : DataType::UNKNOWN;
+              };
+              const std::string rejection = normalizationRejection(
+                  slot, admitKey, static_cast<int>(inputShape.size()), resolveDtype(inputSrc),
+                  operandType(isSkipRms ? 2 : 1), operandType(isSkipRms ? 3 : 2));
+              if (!rejection.empty()) {
+                rejectNormalization(rejection.c_str());
+                return result;
               }
             }
-            if (actualNumElements <= 0 || logicalRowLen <= 0) continue;
+            // The row kernel addresses its input, skip, gain, bias and outputs as
+            // packed row-major buffers, one output element per input element.
+            for (int inp = 0; inp < slot.wiring.numInputs; ++inp) {
+              const int src = slot.wiring.inputSourceIndices[inp];
+              if (!operandIsRowMajor(resolveShape(src), resolveStrides(src))) {
+                rejectNormalization("has an input that is not dense C-order");
+                return result;
+              }
+            }
+            for (int o = 0; o < slot.wiring.numOutputs; ++o) {
+              const int out = slot.wiring.outputSlotIndices[o];
+              const LongType outLength = resolveLength(out);
+              if ((outLength >= 0 && outLength != actualNumElements) ||
+                  !operandIsRowMajor(resolveShape(out), resolveStrides(out))) {
+                rejectNormalization("has an output that is not a dense C-order array of its input's size");
+                return result;
+              }
+            }
 
             int64_t numRows = std::max<int64_t>(1, (actualNumElements + logicalRowLen - 1) / logicalRowLen);
             int64_t paddedRowLen = 1;
@@ -6202,7 +6839,8 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
             if (!inputValue) {
               builder.create<mlir::scf::YieldOp>(loc);
               builder.setInsertionPointAfter(rowIf);
-              continue;
+              rejectNormalization("has an input with neither a value nor a buffer argument");
+              return result;
             }
 
             auto inputTensorType = mlir::cast<mlir::RankedTensorType>(inputValue.getType());
@@ -6210,83 +6848,7 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
             if (axis < 0) axis = 0;
             auto outSlotIdx = slot.wiring.outputSlotIndices[0];
 
-            std::string normKey = normalizeOpToken(slot.ident.opName);
-
-            // ── Normalization backward ops ──────────────────────────────────────────────
-            // rms_norm_bp, layer_norm_bp, fused_layer_norm_bp produce multiple outputs
-            // (dx + dgamma [+ dbeta]).  Dispatch to emitNormalizationBackwardSection
-            // which writes all outputs directly via tt.store / tt.atomic_add.
-            {
-              // normalizeOpToken strips underscores: rms_norm_bp -> rmsnormbp
-              bool isNormBp = (normKey == "rmsnormbp"           ||
-                               normKey == "layernormbp"          ||
-                               normKey == "layernormalizationbp" ||
-                               normKey == "fusedlayernormbp");
-              if (isNormBp) {
-                bool isRmsBp = (normKey == "rmsnormbp");
-                bool isFusedLayerNormBp2 = (normKey == "fusedlayernormbp");
-
-                // Load inputs using the existing loadNormInput helper:
-                //   rms_norm_bp:         x=input[0] (already in inputValue), dy=input[1]
-                //   fused_layer_norm_bp: x=input[0], gamma=input[1], dy=input[2]
-                //   layer_norm_bp:       x=input[0], gamma=input[1], dy=last input
-                //                        (input[2] without bias, input[3] with bias)
-                int dyIdx2;
-                if (isRmsBp) {
-                  dyIdx2 = 1;
-                } else if (isFusedLayerNormBp2) {
-                  dyIdx2 = 2;
-                } else {
-                  // layer_norm_bp: dy is the last input
-                  dyIdx2 = slot.wiring.numInputs - 1;
-                }
-                mlir::Value bpX     = inputValue;
-                mlir::Value bpDy    = loadNormInput(
-                    slot.wiring.inputSourceIndices[dyIdx2], /*rowWise=*/true);
-                mlir::Value bpGamma = isRmsBp ? mlir::Value()
-                                              : loadNormInput(
-                                                    slot.wiring.inputSourceIndices[1], /*rowWise=*/false);
-
-                if (bpX && bpDy) {
-                  // Output pointers: dx=output[0], dgamma=output[1], dbeta=output[2]
-                  auto getSecOutPtr = [&](int outPos) -> mlir::Value {
-                    if (outPos >= slot.wiring.numOutputs) return mlir::Value();
-                    auto it = slotToArgIdx.find(slot.wiring.outputSlotIndices[outPos]);
-                    if (it == slotToArgIdx.end()) return mlir::Value();
-                    return getBufferArg(it->second);
-                  };
-
-                  float bpEps = (slot.args.numTArgs > 0 && slot.args.tArgs)
-                                ? static_cast<float>(slot.args.tArgs[0]) : 1e-5f;
-
-                  bool bpOk = emitNormalizationBackwardSection(
-                      builder, loc, slot.ident.opName,
-                      bpDy, bpX, bpGamma,
-                      /*mean=*/mlir::Value(), /*invStd=*/mlir::Value(),
-                      bpEps, logicalRowLen, rowBase,
-                      getSecOutPtr(0), getSecOutPtr(1), getSecOutPtr(2));
-
-                  if (bpOk) {
-                    // Mark all outputs as custom-stored
-                    for (int o = 0; o < slot.wiring.numOutputs; o++) {
-                      int outS = slot.wiring.outputSlotIndices[o];
-                      customStoredOutputs.insert(outS);
-                      ssaValues[outS] = inputValue;  // placeholder for downstream SSA
-                    }
-                    builder.create<mlir::scf::YieldOp>(loc);
-                    builder.setInsertionPointAfter(rowIf);
-                    continue;  // Skip forward emitNormalizationOp below
-                  } else {
-                    DSP_DIAG_SLOT(FALLBACK, si, "buildSectionedModule: emitNormalizationBackwardSection failed for '%s'",
-                                  slot.ident.opName.c_str());
-                  }
-                } else {
-                  DSP_DIAG_SLOT(FALLBACK, si, "buildSectionedModule: backward norm '%s' at slot %d: missing dy or x",
-                                slot.ident.opName.c_str(), si);
-                }
-                // Fall through to forward path on failure — will throw from emitNormalizationOp
-              }
-            }
+            const std::string normKey = tritonOpKey(slot);
 
             auto getNormInput = [&](int inputPos) -> mlir::Value {
               if (inputPos >= slot.wiring.numInputs) return mlir::Value();
@@ -6296,34 +6858,37 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
 
             mlir::Value scaleVal, biasVal, meanVal, varianceVal;
             mlir::Value hiddenValue;  // pre-norm hidden for skip_rms_norm output[1]
-            if (normKey == "batchnorm") {
-              meanVal = getNormInput(1);
-              varianceVal = getNormInput(2);
-              scaleVal = getNormInput(3);
-              biasVal = getNormInput(4);
-            } else if (normKey == "skiprmsnorm") {
-              // skip_rms_norm: input[0]=x, input[1]=skip, input[2]=gamma, input[3]=bias(optional)
-              // Load skip with rowWise=true (same shape as input)
-              auto skipVal = loadNormInput(slot.wiring.inputSourceIndices[1], /*rowWise=*/true);
-              if (skipVal) {
-                // Promote both operands to a common float type before adding.
-                // arith.addf requires floating-point operands.
-                auto commonFTy = mlir::isa<mlir::FloatType>(getElementType(inputValue))
-                                     ? getElementType(inputValue)
-                                     : builder.getF32Type();
-                inputValue = castTo(builder, loc, inputValue, commonFTy);
-                skipVal    = castTo(builder, loc, skipVal, commonFTy);
-                inputValue = builder.create<mlir::arith::AddFOp>(loc, inputValue, skipVal);
+            // batchnorm has no op-table row (no NORMALIZATION emitter), so no slot
+            // here needs mean/variance operands.
+            // A declared operand that cannot be loaded would silently change the math.
+            auto rejectMissingOperand = [&](const char* why) {
+              builder.create<mlir::scf::YieldOp>(loc);
+              builder.setInsertionPointAfter(rowIf);
+              rejectNormalization(why);
+            };
+            if (normKey == "skip_rms_norm") {
+              // skip_rms_norm: input[0]=x, input[1]=skip, input[2]=gamma, input[3]=bias(optional).
+              // The bias joins the residual before normalization (emitSkipRmsResidual).
+              if (slot.wiring.numInputs < 3) {
+                rejectMissingOperand("has fewer than the x, skip and gamma inputs");
+                return result;
               }
-              hiddenValue = inputValue;  // save pre-norm hidden for output[1]
-              // gamma is input[2], bias is input[3]
-              scaleVal = loadNormInput(slot.wiring.inputSourceIndices[2], /*rowWise=*/false);
-              biasVal = (slot.wiring.numInputs > 3)
-                      ? loadNormInput(slot.wiring.inputSourceIndices[3], /*rowWise=*/false)
-                      : mlir::Value();
+              auto skipVal = loadNormInput(slot.wiring.inputSourceIndices[1], /*rowWise=*/true);
+              scaleVal = getNormInput(2);
+              mlir::Value skipBias = getNormInput(3);
+              if (!skipVal || !scaleVal || (slot.wiring.numInputs > 3 && !skipBias)) {
+                rejectMissingOperand("has a skip, gamma or bias input that cannot be loaded");
+                return result;
+              }
+              inputValue = emitSkipRmsResidual(builder, loc, inputValue, skipVal, skipBias, scaleVal,
+                                               getMLIRType(builder, resolveDtype(inputSrc)), hiddenValue);
             } else {
               scaleVal = getNormInput(1);
               biasVal = getNormInput(2);
+              if ((slot.wiring.numInputs > 1 && !scaleVal) || (slot.wiring.numInputs > 2 && !biasVal)) {
+                rejectMissingOperand("has a gain or bias input that cannot be loaded");
+                return result;
+              }
             }
 
             float epsilon2 = (slot.args.numTArgs > 0 && slot.args.tArgs) ? static_cast<float>(slot.args.tArgs[0]) : 1e-5f;
@@ -6361,7 +6926,7 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
                     mlir::triton::EvictionPolicy::NORMAL);
                 customStoredOutputs.insert(curOutSlot);
               }
-              ssaValues[curOutSlot] = outVal;
+              ssaValues[curOutSlot] = roundSectionOutput(outVal, curOutSlot);
             }
 
             // ── Normalization epilogue: emit absorbed elementwise ops ──
@@ -6372,20 +6937,72 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
             if (sec.normEpilogueCount > 0 && sec.normEpilogueStartSlot >= 0) {
               DSP_DIAG(COMPILE, "buildSectionedModule: emitting %d norm epilogue ops [%d-%d]",
                         sec.normEpilogueCount, sec.normEpilogueStartSlot, sec.normEpilogueEndSlot);
+              // Epilogue lanes: this program's row of the normalization input's
+              // row-major elements.
+              auto normLaneRange = builder.create<mlir::triton::MakeRangeOp>(loc, rowRangeType, 0, paddedRowLen);
+              auto normLaneBase = builder.create<mlir::triton::SplatOp>(loc, rowRangeType, rowBase);
+              mlir::Value normLanes = builder.create<mlir::arith::AddIOp>(loc, normLaneBase, normLaneRange);
+              auto normLaneLen = builder.create<mlir::triton::SplatOp>(
+                  loc, rowRangeType, builder.create<mlir::arith::ConstantIntOp>(loc, logicalRowLen, 32));
+              mlir::Value normLaneMask = builder.create<mlir::arith::CmpIOp>(
+                  loc, mlir::arith::CmpIPredicate::slt, normLaneRange, normLaneLen);
+              auto rejectNormEpilogueOperand = [&](int epi, int src, const char* why) {
+                DSP_DIAG_SLOT(FALLBACK, epi,
+                              "buildSectionedModule: norm epilogue op '%s' at slot %d: operand %d %s. "
+                              "Failing module build.",
+                              slots[epi].ident.opName.c_str(), epi, src, why);
+                result.valid = false;
+              };
               for (int epi = sec.normEpilogueStartSlot; epi <= sec.normEpilogueEndSlot; epi++) {
                 auto& epiSlot = slots[epi];
                 auto epiCat = getOpCategory(epiSlot.ident.opName);
                 auto epiIt = opTable.find(epiSlot.ident.opName);
-                if (epiIt == opTable.end()) continue;
+                if (epiIt == opTable.end()) {
+                  DSP_DIAG_SLOT(FALLBACK, epi,
+                                "buildSectionedModule: norm epilogue op '%s' at slot %d has no Triton op-table "
+                                "row. Failing module build so the segment runs natively.",
+                                epiSlot.ident.opName.c_str(), epi);
+                  result.valid = false;
+                  return result;
+                }
                 const auto& epiMapping = epiIt->second;
 
-                // Ensure all inputs are in SSA value map (load per-row from global memory if needed)
+                // Ensure all inputs are in SSA value map (load per-row from global memory if needed).
+                // clipbyvalue bound inputs are element-0 scalars read by emitClipByValueSlot,
+                // never per-row operands.
+                const bool epiClipScalarBounds =
+                    isDeclarableClipByValueSlot(epiSlot) && epiSlot.wiring.numInputs >= 3;
+                // broadcast_to's shape tensor is metadata, not lane data.
+                const bool epiShapeOperand =
+                    epiSlot.ident.opName == "broadcast_to" && epiSlot.wiring.numInputs == 2;
                 for (int inp = 0; inp < epiSlot.wiring.numInputs; inp++) {
+                  if (epiClipScalarBounds && inp >= 1) continue;
+                  if (epiShapeOperand && inp == 1) continue;
                   int srcIdx = epiSlot.wiring.inputSourceIndices[inp];
-                  if (!ssaValues.count(srcIdx)) {
-                    mlir::Value loaded = loadNormInput(srcIdx, true);
-                    if (loaded) ssaValues[srcIdx] = loaded;
+                  if (ssaValues.count(srcIdx)) {
+                    // A value computed in this section holds one lane per element of its own output.
+                    if (resolveLength(srcIdx) != actualNumElements) {
+                      rejectNormEpilogueOperand(epi, srcIdx, "is a section value that does not span the rows");
+                      return result;
+                    }
+                    continue;
                   }
+                  auto argIt = slotToArgIdx.find(srcIdx);
+                  if (argIt == slotToArgIdx.end()) continue;
+                  auto bufferArg = getBufferArg(argIt->second);
+                  if (!bufferArg) continue;
+                  mlir::Value address = epilogueOffsets(srcIdx, normLanes, inputShape, false);
+                  if (!address) {
+                    rejectNormEpilogueOperand(epi, srcIdx, "does not broadcast to the normalized input");
+                    return result;
+                  }
+                  auto ptrType = mlir::cast<mlir::triton::PointerType>(bufferArg.getType());
+                  auto ptrTensorType = mlir::RankedTensorType::get({paddedRowLen}, ptrType);
+                  auto splatPtr = builder.create<mlir::triton::SplatOp>(loc, ptrTensorType, bufferArg);
+                  auto ptrs = builder.create<mlir::triton::AddPtrOp>(loc, ptrTensorType, splatPtr, address);
+                  ssaValues[srcIdx] = builder.create<mlir::triton::LoadOp>(loc,
+                      ptrs.getResult(), normLaneMask, mlir::Value(),
+                      mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
                 }
 
                 mlir::Value epiResult;
@@ -6398,39 +7015,85 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
                   }
                 } else if (epiCat == TritonOpCategory::UNARY_ELEMENTWISE && epiSlot.wiring.numInputs >= 1) {
                   auto inputIt = ssaValues.find(epiSlot.wiring.inputSourceIndices[0]);
-                  if (inputIt != ssaValues.end()) {
+                  if (inputIt != ssaValues.end() && isClipByValueSlot(epiSlot)) {
+                    std::string reason;
+                    epiResult = emitSectionClipByValue(epi, inputIt->second, reason);
+                    if (!epiResult) {
+                      DSP_DIAG_SLOT(FALLBACK, epi,
+                                    "buildSectionedModule: norm epilogue clip_by_value at slot %d cannot be "
+                                    "lowered with native semantics (%s). Failing module build.",
+                                    epi, reason.c_str());
+                      result.valid = false;
+                      return result;
+                    }
+                  } else if (inputIt != ssaValues.end()) {
                     epiResult = emitUnaryElementwise(builder, loc, epiMapping, epiSlot, inputIt->second, static_cast<int>(paddedRowLen));
                   }
-                } else if ((epiCat == TritonOpCategory::IDENTITY || epiCat == TritonOpCategory::CAST)
-                           && epiSlot.wiring.numInputs >= 1) {
-                  auto inputIt = ssaValues.find(epiSlot.wiring.inputSourceIndices[0]);
+                } else if (epiCat == TritonOpCategory::IDENTITY && epiSlot.wiring.numInputs >= 1) {
+                  // Same forwarded operand as the pointwise IDENTITY lowering.
+                  const int identIdx = epiSlot.ident.opName == "broadcast_to"
+                                           ? 0 : (epiSlot.wiring.numInputs >= 2 ? 1 : 0);
+                  auto inputIt = ssaValues.find(epiSlot.wiring.inputSourceIndices[identIdx]);
                   if (inputIt != ssaValues.end()) epiResult = inputIt->second;
+                } else if (epiCat == TritonOpCategory::CAST && epiSlot.wiring.numInputs >= 1) {
+                  // Same conversion as the pointwise CAST lowering (emitDtypeCast),
+                  // never a bare forward that leaves the conversion to the store.
+                  auto inputIt = ssaValues.find(epiSlot.wiring.inputSourceIndices[0]);
+                  if (inputIt != ssaValues.end()) {
+                    if (epiSlot.isIdentityOp()) {
+                      epiResult = inputIt->second;
+                    } else {
+                      DataType targetDtype = FLOAT32;
+                      if (epiSlot.args.numDArgs > 0 && epiSlot.args.dArgs) {
+                        targetDtype = epiSlot.args.dArgs[0];
+                      } else if (epiSlot.args.numIArgs > 0 && epiSlot.args.iArgs) {
+                        targetDtype = static_cast<DataType>(epiSlot.args.iArgs[0]);
+                      } else if (epiSlot.wiring.numOutputs > 0) {
+                        targetDtype = resolveDtype(epiSlot.wiring.outputSlotIndices[0]);
+                      }
+                      epiResult = emitDtypeCast(builder, loc, inputIt->second, getMLIRType(builder, targetDtype),
+                                                resolveDtype(epiSlot.wiring.inputSourceIndices[0]), targetDtype);
+                    }
+                  }
                 }
 
-                if (epiResult) {
+                if (!epiResult) {
+                  DSP_DIAG_SLOT(FALLBACK, epi,
+                                "buildSectionedModule: norm epilogue op '%s' at slot %d produced no value "
+                                "(missing operand or no lowering for its category). Failing module build.",
+                                epiSlot.ident.opName.c_str(), epi);
+                  result.valid = false;
+                  return result;
+                }
+                for (int o = 0; o < epiSlot.wiring.numOutputs; o++) {
+                  if (resolveLength(epiSlot.wiring.outputSlotIndices[o]) != actualNumElements) {
+                    rejectNormEpilogueOperand(epi, epiSlot.wiring.outputSlotIndices[o],
+                                              "is an output that does not span the rows");
+                    return result;
+                  }
+                }
+                {
                   for (int o = 0; o < epiSlot.wiring.numOutputs; o++) {
                     ssaValues[epiSlot.wiring.outputSlotIndices[o]] =
                         roundSectionOutput(epiResult, epiSlot.wiring.outputSlotIndices[o]);
                   }
-                  // Store epilogue result per-row using the same row addressing
+                  // Store the epilogue result over the same lanes
                   auto epiOutSlotIdx = epiSlot.wiring.outputSlotIndices[0];
                   auto epiOutArgIt = slotToArgIdx.find(epiOutSlotIdx);
                   if (epiOutArgIt != slotToArgIdx.end()) {
+                    mlir::Value epiOutAddress = epilogueOffsets(epiOutSlotIdx, normLanes, inputShape, true);
+                    if (!epiOutAddress) {
+                      rejectNormEpilogueOperand(epi, epiOutSlotIdx, "is an output laid out unlike the normalized input");
+                      return result;
+                    }
                     auto epiOutFuncArg = getBufferArg(epiOutArgIt->second);
                     auto epiOutPtrType = mlir::cast<mlir::triton::PointerType>(epiOutFuncArg.getType());
                     auto epiOutElemType = epiOutPtrType.getPointeeType();
                     auto epiOutPtrTensorType = mlir::RankedTensorType::get({paddedRowLen}, epiOutPtrType);
-                    auto epiRowRange = builder.create<mlir::triton::MakeRangeOp>(loc, rowRangeType, 0, paddedRowLen);
-                    auto epiRowBaseSplat = builder.create<mlir::triton::SplatOp>(loc, rowRangeType, rowBase);
-                    auto epiRowOffsets = builder.create<mlir::arith::AddIOp>(loc, epiRowBaseSplat, epiRowRange);
-                    auto epiRowLenConst = builder.create<mlir::arith::ConstantIntOp>(loc, logicalRowLen, 32);
-                    auto epiRowLenSplat = builder.create<mlir::triton::SplatOp>(loc, rowRangeType, epiRowLenConst);
-                    auto epiRowMask = builder.create<mlir::arith::CmpIOp>(
-                        loc, mlir::arith::CmpIPredicate::slt, epiRowRange, epiRowLenSplat);
                     auto epiSplatPtr = builder.create<mlir::triton::SplatOp>(loc, epiOutPtrTensorType, epiOutFuncArg);
-                    auto epiPtrs = builder.create<mlir::triton::AddPtrOp>(loc, epiOutPtrTensorType, epiSplatPtr, epiRowOffsets);
+                    auto epiPtrs = builder.create<mlir::triton::AddPtrOp>(loc, epiOutPtrTensorType, epiSplatPtr, epiOutAddress);
                     auto epiStoreVal = castTo(builder, loc, epiResult, epiOutElemType);
-                    builder.create<mlir::triton::StoreOp>(loc, epiPtrs, epiStoreVal, epiRowMask,
+                    builder.create<mlir::triton::StoreOp>(loc, epiPtrs, epiStoreVal, normLaneMask,
                         mlir::triton::CacheModifier::NONE,
                         mlir::triton::EvictionPolicy::NORMAL);
                     customStoredOutputs.insert(epiOutSlotIdx);
@@ -6508,6 +7171,8 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
           } else if (cat == TritonOpCategory::CONSTANT_GENERATION) {
             // Constant generation ops produce values independent of input data.
             // Must emit proper constants — NOT forward input SSA values.
+            // Values come from op args and operand metadata, never from a buffer: by
+            // build time a warmup color may have given the output's storage to a later slot.
             DataType outDtype = FLOAT32;
             if (slot.wiring.numOutputs > 0) {
               int outIdx = slot.wiring.outputSlotIndices[0];
@@ -6516,42 +7181,20 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
             auto cgElemType = getMLIRType(builder, outDtype);
             auto cgTensorType = mlir::RankedTensorType::get({blockSize}, cgElemType);
 
-            std::string opLower3 = slot.ident.opName;
-            std::transform(opLower3.begin(), opLower3.end(), opLower3.begin(), ::tolower);
+            // Exact declared names; tritonOpKey maps the zeros_like/zeroslike synonyms to zeros_as.
+            const std::string cgKey = tritonOpKey(slot);
 
             mlir::Value cgResult;
-            // Helper to resolve NDArray* for a slot index in the sectioned module scope
-            auto secResolveArr = [&](int idx) -> NDArray* {
-              if (idx < 0) {
-                int extIdx = -(idx + 1);
-                if (extIdx < numExternalInputs && externalInputs && externalInputs[extIdx])
-                  return externalInputs[extIdx];
-                return nullptr;
-              }
-              if (idx < totalOutputSlots && outputSlots && outputSlots[idx])
-                return outputSlots[idx];
-              return nullptr;
-            };
-
-            if (opLower3 == "ones_as" || opLower3 == "oneslike" || opLower3 == "ones_like") {
+            if (cgKey == "ones_as") {
               cgResult = splatConstantF32(builder, loc, cgTensorType, 1.0f);
-            } else if (opLower3 == "create" || opLower3 == "set_scalar") {
-              float fillVal = 0.0f;
-              if (slot.args.numTArgs > 0 && slot.args.tArgs) {
-                fillVal = static_cast<float>(slot.args.tArgs[0]);
-              } else if (slot.wiring.numOutputs > 0) {
-                int outIdx = slot.wiring.outputSlotIndices[0];
-                auto* arr = secResolveArr(outIdx);
-                if (arr && arr->lengthOf() > 0) {
-                  arr->syncToHost();
-                  fillVal = arr->e<float>(0);
-                }
-              }
+            } else if (cgKey == "create" || cgKey == "set_scalar") {
+              // create zero-fills its output (or leaves it unset when not initialized),
+              // so the fill is 0 unless a tArg supplies it.
+              const float fillVal =
+                  (slot.args.numTArgs > 0 && slot.args.tArgs) ? static_cast<float>(slot.args.tArgs[0]) : 0.0f;
               cgResult = splatConstantF32(builder, loc, cgTensorType, fillVal);
-            } else if (opLower3 == "range") {
-              float start = 0.0f, step = 1.0f;
-              if (slot.args.numTArgs >= 1 && slot.args.tArgs) start = static_cast<float>(slot.args.tArgs[0]);
-              if (slot.args.numTArgs >= 3 && slot.args.tArgs) step = static_cast<float>(slot.args.tArgs[2]);
+            } else if (cgKey == "range") {
+              const auto [start, step] = rangeStartAndDelta(slot, si);
               int rangeLen = blockSize;
               if (slot.wiring.numOutputs > 0) {
                 int outIdx = slot.wiring.outputSlotIndices[0];
@@ -6570,50 +7213,46 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
               auto scaled = builder.create<mlir::arith::MulFOp>(loc, floatOffsets, stepSplat);
               cgResult = builder.create<mlir::arith::AddFOp>(loc, startSplat, scaled);
               cgResult = castTo(builder, loc, cgResult, cgElemType);
-            } else if (opLower3 == "shape_of") {
-              bool emitted = false;
-              if (slot.wiring.numOutputs > 0) {
-                int outIdx = slot.wiring.outputSlotIndices[0];
-                auto* arr = secResolveArr(outIdx);
-                if (arr && arr->lengthOf() > 0) {
-                  arr->syncToHost();
-                  int outLen = static_cast<int>(arr->lengthOf());
-                  auto cgI32TensorTy = mlir::RankedTensorType::get({blockSize}, builder.getI32Type());
-                  auto cgF32TensorTy = mlir::RankedTensorType::get({blockSize}, builder.getF32Type());
-                  auto outLenConst = builder.create<mlir::arith::ConstantIntOp>(loc, outLen, 32);
-                  auto splatOutLen = builder.create<mlir::triton::SplatOp>(loc, cgI32TensorTy, outLenConst);
-                  auto modOffs = builder.create<mlir::arith::RemUIOp>(loc, offsets, splatOutLen);
-                  cgResult = splatConstantF32(builder, loc, cgF32TensorTy, 0.0f);
-                  for (int d = outLen - 1; d >= 0; d--) {
-                    float dimVal = static_cast<float>(arr->e<float>(d));
-                    auto dimConst = builder.create<mlir::arith::ConstantIntOp>(loc, d, 32);
-                    auto splatDim = builder.create<mlir::triton::SplatOp>(loc, cgI32TensorTy, dimConst);
-                    auto cmp = builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::eq,
-                                                                     modOffs, splatDim);
-                    auto dimValSplat = splatConstantF32(builder, loc, cgF32TensorTy, dimVal);
-                    cgResult = builder.create<mlir::arith::SelectOp>(loc, cmp, dimValSplat, cgResult);
-                  }
-                  cgResult = castTo(builder, loc, cgResult, cgElemType);
-                  emitted = true;
-                }
+            } else if (cgKey == "shape_of") {
+              // shape_of(x) is x's shape, taken from x's metadata.
+              const auto outShape = slot.wiring.numOutputs > 0
+                  ? resolveShape(slot.wiring.outputSlotIndices[0]) : std::vector<LongType>{};
+              const auto inShape = slot.wiring.numInputs > 0
+                  ? resolveShape(slot.wiring.inputSourceIndices[0]) : std::vector<LongType>{};
+              if (outShape.size() != 1 || outShape[0] != static_cast<LongType>(inShape.size())) {
+                rejectSlot(si, "has input rank " + std::to_string(inShape.size()) +
+                                   " but output length " +
+                                   (outShape.size() == 1 ? std::to_string(outShape[0]) : std::string("(unresolved)")));
               }
-              if (!emitted) {
+              const int outLen = static_cast<int>(inShape.size());
+              if (outLen == 0) {
                 cgResult = splatConstantF32(builder, loc, cgTensorType, 0.0f);
-              }
-            } else if (opLower3 == "min_max_datatype") {
-              float val = 0.0f;
-              if (slot.wiring.numOutputs > 0) {
-                int outIdx = slot.wiring.outputSlotIndices[0];
-                auto* arr = secResolveArr(outIdx);
-                if (arr && arr->lengthOf() > 0) {
-                  arr->syncToHost();
-                  val = arr->e<float>(0);
+              } else {
+                auto cgI32TensorTy = mlir::RankedTensorType::get({blockSize}, builder.getI32Type());
+                auto cgF32TensorTy = mlir::RankedTensorType::get({blockSize}, builder.getF32Type());
+                auto outLenConst = builder.create<mlir::arith::ConstantIntOp>(loc, outLen, 32);
+                auto splatOutLen = builder.create<mlir::triton::SplatOp>(loc, cgI32TensorTy, outLenConst);
+                auto modOffs = builder.create<mlir::arith::RemUIOp>(loc, offsets, splatOutLen);
+                cgResult = splatConstantF32(builder, loc, cgF32TensorTy, 0.0f);
+                for (int d = outLen - 1; d >= 0; d--) {
+                  float dimVal = static_cast<float>(inShape[d]);
+                  auto dimConst = builder.create<mlir::arith::ConstantIntOp>(loc, d, 32);
+                  auto splatDim = builder.create<mlir::triton::SplatOp>(loc, cgI32TensorTy, dimConst);
+                  auto cmp = builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::eq,
+                                                                   modOffs, splatDim);
+                  auto dimValSplat = splatConstantF32(builder, loc, cgF32TensorTy, dimVal);
+                  cgResult = builder.create<mlir::arith::SelectOp>(loc, cmp, dimValSplat, cgResult);
                 }
+                cgResult = castTo(builder, loc, cgResult, cgElemType);
               }
-              cgResult = splatConstantF32(builder, loc, cgTensorType, val);
-            } else {
-              // Default: zero fill (zeros_like, zeros_as, zeroslike, unknown)
+            } else if (cgKey == "min_max_datatype") {
+              cgResult = emitDatatypeLimitSplat(builder, loc, cgTensorType, slot, outDtype, si);
+            } else if (cgKey == "zeros_as") {
               cgResult = splatConstantF32(builder, loc, cgTensorType, 0.0f);
+            } else {
+              // onehot, eye, linspace, fill, size, size_at, rank, sequence_mask: no lowering
+              // here, and a zero fill would be silently wrong.
+              rejectSlot(si, "has no constant-generation lowering");
             }
 
             if (cgResult) {
@@ -6625,12 +7264,27 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
             // identifySections() and always run via native fallback.  This SSA
             // forwarding code should never be reached, but is kept as defensive
             // fallback.  It is correct only for non-permute ops (identity view).
-            if (slot.wiring.numInputs >= 1) {
-              auto inputIt = ssaValues.find(slot.wiring.inputSourceIndices[0]);
-              if (inputIt != ssaValues.end()) {
-                for (int o = 0; o < slot.wiring.numOutputs; o++) ssaValues[slot.wiring.outputSlotIndices[o]] = inputIt->second;
-              }
+            const bool isTrailingPermute =
+                sec.hasTrailingPermute && slot.wiring.numOutputs > 0 &&
+                slot.wiring.outputSlotIndices[0] == sec.trailingPermuteOutputSlotIdx;
+            if (isTrailingPermute) {
+              // Written only by the transposed store after this loop; a forwarded
+              // value would also be stored in input order to the same buffer.
+              continue;
             }
+            const std::string shapeKey = tritonOpKey(slot);
+            const bool logicalOrderView = shapeKey == "reshape" || shapeKey == "squeeze" ||
+                                          shapeKey == "expand_dims" || shapeKey == "flatten";
+            if (!logicalOrderView) {
+              rejectSlot(si, "is a reordering shape op inside a fused section (only its own native section "
+                             "or the trailing-permute store can express it)");
+            }
+            auto inputIt = slot.wiring.numInputs >= 1 ? ssaValues.find(slot.wiring.inputSourceIndices[0])
+                                                      : ssaValues.end();
+            if (inputIt == ssaValues.end()) {
+              rejectSlot(si, "has no operand value to forward");
+            }
+            for (int o = 0; o < slot.wiring.numOutputs; o++) ssaValues[slot.wiring.outputSlotIndices[o]] = inputIt->second;
           }
         }
 
@@ -6640,10 +7294,21 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
             int outIdx = slots[si].wiring.outputSlotIndices[o];
             if (!externalOutputs.count(outIdx)) continue;
             if (customStoredOutputs.count(outIdx)) continue;
+            if (sec.hasTrailingPermute && outIdx == sec.trailingPermuteOutputSlotIdx) continue;
             auto ssaIt = ssaValues.find(outIdx);
-            if (ssaIt == ssaValues.end()) continue;
             auto argIt = slotToArgIdx.find(outIdx);
-            if (argIt == slotToArgIdx.end()) continue;
+            if (ssaIt == ssaValues.end() && slots[si].frozenConstantSlot()) continue;  // buffer already holds it
+            if (ssaIt == ssaValues.end() || argIt == slotToArgIdx.end()) {
+              // An output read outside this section that the section neither
+              // computed nor stored would leave its buffer stale.
+              DSP_DIAG_SLOT(FALLBACK, si,
+                            "TritonIRBuilder::buildSectionedModule: %s at slot %d left externally visible "
+                            "output slot %d without a %s. Failing module build.",
+                            slots[si].ident.opName.c_str(), si, outIdx,
+                            ssaIt == ssaValues.end() ? "value" : "buffer argument");
+              result.valid = false;
+              return result;
+            }
 
             auto funcArg = getBufferArg(argIt->second);
             // Derive pointer type from actual function arg (avoids dtype mismatch)
@@ -6726,7 +7391,16 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
         if (sec.hasTrailingPermute && sec.trailingPermuteInputSlotIdx >= 0) {
           auto ssaIt = ssaValues.find(sec.trailingPermuteInputSlotIdx);
           auto outArgIt = slotToArgIdx.find(sec.trailingPermuteOutputSlotIdx);
-          if (ssaIt != ssaValues.end() && outArgIt != slotToArgIdx.end()) {
+          if (ssaIt == ssaValues.end() || outArgIt == slotToArgIdx.end()) {
+            DSP_DIAG(FALLBACK,
+                     "TritonIRBuilder::buildSectionedModule: trailing permute (input slot %d -> output slot %d) "
+                     "has no %s. Failing module build so the segment runs natively.",
+                     sec.trailingPermuteInputSlotIdx, sec.trailingPermuteOutputSlotIdx,
+                     ssaIt == ssaValues.end() ? "input value" : "output buffer argument");
+            result.valid = false;
+            return result;
+          }
+          {
             auto& perm = sec.trailingPermutation;
             auto& inShape = sec.trailingPermuteInputShape;
             auto& outShape = sec.trailingPermuteOutputShape;
@@ -6798,131 +7472,32 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
         int matmulEndSlot = (sec.matmulEpilogueStartSlot >= 0)
                               ? sec.matmulEpilogueStartSlot - 1
                               : sec.endSlot;
+        // Output of the last per-element matmul: its lanes are the epilogue's lanes.
+        int matmulLaneSlot = -1;
         for (int si = sec.startSlot; si <= matmulEndSlot; si++) {
           auto& slot = slots[si];
           if (getOpCategory(slot.ident.opName) != TritonOpCategory::MATMUL) continue;
           if (slot.wiring.numInputs < 2 || slot.wiring.numOutputs < 1) continue;
 
-          // ── Check for fused_gemm_swiglu: use dedicated GatedMLP kernel ──
-          {
-            std::string opLower = slot.ident.opName;
-            std::transform(opLower.begin(), opLower.end(), opLower.begin(), ::tolower);
-            if (opLower == "fused_gemm_swiglu" && slot.wiring.numInputs >= 3) {
-              int xSrc = slot.wiring.inputSourceIndices[0];
-              int wGateSrc = slot.wiring.inputSourceIndices[1];
-              int wUpSrc = slot.wiring.inputSourceIndices[2];
-              int outSlot = slot.wiring.outputSlotIndices[0];
-              auto xPtr = getSlotArgPtr(xSrc);
-              auto wGatePtr = getSlotArgPtr(wGateSrc);
-              auto wUpPtr = getSlotArgPtr(wUpSrc);
-              auto outArgPtr = getSlotArgPtr(outSlot);
-              auto xShape = resolveShape(xSrc);
-              auto wShape = resolveShape(wGateSrc);
-              if (xPtr && wGatePtr && wUpPtr && outArgPtr &&
-                  xShape.size() >= 2 && wShape.size() >= 2) {
-                int gM = static_cast<int>(xShape[xShape.size() - 2]);
-                int gK = static_cast<int>(xShape[xShape.size() - 1]);
-                int gN = static_cast<int>(wShape[wShape.size() - 1]);
-                if (gM > 0 && gN > 0 && gK > 0) {
-                  emitGatedMLPKernel(builder, loc, xPtr, wGatePtr, wUpPtr, outArgPtr,
-                                      gM, gN, gK, 128, 128, 32);
-                  DataType outDtype = resolveDtype(outSlot);
-                  auto loaded = loadBlock(outSlot, outDtype);
-                  if (loaded) {
-                    for (int o = 0; o < slot.wiring.numOutputs; o++)
-                      ssaValues[slot.wiring.outputSlotIndices[o]] = loaded;
-                  }
-                  continue;
-                }
-              }
+          // ── fused_gemm_swiglu / rms_norm_linear: dedicated tiled kernels ──
+          // The output is stored by whichever program owns each tile, so it is not
+          // reloaded into this lane's SSA map: consumers sit behind a barrier and
+          // read the stored tensor.
+          if (isTiledGemmOp(slot.ident.opName)) {
+            const auto g = resolveTiledGemm(si);
+            if (slot.ident.opName == "fused_gemm_swiglu") {
+              emitGatedMLPKernel(builder, loc, boundSlotArg(si, g.x), boundSlotArg(si, g.mid),
+                                 boundSlotArg(si, g.w), boundSlotArg(si, g.out),
+                                 g.M, g.N, g.K, g.blocks.m, g.blocks.n, g.blocks.k);
+            } else {
+              const float eps = (slot.args.numTArgs > 0 && slot.args.tArgs)
+                                    ? static_cast<float>(slot.args.tArgs[0]) : 1e-6f;
+              emitRmsNormLinearKernel(builder, loc, boundSlotArg(si, g.x), boundSlotArg(si, g.mid),
+                                      boundSlotArg(si, g.w), boundSlotArg(si, g.out),
+                                      g.M, g.N, g.K, eps, g.blocks.m, g.blocks.n, g.blocks.k);
             }
-          }
-
-          // ── Check for fused_two_layer_mlp: use dedicated two-layer MLP kernel (FastVLA) ──
-          // Computes: tanh(ReLU(x @ W1 + b1) @ W2 + b2) in a single kernel.
-          // Inputs: x [M,D], W1 [D,H], b1 [H], W2 [H,A], b2 [A]
-          {
-            std::string opLower = slot.ident.opName;
-            std::transform(opLower.begin(), opLower.end(), opLower.begin(), ::tolower);
-            if ((opLower == "fused_two_layer_mlp" || opLower == "fusedtwolayermlp") && slot.wiring.numInputs >= 5) {
-              int xSrc = slot.wiring.inputSourceIndices[0];
-              int w1Src = slot.wiring.inputSourceIndices[1];
-              int b1Src = slot.wiring.inputSourceIndices[2];
-              int w2Src = slot.wiring.inputSourceIndices[3];
-              int b2Src = slot.wiring.inputSourceIndices[4];
-              int outSlot = slot.wiring.outputSlotIndices[0];
-              auto xArgPtr = getSlotArgPtr(xSrc);
-              auto w1ArgPtr = getSlotArgPtr(w1Src);
-              auto b1ArgPtr = getSlotArgPtr(b1Src);
-              auto w2ArgPtr = getSlotArgPtr(w2Src);
-              auto b2ArgPtr = getSlotArgPtr(b2Src);
-              auto outArgPtr = getSlotArgPtr(outSlot);
-              auto xShape = resolveShape(xSrc);
-              auto w1Shape = resolveShape(w1Src);
-              auto w2Shape = resolveShape(w2Src);
-              if (xArgPtr && w1ArgPtr && b1ArgPtr && w2ArgPtr && b2ArgPtr && outArgPtr &&
-                  xShape.size() >= 2 && w1Shape.size() >= 2 && w2Shape.size() >= 2) {
-                int mlpM = static_cast<int>(xShape[xShape.size() - 2]);    // batch
-                int mlpD = static_cast<int>(xShape[xShape.size() - 1]);    // input dim
-                int mlpH = static_cast<int>(w1Shape[w1Shape.size() - 1]);  // hidden dim
-                int mlpA = static_cast<int>(w2Shape[w2Shape.size() - 1]);  // output dim
-                if (mlpM > 0 && mlpD > 0 && mlpH > 0 && mlpA > 0) {
-                  // Block sizes: blockM=16 (small batch typical for VLA/decode),
-                  // blockH=256 (hidden tile stays in registers), blockK=32, blockA=32
-                  int bM = std::min(16, mlpM);
-                  int bH = std::min(256, mlpH);
-                  int bK = 32;
-                  int bA = (mlpA <= 16) ? 16 : 32;
-                  emitFusedTwoLayerMLPKernel(builder, loc, xArgPtr, w1ArgPtr, b1ArgPtr,
-                                              w2ArgPtr, b2ArgPtr, outArgPtr,
-                                              mlpM, mlpD, mlpH, mlpA,
-                                              bM, bH, bK, bA);
-                  DataType outDtype = resolveDtype(outSlot);
-                  auto loaded = loadBlock(outSlot, outDtype);
-                  if (loaded) {
-                    for (int o = 0; o < slot.wiring.numOutputs; o++)
-                      ssaValues[slot.wiring.outputSlotIndices[o]] = loaded;
-                  }
-                  continue;
-                }
-              }
-            }
-          }
-
-          // ── Check for rms_norm_linear: use dedicated single-pass kernel ──
-          {
-            std::string opLower = slot.ident.opName;
-            std::transform(opLower.begin(), opLower.end(), opLower.begin(), ::tolower);
-            if ((opLower == "rms_norm_linear" || opLower == "rmsnormlinear") && slot.wiring.numInputs >= 3) {
-              int xSrc = slot.wiring.inputSourceIndices[0];
-              int gammaSrc = slot.wiring.inputSourceIndices[1];
-              int wSrc = slot.wiring.inputSourceIndices[2];
-              int outSlot = slot.wiring.outputSlotIndices[0];
-              auto xArgPtr = getSlotArgPtr(xSrc);
-              auto gammaArgPtr = getSlotArgPtr(gammaSrc);
-              auto wArgPtr = getSlotArgPtr(wSrc);
-              auto outArgPtr = getSlotArgPtr(outSlot);
-              auto xShape = resolveShape(xSrc);
-              auto wShape = resolveShape(wSrc);
-              float eps = (slot.args.numTArgs > 0 && slot.args.tArgs) ? static_cast<float>(slot.args.tArgs[0]) : 1e-6f;
-              if (xArgPtr && gammaArgPtr && wArgPtr && outArgPtr &&
-                  xShape.size() >= 2 && wShape.size() >= 2) {
-                int rM = static_cast<int>(xShape[xShape.size() - 2]);
-                int rK = static_cast<int>(xShape[xShape.size() - 1]);
-                int rN = static_cast<int>(wShape[wShape.size() - 1]);
-                if (rM > 0 && rN > 0 && rK > 0) {
-                  emitRmsNormLinearKernel(builder, loc, xArgPtr, gammaArgPtr, wArgPtr, outArgPtr,
-                                          rM, rN, rK, eps, 128, 128, 32);
-                  DataType outDtype = resolveDtype(outSlot);
-                  auto loaded = loadBlock(outSlot, outDtype);
-                  if (loaded) {
-                    for (int o = 0; o < slot.wiring.numOutputs; o++)
-                      ssaValues[slot.wiring.outputSlotIndices[o]] = loaded;
-                  }
-                  continue;
-                }
-              }
-            }
+            customStoredOutputs.insert(g.out);
+            continue;
           }
 
           int aSrc = slot.wiring.inputSourceIndices[0];
@@ -6946,11 +7521,26 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
           auto cPtr = getSlotArgPtr(cSlot);
 
           if (M > 0 && N > 0 && K > 0 && aPtr && bPtr && cPtr) {
+            NDArray* aArr = triton_matmul::resolve(aSrc, outputSlots, totalOutputSlots, externalInputs, numExternalInputs);
+            NDArray* bArr = triton_matmul::resolve(bSrc, outputSlots, totalOutputSlots, externalInputs, numExternalInputs);
+            NDArray* cArr = triton_matmul::resolve(cSlot, outputSlots, totalOutputSlots, externalInputs, numExternalInputs);
+            // An operand with no live array is known only by its cached shape info;
+            // the K-loop can then read it only as a dense C-order [rows, cols] matrix.
+            auto cachedDense = [&](NDArray* live, int src, LongType rows, LongType cols) {
+              if (live) return true;
+              const auto shape = resolveShape(src);
+              const auto strides = resolveStrides(src);
+              return shape.size() == 2 && strides.size() == 2 && shape[0] == rows && shape[1] == cols &&
+                  (rows == 1 || strides[0] == cols) && (cols == 1 || strides[1] == 1);
+            };
+            if (!cachedDense(aArr, aSrc, M, K) || !cachedDense(bArr, bSrc, K, N) || !cachedDense(cArr, cSlot, M, N)) {
+              const std::string msg = "TritonIRBuilder::buildSectionedModule: matmul at slot " + std::to_string(si) +
+                  " has an operand without a live array that is not a dense C-order matrix";
+              THROW_EXCEPTION(msg.c_str());
+            }
             emitPerElementMatmul(builder, loc, pid, blockSize, aPtr, bPtr, cPtr, M, N, K,
-                &slot,
-                triton_matmul::resolve(aSrc, outputSlots, totalOutputSlots, externalInputs, numExternalInputs),
-                triton_matmul::resolve(bSrc, outputSlots, totalOutputSlots, externalInputs, numExternalInputs),
-                triton_matmul::resolve(cSlot, outputSlots, totalOutputSlots, externalInputs, numExternalInputs));
+                &slot, aArr, bArr, cArr);
+            matmulLaneSlot = cSlot;
             DataType outDtype = resolveDtype(cSlot);
             auto loaded = loadBlock(cSlot, outDtype);
             if (loaded) {
@@ -6979,9 +7569,8 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
           DSP_DIAG(COMPILE, "buildSectionedModule: emitting %d matmul epilogue ops [%d-%d]",
                     sec.matmulEpilogueCount, sec.matmulEpilogueStartSlot, sec.matmulEpilogueEndSlot);
 
-          // Create 1D offsets and mask for epilogue loads/stores.
-          // The matmul section uses a 2D grid (pid_m, pid_n) but the epilogue
-          // operates on the linearized output, so we create a 1D block for it.
+          // Create 1D offsets and mask for epilogue loads/stores: the per-element
+          // matmul gives program pid the same block of linearized output elements.
           auto epiI32Type = builder.getI32Type();
           auto epiI1Type = builder.getI1Type();
           auto epiI32BsType = mlir::RankedTensorType::get({blockSize}, epiI32Type);
@@ -6994,16 +7583,25 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
           auto epiBlockOffsetSplat = builder.create<mlir::triton::SplatOp>(loc, epiI32BsType, epiBlockOffset);
           auto epiOffsets = builder.create<mlir::arith::AddIOp>(loc, epiBlockOffsetSplat, epiRange);
 
-          // Determine n_elements for the epilogue (from first epilogue slot's output)
-          int64_t epiNElements = 0;
-          for (int esi = sec.matmulEpilogueStartSlot; esi <= sec.matmulEpilogueEndSlot && epiNElements == 0; esi++) {
-            if (slots[esi].wiring.numOutputs > 0) {
-              int epiOutIdx = slots[esi].wiring.outputSlotIndices[0];
-              NDArray* epiOutArr = (epiOutIdx >= 0 && epiOutIdx < totalOutputSlots) ? outputSlots[epiOutIdx] : nullptr;
-              if (epiOutArr) epiNElements = epiOutArr->lengthOf();
-            }
+          // The epilogue's lanes are the matmul output's row-major elements, the
+          // lanes the matmul stored and reloaded above.
+          const LongType epiNElements = matmulLaneSlot >= 0 ? resolveLength(matmulLaneSlot) : -1;
+          const auto epiLaneShape = matmulLaneSlot >= 0 ? resolveShape(matmulLaneSlot) : std::vector<LongType>{};
+          if (epiNElements <= 0 || epiNElements > static_cast<LongType>(std::numeric_limits<int>::max())) {
+            DSP_DIAG_SLOT(FALLBACK, sec.matmulEpilogueStartSlot,
+                          "buildSectionedModule: matmul epilogue [%d-%d] has no resolved matmul output "
+                          "to run over. Failing module build.",
+                          sec.matmulEpilogueStartSlot, sec.matmulEpilogueEndSlot);
+            result.valid = false;
+            return result;
           }
-          if (epiNElements <= 0) epiNElements = static_cast<int64_t>(sec.matmulM) * sec.matmulN;
+          auto rejectEpilogueOperand = [&](int si, int src, const char* why) {
+            DSP_DIAG_SLOT(FALLBACK, si,
+                          "buildSectionedModule: matmul epilogue op '%s' at slot %d: operand %d %s. "
+                          "Failing module build.",
+                          slots[si].ident.opName.c_str(), si, src, why);
+            result.valid = false;
+          };
           auto epiNElemConst = builder.create<mlir::arith::ConstantIntOp>(loc, static_cast<int>(epiNElements), 32);
           auto epiNElemSplat = builder.create<mlir::triton::SplatOp>(loc, epiI32BsType, epiNElemConst);
           auto epiMask = builder.create<mlir::arith::CmpIOp>(
@@ -7013,29 +7611,51 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
             auto& epiSlot = slots[si];
             auto epiCat = getOpCategory(epiSlot.ident.opName);
             auto epiIt = opTable.find(epiSlot.ident.opName);
-            if (epiIt == opTable.end()) continue;
+            if (epiIt == opTable.end()) {
+              DSP_DIAG_SLOT(FALLBACK, si,
+                            "buildSectionedModule: matmul epilogue op '%s' at slot %d has no Triton op-table "
+                            "row. Failing module build so the segment runs natively.",
+                            epiSlot.ident.opName.c_str(), si);
+              result.valid = false;
+              return result;
+            }
             const auto& epiMapping = epiIt->second;
 
-            // Ensure all inputs are in SSA value map (load from global memory if needed)
+            // Ensure all inputs are in SSA value map (load from global memory if needed).
+            // clipbyvalue bound inputs are element-0 scalars read by emitClipByValueSlot;
+            // loading them per lane over the epilogue mask would read past a short bound.
+            const bool epiClipScalarBounds =
+                isDeclarableClipByValueSlot(epiSlot) && epiSlot.wiring.numInputs >= 3;
+            // broadcast_to's shape tensor is metadata, not lane data.
+            const bool epiShapeOperand = epiSlot.ident.opName == "broadcast_to" && epiSlot.wiring.numInputs == 2;
             for (int inp = 0; inp < epiSlot.wiring.numInputs; inp++) {
+              if (epiClipScalarBounds && inp >= 1) continue;
+              if (epiShapeOperand && inp == 1) continue;
               int srcIdx = epiSlot.wiring.inputSourceIndices[inp];
-              if (!ssaValues.count(srcIdx)) {
-                auto argIt = slotToArgIdx.find(srcIdx);
-                if (argIt != slotToArgIdx.end()) {
-                  auto bufferArg = getBufferArg(argIt->second);
-                  if (bufferArg) {
-                    auto ptrType = mlir::cast<mlir::triton::PointerType>(bufferArg.getType());
-                    auto elemType = ptrType.getPointeeType();
-                    auto ptrTensorType = mlir::RankedTensorType::get({blockSize}, ptrType);
-                    auto splatPtr = builder.create<mlir::triton::SplatOp>(loc, ptrTensorType, bufferArg);
-                    auto ptrs = builder.create<mlir::triton::AddPtrOp>(loc, ptrTensorType, splatPtr, epiOffsets);
-                    auto loaded = builder.create<mlir::triton::LoadOp>(loc,
-                        ptrs.getResult(), epiMask.getResult(), mlir::Value(),
-                        mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
-                    ssaValues[srcIdx] = loaded;
-                  }
+              if (ssaValues.count(srcIdx)) {
+                // A value computed in this section holds one lane per element of its own output.
+                if (resolveLength(srcIdx) != epiNElements) {
+                  rejectEpilogueOperand(si, srcIdx, "is a section value that does not span the matmul output");
+                  return result;
                 }
+                continue;
               }
+              auto argIt = slotToArgIdx.find(srcIdx);
+              if (argIt == slotToArgIdx.end()) continue;
+              auto bufferArg = getBufferArg(argIt->second);
+              if (!bufferArg) continue;
+              mlir::Value address = epilogueOffsets(srcIdx, epiOffsets, epiLaneShape, false);
+              if (!address) {
+                rejectEpilogueOperand(si, srcIdx, "does not broadcast to the matmul output");
+                return result;
+              }
+              auto ptrType = mlir::cast<mlir::triton::PointerType>(bufferArg.getType());
+              auto ptrTensorType = mlir::RankedTensorType::get({blockSize}, ptrType);
+              auto splatPtr = builder.create<mlir::triton::SplatOp>(loc, ptrTensorType, bufferArg);
+              auto ptrs = builder.create<mlir::triton::AddPtrOp>(loc, ptrTensorType, splatPtr, address);
+              ssaValues[srcIdx] = builder.create<mlir::triton::LoadOp>(loc,
+                  ptrs.getResult(), epiMask.getResult(), mlir::Value(),
+                  mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
             }
 
             mlir::Value epiResult;
@@ -7048,7 +7668,18 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
               }
             } else if (epiCat == TritonOpCategory::UNARY_ELEMENTWISE && epiSlot.wiring.numInputs >= 1) {
               auto inputIt = ssaValues.find(epiSlot.wiring.inputSourceIndices[0]);
-              if (inputIt != ssaValues.end()) {
+              if (inputIt != ssaValues.end() && isClipByValueSlot(epiSlot)) {
+                std::string reason;
+                epiResult = emitSectionClipByValue(si, inputIt->second, reason);
+                if (!epiResult) {
+                  DSP_DIAG_SLOT(FALLBACK, si,
+                                "buildSectionedModule: matmul epilogue clip_by_value at slot %d cannot be "
+                                "lowered with native semantics (%s). Failing module build.",
+                                si, reason.c_str());
+                  result.valid = false;
+                  return result;
+                }
+              } else if (inputIt != ssaValues.end()) {
                 epiResult = emitUnaryElementwise(builder, loc, epiMapping, epiSlot, inputIt->second, blockSize);
               }
             } else if (epiCat == TritonOpCategory::COMPARISON && epiSlot.wiring.numInputs >= 1) {
@@ -7072,13 +7703,49 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
                   epiResult = emitComparisonOp(builder, loc, epiSlot.ident.opName, lhsIt->second, rhsSplat, blockSize);
                 }
               }
-            } else if ((epiCat == TritonOpCategory::IDENTITY || epiCat == TritonOpCategory::CAST)
-                       && epiSlot.wiring.numInputs >= 1) {
-              auto inputIt = ssaValues.find(epiSlot.wiring.inputSourceIndices[0]);
+            } else if (epiCat == TritonOpCategory::IDENTITY && epiSlot.wiring.numInputs >= 1) {
+              // Same forwarded operand as the pointwise IDENTITY lowering.
+              const int identIdx = epiSlot.ident.opName == "broadcast_to"
+                                       ? 0 : (epiSlot.wiring.numInputs >= 2 ? 1 : 0);
+              auto inputIt = ssaValues.find(epiSlot.wiring.inputSourceIndices[identIdx]);
               if (inputIt != ssaValues.end()) epiResult = inputIt->second;
+            } else if (epiCat == TritonOpCategory::CAST && epiSlot.wiring.numInputs >= 1) {
+              // Same conversion as the pointwise CAST lowering (emitDtypeCast).
+              auto inputIt = ssaValues.find(epiSlot.wiring.inputSourceIndices[0]);
+              if (inputIt != ssaValues.end()) {
+                if (epiSlot.isIdentityOp()) {
+                  epiResult = inputIt->second;
+                } else {
+                  DataType targetDtype = FLOAT32;
+                  if (epiSlot.args.numDArgs > 0 && epiSlot.args.dArgs) {
+                    targetDtype = epiSlot.args.dArgs[0];
+                  } else if (epiSlot.args.numIArgs > 0 && epiSlot.args.iArgs) {
+                    targetDtype = static_cast<DataType>(epiSlot.args.iArgs[0]);
+                  } else if (epiSlot.wiring.numOutputs > 0) {
+                    targetDtype = resolveDtype(epiSlot.wiring.outputSlotIndices[0]);
+                  }
+                  epiResult = emitDtypeCast(builder, loc, inputIt->second, getMLIRType(builder, targetDtype),
+                                            resolveDtype(epiSlot.wiring.inputSourceIndices[0]), targetDtype);
+                }
+              }
             }
 
-            if (epiResult) {
+            if (!epiResult) {
+              DSP_DIAG_SLOT(FALLBACK, si,
+                            "buildSectionedModule: matmul epilogue op '%s' at slot %d produced no value "
+                            "(missing operand or no lowering for its category). Failing module build.",
+                            epiSlot.ident.opName.c_str(), si);
+              result.valid = false;
+              return result;
+            }
+            for (int o = 0; o < epiSlot.wiring.numOutputs; o++) {
+              if (resolveLength(epiSlot.wiring.outputSlotIndices[o]) != epiNElements) {
+                rejectEpilogueOperand(si, epiSlot.wiring.outputSlotIndices[o],
+                                      "is an output that does not span the matmul output");
+                return result;
+              }
+            }
+            {
               for (int o = 0; o < epiSlot.wiring.numOutputs; o++) {
                 ssaValues[epiSlot.wiring.outputSlotIndices[o]] =
                         roundSectionOutput(epiResult, epiSlot.wiring.outputSlotIndices[o]);
@@ -7087,12 +7754,17 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
               auto outSlotIdx = epiSlot.wiring.outputSlotIndices[0];
               auto outArgIt = slotToArgIdx.find(outSlotIdx);
               if (outArgIt != slotToArgIdx.end()) {
+                mlir::Value outAddress = epilogueOffsets(outSlotIdx, epiOffsets, epiLaneShape, true);
+                if (!outAddress) {
+                  rejectEpilogueOperand(si, outSlotIdx, "is an output laid out unlike the matmul output");
+                  return result;
+                }
                 auto outFuncArg = getBufferArg(outArgIt->second);
                 auto outPtrType = mlir::cast<mlir::triton::PointerType>(outFuncArg.getType());
                 auto outElemType = outPtrType.getPointeeType();
                 auto outPtrTensorType = mlir::RankedTensorType::get({blockSize}, outPtrType);
                 auto splatOutPtr = builder.create<mlir::triton::SplatOp>(loc, outPtrTensorType, outFuncArg);
-                auto outPtrs = builder.create<mlir::triton::AddPtrOp>(loc, outPtrTensorType, splatOutPtr, epiOffsets);
+                auto outPtrs = builder.create<mlir::triton::AddPtrOp>(loc, outPtrTensorType, splatOutPtr, outAddress);
                 mlir::Value storeVal = castTo(builder, loc, epiResult, outElemType);
                 builder.create<mlir::triton::StoreOp>(loc, outPtrs, storeVal, epiMask,
                     mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL);
@@ -7284,7 +7956,7 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
         const bool gatherNd = (sec.type == KernelSectionType::GATHER_ND);
         for (int si = sec.startSlot; si <= sec.endSlot; si++) {
           auto& slot = slots[si];
-          if (normalizeOpToken(slot.ident.opName) != (gatherNd ? "gathernd" : "gather"))
+          if (tritonOpKey(slot) != (gatherNd ? "gather_nd" : "gather"))
             rejectSlot(si, gatherNd ? "is not a gather_nd" : "is not a gather");
           if (slot.wiring.numInputs != 2 || slot.wiring.numOutputs != 1)
             rejectSlot(si, "needs exactly a data and an indices input and one output");
@@ -7313,7 +7985,7 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
         // vector; the emitter does the same.
         for (int si = sec.startSlot; si <= sec.endSlot; si++) {
           auto& slot = slots[si];
-          if (normalizeOpToken(slot.ident.opName) != "concat") rejectSlot(si, "is not a concat");
+          if (tritonOpKey(slot) != "concat") rejectSlot(si, "is not a concat");
           if (slot.args.numBArgs > 0 && slot.args.bArgs && slot.args.bArgs[0])
             rejectSlot(si, "takes its axis from a tensor input");
           if (slot.args.numIArgs < 1 || !slot.args.iArgs) rejectSlot(si, "has no axis iArg");
@@ -7350,7 +8022,7 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
         // second input carries the axis as a tensor, which stays native.
         for (int si = sec.startSlot; si <= sec.endSlot; si++) {
           auto& slot = slots[si];
-          if (normalizeOpToken(slot.ident.opName) != "split") rejectSlot(si, "is not a split");
+          if (tritonOpKey(slot) != "split") rejectSlot(si, "is not a split");
           if (slot.wiring.numInputs != 1) rejectSlot(si, "takes its axis from a tensor input");
           if (slot.args.numIArgs < 1 || !slot.args.iArgs) rejectSlot(si, "has no split-count iArg");
           const LongType numSplits = slot.args.iArgs[0];
@@ -7384,7 +8056,7 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
         // axis stays native.
         for (int si = sec.startSlot; si <= sec.endSlot; si++) {
           auto& slot = slots[si];
-          if (normalizeOpToken(slot.ident.opName) != "splitv") rejectSlot(si, "is not a split_v");
+          if (tritonOpKey(slot) != "split_v") rejectSlot(si, "is not a split_v");
           if (slot.wiring.numInputs < 2) rejectSlot(si, "has no sizes input");
           const bool axisFromArgs = slot.args.numIArgs > 0 && slot.args.iArgs;
           if (!axisFromArgs && slot.wiring.numInputs > 2) rejectSlot(si, "takes its axis from a tensor input");
@@ -7439,7 +8111,7 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
         // function derived from the reps argument or tensor.
         for (int si = sec.startSlot; si <= sec.endSlot; si++) {
           auto& slot = slots[si];
-          if (normalizeOpToken(slot.ident.opName) != "tile") rejectSlot(si, "is not a tile");
+          if (tritonOpKey(slot) != "tile") rejectSlot(si, "is not a tile");
           if (slot.wiring.numInputs < 1 || slot.wiring.numOutputs != 1)
             rejectSlot(si, "needs an input and exactly one output");
           const int dataSrc = slot.wiring.inputSourceIndices[0];
@@ -7468,8 +8140,8 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
         // slice kernel cannot bake.
         for (int si = sec.startSlot; si <= sec.endSlot; si++) {
           auto& slot = slots[si];
-          const std::string op = normalizeOpToken(slot.ident.opName);
-          if (op != "slice" && op != "stridedslice") rejectSlot(si, "is not a slice");
+          const std::string op = tritonOpKey(slot);
+          if (op != "slice" && op != "strided_slice") rejectSlot(si, "is not a slice");
           if (slot.wiring.numInputs < 1 || slot.wiring.numOutputs != 1)
             rejectSlot(si, "needs an input and exactly one output");
           const int dataSrc = slot.wiring.inputSourceIndices[0];
@@ -7532,7 +8204,7 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
           const int inputSrc = slot.wiring.inputSourceIndices[0];
           const int outSlot = slot.wiring.outputSlotIndices[0];
           const auto inputShape = resolveShape(inputSrc);
-          const std::string op = normalizeOpToken(slot.ident.opName);
+          const std::string op = tritonOpKey(slot);
           std::vector<int> permutation;
           if (op == "permute" || op == "transpose") {
             if (!staticPermutationForSlot(slot, inputShape, permutation))
@@ -7556,11 +8228,11 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
         // convolution has no emitter and stays native.
         for (int si = sec.startSlot; si <= sec.endSlot; si++) {
           auto& slot = slots[si];
-          const std::string op = normalizeOpToken(slot.ident.opName);
+          const std::string op = tritonOpKey(slot);
           const bool isConv2d = op == "conv2d";
           const bool isIm2col = op == "im2col";
           const bool isCol2im = op == "col2im";
-          const bool isIm2colBp = op == "im2colbp";
+          const bool isIm2colBp = op == "im2col_bp";
           if (!isConv2d && !isIm2col && !isCol2im && !isIm2colBp)
             rejectSlot(si, "has no Triton convolution emitter");
           const int numInputs = slot.wiring.numInputs;
@@ -7688,7 +8360,7 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
         // input is concatenated as a size-1 slab of the output.
         for (int si = sec.startSlot; si <= sec.endSlot; si++) {
           auto& slot = slots[si];
-          if (normalizeOpToken(slot.ident.opName) != "stack") rejectSlot(si, "is not a stack");
+          if (tritonOpKey(slot) != "stack") rejectSlot(si, "is not a stack");
           if (slot.wiring.numInputs < 1 || slot.wiring.numOutputs != 1)
             rejectSlot(si, "needs at least one input and exactly one output");
           const int outSlot = slot.wiring.outputSlotIndices[0];
@@ -7892,568 +8564,6 @@ TritonIRModule TritonIRBuilder::buildSectionedModule(
         fflush(df); fclose(df);
       }
     }
-  }
-
-  return result;
-}
-
-// ─── Dedicated matmul module builder ─────────────────────────────────────────
-
-TritonIRModule TritonIRBuilder::buildMatmulModule(NativeSlot* slots, int startSlot, int endSlot,
-                                                   int totalSlots,
-                                                   NDArray** externalInputs, int numExternalInputs,
-                                                   NDArray** outputSlots, int totalOutputSlots,
-                                                   int* requestedOutputSlotIndices,
-                                                   int numRequestedOutputs) {
-  TritonIRModule result;
-  if (!triton_matmul::supports(slots, startSlot, endSlot, outputSlots, totalOutputSlots,
-                              externalInputs, numExternalInputs)) return result;
-  // The serial recipe uses a 1D output grid and a loop-carried accumulator,
-  // including for standalone matmul. Never enter the tiled DotOp/epilogue path.
-  if (dsp::hasNonLegacyMatmulArithmetic(slots, startSlot, endSlot))
-    return buildSectionedModule(slots, startSlot, endSlot, totalSlots,
-                                externalInputs, numExternalInputs, outputSlots, totalOutputSlots,
-                                requestedOutputSlotIndices, numRequestedOutputs);
-  result.kernelName = generateKernelName(slots, startSlot, endSlot);
-
-  // Find the matmul op and extract M, N, K from input shapes.
-  // For matmul A[..., M, K] @ B[..., K, N] = C[..., M, N]:
-  //   M = A.shape[-2], K = A.shape[-1] = B.shape[-2], N = B.shape[-1]
-  // We derive from INPUTS (A, B) rather than output C, because output arrays
-  // may not be allocated yet at compilation time.
-  int matmulSlot = -1;
-  int matmulM = 0, matmulN = 0, matmulK = 0;
-
-  // Helper lambda: resolve a source index to an NDArray*
-  auto resolveArray = [&](int srcIdx) -> NDArray* {
-    if (srcIdx < 0) {
-      int extIdx = -(srcIdx + 1);
-      if (extIdx < numExternalInputs) return externalInputs[extIdx];
-    } else if (srcIdx < totalOutputSlots) {
-      return outputSlots[srcIdx];
-    }
-    return nullptr;
-  };
-
-  for (int i = startSlot; i <= endSlot; i++) {
-    auto cat = getOpCategory(slots[i].ident.opName);
-    if (cat == TritonOpCategory::MATMUL) {
-      matmulSlot = i;
-
-      // Strategy 1: Extract from input arrays A and B (preferred — always available)
-      if (slots[i].wiring.numInputs >= 2) {
-        NDArray* aArr = resolveArray(slots[i].wiring.inputSourceIndices[0]);
-        NDArray* bArr = resolveArray(slots[i].wiring.inputSourceIndices[1]);
-
-        if (aArr && aArr->rankOf() >= 2) {
-          matmulM = static_cast<int>(aArr->sizeAt(aArr->rankOf() - 2));
-          matmulK = static_cast<int>(aArr->sizeAt(aArr->rankOf() - 1));
-        }
-        if (bArr && bArr->rankOf() >= 2) {
-          matmulN = static_cast<int>(bArr->sizeAt(bArr->rankOf() - 1));
-          // Cross-validate K from B
-          int bK = static_cast<int>(bArr->sizeAt(bArr->rankOf() - 2));
-          if (matmulK == 0) matmulK = bK;
-        }
-      }
-
-      // Strategy 2: Fallback to output array if available
-      if ((matmulM == 0 || matmulN == 0) && slots[i].wiring.numOutputs > 0) {
-        int outIdx = slots[i].wiring.outputSlotIndices[0];
-        if (outIdx >= 0 && outIdx < totalOutputSlots && outputSlots[outIdx]) {
-          auto& outArr = *outputSlots[outIdx];
-          int rank = outArr.rankOf();
-          if (rank >= 2) {
-            if (matmulM == 0) matmulM = static_cast<int>(outArr.sizeAt(rank - 2));
-            if (matmulN == 0) matmulN = static_cast<int>(outArr.sizeAt(rank - 1));
-          }
-        }
-      }
-
-      // Strategy 3: Fallback to cachedOutputShapes from slot shape cache
-      if ((matmulM == 0 || matmulN == 0) && slots[i].shapeCacheValid() &&
-          !slots[i].shapeCache.cachedOutputShapes.empty()) {
-        const LongType* shapeInfo = slots[i].shapeCache.cachedOutputShapes[0];
-        if (shapeInfo) {
-          int rank = static_cast<int>(shape::rank(shapeInfo));
-          if (rank >= 2) {
-            const LongType* shapeArr = shape::shapeOf(shapeInfo);
-            if (matmulM == 0) matmulM = static_cast<int>(shapeArr[rank - 2]);
-            if (matmulN == 0) matmulN = static_cast<int>(shapeArr[rank - 1]);
-          }
-        }
-      }
-
-      // Strategy 4: For M and K, try input slot's shape cache (cachedOutputShapes)
-      if (slots[i].wiring.numInputs >= 1) {
-        int aSrc = slots[i].wiring.inputSourceIndices[0];
-        if (aSrc >= 0 && aSrc < static_cast<int>(totalOutputSlots)) {
-          // Find the producing slot's cached output shape for aSrc
-          if ((matmulM == 0 || matmulK == 0)) {
-            for (int s = 0; s < static_cast<int>(totalSlots); s++) {
-              for (int o = 0; o < slots[s].wiring.numOutputs; o++) {
-                if (slots[s].wiring.outputSlotIndices[o] == aSrc &&
-                    slots[s].shapeCacheValid() && !slots[s].shapeCache.cachedOutputShapes.empty() &&
-                    o < static_cast<int>(slots[s].shapeCache.cachedOutputShapes.size())) {
-                  const LongType* si = slots[s].shapeCache.cachedOutputShapes[o];
-                  if (si) {
-                    int rank = static_cast<int>(shape::rank(si));
-                    if (rank >= 2) {
-                      if (matmulM == 0) matmulM = static_cast<int>(shape::shapeOf(si)[rank - 2]);
-                      if (matmulK == 0) matmulK = static_cast<int>(shape::shapeOf(si)[rank - 1]);
-                    }
-                  }
-                }
-              }
-              if (matmulM > 0 && matmulK > 0) break;
-            }
-          }
-          // Also check cachedOutputShapes of the producing slot
-          if (matmulK == 0 || matmulM == 0) {
-            for (int s = 0; s < startSlot; s++) {
-              for (int o = 0; o < slots[s].wiring.numOutputs; o++) {
-                if (slots[s].wiring.outputSlotIndices[o] == aSrc &&
-                    slots[s].shapeCacheValid() && !slots[s].shapeCache.cachedOutputShapes.empty()) {
-                  const LongType* shapeInfo = slots[s].shapeCache.cachedOutputShapes[o];
-                  if (shapeInfo) {
-                    int rank = static_cast<int>(shape::rank(shapeInfo));
-                    if (rank >= 2) {
-                      if (matmulM == 0) matmulM = static_cast<int>(shape::shapeOf(shapeInfo)[rank - 2]);
-                      if (matmulK == 0) matmulK = static_cast<int>(shape::shapeOf(shapeInfo)[rank - 1]);
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-
-      break;
-    }
-  }
-
-  if (matmulSlot < 0 || matmulM == 0 || matmulN == 0 || matmulK == 0) {
-    // Diagnostic: show what arrays are available for the matmul inputs
-    if (matmulSlot >= 0 && slots[matmulSlot].wiring.numInputs >= 2) {
-      int aSrc = slots[matmulSlot].wiring.inputSourceIndices[0];
-      int bSrc = slots[matmulSlot].wiring.inputSourceIndices[1];
-      NDArray* aArr = resolveArray(aSrc);
-      NDArray* bArr = resolveArray(bSrc);
-      DSP_DIAG(FALLBACK, "TritonIRBuilder::buildMatmulModule: could not extract M/N/K from slot %d "
-                "(M=%d, N=%d, K=%d). Input A[src=%d]: %s (rank=%d), Input B[src=%d]: %s (rank=%d)",
-                matmulSlot, matmulM, matmulN, matmulK,
-                aSrc, aArr ? "present" : "NULL", aArr ? aArr->rankOf() : -1,
-                bSrc, bArr ? "present" : "NULL", bArr ? bArr->rankOf() : -1);
-    } else {
-      DSP_DIAG(FALLBACK, "TritonIRBuilder::buildMatmulModule: could not extract M/N/K from matmul slot %d "
-                "(M=%d, N=%d, K=%d)", matmulSlot, matmulM, matmulN, matmulK);
-    }
-    return result;
-  }
-  DSP_DIAG(COMPILE, "TritonIRBuilder::buildMatmulModule: extracted M=%d, N=%d, K=%d from slot %d",
-            matmulM, matmulN, matmulK, matmulSlot);
-
-  int blockM = 128, blockN = 128, blockK = 32;
-  int numWarps = 4, numStages = 3;
-  result.numWarps = numWarps;
-  result.numStages = numStages;
-
-  // Create MLIR context and register dialects (thread-safe). The result owns the
-  // context and module from here on; the guard frees them if the build throws.
-  auto mlirContext = createMlirContextWithDialects();
-  result.mlirContext = mlirContext;
-  ModuleUnwindGuard moduleGuard{result};
-
-  mlir::OpBuilder builder(mlirContext);
-  auto loc = builder.getUnknownLoc();
-
-  // Create module
-  auto moduleOp = mlir::ModuleOp::create(loc);
-  result.mlirModule = new mlir::ModuleOp(moduleOp);
-  builder.setInsertionPointToEnd(moduleOp.getBody());
-
-  // ── Collect unique buffer references (same logic as buildModule) ──
-  std::unordered_set<int> internalSlotOutputs;
-  for (int i = startSlot; i <= endSlot; i++) {
-    for (int o = 0; o < slots[i].wiring.numOutputs; o++) {
-      internalSlotOutputs.insert(slots[i].wiring.outputSlotIndices[o]);
-    }
-  }
-
-  // Pre-scan: skip external inputs consumed only by CONST_GEN ops (same as buildModule)
-  std::unordered_set<int> constGenOnlyInputs;
-  {
-    std::unordered_map<int, bool> inputHasNonConstGenConsumer;
-    for (int i = startSlot; i <= endSlot; i++) {
-      auto cat = getOpCategory(slots[i].ident.opName);
-      bool isConstGen = (cat == TritonOpCategory::CONSTANT_GENERATION);
-      for (int inp = 0; inp < slots[i].wiring.numInputs; inp++) {
-        int srcIdx = slots[i].wiring.inputSourceIndices[inp];
-        if (srcIdx >= 0) continue;
-        auto it = inputHasNonConstGenConsumer.find(srcIdx);
-        if (it == inputHasNonConstGenConsumer.end()) {
-          inputHasNonConstGenConsumer[srcIdx] = !isConstGen;
-        } else if (!isConstGen) {
-          it->second = true;
-        }
-      }
-    }
-    for (auto& kv : inputHasNonConstGenConsumer) {
-      if (!kv.second) constGenOnlyInputs.insert(kv.first);
-    }
-  }
-
-  std::vector<TritonKernelArg> inputArgs;
-  std::unordered_set<int> seenInputs;
-  for (int i = startSlot; i <= endSlot; i++) {
-    for (int inp = 0; inp < slots[i].wiring.numInputs; inp++) {
-      int srcIdx = slots[i].wiring.inputSourceIndices[inp];
-      if (seenInputs.count(srcIdx)) continue;
-      seenInputs.insert(srcIdx);
-      if (srcIdx < 0) {
-        if (constGenOnlyInputs.count(srcIdx)) continue;
-        int extIdx = -(srcIdx + 1);
-        if (extIdx < numExternalInputs && externalInputs[extIdx]) {
-          TritonKernelArg arg;
-          arg.slotIndex = srcIdx;
-          arg.outputIndex = 0;
-          arg.isOutput = false;
-          arg.dtype = externalInputs[extIdx]->dataType();
-          arg.shapeKnown = true;
-          auto& arr = *externalInputs[extIdx];
-          for (int d = 0; d < arr.rankOf(); d++) {
-            arg.shape.push_back(arr.sizeAt(d));
-            arg.strides.push_back(arr.strideAt(d));
-          }
-          inputArgs.push_back(arg);
-        }
-      } else if (!internalSlotOutputs.count(srcIdx)) {
-        bool hasLiveArr = (srcIdx < totalOutputSlots && outputSlots && outputSlots[srcIdx]);
-        if (hasLiveArr) {
-          TritonKernelArg arg;
-          arg.slotIndex = srcIdx;
-          arg.outputIndex = 0;
-          arg.isOutput = false;
-          arg.dtype = outputSlots[srcIdx]->dataType();
-          arg.shapeKnown = true;
-          auto& arr = *outputSlots[srcIdx];
-          for (int d = 0; d < arr.rankOf(); d++) {
-            arg.shape.push_back(arr.sizeAt(d));
-            arg.strides.push_back(arr.strideAt(d));
-          }
-          inputArgs.push_back(arg);
-        } else {
-          // Live array not available — resolve shape from cached slot metadata,
-          // strides from view op parameters
-          std::vector<LongType> shape;
-          DataType dtype = FLOAT32;
-          if (srcIdx >= 0 && srcIdx < totalSlots &&
-              slots[srcIdx].shapeCacheValid() && !slots[srcIdx].shapeCache.cachedOutputShapes.empty() &&
-              slots[srcIdx].shapeCache.cachedOutputShapes[0] != nullptr) {
-            auto* si = slots[srcIdx].shapeCache.cachedOutputShapes[0];
-            LongType rank = shape::rank(si);
-            for (int d = 0; d < rank; d++) shape.push_back(shape::shapeOf(si)[d]);
-            dtype = ArrayOptions::dataType(si);
-          }
-          if (!shape.empty()) {
-            TritonKernelArg arg;
-            arg.slotIndex = srcIdx;
-            arg.outputIndex = 0;
-            arg.isOutput = false;
-            arg.dtype = dtype;
-            arg.shapeKnown = true;
-            arg.shape = shape;
-            if (srcIdx >= 0 && srcIdx < totalSlots) {
-              // Build a minimal cachedShapeInfoMap for the helper
-              std::unordered_map<int, const LongType*> localCacheMap;
-              for (int si2 = 0; si2 < totalSlots; si2++) {
-                if (slots[si2].shapeCacheValid() && !slots[si2].shapeCache.cachedOutputShapes.empty()) {
-                  for (int o2 = 0; o2 < slots[si2].wiring.numOutputs; o2++) {
-                    int oIdx = slots[si2].wiring.outputSlotIndices[o2];
-                    if (oIdx >= 0 && o2 < static_cast<int>(slots[si2].shapeCache.cachedOutputShapes.size()) &&
-                        slots[si2].shapeCache.cachedOutputShapes[o2] != nullptr) {
-                      localCacheMap[oIdx] = slots[si2].shapeCache.cachedOutputShapes[o2];
-                    }
-                  }
-                }
-              }
-              auto viewStrides = computeViewStridesFromOp(
-                  slots, srcIdx, totalSlots, outputSlots, totalOutputSlots, localCacheMap);
-              if (!viewStrides.empty()) {
-                arg.strides = viewStrides;
-              }
-            }
-            inputArgs.push_back(arg);
-          }
-        }
-      }
-    }
-  }
-
-  // Deduplicate output args and eliminate purely internal intermediates
-  auto externalOutputs = computeExternallyVisibleOutputs(
-      slots, startSlot, endSlot, totalSlots,
-      requestedOutputSlotIndices, numRequestedOutputs);
-
-  std::vector<TritonKernelArg> outputArgs;
-  {
-    std::unordered_set<int> seenOutputSlots;
-    for (int i = startSlot; i <= endSlot; i++) {
-      for (int o = 0; o < slots[i].wiring.numOutputs; o++) {
-        int outIdx = slots[i].wiring.outputSlotIndices[o];
-        if (outIdx < 0 || outIdx >= totalOutputSlots) continue;
-        if (seenOutputSlots.count(outIdx)) continue;  // Deduplicate
-        seenOutputSlots.insert(outIdx);
-        if (!externalOutputs.count(outIdx)) continue;  // Internal — SSA forwarded
-
-        TritonKernelArg arg;
-        arg.slotIndex = outIdx;
-        arg.outputIndex = o;
-        arg.isOutput = true;
-        if (outputSlots && outIdx < totalOutputSlots && outputSlots[outIdx]) {
-          arg.dtype = outputSlots[outIdx]->dataType();
-          arg.shapeKnown = true;
-          auto& arr = *outputSlots[outIdx];
-          for (int d = 0; d < arr.rankOf(); d++) {
-            arg.shape.push_back(arr.sizeAt(d));
-            arg.strides.push_back(arr.strideAt(d));
-          }
-        } else {
-          // No live array — resolve from producing op (same logic as buildModule)
-          auto producerCat = getOpCategory(slots[i].ident.opName);
-          if (producerCat == TritonOpCategory::CAST && slots[i].args.numIArgs > 0 && slots[i].args.iArgs) {
-            arg.dtype = static_cast<DataType>(slots[i].args.iArgs[0]);
-          } else if (slots[i].wiring.numInputs > 0) {
-            int inputSrc = slots[i].wiring.inputSourceIndices[0];
-            NDArray* inputArr = resolveArray(inputSrc);
-            if (inputArr) arg.dtype = inputArr->dataType();
-          }
-          if (arg.shape.empty() && slots[i].wiring.numInputs > 0) {
-            int inputSrc = slots[i].wiring.inputSourceIndices[0];
-            NDArray* inputArr = resolveArray(inputSrc);
-            if (inputArr) {
-              arg.shapeKnown = true;
-              for (int d = 0; d < inputArr->rankOf(); d++) {
-                arg.shape.push_back(inputArr->sizeAt(d));
-              }
-            }
-          }
-        }
-        outputArgs.push_back(arg);
-      }
-    }
-  }
-
-  result.args.insert(result.args.end(), inputArgs.begin(), inputArgs.end());
-  result.args.insert(result.args.end(), outputArgs.begin(), outputArgs.end());
-
-  int totalBufferArgs = static_cast<int>(result.args.size());
-  bool useIndirectArgs = (totalBufferArgs + 1) > TRITON_DIRECT_ARG_LIMIT;
-  // Force indirect args when CUDA graph capture is enabled (see buildModule comment for rationale)
-  if (!useIndirectArgs && sd::Environment::getInstance().tritonGraphCapture()) {
-    useIndirectArgs = true;
-    DSP_DIAG(COMPILE, "TritonIRBuilder::buildMatmulModule: forcing INDIRECT arg passing for graph capture "
-              "compatibility (%d buffer args)", totalBufferArgs);
-  }
-
-  DSP_DIAG(COMPILE, "TritonIRBuilder::buildMatmulModule: %d input args, %d output args, %d total%s",
-            (int)inputArgs.size(), (int)outputArgs.size(), totalBufferArgs,
-            useIndirectArgs ? " (INDIRECT)" : " (direct)");
-
-  // ── Build function signature ──
-  // Buffer pointers + n_elements (same convention as element-wise kernels).
-  // M, N, K are baked as constants into the IR since the kernel is compiled
-  // per-shape-key — no need for runtime dimension arguments.
-  std::vector<mlir::Type> funcArgTypes;
-  auto f32Type = builder.getF32Type();
-  auto i32Type = builder.getI32Type();
-
-  if (!useIndirectArgs) {
-    for (auto& arg : result.args) {
-      auto elemType = getMLIRType(builder, arg.dtype);
-      funcArgTypes.push_back(mlir::triton::PointerType::get(elemType, 1));
-    }
-  } else {
-    auto i64Type = builder.getI64Type();
-    funcArgTypes.push_back(mlir::triton::PointerType::get(i64Type, 1));  // argArray*
-  }
-  funcArgTypes.push_back(i32Type);  // n_elements (unused by matmul but expected by launch convention)
-
-  auto funcType = builder.getFunctionType(funcArgTypes, {});
-  auto funcOp = builder.create<mlir::triton::FuncOp>(loc, result.kernelName, funcType);
-  funcOp.setPublic();
-
-  auto* entryBlock = funcOp.addEntryBlock();
-  builder.setInsertionPointToStart(entryBlock);
-
-  // Unpack indirect args if needed (same pattern as buildModule)
-  std::vector<mlir::Value> argUnpacked;
-  if (useIndirectArgs) {
-    auto i64Type = builder.getI64Type();
-    auto argArrayPtr = entryBlock->getArgument(0);
-    for (int a = 0; a < totalBufferArgs; a++) {
-      auto idxConst = builder.create<mlir::arith::ConstantIntOp>(loc, a, 64);
-      auto elemPtr = builder.create<mlir::triton::AddPtrOp>(
-          loc, argArrayPtr.getType(), argArrayPtr, idxConst);
-      auto rawVal = builder.create<mlir::triton::LoadOp>(
-          loc, elemPtr,
-          mlir::triton::CacheModifier::NONE,
-          mlir::triton::EvictionPolicy::NORMAL, false);
-      auto& argDesc = result.args[a];
-      auto elemType = getMLIRType(builder, argDesc.dtype);
-      auto targetPtrType = mlir::triton::PointerType::get(elemType, 1);
-      auto castPtr = builder.create<mlir::triton::IntToPtrOp>(loc, targetPtrType, rawVal);
-      argUnpacked.push_back(castPtr);
-    }
-  }
-
-  auto getBufferArg = [&](int a) -> mlir::Value {
-    if (useIndirectArgs) return argUnpacked[a];
-    return entryBlock->getArgument(a);
-  };
-
-  // ── Identify matmul inputs (A, B) and output (C) ──
-  // Find the A and B pointer args and the C pointer arg
-  int aArgIdx = -1, bArgIdx = -1, cArgIdx = -1;
-
-  // The matmul's input source indices tell us which args correspond to A and B
-  auto& matmulOp = slots[matmulSlot];
-  if (matmulOp.wiring.numInputs >= 2) {
-    int aSrc = matmulOp.wiring.inputSourceIndices[0];
-    int bSrc = matmulOp.wiring.inputSourceIndices[1];
-    for (int a = 0; a < static_cast<int>(result.args.size()); a++) {
-      if (result.args[a].slotIndex == aSrc && !result.args[a].isOutput) aArgIdx = a;
-      if (result.args[a].slotIndex == bSrc && !result.args[a].isOutput) bArgIdx = a;
-    }
-  }
-  if (matmulOp.wiring.numOutputs >= 1) {
-    int cSlot = matmulOp.wiring.outputSlotIndices[0];
-    for (int a = 0; a < static_cast<int>(result.args.size()); a++) {
-      if (result.args[a].slotIndex == cSlot && result.args[a].isOutput) cArgIdx = a;
-    }
-  }
-
-  if (aArgIdx < 0 || bArgIdx < 0 || cArgIdx < 0) {
-    DSP_DIAG(FALLBACK, "TritonIRBuilder::buildMatmulModule: could not map matmul A/B/C to kernel args "
-              "(aArgIdx=%d, bArgIdx=%d, cArgIdx=%d)", aArgIdx, bArgIdx, cArgIdx);
-    return result;  // invalid: compileToGpuBinary frees the module and context
-  }
-
-  auto aPtr = getBufferArg(aArgIdx);
-  auto bPtr = getBufferArg(bArgIdx);
-  auto cPtr = getBufferArg(cArgIdx);
-
-  // ── Build epilogue ops from post-matmul elementwise slots ──
-  // If slots after the matmul are elementwise ops that consume only the matmul
-  // output, they become in-register epilogue ops (true mega-kernel fusion).
-  std::vector<EpilogueOp> epilogueOps;
-  std::vector<mlir::Value> epiloguePtrs;
-
-  if (matmulSlot >= 0 && matmulSlot < endSlot) {
-    int matmulOutSlot = slots[matmulSlot].wiring.outputSlotIndices[0];
-    for (int ei = matmulSlot + 1; ei <= endSlot; ei++) {
-      auto epiCat = getOpCategory(slots[ei].ident.opName);
-      if (epiCat != TritonOpCategory::UNARY_ELEMENTWISE &&
-          epiCat != TritonOpCategory::BINARY_ELEMENTWISE) break;
-
-      std::string epiLower = slots[ei].ident.opName;
-      std::transform(epiLower.begin(), epiLower.end(), epiLower.begin(), ::tolower);
-
-      if (epiCat == TritonOpCategory::BINARY_ELEMENTWISE && epiLower == "add") {
-        // Two cases:
-        //   1D bias [N]      → BIAS_ADD epilogue (broadcast across M)
-        //   2D residual [M,N] → RESIDUAL_ADD epilogue (element-wise)
-        // Detect by checking the rank of the non-matmul operand.
-        int biasSrc = -1;
-        for (int inp = 0; inp < slots[ei].wiring.numInputs; inp++) {
-          if (slots[ei].wiring.inputSourceIndices[inp] != matmulOutSlot) {
-            biasSrc = slots[ei].wiring.inputSourceIndices[inp];
-            break;
-          }
-        }
-        if (biasSrc >= 0) {
-          // Determine bias operand rank (1D vector vs 2D residual)
-          int biasRank = -1;
-          if (biasSrc < totalOutputSlots && outputSlots && outputSlots[biasSrc]) {
-            biasRank = outputSlots[biasSrc]->rankOf();
-          }
-
-          // Find bias buffer arg
-          for (int a = 0; a < static_cast<int>(result.args.size()); a++) {
-            if (result.args[a].slotIndex == biasSrc && !result.args[a].isOutput) {
-              EpilogueOp op;
-              // 1D vector → BIAS_ADD (broadcast). Anything else (2D residual,
-              // unknown rank) → RESIDUAL_ADD (element-wise [M, N] add).
-              op.type = (biasRank == 1) ? EpilogueOp::BIAS_ADD : EpilogueOp::RESIDUAL_ADD;
-              op.biasArgIndex = static_cast<int>(epiloguePtrs.size());
-              epilogueOps.push_back(op);
-              epiloguePtrs.push_back(getBufferArg(a));
-              break;
-            }
-          }
-        }
-        // Update matmulOutSlot to this op's output for chaining
-        if (slots[ei].wiring.numOutputs > 0) matmulOutSlot = slots[ei].wiring.outputSlotIndices[0];
-      } else if (epiLower == "relu") {
-        epilogueOps.push_back({EpilogueOp::RELU, "relu", -1});
-        if (slots[ei].wiring.numOutputs > 0) matmulOutSlot = slots[ei].wiring.outputSlotIndices[0];
-      } else if (epiLower == "gelu") {
-        epilogueOps.push_back({EpilogueOp::GELU, "gelu", -1});
-        if (slots[ei].wiring.numOutputs > 0) matmulOutSlot = slots[ei].wiring.outputSlotIndices[0];
-      } else if (epiLower == "silu" || epiLower == "swish") {
-        epilogueOps.push_back({EpilogueOp::SILU, "silu", -1});
-        if (slots[ei].wiring.numOutputs > 0) matmulOutSlot = slots[ei].wiring.outputSlotIndices[0];
-      } else if (epiLower == "tanh") {
-        epilogueOps.push_back({EpilogueOp::TANH, "tanh", -1});
-        if (slots[ei].wiring.numOutputs > 0) matmulOutSlot = slots[ei].wiring.outputSlotIndices[0];
-      } else if (epiLower == "sigmoid") {
-        epilogueOps.push_back({EpilogueOp::SIGMOID, "sigmoid", -1});
-        if (slots[ei].wiring.numOutputs > 0) matmulOutSlot = slots[ei].wiring.outputSlotIndices[0];
-      } else {
-        break;  // Unknown epilogue op — stop chaining
-      }
-    }
-  }
-
-  if (!epilogueOps.empty()) {
-    DSP_DIAG(COMPILE, "TritonIRBuilder::buildMatmulModule: %d in-register epilogue ops",
-              static_cast<int>(epilogueOps.size()));
-  }
-
-  // Emit the matmul kernel body (2D tiled with K-loop + in-register epilogue)
-  emitMatmulKernel(builder, loc, aPtr, bPtr, cPtr,
-                    matmulM, matmulN, matmulK, blockM, blockN, blockK,
-                    epilogueOps, epiloguePtrs);
-
-  // Return
-  builder.create<mlir::triton::ReturnOp>(loc);
-
-  // Grid configuration: 2D grid for matmul
-  result.gridX = (matmulM + blockM - 1) / blockM;
-  result.gridY = (matmulN + blockN - 1) / blockN;
-  result.gridZ = 1;
-  result.blockX = blockM;
-  result.blockY = 1;
-  result.blockZ = 1;
-
-  result.valid = true;
-  result.useIndirectArgs = useIndirectArgs;
-
-  // Matmul shared memory: tiles A[BM,BK] + B[BK,BN] in shared mem, multi-buffered.
-  // fp16/bf16 → 2 bytes per element.
-  result.estimatedSharedMemBytes = (blockM * blockK + blockK * blockN) * 2 * numStages;
-
-  // Dump TTIR module for diagnostics
-  {
-    std::string ttirDump;
-    llvm::raw_string_ostream os(ttirDump);
-    moduleOp.print(os);
-    DSP_DIAG(JIT, "TritonIRBuilder: built matmul module '%s' M=%d N=%d K=%d, "
-              "grid=(%d,%d), %d input args, %d output args",
-              result.kernelName.c_str(), matmulM, matmulN, matmulK,
-              result.gridX, result.gridY,
-              static_cast<int>(inputArgs.size()), static_cast<int>(outputArgs.size()));
   }
 
   return result;

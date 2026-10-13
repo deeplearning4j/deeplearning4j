@@ -281,7 +281,9 @@ DECLARE_TYPES(ggml_qmatmul_bp) {
         ->setAllowedInputTypes(1, {INT8})             // packed weights
         ->setAllowedInputTypes(2, {FLOAT32, HALF})   // gradOut
         ->setAllowedOutputTypes({FLOAT32, HALF})
-        ->addTraits(OP_TRAIT_MATMUL | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
+        // HOST_READBACK: the bp dequantizes the weights via ggmlDequantize (host path for
+        // quant formats without a CUDA kernel).
+        ->addTraits(OP_TRAIT_MATMUL | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD | OP_TRAIT_HOST_READBACK);
 }
 
 }  // namespace ops

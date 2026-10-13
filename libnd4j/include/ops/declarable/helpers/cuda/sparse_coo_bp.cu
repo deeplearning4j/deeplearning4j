@@ -17,10 +17,11 @@
  ******************************************************************************/
 
 // No raw cudaMalloc anywhere in this file.
-// All output zeroing uses cudaMemsetAsync (byte-zero, not an allocation).
+// All output zeroing uses the pool-aware CudaMemoryPool::memsetAsync (byte-zero, not an allocation).
 
 #include <cuda_runtime.h>
 #include <math/templatemath.h>
+#include <memory/cuda/CudaMemoryPool.h>
 #include <ops/declarable/helpers/sparse_coo_bp.h>
 #include <system/op_boilerplate.h>
 
@@ -60,9 +61,13 @@ static void denseToCoo_bpCuda_(sd::LaunchContext* context,
 
   // Zero-initialise the dense gradient on device.
   // For all IEEE 754 float types, 0x00 byte pattern == 0.0.
-  cudaMemsetAsync(dDense->specialBuffer(), 0,
-                  static_cast<size_t>(dDense->lengthOf()) * dDense->sizeOfT(),
-                  stream);
+  {
+    const cudaError_t s = sd::memory::CudaMemoryPool::memsetAsync(
+        dDense->specialBuffer(), 0, static_cast<size_t>(dDense->lengthOf()) * dDense->sizeOfT(), stream);
+    if (s != cudaSuccess)
+      THROW_EXCEPTION(("dense_to_coo_bp: zeroing the dense gradient failed: " +
+                       std::string(cudaGetErrorString(s))).c_str());
+  }
 
   if (nnz == 0) return;
 

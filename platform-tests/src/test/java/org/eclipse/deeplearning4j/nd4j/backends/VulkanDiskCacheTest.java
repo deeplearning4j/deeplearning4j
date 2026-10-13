@@ -29,8 +29,11 @@ import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.common.tests.tags.TagNames;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
 import org.nd4j.linalg.factory.Environment;
 import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.nativeblas.NativeOps;
+import org.nd4j.nativeblas.NativeOpsHolder;
 
 import java.io.IOException;
 import java.io.RandomAccessFile;
@@ -84,60 +87,57 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * plain suite run stays green.
  *
  * <p>{@link #testDspReplayPathPopulatesCache()} exercises the DSP
- * VULKAN_REPLAY path (per-plan pipeline caches → true in-JVM disk hits). It
- * currently self-skips while the Vulkan input-staging frontier
- * ("internal segment input is not device-authoritative") is in flight; it
- * arms itself automatically once that lands.</p>
+ * VULKAN_REPLAY path; replay handles share the device-wide pipeline cache, so
+ * it invalidates the in-memory entries before each workload to observe true
+ * in-JVM disk stores and hits. Its placeholders reach the replayed segments
+ * through the plan-owned Vulkan input staging (device-to-device copies into
+ * stable buffers, as on CUDA).</p>
  */
 @Slf4j
 @Tag(TagNames.VULKAN)
 @DisplayName("Vulkan SPIR-V + pipeline disk cache (ADR 0115)")
 public class VulkanDiskCacheTest {
 
-    private static final String VULKAN_BINDINGS_CLASS = "org.nd4j.linalg.vulkan.bindings.Nd4jVulkan";
     private static final int SPIRV_MAGIC = 0x07230203;
-    private static final String WIP_STAGING_ERROR = "device-authoritative";
 
-    private static Object nativeOps;
+    private static boolean vulkanBackend = false;
+    private static NativeOps nativeOps;
     private static boolean vulkanDevicePresent = false;
+    private static int selectedDeviceId = -1;
     private static boolean mlirEnabled = false;
 
     @BeforeAll
     static void setup() {
-        try {
-            Class<?> bindingsClass = Class.forName(VULKAN_BINDINGS_CLASS);
-            nativeOps = bindingsClass.getDeclaredConstructor().newInstance();
-            int count = (int) bindingsClass.getMethod("getAvailableDevices").invoke(nativeOps);
-            vulkanDevicePresent = (count > 0);
-            log.info("Vulkan device count: {}", count);
-            try {
-                Object value = bindingsClass.getField("HAVE_MLIR").get(null);
-                mlirEnabled = value instanceof Number && ((Number) value).intValue() == 1;
-            } catch (NoSuchFieldException noGeneratedConstant) {
-                mlirEnabled = false;
-            }
-            log.info("Vulkan MLIR enabled: {}", mlirEnabled);
-        } catch (ClassNotFoundException e) {
-            log.warn("Vulkan NativeOps not on the test classpath — run with -Ptest-vulkan");
-            nativeOps = null;
-        } catch (Exception e) {
-            throw new IllegalStateException("Vulkan NativeOps loaded but initialization failed", e);
+        vulkanBackend = Nd4j.getExecutioner().type() == OpExecutioner.ExecutionerType.VULKAN;
+        if (!vulkanBackend) {
+            log.warn("VulkanDiskCacheTest: the active backend is not Vulkan — run with -Ptest-vulkan");
+            return;
         }
+        nativeOps = Nd4j.getNativeOps();
+        int count = nativeOps.getAvailableDevices();
+        vulkanDevicePresent = count > 0;
+        log.info("Vulkan device count: {}", count);
+        if (vulkanDevicePresent) {
+            VulkanTestDevices.Selection selection = VulkanTestDevices.select(nativeOps);
+            selectedDeviceId = selection.deviceId();
+            log.info("VulkanDiskCacheTest selected {}", selection);
+        }
+        mlirEnabled = Nd4j.getEnvironment().isMlirEnabled();
+        log.info("Vulkan MLIR enabled: {}", mlirEnabled);
+    }
+
+    private static void requireVulkanDevice() {
+        assumeTrue(vulkanBackend, "Needs the Vulkan backend — run with -Ptest-vulkan");
+        assumeTrue(vulkanDevicePresent,
+                "getAvailableDevices()==0 — no Vulkan device present; lavapipe not installed?");
     }
 
     private static void requireVulkanMlir() {
-        assumeTrue(nativeOps != null,
-                "Vulkan NativeOps (" + VULKAN_BINDINGS_CLASS + ") not on classpath — run with -Ptest-vulkan");
-        assumeTrue(vulkanDevicePresent,
-                "getAvailableDevices()==0 — no Vulkan device present; lavapipe not installed?");
+        requireVulkanDevice();
         assumeTrue(mlirEnabled,
                 "HAVE_MLIR=0 in this chip build — no SPIR-V JIT, nothing to disk-cache. Skipping.");
-        try {
-            Object result = nativeOps.getClass().getMethod("setDevice", int.class).invoke(nativeOps, 0);
-            assertEquals(1, ((Number) result).intValue(), "setDevice(0) must succeed");
-        } catch (ReflectiveOperationException e) {
-            throw new AssertionError("setDevice unavailable on Vulkan NativeOps", e);
-        }
+        assertEquals(1, nativeOps.setDevice(selectedDeviceId),
+                () -> "setDevice(" + selectedDeviceId + ") must succeed: " + nativeOps.lastErrorMessage());
     }
 
     // ── workloads ────────────────────────────────────────────────────────────
@@ -239,8 +239,7 @@ public class VulkanDiskCacheTest {
     @Test
     @DisplayName("Environment setters round-trip through the native VulkanConfig")
     void testConfigRoundTrip() {
-        assumeTrue(nativeOps != null, "requires -Ptest-vulkan classpath");
-        assumeTrue(vulkanDevicePresent, "requires a Vulkan device for backend selection");
+        requireVulkanDevice();
         Environment env = Nd4j.getEnvironment();
 
         String prevDir = env.vulkanSpirvCacheDir();
@@ -375,9 +374,9 @@ public class VulkanDiskCacheTest {
     }
 
     /**
-     * DSP VULKAN_REPLAY coverage: per-plan pipeline caches give true in-JVM
-     * fresh-instance disk hits. Self-skips while the Vulkan input-staging
-     * frontier is in flight; arms automatically once it lands.
+     * DSP VULKAN_REPLAY coverage: with the in-memory pipeline cache invalidated
+     * between plans, a fresh plan with identical MLIR is served by the Tier-1
+     * disk cache.
      */
     @Test
     @DisplayName("DSP replay path populates and reuses the Tier-1 cache across plan lifetimes")
@@ -389,22 +388,16 @@ public class VulkanDiskCacheTest {
         String prevSpirvDir = env.vulkanSpirvCacheDir();
         try {
             env.setVulkanSpirvCacheDir(spirvDir.toString());
+            // Pipeline caches are device-wide: drop in-memory entries so the disk tier is what
+            // this test observes, whatever ran earlier in this JVM.
+            NativeOpsHolder.getInstance().getDeviceNativeOps().invalidateTritonCache();
             env.clearVulkanCacheCounters();
 
-            float[] first;
-            try {
-                first = dspReplayWorkload();
-            } catch (RuntimeException e) {
-                String msg = String.valueOf(e.getMessage())
-                        + (e.getCause() != null ? " / " + e.getCause().getMessage() : "");
-                assumeTrue(!msg.contains(WIP_STAGING_ERROR),
-                        "Vulkan DSP input staging is an in-flight frontier "
-                                + "('" + WIP_STAGING_ERROR + "') — skipping until it lands. Error: " + msg);
-                throw e;
-            }
+            float[] first = dspReplayWorkload();
 
             assertTrue(env.vulkanSpirvDiskStores() > 0,
                     "DSP capture must persist segment kernels");
+            NativeOpsHolder.getInstance().getDeviceNativeOps().invalidateTritonCache();
             env.clearVulkanCacheCounters();
             float[] second = dspReplayWorkload();
             assertEquals(first.length, second.length);

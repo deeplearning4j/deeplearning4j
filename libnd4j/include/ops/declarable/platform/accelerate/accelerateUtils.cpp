@@ -26,18 +26,20 @@
 
 #include <system/BackendNamespace.h>
 
+#include <limits>
+
 namespace sd {
 namespace ops {
 SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
 namespace accelerateUtils {
 
 bool isAccelerateSupported(sd::DataType dtype) {
-    // Accelerate framework primarily supports float32 and float64
-    // BNNS also supports float16 and some integer types
+    // Every Accelerate helper in this directory implements FLOAT32 and DOUBLE only (vDSP/vForce
+    // float/double entry points; BNNS paths are float32 and check that themselves). Admitting
+    // another dtype would select a helper whose IMPL writes nothing for it.
     switch (dtype) {
         case sd::DataType::FLOAT32:
         case sd::DataType::DOUBLE:
-        case sd::DataType::FLOAT16:
             return true;
         default:
             return false;
@@ -106,16 +108,22 @@ void checkAccelerateRequirements(Requirements& reqs, sd::graph::Context& block,
     // Check if Accelerate is enabled
     reqs.expectTrue(block.isUseAccelerate(), IS_USE_ACCELERATE_MSG);
 
+    // vForce entry points and the helpers' element loops take an `int` count; a longer array
+    // would be truncated, so it stays on the generic (multi-threaded) path.
+    constexpr sd::LongType kMaxAccelerateLength = std::numeric_limits<int>::max();
+
     // Check input array if provided
     if (input != nullptr) {
         reqs.expectTrue(isAccelerateFriendly(*input),
                         "Input array must be contiguous with supported data type");
+        reqs.expectTrue(input->lengthOf() <= kMaxAccelerateLength, "Input length must fit in int");
     }
 
     // Check output array if provided
     if (output != nullptr) {
         reqs.expectTrue(isAccelerateFriendly(*output),
                         "Output array must be contiguous with supported data type");
+        reqs.expectTrue(output->lengthOf() <= kMaxAccelerateLength, "Output length must fit in int");
     }
 }
 

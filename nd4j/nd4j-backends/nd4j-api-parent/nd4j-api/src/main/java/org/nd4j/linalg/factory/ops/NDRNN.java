@@ -95,6 +95,95 @@ public class NDRNN {
   }
 
   /**
+   * Configurable GRU using the existing lstmLayer activation implementations. Does not alter the legacy gru overload.
+   *
+   * @param x Sequence-major input [time,batch,input] (NUMERIC type)
+   * @param hLast Initial state [batch,hidden] (NUMERIC type)
+   * @param Wx Input weights [input,3*hidden], gates [r,u,c] (NUMERIC type)
+   * @param Wh Recurrent weights [hidden,3*hidden], gates [r,u,c] (NUMERIC type)
+   * @param biases Combined biases [3*hidden] (NUMERIC type)
+   * @param recurrentCellBias Optional recurrent candidate bias [hidden]; may be null (NUMERIC type)
+   * @param sequenceLengths Optional integer [batch] lengths in [0,time]; may be null (INT type)
+   * @param linearBeforeReset Select reset-after-linear versus reset-before-linear
+   * @param gateActivation lstmLayer activation ID 0..10 (default sigmoid=2)
+   * @param candidateActivation lstmLayer activation ID 0..10 (default tanh=0)
+   * @param clip Preactivation clipping threshold; -1 disables, 0 clips to zero
+   * @param gateAlpha Gate activation alpha
+   * @param gateBeta Gate activation beta
+   * @param candidateAlpha Candidate activation alpha
+   * @param candidateBeta Candidate activation beta
+   * @return h [time,batch,hidden]; zero outside each valid prefix (NUMERIC type)
+   */
+  public INDArray gruWithOptions(INDArray x, INDArray hLast, INDArray Wx, INDArray Wh,
+      INDArray biases, INDArray recurrentCellBias, INDArray sequenceLengths,
+      boolean linearBeforeReset, int gateActivation, int candidateActivation, double clip,
+      double gateAlpha, double gateBeta, double candidateAlpha, double candidateBeta) {
+    NDValidation.validateNumerical("gruWithOptions", "x", x);
+    NDValidation.validateNumerical("gruWithOptions", "hLast", hLast);
+    NDValidation.validateNumerical("gruWithOptions", "Wx", Wx);
+    NDValidation.validateNumerical("gruWithOptions", "Wh", Wh);
+    NDValidation.validateNumerical("gruWithOptions", "biases", biases);
+    if (recurrentCellBias != null) {
+      NDValidation.validateNumerical("gruWithOptions", "recurrentCellBias", recurrentCellBias);
+    }
+    if (sequenceLengths != null) {
+      NDValidation.validateInteger("gruWithOptions", "sequenceLengths", sequenceLengths);
+    }
+    INDArray[] __tmp = Nd4j.exec(new GRU(x, hLast, Wx, Wh, biases, recurrentCellBias, sequenceLengths, linearBeforeReset, gateActivation, candidateActivation, clip, gateAlpha, gateBeta, candidateAlpha, candidateBeta));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Configurable GRU using the existing lstmLayer activation implementations. Does not alter the legacy gru overload.
+   *
+   * @param x Sequence-major input [time,batch,input] (NUMERIC type)
+   * @param hLast Initial state [batch,hidden] (NUMERIC type)
+   * @param Wx Input weights [input,3*hidden], gates [r,u,c] (NUMERIC type)
+   * @param Wh Recurrent weights [hidden,3*hidden], gates [r,u,c] (NUMERIC type)
+   * @param biases Combined biases [3*hidden] (NUMERIC type)
+   * @param linearBeforeReset Select reset-after-linear versus reset-before-linear
+   * @param gateActivation lstmLayer activation ID 0..10 (default sigmoid=2)
+   * @param candidateActivation lstmLayer activation ID 0..10 (default tanh=0)
+   * @param clip Preactivation clipping threshold; -1 disables, 0 clips to zero
+   * @param gateAlpha Gate activation alpha
+   * @param gateBeta Gate activation beta
+   * @param candidateAlpha Candidate activation alpha
+   * @param candidateBeta Candidate activation beta
+   * @return h [time,batch,hidden]; zero outside each valid prefix (NUMERIC type)
+   */
+  public INDArray gruWithOptions(INDArray x, INDArray hLast, INDArray Wx, INDArray Wh,
+      INDArray biases, boolean linearBeforeReset, int gateActivation, int candidateActivation,
+      double clip, double gateAlpha, double gateBeta, double candidateAlpha, double candidateBeta) {
+    NDValidation.validateNumerical("gruWithOptions", "x", x);
+    NDValidation.validateNumerical("gruWithOptions", "hLast", hLast);
+    NDValidation.validateNumerical("gruWithOptions", "Wx", Wx);
+    NDValidation.validateNumerical("gruWithOptions", "Wh", Wh);
+    NDValidation.validateNumerical("gruWithOptions", "biases", biases);
+    INDArray[] __tmp = Nd4j.exec(new GRU(x, hLast, Wx, Wh, biases, null, null, linearBeforeReset, gateActivation, candidateActivation, clip, gateAlpha, gateBeta, candidateAlpha, candidateBeta));
+    try {
+      return __tmp[0];
+    } finally {
+      if(__tmp != null) {
+        for(int __i = 1; __i < __tmp.length; __i++) {
+          if(__tmp[__i] != null) {
+            __tmp[__i].close();
+          }
+        }
+      }
+    }
+  }
+
+  /**
    * The LSTM cell.  Does a single time step operation.
    *
    * @param x Input, with shape [batchSize, inSize] (NUMERIC type)

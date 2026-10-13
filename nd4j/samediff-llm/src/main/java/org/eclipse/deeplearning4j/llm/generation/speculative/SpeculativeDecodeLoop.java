@@ -29,6 +29,8 @@ import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.NDArrayIndex;
 import org.eclipse.deeplearning4j.llm.generation.ModelIOConfig;
 import org.eclipse.deeplearning4j.llm.generation.SameDiffMemoryUtils;
+import org.eclipse.deeplearning4j.llm.generation.sampling.SampledTokenContract;
+import org.eclipse.deeplearning4j.llm.generation.sampling.SamplerUtils;
 
 import java.util.HashMap;
 import java.util.List;
@@ -334,18 +336,19 @@ public class SpeculativeDecodeLoop {
         // We need logits for each position to verify speculation
         // For batch=1: extract per-position logits and verify
         int vocabSize;
-        float[][] logitsPerPosition;
+        long[] modelTokens;
 
         if (logitsRaw.rank() == 3) {
             vocabSize = (int) logitsRaw.size(2);
-            logitsPerPosition = new float[seqLen][];
-            for (int p = 0; p < seqLen; p++) {
-                logitsPerPosition[p] = logitsRaw.get(
-                        NDArrayIndex.point(0),
-                        NDArrayIndex.point(p),
-                        NDArrayIndex.all()
-                ).toFloatVector();
-            }
+            // The model's greedy pick at every verified position, selected ON THE DEVICE by one
+            // token_sample launch over the [seqLen, V] row view (native greedy contract: masked
+            // columns are never candidates, ties go to the lowest index, an all-masked row yields
+            // V). Only seqLen ids are read back - the vocabulary rows never leave the device.
+            final INDArray positionRows = logitsRaw.get(
+                    NDArrayIndex.point(0),
+                    NDArrayIndex.interval(0, seqLen),
+                    NDArrayIndex.all());
+            modelTokens = SamplerUtils.greedyTokens(positionRows);
         } else {
             // Rank 2: only last position logits available, can't verify
             log.debug("Speculative step got rank-2 logits, falling back");
@@ -356,11 +359,32 @@ public class SpeculativeDecodeLoop {
         // Verify speculation: position 0 predicts token after lastTokenId,
         // which should match specTokens[0]. Position i predicts token after
         // seeing specTokens[0..i-1], which should match specTokens[i].
-        int accepted = NgramSpeculator.verifySpeculation(specTokens, logitsPerPosition);
+        int accepted = 0;
+        while (accepted < specTokens.length && modelTokens[accepted] == specTokens[accepted]) {
+            accepted++;
+        }
         totalAccepted += accepted;
 
-        // The correction token is at logitsPerPosition[accepted]
-        int correctionToken = NgramSpeculator.getCorrectionToken(logitsPerPosition[accepted]);
+        // The correction token is at logitsPerPosition[accepted]. A fully masked row yields the
+        // no-candidate id V (native token_sample greedy contract): terminal, never remapped to 0.
+        int correctionToken;
+        try {
+            correctionToken = SampledTokenContract.requireCandidate(
+                    modelTokens[accepted],
+                    vocabSize, "SpeculativeDecodeLoop", generatedTokens.size() + accepted);
+        } catch (IllegalStateException e) {
+            SameDiffMemoryUtils.safeClose(tokenTensor);
+            embedTokens.clearPlaceholders(false);
+            for (var entry : decoderInputMap.entrySet()) {
+                String name = entry.getKey();
+                if (name.equals("inputs_embeds") || name.startsWith("past_key_values.")) continue;
+                SameDiffMemoryUtils.safeClose(entry.getValue());
+            }
+            SameDiffMemoryUtils.safeClose(embeddings);
+            decoder.clearPlaceholders(false);
+            recordSpecTiming(specStepStartMs, embedTimeMs, decoderTimeMs);
+            throw e;
+        }
 
         // Build result: accepted speculative tokens + correction token
         int[] acceptedTokens = new int[accepted + 1];

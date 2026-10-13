@@ -39,6 +39,7 @@ import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -98,6 +99,12 @@ public class DeallocatorService {
     private Counter<String> deallocated = new Counter<>();
 
     private static AtomicBoolean blockDeallocator = new AtomicBoolean(false);
+
+    /**
+     * Longest the auto-GC worker waits on its queue before it re-reads the
+     * auto-GC window, so a changed window takes effect while no garbage arrives.
+     */
+    private static final long AUTO_GC_RECHECK_MS = 1000L;
 
     /**
      * When true, the deallocator threads skip native deallocation entirely.
@@ -318,8 +325,9 @@ public class DeallocatorService {
         }
     }
 
+    // Copy-on-write: worker threads iterate the listeners while callers add or remove them
     @Getter
-    private List<CustomDeallocatorListener> listeners = new ArrayList<>();
+    private List<CustomDeallocatorListener> listeners = new CopyOnWriteArrayList<>();
 
     public DeallocatorService() {
         // we need to have at least 2 threads, but for CUDA we'd need at least numDevices threads, due to thread->device affinity
@@ -371,7 +379,7 @@ public class DeallocatorService {
                 deallocatorThreads[e].start();
             }
         } else {
-            log.warn("Disabling automatic garbage collection since the system property " + ND4JSystemProperties.NO_ARRAY_GC + " or " + " org.bytedeco.javacpp.nopointergc was set to false");
+            log.warn("Disabling automatic garbage collection because the system property {} or org.bytedeco.javacpp.nopointergc is set to true", ND4JSystemProperties.NO_ARRAY_GC);
         }
 
         // Initialize time-series tracking if functrace is enabled
@@ -796,36 +804,48 @@ public class DeallocatorService {
         public void run() {
             DeviceMemoryManager.getInstance().switchDevice(
                     deviceId, "DeallocatorService", "worker-init");
+            long lastGcCheckNanos = System.nanoTime();
             while (!isInterrupted()) {
                 try {
                     while (blockDeallocator.get()) {
                         Thread.sleep(1);
                     }
 
-                    DeallocatableReference reference;
-                    long autoGcWindow =
-                            Nd4j.getMemoryManager().getAutoGcWindow();
-                    if (threadIdx == 0 && autoGcWindow > 0) {
-                        reference = (DeallocatableReference) queue.poll();
-                        if (reference == null) {
-                            reference = retries.pollFirst();
-                        }
-                        if (reference == null) {
-                            Thread.sleep(autoGcWindow);
-                            Runtime runtime = Runtime.getRuntime();
-                            long used =
-                                    runtime.totalMemory() - runtime.freeMemory();
-                            if (used > runtime.maxMemory() * 3 / 4) {
-                                Nd4j.getMemoryManager().invokeGc();
+                    long waitMs = retries.isEmpty() ? 0L : 1000L;
+                    // Worker 0 also runs the auto-GC heap check. The window bounds its
+                    // wait on the queue and never replaces it: a sleep here held every
+                    // reference routed to this worker for the whole window, and
+                    // InferenceSession sets the window to Integer.MAX_VALUE while a graph
+                    // executes, so a worker that fell asleep then never drained again.
+                    if (threadIdx == 0) {
+                        long autoGcWindow =
+                                Nd4j.getMemoryManager().getAutoGcWindow();
+                        if (autoGcWindow > 0) {
+                            long sinceCheckMs = (System.nanoTime() - lastGcCheckNanos)
+                                    / 1_000_000L;
+                            if (sinceCheckMs >= autoGcWindow) {
+                                Runtime runtime = Runtime.getRuntime();
+                                long used =
+                                        runtime.totalMemory() - runtime.freeMemory();
+                                if (used > runtime.maxMemory() * 3 / 4) {
+                                    Nd4j.getMemoryManager().invokeGc();
+                                }
+                                lastGcCheckNanos = System.nanoTime();
+                                sinceCheckMs = 0L;
                             }
-                            continue;
+                            // Re-read the window at least every AUTO_GC_RECHECK_MS so a
+                            // restored window takes effect without waiting for garbage.
+                            long untilCheckMs = Math.min(
+                                    autoGcWindow - sinceCheckMs, AUTO_GC_RECHECK_MS);
+                            waitMs = waitMs == 0L
+                                    ? untilCheckMs : Math.min(waitMs, untilCheckMs);
                         }
-                    } else {
-                        reference = (DeallocatableReference) queue.remove(
-                                retries.isEmpty() ? 0L : 1000L);
-                        if (reference == null) {
-                            reference = retries.pollFirst();
-                        }
+                    }
+
+                    DeallocatableReference reference =
+                            (DeallocatableReference) queue.remove(waitMs);
+                    if (reference == null) {
+                        reference = retries.pollFirst();
                     }
 
                     if (reference != null && !processReference(reference)) {

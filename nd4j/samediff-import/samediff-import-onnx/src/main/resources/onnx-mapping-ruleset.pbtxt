@@ -37,47 +37,6 @@ mappings {
 }
 mappings {
   frameworkName: "onnx"
-  opName: "reduce_max"
-  inputFrameworkOpName: "ReduceMax"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "data"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "data"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "ReduceMax"
-  }
-  rule {
-    ruleName: "invertbooleannumber"
-    functionName: "invertbooleannumber"
-    inputIntName: "keepdims"
-    outputBooleanName: "keepDims"
-    inputToOutput {
-      key: "keepDims"
-      value: "keepdims"
-    }
-    ruleType: "attribute"
-    inputFrameworkOpName: "ReduceMax"
-  }
-  rule {
-    ruleName: "listnumbertolistnumber"
-    functionName: "listnumbertolistnumber"
-    inputIntName: "axes"
-    outputIntName: "dimensions"
-    inputToOutput {
-      key: "dimensions"
-      value: "axes"
-    }
-    ruleType: "attribute"
-    inputFrameworkOpName: "ReduceMax"
-  }
-}
-mappings {
-  frameworkName: "onnx"
   opName: "maxpool2d"
   inputFrameworkOpName: "MaxPool"
   rule {
@@ -455,6 +414,11 @@ mappings {
 }
 mappings {
   frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "LpNormalization"
+}
+mappings {
+  frameworkName: "onnx"
   opName: "isinf"
   inputFrameworkOpName: "IsInf"
   rule {
@@ -487,85 +451,37 @@ mappings {
 mappings {
   frameworkName: "onnx"
   opName: "noop"
-  inputFrameworkOpName: "Unsqueeze"
+  inputFrameworkOpName: "WindowAttention"
 }
 mappings {
   frameworkName: "onnx"
-  opName: "equals"
-  inputFrameworkOpName: "Equal"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "A"
-    inputTensorName: "B"
-    outputTensorName: "input"
-    outputTensorName: "y"
-    inputToOutput {
-      key: "input"
-      value: "A"
-    }
-    inputToOutput {
-      key: "y"
-      value: "B"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Equal"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "Equal"
-  }
+  opName: "noop"
+  inputFrameworkOpName: "WindowedAttention"
 }
 mappings {
   frameworkName: "onnx"
-  opName: "reduce_min"
+  opName: "noop"
+  inputFrameworkOpName: "AffineGrid"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "DFT"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "FastGelu"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
   inputFrameworkOpName: "ReduceMin"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "data"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "data"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "ReduceMin"
-  }
-  rule {
-    ruleName: "invertbooleannumber"
-    functionName: "invertbooleannumber"
-    inputIntName: "keepdims"
-    outputBooleanName: "keepDims"
-    inputToOutput {
-      key: "keepDims"
-      value: "keepdims"
-    }
-    ruleType: "attribute"
-    inputFrameworkOpName: "ReduceMin"
-  }
-  rule {
-    ruleName: "listnumbertolistnumber"
-    functionName: "listnumbertolistnumber"
-    inputIntName: "axes"
-    outputIntName: "dimensions"
-    inputToOutput {
-      key: "dimensions"
-      value: "axes"
-    }
-    ruleType: "attribute"
-    inputFrameworkOpName: "ReduceMin"
-  }
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "FeatureVectorizer"
 }
 mappings {
   frameworkName: "onnx"
@@ -597,105 +513,8 @@ mappings {
 }
 mappings {
   frameworkName: "onnx"
-  opName: "identity"
-  inputFrameworkOpName: "Identity"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "input"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "input"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Identity"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "Identity"
-  }
-}
-mappings {
-  frameworkName: "onnx"
-  opName: "reduce_sum"
+  opName: "noop"
   inputFrameworkOpName: "ReduceSum"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "data"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "data"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "ReduceSum"
-  }
-  rule {
-    ruleName: "invertbooleannumber"
-    functionName: "invertbooleannumber"
-    inputIntName: "keepdims"
-    outputBooleanName: "keepDims"
-    inputToOutput {
-      key: "keepDims"
-      value: "keepdims"
-    }
-    ruleType: "attribute"
-    inputFrameworkOpName: "ReduceSum"
-  }
-  rule {
-    ruleName: "ndarraytointattributevalue"
-    functionName: "ndarraytointattributevalue"
-    outputIntName: "dimensions"
-    inputToOutput {
-      key: "dimensions"
-      value: "axes"
-    }
-    ruleType: "attribute"
-    inputFrameworkOpName: "ReduceSum"
-  }
-}
-mappings {
-  frameworkName: "onnx"
-  opName: "tanh"
-  inputFrameworkOpName: "Tanh"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "input"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "input"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Tanh"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "Tanh"
-  }
 }
 mappings {
   frameworkName: "onnx"
@@ -736,68 +555,23 @@ mappings {
 }
 mappings {
   frameworkName: "onnx"
-  opName: "log"
-  inputFrameworkOpName: "Log"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "input"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "input"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Log"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "Log"
-  }
-}
-mappings {
-  frameworkName: "onnx"
-  opName: "flatten_2d"
-  inputFrameworkOpName: "Flatten"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "input"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "input"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Flatten"
-  }
-  rule {
-    ruleName: "valuemapping"
-    functionName: "valuemapping"
-    inputIntName: "axis"
-    outputIntName: "flattenDimension"
-    inputToOutput {
-      key: "flattenDimension"
-      value: "axis"
-    }
-    ruleType: "attribute"
-    inputFrameworkOpName: "Flatten"
-  }
+  opName: "noop"
+  inputFrameworkOpName: "adaptive_max_pool2d"
 }
 mappings {
   frameworkName: "onnx"
   opName: "noop"
-  inputFrameworkOpName: "Transpose"
+  inputFrameworkOpName: "DictVectorizer"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "RotaryEmbedding"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "TreeEnsembleClassifier"
 }
 mappings {
   frameworkName: "onnx"
@@ -843,164 +617,22 @@ mappings {
 mappings {
   frameworkName: "onnx"
   opName: "noop"
+  inputFrameworkOpName: "OneHotEncoder"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
   inputFrameworkOpName: "Min"
 }
 mappings {
   frameworkName: "onnx"
-  opName: "reduce_mean"
+  opName: "noop"
   inputFrameworkOpName: "ReduceMean"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "data"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "data"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "ReduceMean"
-  }
-  rule {
-    ruleName: "invertbooleannumber"
-    functionName: "invertbooleannumber"
-    inputIntName: "keepdims"
-    outputBooleanName: "keepDims"
-    inputToOutput {
-      key: "keepDims"
-      value: "keepdims"
-    }
-    ruleType: "attribute"
-    inputFrameworkOpName: "ReduceMean"
-  }
-  rule {
-    ruleName: "listnumbertolistnumber"
-    functionName: "listnumbertolistnumber"
-    inputIntName: "axes"
-    outputIntName: "dimensions"
-    inputToOutput {
-      key: "dimensions"
-      value: "axes"
-    }
-    ruleType: "attribute"
-    inputFrameworkOpName: "ReduceMean"
-  }
 }
 mappings {
   frameworkName: "onnx"
   opName: "noop"
   inputFrameworkOpName: "Expand"
-}
-mappings {
-  frameworkName: "onnx"
-  opName: "softmax"
-  inputFrameworkOpName: "Softmax"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "input"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "input"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Softmax"
-  }
-  rule {
-    ruleName: "valuemapping"
-    functionName: "valuemapping"
-    inputIntName: "axis"
-    outputIntName: "dimension"
-    inputToOutput {
-      key: "dimension"
-      value: "axis"
-    }
-    ruleType: "attribute"
-    inputFrameworkOpName: "Softmax"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "Softmax"
-  }
-}
-mappings {
-  frameworkName: "onnx"
-  opName: "erf"
-  inputFrameworkOpName: "Erf"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "input"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "input"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Erf"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "Erf"
-  }
-}
-mappings {
-  frameworkName: "onnx"
-  opName: "pow_pairwise"
-  inputFrameworkOpName: "Pow"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "X"
-    inputTensorName: "Y"
-    outputTensorName: "input"
-    outputTensorName: "y"
-    inputToOutput {
-      key: "input"
-      value: "X"
-    }
-    inputToOutput {
-      key: "y"
-      value: "Y"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Pow"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "Pow"
-  }
 }
 mappings {
   frameworkName: "onnx"
@@ -1041,79 +673,13 @@ mappings {
 }
 mappings {
   frameworkName: "onnx"
-  opName: "ceil"
-  inputFrameworkOpName: "Ceil"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "X"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "X"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Ceil"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "Ceil"
-  }
+  opName: "noop"
+  inputFrameworkOpName: "LinearClassifier"
 }
 mappings {
   frameworkName: "onnx"
-  opName: "relu"
-  inputFrameworkOpName: "Relu"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "X"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "X"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Relu"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "Relu"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputFloatName: "cutoff"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "cutoff"
-        argType: DOUBLE
-      }
-    }
-    inputFrameworkOpName: "Relu"
-  }
+  opName: "noop"
+  inputFrameworkOpName: "EmbedLayerNormalization"
 }
 mappings {
   frameworkName: "onnx"
@@ -1128,104 +694,7 @@ mappings {
 mappings {
   frameworkName: "onnx"
   opName: "noop"
-  inputFrameworkOpName: "If"
-}
-mappings {
-  frameworkName: "onnx"
-  opName: "noop"
-  inputFrameworkOpName: "NonZero"
-}
-mappings {
-  frameworkName: "onnx"
-  opName: "reduce_logsumexp"
   inputFrameworkOpName: "ReduceLogSumExp"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "data"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "data"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "ReduceLogSumExp"
-  }
-  rule {
-    ruleName: "invertbooleannumber"
-    functionName: "invertbooleannumber"
-    inputIntName: "keepdims"
-    outputBooleanName: "keepDims"
-    inputToOutput {
-      key: "keepDims"
-      value: "keepdims"
-    }
-    ruleType: "attribute"
-    inputFrameworkOpName: "ReduceLogSumExp"
-  }
-  rule {
-    ruleName: "valuemapping"
-    functionName: "valuemapping"
-    inputIntName: "keepdims"
-    outputBooleanName: "keepDims"
-    inputToOutput {
-      key: "keepDims"
-      value: "keepdims"
-    }
-    ruleType: "attribute"
-    inputFrameworkOpName: "ReduceLogSumExp"
-  }
-  rule {
-    ruleName: "listnumbertolistnumber"
-    functionName: "listnumbertolistnumber"
-    inputIntName: "axes"
-    outputIntName: "dimensions"
-    inputToOutput {
-      key: "dimensions"
-      value: "axes"
-    }
-    ruleType: "attribute"
-    inputFrameworkOpName: "ReduceLogSumExp"
-  }
-}
-mappings {
-  frameworkName: "onnx"
-  opName: "Where"
-  inputFrameworkOpName: "Where"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "condition"
-    inputTensorName: "X"
-    inputTensorName: "Y"
-    outputTensorName: "condition"
-    outputTensorName: "input"
-    outputTensorName: "y"
-    inputToOutput {
-      key: "condition"
-      value: "condition"
-    }
-    inputToOutput {
-      key: "input"
-      value: "X"
-    }
-    inputToOutput {
-      key: "y"
-      value: "Y"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Where"
-  }
-}
-mappings {
-  frameworkName: "onnx"
-  opName: "noop"
-  inputFrameworkOpName: "Gemm"
-}
-mappings {
-  frameworkName: "onnx"
-  opName: "noop"
-  inputFrameworkOpName: "Cast"
 }
 mappings {
   frameworkName: "onnx"
@@ -1260,43 +729,6 @@ mappings {
 }
 mappings {
   frameworkName: "onnx"
-  opName: "less_equal"
-  inputFrameworkOpName: "LessOrEqual"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "A"
-    inputTensorName: "B"
-    outputTensorName: "input"
-    outputTensorName: "y"
-    inputToOutput {
-      key: "input"
-      value: "A"
-    }
-    inputToOutput {
-      key: "y"
-      value: "B"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "LessOrEqual"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "LessOrEqual"
-  }
-}
-mappings {
-  frameworkName: "onnx"
   opName: "noop"
   inputFrameworkOpName: "SequenceRemove"
 }
@@ -1307,86 +739,8 @@ mappings {
 }
 mappings {
   frameworkName: "onnx"
-  opName: "non_max_suppression_v3"
-  inputFrameworkOpName: "NonMaxSuppression"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "boxes"
-    inputTensorName: "scores"
-    inputTensorName: "max_output_boxes_per_class"
-    inputTensorName: "iou_threshold"
-    inputTensorName: "score_threshold"
-    outputTensorName: "boxes"
-    outputTensorName: "scales"
-    outputTensorName: "maxOutSize"
-    outputTensorName: "iouThreshold"
-    outputTensorName: "scoreThreshold"
-    inputToOutput {
-      key: "boxes"
-      value: "boxes"
-    }
-    inputToOutput {
-      key: "iouThreshold"
-      value: "iou_threshold"
-    }
-    inputToOutput {
-      key: "maxOutSize"
-      value: "max_output_boxes_per_class"
-    }
-    inputToOutput {
-      key: "scales"
-      value: "scores"
-    }
-    inputToOutput {
-      key: "scoreThreshold"
-      value: "score_threshold"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "NonMaxSuppression"
-  }
-  rule {
-    ruleName: "ndarraytointattributevalue"
-    functionName: "ndarraytointattributevalue"
-    outputIntName: "maxOutputSize"
-    inputToOutput {
-      key: "maxOutputSize"
-      value: "max_output_boxes_per_class"
-    }
-    ruleType: "attribute"
-    inputFrameworkOpName: "NonMaxSuppression"
-  }
-}
-mappings {
-  frameworkName: "onnx"
-  opName: "shape_of"
-  inputFrameworkOpName: "Shape"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "data"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "data"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Shape"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "Shape"
-  }
+  opName: "noop"
+  inputFrameworkOpName: "DequantizeLinear"
 }
 mappings {
   frameworkName: "onnx"
@@ -1408,89 +762,27 @@ mappings {
 mappings {
   frameworkName: "onnx"
   opName: "noop"
-  inputFrameworkOpName: "Max"
-}
-mappings {
-  frameworkName: "onnx"
-  opName: "hard_sigmoid"
-  inputFrameworkOpName: "HardSigmoid"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "X"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "X"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "HardSigmoid"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "HardSigmoid"
-  }
+  inputFrameworkOpName: "LocalAttention"
 }
 mappings {
   frameworkName: "onnx"
   opName: "noop"
-  inputFrameworkOpName: "SequenceInsert"
+  inputFrameworkOpName: "RelativePositionBias"
 }
 mappings {
   frameworkName: "onnx"
   opName: "noop"
-  inputFrameworkOpName: "Clip"
+  inputFrameworkOpName: "LinearRegressor"
 }
 mappings {
   frameworkName: "onnx"
-  opName: "reduce_norm1"
-  inputFrameworkOpName: "ReduceL1"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "data"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "data"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "ReduceL1"
-  }
-  rule {
-    ruleName: "invertbooleannumber"
-    functionName: "invertbooleannumber"
-    inputIntName: "keepdims"
-    outputBooleanName: "keepDims"
-    inputToOutput {
-      key: "keepDims"
-      value: "keepdims"
-    }
-    ruleType: "attribute"
-    inputFrameworkOpName: "ReduceL1"
-  }
-  rule {
-    ruleName: "listnumbertolistnumber"
-    functionName: "listnumbertolistnumber"
-    inputIntName: "axes"
-    outputIntName: "dimensions"
-    inputToOutput {
-      key: "dimensions"
-      value: "axes"
-    }
-    ruleType: "attribute"
-    inputFrameworkOpName: "ReduceL1"
-  }
+  opName: "noop"
+  inputFrameworkOpName: "BlackmanWindow"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "SimplifiedLayerNormalization"
 }
 mappings {
   frameworkName: "onnx"
@@ -1525,157 +817,33 @@ mappings {
 }
 mappings {
   frameworkName: "onnx"
-  opName: "Reciprocal"
-  inputFrameworkOpName: "Reciprocal"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "X"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "X"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Reciprocal"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "Reciprocal"
-  }
+  opName: "noop"
+  inputFrameworkOpName: "CategoryMapper"
 }
 mappings {
   frameworkName: "onnx"
-  opName: "reduce_norm2"
-  inputFrameworkOpName: "ReduceL2"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "data"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "data"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "ReduceL2"
-  }
-  rule {
-    ruleName: "invertbooleannumber"
-    functionName: "invertbooleannumber"
-    inputIntName: "keepdims"
-    outputBooleanName: "keepDims"
-    inputToOutput {
-      key: "keepDims"
-      value: "keepdims"
-    }
-    ruleType: "attribute"
-    inputFrameworkOpName: "ReduceL2"
-  }
-  rule {
-    ruleName: "listnumbertolistnumber"
-    functionName: "listnumbertolistnumber"
-    inputIntName: "axes"
-    outputIntName: "dimensions"
-    inputToOutput {
-      key: "dimensions"
-      value: "axes"
-    }
-    ruleType: "attribute"
-    inputFrameworkOpName: "ReduceL2"
-  }
+  opName: "noop"
+  inputFrameworkOpName: "OptionalGetElement"
 }
 mappings {
   frameworkName: "onnx"
-  opName: "selu"
-  inputFrameworkOpName: "Selu"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "X"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "X"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Selu"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "Selu"
-  }
+  opName: "noop"
+  inputFrameworkOpName: "Einsum"
 }
 mappings {
   frameworkName: "onnx"
-  opName: "argmin"
-  inputFrameworkOpName: "ArgMin"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "data"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "data"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "ArgMin"
-  }
-  rule {
-    ruleName: "invertbooleannumber"
-    functionName: "invertbooleannumber"
-    inputIntName: "keepdims"
-    outputBooleanName: "keepDims"
-    inputToOutput {
-      key: "keepDims"
-      value: "keepdims"
-    }
-    ruleType: "attribute"
-    inputFrameworkOpName: "ArgMin"
-  }
-  rule {
-    ruleName: "valuemapping"
-    functionName: "valuemapping"
-    inputIntName: "axis"
-    outputIntName: "dimensions"
-    inputToOutput {
-      key: "dimensions"
-      value: "axis"
-    }
-    ruleType: "attribute"
-    inputFrameworkOpName: "ArgMin"
-  }
+  opName: "noop"
+  inputFrameworkOpName: "RandomUniformLike"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "QAttention"
 }
 mappings {
   frameworkName: "onnx"
   opName: "noop"
   inputFrameworkOpName: "RoiAlign"
-}
-mappings {
-  frameworkName: "onnx"
-  opName: "noop"
-  inputFrameworkOpName: "GlobalMaxPool"
 }
 mappings {
   frameworkName: "onnx"
@@ -1992,43 +1160,7 @@ mappings {
 mappings {
   frameworkName: "onnx"
   opName: "noop"
-  inputFrameworkOpName: "SequenceConstruct"
-}
-mappings {
-  frameworkName: "onnx"
-  opName: "noop"
-  inputFrameworkOpName: "SequenceLength"
-}
-mappings {
-  frameworkName: "onnx"
-  opName: "atanh"
-  inputFrameworkOpName: "Atanh"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "input"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "input"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Atanh"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "Atanh"
-  }
+  inputFrameworkOpName: "Upsample"
 }
 mappings {
   frameworkName: "onnx"
@@ -2091,7 +1223,6 @@ mappings {
   rule {
     ruleName: "valuemapping"
     functionName: "valuemapping"
-    inputFloatName: "clip"
     outputDoubleName: "cellClip"
     inputToOutput {
       key: "cellClip"
@@ -2103,7 +1234,6 @@ mappings {
   rule {
     ruleName: "stringtoindex"
     functionName: "stringtoindex"
-    inputStringAttrName: "direction"
     outputIntName: "directionMode"
     inputFloatName: "directionMode"
     inputFloatName: "directionMode"
@@ -2314,7 +1444,6 @@ mappings {
     ruleName: "listattributevaluelookuptoindex"
     functionName: "listattributevaluelookuptoindex"
     inputIntName: "activation_alpha"
-    inputFloatName: "activation_alpha"
     outputDoubleName: "gateAlpha"
     inputToOutput {
       key: "gateAlpha"
@@ -2335,7 +1464,6 @@ mappings {
     ruleName: "listattributevaluelookuptoindex"
     functionName: "listattributevaluelookuptoindex"
     inputIntName: "activation_alpha"
-    inputFloatName: "activation_alpha"
     outputDoubleName: "cellAlpha"
     inputToOutput {
       key: "cellAlpha"
@@ -2357,7 +1485,6 @@ mappings {
     ruleName: "listattributevaluelookuptoindex"
     functionName: "listattributevaluelookuptoindex"
     inputIntName: "activation_alpha"
-    inputFloatName: "activation_alpha"
     outputDoubleName: "outAlpha"
     inputToOutput {
       key: "outAlpha"
@@ -2379,7 +1506,6 @@ mappings {
     ruleName: "listattributevaluelookuptoindex"
     functionName: "listattributevaluelookuptoindex"
     inputIntName: "activation_beta"
-    inputFloatName: "activation_beta"
     outputDoubleName: "gateBeta"
     inputToOutput {
       key: "gateBeta"
@@ -2400,7 +1526,6 @@ mappings {
     ruleName: "listattributevaluelookuptoindex"
     functionName: "listattributevaluelookuptoindex"
     inputIntName: "activation_beta"
-    inputFloatName: "activation_beta"
     outputDoubleName: "cellBeta"
     inputToOutput {
       key: "cellBeta"
@@ -2422,7 +1547,6 @@ mappings {
     ruleName: "listattributevaluelookuptoindex"
     functionName: "listattributevaluelookuptoindex"
     inputIntName: "activation_beta"
-    inputFloatName: "activation_beta"
     outputDoubleName: "outBeta"
     inputToOutput {
       key: "outBeta"
@@ -2443,7 +1567,6 @@ mappings {
   rule {
     ruleName: "mapstringtoindex"
     functionName: "mapstringtoindex"
-    inputStringAttrName: "activations"
     outputIntName: "gateAct"
     inputFloatName: "Relu"
     inputFloatName: "Tanh"
@@ -3100,7 +2223,6 @@ mappings {
   rule {
     ruleName: "mapstringtoindex"
     functionName: "mapstringtoindex"
-    inputStringAttrName: "activations"
     outputIntName: "cellAct"
     inputFloatName: "Relu"
     inputFloatName: "Tanh"
@@ -3758,7 +2880,6 @@ mappings {
   rule {
     ruleName: "mapstringtoindex"
     functionName: "mapstringtoindex"
-    inputStringAttrName: "activations"
     outputIntName: "outAct"
     inputFloatName: "Relu"
     inputFloatName: "Tanh"
@@ -4417,137 +3538,12 @@ mappings {
 mappings {
   frameworkName: "onnx"
   opName: "noop"
-  inputFrameworkOpName: "Resize"
+  inputFrameworkOpName: "RelativePositionEmbedding"
 }
 mappings {
   frameworkName: "onnx"
-  opName: "cos"
-  inputFrameworkOpName: "Cos"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "input"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "input"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Cos"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "Cos"
-  }
-}
-mappings {
-  frameworkName: "onnx"
-  opName: "sqrt"
-  inputFrameworkOpName: "Sqrt"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "X"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "X"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Sqrt"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "Sqrt"
-  }
-}
-mappings {
-  frameworkName: "onnx"
-  opName: "greater_equal"
-  inputFrameworkOpName: "GreaterOrEqual"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "A"
-    inputTensorName: "B"
-    outputTensorName: "input"
-    outputTensorName: "y"
-    inputToOutput {
-      key: "input"
-      value: "A"
-    }
-    inputToOutput {
-      key: "y"
-      value: "B"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "GreaterOrEqual"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "GreaterOrEqual"
-  }
-}
-mappings {
-  frameworkName: "onnx"
-  opName: "isnan"
-  inputFrameworkOpName: "IsNaN"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "X"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "X"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "IsNaN"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "IsNaN"
-  }
+  opName: "noop"
+  inputFrameworkOpName: "GatherElements"
 }
 mappings {
   frameworkName: "onnx"
@@ -4588,37 +3584,6 @@ mappings {
 }
 mappings {
   frameworkName: "onnx"
-  opName: "neg"
-  inputFrameworkOpName: "Neg"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "X"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "X"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Neg"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "Neg"
-  }
-}
-mappings {
-  frameworkName: "onnx"
   opName: "pad"
   inputFrameworkOpName: "Pad"
   rule {
@@ -4642,7 +3607,6 @@ mappings {
   rule {
     ruleName: "stringtoindex"
     functionName: "stringtoindex"
-    inputStringAttrName: "mode"
     outputIntName: "mode"
     inputFloatName: "mode"
     inputFloatName: "mode"
@@ -4716,416 +3680,23 @@ mappings {
 }
 mappings {
   frameworkName: "onnx"
-  opName: "conv2d"
-  inputFrameworkOpName: "Conv"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "X"
-    inputTensorName: "W"
-    inputTensorName: "B"
-    outputTensorName: "input"
-    outputTensorName: "weights"
-    outputTensorName: "bias"
-    inputToOutput {
-      key: "bias"
-      value: "B"
-    }
-    inputToOutput {
-      key: "input"
-      value: "X"
-    }
-    inputToOutput {
-      key: "weights"
-      value: "W"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Conv"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputIntName: "isNCHW"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "isNCHW"
-        argType: INT64
-        argIndex: 9
-      }
-    }
-    inputFrameworkOpName: "Conv"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputIntName: "wFormat"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "wFormat"
-        int64Value: 1
-        argType: INT64
-        argIndex: 10
-      }
-    }
-    inputFrameworkOpName: "Conv"
-  }
-  rule {
-    ruleName: "stringequals"
-    functionName: "stringequals"
-    inputStringAttrName: "auto_pad"
-    outputIntName: "isSameMode"
-    inputFloatName: "auto_pad"
-    inputToOutput {
-      key: "isSameMode"
-      value: "auto_pad"
-    }
-    ruleType: "attribute"
-    transformerArgs {
-      key: "isSameMode"
-      transformerArgs {
-        name: "auto_pad"
-        argIndex: 8
-        stringValue: "SAME"
-      }
-    }
-    inputFrameworkOpName: "Conv"
-  }
-  rule {
-    ruleName: "listattributevaluelookuptoindex"
-    functionName: "listattributevaluelookuptoindex"
-    inputIntName: "dilations"
-    inputIntName: "dH"
-    inputIntName: "dilations"
-    outputIntName: "dH"
-    inputToOutput {
-      key: "dH"
-      value: "dilations"
-    }
-    ruleType: "attribute"
-    transformerArgs {
-      key: "dH"
-      transformerArgs {
-        name: "dilations"
-        argType: INT64
-        argIndex: 6
-      }
-      transformerArgs {
-        name: "dH"
-        int64Value: 1
-        argType: INT64
-        argIndex: 6
-      }
-    }
-    transformerArgs {
-      key: "dH"
-      transformerArgs {
-        name: "dilations"
-        argType: INT64
-        argIndex: 6
-      }
-      transformerArgs {
-        name: "dH"
-        int64Value: 1
-        argType: INT64
-        argIndex: 6
-      }
-    }
-    inputFrameworkOpName: "Conv"
-  }
-  rule {
-    ruleName: "listattributevaluelookuptoindex"
-    functionName: "listattributevaluelookuptoindex"
-    inputIntName: "dilations"
-    inputIntName: "dW"
-    inputIntName: "dilations"
-    outputIntName: "dW"
-    inputToOutput {
-      key: "dW"
-      value: "dilations"
-    }
-    ruleType: "attribute"
-    transformerArgs {
-      key: "dW"
-      transformerArgs {
-        name: "dilations"
-        int64Value: 1
-        argType: INT64
-        argIndex: 7
-      }
-      transformerArgs {
-        name: "dW"
-        int64Value: 1
-        argType: INT64
-        argIndex: 7
-      }
-    }
-    transformerArgs {
-      key: "dW"
-      transformerArgs {
-        name: "dilations"
-        int64Value: 1
-        argType: INT64
-        argIndex: 7
-      }
-      transformerArgs {
-        name: "dW"
-        int64Value: 1
-        argType: INT64
-        argIndex: 7
-      }
-    }
-    inputFrameworkOpName: "Conv"
-  }
-  rule {
-    ruleName: "listattributevaluelookuptoindex"
-    functionName: "listattributevaluelookuptoindex"
-    inputIntName: "pads"
-    inputIntName: "padding"
-    inputIntName: "pads"
-    outputIntName: "pH"
-    inputToOutput {
-      key: "pH"
-      value: "pads"
-    }
-    ruleType: "attribute"
-    transformerArgs {
-      key: "pH"
-      transformerArgs {
-        name: "pads"
-        argType: INT64
-        argIndex: 4
-      }
-      transformerArgs {
-        name: "padding"
-        argType: INT64
-        argIndex: 4
-      }
-    }
-    transformerArgs {
-      key: "pH"
-      transformerArgs {
-        name: "pads"
-        argType: INT64
-        argIndex: 4
-      }
-      transformerArgs {
-        name: "padding"
-        argType: INT64
-        argIndex: 4
-      }
-    }
-    inputFrameworkOpName: "Conv"
-  }
-  rule {
-    ruleName: "listattributevaluelookuptoindex"
-    functionName: "listattributevaluelookuptoindex"
-    inputIntName: "pads"
-    inputIntName: "padding"
-    inputIntName: "pads"
-    outputIntName: "pW"
-    inputToOutput {
-      key: "pW"
-      value: "pads"
-    }
-    ruleType: "attribute"
-    transformerArgs {
-      key: "pW"
-      transformerArgs {
-        name: "pads"
-        int64Value: 1
-        argType: INT64
-        argIndex: 5
-      }
-      transformerArgs {
-        name: "padding"
-        argType: INT64
-        argIndex: 5
-      }
-    }
-    transformerArgs {
-      key: "pW"
-      transformerArgs {
-        name: "pads"
-        int64Value: 1
-        argType: INT64
-        argIndex: 5
-      }
-      transformerArgs {
-        name: "padding"
-        argType: INT64
-        argIndex: 5
-      }
-    }
-    inputFrameworkOpName: "Conv"
-  }
-  rule {
-    ruleName: "listattributevaluelookuptoindex"
-    functionName: "listattributevaluelookuptoindex"
-    inputIntName: "strides"
-    inputIntName: "strides"
-    inputIntName: "strides"
-    outputIntName: "sH"
-    inputToOutput {
-      key: "sH"
-      value: "strides"
-    }
-    ruleType: "attribute"
-    transformerArgs {
-      key: "sH"
-      transformerArgs {
-        name: "strides"
-        argType: INT64
-        argIndex: 2
-      }
-      transformerArgs {
-        name: "strides"
-        int64Value: 1
-        argType: INT64
-        argIndex: 2
-      }
-    }
-    transformerArgs {
-      key: "sH"
-      transformerArgs {
-        name: "strides"
-        argType: INT64
-        argIndex: 2
-      }
-      transformerArgs {
-        name: "strides"
-        int64Value: 1
-        argType: INT64
-        argIndex: 2
-      }
-    }
-    inputFrameworkOpName: "Conv"
-  }
-  rule {
-    ruleName: "listattributevaluelookuptoindex"
-    functionName: "listattributevaluelookuptoindex"
-    inputIntName: "strides"
-    inputIntName: "strides"
-    inputIntName: "strides"
-    outputIntName: "sW"
-    inputToOutput {
-      key: "sW"
-      value: "strides"
-    }
-    ruleType: "attribute"
-    transformerArgs {
-      key: "sW"
-      transformerArgs {
-        name: "strides"
-        int64Value: 1
-        argType: INT64
-        argIndex: 3
-      }
-      transformerArgs {
-        name: "strides"
-        int64Value: 1
-        argType: INT64
-        argIndex: 3
-      }
-    }
-    transformerArgs {
-      key: "sW"
-      transformerArgs {
-        name: "strides"
-        int64Value: 1
-        argType: INT64
-        argIndex: 3
-      }
-      transformerArgs {
-        name: "strides"
-        int64Value: 1
-        argType: INT64
-        argIndex: 3
-      }
-    }
-    inputFrameworkOpName: "Conv"
-  }
-  rule {
-    ruleName: "listattributevaluelookuptoindex"
-    functionName: "listattributevaluelookuptoindex"
-    inputIntName: "kernel_shape"
-    inputIntName: "kernel_shape"
-    outputIntName: "kW"
-    inputToOutput {
-      key: "kW"
-      value: "kernel_shape"
-    }
-    ruleType: "attribute"
-    transformerArgs {
-      key: "kW"
-      transformerArgs {
-        name: "kernel_shape"
-        int64Value: 1
-        argType: INT64
-      }
-    }
-    inputFrameworkOpName: "Conv"
-  }
-  rule {
-    ruleName: "listattributevaluelookuptoindex"
-    functionName: "listattributevaluelookuptoindex"
-    inputIntName: "kernel_shape"
-    inputIntName: "kernel_shape"
-    outputIntName: "kH"
-    inputToOutput {
-      key: "kH"
-      value: "kernel_shape"
-    }
-    ruleType: "attribute"
-    transformerArgs {
-      key: "kH"
-      transformerArgs {
-        name: "kernel_shape"
-        argType: INT64
-        argIndex: 1
-      }
-    }
-    inputFrameworkOpName: "Conv"
-  }
+  opName: "noop"
+  inputFrameworkOpName: "ReduceLogSum"
 }
 mappings {
   frameworkName: "onnx"
-  opName: "softsign"
-  inputFrameworkOpName: "Softsign"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "input"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "input"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Softsign"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "Softsign"
-  }
+  opName: "noop"
+  inputFrameworkOpName: "QOrderedMatMul"
 }
 mappings {
   frameworkName: "onnx"
   opName: "noop"
   inputFrameworkOpName: "SequenceErase"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "SparseMoE"
 }
 mappings {
   frameworkName: "onnx"
@@ -5166,34 +3737,18 @@ mappings {
 }
 mappings {
   frameworkName: "onnx"
-  opName: "tan"
-  inputFrameworkOpName: "Tan"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "input"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "input"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Tan"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "Tan"
-  }
+  opName: "noop"
+  inputFrameworkOpName: "Trilu"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "StringNormalizer"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "CTCGreedyDecoder"
 }
 mappings {
   frameworkName: "onnx"
@@ -5202,64 +3757,18 @@ mappings {
 }
 mappings {
   frameworkName: "onnx"
-  opName: "lrn"
-  inputFrameworkOpName: "LRN"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "X"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "X"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "LRN"
-  }
-  rule {
-    ruleName: "valuemapping"
-    functionName: "valuemapping"
-    inputIntName: "size"
-    outputIntName: "depth"
-    inputFloatName: "alpha"
-    inputFloatName: "beta"
-    inputFloatName: "bias"
-    outputDoubleName: "alpha"
-    outputDoubleName: "beta"
-    outputDoubleName: "bias"
-    inputToOutput {
-      key: "alpha"
-      value: "alpha"
-    }
-    inputToOutput {
-      key: "beta"
-      value: "beta"
-    }
-    inputToOutput {
-      key: "bias"
-      value: "bias"
-    }
-    inputToOutput {
-      key: "depth"
-      value: "size"
-    }
-    ruleType: "attribute"
-    inputFrameworkOpName: "LRN"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "LRN"
-  }
+  opName: "noop"
+  inputFrameworkOpName: "SkipLayerNormalization"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "MaxRoiPool"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "AdaptiveAvgPool2d"
 }
 mappings {
   frameworkName: "onnx"
@@ -5297,227 +3806,23 @@ mappings {
 }
 mappings {
   frameworkName: "onnx"
-  opName: "concat"
-  inputFrameworkOpName: "Concat"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "inputs"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "inputs"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Concat"
-  }
-  rule {
-    ruleName: "valuemapping"
-    functionName: "valuemapping"
-    inputIntName: "axis"
-    outputIntName: "concatDimension"
-    inputToOutput {
-      key: "concatDimension"
-      value: "axis"
-    }
-    ruleType: "attribute"
-    inputFrameworkOpName: "Concat"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "isDynamicAxis"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "isDynamicAxis"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "Concat"
-  }
+  opName: "noop"
+  inputFrameworkOpName: "Crop"
 }
 mappings {
   frameworkName: "onnx"
-  opName: "top_k"
-  inputFrameworkOpName: "TopK"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "X"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "X"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "TopK"
-  }
-  rule {
-    ruleName: "invertbooleannumber"
-    functionName: "invertbooleannumber"
-    inputIntName: "sorted"
-    outputBooleanName: "needSort"
-    inputToOutput {
-      key: "needSort"
-      value: "sorted"
-    }
-    ruleType: "attribute"
-    inputFrameworkOpName: "TopK"
-  }
-  rule {
-    ruleName: "ndarrayinputtonumericalattribute"
-    functionName: "ndarrayinputtonumericalattribute"
-    outputDoubleName: "k"
-    inputToOutput {
-      key: "k"
-      value: "K"
-    }
-    ruleType: "attribute"
-    inputFrameworkOpName: "TopK"
-  }
+  opName: "noop"
+  inputFrameworkOpName: "AdaptiveMaxPool2d"
 }
 mappings {
   frameworkName: "onnx"
-  opName: "matmul"
-  inputFrameworkOpName: "MatMul"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "A"
-    inputTensorName: "B"
-    outputTensorName: "input"
-    outputTensorName: "y"
-    inputToOutput {
-      key: "input"
-      value: "A"
-    }
-    inputToOutput {
-      key: "y"
-      value: "B"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "MatMul"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "transX"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "transX"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "MatMul"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "transY"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "transY"
-        argType: BOOL
-        argIndex: 1
-      }
-    }
-    inputFrameworkOpName: "MatMul"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "transZ"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "transZ"
-        argType: BOOL
-        argIndex: 2
-      }
-    }
-    inputFrameworkOpName: "MatMul"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "transposeX"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "transposeX"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "MatMul"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "transposeY"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "transposeY"
-        argType: BOOL
-        argIndex: 1
-      }
-    }
-    inputFrameworkOpName: "MatMul"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "transposeZ"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "transposeZ"
-        argType: BOOL
-        argIndex: 2
-      }
-    }
-    inputFrameworkOpName: "MatMul"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputFloatName: "alpha"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "alpha"
-        argType: DOUBLE
-      }
-    }
-    inputFrameworkOpName: "MatMul"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputFloatName: "beta"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "beta"
-        doubleValue: 1.0
-        argType: DOUBLE
-        argIndex: 1
-      }
-    }
-    inputFrameworkOpName: "MatMul"
-  }
+  opName: "noop"
+  inputFrameworkOpName: "QLinearConv"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "MultiHeadAttention"
 }
 mappings {
   frameworkName: "onnx"
@@ -5552,114 +3857,8 @@ mappings {
 }
 mappings {
   frameworkName: "onnx"
-  opName: "asinh"
-  inputFrameworkOpName: "Asinh"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "input"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "input"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Asinh"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "Asinh"
-  }
-}
-mappings {
-  frameworkName: "onnx"
-  opName: "gather_nd"
-  inputFrameworkOpName: "GatherND"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "indices"
-    inputTensorName: "data"
-    outputTensorName: "indices"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "indices"
-      value: "indices"
-    }
-    inputToOutput {
-      key: "input"
-      value: "data"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "GatherND"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "checkIndices"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "checkIndices"
-        boolValue: true
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "GatherND"
-  }
-}
-mappings {
-  frameworkName: "onnx"
   opName: "noop"
   inputFrameworkOpName: "AliasWithName"
-}
-mappings {
-  frameworkName: "onnx"
-  opName: "less"
-  inputFrameworkOpName: "Less"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "A"
-    inputTensorName: "B"
-    outputTensorName: "input"
-    outputTensorName: "y"
-    inputToOutput {
-      key: "input"
-      value: "A"
-    }
-    inputToOutput {
-      key: "y"
-      value: "B"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Less"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "Less"
-  }
 }
 mappings {
   frameworkName: "onnx"
@@ -5694,192 +3893,48 @@ mappings {
 }
 mappings {
   frameworkName: "onnx"
-  opName: "reduce_prod"
-  inputFrameworkOpName: "ReduceProd"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "data"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "data"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "ReduceProd"
-  }
-  rule {
-    ruleName: "invertbooleannumber"
-    functionName: "invertbooleannumber"
-    inputIntName: "keepdims"
-    outputBooleanName: "keepDims"
-    inputToOutput {
-      key: "keepDims"
-      value: "keepdims"
-    }
-    ruleType: "attribute"
-    inputFrameworkOpName: "ReduceProd"
-  }
-  rule {
-    ruleName: "listnumbertolistnumber"
-    functionName: "listnumbertolistnumber"
-    inputIntName: "axes"
-    outputIntName: "dimensions"
-    inputToOutput {
-      key: "dimensions"
-      value: "axes"
-    }
-    ruleType: "attribute"
-    inputFrameworkOpName: "ReduceProd"
-  }
+  opName: "noop"
+  inputFrameworkOpName: "QuickGelu"
 }
 mappings {
   frameworkName: "onnx"
-  opName: "multiply"
-  inputFrameworkOpName: "Mul"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "A"
-    inputTensorName: "B"
-    outputTensorName: "input"
-    outputTensorName: "y"
-    inputToOutput {
-      key: "input"
-      value: "A"
-    }
-    inputToOutput {
-      key: "y"
-      value: "B"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Mul"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "Mul"
-  }
+  opName: "noop"
+  inputFrameworkOpName: "Optional"
 }
 mappings {
   frameworkName: "onnx"
-  opName: "range"
-  inputFrameworkOpName: "Range"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "start"
-    inputTensorName: "limit"
-    inputTensorName: "delta"
-    outputTensorName: "from"
-    outputTensorName: "to"
-    outputTensorName: "step"
-    inputToOutput {
-      key: "from"
-      value: "start"
-    }
-    inputToOutput {
-      key: "step"
-      value: "delta"
-    }
-    inputToOutput {
-      key: "to"
-      value: "limit"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Range"
-  }
-  rule {
-    ruleName: "ndarrayinputtonumericalattribute"
-    functionName: "ndarrayinputtonumericalattribute"
-    outputDoubleName: "from"
-    inputToOutput {
-      key: "from"
-      value: "start"
-    }
-    ruleType: "attribute"
-    inputFrameworkOpName: "Range"
-  }
-  rule {
-    ruleName: "ndarrayinputtonumericalattribute"
-    functionName: "ndarrayinputtonumericalattribute"
-    outputDoubleName: "to"
-    inputToOutput {
-      key: "to"
-      value: "limit"
-    }
-    ruleType: "attribute"
-    inputFrameworkOpName: "Range"
-  }
-  rule {
-    ruleName: "ndarrayinputtonumericalattribute"
-    functionName: "ndarrayinputtonumericalattribute"
-    outputDoubleName: "step"
-    inputToOutput {
-      key: "step"
-      value: "delta"
-    }
-    ruleType: "attribute"
-    inputFrameworkOpName: "Range"
-  }
+  opName: "noop"
+  inputFrameworkOpName: "BitShift"
 }
 mappings {
   frameworkName: "onnx"
-  opName: "gather"
-  inputFrameworkOpName: "Gather"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "indices"
-    inputTensorName: "data"
-    outputTensorName: "indices"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "indices"
-      value: "indices"
-    }
-    inputToOutput {
-      key: "input"
-      value: "data"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Gather"
-  }
-  rule {
-    ruleName: "valuemapping"
-    functionName: "valuemapping"
-    inputIntName: "axis"
-    outputIntName: "dimensions"
-    inputToOutput {
-      key: "dimensions"
-      value: "axis"
-    }
-    ruleType: "attribute"
-    inputFrameworkOpName: "Gather"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "Gather"
-  }
+  opName: "noop"
+  inputFrameworkOpName: "Attention"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "FusedMatMul"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "ConcatFromSequence"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "FusedGemm"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "AdaptiveAvgPool3d"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "InstanceNormalization"
 }
 mappings {
   frameworkName: "onnx"
@@ -5915,12 +3970,7 @@ mappings {
 mappings {
   frameworkName: "onnx"
   opName: "noop"
-  inputFrameworkOpName: "Reshape"
-}
-mappings {
-  frameworkName: "onnx"
-  opName: "noop"
-  inputFrameworkOpName: "Slice"
+  inputFrameworkOpName: "AdaptiveMaxPool3d"
 }
 mappings {
   frameworkName: "onnx"
@@ -5973,100 +4023,8 @@ mappings {
 }
 mappings {
   frameworkName: "onnx"
-  opName: "boolean_and"
-  inputFrameworkOpName: "And"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "A"
-    inputTensorName: "B"
-    outputTensorName: "input"
-    outputTensorName: "y"
-    inputToOutput {
-      key: "input"
-      value: "A"
-    }
-    inputToOutput {
-      key: "y"
-      value: "B"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "And"
-  }
-}
-mappings {
-  frameworkName: "onnx"
-  opName: "leakyrelu"
-  inputFrameworkOpName: "LeakyRelu"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "X"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "X"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "LeakyRelu"
-  }
-  rule {
-    ruleName: "valuemapping"
-    functionName: "valuemapping"
-    inputFloatName: "alpha"
-    outputDoubleName: "alpha"
-    inputToOutput {
-      key: "alpha"
-      value: "alpha"
-    }
-    ruleType: "attribute"
-    inputFrameworkOpName: "LeakyRelu"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "LeakyRelu"
-  }
-}
-mappings {
-  frameworkName: "onnx"
-  opName: "acos"
-  inputFrameworkOpName: "Acos"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "input"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "input"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Acos"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "Acos"
-  }
+  opName: "noop"
+  inputFrameworkOpName: "MaxUnpool"
 }
 mappings {
   frameworkName: "onnx"
@@ -6101,73 +4059,43 @@ mappings {
 }
 mappings {
   frameworkName: "onnx"
-  opName: "cosh"
-  inputFrameworkOpName: "Cosh"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "input"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "input"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Cosh"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "Cosh"
-  }
-}
-mappings {
-  frameworkName: "onnx"
-  opName: "log_softmax"
-  inputFrameworkOpName: "LogSoftmax"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "input"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "input"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "LogSoftmax"
-  }
-  rule {
-    ruleName: "valuemapping"
-    functionName: "valuemapping"
-    inputIntName: "axis"
-    outputIntName: "dimension"
-    inputToOutput {
-      key: "dimension"
-      value: "axis"
-    }
-    ruleType: "attribute"
-    inputFrameworkOpName: "LogSoftmax"
-  }
+  opName: "noop"
+  inputFrameworkOpName: "Scan"
 }
 mappings {
   frameworkName: "onnx"
   opName: "noop"
-  inputFrameworkOpName: "Constant"
+  inputFrameworkOpName: "Unique"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "NhwcConv"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "ReverseSequence"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "MoE"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "Hardmax"
 }
 mappings {
   frameworkName: "onnx"
   opName: "noop"
   inputFrameworkOpName: "CumSum"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "TfIdfVectorizer"
 }
 mappings {
   frameworkName: "onnx"
@@ -6201,36 +4129,32 @@ mappings {
 mappings {
   frameworkName: "onnx"
   opName: "noop"
+  inputFrameworkOpName: "ScatterElements"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "STFT"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "HardSwish"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
   inputFrameworkOpName: "GRU"
 }
 mappings {
   frameworkName: "onnx"
-  opName: "scatter_nd"
+  opName: "noop"
+  inputFrameworkOpName: "FusedConv"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
   inputFrameworkOpName: "ScatterND"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "indices"
-    inputTensorName: "updates"
-    inputTensorName: "data"
-    outputTensorName: "indices"
-    outputTensorName: "updates"
-    outputTensorName: "shape"
-    inputToOutput {
-      key: "indices"
-      value: "indices"
-    }
-    inputToOutput {
-      key: "shape"
-      value: "data"
-    }
-    inputToOutput {
-      key: "updates"
-      value: "updates"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "ScatterND"
-  }
 }
 mappings {
   frameworkName: "onnx"
@@ -6239,34 +4163,13 @@ mappings {
 }
 mappings {
   frameworkName: "onnx"
-  opName: "round"
-  inputFrameworkOpName: "Round"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "X"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "X"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Round"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "Round"
-  }
+  opName: "noop"
+  inputFrameworkOpName: "RandomNormalLike"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "MatMulNBits"
 }
 mappings {
   frameworkName: "onnx"
@@ -6275,70 +4178,13 @@ mappings {
 }
 mappings {
   frameworkName: "onnx"
-  opName: "sigmoid"
-  inputFrameworkOpName: "Sigmoid"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "X"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "X"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Sigmoid"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "Sigmoid"
-  }
+  opName: "noop"
+  inputFrameworkOpName: "MixtureOfExperts"
 }
 mappings {
   frameworkName: "onnx"
   opName: "noop"
-  inputFrameworkOpName: "Dropout"
-}
-mappings {
-  frameworkName: "onnx"
-  opName: "atan"
-  inputFrameworkOpName: "Atan"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "input"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "input"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Atan"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "Atan"
-  }
+  inputFrameworkOpName: "ConvTranspose"
 }
 mappings {
   frameworkName: "onnx"
@@ -6347,39 +4193,13 @@ mappings {
 }
 mappings {
   frameworkName: "onnx"
-  opName: "floor"
-  inputFrameworkOpName: "Floor"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "X"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "X"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Floor"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "Floor"
-  }
+  opName: "noop"
+  inputFrameworkOpName: "GroupQueryAttention"
 }
 mappings {
   frameworkName: "onnx"
   opName: "noop"
-  inputFrameworkOpName: "PRelu"
+  inputFrameworkOpName: "QLinearMatMul"
 }
 mappings {
   frameworkName: "onnx"
@@ -6417,6 +4237,11 @@ mappings {
     }
     inputFrameworkOpName: "Mod"
   }
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "CenterCropPad"
 }
 mappings {
   frameworkName: "onnx"
@@ -6468,7 +4293,6 @@ mappings {
   rule {
     ruleName: "valuemapping"
     functionName: "valuemapping"
-    inputIntName: "blocksize"
     outputIntName: "block_size"
     inputToOutput {
       key: "block_size"
@@ -6548,6 +4372,11 @@ mappings {
 }
 mappings {
   frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "MelWeightMatrix"
+}
+mappings {
+  frameworkName: "onnx"
   opName: "depth_to_space"
   inputFrameworkOpName: "DepthToSpace"
   rule {
@@ -6565,7 +4394,6 @@ mappings {
   rule {
     ruleName: "valuemapping"
     functionName: "valuemapping"
-    inputIntName: "blocksize"
     outputIntName: "block_size"
     inputToOutput {
       key: "block_size"
@@ -6590,6 +4418,1913 @@ mappings {
     }
     inputFrameworkOpName: "DepthToSpace"
   }
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "BiasSoftmax"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "RelativePosEmb"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "ThresholdedRelu"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "SVMClassifier"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "SequenceAt"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "ReduceMax"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "ParametricSoftplus"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "DeformConv"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "Unsqueeze"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "ZipMap"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "BiasGelu"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "QuantizeLinear"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "identity"
+  inputFrameworkOpName: "Identity"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "input"
+    outputTensorName: "input"
+    inputToOutput {
+      key: "input"
+      value: "input"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "Identity"
+  }
+  rule {
+    ruleName: "argdescriptorconstant"
+    functionName: "argdescriptorconstant"
+    inputBooleanName: "inPlace"
+    ruleType: "attribute"
+    transformerArgs {
+      key: "value"
+      transformerArgs {
+        name: "inPlace"
+        argType: BOOL
+      }
+    }
+    inputFrameworkOpName: "Identity"
+  }
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "BiasAdd"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "Binarizer"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "tanh"
+  inputFrameworkOpName: "Tanh"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "input"
+    outputTensorName: "input"
+    inputToOutput {
+      key: "input"
+      value: "input"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "Tanh"
+  }
+  rule {
+    ruleName: "argdescriptorconstant"
+    functionName: "argdescriptorconstant"
+    inputBooleanName: "inPlace"
+    ruleType: "attribute"
+    transformerArgs {
+      key: "value"
+      transformerArgs {
+        name: "inPlace"
+        argType: BOOL
+      }
+    }
+    inputFrameworkOpName: "Tanh"
+  }
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "ModulatedDeformConv"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "log"
+  inputFrameworkOpName: "Log"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "input"
+    outputTensorName: "input"
+    inputToOutput {
+      key: "input"
+      value: "input"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "Log"
+  }
+  rule {
+    ruleName: "argdescriptorconstant"
+    functionName: "argdescriptorconstant"
+    inputBooleanName: "inPlace"
+    ruleType: "attribute"
+    transformerArgs {
+      key: "value"
+      transformerArgs {
+        name: "inPlace"
+        argType: BOOL
+      }
+    }
+    inputFrameworkOpName: "Log"
+  }
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "Gelu"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "Normalizer"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "flatten_2d"
+  inputFrameworkOpName: "Flatten"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "input"
+    outputTensorName: "input"
+    inputToOutput {
+      key: "input"
+      value: "input"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "Flatten"
+  }
+  rule {
+    ruleName: "valuemapping"
+    functionName: "valuemapping"
+    inputIntName: "axis"
+    outputIntName: "dimensions"
+    inputToOutput {
+      key: "dimensions"
+      value: "axis"
+    }
+    ruleType: "attribute"
+    inputFrameworkOpName: "Flatten"
+  }
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "OptionalHasElement"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "OneHot"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "Transpose"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "CastMap"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "Imputer"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "Col2Im"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "Mish"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "Softmax"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "erf"
+  inputFrameworkOpName: "Erf"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "input"
+    outputTensorName: "input"
+    inputToOutput {
+      key: "input"
+      value: "input"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "Erf"
+  }
+  rule {
+    ruleName: "argdescriptorconstant"
+    functionName: "argdescriptorconstant"
+    inputBooleanName: "inPlace"
+    ruleType: "attribute"
+    transformerArgs {
+      key: "value"
+      transformerArgs {
+        name: "inPlace"
+        argType: BOOL
+      }
+    }
+    inputFrameworkOpName: "Erf"
+  }
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "ceil"
+  inputFrameworkOpName: "Ceil"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "X"
+    outputTensorName: "input"
+    inputToOutput {
+      key: "input"
+      value: "X"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "Ceil"
+  }
+  rule {
+    ruleName: "argdescriptorconstant"
+    functionName: "argdescriptorconstant"
+    inputBooleanName: "inPlace"
+    ruleType: "attribute"
+    transformerArgs {
+      key: "value"
+      transformerArgs {
+        name: "inPlace"
+        argType: BOOL
+      }
+    }
+    inputFrameworkOpName: "Ceil"
+  }
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "relu"
+  inputFrameworkOpName: "Relu"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "X"
+    outputTensorName: "input"
+    inputToOutput {
+      key: "input"
+      value: "X"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "Relu"
+  }
+  rule {
+    ruleName: "argdescriptorconstant"
+    functionName: "argdescriptorconstant"
+    inputBooleanName: "inPlace"
+    ruleType: "attribute"
+    transformerArgs {
+      key: "value"
+      transformerArgs {
+        name: "inPlace"
+        argType: BOOL
+      }
+    }
+    inputFrameworkOpName: "Relu"
+  }
+  rule {
+    ruleName: "argdescriptorconstant"
+    functionName: "argdescriptorconstant"
+    inputFloatName: "cutoff"
+    ruleType: "attribute"
+    transformerArgs {
+      key: "value"
+      transformerArgs {
+        name: "cutoff"
+        argType: DOUBLE
+      }
+    }
+    inputFrameworkOpName: "Relu"
+  }
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "ScaledTanh"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "DeformableConv2d"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "If"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "NonZero"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "Gemm"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "Cast"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "LabelEncoder"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "non_max_suppression_v3"
+  inputFrameworkOpName: "NonMaxSuppression"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "boxes"
+    inputTensorName: "scores"
+    inputTensorName: "max_output_boxes_per_class"
+    inputTensorName: "iou_threshold"
+    inputTensorName: "score_threshold"
+    outputTensorName: "boxes"
+    outputTensorName: "scales"
+    outputTensorName: "maxOutSize"
+    outputTensorName: "iouThreshold"
+    outputTensorName: "scoreThreshold"
+    inputToOutput {
+      key: "boxes"
+      value: "boxes"
+    }
+    inputToOutput {
+      key: "iouThreshold"
+      value: "iou_threshold"
+    }
+    inputToOutput {
+      key: "maxOutSize"
+      value: "max_output_boxes_per_class"
+    }
+    inputToOutput {
+      key: "scales"
+      value: "scores"
+    }
+    inputToOutput {
+      key: "scoreThreshold"
+      value: "score_threshold"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "NonMaxSuppression"
+  }
+  rule {
+    ruleName: "ndarraytointattributevalue"
+    functionName: "ndarraytointattributevalue"
+    outputIntName: "maxOutputSize"
+    inputToOutput {
+      key: "maxOutputSize"
+      value: "max_output_boxes_per_class"
+    }
+    ruleType: "attribute"
+    inputFrameworkOpName: "NonMaxSuppression"
+  }
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "shape_of"
+  inputFrameworkOpName: "Shape"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "data"
+    outputTensorName: "input"
+    inputToOutput {
+      key: "input"
+      value: "data"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "Shape"
+  }
+  rule {
+    ruleName: "argdescriptorconstant"
+    functionName: "argdescriptorconstant"
+    inputBooleanName: "inPlace"
+    ruleType: "attribute"
+    transformerArgs {
+      key: "value"
+      transformerArgs {
+        name: "inPlace"
+        argType: BOOL
+      }
+    }
+    inputFrameworkOpName: "Shape"
+  }
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "Max"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "hard_sigmoid"
+  inputFrameworkOpName: "HardSigmoid"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "X"
+    outputTensorName: "input"
+    inputToOutput {
+      key: "input"
+      value: "X"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "HardSigmoid"
+  }
+  rule {
+    ruleName: "argdescriptorconstant"
+    functionName: "argdescriptorconstant"
+    inputBooleanName: "inPlace"
+    ruleType: "attribute"
+    transformerArgs {
+      key: "value"
+      transformerArgs {
+        name: "inPlace"
+        argType: BOOL
+      }
+    }
+    inputFrameworkOpName: "HardSigmoid"
+  }
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "adaptive_avg_pool2d"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "SequenceInsert"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "Clip"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "reduce_norm1"
+  inputFrameworkOpName: "ReduceL1"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "data"
+    outputTensorName: "input"
+    inputToOutput {
+      key: "input"
+      value: "data"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "ReduceL1"
+  }
+  rule {
+    ruleName: "invertbooleannumber"
+    functionName: "invertbooleannumber"
+    inputIntName: "keepdims"
+    outputDoubleName: "keepDims"
+    inputToOutput {
+      key: "keepDims"
+      value: "keepdims"
+    }
+    ruleType: "attribute"
+    inputFrameworkOpName: "ReduceL1"
+  }
+  rule {
+    ruleName: "listnumbertolistnumber"
+    functionName: "listnumbertolistnumber"
+    inputIntName: "axes"
+    outputIntName: "dimensions"
+    inputToOutput {
+      key: "dimensions"
+      value: "axes"
+    }
+    ruleType: "attribute"
+    inputFrameworkOpName: "ReduceL1"
+  }
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "reduce_norm2"
+  inputFrameworkOpName: "ReduceL2"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "data"
+    outputTensorName: "input"
+    inputToOutput {
+      key: "input"
+      value: "data"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "ReduceL2"
+  }
+  rule {
+    ruleName: "invertbooleannumber"
+    functionName: "invertbooleannumber"
+    inputIntName: "keepdims"
+    outputDoubleName: "keepDims"
+    inputToOutput {
+      key: "keepDims"
+      value: "keepdims"
+    }
+    ruleType: "attribute"
+    inputFrameworkOpName: "ReduceL2"
+  }
+  rule {
+    ruleName: "listnumbertolistnumber"
+    functionName: "listnumbertolistnumber"
+    inputIntName: "axes"
+    outputIntName: "dimensions"
+    inputToOutput {
+      key: "dimensions"
+      value: "axes"
+    }
+    ruleType: "attribute"
+    inputFrameworkOpName: "ReduceL2"
+  }
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "SVMRegressor"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "selu"
+  inputFrameworkOpName: "Selu"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "X"
+    outputTensorName: "input"
+    inputToOutput {
+      key: "input"
+      value: "X"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "Selu"
+  }
+  rule {
+    ruleName: "argdescriptorconstant"
+    functionName: "argdescriptorconstant"
+    inputBooleanName: "inPlace"
+    ruleType: "attribute"
+    transformerArgs {
+      key: "value"
+      transformerArgs {
+        name: "inPlace"
+        argType: BOOL
+      }
+    }
+    inputFrameworkOpName: "Selu"
+  }
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "HannWindow"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "argmin"
+  inputFrameworkOpName: "ArgMin"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "data"
+    outputTensorName: "input"
+    inputToOutput {
+      key: "input"
+      value: "data"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "ArgMin"
+  }
+  rule {
+    ruleName: "invertbooleannumber"
+    functionName: "invertbooleannumber"
+    inputIntName: "keepdims"
+    outputBooleanName: "keepDims"
+    inputToOutput {
+      key: "keepDims"
+      value: "keepdims"
+    }
+    ruleType: "attribute"
+    inputFrameworkOpName: "ArgMin"
+  }
+  rule {
+    ruleName: "valuemapping"
+    functionName: "valuemapping"
+    inputIntName: "axis"
+    outputIntName: "dimensions"
+    inputToOutput {
+      key: "dimensions"
+      value: "axis"
+    }
+    ruleType: "attribute"
+    inputFrameworkOpName: "ArgMin"
+  }
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "GlobalLpPool"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "GlobalMaxPool"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "SequenceConstruct"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "SequenceLength"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "CTC_greedy_decoder"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "atanh"
+  inputFrameworkOpName: "Atanh"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "input"
+    outputTensorName: "input"
+    inputToOutput {
+      key: "input"
+      value: "input"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "Atanh"
+  }
+  rule {
+    ruleName: "argdescriptorconstant"
+    functionName: "argdescriptorconstant"
+    inputBooleanName: "inPlace"
+    ruleType: "attribute"
+    transformerArgs {
+      key: "value"
+      transformerArgs {
+        name: "inPlace"
+        argType: BOOL
+      }
+    }
+    inputFrameworkOpName: "Atanh"
+  }
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "Resize"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "cos"
+  inputFrameworkOpName: "Cos"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "input"
+    outputTensorName: "input"
+    inputToOutput {
+      key: "input"
+      value: "input"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "Cos"
+  }
+  rule {
+    ruleName: "argdescriptorconstant"
+    functionName: "argdescriptorconstant"
+    inputBooleanName: "inPlace"
+    ruleType: "attribute"
+    transformerArgs {
+      key: "value"
+      transformerArgs {
+        name: "inPlace"
+        argType: BOOL
+      }
+    }
+    inputFrameworkOpName: "Cos"
+  }
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "sqrt"
+  inputFrameworkOpName: "Sqrt"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "X"
+    outputTensorName: "input"
+    inputToOutput {
+      key: "input"
+      value: "X"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "Sqrt"
+  }
+  rule {
+    ruleName: "argdescriptorconstant"
+    functionName: "argdescriptorconstant"
+    inputBooleanName: "inPlace"
+    ruleType: "attribute"
+    transformerArgs {
+      key: "value"
+      transformerArgs {
+        name: "inPlace"
+        argType: BOOL
+      }
+    }
+    inputFrameworkOpName: "Sqrt"
+  }
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "isnan"
+  inputFrameworkOpName: "IsNaN"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "X"
+    outputTensorName: "input"
+    inputToOutput {
+      key: "input"
+      value: "X"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "IsNaN"
+  }
+  rule {
+    ruleName: "argdescriptorconstant"
+    functionName: "argdescriptorconstant"
+    inputBooleanName: "inPlace"
+    ruleType: "attribute"
+    transformerArgs {
+      key: "value"
+      transformerArgs {
+        name: "inPlace"
+        argType: BOOL
+      }
+    }
+    inputFrameworkOpName: "IsNaN"
+  }
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "AdaptiveAvgPool1d"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "NegativeLogLikelihoodLoss"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "SkipSimplifiedLayerNormalization"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "Unfold"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "neg"
+  inputFrameworkOpName: "Neg"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "X"
+    outputTensorName: "input"
+    inputToOutput {
+      key: "input"
+      value: "X"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "Neg"
+  }
+  rule {
+    ruleName: "argdescriptorconstant"
+    functionName: "argdescriptorconstant"
+    inputBooleanName: "inPlace"
+    ruleType: "attribute"
+    transformerArgs {
+      key: "value"
+      transformerArgs {
+        name: "inPlace"
+        argType: BOOL
+      }
+    }
+    inputFrameworkOpName: "Neg"
+  }
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "EyeLike"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "AdaptiveMaxPool1d"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "SoftmaxCrossEntropyLoss"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "conv2d"
+  inputFrameworkOpName: "Conv"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "X"
+    inputTensorName: "W"
+    inputTensorName: "B"
+    outputTensorName: "input"
+    outputTensorName: "weights"
+    outputTensorName: "bias"
+    inputToOutput {
+      key: "bias"
+      value: "B"
+    }
+    inputToOutput {
+      key: "input"
+      value: "X"
+    }
+    inputToOutput {
+      key: "weights"
+      value: "W"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "Conv"
+  }
+  rule {
+    ruleName: "argdescriptorconstant"
+    functionName: "argdescriptorconstant"
+    inputIntName: "isNCHW"
+    ruleType: "attribute"
+    transformerArgs {
+      key: "value"
+      transformerArgs {
+        name: "isNCHW"
+        argType: INT64
+        argIndex: 9
+      }
+    }
+    inputFrameworkOpName: "Conv"
+  }
+  rule {
+    ruleName: "argdescriptorconstant"
+    functionName: "argdescriptorconstant"
+    inputIntName: "wFormat"
+    ruleType: "attribute"
+    transformerArgs {
+      key: "value"
+      transformerArgs {
+        name: "wFormat"
+        int64Value: 1
+        argType: INT64
+        argIndex: 10
+      }
+    }
+    inputFrameworkOpName: "Conv"
+  }
+  rule {
+    ruleName: "stringequals"
+    functionName: "stringequals"
+    outputIntName: "isSameMode"
+    inputFloatName: "auto_pad"
+    inputToOutput {
+      key: "isSameMode"
+      value: "auto_pad"
+    }
+    ruleType: "attribute"
+    transformerArgs {
+      key: "isSameMode"
+      transformerArgs {
+        name: "auto_pad"
+        argIndex: 8
+        stringValue: "SAME"
+      }
+    }
+    inputFrameworkOpName: "Conv"
+  }
+  rule {
+    ruleName: "listattributevaluelookuptoindex"
+    functionName: "listattributevaluelookuptoindex"
+    inputIntName: "dilations"
+    inputIntName: "dH"
+    outputIntName: "dH"
+    inputToOutput {
+      key: "dH"
+      value: "dilations"
+    }
+    ruleType: "attribute"
+    transformerArgs {
+      key: "dH"
+      transformerArgs {
+        name: "dilations"
+        argType: INT64
+        argIndex: 6
+      }
+      transformerArgs {
+        name: "dH"
+        int64Value: 1
+        argType: INT64
+        argIndex: 6
+      }
+    }
+    transformerArgs {
+      key: "dH"
+      transformerArgs {
+        name: "dilations"
+        argType: INT64
+        argIndex: 6
+      }
+      transformerArgs {
+        name: "dH"
+        int64Value: 1
+        argType: INT64
+        argIndex: 6
+      }
+    }
+    inputFrameworkOpName: "Conv"
+  }
+  rule {
+    ruleName: "listattributevaluelookuptoindex"
+    functionName: "listattributevaluelookuptoindex"
+    inputIntName: "dilations"
+    inputIntName: "dW"
+    outputIntName: "dW"
+    inputToOutput {
+      key: "dW"
+      value: "dilations"
+    }
+    ruleType: "attribute"
+    transformerArgs {
+      key: "dW"
+      transformerArgs {
+        name: "dilations"
+        int64Value: 1
+        argType: INT64
+        argIndex: 7
+      }
+      transformerArgs {
+        name: "dW"
+        int64Value: 1
+        argType: INT64
+        argIndex: 7
+      }
+    }
+    transformerArgs {
+      key: "dW"
+      transformerArgs {
+        name: "dilations"
+        int64Value: 1
+        argType: INT64
+        argIndex: 7
+      }
+      transformerArgs {
+        name: "dW"
+        int64Value: 1
+        argType: INT64
+        argIndex: 7
+      }
+    }
+    inputFrameworkOpName: "Conv"
+  }
+  rule {
+    ruleName: "listattributevaluelookuptoindex"
+    functionName: "listattributevaluelookuptoindex"
+    inputIntName: "pads"
+    inputIntName: "padding"
+    outputIntName: "pH"
+    inputToOutput {
+      key: "pH"
+      value: "pads"
+    }
+    ruleType: "attribute"
+    transformerArgs {
+      key: "pH"
+      transformerArgs {
+        name: "pads"
+        argType: INT64
+        argIndex: 4
+      }
+      transformerArgs {
+        name: "padding"
+        argType: INT64
+        argIndex: 4
+      }
+    }
+    transformerArgs {
+      key: "pH"
+      transformerArgs {
+        name: "pads"
+        argType: INT64
+        argIndex: 4
+      }
+      transformerArgs {
+        name: "padding"
+        argType: INT64
+        argIndex: 4
+      }
+    }
+    inputFrameworkOpName: "Conv"
+  }
+  rule {
+    ruleName: "listattributevaluelookuptoindex"
+    functionName: "listattributevaluelookuptoindex"
+    inputIntName: "pads"
+    inputIntName: "padding"
+    outputIntName: "pW"
+    inputToOutput {
+      key: "pW"
+      value: "pads"
+    }
+    ruleType: "attribute"
+    transformerArgs {
+      key: "pW"
+      transformerArgs {
+        name: "pads"
+        int64Value: 1
+        argType: INT64
+        argIndex: 5
+      }
+      transformerArgs {
+        name: "padding"
+        argType: INT64
+        argIndex: 5
+      }
+    }
+    transformerArgs {
+      key: "pW"
+      transformerArgs {
+        name: "pads"
+        int64Value: 1
+        argType: INT64
+        argIndex: 5
+      }
+      transformerArgs {
+        name: "padding"
+        argType: INT64
+        argIndex: 5
+      }
+    }
+    inputFrameworkOpName: "Conv"
+  }
+  rule {
+    ruleName: "listattributevaluelookuptoindex"
+    functionName: "listattributevaluelookuptoindex"
+    inputIntName: "strides"
+    inputIntName: "strides"
+    outputIntName: "sH"
+    inputToOutput {
+      key: "sH"
+      value: "strides"
+    }
+    ruleType: "attribute"
+    transformerArgs {
+      key: "sH"
+      transformerArgs {
+        name: "strides"
+        argType: INT64
+        argIndex: 2
+      }
+      transformerArgs {
+        name: "strides"
+        int64Value: 1
+        argType: INT64
+        argIndex: 2
+      }
+    }
+    transformerArgs {
+      key: "sH"
+      transformerArgs {
+        name: "strides"
+        argType: INT64
+        argIndex: 2
+      }
+      transformerArgs {
+        name: "strides"
+        int64Value: 1
+        argType: INT64
+        argIndex: 2
+      }
+    }
+    inputFrameworkOpName: "Conv"
+  }
+  rule {
+    ruleName: "listattributevaluelookuptoindex"
+    functionName: "listattributevaluelookuptoindex"
+    inputIntName: "strides"
+    inputIntName: "strides"
+    outputIntName: "sW"
+    inputToOutput {
+      key: "sW"
+      value: "strides"
+    }
+    ruleType: "attribute"
+    transformerArgs {
+      key: "sW"
+      transformerArgs {
+        name: "strides"
+        int64Value: 1
+        argType: INT64
+        argIndex: 3
+      }
+      transformerArgs {
+        name: "strides"
+        int64Value: 1
+        argType: INT64
+        argIndex: 3
+      }
+    }
+    transformerArgs {
+      key: "sW"
+      transformerArgs {
+        name: "strides"
+        int64Value: 1
+        argType: INT64
+        argIndex: 3
+      }
+      transformerArgs {
+        name: "strides"
+        int64Value: 1
+        argType: INT64
+        argIndex: 3
+      }
+    }
+    inputFrameworkOpName: "Conv"
+  }
+  rule {
+    ruleName: "listattributevaluelookuptoindex"
+    functionName: "listattributevaluelookuptoindex"
+    inputIntName: "kernel_shape"
+    outputIntName: "kW"
+    inputToOutput {
+      key: "kW"
+      value: "kernel_shape"
+    }
+    ruleType: "attribute"
+    transformerArgs {
+      key: "kW"
+      transformerArgs {
+        name: "kernel_shape"
+        int64Value: 1
+        argType: INT64
+      }
+    }
+    inputFrameworkOpName: "Conv"
+  }
+  rule {
+    ruleName: "listattributevaluelookuptoindex"
+    functionName: "listattributevaluelookuptoindex"
+    inputIntName: "kernel_shape"
+    outputIntName: "kH"
+    inputToOutput {
+      key: "kH"
+      value: "kernel_shape"
+    }
+    ruleType: "attribute"
+    transformerArgs {
+      key: "kH"
+      transformerArgs {
+        name: "kernel_shape"
+        argType: INT64
+        argIndex: 1
+      }
+    }
+    inputFrameworkOpName: "Conv"
+  }
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "softsign"
+  inputFrameworkOpName: "Softsign"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "input"
+    outputTensorName: "input"
+    inputToOutput {
+      key: "input"
+      value: "input"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "Softsign"
+  }
+  rule {
+    ruleName: "argdescriptorconstant"
+    functionName: "argdescriptorconstant"
+    inputBooleanName: "inPlace"
+    ruleType: "attribute"
+    transformerArgs {
+      key: "value"
+      transformerArgs {
+        name: "inPlace"
+        argType: BOOL
+      }
+    }
+    inputFrameworkOpName: "Softsign"
+  }
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "tan"
+  inputFrameworkOpName: "Tan"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "input"
+    outputTensorName: "input"
+    inputToOutput {
+      key: "input"
+      value: "input"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "Tan"
+  }
+  rule {
+    ruleName: "argdescriptorconstant"
+    functionName: "argdescriptorconstant"
+    inputBooleanName: "inPlace"
+    ruleType: "attribute"
+    transformerArgs {
+      key: "value"
+      transformerArgs {
+        name: "inPlace"
+        argType: BOOL
+      }
+    }
+    inputFrameworkOpName: "Tan"
+  }
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "LRN"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "Concat"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "top_k"
+  inputFrameworkOpName: "TopK"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "X"
+    outputTensorName: "input"
+    inputToOutput {
+      key: "input"
+      value: "X"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "TopK"
+  }
+  rule {
+    ruleName: "invertbooleannumber"
+    functionName: "invertbooleannumber"
+    inputIntName: "sorted"
+    outputBooleanName: "needSort"
+    inputToOutput {
+      key: "needSort"
+      value: "sorted"
+    }
+    ruleType: "attribute"
+    inputFrameworkOpName: "TopK"
+  }
+  rule {
+    ruleName: "ndarrayinputtonumericalattribute"
+    functionName: "ndarrayinputtonumericalattribute"
+    outputIntName: "k"
+    inputToOutput {
+      key: "k"
+      value: "K"
+    }
+    ruleType: "attribute"
+    inputFrameworkOpName: "TopK"
+  }
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "RNN"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "Celu"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "asinh"
+  inputFrameworkOpName: "Asinh"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "input"
+    outputTensorName: "input"
+    inputToOutput {
+      key: "input"
+      value: "input"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "Asinh"
+  }
+  rule {
+    ruleName: "argdescriptorconstant"
+    functionName: "argdescriptorconstant"
+    inputBooleanName: "inPlace"
+    ruleType: "attribute"
+    transformerArgs {
+      key: "value"
+      transformerArgs {
+        name: "inPlace"
+        argType: BOOL
+      }
+    }
+    inputFrameworkOpName: "Asinh"
+  }
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "ImageScaler"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "ConvInteger"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "GatherND"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "Reciprocal"
+  inputFrameworkOpName: "Reciprocal"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "X"
+    outputTensorName: "input"
+    inputToOutput {
+      key: "input"
+      value: "X"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "Reciprocal"
+  }
+  rule {
+    ruleName: "argdescriptorconstant"
+    functionName: "argdescriptorconstant"
+    inputBooleanName: "inPlace"
+    ruleType: "attribute"
+    transformerArgs {
+      key: "value"
+      transformerArgs {
+        name: "inPlace"
+        argType: BOOL
+      }
+    }
+    inputFrameworkOpName: "Reciprocal"
+  }
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "MeanVarianceNormalization"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "Im2Col"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "MatMulInteger"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "Compress"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "ReduceProd"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "multiply"
+  inputFrameworkOpName: "Mul"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "A"
+    inputTensorName: "B"
+    outputTensorName: "input"
+    outputTensorName: "y"
+    inputToOutput {
+      key: "input"
+      value: "A"
+    }
+    inputToOutput {
+      key: "y"
+      value: "B"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "Mul"
+  }
+  rule {
+    ruleName: "argdescriptorconstant"
+    functionName: "argdescriptorconstant"
+    inputBooleanName: "inPlace"
+    ruleType: "attribute"
+    transformerArgs {
+      key: "value"
+      transformerArgs {
+        name: "inPlace"
+        argType: BOOL
+      }
+    }
+    inputFrameworkOpName: "Mul"
+  }
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "ReduceSumSquare"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "range"
+  inputFrameworkOpName: "Range"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "start"
+    inputTensorName: "limit"
+    inputTensorName: "delta"
+    outputTensorName: "from"
+    outputTensorName: "to"
+    outputTensorName: "step"
+    inputToOutput {
+      key: "from"
+      value: "start"
+    }
+    inputToOutput {
+      key: "step"
+      value: "delta"
+    }
+    inputToOutput {
+      key: "to"
+      value: "limit"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "Range"
+  }
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "HammingWindow"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "GroupNormalization"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "SwinAttention"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "ArrayFeatureExtractor"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "Reshape"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "Slice"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "boolean_and"
+  inputFrameworkOpName: "And"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "A"
+    inputTensorName: "B"
+    outputTensorName: "input"
+    outputTensorName: "y"
+    inputToOutput {
+      key: "input"
+      value: "A"
+    }
+    inputToOutput {
+      key: "y"
+      value: "B"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "And"
+  }
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "leakyrelu"
+  inputFrameworkOpName: "LeakyRelu"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "X"
+    outputTensorName: "input"
+    inputToOutput {
+      key: "input"
+      value: "X"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "LeakyRelu"
+  }
+  rule {
+    ruleName: "valuemapping"
+    functionName: "valuemapping"
+    inputFloatName: "alpha"
+    outputDoubleName: "alpha"
+    inputToOutput {
+      key: "alpha"
+      value: "alpha"
+    }
+    ruleType: "attribute"
+    inputFrameworkOpName: "LeakyRelu"
+  }
+  rule {
+    ruleName: "argdescriptorconstant"
+    functionName: "argdescriptorconstant"
+    inputBooleanName: "inPlace"
+    ruleType: "attribute"
+    transformerArgs {
+      key: "value"
+      transformerArgs {
+        name: "inPlace"
+        argType: BOOL
+      }
+    }
+    inputFrameworkOpName: "LeakyRelu"
+  }
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "Shrink"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "acos"
+  inputFrameworkOpName: "Acos"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "input"
+    outputTensorName: "input"
+    inputToOutput {
+      key: "input"
+      value: "input"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "Acos"
+  }
+  rule {
+    ruleName: "argdescriptorconstant"
+    functionName: "argdescriptorconstant"
+    inputBooleanName: "inPlace"
+    ruleType: "attribute"
+    transformerArgs {
+      key: "value"
+      transformerArgs {
+        name: "inPlace"
+        argType: BOOL
+      }
+    }
+    inputFrameworkOpName: "Acos"
+  }
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "cosh"
+  inputFrameworkOpName: "Cosh"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "input"
+    outputTensorName: "input"
+    inputToOutput {
+      key: "input"
+      value: "input"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "Cosh"
+  }
+  rule {
+    ruleName: "argdescriptorconstant"
+    functionName: "argdescriptorconstant"
+    inputBooleanName: "inPlace"
+    ruleType: "attribute"
+    transformerArgs {
+      key: "value"
+      transformerArgs {
+        name: "inPlace"
+        argType: BOOL
+      }
+    }
+    inputFrameworkOpName: "Cosh"
+  }
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "LogSoftmax"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "Constant"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "Scaler"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "GridSample3d"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "Multinomial"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "round"
+  inputFrameworkOpName: "Round"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "X"
+    outputTensorName: "input"
+    inputToOutput {
+      key: "input"
+      value: "X"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "Round"
+  }
+  rule {
+    ruleName: "argdescriptorconstant"
+    functionName: "argdescriptorconstant"
+    inputBooleanName: "inPlace"
+    ruleType: "attribute"
+    transformerArgs {
+      key: "value"
+      transformerArgs {
+        name: "inPlace"
+        argType: BOOL
+      }
+    }
+    inputFrameworkOpName: "Round"
+  }
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "sigmoid"
+  inputFrameworkOpName: "Sigmoid"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "X"
+    outputTensorName: "input"
+    inputToOutput {
+      key: "input"
+      value: "X"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "Sigmoid"
+  }
+  rule {
+    ruleName: "argdescriptorconstant"
+    functionName: "argdescriptorconstant"
+    inputBooleanName: "inPlace"
+    ruleType: "attribute"
+    transformerArgs {
+      key: "value"
+      transformerArgs {
+        name: "inPlace"
+        argType: BOOL
+      }
+    }
+    inputFrameworkOpName: "Sigmoid"
+  }
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "DynamicQuantizeLinear"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "Dropout"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "atan"
+  inputFrameworkOpName: "Atan"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "input"
+    outputTensorName: "input"
+    inputToOutput {
+      key: "input"
+      value: "input"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "Atan"
+  }
+  rule {
+    ruleName: "argdescriptorconstant"
+    functionName: "argdescriptorconstant"
+    inputBooleanName: "inPlace"
+    ruleType: "attribute"
+    transformerArgs {
+      key: "value"
+      transformerArgs {
+        name: "inPlace"
+        argType: BOOL
+      }
+    }
+    inputFrameworkOpName: "Atan"
+  }
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "LpPool"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "floor"
+  inputFrameworkOpName: "Floor"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "X"
+    outputTensorName: "input"
+    inputToOutput {
+      key: "input"
+      value: "X"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "Floor"
+  }
+  rule {
+    ruleName: "argdescriptorconstant"
+    functionName: "argdescriptorconstant"
+    inputBooleanName: "inPlace"
+    ruleType: "attribute"
+    transformerArgs {
+      key: "value"
+      transformerArgs {
+        name: "inPlace"
+        argType: BOOL
+      }
+    }
+    inputFrameworkOpName: "Floor"
+  }
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "TreeEnsembleRegressor"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "PRelu"
 }
 mappings {
   frameworkName: "onnx"
@@ -6625,44 +6360,12 @@ mappings {
 mappings {
   frameworkName: "onnx"
   opName: "noop"
-  inputFrameworkOpName: "SequenceAt"
+  inputFrameworkOpName: "SplitToSequence"
 }
 mappings {
   frameworkName: "onnx"
-  opName: "greater"
-  inputFrameworkOpName: "Greater"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "A"
-    inputTensorName: "B"
-    outputTensorName: "input"
-    outputTensorName: "y"
-    inputToOutput {
-      key: "input"
-      value: "A"
-    }
-    inputToOutput {
-      key: "y"
-      value: "B"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Greater"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "Greater"
-  }
+  opName: "noop"
+  inputFrameworkOpName: "LayerNormalization"
 }
 mappings {
   frameworkName: "onnx"
@@ -6725,4 +6428,9 @@ mappings {
     }
     inputFrameworkOpName: "Exp"
   }
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "GridSample"
 }

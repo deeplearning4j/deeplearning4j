@@ -17,6 +17,7 @@
  ******************************************************************************/
 
 #include <graph/gpu/OpCategoryTable.h>
+#include <graph/kernelspec/KernelExpr.h>
 #include <graph/kernelspec/KernelSpec.h>
 #include <graph/kernelspec/KernelSpecConsistency.h>
 
@@ -24,12 +25,6 @@
 
 namespace sd {
 namespace kernelspec {
-
-// getOpCategoryTable() is compiled whenever its guard holds; config.h always
-// defines HAVE_MLIR (0 or 1), so `defined(HAVE_MLIR)` in that guard is true on
-// every build that includes <config.h>. Mirror the guard here so this file
-// degrades to a stub rather than failing on an exotic configuration.
-#if defined(SD_CUDA) || defined(HAVE_MLIR) || HAVE_TRITON || HAVE_MLX
 
 namespace {
 
@@ -91,6 +86,20 @@ std::vector<KernelSpecCatalogIssue> crossCheckKernelSpecsWithOpCategoryTable() {
   const auto& table = graph::getOpCategoryTable();
 
   for (const KernelSpec* spec : KernelSpecRegistry::getInstance().all()) {
+    if (spec->legacyFamily != graph::LEGACY_NOT_SET) {
+      // Diagnostic legacy names need not be declarable OpCategoryTable keys.
+      // Validate against the real op-local wrapper authority, not a name fallback.
+      const auto error = spec->validate();
+      if (!error.empty()) {
+        KernelSpecCatalogIssue issue;
+        issue.specName = spec->name;
+        issue.lookupName = spec->name;
+        issue.kind = "LEGACY_CONTRACT_MISMATCH";
+        issue.detail = error;
+        issues.push_back(issue);
+      }
+      continue;
+    }
     std::vector<std::string> names;
     names.push_back(spec->name);
     for (const auto& a : spec->aliases) names.push_back(a);
@@ -122,20 +131,26 @@ std::vector<KernelSpecCatalogIssue> crossCheckKernelSpecsWithOpCategoryTable() {
   return issues;
 }
 
-#else
-
-std::vector<KernelSpecCatalogIssue> crossCheckKernelSpecsWithOpCategoryTable() { return {}; }
-
-#endif  // guard mirroring OpCategoryTable.h
-
 std::string formatKernelSpecCatalogReport(const std::vector<KernelSpecCatalogIssue>& issues) {
+  size_t specCount = 0;
+  const auto indexReport = KernelSpecRegistry::getInstance().indexReport(&specCount);
   std::ostringstream out;
   out << "KernelSpec catalog cross-check: " << issues.size() << " issue(s), "
-      << KernelSpecRegistry::getInstance().size() << " spec(s) checked\n";
+      << specCount << " spec(s) checked\n";
   for (const auto& issue : issues) {
     out << "  [" << issue.kind << "] " << issue.specName;
     if (issue.lookupName != issue.specName) out << " (as '" << issue.lookupName << "')";
     out << ": " << issue.detail << "\n";
+  }
+  out << indexReport;
+  // Query-only metadata for the existing report ABI. This is neither registry
+  // mutation nor startup/backend-legalization generation, and proves no lowering.
+  for (int ordinal = static_cast<int>(ExprOp::INPUT);
+       ordinal <= static_cast<int>(ExprOp::TRUNC); ++ordinal) {
+    const auto op = static_cast<ExprOp>(ordinal);
+    out << "exprOp ordinal=" << ordinal << " name=\"" << exprOpName(op)
+        << "\" arity=" << exprOpArity(op)
+        << " boolean=" << (exprOpIsBooleanProducing(op) ? 1 : 0) << "\n";
   }
   return out.str();
 }

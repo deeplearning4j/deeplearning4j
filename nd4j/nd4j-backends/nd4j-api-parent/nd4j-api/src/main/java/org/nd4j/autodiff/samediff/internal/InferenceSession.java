@@ -76,6 +76,7 @@ import org.nd4j.linalg.indexing.NDArrayIndex;
 import org.nd4j.nativeblas.NativeOps;
 import org.nd4j.nativeblas.NativeOpsHolder;
 import org.nd4j.nativeblas.OpaqueDataBuffer;
+import org.nd4j.nativeblas.OpTraitCache;
 import org.nd4j.linalg.api.memory.deallocation.OpaqueDataBufferDeallocator;
 import org.bytedeco.javacpp.Pointer;
 import org.nd4j.linalg.api.device.DeviceMemoryManager;
@@ -100,27 +101,40 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
      */
     private static final int GC_DISABLED_WINDOW = Integer.MAX_VALUE;
 
+    /**
+     * The auto-GC window is process-wide, so suppression is counted across every executing
+     * session: the first one in saves the window, the last one out restores it. A per-execution
+     * save/restore let two overlapping sessions restore each other's sentinel, which left the
+     * window at {@link #GC_DISABLED_WINDOW} after both had finished.
+     */
+    private static final Object AUTO_GC_SUPPRESSION_LOCK = new Object();
+    private static int autoGcSuppressionDepth;
+    private static int autoGcWindowBeforeSuppression;
 
-    // Matches OP_TRAIT_DATA_DEPENDENT in libnd4j/include/ops/declarable/OpDescriptor.h (1 << 9).
-    // Ops carrying this trait have output shapes that depend on input VALUES rather than
-    // input shapes alone (e.g. Where, unique). They are never shape-cacheable and always
-    // require INT/LONG input sync.
-    private static final int OP_TRAIT_DATA_DEPENDENT = 1 << 9;
-
-    // Cache of op-name → trait bitmask. The underlying native table is immutable once
-    // initOpTraits() has run, so per-name lookups are memoised to avoid a JNI round-trip
-    // on every op execution.
-    private static final Map<String, Integer> OP_TRAIT_CACHE = new ConcurrentHashMap<>();
-
-    private static boolean isDataDependentOutputOp(String opName) {
-        if (opName == null) return false;
-        Integer cached = OP_TRAIT_CACHE.get(opName);
-        if (cached == null) {
-            int traits = NativeOpsHolder.getInstance().getDeviceNativeOps().getOpTraits(opName);
-            cached = traits;
-            OP_TRAIT_CACHE.put(opName, cached);
+    private static void suppressAutoGc() {
+        synchronized (AUTO_GC_SUPPRESSION_LOCK) {
+            if (autoGcSuppressionDepth == 0) {
+                autoGcWindowBeforeSuppression = Nd4j.getMemoryManager().getAutoGcWindow();
+                Nd4j.getMemoryManager().setAutoGcWindow(GC_DISABLED_WINDOW);
+            }
+            autoGcSuppressionDepth++;
         }
-        return (cached & OP_TRAIT_DATA_DEPENDENT) != 0;
+    }
+
+    private static void restoreAutoGc() {
+        synchronized (AUTO_GC_SUPPRESSION_LOCK) {
+            if (--autoGcSuppressionDepth == 0) {
+                Nd4j.getMemoryManager().setAutoGcWindow(autoGcWindowBeforeSuppression);
+            }
+        }
+    }
+
+
+    // Ops carrying OP_TRAIT_DATA_DEPENDENT have output shapes that depend on input VALUES
+    // rather than input shapes alone (e.g. Where, unique). They are never shape-cacheable
+    // and always require INT/LONG input sync.
+    private static boolean isDataDependentOutputOp(String opName) {
+        return OpTraitCache.has(opName, OpTraitCache.OP_TRAIT_DATA_DEPENDENT);
     }
 
     protected Collection<String> dspMutableExternalInputNames() {
@@ -171,7 +185,9 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
 
     // Requested outer-frame outputs from the most recent execution. These provide the
     // post-inference ARRAY lookup contract used by SameDiff/SDVariable without restoring
-    // the old behavior of retaining every intermediate in nodeValueOutputs.
+    // the old behavior of retaining every intermediate in nodeValueOutputs. They are the
+    // arrays output() returned, so they belong to its caller: the session drops these
+    // references and never closes them.
     private final Map<String, SDValue> latestRequestedOutputs = new LinkedHashMap<>();
 
     // The current DAG being executed. Set at the start of executeOperations() so that
@@ -351,6 +367,15 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
     // latestRequestedOutputs (which is cleared at the start of each call).
     private final Set<INDArray> castPlaceholdersUntilTeardown =
             Collections.newSetFromMap(new IdentityHashMap<>());
+    /**
+     * Session-owned staging buffer per placeholder name for inputs that need a cast or a
+     * contiguous copy. Reused (assigned in place) while dtype and shape match, so the plan
+     * sees the SAME external address on every call. Materializing a fresh copy per call gave
+     * the plan a new address each step, so the native address comparison never confirmed
+     * pointer stability and every step paid the arg-refresh path. Entries are owned through
+     * {@link #pendingCastPlaceholderCloses} and closed at teardown.
+     */
+    private final Map<String, INDArray> placeholderStaging = new HashMap<>();
     protected static final int TRIM_INTERVAL = Integer.getInteger(ND4JSystemProperties.DSP_TRIM_INTERVAL, 10);
 
     // ---- Variable sync tracking ----
@@ -528,15 +553,6 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
         return opContexts;
     }
 
-    private void collectCloseableBuffers(SDValue value, IdentityHashMap<DataBuffer, Boolean> buffers) {
-        bufferLifecycleManager.collectCloseableBuffers(value, buffers);
-    }
-
-    private int closeLatestRequestedOutputBuffers() {
-        IdentityHashMap<DataBuffer, Boolean> protectedBuffers = snapshotProtectedBuffersForCleanup();
-        return bufferLifecycleManager.closeLatestRequestedOutputBuffers(latestRequestedOutputs, protectedBuffers);
-    }
-
     private IdentityHashMap<DataBuffer, Boolean> snapshotProtectedBuffersForCleanup() {
         IdentityHashMap<DataBuffer, Boolean> snapshot = new IdentityHashMap<>();
         snapshot.putAll(externalPlaceholderBuffers);
@@ -640,6 +656,7 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
         // Executor and contexts have closed successfully, including all inactive pins.
         // Failed/no-op closes remain owned so a subsequent teardown can retry them.
         castPlaceholdersUntilTeardown.clear();
+        placeholderStaging.clear();
         closeCastPlaceholderCopies(new ArrayList<>(pendingCastPlaceholderCloses));
         // Reset DSP step counter so the next session starts with immediate trim
         dspStepCount = 0;
@@ -657,9 +674,11 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
         dynamicShapePlan = null;
         dagCache.clear();
 
-        int latestOutputsClosed = closeLatestRequestedOutputBuffers();
         externalPlaceholderBuffers.clear();
 
+        // The latest outputs went to the caller of output(), which owns them. Closing them
+        // here freed arrays that callers were still using after resetSession(), close(),
+        // clearAllCaches() or a factory rebind.
         latestRequestedOutputs.clear();
         liveDataBufferRefs.clear();
 
@@ -675,9 +694,9 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
             log.debug("Pool trim during closePooledResources failed: {}", e.getMessage());
         }
 
-        if (activeClosed > 0 || pooledClosed > 0 || planExecutorClosed || latestOutputsClosed > 0) {
-            log.info("Session cleanup closed activeCtx={}, pooledCtx={}, planExecutor={}, latestOutputs={}",
-                    activeClosed, pooledClosed, planExecutorClosed, latestOutputsClosed);
+        if (activeClosed > 0 || pooledClosed > 0 || planExecutorClosed) {
+            log.info("Session cleanup closed activeCtx={}, pooledCtx={}, planExecutor={}",
+                    activeClosed, pooledClosed, planExecutorClosed);
         }
     }
 
@@ -953,7 +972,7 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
                         releaseUnretainedPlaceholderCopies(Collections.emptyMap());
                     }
                     if (dynamicPlanResults != null) {
-                        log.info("[EXEC-PATH] DSP path succeeded for {} outputs", dynamicPlanResults.size());
+                        log.debug("[EXEC-PATH] DSP path succeeded for {} outputs", dynamicPlanResults.size());
                         filteredResults = dynamicPlanResults;
                         dspHandledExecution = true;
                         dspStepCount++;
@@ -976,11 +995,16 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
                         }
 
                         log.debug("DynamicShapePlan-based execution completed successfully");
-                        // Do NOT call mmgr.scopeOut() here. The finally block handles both
-                        // detaching workspace-backed arrays and closing the workspace scope
-                        // in the correct order. Closing the workspace here causes the finally
-                        // block's detach() to fail with "leaked workspace pointer" because
-                        // the workspace is no longer active when detach checks isScopeActive().
+                        // Do NOT call mmgr.scopeOut() here. The finally block closes the
+                        // workspace scope; closing it here would make detach() below fail with
+                        // "leaked workspace pointer" because the workspace is no longer active.
+                        // Detach once, in place, while the scope is still active: the getArr()
+                        // map, the listeners and the returned map all take their arrays from
+                        // filteredResults, so the finally block then finds nothing attached.
+                        // Detaching a separate returned map instead copied every output twice.
+                        if (mmgr.isWorkspaceBacked()) {
+                            detachWorkspaceBackedValues(filteredResults);
+                        }
                         // Populate latestRequestedOutputs so that subsequent getArr() calls
                         // on ARRAY-type output variables can find the computed values.
                         // Without this, sd.outputAll() succeeds but variable.getArr() returns null.
@@ -1050,43 +1074,14 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
                                 returnableResults.put(requestedVar, val);
                             }
                         }
-                        // Detach workspace-backed output arrays before returning.
-                        // The finally block also detaches filteredResults, but returnableResults is a
-                        // SEPARATE map — modifying filteredResults entries in the finally block does
-                        // NOT affect returnableResults, so the caller would receive workspace-attached
-                        // arrays. Detach here while the workspace scope is still active.
-                        if (mmgr.isWorkspaceBacked()) {
-                            try (MemoryWorkspace detachWs = Nd4j.getMemoryManager().scopeOutOfWorkspaces()) {
-                                for (Map.Entry<String, SDValue> entry : returnableResults.entrySet()) {
-                                    SDValue val = entry.getValue();
-                                    if (val != null && val.getSdValueType() == SDValueType.TENSOR) {
-                                        INDArray arr = val.getTensorValue();
-                                        if (arr != null && arr.isAttached()) {
-                                            entry.setValue(SDValue.create(arr.detach()));
-                                        }
-                                    } else if (val != null && val.getSdValueType() == SDValueType.LIST) {
-                                        List<INDArray> list = val.getListValue();
-                                        boolean needsDetach = false;
-                                        for (INDArray a : list) {
-                                            if (a != null && a.isAttached()) { needsDetach = true; break; }
-                                        }
-                                        if (needsDetach) {
-                                            List<INDArray> detachedList = new ArrayList<>(list.size());
-                                            for (INDArray a : list) {
-                                                detachedList.add(a != null && a.isAttached() ? a.detach() : a);
-                                            }
-                                            entry.setValue(SDValue.create(detachedList));
-                                        }
-                                    }
-                                }
-                            }
-                        }
                         return ExecutionResult.builder().valueOutputs(returnableResults).build();
                     }
                 } catch (Error e) {
+                    consumeNativeErrorAfterFailure(e);
                     releaseUnretainedPlaceholderCopiesAfterFailure(e);
                     throw e;
                 } catch (Exception e) {
+                    consumeNativeErrorAfterFailure(e);
                     releaseUnretainedPlaceholderCopiesAfterFailure(e);
                     log.error("DynamicShapePlan-based execution failed — no fallback allowed: {}", e.getMessage());
                     throw new RuntimeException("DSP execution failed. No fallback to standard path. " +
@@ -1200,33 +1195,7 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
             // Detach workspace-backed output arrays BEFORE scopeOut resets the workspace.
             // Views and workspace-backed arrays become invalid when the workspace cycles.
             if (mmgr.isWorkspaceBacked() && filteredResults != null) {
-                try (MemoryWorkspace ws = Nd4j.getMemoryManager().scopeOutOfWorkspaces()) {
-                    for (Map.Entry<String, SDValue> entry : filteredResults.entrySet()) {
-                        SDValue val = entry.getValue();
-                        if (val != null && val.getSdValueType() == SDValueType.TENSOR) {
-                            INDArray arr = val.getTensorValue();
-                            if (arr != null && arr.isAttached()) {
-                                entry.setValue(SDValue.create(arr.detach()));
-                            }
-                        } else if (val != null && val.getSdValueType() == SDValueType.LIST) {
-                            List<INDArray> list = val.getListValue();
-                            boolean needsDetach = false;
-                            for (INDArray arr : list) {
-                                if (arr != null && arr.isAttached()) {
-                                    needsDetach = true;
-                                    break;
-                                }
-                            }
-                            if (needsDetach) {
-                                List<INDArray> detached = new ArrayList<>(list.size());
-                                for (INDArray arr : list) {
-                                    detached.add(arr != null && arr.isAttached() ? arr.detach() : arr);
-                                }
-                                entry.setValue(SDValue.create(detached));
-                            }
-                        }
-                    }
-                }
+                detachWorkspaceBackedValues(filteredResults);
             }
 
             // Exit memory manager scope to release/recycle cached arrays
@@ -1261,9 +1230,10 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
             // Closing arrays causes double-free crashes because native data buffers
             // are shared across multiple INDArray objects (views, reshapes). Even clearing
             // without closing causes GC-triggered JavaCPP deallocation to hit freed buffers.
-            // Memory reclamation between output() calls relies on mmgr.close() above
-            // which releases the array cache, and on the arrayUseTracker releasing
-            // intermediate arrays during execution.
+            // Memory reclamation between output() calls relies on executeOperations()
+            // closing an ArrayCacheMemoryMgr's cache, on the mmgr.scopeOut() above recycling
+            // a workspace-backed manager, and on the arrayUseTracker releasing intermediate
+            // arrays during execution.
 
             if (TIMING_ENABLED) {
                 timing.cleanupNs = System.nanoTime() - tCleanup0;
@@ -1369,10 +1339,44 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
             log.debug("DynamicShapePlan has control flow ops - native CF execution enabled");
         }
 
-        plan.assignDevices();
+        plan.assignDevices(sameDiff.isForceMultiGpuSharding());
         sameDiff.cacheDynamicShapePlan(outputSet, plan);
         dynamicShapePlan = plan;
         return plan;
+    }
+
+    /**
+     * Replace every workspace-attached array in {@code values} with a detached copy, in place.
+     * Values that are already detached are left as they are, so a second pass copies nothing.
+     */
+    private static void detachWorkspaceBackedValues(Map<String, SDValue> values) {
+        try (MemoryWorkspace ws = Nd4j.getMemoryManager().scopeOutOfWorkspaces()) {
+            for (Map.Entry<String, SDValue> entry : values.entrySet()) {
+                SDValue val = entry.getValue();
+                if (val != null && val.getSdValueType() == SDValueType.TENSOR) {
+                    INDArray arr = val.getTensorValue();
+                    if (arr != null && arr.isAttached()) {
+                        entry.setValue(SDValue.create(arr.detach()));
+                    }
+                } else if (val != null && val.getSdValueType() == SDValueType.LIST) {
+                    List<INDArray> list = val.getListValue();
+                    boolean needsDetach = false;
+                    for (INDArray arr : list) {
+                        if (arr != null && arr.isAttached()) {
+                            needsDetach = true;
+                            break;
+                        }
+                    }
+                    if (needsDetach) {
+                        List<INDArray> detached = new ArrayList<>(list.size());
+                        for (INDArray arr : list) {
+                            detached.add(arr != null && arr.isAttached() ? arr.detach() : arr);
+                        }
+                        entry.setValue(SDValue.create(detached));
+                    }
+                }
+            }
+        }
     }
 
     /**
@@ -1497,14 +1501,17 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
         // no amortization cost. A >1.0 growth factor creates a gap between logical length
         // and allocated bytes that nullify() (which zeros logical bytes only) cannot cover,
         // leaving stale tail data visible to any op that writes fewer bytes than allocated.
-        // Sync VARIABLE-type inputs to device before execution. When GradCheckUtil (or any
-        // caller) modifies a VARIABLE's array in-place via putScalar, only the host buffer
-        // is updated. The DSP executor skips H2D sync for non-placeholder inputs with the
-        // same array identity, so the device copy stays stale. Force-sync here.
+        // Sync VARIABLE-type inputs to device once, before the first execution, so their
+        // device copies exist before the plan's first prepare.
         //
         // Skip on subsequent calls: after the first sync, model weights are on-device and
         // never modified during inference. For large models (thousands of weights), even
         // no-op syncToDevice() calls add ~5-15ms of JNI overhead per decoder.output() call.
+        // In-place host writes to a variable between calls (GradCheckUtil putScalar) do NOT
+        // rely on this block: the native execute() prepare H2D-syncs every external input
+        // whose device copy is not actual, and the caller marks such variables mutable
+        // (markDynamicShapePlanInputsMutable, applied above) so no slot derived from them
+        // is frozen as a constant.
         if (!variablesSyncedToDevice) {
             for (SDVariable var : sameDiff.variables()) {
                 if (var.getVariableType() == VariableType.VARIABLE) {
@@ -1573,12 +1580,13 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
         // Do this before debug reads, output wrapping, listeners or trimming can fail.
         releaseUnretainedPlaceholderCopies(rawResults);
 
-        // Debug: log key output values for diagnosis
-        if (rawResults != null) {
+        // Debug: log key output values for diagnosis. toStringFull() reads the values back to
+        // the host, so it must never run on the default (non-debug) execution path.
+        if (rawResults != null && log.isDebugEnabled()) {
             for (Map.Entry<String, INDArray> e : rawResults.entrySet()) {
                 INDArray v = e.getValue();
                 if (v != null && v.length() <= 20) {
-                    log.info("DSP_RESULT: key={} shape={} dtype={} values={}", e.getKey(),
+                    log.debug("DSP_RESULT: key={} shape={} dtype={} values={}", e.getKey(),
                             java.util.Arrays.toString(v.shape()), v.dataType(), v.toStringFull());
                 }
             }
@@ -1632,6 +1640,11 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
         // Initialize constants, variables, and placeholders
         long tInit0 = TIMING_ENABLED ? System.nanoTime() : 0;
         initializeValues(variableValues, dag, placeholderValues, otherPlaceholderValues);
+        // Count the caller's placeholders and the graph's variables and constants as live
+        // buffer holders. They outlive this pass, so a full-length view of one (a reshape
+        // of a placeholder shares its DataBuffer) is never exclusively owned and the
+        // mid-execution release must not close or cache it.
+        trackPersistentBuffers(variableValues);
         if (TIMING_ENABLED) timing.initValuesNs = System.nanoTime() - tInit0;
 
 
@@ -1641,14 +1654,12 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
         // groups Enter ops into child frames, placing them after their consumers.
         List<ExecutionNode> executionOrder = dag.getExecutionOrder();
 
-        // Suppress autoGc during InferenceSession execution. InferenceSession now manages
-        // its own intermediate array lifecycle via consumer-based OpDep dependencies:
-        // arrays are freed when their last consumer op completes. The DeallocatorService's
-        // autoGcWindow (default 100ms) calls System.gc() periodically, causing Full GC pauses
-        // that waste time since intermediates are freed explicitly.
-        // Use GC_DISABLED_WINDOW instead of 0 since CudaConfiguration.setNoGcWindowMs rejects < 1.
-        int savedAutoGcWindow = Nd4j.getMemoryManager().getAutoGcWindow();
-        Nd4j.getMemoryManager().setAutoGcWindow(GC_DISABLED_WINDOW);
+        // Suppress the DeallocatorService's auto-GC heap check while the graph executes.
+        // InferenceSession frees its intermediates itself, through consumer-based OpDep
+        // dependencies, when their last consumer op completes, so a heap-pressure
+        // System.gc() here only adds a Full GC pause. The deallocator keeps draining its
+        // queues while the check is suppressed.
+        suppressAutoGc();
 
         try {
         // Detect while-loop regions and build skip sets for control flow
@@ -1931,7 +1942,7 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
             }
             throw execException;
         } finally {
-            Nd4j.getMemoryManager().setAutoGcWindow(savedAutoGcWindow);
+            restoreAutoGc();
             currentExecutionDAG = null;
         }
 
@@ -2110,7 +2121,10 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
             // coincide with freed pool entries (the pool reuses virtual addresses).
             if (mmgr instanceof ArrayCacheMemoryMgr) {
                 ((ArrayCacheMemoryMgr) mmgr).close(protectedBuffers);
-            } else {
+            } else if (!mmgr.isWorkspaceBacked()) {
+                // A workspace-backed manager is recycled by the scopeOut in output()'s finally
+                // block, after the outputs are detached. Closing it here would free the session
+                // workspace the outputs still live in, and destroy the native workspace for good.
                 mmgr.close();
             }
             Nd4j.getExecutioner().commit();
@@ -2354,6 +2368,24 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
         }
     }
 
+    private void trackPersistentBuffers(Map<String, SDValue> initialValues) {
+        for (SDValue value : initialValues.values()) {
+            if (value == null) continue;
+            if (value.getSdValueType() == SDValueType.TENSOR) {
+                INDArray arr = value.getTensorValue();
+                if (arr != null && !arr.wasClosed() && arr.data() != null) {
+                    trackLiveBuffer(arr);
+                }
+            } else if (value.getSdValueType() == SDValueType.LIST && value.getListValue() != null) {
+                for (INDArray arr : value.getListValue()) {
+                    if (arr != null && !arr.wasClosed() && arr.data() != null) {
+                        trackLiveBuffer(arr);
+                    }
+                }
+            }
+        }
+    }
+
 // =============================================================================
 // OVERRIDE 4: Execute single node (add this to InferenceSession)
 // =============================================================================
@@ -2385,6 +2417,24 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
         }
         // Protect original placeholder DataBuffers (pre-cast).
         protectedBuffers.putAll(externalPlaceholderBuffers);
+        // Protect every CONSTANT / VARIABLE array owned by the SameDiff instance, regardless of
+        // whether the DAG names them: op outputs can alias a constant's buffer under another
+        // name, and shared singletons such as Nd4j.empty(dtype) are registered as constants
+        // (e.g. absent optional attention inputs). Closing those here poisons every later
+        // execution of this graph and of any other graph sharing the singleton.
+        for (SDVariable v : sameDiff.variables()) {
+            VariableType vt = v.getVariableType();
+            if (vt != VariableType.CONSTANT && vt != VariableType.VARIABLE) continue;
+            try {
+                INDArray owned = sameDiff.getArrForVarName(v.name());
+                if (owned != null && !owned.wasClosed() && owned.data() != null) {
+                    protectedBuffers.put(owned.data(), Boolean.TRUE);
+                }
+            } catch (RuntimeException e) {
+                log.debug("Emergency cleanup: could not resolve owned array '{}' for protection: {}",
+                        v.name(), e.toString());
+            }
+        }
 
         int closed = 0;
         for (Map.Entry<String, SDValue> entry : variableValues.entrySet()) {
@@ -2393,10 +2443,13 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
             if (value == null) continue;
             if (value.getSdValueType() == SDValueType.TENSOR) {
                 INDArray t = value.getTensorValue();
+                // Constant buffers and non-closeable arrays/buffers are never owned by this
+                // session's intermediate set (shared singletons, cached constants, pinned
+                // buffers); closing them would invalidate every other holder.
                 if (t != null && !t.wasClosed() && t.data() != null
+                        && t.closeable() && t.data().closeable() && !t.data().isConstant()
                         && !protectedBuffers.containsKey(t.data())) {
                     try {
-                        if (t.data().isConstant()) t.data().setConstant(false);
                         t.data().close();
                         closed++;
                     } catch (Exception e) { /* ignore */ }
@@ -3867,13 +3920,112 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
         INDArray outputArray = null;
 
         if (emptyReduce) {
-            // TF semantics: empty axis = no reduction, output shape = input shape
+            // TF semantics: empty axis = no reduction, output shape = input shape.
+            // Output DTYPE must agree with whatever each family's native
+            // LegacyReduce{Same,Float,Bool,Long}Op.cpp identity branch actually
+            // produces -- NOT with calculateOutputDataTypes() in general.
+            //
+            // Bool/Long families (Any/All/CountNonZero/CountZero/
+            // matchConditionCount) ALWAYS force BOOL/LONG output at the native
+            // layer, in both the identity branch
+            // (ShapeBuilders::copyShapeInfoWithNewType(inShape, BOOL/INT64)) and
+            // the normal non-identity branch (evalReduceShapeInfo's
+            // explicit-dtype overload). That forced dtype is relied on by
+            // downstream consumers/shape functions across every call, including
+            // calls where the axes placeholder later turns out non-empty.
+            // Allocating the identity branch with the raw input dtype instead
+            // would make the SDVariable's actual runtime dtype disagree with its
+            // own declared dtype (BaseReduceBoolOp/BaseReduceLongOp.
+            // calculateOutputDataTypes()), so for these two families we route
+            // through calculateOutputDataTypes() to force BOOL/LONG here too.
+            //
+            // Same/Float families are different: their native shape function
+            // NEVER forces a dtype in EITHER branch (evalReduceShapeInfo's
+            // no-explicit-dtype overload always preserves the raw input dtype),
+            // even though BaseReduceFloatOp.calculateOutputDataTypes() declares
+            // FP promotion for non-FP input on the Java-only static-dtype-
+            // inference path. That Java-vs-native gap in the NORMAL reduction
+            // case is pre-existing and out of scope here; using
+            // calculateOutputDataTypes() for Same/Float would make the identity
+            // branch pick up a promotion the native executor never actually
+            // performs, diverging from the DSP/native path. So Same/Float (and
+            // any other BaseReduceOp that isn't Bool/Long) keep the raw input
+            // dtype, matching native ground truth exactly.
             long tAlloc0 = TIMING_ENABLED ? System.nanoTime() : 0;
             INDArray input = opContext.getInputArray(0);
             boolean isOutput = !outputNames.isEmpty() && allRequired.contains(outputNames.get(0));
-            outputArray = mmgr.allocate(isOutput, input.dataType(), input.shape());
+            DataType outputDtype;
+            if (op instanceof BaseReduceBoolOp || op instanceof BaseReduceLongOp) {
+                List<DataType> inputDtypes = opContext.getInputArrays().stream()
+                        .map(INDArray::dataType)
+                        .collect(Collectors.toList());
+                outputDtype = ((DifferentialFunction) op).calculateOutputDataTypes(inputDtypes).get(0);
+            } else {
+                outputDtype = input.dataType();
+            }
+            outputArray = mmgr.allocate(isOutput, outputDtype, input.shape());
             opContext.setOutputArray(0, outputArray);
             if (TIMING_ENABLED) timing.memAllocNs += System.nanoTime() - tAlloc0;
+
+            if (op instanceof BaseReduceBoolOp || op instanceof BaseReduceLongOp) {
+                // A straight dtype cast (outputArray.assign(input)) is WRONG for these two
+                // families: it answers "is x nonzero" for every element, not the op's actual
+                // per-element predicate. isinf(5.0) must be false, not cast(5.0 != 0) == true;
+                // countNonZero(2.5) must be 1 (one nonzero element), not truncate-cast(2.5) == 2;
+                // matchConditionCount's T-arg condition is dropped entirely by a cast. Instead,
+                // run the op's own kernel (its real update()/postProcess()) over a synthetic
+                // trailing unit axis -- mathematically identical to a true singleton reduction,
+                // and the exact mechanism mirrored natively in
+                // LegacyReduceBoolOp.cpp/LegacyReduceLongOp.cpp's identity branch so eager and
+                // native/DSP execution agree. handleReduceOpAxis() set dimensions to null for
+                // the empty-axis case; here we deliberately override that with the new trailing
+                // axis index, which is NOT "reduce all" and is shape-compatible with the
+                // input-shaped outputArray allocated above (rank+1 view, reduce 1 axis -> rank).
+                int rank = input.rank();
+                INDArray inputView = Nd4j.expandDims(input, rank);
+                INDArray savedInput0 = opContext.getInputArray(0);
+                long[] savedDimensions = ((DifferentialFunction) op).getDimensions();
+                // This call is a genuine singleton reduction over the synthetic trailing
+                // axis, NOT the identity no-op that isEmptyReduce() normally signals. If
+                // the flag is left set, NativeOpExecutioner/CudaExecutioner's
+                // exec(ReduceOp, OpContext) unconditionally short-circuits on
+                // isEmptyReduce() to an x.equalShapes(z)-checked assign(): x here is the
+                // rank+1 expanded view and z is the original (unexpanded) outputArray, so
+                // that shape check throws ("x=[2, 3, 1], z=[2, 3]") before the real kernel
+                // ever runs -- and even if the shapes happened to match, it would still
+                // just perform the same cast this whole branch exists to avoid. Clear the
+                // flag for the duration of this one call so the executioner runs the
+                // op's real per-element kernel instead, then restore it: the op is still
+                // logically an empty-axes reduction for every other caller/field read.
+                boolean savedEmptyReduce = ((BaseReduceOp) op).isEmptyReduce();
+                try {
+                    opContext.setInputArray(0, inputView);
+                    ((DifferentialFunction) op).setDimensions(new long[]{rank});
+                    ((BaseReduceOp) op).setEmptyReduce(false);
+                    Nd4j.exec(op, opContext);
+                } finally {
+                    opContext.setInputArray(0, savedInput0);
+                    ((DifferentialFunction) op).setDimensions(savedDimensions);
+                    ((BaseReduceOp) op).setEmptyReduce(savedEmptyReduce);
+                }
+            } else {
+                // Same/Float: cast-free passthrough IS the correct ONNX noop contract --
+                // reducing a singleton with sum/mean/max/min/prod equals the value itself, so
+                // no kernel execution is needed. Do NOT change this branch; only Bool/Long's
+                // predicate-style ops diverge from a plain cast.
+                //
+                // Do the no-op copy directly instead of calling Nd4j.exec(op, opContext) below.
+                // handleReduceOpAxis() set this op's dimensions to null for the empty-axis case,
+                // but the legacy/native reduce executors have no "reduce over zero dimensions"
+                // mode: a null/empty dimensions array means "reduce over ALL dimensions" to them
+                // (e.g. Nd4j.sum(x) with no axis args), which is the opposite of TF/ONNX
+                // noop_with_empty_axes semantics and is shape-incompatible with the
+                // input-shaped (not scalar) outputArray allocated above. Calling exec here would
+                // either write a scalar into outputArray[0] or be silently skipped, leaving the
+                // rest of outputArray at its zero-initialized allocation - exactly the "Y[0] == 0.0
+                // instead of the passed-through input value" failure this is fixing.
+                outputArray.assign(input);
+            }
         } else {
             // Calculate output shape outside workspace scope so shape buffers are heap-allocated
             long tShape0 = TIMING_ENABLED ? System.nanoTime() : 0;
@@ -3901,12 +4053,15 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
             if (TIMING_ENABLED) timing.memAllocNs += System.nanoTime() - tAlloc0;
         }
 
-        // Execute the operation
-        long tExec0 = TIMING_ENABLED ? System.nanoTime() : 0;
-        Nd4j.exec(op, opContext);
-        if (TIMING_ENABLED) {
-            timing.nativeExecNs += System.nanoTime() - tExec0;
-            timing.opCount++;
+        // Execute the operation (already done above via direct copy for the empty-reduce
+        // no-op case; see the comment in the `if (emptyReduce)` branch).
+        if (!emptyReduce) {
+            long tExec0 = TIMING_ENABLED ? System.nanoTime() : 0;
+            Nd4j.exec(op, opContext);
+            if (TIMING_ENABLED) {
+                timing.nativeExecNs += System.nanoTime() - tExec0;
+                timing.opCount++;
+            }
         }
 
         // Trace removed — use --debug flag for InferenceSession tracing
@@ -4072,6 +4227,7 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
         }
         Map<String, INDArray> out = null;
         List<INDArray> created = new ArrayList<>();
+        Map<String, INDArray> newStaging = new HashMap<>();
         // Pinned shape handles can outlive the caller's active workspace.
         try (MemoryWorkspace ignored = Nd4j.getMemoryManager().scopeOutOfWorkspaces()) {
             for (Map.Entry<String, INDArray> e : placeholders.entrySet()) {
@@ -4081,12 +4237,20 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
                 boolean cast = var != null && source.dataType() != var.dataType();
                 if (!cast && !source.isView()) continue;
                 if (out == null) out = new HashMap<>(placeholders);
-                INDArray copy = cast ? source.castTo(var.dataType()) : source.dup();
-                if (copy != source && !castPlaceholderBuffers.containsKey(copy)) {
-                    // Register before publishing or attempting the next materialization.
-                    pendingCastPlaceholderCloses.add(copy);
-                    castPlaceholderBuffers.put(copy, copy.isEmpty() ? null : copy.data());
-                    created.add(copy);
+                DataType target = cast ? var.dataType() : source.dataType();
+                INDArray copy = reusablePlaceholderStaging(e.getKey(), source, target);
+                if (copy != null) {
+                    // Same storage as the previous call: the plan's bound address is unchanged.
+                    copy.assign(source);
+                } else {
+                    copy = cast ? source.castTo(target) : source.dup();
+                    if (copy != source && !castPlaceholderBuffers.containsKey(copy)) {
+                        // Register before publishing or attempting the next materialization.
+                        pendingCastPlaceholderCloses.add(copy);
+                        castPlaceholderBuffers.put(copy, copy.isEmpty() ? null : copy.data());
+                        created.add(copy);
+                        if (!copy.isEmpty()) newStaging.put(e.getKey(), copy);
+                    }
                 }
                 out.put(e.getKey(), copy);
             }
@@ -4099,7 +4263,39 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
             }
             throw failure;
         }
+        placeholderStaging.putAll(newStaging);
         return out != null ? out : placeholders;
+    }
+
+    /**
+     * The staging array for {@code name} when it can absorb {@code source} in place: alive,
+     * still session-owned, not aliased by a returned output or a failed rebind, and of the
+     * same dtype and shape. Otherwise the entry is dropped (it is then reclaimed like any
+     * other materialization once nothing borrows it) and null is returned.
+     */
+    private INDArray reusablePlaceholderStaging(String name, INDArray source, DataType target) {
+        INDArray staging = placeholderStaging.get(name);
+        if (staging == null) return null;
+        DataBuffer owned = castPlaceholderBuffers.get(staging);
+        boolean reusable = owned != null
+                && !staging.wasClosed()
+                && !owned.wasClosed()
+                && staging.data() == owned
+                && !castPlaceholdersUntilTeardown.contains(staging)
+                && !source.isEmpty()
+                && staging.dataType() == target
+                && Arrays.equals(staging.shape(), source.shape())
+                && source.data() != owned;
+        if (reusable) return staging;
+        placeholderStaging.remove(name);
+        return null;
+    }
+
+    private boolean isCurrentPlaceholderStaging(INDArray copy) {
+        for (INDArray staging : placeholderStaging.values()) {
+            if (staging == copy) return true;
+        }
+        return false;
     }
 
     /** Close only unborrowed session allocations; caller inputs are never registered here. */
@@ -4123,6 +4319,9 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
             if (buffer != null && returnedBuffers.containsKey(buffer)) {
                 castPlaceholdersUntilTeardown.add(copy);
             }
+            // The live staging buffer is reused next call; it is closed at teardown or
+            // once it stops matching (reusablePlaceholderStaging drops it).
+            if (isCurrentPlaceholderStaging(copy)) continue;
             if (!castPlaceholdersUntilTeardown.contains(copy)
                     && !protectedBuffers.containsKey(buffer)) reclaimable.add(copy);
         }
@@ -4132,6 +4331,29 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
     protected void releaseUnretainedPlaceholderCopiesAfterFailure(Throwable failure) {
         try {
             releaseUnretainedPlaceholderCopies(Collections.emptyMap());
+        } catch (RuntimeException | Error cleanupFailure) {
+            if (cleanupFailure != failure) failure.addSuppressed(cleanupFailure);
+        }
+    }
+
+    /**
+     * A native exception that escaped through JavaCPP leaves its message in this
+     * thread's native error state, and the next op's pre-check would report it as
+     * that op's own failure. Clear it; keep it as suppressed when it is not the
+     * failure being thrown.
+     */
+    private static void consumeNativeErrorAfterFailure(Throwable failure) {
+        try {
+            NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
+            if (nativeOps.lastErrorCode() == 0) return;
+            String nativeMessage = nativeOps.lastErrorMessage();
+            nativeOps.clearLastError();
+            if (nativeMessage == null || nativeMessage.isEmpty()) return;
+            for (Throwable t = failure; t != null; t = t.getCause()) {
+                if (t.getMessage() != null && t.getMessage().contains(nativeMessage)) return;
+            }
+            failure.addSuppressed(new IllegalStateException(
+                    "Native error left by the failed DSP execution: " + nativeMessage));
         } catch (RuntimeException | Error cleanupFailure) {
             if (cleanupFailure != failure) failure.addSuppressed(cleanupFailure);
         }
@@ -4151,6 +4373,7 @@ public class InferenceSession extends AbstractSession<INDArray, Pair<SameDiffOp,
                 }
                 // Never INDArray.equals/hashCode: they may read released device data.
                 pendingCastPlaceholderCloses.removeIf(candidate -> candidate == copy);
+                placeholderStaging.values().removeIf(candidate -> candidate == copy);
                 castPlaceholderBuffers.remove(copy);
                 castPlaceholdersUntilTeardown.remove(copy);
             } catch (RuntimeException e) {

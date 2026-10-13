@@ -29,9 +29,10 @@
 #include <helpers/shape.h>
 #include <execution/Threads.h>
 #include <math/templatemath.h>
+#include <ops/declarable/helpers/dropout.h>
 #include <system/type_boilerplate.h>
 #include <cmath>
-#include <random>
+#include <initializer_list>
 
 namespace sd {
 namespace ops {
@@ -41,37 +42,60 @@ namespace helpers {
 // Fused GELU - x * sigmoid(1.702 * x)
 //////////////////////////////////////////////////////////////////////////////
 
+// Same accumulator policy as the CUDA helper: double computes in double, every
+// narrower float type in float.
+template <typename T>
+struct FusedGeluAcc { using type = float; };
+template <>
+struct FusedGeluAcc<double> { using type = double; };
+
+// Contiguous arrays of one shape map linear index i to the same logical element
+// only when they share an order; anything else goes through coordinates.
+static bool sameContiguousLayout(std::initializer_list<NDArray*> arrays) {
+  const char order = (*arrays.begin())->ordering();
+  for (NDArray* array : arrays) {
+    if (array->ordering() != order || !shape::strideDescendingCAscendingF(array->shapeInfo())) return false;
+  }
+  return true;
+}
+
 template <typename T>
 static void fusedGELU_(NDArray* input, NDArray* output) {
+  using AccT = typename FusedGeluAcc<T>::type;
   const LongType len = input->lengthOf();
   const T* xBuf = input->bufferAsT<T>();
   T*       zBuf = output->bufferAsT<T>();
+  const AccT scale = static_cast<AccT>(1.702);
 
-  // Check contiguity — use EWS-free stride check for all ranks.
-  // For C-contiguous arrays (the common case), last-dim stride == 1 and we can
-  // use the flat buffer directly. For non-contiguous views, fall back to strided access.
-  const bool xContig = shape::strideDescendingCAscendingF(input->shapeInfo());
-  const bool zContig = shape::strideDescendingCAscendingF(output->shapeInfo());
-  const LongType xStride = xContig ? 1 : input->strideAt(input->rankOf() - 1);
-  const LongType zStride = zContig ? 1 : output->strideAt(output->rankOf() - 1);
-
-  if (xStride == 1 && zStride == 1) {
-    // Contiguous fast path
+  if (sameContiguousLayout({input, output})) {
     auto func = PRAGMA_THREADS_FOR {
       PRAGMA_OMP_SIMD
       for (auto i = start; i < stop; i++) {
-        const float x   = static_cast<float>(xBuf[i]);
-        const float sig = 1.0f / (1.0f + sd::math::sd_exp<float, float>(-1.702f * x));
+        const AccT x   = static_cast<AccT>(xBuf[i]);
+        const AccT sig = static_cast<AccT>(1) / (static_cast<AccT>(1) + sd::math::sd_exp<AccT, AccT>(-(scale * x)));
         zBuf[i] = static_cast<T>(x * sig);
       }
     };
     samediff::Threads::parallel_for(func, 0, len);
   } else {
+    const LongType xRank = input->rankOf();
+    const LongType zRank = output->rankOf();
+    const LongType* xShape = input->shapeOf();
+    const LongType* zShape = output->shapeOf();
+    const LongType* xStrides = input->stridesOf();
+    const LongType* zStrides = output->stridesOf();
     auto func = PRAGMA_THREADS_FOR {
       for (auto i = start; i < stop; i++) {
-        const float x   = static_cast<float>(xBuf[i * xStride]);
-        const float sig = 1.0f / (1.0f + sd::math::sd_exp<float, float>(-1.702f * x));
-        zBuf[i * zStride] = static_cast<T>(x * sig);
+        LongType coords[SD_MAX_RANK];
+        LongType xOffset = 0;
+        LongType zOffset = 0;
+        INDEX2COORDS(i, xRank, xShape, coords);
+        COORDS2INDEX(xRank, xStrides, coords, xOffset);
+        INDEX2COORDS(i, zRank, zShape, coords);
+        COORDS2INDEX(zRank, zStrides, coords, zOffset);
+        const AccT x   = static_cast<AccT>(xBuf[xOffset]);
+        const AccT sig = static_cast<AccT>(1) / (static_cast<AccT>(1) + sd::math::sd_exp<AccT, AccT>(-(scale * x)));
+        zBuf[zOffset] = static_cast<T>(x * sig);
       }
     };
     samediff::Threads::parallel_for(func, 0, len);
@@ -86,37 +110,52 @@ void fusedGELU(NDArray* input, NDArray* output, LaunchContext* context) {
 
 template <typename T>
 static void fusedGELUBackward_(NDArray* input, NDArray* gradOut, NDArray* gradIn) {
+  using AccT = typename FusedGeluAcc<T>::type;
   const LongType len = input->lengthOf();
   const T* xBuf  = input->bufferAsT<T>();
   const T* doBuf = gradOut->bufferAsT<T>();
   T*       diBuf = gradIn->bufferAsT<T>();
+  const AccT scale = static_cast<AccT>(1.702);
+  const AccT one = static_cast<AccT>(1);
 
-  const bool xContig  = shape::strideDescendingCAscendingF(input->shapeInfo());
-  const bool doContig = shape::strideDescendingCAscendingF(gradOut->shapeInfo());
-  const bool diContig = shape::strideDescendingCAscendingF(gradIn->shapeInfo());
-  const LongType xStride  = xContig  ? 1 : input->strideAt(input->rankOf() - 1);
-  const LongType doStride = doContig ? 1 : gradOut->strideAt(gradOut->rankOf() - 1);
-  const LongType diStride = diContig ? 1 : gradIn->strideAt(gradIn->rankOf() - 1);
-
-  if (xStride == 1 && doStride == 1 && diStride == 1) {
+  // d/dx[x * sigmoid(1.702*x)] = sigmoid(1.702*x) + x * 1.702 * sigmoid(1.702*x) * (1 - sigmoid(1.702*x))
+  if (sameContiguousLayout({input, gradOut, gradIn})) {
     auto func = PRAGMA_THREADS_FOR {
       PRAGMA_OMP_SIMD
       for (auto i = start; i < stop; i++) {
-        const float x    = static_cast<float>(xBuf[i]);
-        const float dout = static_cast<float>(doBuf[i]);
-        // d/dx[x * sigmoid(1.702*x)] = sigmoid(1.702*x) + x * 1.702 * sigmoid(1.702*x) * (1 - sigmoid(1.702*x))
-        const float sig  = 1.0f / (1.0f + sd::math::sd_exp<float, float>(-1.702f * x));
-        diBuf[i] = static_cast<T>(dout * (sig + x * 1.702f * sig * (1.0f - sig)));
+        const AccT x    = static_cast<AccT>(xBuf[i]);
+        const AccT dout = static_cast<AccT>(doBuf[i]);
+        const AccT sig  = one / (one + sd::math::sd_exp<AccT, AccT>(-(scale * x)));
+        diBuf[i] = static_cast<T>(dout * (sig + x * scale * sig * (one - sig)));
       }
     };
     samediff::Threads::parallel_for(func, 0, len);
   } else {
+    const LongType xRank  = input->rankOf();
+    const LongType doRank = gradOut->rankOf();
+    const LongType diRank = gradIn->rankOf();
+    const LongType* xShape  = input->shapeOf();
+    const LongType* doShape = gradOut->shapeOf();
+    const LongType* diShape = gradIn->shapeOf();
+    const LongType* xStrides  = input->stridesOf();
+    const LongType* doStrides = gradOut->stridesOf();
+    const LongType* diStrides = gradIn->stridesOf();
     auto func = PRAGMA_THREADS_FOR {
       for (auto i = start; i < stop; i++) {
-        const float x    = static_cast<float>(xBuf[i * xStride]);
-        const float dout = static_cast<float>(doBuf[i * doStride]);
-        const float sig  = 1.0f / (1.0f + sd::math::sd_exp<float, float>(-1.702f * x));
-        diBuf[i * diStride] = static_cast<T>(dout * (sig + x * 1.702f * sig * (1.0f - sig)));
+        LongType coords[SD_MAX_RANK];
+        LongType xOffset = 0;
+        LongType doOffset = 0;
+        LongType diOffset = 0;
+        INDEX2COORDS(i, xRank, xShape, coords);
+        COORDS2INDEX(xRank, xStrides, coords, xOffset);
+        INDEX2COORDS(i, doRank, doShape, coords);
+        COORDS2INDEX(doRank, doStrides, coords, doOffset);
+        INDEX2COORDS(i, diRank, diShape, coords);
+        COORDS2INDEX(diRank, diStrides, coords, diOffset);
+        const AccT x    = static_cast<AccT>(xBuf[xOffset]);
+        const AccT dout = static_cast<AccT>(doBuf[doOffset]);
+        const AccT sig  = one / (one + sd::math::sd_exp<AccT, AccT>(-(scale * x)));
+        diBuf[diOffset] = static_cast<T>(dout * (sig + x * scale * sig * (one - sig)));
       }
     };
     samediff::Threads::parallel_for(func, 0, len);
@@ -127,103 +166,6 @@ void fusedGELUBackward(NDArray* input, NDArray* gradOut, NDArray* gradIn, Launch
   NDArray::preparePrimaryUse({gradIn}, {input, gradOut});
   BUILD_SINGLE_SELECTOR(input->dataType(), fusedGELUBackward_, (input, gradOut, gradIn), SD_FLOAT_TYPES);
   NDArray::registerPrimaryUse({gradIn}, {input, gradOut});
-}
-
-//////////////////////////////////////////////////////////////////////////////
-// Fused Layer Norm with Welford's algorithm
-//////////////////////////////////////////////////////////////////////////////
-
-template <typename T>
-static void fusedLayerNorm_(NDArray* input, NDArray* gain, NDArray* bias, NDArray* output,
-                            float epsilon) {
-  const LongType numRows = input->lengthOf() / input->sizeAt(-1);
-  const LongType rowLen  = input->sizeAt(-1);
-
-  const T* xBuf  = input->bufferAsT<T>();
-  T*       zBuf  = output->bufferAsT<T>();
-  const T* gBuf  = gain->bufferAsT<T>();
-  const T* bBuf  = (bias != nullptr) ? bias->bufferAsT<T>() : nullptr;
-
-  // Strides along the innermost (feature) dimension.
-  // For a contiguous [B..., rowLen] tensor the last stride is 1.
-  // For a non-contiguous view we must respect the actual stride.
-  const LongType xRankM1  = input->rankOf()  - 1;
-  const LongType zRankM1  = output->rankOf() - 1;
-  const LongType gRankM1  = gain->rankOf()   - 1;
-  const LongType xS1 = input->strideAt(xRankM1);
-  const LongType zS1 = output->strideAt(zRankM1);
-  const LongType gS1 = gain->strideAt(gRankM1);
-  const LongType bS1 = (bias != nullptr) ? bias->strideAt(bias->rankOf() - 1) : 1;
-
-  // Row stride: how many T elements to advance xBuf/zBuf per row.
-  // For a rank-1 input this equals rowLen*xS1 but we compute it directly from
-  // the second-to-last stride when available (handles arbitrary views).
-  const LongType xRowStride = (input->rankOf()  >= 2) ? input->strideAt(xRankM1 - 1)
-                                                        : rowLen * xS1;
-  const LongType zRowStride = (output->rankOf() >= 2) ? output->strideAt(zRankM1 - 1)
-                                                        : rowLen * zS1;
-
-  auto func = PRAGMA_THREADS_FOR {
-    for (auto row = start; row < stop; row++) {
-      const T* xRow = xBuf + row * xRowStride;
-      T*       zRow = zBuf + row * zRowStride;
-
-      // Welford's online algorithm for mean and variance (accumulate in float)
-      float mean  = 0.0f;
-      float M2    = 0.0f;
-      float count = 0.0f;
-      for (LongType i = 0; i < rowLen; i++) {
-        const float val = static_cast<float>(xRow[i * xS1]);
-        count += 1.0f;
-        const float delta  = val - mean;
-        mean  += delta / count;
-        const float delta2 = val - mean;
-        M2    += delta * delta2;
-      }
-      const float variance = M2 / count;
-      const float invStd   = 1.0f / sd::math::sd_sqrt<float, float>(variance + epsilon);
-
-      // Normalize, scale and shift
-      PRAGMA_OMP_SIMD
-      for (LongType i = 0; i < rowLen; i++) {
-        const float val        = static_cast<float>(xRow[i * xS1]);
-        const float normalized = (val - mean) * invStd;
-        const float g          = static_cast<float>(gBuf[i * gS1]);
-        float result = normalized * g;
-        if (bBuf != nullptr) result += static_cast<float>(bBuf[i * bS1]);
-        zRow[i * zS1] = static_cast<T>(result);
-      }
-    }
-  };
-
-  samediff::Threads::parallel_tad(func, 0, numRows);
-}
-
-void fusedLayerNorm(NDArray* input, NDArray* gain, NDArray* bias, NDArray* output,
-                    float epsilon, LaunchContext* context) {
-  NDArray::preparePrimaryUse({output}, {input, gain, bias});
-
-  // Cast gain/bias to input dtype if needed (CPU: cast rather than dual template)
-  NDArray* gainToUse  = gain;
-  NDArray* biasToUse  = bias;
-  NDArray* gainCast   = nullptr;
-  NDArray* biasCast   = nullptr;
-  if (gain != nullptr && gain->dataType() != input->dataType()) {
-    gainCast  = gain->cast(input->dataType());
-    gainToUse = gainCast;
-  }
-  if (bias != nullptr && bias->dataType() != input->dataType()) {
-    biasCast  = bias->cast(input->dataType());
-    biasToUse = biasCast;
-  }
-
-  BUILD_SINGLE_SELECTOR(input->dataType(), fusedLayerNorm_,
-                         (input, gainToUse, biasToUse, output, epsilon), SD_FLOAT_TYPES);
-
-  if (gainCast  != nullptr) delete gainCast;
-  if (biasCast  != nullptr) delete biasCast;
-
-  NDArray::registerPrimaryUse({output}, {input, gain, bias});
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -666,349 +608,72 @@ void fusedRoPECached(NDArray* input, NDArray* cosValues, NDArray* sinValues,
 
 //////////////////////////////////////////////////////////////////////////////
 // Fused Bias + Dropout + Residual
+// out = dropout(input + bias) + residual, with the bias vector broadcast along the
+// last axis. The mask follows the dropout family contract in helpers/dropout.h
+// (fixed root seed, logical C-order noise index, float draw), so it equals
+// dropout(keepProb = 1 - dropoutProb, seed) on every backend and does not depend
+// on the thread count. Kept values are scaled by 1 / keepProb.
 //////////////////////////////////////////////////////////////////////////////
 
+// offset == logical C-order linear index for every element of this array.
+static bool cLinearLayout(NDArray* array) {
+  LongType* shapeInfo = array->shapeInfo();
+  if (!shape::strideDescendingCAscendingF(shapeInfo)) return false;
+  return shape::rank(shapeInfo) <= 1 || shape::order(shapeInfo) == 'c';
+}
+
 template <typename T>
-static void fusedBiasDropoutResidual_(NDArray* input, NDArray* bias, NDArray* residual,
-                                      NDArray* output, float dropoutProb, LongType seed,
-                                      bool training) {
-  const LongType totalElements = input->lengthOf();
-  const LongType biasLen       = (bias != nullptr) ? bias->lengthOf() : 1;
+static void fusedBiasDropoutResidual_(NDArray* input, NDArray* bias, NDArray* residual, NDArray* output,
+                                      double keepProb, LongType seed, bool dropout) {
+  using AccT = typename FusedGeluAcc<T>::type;
+  const LongType length = input->lengthOf();
+  const LongType features = input->sizeAt(-1);
+  const LongType biasStride = bias->strideAt(0);
+  const T* x = input->bufferAsT<T>();
+  const T* b = bias->bufferAsT<T>();
+  const T* r = residual->bufferAsT<T>();
+  T* z = output->bufferAsT<T>();
 
-  const T* xBuf   = input->bufferAsT<T>();
-  T*       zBuf   = output->bufferAsT<T>();
-  const T* bBuf   = (bias     != nullptr) ? bias->bufferAsT<T>()     : nullptr;
-  const T* rBuf   = (residual != nullptr) ? residual->bufferAsT<T>() : nullptr;
-
-  // Check contiguity using stride-based check (not EWS which is unreliable for views)
-  const bool xContig = shape::strideDescendingCAscendingF(input->shapeInfo());
-  const bool zContig = shape::strideDescendingCAscendingF(output->shapeInfo());
-  const bool bContig = (bias != nullptr) ? shape::strideDescendingCAscendingF(bias->shapeInfo()) : true;
-  const bool rContig = (residual != nullptr) ? shape::strideDescendingCAscendingF(residual->shapeInfo()) : true;
-  const LongType xS = xContig ? 1 : input->strideAt(input->rankOf() - 1);
-  const LongType zS = zContig ? 1 : output->strideAt(output->rankOf() - 1);
-  const LongType bS = (bias != nullptr && !bContig) ? bias->strideAt(bias->rankOf() - 1) : 1;
-  const LongType rS = (residual != nullptr && !rContig) ? residual->strideAt(residual->rankOf() - 1) : 1;
+  const int rank = input->rankOf();
+  const LongType* shapeOf = input->shapeOf();
+  const LongType* xStrides = input->stridesOf();
+  const LongType* rStrides = residual->stridesOf();
+  const LongType* zStrides = output->stridesOf();
+  const bool dense = cLinearLayout(input) && cLinearLayout(residual) && cLinearLayout(output);
+  const AccT scale = static_cast<AccT>(dropout && keepProb > 0.0 ? 1.0 / keepProb : 1.0);
+  const graph::RandomGenerator baseRng(DROPOUT_ROOT_SEED, seed);
 
   auto func = PRAGMA_THREADS_FOR {
-    std::mt19937_64 localRng(static_cast<uint64_t>(seed) + static_cast<uint64_t>(start));
-    std::uniform_real_distribution<float> localDist(0.0f, 1.0f);
-
-    for (auto i = start; i < stop; i++) {
-      float val = static_cast<float>(xBuf[i * xS]);
-
-      if (bBuf != nullptr) {
-        val += static_cast<float>(bBuf[(i % biasLen) * bS]);
+    graph::RandomGenerator rng = baseRng;
+    LongType coords[SD_MAX_RANK];
+    for (auto linear = start; linear < stop; linear++) {
+      LongType xOffset = linear, rOffset = linear, zOffset = linear;
+      if (!dense) {
+        INDEX2COORDS(linear, rank, shapeOf, coords);
+        COORDS2INDEX(rank, xStrides, coords, xOffset);
+        COORDS2INDEX(rank, rStrides, coords, rOffset);
+        COORDS2INDEX(rank, zStrides, coords, zOffset);
       }
-
-      if (training && dropoutProb > 0.0f) {
-        const float r = localDist(localRng);
-        if (r < dropoutProb) {
-          val = 0.0f;
-        } else {
-          val /= (1.0f - dropoutProb);
-        }
-      }
-
-      if (rBuf != nullptr) {
-        val += static_cast<float>(rBuf[i * rS]);
-      }
-
-      zBuf[i * zS] = static_cast<T>(val);
+      // every operand is read before the store: the output may alias an input
+      AccT value = static_cast<AccT>(x[xOffset]) + static_cast<AccT>(b[(linear % features) * biasStride]);
+      if (dropout) value = dropoutKeep(rng, linear, keepProb) ? value * scale : static_cast<AccT>(0);
+      z[zOffset] = static_cast<T>(value + static_cast<AccT>(r[rOffset]));
     }
   };
 
-  samediff::Threads::parallel_for(func, 0, totalElements);
+  samediff::Threads::parallel_for(func, 0, length);
 }
 
 void fusedBiasDropoutResidual(NDArray* input, NDArray* bias, NDArray* residual,
                               NDArray* output, float dropoutProb, LongType seed,
                               bool training, LaunchContext* context) {
+  if (input->lengthOf() == 0) return;
+  const bool dropout = training && dropoutProb > 0.0f;
+  const double keepProb = 1.0 - static_cast<double>(dropoutProb);
   NDArray::preparePrimaryUse({output}, {input, bias, residual});
   BUILD_SINGLE_SELECTOR(input->dataType(), fusedBiasDropoutResidual_,
-                         (input, bias, residual, output, dropoutProb, seed, training),
-                         SD_FLOAT_TYPES);
+                        (input, bias, residual, output, keepProb, seed, dropout), SD_FLOAT_TYPES);
   NDArray::registerPrimaryUse({output}, {input, bias, residual});
-}
-
-//////////////////////////////////////////////////////////////////////////////
-// Fused RMS Norm + SwiGLU
-// Computes: silu(rms_norm(x) @ W_gate) * (rms_norm(x) @ W_up)
-//////////////////////////////////////////////////////////////////////////////
-
-template <typename T>
-static void fusedRmsNormSwiGLU_(NDArray* input, NDArray* gamma, NDArray* wGate, NDArray* wUp,
-                                 NDArray* output, float epsilon, LaunchContext* context) {
-  const LongType batchSize       = input->sizeAt(0);
-  const LongType seqLen          = input->sizeAt(1);
-  const LongType hiddenDim       = input->sizeAt(2);
-  const LongType intermediateDim = wGate->sizeAt(1);
-  const LongType numRows         = batchSize * seqLen;
-
-  // --------------------------------------------------------------------------
-  // Step 1: RMS norm + gamma scaling
-  // Input layout: [batchSize, seqLen, hiddenDim] — assumed contiguous C-order.
-  // normalized layout: same shape, contiguous.
-  // --------------------------------------------------------------------------
-  std::vector<LongType> normShape = {batchSize, seqLen, hiddenDim};
-  NDArray normalized('c', normShape, input->dataType(), context);
-
-  const T* xBuf  = input->bufferAsT<T>();
-  T*       nBuf  = normalized.bufferAsT<T>();
-  const T* gBuf  = gamma->bufferAsT<T>();
-
-  auto normFunc = PRAGMA_THREADS_FOR {
-    for (auto row = start; row < stop; row++) {
-      const T* xRow = xBuf + row * hiddenDim;
-      T*       nRow = nBuf + row * hiddenDim;
-
-      // Single pass: sum-of-squares in float to avoid FP16 overflow
-      float sumSq = 0.0f;
-      for (LongType i = 0; i < hiddenDim; i++) {
-        const float v = static_cast<float>(xRow[i]);
-        sumSq += v * v;
-      }
-      const float invRms = 1.0f / sd::math::sd_sqrt<float, float>(sumSq / static_cast<float>(hiddenDim) + epsilon);
-
-      // Normalize and apply gamma
-      PRAGMA_OMP_SIMD
-      for (LongType i = 0; i < hiddenDim; i++) {
-        nRow[i] = static_cast<T>(static_cast<float>(xRow[i]) * invRms * static_cast<float>(gBuf[i]));
-      }
-    }
-  };
-  samediff::Threads::parallel_tad(normFunc, 0, numRows);
-
-  // --------------------------------------------------------------------------
-  // Step 2: gate = normalized @ wGate   [numRows, hiddenDim] x [hiddenDim, intermediateDim]
-  // Step 3: up   = normalized @ wUp     (same shape)
-  // BLAS via MmulHelper — already optimal; no typed loop needed here.
-  // --------------------------------------------------------------------------
-  std::vector<LongType> gateShape = {batchSize, seqLen, intermediateDim};
-  NDArray gate('c', gateShape, input->dataType(), context);
-  MmulHelper::mmul(&normalized, wGate, &gate, 1.0, 0.0);
-
-  std::vector<LongType> upShape = {batchSize, seqLen, intermediateDim};
-  NDArray up('c', upShape, input->dataType(), context);
-  MmulHelper::mmul(&normalized, wUp, &up, 1.0, 0.0);
-
-  // --------------------------------------------------------------------------
-  // Step 4: output = silu(gate) * up
-  // Fused elementwise with typed buffers — no virtual dispatch.
-  // --------------------------------------------------------------------------
-  const LongType totalElements = numRows * intermediateDim;
-  const T* gBufG = gate.bufferAsT<T>();
-  const T* uBuf  = up.bufferAsT<T>();
-  T*       oBuf  = output->bufferAsT<T>();
-
-  auto siluFunc = PRAGMA_THREADS_FOR {
-    PRAGMA_OMP_SIMD
-    for (auto i = start; i < stop; i++) {
-      const float g      = static_cast<float>(gBufG[i]);
-      const float silu_g = g / (1.0f + sd::math::sd_exp<float, float>(-g));  // g * sigmoid(g)
-      oBuf[i] = static_cast<T>(silu_g * static_cast<float>(uBuf[i]));
-    }
-  };
-  samediff::Threads::parallel_for(siluFunc, 0, totalElements);
-}
-
-void fusedRmsNormSwiGLU(NDArray* input, NDArray* gamma, NDArray* wGate, NDArray* wUp,
-                        NDArray* output, float epsilon, LaunchContext* context) {
-  NDArray::preparePrimaryUse({output}, {input, gamma, wGate, wUp});
-
-  // Cast gamma/weights to input dtype when they differ (CPU: cast rather than dual template)
-  NDArray* gammaToUse = gamma;
-  NDArray* wGateToUse = wGate;
-  NDArray* wUpToUse   = wUp;
-  NDArray* gammaCast  = nullptr;
-  NDArray* wGateCast  = nullptr;
-  NDArray* wUpCast    = nullptr;
-
-  if (gamma != nullptr && gamma->dataType() != input->dataType()) {
-    gammaCast  = gamma->cast(input->dataType());
-    gammaToUse = gammaCast;
-  }
-  if (wGate != nullptr && wGate->dataType() != input->dataType()) {
-    wGateCast  = wGate->cast(input->dataType());
-    wGateToUse = wGateCast;
-  }
-  if (wUp != nullptr && wUp->dataType() != input->dataType()) {
-    wUpCast  = wUp->cast(input->dataType());
-    wUpToUse = wUpCast;
-  }
-
-  BUILD_SINGLE_SELECTOR(input->dataType(), fusedRmsNormSwiGLU_,
-                         (input, gammaToUse, wGateToUse, wUpToUse, output, epsilon, context),
-                         SD_FLOAT_TYPES);
-
-  if (gammaCast != nullptr) delete gammaCast;
-  if (wGateCast != nullptr) delete wGateCast;
-  if (wUpCast   != nullptr) delete wUpCast;
-
-  NDArray::registerPrimaryUse({output}, {input, gamma, wGate, wUp});
-}
-
-void fusedRmsNormSwiGLUBackward(NDArray* input, NDArray* gamma, NDArray* wGate, NDArray* wUp,
-                                 NDArray* gradOut, NDArray* gradInput, NDArray* gradGamma,
-                                 NDArray* gradWGate, NDArray* gradWUp, float epsilon,
-                                 LaunchContext* context) {
-  THROW_EXCEPTION("fusedRmsNormSwiGLUBackward: CPU backward not yet implemented — use separate ops for training");
-}
-
-//////////////////////////////////////////////////////////////////////////////
-// Fused Layer Norm Backward
-//////////////////////////////////////////////////////////////////////////////
-
-template <typename T>
-static void fusedLayerNormBackward_(NDArray* input, NDArray* gain, NDArray* gradOut,
-                                    NDArray* gradInput, NDArray* gradGain, NDArray* gradBias,
-                                    float epsilon) {
-  const LongType numRows = input->lengthOf() / input->sizeAt(-1);
-  const LongType rowLen  = input->sizeAt(-1);
-
-  // Zero out gradient accumulators
-  double zero = 0.0;
-  gradGain->assign(zero);
-  if (gradBias != nullptr) gradBias->assign(zero);
-
-  const T* xBuf  = input->bufferAsT<T>();
-  const T* gBuf  = gain->bufferAsT<T>();
-  const T* doBuf = gradOut->bufferAsT<T>();
-  T*       diBuf = gradInput->bufferAsT<T>();
-  T*       dgBuf = gradGain->bufferAsT<T>();
-  T*       dbBuf = (gradBias != nullptr) ? gradBias->bufferAsT<T>() : nullptr;
-
-  // All tensors are assumed contiguous C-order (last stride = 1).
-  // strideAt(-1) would require rank checking; simpler to rely on the last dim stride.
-  const LongType xS  = input->strideAt(input->rankOf()   - 1);
-  const LongType doS = gradOut->strideAt(gradOut->rankOf() - 1);
-  const LongType diS = gradInput->strideAt(gradInput->rankOf() - 1);
-  const LongType gS  = gain->strideAt(gain->rankOf()     - 1);
-  const LongType dgS = gradGain->strideAt(gradGain->rankOf() - 1);
-  const LongType dbS = (gradBias != nullptr) ? gradBias->strideAt(gradBias->rankOf() - 1) : 1;
-
-  // Row strides
-  const LongType xRowS  = (input->rankOf()    >= 2) ? input->strideAt(input->rankOf()    - 2) : rowLen * xS;
-  const LongType doRowS = (gradOut->rankOf()   >= 2) ? gradOut->strideAt(gradOut->rankOf()  - 2) : rowLen * doS;
-  const LongType diRowS = (gradInput->rankOf() >= 2) ? gradInput->strideAt(gradInput->rankOf() - 2) : rowLen * diS;
-
-  // NOTE: gradGain and gradBias accumulate across rows — they must be updated atomically
-  // or with per-thread buffers merged at the end. Since numRows can be large, we use a
-  // simple serial accumulation with a parallel row loop for the input gradient, then
-  // do a separate parallel reduction for gain/bias gradients. This matches what the
-  // reference PyTorch backward does (sum over batch+seq dims).
-
-  // Allocate per-row temp buffers for gain/bias gradient accumulation to avoid
-  // atomic contention. We store [numRows, rowLen] for gain and (optionally) bias.
-  // This is safe because rowLen is typically small (e.g. 4096).
-  std::vector<float> dgAcc(static_cast<size_t>(numRows * rowLen), 0.0f);
-  std::vector<float> dbAcc;
-  if (gradBias != nullptr) dbAcc.resize(static_cast<size_t>(numRows * rowLen), 0.0f);
-
-  auto func = PRAGMA_THREADS_FOR {
-    for (auto row = start; row < stop; row++) {
-      const T* xRow  = xBuf  + row * xRowS;
-      const T* doRow = doBuf + row * doRowS;
-      T*       diRow = diBuf + row * diRowS;
-
-      // Welford mean/variance recomputation (float for numerical stability)
-      float mean  = 0.0f;
-      float M2    = 0.0f;
-      float count = 0.0f;
-      for (LongType i = 0; i < rowLen; i++) {
-        const float val = static_cast<float>(xRow[i * xS]);
-        count += 1.0f;
-        const float delta  = val - mean;
-        mean  += delta / count;
-        M2    += delta * (val - mean);
-      }
-      const float variance = M2 / count;
-      const float invStd   = 1.0f / sd::math::sd_sqrt<float, float>(variance + epsilon);
-
-      // Accumulate dvar and dmean, and fill per-row gain/bias grad accumulators
-      float dvar  = 0.0f;
-      float dmean = 0.0f;
-      for (LongType i = 0; i < rowLen; i++) {
-        const float val        = static_cast<float>(xRow[i * xS]);
-        const float normalized = (val - mean) * invStd;
-        const float dout       = static_cast<float>(doRow[i * doS]);
-        const float g          = static_cast<float>(gBuf[i * gS]);
-
-        // Per-element gain gradient (accumulate over rows later)
-        dgAcc[static_cast<size_t>(row * rowLen + i)] = dout * normalized;
-        if (gradBias != nullptr) {
-          dbAcc[static_cast<size_t>(row * rowLen + i)] = dout;
-        }
-
-        const float dnorm = dout * g;
-        dvar  += dnorm * (val - mean) * (-0.5f) * invStd * invStd * invStd;
-        dmean += dnorm * (-invStd);
-      }
-      // mean(x - mean) == 0, so the dvar contribution to dmean vanishes
-      // dmean += dvar * (-2.0f / count) * 0.0f;  // omitted — always zero
-
-      // Compute input gradient
-      PRAGMA_OMP_SIMD
-      for (LongType i = 0; i < rowLen; i++) {
-        const float val   = static_cast<float>(xRow[i * xS]);
-        const float dout  = static_cast<float>(doRow[i * doS]);
-        const float g     = static_cast<float>(gBuf[i * gS]);
-        const float dnorm = dout * g;
-        const float dx    = dnorm * invStd
-                           + dvar * 2.0f * (val - mean) / count
-                           + dmean / count;
-        diRow[i * diS] = static_cast<T>(dx);
-      }
-    }
-  };
-  samediff::Threads::parallel_tad(func, 0, numRows);
-
-  // Reduce gain/bias gradients across rows: dgBuf[i] = sum_row dgAcc[row*rowLen + i]
-  auto gainReduceFunc = PRAGMA_THREADS_FOR {
-    for (auto i = start; i < stop; i++) {
-      float acc = 0.0f;
-      for (LongType row = 0; row < numRows; row++) {
-        acc += dgAcc[static_cast<size_t>(row * rowLen + i)];
-      }
-      dgBuf[i * dgS] = static_cast<T>(acc);
-    }
-  };
-  samediff::Threads::parallel_for(gainReduceFunc, 0, rowLen);
-
-  if (gradBias != nullptr) {
-    auto biasReduceFunc = PRAGMA_THREADS_FOR {
-      for (auto i = start; i < stop; i++) {
-        float acc = 0.0f;
-        for (LongType row = 0; row < numRows; row++) {
-          acc += dbAcc[static_cast<size_t>(row * rowLen + i)];
-        }
-        dbBuf[i * dbS] = static_cast<T>(acc);
-      }
-    };
-    samediff::Threads::parallel_for(biasReduceFunc, 0, rowLen);
-  }
-}
-
-void fusedLayerNormBackward(NDArray* input, NDArray* gain, NDArray* gradOut,
-                             NDArray* gradInput, NDArray* gradGain, NDArray* gradBias,
-                             float epsilon, LaunchContext* context) {
-  NDArray::preparePrimaryUse({gradInput, gradGain, gradBias}, {input, gain, gradOut});
-
-  // Cast gain to input dtype if needed
-  NDArray* gainToUse = gain;
-  NDArray* gainCast  = nullptr;
-  if (gain != nullptr && gain->dataType() != input->dataType()) {
-    gainCast  = gain->cast(input->dataType());
-    gainToUse = gainCast;
-  }
-
-  BUILD_SINGLE_SELECTOR(input->dataType(), fusedLayerNormBackward_,
-                         (input, gainToUse, gradOut, gradInput, gradGain, gradBias, epsilon),
-                         SD_FLOAT_TYPES);
-
-  if (gainCast != nullptr) delete gainCast;
-
-  NDArray::registerPrimaryUse({gradInput, gradGain, gradBias}, {input, gain, gradOut});
 }
 
 //////////////////////////////////////////////////////////////////////////////

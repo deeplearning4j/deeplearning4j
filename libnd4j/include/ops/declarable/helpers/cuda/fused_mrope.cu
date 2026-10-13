@@ -26,6 +26,7 @@
 #include <helpers/DebugHelper.h>
 #include <array/NDArray.h>
 #include <execution/cuda/LaunchDims.h>
+#include <math/templatemath.h>
 #include <ops/declarable/helpers/fused_llm_ops.h>
 #include <system/op_boilerplate.h>
 #include <system/type_boilerplate.h>
@@ -57,17 +58,18 @@ SD_KERNEL static void fusedMRoPEKernel(
 
   // Each thread covers one (b*s, h, d) triple where d is in [0, halfDim).
   const int halfDim = headDim / 2;
-  const int bsLen   = batch * seq;
-  const int tid     = blockIdx.x * blockDim.x + threadIdx.x;
-  const int total   = bsLen * heads * halfDim;
+  const LongType bsLen = static_cast<LongType>(batch) * seq;
+  const LongType tid   = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const LongType total = bsLen * heads * halfDim;
 
   if (tid >= total) return;
 
-  // Decompose linear index (column-major over d, h, b*s)
-  int rem = tid;
-  const int d   = rem % halfDim;  rem /= halfDim;
-  const int h   = rem % heads;    rem /= heads;
-  const int bs  = rem;             // flattened batch*seq index
+  // Decompose linear index (column-major over d, h, b*s); 64-bit so large
+  // batch*seq*heads*headDim products cannot overflow.
+  LongType rem = tid;
+  const int d       = static_cast<int>(rem % halfDim);  rem /= halfDim;
+  const LongType h  = rem % heads;                      rem /= heads;
+  const LongType bs = rem;             // flattened batch*seq index
 
   // Map d to its section and select the corresponding position
   const int halfT = sectionT / 2;
@@ -93,15 +95,20 @@ SD_KERNEL static void fusedMRoPEKernel(
   }
 
   // Compute rotation for this (position, section-local-d) pair
-  const float freq   = 1.0f / __powf(freqBase, (2.0f * sectionLocalD) / static_cast<float>(sectionSize));
+  // Same sd_pow/sd_cos/sd_sin as the eager CPU helper (fused_mrope.cpp). The
+  // angle pos * freq is unbounded (it grows with the position), and the
+  // __powf/__sincosf intrinsics lose accuracy as |x| grows, so they are not
+  // used here.
+  const float freq   = 1.0f / sd::math::sd_pow<float, float, float>(
+                                  freqBase, (2.0f * sectionLocalD) / static_cast<float>(sectionSize));
   const float angle  = pos * freq;
-  float cosVal, sinVal;
-  __sincosf(angle, &sinVal, &cosVal);
+  const float cosVal = sd::math::sd_cos<float, float>(angle);
+  const float sinVal = sd::math::sd_sin<float, float>(angle);
 
   // Index into the flat [batch, seq, heads, headDim] buffer
-  const int base = (bs * heads + h) * headDim;
-  const int idx1 = base + d;
-  const int idx2 = base + d + halfDim;
+  const LongType base = (bs * heads + h) * headDim;
+  const LongType idx1 = base + d;
+  const LongType idx2 = base + d + halfDim;
 
   const float x0 = static_cast<float>(input[idx1]);
   const float x1 = static_cast<float>(input[idx2]);
@@ -129,17 +136,17 @@ SD_KERNEL static void fusedMRoPEInterleavedKernel(
     const P* __restrict__ posW,
     int batch, int seq, int heads, int headDim) {
 
-  const int halfDim   = headDim / 2;
-  const int bsLen     = batch * seq;
-  const int tid       = blockIdx.x * blockDim.x + threadIdx.x;
-  const int total     = bsLen * heads * halfDim;
+  const int halfDim     = headDim / 2;
+  const LongType bsLen  = static_cast<LongType>(batch) * seq;
+  const LongType tid    = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const LongType total  = bsLen * heads * halfDim;
 
   if (tid >= total) return;
 
-  int rem = tid;
-  const int d  = rem % halfDim;  rem /= halfDim;
-  const int h  = rem % heads;    rem /= heads;
-  const int bs = rem;
+  LongType rem = tid;
+  const int d       = static_cast<int>(rem % halfDim);  rem /= halfDim;
+  const LongType h  = rem % heads;                      rem /= heads;
+  const LongType bs = rem;
 
   float pos;
   switch (d % 3) {
@@ -152,14 +159,16 @@ SD_KERNEL static void fusedMRoPEInterleavedKernel(
   const int sectionSize = (headDim + 2) / 3;
   const int localD      = d / 3;
 
-  const float freq  = 1.0f / __powf(10000.0f, (2.0f * localD) / static_cast<float>(sectionSize));
-  const float angle = pos * freq;
-  float cosVal, sinVal;
-  __sincosf(angle, &sinVal, &cosVal);
+  // sd_pow/sd_cos/sd_sin match the eager CPU helper; see fusedMRoPEKernel.
+  const float freq   = 1.0f / sd::math::sd_pow<float, float, float>(
+                                  10000.0f, (2.0f * localD) / static_cast<float>(sectionSize));
+  const float angle  = pos * freq;
+  const float cosVal = sd::math::sd_cos<float, float>(angle);
+  const float sinVal = sd::math::sd_sin<float, float>(angle);
 
-  const int base = (bs * heads + h) * headDim;
-  const int idx1 = base + d;
-  const int idx2 = base + d + halfDim;
+  const LongType base = (bs * heads + h) * headDim;
+  const LongType idx1 = base + d;
+  const LongType idx2 = base + d + halfDim;
 
   const float x0 = static_cast<float>(input[idx1]);
   const float x1 = static_cast<float>(input[idx2]);
@@ -189,10 +198,18 @@ static void fusedMRoPE_(
 
   auto* stream = context->getCudaStream();
 
-  const int totalElements = batch * seq * heads * halfDim;
+  const LongType totalElements = static_cast<LongType>(batch) * seq * heads * halfDim;
+  if (totalElements <= 0) return;  // empty input: a zero-block launch is invalid
   const dim3 dims         = getLaunchDims("fused_mrope");
-  const int blockSize     = static_cast<int>(dims.y);
-  const int gridSize      = (totalElements + blockSize - 1) / blockSize;
+  const unsigned int blockSize = dims.y;
+  if (blockSize == 0) {
+    THROW_EXCEPTION("fusedMRoPE: launch dims for fused_mrope have a zero block size");
+  }
+  const LongType blocks = (totalElements + blockSize - 1) / static_cast<LongType>(blockSize);
+  if (blocks > 0x7FFFFFFFLL) {
+    THROW_EXCEPTION("fusedMRoPE: element count exceeds the maximum CUDA grid size");
+  }
+  const unsigned int gridSize = static_cast<unsigned int>(blocks);
 
   if (interleaved) {
     fusedMRoPEInterleavedKernel<T, P><<<gridSize, blockSize, 0, *stream>>>(

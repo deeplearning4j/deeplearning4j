@@ -46,6 +46,7 @@ class SD_LIB_EXPORT CoreConfig {
   std::atomic<bool> _precBoost{false};
   std::atomic<bool> _useONEDNN{true};
   std::atomic<bool> _useMPS{true};
+  std::atomic<bool> _useAccelerate{true};
   std::atomic<bool> _allowHelpers{true};
   std::atomic<bool> _funcTracePrintDeallocate{false};
   std::atomic<bool> _funcTracePrintAllocate{false};
@@ -92,6 +93,8 @@ class SD_LIB_EXPORT CoreConfig {
   void setUseONEDNN(bool v) { _useONEDNN.store(v); }
   bool isUseMPS() { return _useMPS.load(); }
   void setUseMPS(bool v) { _useMPS.store(v); }
+  bool isUseAccelerate() { return _useAccelerate.load(); }
+  void setUseAccelerate(bool v) { _useAccelerate.store(v); }
 
   // --- Threading ---
   int maxThreads() { return _maxThreads.load(); }

@@ -19,7 +19,7 @@
 //
 // @author Adam Gibson
 //
-// cuDNN-based reduce operations: reduce_sum, reduce_mean, reduce_max, reduce_min
+// cuDNN-based reduce operations: reduce_sum, reduce_mean, reduce_prod, reduce_norm1, reduce_norm2
 //
 
 #include <helpers/ShapeUtils.h>
@@ -58,59 +58,61 @@ static void reduceTensorCUDNN(const LaunchContext* context, NDArray* input, NDAr
 
   PointersManager manager(context, __func__);
 
-  // Create input tensor descriptor
+  // cudnnReduceTensor requires the A and C descriptors to have the SAME nbDims, with every reduced
+  // dimension of C equal to 1 — a collapsed (keepDims=false) output descriptor of lower rank is
+  // rejected.  So both descriptors are built at the input's rank: the output's kept dimensions map
+  // in order onto the input's kept dimensions (one-to-one when the output keeps the rank, onto the
+  // collapsed output dims otherwise), carrying the output's real strides; reduced (unit) dims take
+  // the stride the next-outer dim would have.  Ranks below kMinDims are padded with leading unit
+  // dims (the documented cuDNN practice for low-rank data).  Fixed arrays: the CHECKs cap rank at 8.
+  constexpr int kMaxDims = 8;
+  constexpr int kMinDims = 4;
+  if (rank < 1 || rank > kMaxDims) THROW_EXCEPTION("reduceTensorCUDNN: input rank must be in [1, 8]");
+  bool reduced[kMaxDims] = {};
+  for (const auto& d : dimensions) {
+    const LongType axis = d < 0 ? d + rank : d;
+    if (axis < 0 || axis >= rank) THROW_EXCEPTION("reduceTensorCUDNN: reduction axis out of range");
+    reduced[axis] = true;
+  }
+  int keptCount = 0;
+  for (int i = 0; i < rank; i++) keptCount += reduced[i] ? 0 : 1;
+  const int outRank = output->rankOf();
+  const bool oneToOne = outRank == rank;
+  if ((keepDims && !oneToOne) || (keptCount > 0 && !oneToOne && outRank != keptCount))
+    THROW_EXCEPTION("reduceTensorCUDNN: output rank matches neither the kept nor the collapsed reduction shape");
+
+  const int nbDims = rank < kMinDims ? kMinDims : rank;
+  const int pad = nbDims - rank;
+  int xDims[kMaxDims], xStrides[kMaxDims], yDims[kMaxDims], yStrides[kMaxDims];
+  int outAxis = outRank - 1;  // collapsed mapping walks the output from its innermost dim
+  for (int i = nbDims - 1; i >= 0; --i) {
+    const int innerX = i == nbDims - 1 ? 1 : xDims[i + 1] * xStrides[i + 1];
+    const int innerY = i == nbDims - 1 ? 1 : yDims[i + 1] * yStrides[i + 1];
+    const int axis = i - pad;
+    if (axis < 0) {
+      xDims[i] = 1;
+      xStrides[i] = innerX;
+      yDims[i] = 1;
+      yStrides[i] = innerY;
+      continue;
+    }
+    xDims[i] = static_cast<int>(input->sizeAt(axis));
+    // A unit axis may carry any stride in a view (cudnnStridesRepresentable does not bound it); describe it packed.
+    xStrides[i] = xDims[i] == 1 ? innerX : static_cast<int>(input->strideAt(axis));
+    if (reduced[axis] || keptCount == 0) {
+      yDims[i] = 1;
+      yStrides[i] = innerY;
+      continue;
+    }
+    yDims[i] = xDims[i];
+    const LongType outStride = output->strideAt(oneToOne ? axis : outAxis--);
+    yStrides[i] = yDims[i] == 1 ? innerY : static_cast<int>(outStride);
+  }
+
   CudnnTensor xDesc;
-  std::vector<int> xDims(rank);
-  std::vector<int> xStrides(rank);
-  for (int i = 0; i < rank; i++) {
-    xDims[i] = static_cast<int>(input->sizeAt(i));
-    xStrides[i] = static_cast<int>(input->strideAt(i));
-  }
-  xDesc.set(dataType, rank, xDims.data(), xStrides.data());
-
-  // Create output tensor descriptor
-  // For reduce, output dimensions are 1 for reduced dims (if keepDims) or collapsed
+  xDesc.set(dataType, nbDims, xDims, xStrides);
   CudnnTensor yDesc;
-  std::vector<int> yDims(rank);
-  std::vector<int> yStrides(rank);
-
-  if (keepDims) {
-    for (int i = 0; i < rank; i++) {
-      bool isReduceDim = false;
-      for (const auto& d : dimensions) {
-        LongType dim = d < 0 ? d + rank : d;
-        if (dim == i) {
-          isReduceDim = true;
-          break;
-        }
-      }
-      yDims[i] = isReduceDim ? 1 : static_cast<int>(input->sizeAt(i));
-    }
-    // Calculate strides for keepDims case
-    int stride = 1;
-    for (int i = rank - 1; i >= 0; i--) {
-      yStrides[i] = stride;
-      stride *= yDims[i];
-    }
-    yDesc.set(dataType, rank, yDims.data(), yStrides.data());
-  } else {
-    // When not keeping dims, we need to handle output shape differently
-    int outRank = output->rankOf();
-    if (outRank == 0) {
-      // Scalar output - use rank 1 with size 1
-      int scalarDim = 1;
-      int scalarStride = 1;
-      yDesc.set(dataType, 1, &scalarDim, &scalarStride);
-    } else {
-      std::vector<int> outDims(outRank);
-      std::vector<int> outStrides(outRank);
-      for (int i = 0; i < outRank; i++) {
-        outDims[i] = static_cast<int>(output->sizeAt(i));
-        outStrides[i] = static_cast<int>(output->strideAt(i));
-      }
-      yDesc.set(dataType, outRank, outDims.data(), outStrides.data());
-    }
-  }
+  yDesc.set(dataType, nbDims, yDims, yStrides);
 
   // Create reduce descriptor
   ReduceTensorDesc reduceDesc;
@@ -141,28 +143,24 @@ static void reduceTensorCUDNN(const LaunchContext* context, NDArray* input, NDAr
                         alpha, xDesc, input->specialBuffer(),
                         beta, yDesc, output->specialBuffer()));
 
-  if (!tl_graphExecutionActive && !tl_dspReplayActive) {
-    auto cudaErr = cudaStreamSynchronize(stream);
-    if (cudaErr != 0) { std::string msg = "reduceTensorCUDNN: cudaStreamSynchronize failed!; Error code: [" + std::to_string(cudaErr) + "]"; THROW_EXCEPTION(msg.c_str()); }
-  }
 
   NDArray::registerSpecialUse({output}, {input});
 }
 
 //////////////////////////////////////////////////////////////////////////
-// Helper to check if cuDNN reduce is applicable
-static bool canUseCudnnReduce(NDArray* input, NDArray* output, const std::vector<LongType>& dimensions) {
-  // cuDNN reduce works best for contiguous tensors
-  if (input->ordering() != 'c') return false;
+// Layout admission shared by every reduce CHECK. reduceTensorCUDNN describes A and C from the arrays' real strides
+// (no repack), so any layout whose extents and strides fit int is usable; both descriptors carry the input's dtype,
+// so the output must share it. Empty arrays stay native.
+static bool reduceCudnnLayoutUsable(NDArray* input, NDArray* output) {
+  return output != nullptr && !input->isEmpty() && !output->isEmpty() && output->dataType() == input->dataType() &&
+         cudnnStridesRepresentable(input) && cudnnStridesRepresentable(output);
+}
 
-  // Check supported data types
-  DataType dt = input->dataType();
-  if (dt != FLOAT32 && dt != DOUBLE && dt != HALF) return false;
-
-  // cuDNN has limitations on tensor dimensions (max 8)
-  if (input->rankOf() > 8 || input->rankOf() < 1) return false;
-
-  return true;
+// Native reduce_{sum,mean,prod} follow TF semantics: an EMPTY axes input means "no
+// reduction" (the input is copied), whereas these helpers reduce every dimension when no axis is
+// given.  That one case is not admitted, so it keeps the native result.
+static bool hasEmptyAxesInput(graph::Context& block) {
+  return block.width() > 1 && INPUT_VARIABLE(1)->lengthOf() == 0;
 }
 
 // Op macros below open SD_NS themselves (platform_boilerplate.h) — the
@@ -213,10 +211,12 @@ PLATFORM_CHECK(reduce_sum, ENGINE_CUDA) {
   }
 
   Requirements req("CUDNN REDUCE_SUM OP");
-  req.expectIn(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0), {HALF, FLOAT32, DOUBLE}) &&
+  req.expectTrue(makeInfoVariable(!hasEmptyAxesInput(block), "AXES_INPUT_NON_EMPTY"), "empty axes input keeps the native copy") &&
+      req.expectIn(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0), {HALF, FLOAT32, DOUBLE}) &&
       req.expectLessEq(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT0), 8) &&
       req.expectGreaterEq(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT0), 1) &&
-      req.expectEq(makeInfoVariable(input->ordering(), ORDERING_MSG_INPUT0), 'c');
+      req.expectTrue(makeInfoVariable(reduceCudnnLayoutUsable(input, output), "REDUCE_LAYOUT"),
+                     "same dtype in and out, extents and strides within int");
 
   req.logTheSuccess();
   return req;
@@ -257,102 +257,22 @@ PLATFORM_CHECK(reduce_mean, ENGINE_CUDA) {
   auto output = OUTPUT_VARIABLE(0);
 
   Requirements req("CUDNN REDUCE_MEAN OP");
-  req.expectIn(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0), {HALF, FLOAT32, DOUBLE}) &&
+  req.expectTrue(makeInfoVariable(!hasEmptyAxesInput(block), "AXES_INPUT_NON_EMPTY"), "empty axes input keeps the native copy") &&
+      req.expectIn(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0), {HALF, FLOAT32, DOUBLE}) &&
       req.expectLessEq(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT0), 8) &&
       req.expectGreaterEq(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT0), 1) &&
-      req.expectEq(makeInfoVariable(input->ordering(), ORDERING_MSG_INPUT0), 'c');
+      req.expectTrue(makeInfoVariable(reduceCudnnLayoutUsable(input, output), "REDUCE_LAYOUT"),
+                     "same dtype in and out, extents and strides within int");
 
   req.logTheSuccess();
   return req;
 }
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_IMPL(reduce_max, ENGINE_CUDA) {
-  auto input = INPUT_VARIABLE(0);
-  auto output = OUTPUT_VARIABLE(0);
-
-  std::vector<LongType> dimensions;
-  if (block.width() > 1) {
-    auto axesVector = INPUT_VARIABLE(1);
-    helpers::adjustAxis(input->rankOf(), axesVector, dimensions);
-  } else if (block.getIArguments()->size()) {
-    dimensions = *block.getIArguments();
-  }
-
-  bool keepDims = false;
-  if (block.getBArguments()->size())
-    keepDims = B_ARG(0);
-  else if (block.getTArguments()->size())
-    keepDims = (bool)T_ARG(0);
-
-  if (dimensions.empty()) {
-    for (int i = 0; i < input->rankOf(); i++) {
-      dimensions.push_back(i);
-    }
-  }
-
-  reduceTensorCUDNN(block.launchContext(), input, output, dimensions, CUDNN_REDUCE_TENSOR_MAX, keepDims);
-
-  return Status::OK;
-}
-
-PLATFORM_CHECK(reduce_max, ENGINE_CUDA) {
-  auto input = INPUT_VARIABLE(0);
-  auto output = OUTPUT_VARIABLE(0);
-
-  Requirements req("CUDNN REDUCE_MAX OP");
-  req.expectIn(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0), {HALF, FLOAT32, DOUBLE}) &&
-      req.expectLessEq(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT0), 8) &&
-      req.expectGreaterEq(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT0), 1) &&
-      req.expectEq(makeInfoVariable(input->ordering(), ORDERING_MSG_INPUT0), 'c');
-
-  req.logTheSuccess();
-  return req;
-}
-
-//////////////////////////////////////////////////////////////////////////
-PLATFORM_IMPL(reduce_min, ENGINE_CUDA) {
-  auto input = INPUT_VARIABLE(0);
-  auto output = OUTPUT_VARIABLE(0);
-
-  std::vector<LongType> dimensions;
-  if (block.width() > 1) {
-    auto axesVector = INPUT_VARIABLE(1);
-    helpers::adjustAxis(input->rankOf(), axesVector, dimensions);
-  } else if (block.getIArguments()->size()) {
-    dimensions = *block.getIArguments();
-  }
-
-  bool keepDims = false;
-  if (block.getBArguments()->size())
-    keepDims = B_ARG(0);
-  else if (block.getTArguments()->size())
-    keepDims = (bool)T_ARG(0);
-
-  if (dimensions.empty()) {
-    for (int i = 0; i < input->rankOf(); i++) {
-      dimensions.push_back(i);
-    }
-  }
-
-  reduceTensorCUDNN(block.launchContext(), input, output, dimensions, CUDNN_REDUCE_TENSOR_MIN, keepDims);
-
-  return Status::OK;
-}
-
-PLATFORM_CHECK(reduce_min, ENGINE_CUDA) {
-  auto input = INPUT_VARIABLE(0);
-  auto output = OUTPUT_VARIABLE(0);
-
-  Requirements req("CUDNN REDUCE_MIN OP");
-  req.expectIn(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0), {HALF, FLOAT32, DOUBLE}) &&
-      req.expectLessEq(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT0), 8) &&
-      req.expectGreaterEq(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT0), 1) &&
-      req.expectEq(makeInfoVariable(input->ordering(), ORDERING_MSG_INPUT0), 'c');
-
-  req.logTheSuccess();
-  return req;
-}
+// No reduce_max / reduce_min helpers: native Max / Min skip NaN elements (sd_max / sd_min keep the running value
+// when the element is NaN), so [NaN, -2, 3] reduces to 3 and an all-NaN slice yields the identity (-inf / +inf).
+// CUDNN_PROPAGATE_NAN returns NaN for any slice holding a NaN, and CUDNN_NOT_PROPAGATE_NAN documents no result for
+// an all-NaN slice; a CHECK cannot see the data, so neither mode can be admitted.
 
 //////////////////////////////////////////////////////////////////////////
 PLATFORM_IMPL(reduce_prod, ENGINE_CUDA) {
@@ -389,10 +309,12 @@ PLATFORM_CHECK(reduce_prod, ENGINE_CUDA) {
   auto output = OUTPUT_VARIABLE(0);
 
   Requirements req("CUDNN REDUCE_PROD OP");
-  req.expectIn(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0), {HALF, FLOAT32, DOUBLE}) &&
+  req.expectTrue(makeInfoVariable(!hasEmptyAxesInput(block), "AXES_INPUT_NON_EMPTY"), "empty axes input keeps the native copy") &&
+      req.expectIn(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0), {HALF, FLOAT32, DOUBLE}) &&
       req.expectLessEq(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT0), 8) &&
       req.expectGreaterEq(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT0), 1) &&
-      req.expectEq(makeInfoVariable(input->ordering(), ORDERING_MSG_INPUT0), 'c');
+      req.expectTrue(makeInfoVariable(reduceCudnnLayoutUsable(input, output), "REDUCE_LAYOUT"),
+                     "same dtype in and out, extents and strides within int");
 
   req.logTheSuccess();
   return req;
@@ -436,7 +358,8 @@ PLATFORM_CHECK(reduce_norm2, ENGINE_CUDA) {
   req.expectIn(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0), {HALF, FLOAT32, DOUBLE}) &&
       req.expectLessEq(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT0), 8) &&
       req.expectGreaterEq(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT0), 1) &&
-      req.expectEq(makeInfoVariable(input->ordering(), ORDERING_MSG_INPUT0), 'c');
+      req.expectTrue(makeInfoVariable(reduceCudnnLayoutUsable(input, output), "REDUCE_LAYOUT"),
+                     "same dtype in and out, extents and strides within int");
 
   req.logTheSuccess();
   return req;
@@ -480,7 +403,8 @@ PLATFORM_CHECK(reduce_norm1, ENGINE_CUDA) {
   req.expectIn(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0), {HALF, FLOAT32, DOUBLE}) &&
       req.expectLessEq(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT0), 8) &&
       req.expectGreaterEq(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT0), 1) &&
-      req.expectEq(makeInfoVariable(input->ordering(), ORDERING_MSG_INPUT0), 'c');
+      req.expectTrue(makeInfoVariable(reduceCudnnLayoutUsable(input, output), "REDUCE_LAYOUT"),
+                     "same dtype in and out, extents and strides within int");
 
   req.logTheSuccess();
   return req;

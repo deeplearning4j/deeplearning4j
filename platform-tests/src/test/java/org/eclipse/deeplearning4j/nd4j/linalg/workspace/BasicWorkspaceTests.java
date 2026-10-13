@@ -689,7 +689,6 @@ public class BasicWorkspaceTests extends BaseNd4jTestWithBackends {
 
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
-    @Disabled("Assertion fails because of the workspace.getCurrent Size() being larger than required size. The proper behaviour should be defined and the appropriate fix should be applied.")
     public void testLoops1(Nd4jBackend backend) {
         Nd4jWorkspace workspace = (Nd4jWorkspace) Nd4j.getWorkspaceManager().createNewWorkspace(loopOverTimeConfig);
 
@@ -714,8 +713,18 @@ public class BasicWorkspaceTests extends BaseNd4jTestWithBackends {
 
 
         workspace.initializeWorkspace();
-        long reqMemory = WorkspaceUtils.getTotalRequiredMemoryForWorkspace(arrayCold);
-        //this line fails:
+        // OVER_TIME learning records the *entire* allocation made while the workspace was open
+        // during the learning cycle (see Nd4jWorkspace#close(): maxCycle tracks cycleAllocations,
+        // and #initializeWorkspace() sets currentSize = maxCycle). That cycle isn't just the
+        // caller's array: arrayCold.sumNumber() above materializes its own scalar reduction
+        // result through the same active workspace (NativeOpExecutioner#exec(ReduceOp) allocates
+        // the "z" output via the ordinary Nd4j.create/Nd4j.zeros path, which is workspace-aware -
+        // unlike shape-info buffers, which BaseShapeInfoProvider#createShapeInformation()
+        // deliberately scopes *out* of the workspace to avoid use-after-free). So the learned
+        // currentSize must equal the aligned size of arrayCold's data buffer PLUS the aligned
+        // size of that one-element scalar sum result, not just arrayCold's own buffer.
+        long reqMemory = WorkspaceUtils.getTotalRequiredMemoryForWorkspace(arrayCold)
+                + WorkspaceUtils.getAligned(arrayCold.dataType().width());
         assertEquals(reqMemory, workspace.getCurrentSize());
 
 
@@ -952,10 +961,10 @@ public class BasicWorkspaceTests extends BaseNd4jTestWithBackends {
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     @Execution(ExecutionMode.SAME_THREAD)
     public void testMmap1(Nd4jBackend backend) {
-        // we don't support MMAP on cuda yet
-        if (backend.getClass().getName().toLowerCase().contains("cublas") ||
-            backend.getClass().getName().toLowerCase().contains("cuda"))
-            return;
+        // Check the running backend, not the parameter: a CUDA test classpath also carries CpuBackend,
+        // so configs() can pass CpuBackend while Nd4j executes on CUDA.
+        Assumptions.assumeTrue(Nd4j.getEnvironment().isCPU(),
+                "MMAP workspaces are implemented only by the CPU backend; CUDA and Vulkan workspaces reject them");
 
         WorkspaceConfiguration mmap = WorkspaceConfiguration.builder()
                 .initialSize(1000000)
@@ -985,18 +994,20 @@ public class BasicWorkspaceTests extends BaseNd4jTestWithBackends {
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     @Execution(ExecutionMode.SAME_THREAD)
-    @Disabled("Still failing even with single thread execution")
     public void testMmap2(Nd4jBackend backend) throws Exception {
-        // we don't support MMAP on cuda yet
-        if (!backend.getEnvironment().isCPU())
-            return;
+        Assumptions.assumeTrue(Nd4j.getEnvironment().isCPU(),
+                "MMAP workspaces are implemented only by the CPU backend; CUDA and Vulkan workspaces reject them");
 
         File tmp = File.createTempFile("tmp", "fdsfdf");
         tmp.deleteOnExit();
         Nd4jWorkspace.fillFile(tmp, 100000);
 
+        // MMAP-backed workspaces can't have a learning policy (Nd4jWorkspace#init() throws
+        // IllegalArgumentException for MMAP + any policyLearning != NONE, same as testMmap1's
+        // config above); this was previously omitted here, so construction never got past init().
         WorkspaceConfiguration mmap = WorkspaceConfiguration.builder()
                 .policyLocation(LocationPolicy.MMAP)
+                .policyLearning(LearningPolicy.NONE)
                 .tempFilePath(tmp.getAbsolutePath())
                 .build();
 

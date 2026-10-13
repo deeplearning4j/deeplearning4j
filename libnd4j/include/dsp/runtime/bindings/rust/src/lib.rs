@@ -181,8 +181,9 @@ pub struct OutputTensor {
 ///
 /// Backend codes: `0` = AUTO, `1` = SLOT_BY_SLOT, `2` = CUDA_GRAPHS,
 /// `3` = NVRTC, `4` = PTX, `5` = TRITON, `6` = MLX, `7` = ARM_HYBRID,
-/// `8` = NNAPI, `9` = HIP_GRAPHS, `10` = LEVEL_ZERO, `11` = VULKAN,
-/// `12` = METAL, `13` = TPU, `14` = HEXAGON.
+/// `8` = NNAPI, `9` = HIP_GRAPHS (reserved; HIP was removed and it fails
+/// closed), `10` = LEVEL_ZERO, `11` = VULKAN, `12` = METAL, `13` = TPU,
+/// `14` = HEXAGON.
 ///
 /// GPU target codes: `0` = AUTO, `1` = CUDA, `2` = AMD,
 /// `3` = VULKAN, `4` = METAL.

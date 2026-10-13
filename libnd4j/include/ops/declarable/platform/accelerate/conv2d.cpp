@@ -36,7 +36,7 @@ namespace platforms {
 
 #ifdef HAVE_ACCELERATE
 
-PLATFORM_IMPL(conv2d, ENGINE_CPU) {
+PLATFORM_IMPL(conv2d, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);    // [bS, iH, iW, iC] or [bS, iC, iH, iW]
     auto weights = INPUT_VARIABLE(1);  // [kH, kW, iC, oC] or [oC, iC, kH, kW]
     auto bias = block.width() > 2 ? INPUT_VARIABLE(2) : nullptr;  // [oC]
@@ -158,7 +158,7 @@ PLATFORM_IMPL(conv2d, ENGINE_CPU) {
     return sd::Status::KERNEL_FAILURE;
 }
 
-PLATFORM_CHECK(conv2d, ENGINE_CPU) {
+PLATFORM_CHECK(conv2d, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto weights = INPUT_VARIABLE(1);
 
@@ -187,12 +187,12 @@ PLATFORM_CHECK(conv2d, ENGINE_CPU) {
 }
 
 // Backward pass placeholder - BNNS supports training but implementation is more complex
-PLATFORM_IMPL(conv2d_bp, ENGINE_CPU) {
+PLATFORM_IMPL(conv2d_bp, ENGINE_ACCELERATE) {
     // For now, fall back to generic implementation
     return sd::Status::KERNEL_FAILURE;
 }
 
-PLATFORM_CHECK(conv2d_bp, ENGINE_CPU) {
+PLATFORM_CHECK(conv2d_bp, ENGINE_ACCELERATE) {
     Requirements req("ACCELERATE CONV2D_BP OP");
     // Disable for now - training requires more complex BNNS setup
     req.expectFalse(true, "BNNS backward pass not yet implemented");

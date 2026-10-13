@@ -22,6 +22,7 @@ import org.nd4j.common.config.ND4JSystemProperties;
 import org.nd4j.linalg.factory.Environment;
 import org.nd4j.linalg.factory.config.MemoryConfig;
 import org.nd4j.linalg.jcublas.bindings.Nd4jCuda;
+import org.nd4j.nativeblas.NativeOpsHolder;
 
 /**
  * CUDA backend implementation of {@link Environment}
@@ -72,6 +73,22 @@ public class CudaEnvironment implements Environment {
         if (planCacheMaxPlans != null) {
             nativeDspConfig.setPlanCacheMaxPlans(Integer.parseInt(planCacheMaxPlans));
         }
+    }
+
+    /**
+     * HAVE_MLIR of the loaded CUDA library. The CUDA JavaCPP preset does not parse
+     * config.h, so Nd4jCuda carries no generated HAVE_MLIR constant; the library
+     * reports the flag through its own buildInfo(). CUDA's own binding is queried
+     * (not the process-primary NativeOps, which may belong to another device type).
+     */
+    private static final class MlirCapability {
+        private static final boolean ENABLED =
+                Environment.buildInfoDeclares(new Nd4jCuda().buildInfo(), "HAVE_MLIR");
+    }
+
+    @Override
+    public boolean isMlirEnabled() {
+        return MlirCapability.ENABLED;
     }
 
     @Override
@@ -182,7 +199,7 @@ public class CudaEnvironment implements Environment {
 
     @Override
     public int blasPatchVersion() {
-        return e.blasMajorVersion();
+        return e.blasPatchVersion();
     }
 
     @Override
@@ -323,6 +340,11 @@ public class CudaEnvironment implements Environment {
     @Override
     public long getDeviceCounter(int deviceId) {
         return e.getDeviceCounter(deviceId);
+    }
+
+    @Override
+    public long getGroupCounter(int group) {
+        return e.getGroupCounter(group);
     }
 
     @Override
@@ -679,7 +701,42 @@ public class CudaEnvironment implements Environment {
             default:
                 return -1; // Unsupported limit type
         }
-        return 0; // Success
+        // The native per-limit setters store the value only when cudaDeviceSetLimit
+        // succeeded, so a read-back mismatch means the driver rejected it.
+        return cudaGetLimit(limitType) == value ? 0 : -1;
+    }
+
+    @Override
+    public long cudaGetLimit(int limitType) {
+        switch (limitType) {
+            case CUDA_LIMIT_STACK_SIZE:
+                return cudaStackSize();
+            case CUDA_LIMIT_MALLOC_HEAP_SIZE:
+                return cudaMallocHeapSize();
+            case CUDA_LIMIT_PRINTF_FIFO_SIZE:
+                return cudaPrintfFifoSize();
+            case CUDA_LIMIT_DEV_RUNTIME_SYNC_DEPTH:
+                return cudaDevRuntimeSyncDepth();
+            case CUDA_LIMIT_DEV_RUNTIME_PENDING_LAUNCH_COUNT:
+                return cudaDevRuntimePendingLaunchCount();
+            case CUDA_LIMIT_MAX_L2_FETCH_GRANULARITY:
+                return cudaMaxL2FetchGranularity();
+            case CUDA_LIMIT_PERSISTING_L2_CACHE_SIZE:
+                return cudaPersistingL2CacheSize();
+            default:
+                throw new IllegalArgumentException("Unknown CUDA limit type: " + limitType);
+        }
+    }
+
+    @Override
+    public void cudaSetLimit(int limitType, long value) {
+        if (limitType < CUDA_LIMIT_STACK_SIZE || limitType > CUDA_LIMIT_PERSISTING_L2_CACHE_SIZE) {
+            throw new IllegalArgumentException("Unknown CUDA limit type: " + limitType);
+        }
+        if (setCudaDeviceLimit(limitType, value) != 0) {
+            throw new IllegalStateException("CUDA rejected limit type " + limitType + " = " + value
+                    + "; limit remains " + cudaGetLimit(limitType));
+        }
     }
 
     // Lifecycle tracking methods (delegated to native Environment)
@@ -973,6 +1030,52 @@ public class CudaEnvironment implements Environment {
     @Override
     public void clearTritonModuleResidencyWarnFireCount() {
         e.triton().clearModuleResidencyWarnFireCount();
+    }
+
+    @Override
+    public long moduleResidencyEvictionCount() {
+        return e.triton().moduleEvictionCount();
+    }
+
+    @Override
+    public long moduleResidencyEvictedBytes() {
+        return e.triton().moduleEvictedBytes();
+    }
+
+    @Override
+    public long moduleResidencyReloadCount() {
+        return e.triton().moduleReloadCount();
+    }
+
+    @Override
+    public long moduleResidencyPinnedOverBudgetCount() {
+        return e.triton().modulePinnedOverBudgetCount();
+    }
+
+    // Triton is the only source of compiled device modules on CUDA: without it the
+    // module-source counters are "not applicable" (-1), never a 0 that cannot move.
+    private static long tritonModuleSourceCount(long count) {
+        return NativeOpsHolder.getInstance().getDeviceNativeOps().isTritonAvailable() ? count : -1L;
+    }
+
+    @Override
+    public long moduleResidencyCompileCount() {
+        return tritonModuleSourceCount(e.triton().moduleCompileCount());
+    }
+
+    @Override
+    public long moduleResidencyDiskLoadCount() {
+        return tritonModuleSourceCount(e.triton().moduleDiskLoadCount());
+    }
+
+    @Override
+    public long moduleResidencySharedHitCount() {
+        return tritonModuleSourceCount(e.triton().moduleSharedHitCount());
+    }
+
+    @Override
+    public void clearModuleResidencyEvictionCounters() {
+        e.triton().clearModuleEvictionCounters();
     }
 
     @Override
@@ -1331,6 +1434,28 @@ public class CudaEnvironment implements Environment {
         e.setDspFp16Compute(enabled);
     }
 
+    /**
+     * The CUDA libnd4j artifact's cuBLAS handle policy (cublasHelper.cu) reads the TF32 flag:
+     * it selects CUBLAS_TF32_TENSOR_OP_MATH per device handle on compute capability 8.0+ and
+     * lets the TF32 opt-in override the deterministic (PEDANTIC) window. ZLUDA inherits this:
+     * it runs the same CUDA artifact (the TF32 path is not compiled out under HAVE_ZLUDA), and
+     * forwards cublasSetMathMode to its cuBLAS implementation.
+     */
+    @Override
+    public boolean isCublasTf32Supported() {
+        return true;
+    }
+
+    /**
+     * The CUDA libnd4j artifact's graph-capture path (NativeDynamicShapePlan_cublas.cu /
+     * NativeDynamicShapePlan_gpubackend.cu) reads the capture-workspace flag. ZLUDA inherits
+     * this: it runs the same CUDA artifact.
+     */
+    @Override
+    public boolean isCublasCaptureWorkspaceSupported() {
+        return true;
+    }
+
     @Override
     public boolean cublasTf32Enabled() {
         return e.cublasTf32Enabled();
@@ -1389,6 +1514,164 @@ public class CudaEnvironment implements Environment {
     @Override
     public void setDspFreezeRecompile(boolean enabled) {
         e.setDspFreezeRecompile(enabled);
+    }
+
+    @Override
+    public boolean mtpMultiRowCommit() {
+        return e.dsp().mtpMultiRowCommit();
+    }
+
+    @Override
+    public void setMtpMultiRowCommit(boolean enabled) {
+        e.dsp().setMtpMultiRowCommit(enabled);
+    }
+
+    @Override
+    public int dspGraphMetadataSafetyMb() {
+        return e.dspGraphMetadataSafetyMb();
+    }
+
+    @Override
+    public void setDspGraphMetadataSafetyMb(int mb) {
+        e.setDspGraphMetadataSafetyMb(mb);
+    }
+
+    @Override
+    public boolean dspGapCaptureBlockExternalWorkspace() {
+        return e.dspGapCaptureBlockExternalWorkspace();
+    }
+
+    @Override
+    public void setDspGapCaptureBlockExternalWorkspace(boolean block) {
+        e.setDspGapCaptureBlockExternalWorkspace(block);
+    }
+
+    // Symbolic shapes, capture pool, OOM retry and eviction knobs: native sd::config::DspConfig
+    // owns the value (its constructor applies the ND4J_DSP_* environment overrides).
+    @Override
+    public boolean dspSymbolicShapes() { return e.dspSymbolicShapes(); }
+    @Override
+    public void setDspSymbolicShapes(boolean enabled) { e.setDspSymbolicShapes(enabled); }
+    @Override
+    public boolean dspCapturePoolEnabled() { return e.dspCapturePoolEnabled(); }
+    @Override
+    public void setDspCapturePoolEnabled(boolean enabled) { e.setDspCapturePoolEnabled(enabled); }
+    @Override
+    public long dspCapturePoolMaxBytes() { return e.dspCapturePoolMaxBytes(); }
+    @Override
+    public void setDspCapturePoolMaxBytes(long bytes) { e.setDspCapturePoolMaxBytes(bytes); }
+    @Override
+    public int dspCaptureOomMaxRetries() { return e.dspCaptureOomMaxRetries(); }
+    @Override
+    public void setDspCaptureOomMaxRetries(int retries) { e.setDspCaptureOomMaxRetries(retries); }
+    @Override
+    public int dspCaptureOomRetryInterval() { return e.dspCaptureOomRetryInterval(); }
+    @Override
+    public void setDspCaptureOomRetryInterval(int interval) { e.setDspCaptureOomRetryInterval(interval); }
+    @Override
+    public int dspCublasWorkspaceMb() { return e.dspCublasWorkspaceMb(); }
+    @Override
+    public void setDspCublasWorkspaceMb(int mb) { e.setDspCublasWorkspaceMb(mb); }
+    @Override
+    public boolean dspProactiveEvictBeforeCapture() { return e.dspProactiveEvictBeforeCapture(); }
+    @Override
+    public void setDspProactiveEvictBeforeCapture(boolean enabled) { e.setDspProactiveEvictBeforeCapture(enabled); }
+    @Override
+    public boolean dspLruEviction() { return e.dspLruEviction(); }
+    @Override
+    public void setDspLruEviction(boolean enabled) { e.setDspLruEviction(enabled); }
+
+    // Capture workspaces, replay cache and trace slot have no flat Environment forwarder;
+    // they are reached through the DspConfig subsystem accessor.
+    @Override
+    public int dspCaptureHostWorkspaceMb() { return e.dsp().captureHostWorkspaceMb(); }
+    @Override
+    public void setDspCaptureHostWorkspaceMb(int mb) { e.dsp().setCaptureHostWorkspaceMb(mb); }
+    @Override
+    public int dspCaptureWorkspaceMb() { return e.dsp().captureWorkspaceMb(); }
+    @Override
+    public void setDspCaptureWorkspaceMb(int mb) { e.dsp().setCaptureWorkspaceMb(mb); }
+    @Override
+    public String dspReplayCacheDir() {
+        BytePointer p = e.dsp().replayCacheDir();
+        return p == null ? "" : p.getString();
+    }
+    @Override
+    public void setDspReplayCacheDir(String dir) { e.dsp().setReplayCacheDir(dir == null ? "" : dir); }
+    @Override
+    public boolean dspReplayCacheEnabled() { return e.dsp().replayCacheEnabled(); }
+    @Override
+    public void setDspReplayCacheEnabled(boolean enabled) { e.dsp().setReplayCacheEnabled(enabled); }
+    @Override
+    public int dspTraceSlot() { return e.dsp().traceSlot(); }
+    @Override
+    public void setDspTraceSlot(int slot) { e.dsp().setTraceSlot(slot); }
+
+    // NDArray print options (sd::config::PrintConfig)
+    @Override
+    public int printEdgeItems() { return e.printEdgeItems(); }
+    @Override
+    public void setPrintEdgeItems(int edgeItems) { e.setPrintEdgeItems(edgeItems); }
+    @Override
+    public int printThreshold() { return e.printThreshold(); }
+    @Override
+    public void setPrintThreshold(int threshold) { e.setPrintThreshold(threshold); }
+    @Override
+    public int printLineWidth() { return e.printLineWidth(); }
+    @Override
+    public void setPrintLineWidth(int lineWidth) { e.setPrintLineWidth(lineWidth); }
+    @Override
+    public int printPrecision() { return e.printPrecision(); }
+    @Override
+    public void setPrintPrecision(int precision) { e.setPrintPrecision(precision); }
+
+    @Override
+    public boolean tritonInvalidateOnPlanFree() { return e.tritonInvalidateOnPlanFree(); }
+    @Override
+    public void setTritonInvalidateOnPlanFree(boolean invalidate) { e.setTritonInvalidateOnPlanFree(invalidate); }
+
+    // ============== Native MemoryCounter (sd::memory::MemoryCounter) ==============
+
+    @Override
+    public int memoryCounterSoftLimitPercent() {
+        return Nd4jCuda.MemoryCounter.getInstance().getSoftLimitPercent();
+    }
+
+    @Override
+    public void setMemoryCounterSoftLimitPercent(int percent) {
+        Nd4jCuda.MemoryCounter.getInstance().setSoftLimitPercent(percent);
+    }
+
+    @Override
+    public void memoryCounterCountIn(int deviceId, long numBytes) {
+        Nd4jCuda.MemoryCounter.getInstance().countIn(deviceId, numBytes);
+    }
+
+    @Override
+    public void memoryCounterCountInGroup(int group, long numBytes) {
+        Nd4jCuda.MemoryCounter.getInstance().countInGroup(group, numBytes);
+    }
+
+    @Override
+    public void memoryCounterCountOutGroup(int group, long numBytes) {
+        Nd4jCuda.MemoryCounter.getInstance().countOutGroup(group, numBytes);
+    }
+
+    @Override
+    public boolean memoryCounterTransferDeviceAllocation(int fromDevice, long fromBytes,
+                                                         int toDevice, long toBytes, boolean commit) {
+        return Nd4jCuda.MemoryCounter.getInstance()
+                .transferDeviceAllocation(fromDevice, fromBytes, toDevice, toBytes, commit);
+    }
+
+    @Override
+    public boolean memoryCounterReserveHostGrowth(long ownedBytes, long growth, boolean commit) {
+        return Nd4jCuda.MemoryCounter.getInstance().reserveHostGrowth(ownedBytes, growth, commit);
+    }
+
+    @Override
+    public void memoryCounterReleaseHostGrowth(long bytes) {
+        Nd4jCuda.MemoryCounter.getInstance().releaseHostGrowth(bytes);
     }
 
     @Override

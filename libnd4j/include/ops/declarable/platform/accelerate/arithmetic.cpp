@@ -65,7 +65,7 @@ static bool checkElementWiseRequirements(Requirements& req, sd::graph::Context& 
 // ADD: z = x + y
 //////////////////////////////////////////////////////////////////////////
 
-PLATFORM_IMPL(add, ENGINE_CPU) {
+PLATFORM_IMPL(add, ENGINE_ACCELERATE) {
     auto x = INPUT_VARIABLE(0);
     auto y = INPUT_VARIABLE(1);
     auto z = OUTPUT_VARIABLE(0);
@@ -90,7 +90,7 @@ PLATFORM_IMPL(add, ENGINE_CPU) {
     return sd::Status::OK;
 }
 
-PLATFORM_CHECK(add, ENGINE_CPU) {
+PLATFORM_CHECK(add, ENGINE_ACCELERATE) {
     auto x = INPUT_VARIABLE(0);
     auto y = INPUT_VARIABLE(1);
     auto z = OUTPUT_VARIABLE(0);
@@ -105,7 +105,7 @@ PLATFORM_CHECK(add, ENGINE_CPU) {
 // SUBTRACT: z = x - y
 //////////////////////////////////////////////////////////////////////////
 
-PLATFORM_IMPL(subtract, ENGINE_CPU) {
+PLATFORM_IMPL(subtract, ENGINE_ACCELERATE) {
     auto x = INPUT_VARIABLE(0);
     auto y = INPUT_VARIABLE(1);
     auto z = OUTPUT_VARIABLE(0);
@@ -131,7 +131,7 @@ PLATFORM_IMPL(subtract, ENGINE_CPU) {
     return sd::Status::OK;
 }
 
-PLATFORM_CHECK(subtract, ENGINE_CPU) {
+PLATFORM_CHECK(subtract, ENGINE_ACCELERATE) {
     auto x = INPUT_VARIABLE(0);
     auto y = INPUT_VARIABLE(1);
     auto z = OUTPUT_VARIABLE(0);
@@ -146,7 +146,7 @@ PLATFORM_CHECK(subtract, ENGINE_CPU) {
 // MULTIPLY: z = x * y
 //////////////////////////////////////////////////////////////////////////
 
-PLATFORM_IMPL(multiply, ENGINE_CPU) {
+PLATFORM_IMPL(multiply, ENGINE_ACCELERATE) {
     auto x = INPUT_VARIABLE(0);
     auto y = INPUT_VARIABLE(1);
     auto z = OUTPUT_VARIABLE(0);
@@ -171,7 +171,7 @@ PLATFORM_IMPL(multiply, ENGINE_CPU) {
     return sd::Status::OK;
 }
 
-PLATFORM_CHECK(multiply, ENGINE_CPU) {
+PLATFORM_CHECK(multiply, ENGINE_ACCELERATE) {
     auto x = INPUT_VARIABLE(0);
     auto y = INPUT_VARIABLE(1);
     auto z = OUTPUT_VARIABLE(0);
@@ -186,7 +186,7 @@ PLATFORM_CHECK(multiply, ENGINE_CPU) {
 // DIVIDE: z = x / y
 //////////////////////////////////////////////////////////////////////////
 
-PLATFORM_IMPL(divide, ENGINE_CPU) {
+PLATFORM_IMPL(divide, ENGINE_ACCELERATE) {
     auto x = INPUT_VARIABLE(0);
     auto y = INPUT_VARIABLE(1);
     auto z = OUTPUT_VARIABLE(0);
@@ -212,7 +212,7 @@ PLATFORM_IMPL(divide, ENGINE_CPU) {
     return sd::Status::OK;
 }
 
-PLATFORM_CHECK(divide, ENGINE_CPU) {
+PLATFORM_CHECK(divide, ENGINE_ACCELERATE) {
     auto x = INPUT_VARIABLE(0);
     auto y = INPUT_VARIABLE(1);
     auto z = OUTPUT_VARIABLE(0);

@@ -30,7 +30,7 @@ namespace platforms {
 
 //////////////////////////////////////////////////////////////////////////
 // Bias Add - add bias to input along channel dimension
-PLATFORM_IMPL(biasadd, ENGINE_CPU) {
+PLATFORM_IMPL(biasadd, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto bias = INPUT_VARIABLE(1);
   auto output = OUTPUT_VARIABLE(0);
@@ -93,7 +93,7 @@ PLATFORM_IMPL(biasadd, ENGINE_CPU) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(biasadd, ENGINE_CPU) {
+PLATFORM_CHECK(biasadd, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto bias = INPUT_VARIABLE(1);
   auto output = OUTPUT_VARIABLE(0);

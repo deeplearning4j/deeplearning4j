@@ -1624,22 +1624,10 @@
     "allDeclaredFields": true
   },
   {
-    "name": "org.nd4j.samediff.frameworkimport.onnx.export.OnnxExportConfig",
+    "comment": "OnnxExportProviderImpl — registered in META-INF/services/org.nd4j.autodiff.samediff.serde.OnnxExportProvider; nd4j-api's OnnxExportProviders instantiates it via ServiceLoader (reflective no-arg constructor) for SameDiff.exportToOnnx.",
+    "name": "org.nd4j.samediff.frameworkimport.onnx.export.OnnxExportProviderImpl",
     "allDeclaredConstructors": true,
-    "allPublicMethods": true,
-    "allDeclaredFields": true
-  },
-  {
-    "name": "org.nd4j.samediff.frameworkimport.onnx.export.OnnxExportConfig$Builder",
-    "allDeclaredConstructors": true,
-    "allPublicMethods": true,
-    "allDeclaredFields": true
-  },
-  {
-    "name": "org.nd4j.samediff.frameworkimport.onnx.export.OnnxExportConfig$Companion",
-    "allDeclaredConstructors": true,
-    "allPublicMethods": true,
-    "allDeclaredFields": true
+    "allPublicMethods": true
   },
   {
     "name": "org.nd4j.samediff.frameworkimport.onnx.export.OnnxExporter",

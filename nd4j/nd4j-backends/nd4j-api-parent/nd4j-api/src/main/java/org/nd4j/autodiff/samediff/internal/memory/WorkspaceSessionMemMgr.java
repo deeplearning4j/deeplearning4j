@@ -36,7 +36,6 @@ import org.nd4j.linalg.api.shape.LongShapeDescriptor;
 import org.nd4j.linalg.api.shape.Shape;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.nativeblas.NativeOps;
-import org.nd4j.nativeblas.NativeOpsHolder;
 
 /**
  * A SessionMemMgr implementation that backs allocations with a MemoryWorkspace.
@@ -139,7 +138,10 @@ public class WorkspaceSessionMemMgr implements SessionMemMgr {
      */
     private void initNativeWorkspace() {
         try {
-            NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
+            // Through Nd4j, not NativeOpsHolder: this constructor can be the first ND4J use in
+            // the JVM, and NativeOpsHolder needs the backend configuration that Nd4j's
+            // initialization loads. Initialized before that, the holder fails for good.
+            NativeOps nativeOps = Nd4j.getNativeOps();
             nativeWorkspacePtr = nativeOps.createNativeWorkspace(NATIVE_WORKSPACE_BYTES);
             if (nativeWorkspacePtr != null) {
                 // Initial scopeIn to prepare for first use
@@ -156,7 +158,7 @@ public class WorkspaceSessionMemMgr implements SessionMemMgr {
             // when ample device memory is available.  This is the same pattern used in
             // JCublasNDArrayFactory.createBlas (clearLastError before lastErrorCode).
             try {
-                NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
+                NativeOps nativeOps = Nd4j.getNativeOps();
                 nativeOps.clearLastError();
             } catch (Exception clearEx) {
                 log.debug("clearLastError after workspace init failure: {}", clearEx.getMessage());
@@ -181,7 +183,7 @@ public class WorkspaceSessionMemMgr implements SessionMemMgr {
         // This ensures C++ op temporaries from the previous forward pass are recycled.
         if (nativeWorkspacePtr != null && !nativeWorkspaceDestroyed) {
             try {
-                NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
+                NativeOps nativeOps = Nd4j.getNativeOps();
                 nativeOps.workspaceScopeIn(nativeWorkspacePtr);
             } catch (Exception e) {
                 log.debug("Native workspace scopeIn: {}", e.getMessage());
@@ -201,7 +203,7 @@ public class WorkspaceSessionMemMgr implements SessionMemMgr {
         // Reset native workspace bump offset so memory is reusable for next forward pass.
         if (nativeWorkspacePtr != null && !nativeWorkspaceDestroyed) {
             try {
-                NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
+                NativeOps nativeOps = Nd4j.getNativeOps();
                 nativeOps.workspaceScopeOut(nativeWorkspacePtr);
             } catch (Exception e) {
                 log.debug("Native workspace scopeOut: {}", e.getMessage());
@@ -217,6 +219,14 @@ public class WorkspaceSessionMemMgr implements SessionMemMgr {
      */
     public boolean isScopeActive() {
         return scopeActive;
+    }
+
+    /**
+     * Id of the session workspace as registered with the workspace manager, so callers can
+     * inspect what the workspace learned (cycle allocations, current size).
+     */
+    public String getWorkspaceId() {
+        return workspaceId;
     }
 
     @Override
@@ -347,7 +357,7 @@ public class WorkspaceSessionMemMgr implements SessionMemMgr {
             nativeWorkspaceDestroyed = true;
             try {
                 Nd4j.getExecutioner().commit();
-                NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
+                NativeOps nativeOps = Nd4j.getNativeOps();
                 nativeOps.destroyNativeWorkspace(nativeWorkspacePtr);
             } catch (Exception e) {
                 log.debug("Native workspace cleanup: {}", e.getMessage());

@@ -27,25 +27,30 @@ import org.nd4j.samediff.frameworkimport.onnx.*
 import org.nd4j.samediff.frameworkimport.onnx.export.ExportHookRule
 import org.nd4j.samediff.frameworkimport.onnx.export.OnnxExportConfig
 import org.nd4j.samediff.frameworkimport.onnx.export.PostExportHook
+import org.nd4j.samediff.frameworkimport.onnx.export.exportIntAttribute
+import org.nd4j.samediff.frameworkimport.onnx.export.exportIntsAttribute
+import org.nd4j.samediff.frameworkimport.onnx.export.exportIntTensor
+import org.nd4j.samediff.frameworkimport.onnx.export.exportTensorName
+import org.nd4j.samediff.frameworkimport.onnx.export.exportTranspose
 import org.slf4j.LoggerFactory
 
 /**
  * Post-export hook for convolution operations.
  *
  * Handles:
- * - Weight format conversion (SameDiff uses NHWC by default, ONNX Conv uses NCHW weights)
+ * - Weight format conversion to ONNX OI-spatial and channels-last activation conversion to channels-first
  * - Proper attribute mapping for kernel_shape, strides, pads, dilations
  * - Group convolution handling
  * - Auto padding conversion
  *
  * @author Adam Gibson
  */
-@ExportHookRule("conv2d", "conv3d", "depthwise_conv2d")
+@ExportHookRule("conv2d", "conv3d", "conv3dnew", "depthwise_conv2d")
 class ConvExportHook : PostExportHook {
 
     private val logger = LoggerFactory.getLogger(ConvExportHook::class.java)
 
-    private val supportedOps = setOf("conv2d", "conv3d", "depthwise_conv2d")
+    private val supportedOps = setOf("conv2d", "conv3d", "conv3dnew", "depthwise_conv2d")
 
     override fun canHandle(opName: String): Boolean {
         return opName in supportedOps
@@ -65,92 +70,111 @@ class ConvExportHook : PostExportHook {
         val inputs = op.inputsToOp ?: emptyList()
         val outputs = op.outputsOfOp ?: emptyList()
 
-        // Parse conv arguments
-        // For conv2d: kH, kW, sH, sW, pH, pW, dH, dW, isSameMode, isNCHW, wFormat
-        val kH = if (iArgs.size > 0) iArgs[0] else 1L
-        val kW = if (iArgs.size > 1) iArgs[1] else 1L
-        val sH = if (iArgs.size > 2) iArgs[2] else 1L
-        val sW = if (iArgs.size > 3) iArgs[3] else 1L
-        val pH = if (iArgs.size > 4) iArgs[4] else 0L
-        val pW = if (iArgs.size > 5) iArgs[5] else 0L
-        val dH = if (iArgs.size > 6) iArgs[6] else 1L
-        val dW = if (iArgs.size > 7) iArgs[7] else 1L
-        val isSameMode = if (iArgs.size > 8) iArgs[8] != 0L else false
-        val isNCHW = if (iArgs.size > 9) iArgs[9] != 0L else false
+        // Conv3D.opName() is conv3dnew; the layout and weight-format flags are optional in native ops.
+        val spatialRank = if (opName == "conv3d" || opName == "conv3dnew") 3 else 2
+        require(iArgs.size >= 4 * spatialRank + 1 && inputs.size in 2..3 && outputs.size == 1) {
+            "Invalid convolution export arguments for '${op.name}'"
+        }
+        val kernel = iArgs.take(spatialRank)
+        val strides = iArgs.drop(spatialRank).take(spatialRank)
+        val pads = iArgs.drop(2 * spatialRank).take(spatialRank)
+        val dilations = iArgs.drop(3 * spatialRank).take(spatialRank)
+        require(strides.all { it > 0 } && dilations.all { it > 0 } && pads.all { it >= 0 }) {
+            "Invalid convolution strides, dilations or pads for '${op.name}'"
+        }
+        val padding = iArgs[4 * spatialRank]
+        require(padding == 0L || padding == 1L) { "ONNX Conv cannot encode padding mode $padding" }
+        // Both Java Conv2D and Conv3D emit 0 for channels-first, 1 for channels-last.
+        val channelsLast = iArgs.getOrElse(4 * spatialRank + 1) { 0L } != 0L
+        val toChannelsFirst = listOf(0L, (spatialRank + 1).toLong()) + (1..spatialRank).map { it.toLong() }
+        val toChannelsLast = listOf(0L) + (2..spatialRank + 1).map { it.toLong() } + listOf(1L)
+        val nodes = mutableListOf<Onnx.NodeProto>()
+        var x = inputs[0]
+        if (channelsLast) {
+            x = exportTensorName(sd, graphBuilder, "${op.name}_onnx_input")
+            nodes.add(exportTranspose(inputs[0], x, toChannelsFirst))
+        }
 
-        // Build ONNX Conv node
-        val nodeBuilder = Onnx.NodeProto.newBuilder()
-            .setName(op.name)
-            .setOpType("Conv")
+        var w = inputs[1]
+        var groups = 1L
+        val depthwise = opName == "depthwise_conv2d"
+        // Java depthwise/Conv3D use format 0 by default, but imported DynamicCustomOps can
+        // supply the native optional format flag too. Never freeze runtime W to convert it.
+        val weightFormat = iArgs.getOrElse(4 * spatialRank + 2) { 0L }
+        require(weightFormat in 0L..2L) { "Unknown convolution weight format $weightFormat" }
+        val weightPermutation = when {
+            depthwise && weightFormat == 0L -> listOf(2L, 3L, 0L, 1L)
+            depthwise && weightFormat == 1L -> listOf(1L, 0L, 2L, 3L)
+            depthwise -> listOf(3L, 0L, 1L, 2L)
+            weightFormat == 0L -> listOf((spatialRank + 1).toLong(), spatialRank.toLong()) +
+                (0 until spatialRank).map { it.toLong() }
+            weightFormat == 1L -> emptyList()
+            weightFormat == 2L -> listOf(0L, (spatialRank + 1).toLong()) +
+                (1..spatialRank).map { it.toLong() }
+            else -> throw IllegalArgumentException("Unknown convolution weight format $weightFormat")
+        }
+        if (weightPermutation.isNotEmpty()) {
+            w = exportTensorName(sd, graphBuilder, "${op.name}_onnx_weights")
+            nodes.add(exportTranspose(inputs[1], w, weightPermutation))
+        }
+        if (depthwise) {
+            val shape = sd.getVariable(inputs[1]).shape
+            val channelIndex = when (weightFormat) { 0L -> 2; 1L -> 1; else -> 3 }
+            val inputShape = sd.getVariable(inputs[0]).shape
+            val weightChannels = shape?.takeIf { it.size == 4 }?.get(channelIndex) ?: -1L
+            val inputChannels = inputShape?.takeIf { it.size == 4 }?.get(if (channelsLast) 3 else 1) ?: -1L
+            groups = if (weightChannels > 0) weightChannels else inputChannels
+            require(groups > 0 && (weightChannels <= 0 || inputChannels <= 0 || weightChannels == inputChannels)) {
+                "Depthwise Conv '${op.name}' needs known input channels to encode ONNX's static group attribute"
+            }
+            val shapeName = exportTensorName(sd, graphBuilder, "${op.name}_onnx_weight_shape")
+            // W is now [iC,multiplier,kH,kW]. Copy its spatial dimensions at runtime;
+            // flattening iC then multiplier preserves native output-channel ordering.
+            graphBuilder.addInitializer(exportIntTensor(shapeName, listOf(-1L, 1L, 0L, 0L)))
+            val reshaped = exportTensorName(sd, graphBuilder, "${op.name}_onnx_grouped_weights")
+            nodes.add(Onnx.NodeProto.newBuilder().setName("${reshaped}_reshape").setOpType("Reshape")
+                .addInput(w).addInput(shapeName).addOutput(reshaped).build())
+            w = reshaped
+        }
 
-        // Add inputs (X, W, B)
-        inputs.forEach { nodeBuilder.addInput(it) }
-
-        // Add outputs
-        outputs.forEach { nodeBuilder.addOutput(it) }
-
-        // Add kernel_shape attribute
-        nodeBuilder.addAttribute(AttributeProto {
-            name = "kernel_shape"
-            addAllInts(listOf(kH, kW))
-            type = Onnx.AttributeProto.AttributeType.INTS
-        })
-
-        // Add strides attribute
-        nodeBuilder.addAttribute(AttributeProto {
-            name = "strides"
-            addAllInts(listOf(sH, sW))
-            type = Onnx.AttributeProto.AttributeType.INTS
-        })
-
-        // Add dilations attribute
-        nodeBuilder.addAttribute(AttributeProto {
-            name = "dilations"
-            addAllInts(listOf(dH, dW))
-            type = Onnx.AttributeProto.AttributeType.INTS
-        })
-
-        // Add auto_pad or pads attribute
-        if (isSameMode) {
+        val y = if (channelsLast) exportTensorName(sd, graphBuilder, "${op.name}_onnx_output") else outputs[0]
+        val nodeBuilder = Onnx.NodeProto.newBuilder().setName(op.name).setOpType("Conv")
+            .addInput(x).addInput(w).addOutput(y)
+            .addAttribute(exportIntsAttribute("strides", strides))
+            .addAttribute(exportIntsAttribute("dilations", dilations))
+            .addAttribute(exportIntAttribute("group", groups))
+        if (inputs.size == 3) {
+            val biasShape = sd.getVariable(inputs[2]).shape
+            require(biasShape == null || biasShape.size <= 2) { "Invalid Conv bias rank for '${op.name}'" }
+            // Native addBias accepts rank <= 2; ONNX Conv requires a vector. Keep B's
+            // original initializer/input edge and reshape it instead of materializing a copy.
+            if (biasShape == null || biasShape.size != 1) {
+                val shapeName = exportTensorName(sd, graphBuilder, "${op.name}_onnx_bias_shape")
+                graphBuilder.addInitializer(exportIntTensor(shapeName, listOf(-1L)))
+                val bias = exportTensorName(sd, graphBuilder, "${op.name}_onnx_bias")
+                nodes.add(Onnx.NodeProto.newBuilder().setName("${bias}_reshape").setOpType("Reshape")
+                    .addInput(inputs[2]).addInput(shapeName).addOutput(bias).build())
+                nodeBuilder.addInput(bias)
+            } else nodeBuilder.addInput(inputs[2])
+        }
+        // -1 kernels are inferred from W by ONNX, just as the Java configs allow.
+        if (kernel.all { it > 0 }) nodeBuilder.addAttribute(exportIntsAttribute("kernel_shape", kernel))
+        if (padding == 1L) {
             nodeBuilder.addAttribute(AttributeProto {
                 name = "auto_pad"
                 s = byteString("SAME_UPPER")
                 type = Onnx.AttributeProto.AttributeType.STRING
             })
         } else {
-            // ONNX uses [top, left, bottom, right] for 2D
-            nodeBuilder.addAttribute(AttributeProto {
-                name = "pads"
-                addAllInts(listOf(pH, pW, pH, pW))
-                type = Onnx.AttributeProto.AttributeType.INTS
-            })
+            nodeBuilder.addAttribute(exportIntsAttribute("pads", pads + pads))
         }
-
-        // Handle depthwise convolution (group = num_channels)
-        if (opName == "depthwise_conv2d") {
-            // For depthwise, group equals the number of input channels
-            // We need to get this from the weight shape
-            val weightsVar = if (inputs.size > 1) sd.getVariable(inputs[1]) else null
-            val weightsShape = weightsVar?.shape
-            if (weightsShape != null && weightsShape.isNotEmpty()) {
-                val groups = weightsShape[0] // Assuming weight format is [C, M, kH, kW]
-                nodeBuilder.addAttribute(AttributeProto {
-                    name = "group"
-                    i = groups
-                    type = Onnx.AttributeProto.AttributeType.INT
-                })
-            }
-        }
-
-        logger.debug("Exported conv op: {} with kernel={}x{}, stride={}x{}, pad={}x{}",
-            op.name, kH, kW, sH, sW, pH, pW)
-
-        return listOf(nodeBuilder.build())
+        nodes.add(nodeBuilder.build())
+        if (channelsLast) nodes.add(exportTranspose(y, outputs[0], toChannelsLast))
+        return nodes
     }
 
     override fun getInitializers(sd: SameDiff, op: SameDiffOp): List<Onnx.TensorProto> {
-        // If weight format conversion is needed, it would be done here
-        // For now, we assume weights are already in the correct format
+        // W is transformed by graph nodes, so placeholder/trainable weights remain live inputs.
         return emptyList()
     }
 

@@ -23,12 +23,42 @@
 #include <system/op_boilerplate.h>
 #if NOT_EXCLUDED(OP_gather_nd)
 
+#include <execution/Threads.h>
+#include <helpers/shape.h>
 #include <ops/declarable/headers/transforms.h>
-#include <ops/declarable/helpers/scatter.h>
 #include <ops/declarable/helpers/transforms.h>
 
 namespace sd {
 namespace ops {
+
+//////////////////////////////////////////////////////////////////////////
+// Eager gather_nd index validation (checkIndices). Called only when the indices are already
+// host-visible, so it never adds a device synchronization or a D2H copy. Element k of the last
+// indices dimension is a coordinate into input dimension k, so its limit is input->sizeAt(k).
+// Indices may be any (offset/stepped) view.
+template <typename Y>
+static sd::LongType gatherNdCountBadIndices_(NDArray* indices, NDArray* input) {
+  const Y* y = indices->bufferAsT<Y>();
+  const sd::LongType rank = indices->rankOf();
+  const sd::LongType* yShape = shape::shapeOf(indices->shapeInfo());
+  const sd::LongType* yStride = shape::stride(indices->shapeInfo());
+  const sd::LongType* inShape = shape::shapeOf(input->shapeInfo());
+
+  auto func = PRAGMA_REDUCE_LONG {
+    sd::LongType bad = 0;
+    sd::LongType yCoords[SD_MAX_RANK];
+    for (auto i = start; i < stop; i++) {
+      sd::LongType yOffset;
+      INDEX2COORDS(i, rank, yShape, yCoords);
+      COORDS2INDEX(rank, yStride, yCoords, yOffset);
+      const sd::LongType limit = inShape[yCoords[rank - 1]];
+      const auto value = static_cast<sd::LongType>(y[yOffset]);
+      if (value < 0 || value >= limit) bad++;
+    }
+    return bad;
+  };
+  return samediff::Threads::parallel_long(func, LAMBDA_SUML, 0, indices->lengthOf());
+}
 
 //////////////////////////////////////////////////////////////////////////
 CUSTOM_OP_IMPL(gather_nd, 2, 1, false, 0, 0) {
@@ -63,8 +93,14 @@ CUSTOM_OP_IMPL(gather_nd, 2, 1, false, 0, 0) {
                "correspondingly!",
                lastIndDim, rankIn);
 
-  if (checkIndices) {
-    const sd::LongType numOfBadIndx = helpers::checkIndices(block.launchContext(), *indices, *input);
+  // Eager validation runs only where the indices are already host-visible. Device-only indices
+  // are NOT validated here - reading them would cost a stream sync + D2H copy per call. That is
+  // memory-safe because the gather_nd kernels (CPU and CUDA) clamp every coordinate to
+  // [0, sizeAt(k) - 1] (cross-backend gather contract).
+  if (checkIndices && indices->isActualOnHostSide()) {
+    sd::LongType numOfBadIndx = 0;
+    BUILD_SINGLE_SELECTOR(indices->dataType(), numOfBadIndx = gatherNdCountBadIndices_, (indices, input),
+                          SD_INTEGER_TYPES);
     REQUIRE_TRUE(numOfBadIndx == 0, 0,
                  "GATHER_ND OP: please check elements of indices-array, total number of wrong elements is %lld!",
                  numOfBadIndx);

@@ -25,25 +25,44 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.execution.DspPlanAssertions;
 import org.nd4j.common.config.ND4JSystemProperties;
 import org.nd4j.common.tests.tags.TagNames;
+import org.nd4j.linalg.api.blas.params.MMulTranspose;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
+import org.nd4j.linalg.api.ops.impl.reduce.MmulBp;
 import org.nd4j.linalg.api.ops.impl.shape.DiagPart;
 import org.nd4j.linalg.api.ops.impl.shape.Gather;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.CumSum;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedRoPE;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.LayerNorm;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.MatrixDeterminant;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.RmsNorm;
 import org.nd4j.linalg.api.ops.impl.transforms.strict.GELU;
 import org.nd4j.linalg.api.ops.impl.transforms.strict.Swish;
+import org.nd4j.linalg.api.ops.impl.updaters.AdaBeliefUpdater;
+import org.nd4j.linalg.api.ops.impl.updaters.AdaDeltaUpdater;
+import org.nd4j.linalg.api.ops.impl.updaters.AdaGradUpdater;
+import org.nd4j.linalg.api.ops.impl.updaters.AdaMaxUpdater;
+import org.nd4j.linalg.api.ops.impl.updaters.AdamUpdater;
+import org.nd4j.linalg.api.ops.impl.updaters.AmsGradUpdater;
+import org.nd4j.linalg.api.ops.impl.updaters.NadamUpdater;
+import org.nd4j.linalg.api.ops.impl.updaters.NesterovsUpdater;
+import org.nd4j.linalg.api.ops.impl.updaters.RmsPropUpdater;
+import org.nd4j.linalg.api.ops.impl.updaters.SgdUpdater;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.ops.transforms.Transforms;
+import org.nd4j.nativeblas.NativeOps;
 
-import java.lang.reflect.Method;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -80,16 +99,17 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 @DisplayName("Vulkan DSP integration and eager numerical equivalence")
 public class VulkanReplayEquivalenceTest {
 
-    private static final String VULKAN_BINDINGS_CLASS = "org.nd4j.linalg.vulkan.bindings.Nd4jVulkan";
+    /** True when the active ND4J backend is Vulkan. */
+    private static boolean vulkanBackend = false;
 
-    /** NativeOps singleton, null when bindings absent. */
-    private static Object nativeOps;
+    /** The Vulkan backend's NativeOps, null when the active backend is not Vulkan. */
+    private static NativeOps nativeOps;
 
     /** True when at least one Vulkan device enumerates. */
     private static boolean vulkanDevicePresent = false;
 
     /** Device selected through the backend's ordinary setDevice API. */
-    private static int selectedDeviceId = 0;
+    private static int selectedDeviceId = -1;
     private static String selectedDeviceName;
 
     /**
@@ -99,83 +119,34 @@ public class VulkanReplayEquivalenceTest {
 
     @BeforeAll
     static void setup() {
-        try {
-            Class<?> bindingsClass = Class.forName(VULKAN_BINDINGS_CLASS);
-            nativeOps = bindingsClass.getDeclaredConstructor().newInstance();
-            log.info("Loaded Vulkan NativeOps: {}", bindingsClass.getName());
+        vulkanBackend = Nd4j.getExecutioner().type() == OpExecutioner.ExecutionerType.VULKAN;
+        if (!vulkanBackend) {
+            log.warn("VulkanReplayEquivalenceTest: the active backend is not Vulkan — run with -Ptest-vulkan");
+            return;
+        }
+        nativeOps = Nd4j.getNativeOps();
 
-            int count = (int) bindingsClass.getMethod("getAvailableDevices").invoke(nativeOps);
-            log.info("Vulkan device count: {}", count);
-            vulkanDevicePresent = (count > 0);
+        int count = nativeOps.getAvailableDevices();
+        log.info("Vulkan device count: {}", count);
+        vulkanDevicePresent = (count > 0);
 
-            if (vulkanDevicePresent) {
-                String deviceNameRegex =
-                        System.getProperty("nd4j.vulkan.test.deviceNameRegex", "").trim();
-                Pattern requestedDevice = deviceNameRegex.isEmpty()
-                        ? null : Pattern.compile(deviceNameRegex);
-                selectedDeviceId = -1;
-                for (int deviceId = 0; deviceId < count; deviceId++) {
-                    String name = (String) bindingsClass.getMethod(
-                            "getDeviceName", int.class).invoke(nativeOps, deviceId);
-                    log.info("Vulkan device[{}]: '{}'", deviceId, name);
-                    if (requestedDevice == null || requestedDevice.matcher(name).find()) {
-                        selectedDeviceId = deviceId;
-                        selectedDeviceName = name;
-                        break;
-                    }
-                }
-                if (selectedDeviceId < 0) {
-                    throw new IllegalStateException(
-                            "No Vulkan device name matched regex: " + deviceNameRegex);
-                }
-                int setResult = (int) bindingsClass.getMethod(
-                        "setDevice", int.class).invoke(nativeOps, selectedDeviceId);
-                if (setResult != 1) {
-                    throw new IllegalStateException(
-                            "setDevice(" + selectedDeviceId + ") failed");
-                }
-                log.info("Selected Vulkan replay device: id={} name='{}'",
-                        selectedDeviceId, selectedDeviceName);
+        if (vulkanDevicePresent) {
+            VulkanTestDevices.Selection selection = VulkanTestDevices.select(nativeOps);
+            selectedDeviceId = selection.deviceId();
+            selectedDeviceName = selection.deviceName();
+            selection.activate();
+            log.info("Selected Vulkan replay device: {}", selection);
+        }
+
+        mlirEnabled = Nd4j.getEnvironment().isMlirEnabled();
+        log.info("Vulkan MLIR enabled: {}", mlirEnabled);
+
+        if (Boolean.getBoolean("nd4j.vulkan.test.requireTriton")) {
+            if (!nativeOps.isTritonAvailable()) {
+                throw new IllegalStateException(
+                        "Vulkan was built without the shared Triton DSP/compiler stack");
             }
-
-            boolean mlirProbed = false;
-            try {
-                Object value = bindingsClass.getField("HAVE_MLIR").get(null);
-                mlirProbed = value instanceof Number && ((Number) value).intValue() == 1;
-            } catch (NoSuchFieldException noGeneratedConstant) {
-                try {
-                    Method isMlir = bindingsClass.getMethod("isMlirEnabled");
-                    mlirProbed = (boolean) isMlir.invoke(nativeOps);
-                } catch (NoSuchMethodException noCapabilityMethod) {
-                    Method getIntConst = bindingsClass.getMethod("getConfigIntValue", String.class);
-                    Object value = getIntConst.invoke(nativeOps, "HAVE_MLIR");
-                    mlirProbed = value instanceof Number && ((Number) value).intValue() == 1;
-                }
-            }
-            mlirEnabled = mlirProbed;
-            log.info("Vulkan MLIR enabled: {}", mlirEnabled);
-
-            if (Boolean.getBoolean("nd4j.vulkan.test.requireTriton")) {
-                boolean tritonAvailable = (boolean) bindingsClass
-                        .getMethod("isTritonAvailable").invoke(nativeOps);
-                if (!tritonAvailable) {
-                    throw new IllegalStateException(
-                            "Vulkan was built without the shared Triton DSP/compiler stack");
-                }
-                log.info("Vulkan Triton DSP/compiler stack available: true");
-            }
-
-        } catch (ClassNotFoundException e) {
-            log.warn("VulkanReplayEquivalenceTest: Vulkan NativeOps not on the test classpath: {}",
-                     VULKAN_BINDINGS_CLASS);
-            nativeOps = null;
-            vulkanDevicePresent = false;
-            selectedDeviceId = 0;
-            selectedDeviceName = null;
-            mlirEnabled = false;
-        } catch (Exception e) {
-            throw new IllegalStateException(
-                    "Vulkan NativeOps loaded but device/capability initialization failed", e);
+            log.info("Vulkan Triton DSP/compiler stack available: true");
         }
     }
 
@@ -187,18 +158,15 @@ public class VulkanReplayEquivalenceTest {
     // ── skip helpers ──────────────────────────────────────────────────────────
 
     private static void requireVulkanDevice() {
-        assumeTrue(nativeOps != null,
-                "Vulkan NativeOps (" + VULKAN_BINDINGS_CLASS + ") not on classpath — run with -Ptest-vulkan");
+        assumeTrue(vulkanBackend, "Needs the Vulkan backend — run with -Ptest-vulkan");
         assumeTrue(vulkanDevicePresent,
                 "getAvailableDevices()==0 — no Vulkan device present; lavapipe not installed?");
         activateSelectedDevice();
     }
 
     private static void activateSelectedDevice() {
-        Object result = invokeNative(
-                "setDevice", new Class<?>[]{int.class}, selectedDeviceId);
-        assertEquals(1, ((Number) result).intValue(),
-                "setDevice(" + selectedDeviceId + ") must succeed");
+        assertEquals(1, nativeOps.setDevice(selectedDeviceId),
+                () -> "setDevice(" + selectedDeviceId + ") must succeed: " + nativeOps.lastErrorMessage());
     }
 
     private static void requireMlir() {
@@ -209,41 +177,27 @@ public class VulkanReplayEquivalenceTest {
     }
 
     /**
-     * Returns true if the selected Vulkan device advertises fp16 (HALF) compute
-     * support via the isFp16Supported(int deviceId) JNI method.
-     * Returns false if the method is not available (capability-gate falls back to skip).
+     * True when the selected Vulkan device has fp16 compute enabled on its logical device
+     * (shaderFloat16 and storageBuffer16BitAccess, the predicate VulkanReplayHandle applies).
+     * A probe failure (-1: invalid id or no device context) fails the test instead of
+     * being reported as "unsupported", so fp16-capable hardware always runs the f16 tests.
      */
     private static boolean isFp16Supported() {
-        try {
-            java.lang.reflect.Method m = nativeOps.getClass().getMethod("isFp16Supported", int.class);
-            Object val = m.invoke(nativeOps, selectedDeviceId);
-            if (val instanceof Boolean) return (Boolean) val;
-        } catch (Exception e) {
-            log.debug("isFp16Supported() not available on this build: {}", e.getMessage());
-        }
-        return false;
+        boolean supported = VulkanTestDevices.isFp16Enabled(nativeOps, selectedDeviceId);
+        log.info("Vulkan device[{}] fp16 compute supported: {}", selectedDeviceId, supported);
+        return supported;
     }
 
     // ── helpers ───────────────────────────────────────────────────────────────
 
-    private long readReplayDispatchCount() {
-        try {
-            Method m = nativeOps.getClass().getMethod("getDspCounterValue", String.class, String.class);
-            Object val = m.invoke(nativeOps, "GRAPH_REPLAY", "vulkan_backend REPLAY_DONE");
-            if (val instanceof Number) return ((Number) val).longValue();
-        } catch (Exception e) {
-            log.debug("getDspCounterValue not available: {}", e.getMessage());
-        }
-        return -1L;
-    }
-
-    private static Object invokeNative(String methodName, Class<?>[] parameterTypes, Object... args) {
-        try {
-            Method method = nativeOps.getClass().getMethod(methodName, parameterTypes);
-            return method.invoke(nativeOps, args);
-        } catch (ReflectiveOperationException e) {
-            throw new AssertionError("Required Vulkan NativeOps method unavailable: " + methodName, e);
-        }
+    /**
+     * Vulkan eager descriptor passes the calling thread has run (one recorded capture
+     * replayed per op call), from {@code vulkanGetEagerReplayCount()}.
+     */
+    private static long readReplayDispatchCount() {
+        long count = nativeOps.vulkanGetEagerReplayCount();
+        assertTrue(count >= 0, "vulkanGetEagerReplayCount() returned " + count);
+        return count;
     }
 
     private static long jsonLongMetric(String json, String key) {
@@ -289,17 +243,17 @@ public class VulkanReplayEquivalenceTest {
     @Test
     @DisplayName("T3.1: SameDiff matmul chain executes and replays real Vulkan kernels")
     void testMatmulReplayEquivalence() {
+        assertTrue(vulkanBackend, "The Vulkan backend must be active under -Ptest-vulkan");
         assertNotNull(nativeOps, "Vulkan NativeOps must be present under -Ptest-vulkan");
         assertTrue(vulkanDevicePresent, "At least one Vulkan device must enumerate");
         assertTrue(mlirEnabled, "The Vulkan chip must expose HAVE_MLIR=1");
         activateSelectedDevice();
 
-        invokeNative("dspDiagClear", new Class<?>[0]);
-        invokeNative("dspDiagSetCategories", new Class<?>[]{int.class}, 1 << 16);
-        invokeNative("dspDiagSetLevel", new Class<?>[]{int.class}, 2);
+        nativeOps.dspDiagClear();
+        nativeOps.dspDiagSetCategories(1 << 16);
+        nativeOps.dspDiagSetLevel(2);
 
-        String enumeratedDevice = (String) invokeNative(
-                "getDeviceName", new Class<?>[]{int.class}, selectedDeviceId);
+        String enumeratedDevice = nativeOps.getDeviceName(selectedDeviceId);
         assertNotNull(enumeratedDevice,
                 "Selected Vulkan device " + selectedDeviceId + " has no name");
         assertFalse(enumeratedDevice.isBlank(),
@@ -330,6 +284,12 @@ public class VulkanReplayEquivalenceTest {
                     "Strict Vulkan replay must be selected through the universal DSP graph-execution property");
             sameDiff.setDspAutoCompileEnabled(true);
             sameDiff.setDspNativeAutoCompileEnabled(true);
+            // The subject is one replayed kernel chain, not placement. Default placement
+            // splits even a small plan across GPUs by free memory, which adds cross-device
+            // input migration (VulkanMultiDeviceMigrationTest), so keep the plan on the
+            // calling thread's device.
+            sameDiff.compileDynamicShapePlan("out").assignDevices(Collections.singletonMap(
+                    Nd4j.getAffinityManager().getDeviceForCurrentThread(), 1L));
 
             INDArray aInput = Nd4j.zeros(DataType.FLOAT, 4, 8);
             Map<String, INDArray> inputs = new LinkedHashMap<>();
@@ -370,8 +330,7 @@ public class VulkanReplayEquivalenceTest {
             DspPlanAssertions.assertNoSlotBySlotFallback(
                     sameDiff, "real Vulkan kernel dispatch gate");
 
-            diagnosticJson = (String) invokeNative(
-                    "dspDiagGetJsonReport", new Class<?>[0]);
+            diagnosticJson = nativeOps.dspDiagGetJsonReport();
         } finally {
             sameDiff.close();
         }
@@ -419,6 +378,10 @@ public class VulkanReplayEquivalenceTest {
             sameDiff.getSessions().clear();
             sameDiff.setDspAutoCompileEnabled(true);
             sameDiff.setDspNativeAutoCompileEnabled(true);
+            // The subject is the persistent RNG state of one kernel, not placement: keep the
+            // plan on the calling thread's device so no segment is split onto another GPU.
+            sameDiff.compileDynamicShapePlan(outputName).assignDevices(Collections.singletonMap(
+                    Nd4j.getAffinityManager().getDeviceForCurrentThread(), 1L));
 
             Map<String, INDArray> inputs = new LinkedHashMap<>();
             float[] previousValues = null;
@@ -467,9 +430,12 @@ public class VulkanReplayEquivalenceTest {
         float[] data = new float[n];
         for (int i = 0; i < n; i++) data[i] = (float) (i + 1);
 
+        // matrix_determinant has no Vulkan kernel emitter (LU factorization is
+        // not lowered), so it exercises the unmapped-descriptor guard.
         long dispatchCountBefore = readReplayDispatchCount();
         IllegalStateException failure = assertThrows(IllegalStateException.class,
-                () -> Nd4j.cumsum(Nd4j.create(data, new long[]{n}), 0));
+                () -> Nd4j.exec(new MatrixDeterminant(
+                        Nd4j.create(data, new long[]{4, 4}))));
         assertNotNull(failure.getMessage());
         assertTrue(failure.getMessage().contains(
                         "Vulkan eager execution does not support this descriptor hash"),
@@ -477,10 +443,68 @@ public class VulkanReplayEquivalenceTest {
                         + failure.getMessage());
 
         long dispatchCountAfter = readReplayDispatchCount();
-        if (dispatchCountBefore >= 0) {
-            assertEquals(dispatchCountBefore, dispatchCountAfter,
-                    "GRAPH_REPLAY counter must not increase for a rejected descriptor");
+        assertEquals(dispatchCountBefore, dispatchCountAfter,
+                "Vulkan eager replay count must not increase for a rejected descriptor");
+
+        // Positive control: the counter is live, so a lowered eager op (cumsum runs on the
+        // Vulkan prefix-scan kernel, T3.2b) advances it on this thread.
+        Nd4j.exec(new CumSum(Nd4j.create(data, new long[]{4, 4}), false, false, 0));
+        long dispatchCountAfterMappedOp = readReplayDispatchCount();
+        assertTrue(dispatchCountAfterMappedOp > dispatchCountAfter,
+                "Vulkan eager replay count must advance for a lowered op (before="
+                        + dispatchCountAfter + ", after=" + dispatchCountAfterMappedOp + ")");
+    }
+
+    @Test
+    @DisplayName("T3.2b: cumsum runs on the Vulkan prefix-scan kernel for every axis/exclusive/reverse mode")
+    void testCumsumPrefixScanKernel() {
+        requireMlir();
+
+        int rows = 3;
+        int cols = 4;
+        float[] data = new float[rows * cols];
+        for (int i = 0; i < data.length; i++) data[i] = (float) (i + 1) * 0.5f;
+
+        for (boolean exclusive : new boolean[]{false, true}) {
+            for (boolean reverse : new boolean[]{false, true}) {
+                for (int axis = 0; axis < 2; axis++) {
+                    INDArray x = Nd4j.create(data, new long[]{rows, cols});
+                    INDArray actual = Nd4j.exec(new CumSum(x, exclusive, reverse, axis))[0];
+                    float[] expected = new float[data.length];
+                    int outer = axis == 0 ? cols : rows;
+                    int length = axis == 0 ? rows : cols;
+                    for (int o = 0; o < outer; o++) {
+                        float running = 0f;
+                        for (int s = 0; s < length; s++) {
+                            int k = reverse ? length - 1 - s : s;
+                            int index = axis == 0 ? k * cols + o : o * cols + k;
+                            if (exclusive) {
+                                expected[index] = running;
+                                running += data[index];
+                            } else {
+                                running += data[index];
+                                expected[index] = running;
+                            }
+                        }
+                    }
+                    assertArrayEquals(expected, actual.dup().data().asFloat(), 1e-5f,
+                            "cumsum axis=" + axis + " exclusive=" + exclusive
+                                    + " reverse=" + reverse);
+                }
+            }
         }
+
+        // Whole-array scan (no axis iArgs) walks the array in C order.
+        INDArray whole = Nd4j.exec(new CumSum(
+                Nd4j.create(data, new long[]{rows, cols}), false, false))[0];
+        float[] expectedWhole = new float[data.length];
+        float running = 0f;
+        for (int i = 0; i < data.length; i++) {
+            running += data[i];
+            expectedWhole[i] = running;
+        }
+        assertArrayEquals(expectedWhole, whole.dup().data().asFloat(), 1e-5f,
+                "whole-array cumsum");
     }
 
     // ══════════════════════════════════════════════════════════════════════════
@@ -500,7 +524,7 @@ public class VulkanReplayEquivalenceTest {
             INDArray a = Nd4j.create(aData, new long[]{n});
             INDArray b = Nd4j.create(bData, new long[]{n});
             INDArray sum = a.add(b);
-            Nd4j.cumsum(sum, 0);
+            Nd4j.exec(new MatrixDeterminant(sum.reshape(2, 2, 2)));
         });
         assertNotNull(failure.getMessage());
         assertTrue(failure.getMessage().contains(
@@ -663,8 +687,8 @@ public class VulkanReplayEquivalenceTest {
     // ── EAGER.W1.gelu ────────────────────────────────────────────────────────────
 
     /**
-     * EAGER.W1.gelu: Verify gelu(x) ≈ 0.5*x*(1+tanh(√(2/π)*(x+0.044715*x³)))
-     * matches CPU oracle across ≥3 steps.
+     * EAGER.W1.gelu: Verify gelu(x) = x*sigmoid(1.702*x) (transform 53; the tanh form is PreciseGELU)
+     * matches the oracle across ≥3 steps.
 
      */
     @Test
@@ -882,15 +906,8 @@ public class VulkanReplayEquivalenceTest {
     void testRmsNormF16EagerEquivalence() {
         requireMlir();
 
-        // Probe fp16 support on the device.
-        boolean fp16Supported = false;
-        try {
-            Method m = nativeOps.getClass().getMethod("isFp16Supported", int.class);
-            fp16Supported = (boolean) m.invoke(nativeOps, 0);
-        } catch (Exception e) {
-            log.debug("isFp16Supported() not available: {}", e.getMessage());
-        }
-        assumeTrue(fp16Supported, "Vulkan device does not advertise fp16 support — skipping f16 rms_norm test");
+        // Probe fp16 support on the selected device.
+        assumeTrue(isFp16Supported(), "Vulkan device does not advertise fp16 support — skipping f16 rms_norm test");
 
         int rows   = 4;
         int hidden = 32;
@@ -942,14 +959,7 @@ public class VulkanReplayEquivalenceTest {
     void testRopeF16EagerEquivalence() {
         requireMlir();
 
-        boolean fp16Supported = false;
-        try {
-            Method m = nativeOps.getClass().getMethod("isFp16Supported", int.class);
-            fp16Supported = (boolean) m.invoke(nativeOps, 0);
-        } catch (Exception e) {
-            log.debug("isFp16Supported() not available: {}", e.getMessage());
-        }
-        assumeTrue(fp16Supported, "Vulkan device does not advertise fp16 support — skipping f16 rope test");
+        assumeTrue(isFp16Supported(), "Vulkan device does not advertise fp16 support — skipping f16 rope test");
 
         // Small RoPE shape: [B=1, S=4, H=2, D=8], halfD=4
         int B = 1, S = 4, H = 2, D = 8, halfD = 4;
@@ -960,18 +970,19 @@ public class VulkanReplayEquivalenceTest {
         for (int i = 0; i < cosData.length; i++) cosData[i] = (float)Math.cos(i * 0.1);
         for (int i = 0; i < sinData.length; i++) sinData[i] = (float)Math.sin(i * 0.1);
 
-        // f32 CPU oracle: apply RoPE pair rotation.
+        // f32 CPU oracle: ROPE_TYPE_STANDARD rotates split halves (HF rotate_half), pairing element p
+        // with p + halfD; adjacent pairs are ROPE_TYPE_NEOX.
         float[] expectedData = new float[xData.length];
         for (int b = 0; b < B; b++) for (int s = 0; s < S; s++)
           for (int h = 0; h < H; h++) for (int p = 0; p < halfD; p++) {
             int baseIdx = ((b * S + s) * H + h) * D;
             int cosIdx  = s * halfD + p;
-            float x1 = xData[baseIdx + 2*p];
-            float x2 = xData[baseIdx + 2*p+1];
+            float x1 = xData[baseIdx + p];
+            float x2 = xData[baseIdx + p + halfD];
             float c  = cosData[cosIdx];
             float sn = sinData[cosIdx];
-            expectedData[baseIdx + 2*p]   = x1 * c - x2 * sn;
-            expectedData[baseIdx + 2*p+1] = x2 * c + x1 * sn;
+            expectedData[baseIdx + p]         = x1 * c - x2 * sn;
+            expectedData[baseIdx + p + halfD] = x2 * c + x1 * sn;
         }
 
         float[] lastResult = runNEagerSteps(3, () -> {
@@ -991,6 +1002,54 @@ public class VulkanReplayEquivalenceTest {
         assertWithinTolerance(expectedData, lastResult, 0.02f, "rope_f16 step-N vs f32 CPU oracle");
         log.info("EAGER.W1.rope_f16: PASS, shape=[{},{},{},{}], result[0]={}",
                  B, S, H, D, lastResult[0]);
+    }
+
+    @Test
+    @DisplayName("cached RoPE keeps mixed payload/table widths and table view strides")
+    void testCachedRopeMixedStorageAndViewTables() {
+        requireMlir();
+        // Always exercise FLOAT/FLOAT, even when HALF storage is unavailable.
+        DataType[] storageTypes = isFp16Supported()
+                ? new DataType[]{DataType.HALF, DataType.FLOAT}
+                : new DataType[]{DataType.FLOAT};
+        for (DataType payloadType : storageTypes) {
+            for (DataType tableType : storageTypes) {
+                try (INDArray payload = Nd4j.create(payloadType, 1, 2, 1, 4);
+                     INDArray cosBase = Nd4j.create(tableType, 2, 2);
+                     INDArray sinBase = Nd4j.create(tableType, 2, 2)) {
+                    for (int i = 0; i < 8; i++) payload.putScalar(i, i + 1);
+                    cosBase.putScalar(0, 0, 1);
+                    cosBase.putScalar(0, 1, 2);
+                    cosBase.putScalar(1, 0, 3);
+                    cosBase.putScalar(1, 1, 4);
+                    sinBase.putScalar(0, 0, 0);
+                    sinBase.putScalar(0, 1, 1);
+                    sinBase.putScalar(1, 0, 2);
+                    sinBase.putScalar(1, 1, 0);
+                    try (INDArray cos = cosBase.transpose();
+                         INDArray sin = sinBase.transpose();
+                         INDArray output = Nd4j.create(payloadType, 1, 2, 1, 4)) {
+                        assertEquals(tableType, cos.dataType());
+                        assertEquals(tableType, sin.dataType());
+                        // Exact integer fixtures: nonsymmetric tables make their
+                        // transposed strides observable; no dtype-rounding oracle.
+                        for (int mode : new int[]{FusedRoPE.ROPE_TYPE_STANDARD,
+                                FusedRoPE.ROPE_TYPE_NEOX, FusedRoPE.ROPE_TYPE_GPTJ}) {
+                            float[] expected = mode == FusedRoPE.ROPE_TYPE_NEOX
+                                    ? new float[]{1, 2, 1, 18, 4, 17, 28, 32}
+                                    : new float[]{1, -2, 3, 16, 3, 24, 19, 32};
+                            for (int step = 0; step < 4; step++) {
+                                Nd4j.exec(new FusedRoPE(payload, cos, sin, output, mode));
+                                assertEquals(payloadType, output.dataType());
+                                assertArrayEquals(expected, output.toFloatVector(), 0.0f,
+                                        payloadType + "/" + tableType + " mode " + mode
+                                                + " step " + step);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // ══════════════════════════════════════════════════════════════════════════
@@ -1605,7 +1664,7 @@ public class VulkanReplayEquivalenceTest {
     @DisplayName("EAGER.W4.gather_f16: f16 gather eager execution matches f32 oracle (capability-gated)")
     void testGatherF16EagerEquivalence() {
         requireMlir();
-        org.junit.jupiter.api.Assumptions.assumeTrue(isFp16Supported(),
+        assumeTrue(isFp16Supported(),
                 "Skipping EAGER.W4.gather_f16: device does not support f16");
 
         int V = 16, D = 8, I = 4;
@@ -1623,10 +1682,10 @@ public class VulkanReplayEquivalenceTest {
         }
 
         float[] lastResult = runNEagerSteps(3, () -> {
-            INDArray tableF16 = Nd4j.create(tableF32, new long[]{V, D}).castTo(org.nd4j.linalg.api.buffer.DataType.HALF);
+            INDArray tableF16 = Nd4j.create(tableF32, new long[]{V, D}).castTo(DataType.HALF);
             INDArray indices   = Nd4j.createFromArray(idxData);
             INDArray out = Nd4j.exec(new Gather(tableF16, indices, 0))[0];
-            return out.castTo(org.nd4j.linalg.api.buffer.DataType.FLOAT);
+            return out.castTo(DataType.FLOAT);
         });
 
         assertNotNull(lastResult, "gather f16 returned null");
@@ -1646,7 +1705,7 @@ public class VulkanReplayEquivalenceTest {
     @DisplayName("EAGER.W4.concat_f16: f16 concat eager execution matches f32 oracle (capability-gated)")
     void testConcatF16EagerEquivalence() {
         requireMlir();
-        org.junit.jupiter.api.Assumptions.assumeTrue(isFp16Supported(),
+        assumeTrue(isFp16Supported(),
                 "Skipping EAGER.W4.concat_f16: device does not support f16");
 
         int rows = 4, D = 8;
@@ -1663,10 +1722,10 @@ public class VulkanReplayEquivalenceTest {
         }
 
         float[] lastResult = runNEagerSteps(3, () -> {
-            INDArray af16 = Nd4j.create(aData, new long[]{rows, D}).castTo(org.nd4j.linalg.api.buffer.DataType.HALF);
-            INDArray bf16 = Nd4j.create(bData, new long[]{rows, D}).castTo(org.nd4j.linalg.api.buffer.DataType.HALF);
+            INDArray af16 = Nd4j.create(aData, new long[]{rows, D}).castTo(DataType.HALF);
+            INDArray bf16 = Nd4j.create(bData, new long[]{rows, D}).castTo(DataType.HALF);
             INDArray out = Nd4j.concat(1, af16, bf16);
-            return out.castTo(org.nd4j.linalg.api.buffer.DataType.FLOAT);
+            return out.castTo(DataType.FLOAT);
         });
 
         assertNotNull(lastResult, "concat f16 returned null");
@@ -1686,7 +1745,7 @@ public class VulkanReplayEquivalenceTest {
     @DisplayName("EAGER.W4.transpose_f16: f16 transpose eager execution matches f32 oracle (capability-gated)")
     void testTransposeF16EagerEquivalence() {
         requireMlir();
-        org.junit.jupiter.api.Assumptions.assumeTrue(isFp16Supported(),
+        assumeTrue(isFp16Supported(),
                 "Skipping EAGER.W4.transpose_f16: device does not support f16");
 
         int R = 3, C = 5;
@@ -1702,9 +1761,10 @@ public class VulkanReplayEquivalenceTest {
         }
 
         float[] lastResult = runNEagerSteps(3, () -> {
-            INDArray xf16 = Nd4j.create(data, new long[]{R, C}).castTo(org.nd4j.linalg.api.buffer.DataType.HALF);
+            INDArray xf16 = Nd4j.create(data, new long[]{R, C}).castTo(DataType.HALF);
             INDArray out  = xf16.permute(1, 0);
-            return out.castTo(org.nd4j.linalg.api.buffer.DataType.FLOAT);
+            // The permuted view and its cast keep 'f' order; the oracle is the C-order flattening.
+            return out.castTo(DataType.FLOAT).dup('c');
         });
 
         assertNotNull(lastResult, "transpose f16 returned null");
@@ -1935,7 +1995,7 @@ public class VulkanReplayEquivalenceTest {
         float[] expected = new float[n];
         for (int i = 0; i < n; i++) {
             float x = data[i];
-            expected[i] = (x >= 0) ? x : (float)(Math.exp(x) - 1.0);
+            expected[i] = (x >= 0) ? x : (float) Math.expm1(x);
         }
         float[] lastResult = runNEagerSteps(3, () ->
             Transforms.elu(Nd4j.create(data, new long[]{n}), true));
@@ -2232,4 +2292,545 @@ public class VulkanReplayEquivalenceTest {
 
     // Image/convolution coverage belongs in VulkanKernelEmitterStrictReplayTest once
     // those real SameDiff ops have Vulkan emitters and hardware dispatch evidence.
+
+    // ══════════════════════════════════════════════════════════════════════════
+    // TRAIN — SameDiff training kernels: add_bp / subtract_bp / multiply_bp,
+    // matmul_bp, mean_sqerr_loss_grad and the optimizer updaters.
+    //
+    // Each case runs one eager op on the Vulkan backend and compares every output
+    // against a pure-Java transcription of the CPU kernel
+    // (generic/broadcastable/{add,subtract,multiply}.cpp, matmul_bp,
+    // generic/loss/meanSqErr.cpp, helpers/cpu/updater*.cpp) evaluated in double
+    // on the exact values stored in the input arrays. DOUBLE cases need fp64
+    // compute; on a device that does not enable shaderFloat64/shaderInt64 they
+    // are skipped, not passed.
+    // ══════════════════════════════════════════════════════════════════════════
+
+    /** One CPU-equivalent updater step on element {@code e}; {@code v[0]} is the gradient, replaced by the update. */
+    @FunctionalInterface
+    private interface UpdaterOracleStep {
+        void apply(double[][] v, int e, int iteration);
+    }
+
+    /** Builds the in-place updater op (outputs are the input arrays) over {@code operands}. */
+    @FunctionalInterface
+    private interface UpdaterOpFactory {
+        DynamicCustomOp create(INDArray[] operands, int iteration);
+    }
+
+    /**
+     * DOUBLE cases run only when the selected device enables shaderFloat64 and shaderInt64 on its logical
+     * device (the vulkanIsFp64Supported / vulkanIsInt64Supported probes); a probe failure fails the case.
+     */
+    private static void requireTrainingDtype(DataType dt) {
+        requireMlir();
+        VulkanTestDevices.assumeFp64For(nativeOps, selectedDeviceId, dt);
+    }
+
+    /** Deterministic values, rounded to the storage type so the oracle sees exactly what the device reads. */
+    private static double[] trainingValues(int length, int seed, double scale, double offset, DataType dt) {
+        double[] values = new double[length];
+        for (int i = 0; i < length; i++) {
+            double raw = Math.sin(i * 0.731 + seed * 1.37) * scale + offset;
+            values[i] = dt == DataType.FLOAT ? (double) (float) raw : raw;
+        }
+        return values;
+    }
+
+    private static void roundToStorage(double[] values, DataType dt) {
+        if (dt == DataType.FLOAT) {
+            for (int i = 0; i < values.length; i++) values[i] = (float) values[i];
+        }
+    }
+
+    private static INDArray trainingArray(double[] data, long[] shape, DataType dt) {
+        return shape.length == 0 ? Nd4j.scalar(dt, data[0]) : Nd4j.create(data, shape, dt);
+    }
+
+    private static INDArray trainingZeros(long[] shape, DataType dt) {
+        return shape.length == 0 ? Nd4j.scalar(dt, 0.0) : Nd4j.zeros(dt, shape);
+    }
+
+    private static int trainingLength(long[] shape) {
+        int length = 1;
+        for (long extent : shape) length *= (int) extent;
+        return length;
+    }
+
+    private static long[] broadcastShape(long[] a, long[] b) {
+        int rank = Math.max(a.length, b.length);
+        long[] out = new long[rank];
+        for (int d = rank - 1, i = a.length - 1, j = b.length - 1; d >= 0; d--, i--, j--) {
+            long aExtent = i >= 0 ? a[i] : 1;
+            long bExtent = j >= 0 ? b[j] : 1;
+            out[d] = Math.max(aExtent, bExtent);
+        }
+        return out;
+    }
+
+    /** C-order index into {@code target} of the element that broadcasts onto C-order {@code fullIndex} of {@code full}. */
+    private static int broadcastSourceIndex(int fullIndex, long[] full, long[] target) {
+        int remaining = fullIndex;
+        int index = 0;
+        int stride = 1;
+        for (int d = full.length - 1, t = target.length - 1; d >= 0; d--, t--) {
+            int coordinate = (int) (remaining % full[d]);
+            remaining /= (int) full[d];
+            if (t >= 0) {
+                if (target[t] != 1) index += coordinate * stride;
+                stride *= (int) target[t];
+            }
+        }
+        return index;
+    }
+
+    private static double divNoNan(double numerator, double denominator) {
+        return denominator == 0.0 ? 0.0 : numerator / denominator;
+    }
+
+    private static double biasCorrectedStep(double lr, double beta1, double beta2, int iteration) {
+        return lr * Math.sqrt(1.0 - Math.pow(beta2, iteration + 1)) / (1.0 - Math.pow(beta1, iteration + 1));
+    }
+
+    private static void assertTrainingClose(double[] expected, INDArray actual, DataType dt, String context) {
+        Nd4j.getExecutioner().commit();
+        assertEquals(dt, actual.dataType(), context + ": output dtype");
+        assertEquals(expected.length, actual.length(), context + ": output length");
+        double[] got = actual.data().asDouble();
+        double absTol = dt == DataType.DOUBLE ? 1e-12 : 2e-5;
+        double relTol = dt == DataType.DOUBLE ? 1e-10 : 1e-4;
+        for (int i = 0; i < expected.length; i++) {
+            double tol = absTol + relTol * Math.abs(expected[i]);
+            double diff = Math.abs(expected[i] - got[i]);
+            assertTrue(Double.isFinite(got[i]) && diff <= tol,
+                    context + ": element[" + i + "] expected=" + expected[i] + " actual=" + got[i]
+                            + " diff=" + diff + " > tol=" + tol);
+        }
+    }
+
+    /**
+     * TRAIN.binary_bp: (x, y, eps) -> (dL/dx, dL/dy). Each gradient is eps (times
+     * the broadcast other operand for multiply_bp) summed over the axes its
+     * operand was broadcast along; subtract_bp negates dL/dy. Covers equal
+     * shapes, the SameDiff bias-add shape [3,3]+[1,3], a lower-rank operand,
+     * both operands broadcast, a rank-3 eps and a rank-0 y.
+     */
+    @ParameterizedTest(name = "{0}")
+    @EnumSource(value = DataType.class, names = {"FLOAT", "DOUBLE"})
+    @DisplayName("TRAIN.binary_bp: add_bp/subtract_bp/multiply_bp reduce eps onto each broadcast operand like CPU")
+    void testBroadcastBinaryBpMatchesCpuSemantics(DataType dt) {
+        requireTrainingDtype(dt);
+        long[][][] cases = {
+                {{3, 3}, {3, 3}},
+                {{3, 3}, {1, 3}},
+                {{3, 3}, {3}},
+                {{2, 3, 4}, {3, 1}},
+                {{1, 4}, {3, 1}},
+                {{3, 3}, {}},
+        };
+        for (String op : new String[]{"add_bp", "subtract_bp", "multiply_bp"}) {
+            for (long[][] shapes : cases) {
+                long[] xShape = shapes[0];
+                long[] yShape = shapes[1];
+                long[] eShape = broadcastShape(xShape, yShape);
+                double[] x = trainingValues(trainingLength(xShape), 1, 1.5, -0.25, dt);
+                double[] y = trainingValues(trainingLength(yShape), 2, 1.25, 0.5, dt);
+                double[] e = trainingValues(trainingLength(eShape), 3, 0.75, -0.125, dt);
+                double[] gx = new double[x.length];
+                double[] gy = new double[y.length];
+                for (int i = 0; i < e.length; i++) {
+                    int xi = broadcastSourceIndex(i, eShape, xShape);
+                    int yi = broadcastSourceIndex(i, eShape, yShape);
+                    switch (op) {
+                        case "add_bp":
+                            gx[xi] += e[i];
+                            gy[yi] += e[i];
+                            break;
+                        case "subtract_bp":
+                            gx[xi] += e[i];
+                            gy[yi] -= e[i];
+                            break;
+                        default:
+                            gx[xi] += e[i] * y[yi];
+                            gy[yi] += e[i] * x[xi];
+                            break;
+                    }
+                }
+                INDArray gradX = trainingZeros(xShape, dt);
+                INDArray gradY = trainingZeros(yShape, dt);
+                Nd4j.exec(DynamicCustomOp.builder(op)
+                        .addInputs(trainingArray(x, xShape, dt), trainingArray(y, yShape, dt),
+                                trainingArray(e, eShape, dt))
+                        .addOutputs(gradX, gradY)
+                        .build());
+                String context = op + " " + dt + " x" + Arrays.toString(xShape) + " y" + Arrays.toString(yShape);
+                assertTrainingClose(gx, gradX, dt, context + " dL/dx");
+                assertTrainingClose(gy, gradY, dt, context + " dL/dy");
+            }
+        }
+        log.info("TRAIN.binary_bp: PASS dtype={}", dt);
+    }
+
+    /**
+     * TRAIN.matmul_bp: with G = tZ ? eps^T : eps, dL/d op(x) = alpha * G * op(y)^T
+     * and dL/d op(y) = alpha * op(x)^T * G, each stored back through its own
+     * transpose. Covers all eight tX/tY/tZ combinations at rank 2 and rank 3
+     * (equal batch), non-square operands, and a TArg alpha.
+     */
+    @ParameterizedTest(name = "{0}")
+    @EnumSource(value = DataType.class, names = {"FLOAT", "DOUBLE"})
+    @DisplayName("TRAIN.matmul_bp: every tX/tY/tZ combination, rank 3 and alpha match CPU matmul_bp")
+    void testMatmulBpMatchesCpuSemantics(DataType dt) {
+        requireTrainingDtype(dt);
+        for (int batch : new int[]{0, 2}) {
+            for (int mask = 0; mask < 8; mask++) {
+                boolean tX = (mask & 1) != 0;
+                boolean tY = (mask & 2) != 0;
+                boolean tZ = (mask & 4) != 0;
+                double[] alphas = (mask == 0 || mask == 7) ? new double[]{1.0, 0.75} : new double[]{1.0};
+                for (double alpha : alphas) {
+                    runMatmulBpCase(dt, batch, 3, 4, 2, tX, tY, tZ, alpha);
+                }
+            }
+        }
+        log.info("TRAIN.matmul_bp: PASS dtype={}", dt);
+    }
+
+    private static long[] matmulOperandShape(int batch, long rows, long cols) {
+        return batch == 0 ? new long[]{rows, cols} : new long[]{batch, rows, cols};
+    }
+
+    private static void runMatmulBpCase(DataType dt, int batch, int rows, int inner, int cols,
+                                        boolean tX, boolean tY, boolean tZ, double alpha) {
+        long[] xShape = matmulOperandShape(batch, tX ? inner : rows, tX ? rows : inner);
+        long[] yShape = matmulOperandShape(batch, tY ? cols : inner, tY ? inner : cols);
+        long[] eShape = matmulOperandShape(batch, tZ ? cols : rows, tZ ? rows : cols);
+        double[] x = trainingValues(trainingLength(xShape), 4, 0.8, 0.1, dt);
+        double[] y = trainingValues(trainingLength(yShape), 5, 0.6, -0.2, dt);
+        double[] e = trainingValues(trainingLength(eShape), 6, 0.5, 0.05, dt);
+        double[] dx = new double[x.length];
+        double[] dy = new double[y.length];
+        int batches = Math.max(batch, 1);
+        for (int b = 0; b < batches; b++) {
+            int xBase = b * rows * inner;
+            int yBase = b * inner * cols;
+            int eBase = b * rows * cols;
+            for (int i = 0; i < rows; i++) {
+                for (int k = 0; k < inner; k++) {
+                    double acc = 0.0;
+                    for (int j = 0; j < cols; j++) {
+                        int g = eBase + (tZ ? j * rows + i : i * cols + j);
+                        int opY = yBase + (tY ? j * inner + k : k * cols + j);
+                        acc += e[g] * y[opY];
+                    }
+                    dx[xBase + (tX ? k * rows + i : i * inner + k)] = alpha * acc;
+                }
+            }
+            for (int k = 0; k < inner; k++) {
+                for (int j = 0; j < cols; j++) {
+                    double acc = 0.0;
+                    for (int i = 0; i < rows; i++) {
+                        int opX = xBase + (tX ? k * rows + i : i * inner + k);
+                        int g = eBase + (tZ ? j * rows + i : i * cols + j);
+                        acc += x[opX] * e[g];
+                    }
+                    dy[yBase + (tY ? j * inner + k : k * cols + j)] = alpha * acc;
+                }
+            }
+        }
+        INDArray gradX = trainingZeros(xShape, dt);
+        INDArray gradY = trainingZeros(yShape, dt);
+        MmulBp op = new MmulBp(trainingArray(x, xShape, dt), trainingArray(y, yShape, dt),
+                trainingArray(e, eShape, dt), gradX, gradY, new MMulTranspose(tX, tY, tZ));
+        if (alpha != 1.0) {
+            op.addTArgument(alpha);
+        }
+        Nd4j.exec(op);
+        String context = "matmul_bp " + dt + " batch=" + batch + " tX=" + tX + " tY=" + tY
+                + " tZ=" + tZ + " alpha=" + alpha;
+        assertTrainingClose(dx, gradX, dt, context + " dL/dx");
+        assertTrainingClose(dy, gradY, dt, context + " dL/dy");
+    }
+
+    /**
+     * TRAIN.mean_sqerr_loss_grad: (predictions, weights, labels) -> (dL/dp,
+     * dL/dw, dL/dl) for reduction modes 0 (treated as 1), 1, 2 and 3, with a
+     * rank-0 weight (nonzero and zero, exercising DivideNoNan), row and column
+     * broadcast weights and full weights containing a zero (nonzero-count path).
+     */
+    @ParameterizedTest(name = "{0}")
+    @EnumSource(value = DataType.class, names = {"FLOAT", "DOUBLE"})
+    @DisplayName("TRAIN.mean_sqerr_loss_grad: modes 0-3 with scalar, broadcast and full weights match CPU")
+    void testMeanSqErrLossGradMatchesCpuSemantics(DataType dt) {
+        requireTrainingDtype(dt);
+        long[] shape = {3, 4};
+        int n = trainingLength(shape);
+        double[] predictions = trainingValues(n, 7, 1.2, 0.3, dt);
+        double[] labels = trainingValues(n, 8, 0.9, -0.1, dt);
+        long[][] weightShapes = {{}, {}, {1, 4}, {3, 1}, {3, 4}};
+        for (int mode = 0; mode <= 3; mode++) {
+            for (int c = 0; c < weightShapes.length; c++) {
+                long[] wShape = weightShapes[c];
+                double[] weights = trainingValues(trainingLength(wShape), 9 + c, 0.4, 0.6, dt);
+                if (c == 1) {
+                    weights[0] = 0.0;
+                } else if (c >= 2) {
+                    weights[1] = 0.0;
+                }
+                runMeanSqErrGradCase(dt, mode, shape, predictions, labels, wShape, weights);
+            }
+        }
+        log.info("TRAIN.mean_sqerr_loss_grad: PASS dtype={}", dt);
+    }
+
+    private static void runMeanSqErrGradCase(DataType dt, int mode, long[] shape, double[] p, double[] l,
+                                             long[] wShape, double[] w) {
+        int n = p.length;
+        boolean scalarWeight = wShape.length == 0;
+        double[] wb = new double[n];
+        double[] diff = new double[n];
+        double[] sq = new double[n];
+        double sumE = 0.0;
+        double sumW = 0.0;
+        double sumEW = 0.0;
+        int nonZero = 0;
+        for (int i = 0; i < n; i++) {
+            wb[i] = w[broadcastSourceIndex(i, shape, wShape)];
+            diff[i] = p[i] - l[i];
+            sq[i] = diff[i] * diff[i];
+            sumE += sq[i];
+            sumW += wb[i];
+            sumEW += sq[i] * wb[i];
+            if (wb[i] != 0.0) nonZero++;
+        }
+        double[] dp = new double[n];
+        double[] dw = new double[w.length];
+        switch (mode == 0 ? 1 : mode) {
+            case 1:
+                for (int i = 0; i < n; i++) dp[i] = 2.0 * diff[i] * wb[i];
+                if (scalarWeight) {
+                    dw[0] = sumE;
+                } else {
+                    for (int i = 0; i < n; i++) dw[broadcastSourceIndex(i, shape, wShape)] += sq[i];
+                }
+                break;
+            case 2: {
+                double den = scalarWeight ? w[0] * n : sumW;
+                for (int i = 0; i < n; i++) dp[i] = 2.0 * diff[i] * divNoNan(wb[i], den);
+                if (!scalarWeight) {
+                    for (int i = 0; i < n; i++) {
+                        dw[broadcastSourceIndex(i, shape, wShape)] += divNoNan(sq[i] * den - sumEW, den * den);
+                    }
+                }
+                break;
+            }
+            default: {
+                double count = scalarWeight ? (w[0] != 0.0 ? n : 0) : nonZero;
+                for (int i = 0; i < n; i++) dp[i] = 2.0 * diff[i] * divNoNan(wb[i], count);
+                if (scalarWeight) {
+                    dw[0] = divNoNan(sumE, count);
+                } else {
+                    for (int i = 0; i < n; i++) dw[broadcastSourceIndex(i, shape, wShape)] += sq[i];
+                    for (int k = 0; k < dw.length; k++) dw[k] = divNoNan(dw[k], count);
+                }
+                break;
+            }
+        }
+        double[] dl = new double[n];
+        for (int i = 0; i < n; i++) dl[i] = -dp[i];
+
+        INDArray dLdp = trainingZeros(shape, dt);
+        INDArray dLdw = trainingZeros(wShape, dt);
+        INDArray dLdl = trainingZeros(shape, dt);
+        Nd4j.exec(DynamicCustomOp.builder("mean_sqerr_loss_grad")
+                .addInputs(trainingArray(p, shape, dt), trainingArray(w, wShape, dt), trainingArray(l, shape, dt))
+                .addOutputs(dLdp, dLdw, dLdl)
+                .addIntegerArguments(mode)
+                .build());
+        String context = "mean_sqerr_loss_grad " + dt + " mode=" + mode + " weights" + Arrays.toString(wShape)
+                + " w[0]=" + w[0];
+        assertTrainingClose(dp, dLdp, dt, context + " dL/dp");
+        assertTrainingClose(dw, dLdw, dt, context + " dL/dw");
+        assertTrainingClose(dl, dLdl, dt, context + " dL/dl");
+    }
+
+    /**
+     * TRAIN.updaters: each optimizer updater runs three iterations in place
+     * (outputs are the gradient and state arrays, the SameDiff training form),
+     * carrying its state across iterations, and matches the CPU per-element
+     * equations; Adam additionally runs out of place and must leave its inputs
+     * untouched.
+     */
+    @ParameterizedTest(name = "{0}")
+    @EnumSource(value = DataType.class, names = {"FLOAT", "DOUBLE"})
+    @DisplayName("TRAIN.updaters: every optimizer updater matches CPU over 3 in-place iterations")
+    void testOptimizerUpdatersMatchCpuSemantics(DataType dt) {
+        requireTrainingDtype(dt);
+        final double lr = 0.05;
+        final double momentum = 0.9;
+        final double rho = 0.95;
+        final double decay = 0.95;
+        final double beta1 = 0.9;
+        final double beta2 = 0.999;
+        final double eps = 1e-6;
+
+        runUpdaterCase(dt, "sgd_updater", "",
+                (a, t) -> new SgdUpdater(a[0], lr),
+                (v, e, t) -> v[0][e] = lr * v[0][e]);
+
+        runUpdaterCase(dt, "nesterovs_updater", "S",
+                (a, t) -> new NesterovsUpdater(a[0], a[1], lr, momentum),
+                (v, e, t) -> {
+                    double g = v[0][e];
+                    double prev = momentum * v[1][e];
+                    double state = prev - lr * g;
+                    v[1][e] = state;
+                    v[0][e] = prev + (-momentum - 1.0) * state;
+                });
+
+        runUpdaterCase(dt, "ada_grad_updater", "P",
+                (a, t) -> new AdaGradUpdater(a[0], a[1], lr, eps),
+                (v, e, t) -> {
+                    double g = v[0][e];
+                    double state = v[1][e] + g * g;
+                    v[1][e] = state;
+                    v[0][e] = (lr * g) / (Math.sqrt(state) + eps);
+                });
+
+        runUpdaterCase(dt, "rms_prop_updater", "P",
+                (a, t) -> new RmsPropUpdater(a[0], a[1], lr, decay, eps),
+                (v, e, t) -> {
+                    double g = v[0][e];
+                    double state = v[1][e] * decay + g * g * (1.0 - decay);
+                    v[1][e] = state;
+                    v[0][e] = (lr * g) / (Math.sqrt(state) + eps);
+                });
+
+        runUpdaterCase(dt, "ada_delta_updater", "PP",
+                (a, t) -> new AdaDeltaUpdater(a[0], a[1], a[2], rho, eps),
+                (v, e, t) -> {
+                    double g = v[0][e];
+                    double msg = rho * v[1][e] + g * g * (1.0 - rho);
+                    double update = g * (Math.sqrt(v[2][e] + eps) / Math.sqrt(msg + eps));
+                    double msdx = rho * v[2][e] + update * update * (1.0 - rho);
+                    v[1][e] = msg;
+                    v[2][e] = msdx;
+                    v[0][e] = update;
+                });
+
+        UpdaterOracleStep adam = (v, e, t) -> {
+            double g = v[0][e];
+            double m = beta1 * v[2][e] + g * (1.0 - beta1);
+            double u = beta2 * v[1][e] + g * g * (1.0 - beta2);
+            v[1][e] = u;
+            v[2][e] = m;
+            v[0][e] = (m * biasCorrectedStep(lr, beta1, beta2, t)) / (Math.sqrt(u) + eps);
+        };
+        runUpdaterCase(dt, "adam_updater", "PS",
+                (a, t) -> new AdamUpdater(a[0], a[1], a[2], lr, beta1, beta2, eps, t),
+                adam);
+
+        runUpdaterCase(dt, "adabelief_updater", "PS",
+                (a, t) -> new AdaBeliefUpdater(a[0], a[1], a[2], lr, beta1, beta2, eps, t),
+                (v, e, t) -> {
+                    double g = v[0][e];
+                    double m = beta1 * v[2][e] + g * (1.0 - beta1);
+                    double u = beta2 * v[1][e] + (g - m) * (g - m) * (1.0 - beta2) + eps;
+                    v[1][e] = u;
+                    v[2][e] = m;
+                    v[0][e] = (m * biasCorrectedStep(lr, beta1, beta2, t)) / (Math.sqrt(u) + eps);
+                });
+
+        runUpdaterCase(dt, "ada_max_updater", "PS",
+                (a, t) -> new AdaMaxUpdater(a[0], a[1], a[2], lr, beta1, beta2, eps, t),
+                (v, e, t) -> {
+                    double g = v[0][e];
+                    double m = beta1 * v[2][e] + g * (1.0 - beta1);
+                    double u = Math.max(beta2 * v[1][e], Math.abs(g)) + 1e-32;
+                    v[1][e] = u;
+                    v[2][e] = m;
+                    v[0][e] = m * (lr / (1.0 - Math.pow(beta1, t + 1))) / u;
+                });
+
+        runUpdaterCase(dt, "nadam_updater", "PS",
+                (a, t) -> new NadamUpdater(a[0], a[1], a[2], lr, beta1, beta2, eps, t),
+                (v, e, t) -> {
+                    double g = v[0][e];
+                    double oneMinusBeta1Grad = g * (1.0 - beta1);
+                    double m = beta1 * v[2][e] + oneMinusBeta1Grad;
+                    double vel = beta2 * v[1][e] + g * g * (1.0 - beta2);
+                    v[1][e] = vel;
+                    v[2][e] = m;
+                    v[0][e] = (lr * ((m * beta1 + oneMinusBeta1Grad) / (1.0 - Math.pow(beta1, t + 1))))
+                            / (Math.sqrt(vel) + eps);
+                });
+
+        runUpdaterCase(dt, "ams_grad_updater", "PSP",
+                (a, t) -> new AmsGradUpdater(a[0], a[1], a[2], a[3], lr, beta1, beta2, eps, t),
+                (v, e, t) -> {
+                    double g = v[0][e];
+                    double m = beta1 * v[2][e] + g * (1.0 - beta1);
+                    double vel = beta2 * v[1][e] + g * g * (1.0 - beta2);
+                    double h = Math.max(v[3][e], vel);
+                    v[1][e] = vel;
+                    v[2][e] = m;
+                    v[3][e] = h;
+                    v[0][e] = biasCorrectedStep(lr, beta1, beta2, t) * m / (Math.sqrt(h) + eps);
+                });
+
+        // Out-of-place form: distinct update/state outputs; the inputs must stay untouched.
+        long[] shape = {4, 3};
+        int n = trainingLength(shape);
+        double[] g = trainingValues(n, 40, 0.7, 0.05, dt);
+        double[] u = trainingValues(n, 41, 0.05, 0.06, dt);
+        double[] m = trainingValues(n, 42, 0.3, 0.0, dt);
+        INDArray gIn = trainingArray(g, shape, dt);
+        INDArray uIn = trainingArray(u, shape, dt);
+        INDArray mIn = trainingArray(m, shape, dt);
+        INDArray update = trainingZeros(shape, dt);
+        INDArray uOut = trainingZeros(shape, dt);
+        INDArray mOut = trainingZeros(shape, dt);
+        Nd4j.exec(new AdamUpdater(gIn, uIn, mIn, update, uOut, mOut, lr, beta1, beta2, eps, 1));
+        double[][] expected = {g.clone(), u.clone(), m.clone()};
+        for (int e = 0; e < n; e++) adam.apply(expected, e, 1);
+        assertTrainingClose(expected[0], update, dt, "adam_updater out-of-place " + dt + " update");
+        assertTrainingClose(expected[1], uOut, dt, "adam_updater out-of-place " + dt + " stateU");
+        assertTrainingClose(expected[2], mOut, dt, "adam_updater out-of-place " + dt + " stateM");
+        assertTrainingClose(g, gIn, dt, "adam_updater out-of-place " + dt + " gradient input untouched");
+        assertTrainingClose(u, uIn, dt, "adam_updater out-of-place " + dt + " stateU input untouched");
+        assertTrainingClose(m, mIn, dt, "adam_updater out-of-place " + dt + " stateM input untouched");
+        log.info("TRAIN.updaters: PASS dtype={}", dt);
+    }
+
+    /**
+     * Runs one updater for three in-place iterations. {@code stateKinds} has one
+     * character per state operand: 'P' for a nonnegative second-moment state,
+     * 'S' for a signed state.
+     */
+    private static void runUpdaterCase(DataType dt, String name, String stateKinds,
+                                       UpdaterOpFactory factory, UpdaterOracleStep oracle) {
+        final long[] shape = {3, 5};
+        final int n = trainingLength(shape);
+        final int operands = 1 + stateKinds.length();
+        double[][] expected = new double[operands][];
+        INDArray[] states = new INDArray[operands];
+        for (int s = 1; s < operands; s++) {
+            boolean positive = stateKinds.charAt(s - 1) == 'P';
+            expected[s] = trainingValues(n, 20 + s, positive ? 0.05 : 0.3, positive ? 0.06 : 0.0, dt);
+            states[s] = trainingArray(expected[s], shape, dt);
+        }
+        for (int iteration = 0; iteration < 3; iteration++) {
+            expected[0] = trainingValues(n, 30 + iteration, 0.7, 0.05, dt);
+            INDArray[] arrays = states.clone();
+            arrays[0] = trainingArray(expected[0], shape, dt);
+            Nd4j.exec(factory.create(arrays, iteration));
+            for (int e = 0; e < n; e++) oracle.apply(expected, e, iteration);
+            for (double[] values : expected) roundToStorage(values, dt);
+            String context = name + " " + dt + " iteration " + iteration;
+            assertTrainingClose(expected[0], arrays[0], dt, context + " update");
+            for (int s = 1; s < operands; s++) {
+                assertTrainingClose(expected[s], states[s], dt, context + " state " + s);
+            }
+        }
+    }
 }

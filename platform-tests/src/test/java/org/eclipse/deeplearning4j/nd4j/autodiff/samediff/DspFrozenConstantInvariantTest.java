@@ -27,6 +27,7 @@ import org.junit.jupiter.api.Test;
 import org.nd4j.common.tests.tags.TagNames;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.execution.DspHandle;
@@ -37,10 +38,13 @@ import org.nd4j.autodiff.samediff.internal.InferenceSession;
 import org.nd4j.common.config.ND4JSystemProperties;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.impl.shape.BroadcastDynamicShape;
+import org.nd4j.linalg.api.ops.impl.shape.ReductionShape;
 import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -373,6 +377,201 @@ public class DspFrozenConstantInvariantTest {
                     }
                 }
             }
+        }
+    }
+
+    // Metadata outputs describe shapes, but their VALUES can depend on live controls.
+    // Keep every input/output extent fixed across the freeze transition so a shape-key
+    // change cannot mask a stale FROZEN_CONSTANT or a captured host decision.
+    static Stream<GraphExecutionMode> metadataExecutionModes() {
+        return DspSlotLifecycleAuditTest.executionModes().stream();
+    }
+
+    @ParameterizedTest(name = "broadcastMetadataValuesLive_{0}")
+    @MethodSource("metadataExecutionModes")
+    public void testBroadcastMetadataValuesStayLiveAtFixedShape(GraphExecutionMode mode) {
+        sd = SameDiff.create();
+        SDVariable shape = sd.placeHolder("shape_values", DataType.INT, 2);
+        SDVariable other = sd.constant("other_shape", Nd4j.createFromArray(1, 3));
+        SDVariable metadata = new BroadcastDynamicShape(sd, shape, other).outputVariable();
+        SDVariable constantShape = sd.constant("constant_shape", Nd4j.createFromArray(2, 1));
+        SDVariable constantMetadata = new BroadcastDynamicShape(sd, constantShape, other).outputVariable();
+        DspHandle handle = configureMetadataGraph(metadata, constantMetadata, shape, mode);
+
+        int[][] values = {{2, 1}, {4, 1}, {2, 1}};
+        long[][] expected = {{2, 3}, {4, 3}, {2, 3}};
+        long warmedPlanAddress = 0;
+        try (INDArray input = Nd4j.createFromArray(2, 1)) {
+            Map<String, INDArray> inputs = Map.of("shape_values", input);
+            for (int state = 0; state < values.length; state++) {
+                input.putScalar(0, values[state][0]);
+                input.putScalar(1, values[state][1]);
+                for (int repetition = 0; repetition < 6; repetition++) {
+                    String context = "broadcast, mode=" + mode + ", state=" + state
+                            + ", repetition=" + repetition;
+                    assertMetadataOutputs(inputs, DataType.INT, expected[state], new long[]{2, 3},
+                            2, context);
+                    assertTrue(handle.isCompiled(), "Must exercise native DSP: " + context);
+                    if (state > 0) {
+                        assertEquals(warmedPlanAddress, handle.getNativePlanHandle().address(),
+                                "Same-shaped controls must reuse the frozen plan: " + context);
+                    } else if (repetition == 5) {
+                        warmedPlanAddress = handle.getNativePlanHandle().address();
+                    }
+                }
+                assertMetadataFreezeClassification(handle, mode, "broadcast_dynamic_shape",
+                        "broadcast, mode=" + mode + ", state=" + state);
+            }
+        }
+        assertMetadataReplayProgress(handle, mode);
+    }
+
+    @ParameterizedTest(name = "reductionMetadataValuesLive_{0}")
+    @MethodSource("metadataExecutionModes")
+    public void testReductionMetadataValuesStayLiveAtFixedShape(GraphExecutionMode mode) {
+        sd = SameDiff.create();
+        SDVariable shape = sd.placeHolder("shape_values", DataType.LONG, 3);
+        SDVariable axis = sd.placeHolder("axis_values", DataType.LONG, 1);
+        SDVariable metadata = new ReductionShape(sd, shape, axis, false).outputVariable();
+        SDVariable constantShape = sd.constant("constant_shape", Nd4j.createFromArray(2L, 3L, 4L));
+        SDVariable constantAxis = sd.constant("constant_axis", Nd4j.createFromArray(0L));
+        SDVariable constantMetadata = new ReductionShape(sd, constantShape, constantAxis, false)
+                .outputVariable();
+        DspHandle handle = configureMetadataGraph(metadata, constantMetadata, shape, mode);
+
+        long[][] values = {{2, 3, 4}, {2, 3, 4}, {5, 3, 7}, {5, 6, 7}, {2, 3, 4}};
+        long[] axes = {0, 1, 1, 0, 0};
+        long[][] expected = {{3, 4}, {2, 4}, {5, 7}, {6, 7}, {3, 4}};
+        long warmedPlanAddress = 0;
+        try (INDArray input = Nd4j.createFromArray(2L, 3L, 4L);
+             INDArray axisInput = Nd4j.createFromArray(0L)) {
+            Map<String, INDArray> inputs = Map.of("shape_values", input, "axis_values", axisInput);
+            for (int state = 0; state < values.length; state++) {
+                for (int i = 0; i < values[state].length; i++) {
+                    input.putScalar(i, values[state][i]);
+                }
+                axisInput.putScalar(0, axes[state]);
+                for (int repetition = 0; repetition < 6; repetition++) {
+                    String context = "reduction, mode=" + mode + ", state=" + state
+                            + ", repetition=" + repetition;
+                    assertMetadataOutputs(inputs, DataType.LONG, expected[state], new long[]{3, 4},
+                            3, context);
+                    assertTrue(handle.isCompiled(), "Must exercise native DSP: " + context);
+                    if (state > 0) {
+                        assertEquals(warmedPlanAddress, handle.getNativePlanHandle().address(),
+                                "Same-shaped controls must reuse the frozen plan: " + context);
+                    } else if (repetition == 5) {
+                        warmedPlanAddress = handle.getNativePlanHandle().address();
+                    }
+                }
+                assertMetadataFreezeClassification(handle, mode, "evaluate_reduction_shape",
+                        "reduction, mode=" + mode + ", state=" + state);
+            }
+        }
+        assertMetadataReplayProgress(handle, mode);
+    }
+
+    private DspHandle configureMetadataGraph(SDVariable metadata, SDVariable constantMetadata,
+                                             SDVariable input, GraphExecutionMode mode) {
+        metadata.rename("metadata");
+        constantMetadata.rename("constant_metadata");
+        SDVariable inputShape = sd.shape("input_shape", input);
+        inputShape.add("input_shape_consumer", sd.constant("one", Nd4j.createFromArray(1L)));
+        // Consume metadata as VALUES in device math, not as a reshape control. The
+        // identity matmul supplies real replay work downstream of the live host gap.
+        SDVariable column = sd.reshape("metadata_column", metadata.castTo("metadata_float", DataType.FLOAT),
+                2, 1);
+        sd.mmul("output", sd.constant("identity", Nd4j.eye(2).castTo(DataType.FLOAT)), column);
+        sd.setOutputs("metadata", "constant_metadata", "input_shape", "input_shape_consumer", "output");
+        sd.setGraphExecutionMode(mode);
+        return new DspHandle(sd);
+    }
+
+    private void assertMetadataOutputs(Map<String, INDArray> inputs, DataType metadataType,
+                                       long[] expected, long[] constantExpected, int inputLength,
+                                       String context) {
+        Map<String, INDArray> outputs = sd.output(inputs, "metadata", "constant_metadata",
+                "input_shape", "input_shape_consumer", "output");
+        assertIntegerMetadata(outputs.get("metadata"), metadataType, expected, context);
+        assertIntegerMetadata(outputs.get("constant_metadata"), metadataType, constantExpected, context);
+        assertIntegerMetadata(outputs.get("input_shape"), DataType.LONG, new long[]{inputLength}, context);
+        assertIntegerMetadata(outputs.get("input_shape_consumer"), DataType.LONG,
+                new long[]{inputLength + 1}, context);
+        INDArray consumer = outputs.get("output");
+        assertNotNull(consumer, context);
+        assertEquals(DataType.FLOAT, consumer.dataType(), context);
+        assertArrayEquals(new long[]{2, 1}, consumer.shape(), context);
+        try (INDArray snapshot = consumer.dup('c')) {
+            assertArrayEquals(new float[]{expected[0], expected[1]}, snapshot.data().asFloat(), 0.0f,
+                    "Downstream replay must consume current metadata values: " + context);
+        }
+    }
+
+    private void assertIntegerMetadata(INDArray actual, DataType type, long[] expected, String context) {
+        assertNotNull(actual, context);
+        assertEquals(type, actual.dataType(), context);
+        assertArrayEquals(new long[]{expected.length}, actual.shape(), context);
+        try (INDArray snapshot = actual.dup('c')) {
+            assertArrayEquals(expected, snapshot.data().asLong(), "Exact metadata values: " + context);
+        }
+    }
+
+    private void assertMetadataFreezeClassification(DspHandle handle, GraphExecutionMode mode,
+                                                    String opName, String context) {
+        assertEquals(2, handle.allSlotsForOp(opName).size(),
+                "Live and constant-only metadata ops must both remain in the plan: " + context);
+        assertFrozenOutput(handle, "metadata", false, context);
+        assertFrozenOutput(handle, "metadata_float", false, context);
+        assertFrozenOutput(handle, "output", false, context);
+        // The explicit SLOT_BY_SLOT reference never advances to shape freezing.
+        // Every other supported mode must freeze only the invariant branches.
+        boolean freezesConstants = mode != GraphExecutionMode.SLOT_BY_SLOT;
+        if (freezesConstants) {
+            assertTrue(handle.frozenExecCount() > 1,
+                    "Each control state must execute repeatedly after freeze: " + context);
+        }
+        assertFrozenOutput(handle, "constant_metadata", freezesConstants, context);
+        assertFrozenOutput(handle, "input_shape", freezesConstants, context);
+        assertFrozenOutput(handle, "input_shape_consumer", freezesConstants, context);
+        DynamicShapeSlot[] slots = sd.getOrCreateSession().getDynamicShapePlanExecutor()
+                .getCurrentPlan().getSlots();
+        for (int slotIndex : handle.allSlotsForOp(opName)) {
+            assertFalse(slots[slotIndex].isOutputShapeDependsOnInputValues(),
+                    "Fixed-length metadata must not be made live by false shape-value hashing: " + context);
+        }
+    }
+
+    private void assertFrozenOutput(DspHandle handle, String variable, boolean frozen, String context) {
+        DynamicShapeSlot[] slots = sd.getOrCreateSession().getDynamicShapePlanExecutor()
+                .getCurrentPlan().getSlots();
+        for (int slotIndex = 0; slotIndex < slots.length; slotIndex++) {
+            for (String output : slots[slotIndex].getOutputVarNames()) {
+                if (variable.equals(output)) {
+                    int state = handle.slotState(slotIndex);
+                    if (frozen) {
+                        assertEquals(SlotState.FROZEN_CONSTANT.getNativeCode(), state,
+                                variable + " must retain constant-only freezing: " + context);
+                    } else {
+                        assertNotEquals(SlotState.FROZEN_CONSTANT.getNativeCode(), state,
+                                variable + " must remain live in this controlled mode: " + context);
+                    }
+                    return;
+                }
+            }
+        }
+        fail("Missing output slot " + variable + ": " + context);
+    }
+
+    private void assertMetadataReplayProgress(DspHandle handle, GraphExecutionMode mode) {
+        if (mode == GraphExecutionMode.SLOT_BY_SLOT) {
+            assertFalse(handle.lifecycleSnapshot().isShapesFrozenOrReplaying(),
+                    "Explicit slot-by-slot reference must remain unfrozen: " + mode);
+        } else {
+            assertTrue(handle.frozenExecCount() > 1, "Must execute repeatedly after freeze: " + mode);
+        }
+        if (Nd4j.backends().isCudaAvailable() && mode == GraphExecutionMode.CUDA_GRAPHS) {
+            assertTrue(handle.numCapturedGraphSegments() > 0, "Must capture downstream math: " + mode);
+            assertTrue(handle.totalGraphReplays() > 0, "Must replay downstream math: " + mode);
         }
     }
 

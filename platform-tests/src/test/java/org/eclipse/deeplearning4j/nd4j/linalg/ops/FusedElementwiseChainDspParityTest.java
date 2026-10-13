@@ -273,6 +273,29 @@ public class FusedElementwiseChainDspParityTest extends BaseNd4jTestWithBackends
     }
 
     /**
+     * An empty batch after the freeze with no fused run: the first multiply has two
+     * consumers, and the add's second operand is that multiply's output rather than an
+     * external input, so nothing chains and every slot runs on its own. Each empty output
+     * stays bound and is reused on the next empty step, then replaced when the batch grows
+     * again.
+     */
+    @Test
+    public void testEmptyBatchAfterFreezeUnfusedSlot() {
+        for (DataType dtype : STORAGE) {
+            List<INDArray> inputs = new ArrayList<>(steps(dtype, 0, STEPS, 3, 16));
+            inputs.addAll(steps(dtype, STEPS, 2, 0, 16));
+            inputs.addAll(steps(dtype, STEPS + 2, 3, 3, 16));
+            assertDspMatchesEager(dtype + " empty batch, unfused slot", dtype, new long[]{-1, 16}, inputs,
+                    (sd, x, t) -> {
+                        SDVariable y = ramp(sd, "y", t, 16, 0.75, -0.09375);
+                        SDVariable w = ramp(sd, "w", t, 16, -1.25, 0.15625);
+                        SDVariable product = x.mul(y);
+                        product.mul(w).add("out", product);
+                    }, new int[]{0, 0}, "out");
+        }
+    }
+
+    /**
      * Builds the graph twice: a reference that runs op by op without a plan, and a plan run
      * through emulated replay. Every step's outputs must match bit for bit.
      *
@@ -289,6 +312,11 @@ public class FusedElementwiseChainDspParityTest extends BaseNd4jTestWithBackends
             reference.setDspNativeAutoCompileEnabled(false);
             DspDebugger debugger = DspDebugger.attach(dsp);
             dsp.setGraphExecutionMode(GraphExecutionMode.EMULATED_REPLAY);
+            // Fusion never spans a device boundary, and default placement splits even a
+            // 3-slot plan across GPUs by the free memory each has left, which depends on what
+            // earlier tests in the fork hold. Keep the plan on one device.
+            dsp.compileDynamicShapePlan(outputs).assignDevices(Collections.singletonMap(
+                    Nd4j.getAffinityManager().getDeviceForCurrentThread(), 1L));
 
             for (int step = 0; step < inputs.size(); step++) {
                 INDArray input = inputs.get(step);

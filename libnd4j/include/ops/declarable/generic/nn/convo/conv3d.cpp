@@ -56,7 +56,7 @@ CUSTOM_OP_IMPL(conv3dnew, 2, 1, false, 0, 13) {
   LongType dD = INT_ARG(9);                                                          // dilations depth
   LongType dH = INT_ARG(10);                                                         // dilations height
   LongType dW = INT_ARG(11);                                                         // dilations width
-  int paddingMode = INT_ARG(12);                                                // 0-SAME,  1-VALID
+  int paddingMode = INT_ARG(12);                                                // 0-VALID, 1-SAME
   int isNCDHW = block.getIArguments()->size() > 13 ? !INT_ARG(13) : 1;          // INT_ARG(13): 1-NDHWC, 0-NCDHW
   int wFormat = block.getIArguments()->size() > 14
                 ? INT_ARG(14)

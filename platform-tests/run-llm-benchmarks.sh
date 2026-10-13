@@ -233,6 +233,7 @@ echo ""
 
 # ─── Run benchmark ───────────────────────────────────────────────────
 
+RUN_START=$(date +%s)
 set +e
 $MVN test \
   -Dtest="$TEST_SELECTOR" \
@@ -254,16 +255,29 @@ if [ $BUILD_RESULT -ne 0 ]; then
     echo "  STATUS: FAILED (exit code $BUILD_RESULT)"
 fi
 
+# Maven's aggregate "Tests run:" line is the authority on whether the -Dtest
+# selector matched anything. Surefire reports BUILD SUCCESS for a selector that
+# matches the class but none of its methods, so a zero count must fail here.
+MAVEN_TESTS_RUN=$(awk '/^\[[A-Z]+\] Tests run: [0-9]+, Failures: [0-9]+, Errors: [0-9]+, Skipped: [0-9]+ *$/ { n = $4 + 0 } END { print n + 0 }' "$LOG_FILE")
+if [ $BUILD_RESULT -eq 0 ] && [ "$MAVEN_TESTS_RUN" -eq 0 ]; then
+    echo "  STATUS: FAILED (Maven ran 0 tests — -Dtest=$TEST_SELECTOR matched nothing)"
+    BUILD_RESULT=1
+fi
+
 # ─── Parse results from log ──────────────────────────────────────────
 
+# A surefire report is only evidence for this run if it was written after
+# RUN_START; a report left by an earlier invocation must never be summarized.
 REPORT=""
-if [ -f "$SUREFIRE_XML" ]; then
+if [ -f "$SUREFIRE_XML" ] && [ "$(stat -c %Y "$SUREFIRE_XML")" -ge "$RUN_START" ]; then
     REPORT="$SUREFIRE_XML"
 elif [ -f "$LOG_FILE" ] && [ -s "$LOG_FILE" ]; then
     REPORT="$LOG_FILE"
 fi
 
+SUMMARY_RESULT=0
 if [ -n "$REPORT" ]; then
+    set +e
     python3 - "$REPORT" "$TEST_NAME" <<'PYEOF'
 import sys, re
 
@@ -355,11 +369,22 @@ if fail_results:
 total = len(pass_results) + len(import_results) + len(fail_results)
 passed = len(pass_results) + len(import_results)
 print(f"  Total: {total} benchmarks, {passed} passed, {len(fail_results)} failed")
+if total == 0:
+    print("  STATUS: FAILED — no [PASS]/[FAIL] benchmark lines in this run's output")
+sys.exit(1 if fail_results or total == 0 else 0)
 PYEOF
+    SUMMARY_RESULT=$?
+    set -e
+else
+    echo "  STATUS: FAILED — no report or log produced by this run"
+    SUMMARY_RESULT=1
 fi
 
 echo ""
 echo "  Log: $LOG_FILE"
 echo "═══════════════════════════════════════════════════════════"
 
-exit $BUILD_RESULT
+if [ $BUILD_RESULT -ne 0 ]; then
+    exit $BUILD_RESULT
+fi
+exit $SUMMARY_RESULT

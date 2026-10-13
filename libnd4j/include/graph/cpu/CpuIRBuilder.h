@@ -59,19 +59,54 @@ namespace graph {
  * Unlike TritonIRBuilder (which emits tt.load/tt.store + GPU grid ops),
  * this builder emits:
  *   - func.func @kernel(memref<?xf32>, ...) for each unique buffer arg
- *   - scf.for loops for element-wise, reduction, matmul, data movement
+ *   - scf.for loops for element-wise, reduction and data movement
  *   - memref.load/store for data access
  *   - arith/math ops for fused computation chains
  *
- * Supports ALL op categories from OpCategoryTable:
- *   - BINARY/UNARY_ELEMENTWISE, COMPARISON, LOGICAL, TERNARY, IDENTITY, CAST
- *   - MATMUL (nested loop matmul with K-accumulation)
- *   - REDUCTION (scf.for accumulator loop)
- *   - NORMALIZATION (softmax, layer_norm, rms_norm decomposed)
- *   - SHAPE_MANIPULATION (permute via index remapping, reshape as identity)
- *   - DATA_MOVEMENT (gather, concat, split, tile, scatter_nd)
- *   - CONSTANT_GENERATION (zeros_like, ones_like, range, shape_of)
- *   - CONVOLUTION (nested loop direct conv2d)
+ * Compiles only what it reproduces exactly as the eager kernels compute it. Every buffer is bound
+ * as a flat memref<?xf32> (FLOAT32, dense C-order, logical element i at offset i); admission
+ * (analyzeSegment) and lowering (buildModule) both decline everything else, with a named reason,
+ * so the segment runs natively.
+ *
+ * Compiled:
+ *   - BINARY_ELEMENTWISE: add, subtract, multiply, divide/realdiv, minimum, maximum (select-based),
+ *     floormod, reversedivide, reversesubtract, squaredsubtract; with the math dialect also pow,
+ *     floordiv, swish_mul.
+ *   - UNARY_ELEMENTWISE: relu, relu6, leakyrelu, hardtanh, neg, square, reciprocal, sign, the
+ *     *_scalar ops (operand in tArg 0) and both clipbyvalue forms; with the math dialect also abs,
+ *     sqrt, rsqrt, ceil, floor, round, sin, cos, exp/log (sd_exp [-88, 88] clamp, sd_log
+ *     0 -> SD_EPSILON), log1p (sd_log1p: libm log1pf call, x == -1 -> logf(SD_EPSILON)), sigmoid,
+ *     silu/swish, softplus (sd_log1p of the clamped sd_exp), softsign, elu (alpha * sd_expm1: the
+ *     clamped argument through a libm expm1f call).
+ *   - Legacy TRANSFORM_STRICT activations, admitted only when the slot name AND the legacy strict
+ *     op number name the same ops.h functor: hard_sigmoid (36), erf (45, libm erff call), erfc
+ *     (50, libm erfcf call); with the math dialect tanh (29, the sd_tanh<float> copysign/powf
+ *     form), selu (42), gelu (53, sigmoid form), precise_gelu (55), mish (57).
+ *   - IDENTITY, CAST (f32 -> f32).
+ *   - REDUCTION: declarable reduce_* and legacy stats var/std; iArg axes, f32 accumulation (f64
+ *     two-pass for variance/stdev with bias correction).
+ *   - DATA_MOVEMENT: concat (axis from iArg 0) and tile, with logical-coordinate indexing.
+ *   - SHAPE_MANIPULATION: reshape, expand_dims, squeeze (flat copy); flatten 'c' (flat copies at
+ *     running offsets) and 'f' (dimension 0 fastest per input); permute / transpose (permutation
+ *     from iArgs, or the reversed axes when there is none; an order-preserving one is a flat copy).
+ *
+ * Declined, with the reason admission reports:
+ *   - Declarable tanh / selu / hardsigmoid: they dispatch to platform helpers (oneDNN, MLIR, ACL,
+ *     Accelerate) whose results are not the ops.h formulas.
+ *   - A strict activation name on a slot without the matching legacy number, or a strict number
+ *     under another name; math-dialect activations in a build without the math dialect.
+ *   - COMPARISON, LOGICAL, TERNARY: BOOL outputs/operands cannot be carried by the f32-only ABI.
+ *   - Shape ops taking their shape, permutation or axis from an input tensor: the f32-only ABI
+ *     rejects that operand and the values are not in the kernel cache key.
+ *   - reshape changing the element count (the length-1 broadcast fill), a reshape order marker
+ *     other than -1/-99/-102, a flatten order other than 'c'/'f', flatten_2d, any permutation
+ *     eager would reject; a shape output sharing its input's DataBuffer at another address
+ *     (eager writes nothing there) or overlapping it for anything but an element-for-element copy.
+ *   - Views the plan hands over as strided or F-ordered descriptors (in-plan permute/transpose
+ *     outputs, reshape 'f' views): not dense C-order.
+ *   - Every other DATA_MOVEMENT op (gather, scatter_nd*, top_k, split, stack, ...), MATMUL,
+ *     NORMALIZATION, CONVOLUTION, POOLING, CONSTANT_GENERATION, FUSED_*, ROPE and attention: no
+ *     lowering reproduces the eager kernels.
  */
 class CpuIRBuilder {
  public:
@@ -81,8 +116,11 @@ class CpuIRBuilder {
   // ─── Static analysis methods (no MLIR allocation) ──────────────────────
 
   /**
-   * Check if an op name is supported by the CPU MLIR backend.
-   * Uses the shared OpCategoryTable — accepts ALL categories except UNSUPPORTED.
+   * Name-level pre-filter for segment formation: the op has a CPU MLIR category (the shared
+   * OpCategoryTable, plus the legacy summary-stats names var/std and the legacy strict activation
+   * names, precise_gelu included). Whether a concrete slot is
+   * actually lowered -- exact op, arguments, legacy type, shapes -- is decided per slot by
+   * analyzeSegment, which rejects anything buildModule cannot reproduce exactly.
    */
   static bool isMlirMappable(const std::string& opName);
 
@@ -95,7 +133,8 @@ class CpuIRBuilder {
 
   /**
    * Combined analysis: profile → pattern matching → classify.
-   * Mirrors TritonIRBuilder::analyzeSegment() — accepts all compilable patterns.
+   * canCompile is true only when every slot passes the exact-lowering admission
+   * (op allowlist, arguments, legacy type, arity, FLOAT32 dense operands, shapes).
    */
   static SegmentAnalysis analyzeSegment(NativeSlot* slots, int startSlot, int endSlot,
                                         int totalSlots,
@@ -107,14 +146,15 @@ class CpuIRBuilder {
   /**
    * Build an MLIR module for a fused kernel covering the full segment.
    *
-   * The module contains a single func.func @fused_kernel that handles
-   * all op categories: element-wise loops, matmul nested loops, reduction
-   * accumulators, normalization decompositions, data movement, etc.
+   * The module contains a single func.func @fused_kernel covering the admitted
+   * categories (see the class comment). Admission is re-checked first; any slot
+   * without an exact lowering makes this return a null module, never a module
+   * that computes something different from the eager op.
    *
    * Each op is emitted sequentially in slot order. Element-wise ops are
-   * fused into a single outer loop. Non-element-wise ops (matmul, reduction,
-   * data movement) break out of the element-wise loop and emit their own
-   * loop nests.
+   * fused into a single outer loop. Non-element-wise ops (reduction, data
+   * movement, shape manipulation) break out of the element-wise loop and emit
+   * their own loop nests.
    */
   mlir::OwningOpRef<mlir::ModuleOp> buildModule(
       mlir::MLIRContext* context,
@@ -131,229 +171,108 @@ class CpuIRBuilder {
   static std::unordered_set<int> computeExternallyVisibleOutputs(
       NativeSlot* slots, int startSlot, int endSlot, int totalSlots);
 
+  /**
+   * True when an array can be bound to the kernel ABI as-is. MLIREngine binds every
+   * argument as a flat memref<?xf32> (base = buffer(), offset 0, stride 1), so only
+   * non-empty FLOAT32 arrays whose logical C-order element i lives at buffer offset i
+   * qualify. analyzeSegment rejects segments touching anything else, and
+   * MlirCpuGraphBackend re-checks the live arrays before every execution because the
+   * compiled kernel is cached by shape only.
+   */
+  static bool isFlatF32MemrefCompatible(NDArray* array);
+
  private:
   // ─── Emit helpers (scalar operations inside loop bodies) ──────────────
 
-  /** Binary element-wise: add, sub, mul, div, max, min, pow, atan2, etc. */
+  /**
+   * Binary element-wise op with the native ops.h formula reproduced exactly (f32). Returns a
+   * null Value for any op without an exact lowering; the caller must then discard the module.
+   */
   static mlir::Value emitBinaryElementwise(mlir::OpBuilder& builder, mlir::Location loc,
                                            const std::string& opName,
                                            mlir::Value lhs, mlir::Value rhs,
                                            mlir::Type resultType);
 
-  /** Unary element-wise: relu, sigmoid, tanh, gelu, exp, log, sqrt, etc. */
+  /**
+   * Unary element-wise op (including the tArg-parameterized scalar ops) with the native
+   * formula reproduced exactly (sd_exp clamp, sd_log epsilon, select-based min/max). Returns a
+   * null Value for any op or argument list without an exact lowering.
+   */
   static mlir::Value emitUnaryElementwise(mlir::OpBuilder& builder, mlir::Location loc,
                                           const std::string& opName,
                                           mlir::Value input, mlir::Type resultType,
                                           const double* tArgs, int numTArgs);
 
-  /** Comparison: greater, less, equals, etc. → arith.cmpf → i1 */
-  static mlir::Value emitComparisonOp(mlir::OpBuilder& builder, mlir::Location loc,
-                                      const std::string& opName,
-                                      mlir::Value lhs, mlir::Value rhs);
-
-  /** Ternary: where/select → arith.select */
-  static mlir::Value emitTernaryOp(mlir::OpBuilder& builder, mlir::Location loc,
-                                   const std::string& opName,
-                                   mlir::Value cond, mlir::Value ifTrue, mlir::Value ifFalse);
-
   // ─── Full-array emit helpers (emit their own loop nests) ──────────────
 
   /**
-   * Emit a reduction op (reduce_sum, reduce_max, etc.) as scf.for accumulator.
-   * Reads from inputMemref, writes scalar result to outputMemref[0..nOut].
-   * If keepDims, output has same length as input with reduced dims = 1.
-   * For full reduction: output is a single element.
+   * Emit an axis-aware reduction (reduce_sum, reduce_variance, ...) over a dense C-order
+   * input of shape inputShape, reducing reductionAxes (sorted, unique, in range; empty only
+   * for a rank-0 input). One output element is produced per combination of the non-reduced
+   * dimensions, in C order -- the same flat layout with or without keepDims, so keepDims
+   * only affects the output shape the caller validated. Accumulation follows the native
+   * InterType contract: f32 for the float reductions, f64 two-pass (mean, then
+   * sum((x - mean)^2)) for variance/stdev, which divide by n or n - 1 per biasCorrected and
+   * yield 0 for n <= 1 like SummaryStatsData. Results are cast to elemType only at the store.
+   * Returns false (module must be discarded) for a reduction it cannot lower.
    */
-  static void emitReductionOp(mlir::OpBuilder& builder, mlir::Location loc,
+  static bool emitReductionOp(mlir::OpBuilder& builder, mlir::Location loc,
                                const std::string& opName,
                                mlir::Value inputMemref, mlir::Value outputMemref,
-                               int64_t nElements, mlir::Type elemType);
+                               NDArray* inputArray, NDArray* outputArray,
+                               const std::vector<int>& reductionAxes,
+                               bool biasCorrected, mlir::Type elemType);
 
   /**
-   * Emit a normalization op (softmax, layer_norm, rms_norm) as multi-pass loops.
-   * softmax: max → shifted exp → sum → normalize
-   * layer_norm: mean → variance → normalize
-   * rms_norm: mean_sq → rsqrt → scale
-   */
-  static void emitNormalizationOp(mlir::OpBuilder& builder, mlir::Location loc,
-                                   const std::string& opName,
-                                   mlir::Value inputMemref, mlir::Value outputMemref,
-                                   int64_t nElements, mlir::Type elemType);
-
-  /**
-   * Emit matmul as triple-nested loop: for i in M, for j in N, for k in K.
-   * A[M,K] x B[K,N] → C[M,N]
-   */
-  static void emitMatmulOp(mlir::OpBuilder& builder, mlir::Location loc,
-                            mlir::Value aMemref, mlir::Value bMemref, mlir::Value cMemref,
-                            int64_t M, int64_t N, int64_t K, mlir::Type elemType);
-
-  /**
-   * Emit gather: output[i] = data[indices[i]] (1D simplification).
-   */
-  static void emitGatherOp(mlir::OpBuilder& builder, mlir::Location loc,
-                            mlir::Value dataMemref, mlir::Value indicesMemref,
-                            mlir::Value outputMemref,
-                            int64_t nElements, int gatherAxis,
-                            const std::vector<LongType>& dataShape,
-                            mlir::Type elemType);
-
-  /**
-   * Emit concat along axis: sequential copies from each input.
+   * Emit concat along `axis` with logical-coordinate indexing: element j of input k along the
+   * axis lands at (offset_k + j) of the output axis, every other coordinate unchanged. All
+   * arrays are dense C-order; every input has the output's rank and extents except on `axis`
+   * (validated by admission).
    */
   static void emitConcatOp(mlir::OpBuilder& builder, mlir::Location loc,
                             const std::vector<mlir::Value>& inputMemrefs,
                             mlir::Value outputMemref,
-                            const std::vector<int64_t>& inputLengths,
-                            mlir::Type elemType);
+                            const std::vector<NDArray*>& inputArrays,
+                            NDArray* outputArray,
+                            int axis, mlir::Type elemType);
 
   /**
-   * Emit tile: output = repeated copies of input.
+   * Emit tile with logical-coordinate indexing: out[c] = in[c mod inputShape] per dimension,
+   * which is native tile for any repeats (outputShape[d] = inputShape[d] * reps[d], validated
+   * by admission).
    */
   static void emitTileOp(mlir::OpBuilder& builder, mlir::Location loc,
                           mlir::Value inputMemref, mlir::Value outputMemref,
-                          int64_t inputLen, int64_t outputLen, mlir::Type elemType);
+                          NDArray* inputArray, NDArray* outputArray, mlir::Type elemType);
 
   /**
-   * Emit scatter_nd: copy data to output, then scatter updates at indices.
+   * out[outputOffset + i] = in[i] for i in [0, nElements): the logical C-order assign over dense
+   * C-order buffers (reshape, expand_dims, squeeze, an order-preserving permute, each input of a
+   * 'c' flatten).
    */
-  static void emitScatterNdOp(mlir::OpBuilder& builder, mlir::Location loc,
-                               mlir::Value dataMemref, mlir::Value indicesMemref,
-                               mlir::Value updatesMemref, mlir::Value outputMemref,
-                               int64_t dataLen, int64_t numUpdates, int64_t sliceSize,
-                               mlir::Type elemType);
-
-  /**
-   * Emit shape manipulation (permute with index remapping, or identity copy).
-   */
-  static void emitShapeManipOp(mlir::OpBuilder& builder, mlir::Location loc,
-                                const std::string& opName,
-                                mlir::Value inputMemref, mlir::Value outputMemref,
-                                int64_t nElements,
-                                const std::vector<LongType>& inputShape,
-                                const std::vector<LongType>& outputShape,
-                                const LongType* iArgs, int numIArgs,
-                                mlir::Type elemType);
-
-  /**
-   * Emit constant generation (zeros_like, ones_like, range).
-   */
-  static void emitConstantGenOp(mlir::OpBuilder& builder, mlir::Location loc,
-                                 const std::string& opName,
-                                 mlir::Value outputMemref,
-                                 int64_t nElements, mlir::Type elemType,
-                                 const double* tArgs, int numTArgs);
-
-  /**
-   * Emit direct conv2d as nested loops over N,OC,OH,OW,IC,KH,KW.
-   */
-  static void emitConvolutionOp(mlir::OpBuilder& builder, mlir::Location loc,
-                                 mlir::Value inputMemref, mlir::Value filterMemref,
-                                 mlir::Value outputMemref,
-                                 const std::vector<LongType>& inputShape,
-                                 const std::vector<LongType>& filterShape,
-                                 const std::vector<LongType>& outputShape,
-                                 const LongType* iArgs, int numIArgs,
-                                 mlir::Type elemType);
-
-  // ─── Additional emitters (pooling, embedding, loss) ─────────────────
-
-  /**
-   * Emit max/avg pooling 2D as nested loops over batch, channel, output spatial dims.
-   * Supports NCHW format with kernel, stride, padding, dilation parameters.
-   */
-  static void emitPooling2dOp(mlir::OpBuilder& builder, mlir::Location loc,
-                               const std::string& opName,
-                               mlir::Value inputMemref, mlir::Value outputMemref,
-                               const std::vector<LongType>& inputShape,
-                               const std::vector<LongType>& outputShape,
-                               int kH, int kW, int sH, int sW,
-                               int pH, int pW, int dH, int dW,
-                               mlir::Type elemType);
-
-  /**
-   * Emit embedding lookup: output[i,:] = table[indices[i],:]
-   */
-  static void emitEmbeddingLookup(mlir::OpBuilder& builder, mlir::Location loc,
-                                    mlir::Value tableMemref, mlir::Value indicesMemref,
-                                    mlir::Value outputMemref,
-                                    int64_t numLookups, int64_t embeddingDim,
-                                    mlir::Type elemType);
-
-  /**
-   * Emit softmax cross entropy loss: -sum(labels * log(softmax(logits)))
-   */
-  static void emitSoftmaxCrossEntropy(mlir::OpBuilder& builder, mlir::Location loc,
-                                        mlir::Value logitsMemref, mlir::Value labelsMemref,
-                                        mlir::Value outputMemref,
-                                        int64_t nElements, mlir::Type elemType);
-
-  /**
-   * Emit mean squared error loss: mean((predictions - labels)^2)
-   */
-  static void emitMSELoss(mlir::OpBuilder& builder, mlir::Location loc,
-                            mlir::Value predictionsMemref, mlir::Value labelsMemref,
-                            mlir::Value outputMemref,
-                            int64_t nElements, mlir::Type elemType);
-
-  // ─── New emitters for extended op coverage ─────────────────────────
-
-  /**
-   * Emit slice: copy a contiguous sub-range [begin, begin+length) from input.
-   */
-  static void emitSliceOp(mlir::OpBuilder& builder, mlir::Location loc,
+  static void emitFlatCopy(mlir::OpBuilder& builder, mlir::Location loc,
                            mlir::Value inputMemref, mlir::Value outputMemref,
-                           int64_t begin, int64_t length, mlir::Type elemType);
+                           NDArray* inputArray, NDArray* outputArray,
+                           int64_t nElements, int64_t outputOffset);
 
   /**
-   * Emit logical element-wise op: and, or, not, xor on float-encoded booleans.
+   * permute / transpose: output dimension d walks input dimension permutation[d]
+   * (NDArray::permute), so out[c] = in[sum_d c_d * inStride[permutation[d]]] over a dense C-order
+   * input of shape inputShape. permutation is the resolved one (reversed axes when the op has none).
    */
-  static void emitLogicalOp(mlir::OpBuilder& builder, mlir::Location loc,
-                              const std::string& opName,
-                              mlir::Value lhsMemref, mlir::Value rhsMemref,
-                              mlir::Value outputMemref,
-                              int64_t nElements, mlir::Type elemType);
+  static void emitPermuteCopy(mlir::OpBuilder& builder, mlir::Location loc,
+                              mlir::Value inputMemref, mlir::Value outputMemref,
+                              NDArray* inputArray, NDArray* outputArray,
+                              const std::vector<int>& permutation);
 
   /**
-   * Emit Huber loss: piecewise MSE/MAE with delta threshold.
+   * One input of an 'f' flatten (helpers/cpu/flatten.cpp): output element outputOffset + i reads
+   * the input coordinates of i decomposed with dimension 0 fastest.
    */
-  static void emitHuberLoss(mlir::OpBuilder& builder, mlir::Location loc,
-                              mlir::Value predictionsMemref, mlir::Value labelsMemref,
-                              mlir::Value outputMemref,
-                              int64_t nElements, double delta, mlir::Type elemType);
-
-  /**
-   * Emit hinge loss: sum(max(0, 1 - y*t)) / n
-   */
-  static void emitHingeLoss(mlir::OpBuilder& builder, mlir::Location loc,
-                              mlir::Value predictionsMemref, mlir::Value labelsMemref,
-                              mlir::Value outputMemref,
-                              int64_t nElements, mlir::Type elemType);
-
-  /**
-   * Emit log loss: -mean(y*log(p) + (1-y)*log(1-p))
-   */
-  static void emitLogLoss(mlir::OpBuilder& builder, mlir::Location loc,
-                            mlir::Value predictionsMemref, mlir::Value labelsMemref,
-                            mlir::Value outputMemref,
-                            int64_t nElements, double epsilon, mlir::Type elemType);
-
-  /**
-   * Emit one-hot encoding: indices → one-hot vectors.
-   */
-  static void emitOneHot(mlir::OpBuilder& builder, mlir::Location loc,
-                           mlir::Value indicesMemref, mlir::Value outputMemref,
-                           int64_t numIndices, int64_t depth,
-                           double onValue, double offValue, mlir::Type elemType);
-
-  /**
-   * Emit xw_plus_b: matmul(x, w) + bias.
-   */
-  static void emitXWPlusB(mlir::OpBuilder& builder, mlir::Location loc,
-                            mlir::Value xMemref, mlir::Value wMemref,
-                            mlir::Value biasMemref, mlir::Value outputMemref,
-                            int64_t batch, int64_t inFeatures, int64_t outFeatures,
-                            mlir::Type elemType);
+  static void emitFortranOrderFlattenCopy(mlir::OpBuilder& builder, mlir::Location loc,
+                                          mlir::Value inputMemref, mlir::Value outputMemref,
+                                          NDArray* inputArray, NDArray* outputArray,
+                                          int64_t outputOffset);
 };
 
 }  // namespace graph

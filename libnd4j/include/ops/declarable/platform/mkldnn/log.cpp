@@ -19,8 +19,12 @@
  */
 
 //
-// OneDNN implementation of natural logarithm: ln(x)
+// OneDNN implementation of legacy TRANSFORM_STRICT Log (24): eltwise_log (logf to oneDNN ulp
+// accuracy) over the whole array; the native p_log recomputes every element that is not a
+// positive normal finite number (0 -> log(SD_EPSILON), negatives, subnormals, +inf, NaN).
 //
+
+#include <ops/declarable/platform/legacy_transform_edges.h>
 
 #include "mkldnnEltwise.h"
 
@@ -28,7 +32,10 @@ namespace sd {
 namespace ops {
 namespace platforms {
 
-DEFINE_MKLDNN_ELTWISE_FWD(Log, "LOG", dnnl::algorithm::eltwise_log, 0.f, 0.f)
+DEFINE_MKLDNN_LEGACY_ELTWISE_FWD_FIXUP(
+    TRANSFORM_STRICT, Log, "LOG", dnnl::algorithm::eltwise_log, 0.f, 0.f,
+    legacyedges::fixupEdges<float>(*input, *output, [](float v) { return legacyedges::normalPositive(v); },
+                                   [](float v) { return simdOps::Log<float>::op(v, nullptr); }))
 
 }  // namespace platforms
 }  // namespace ops

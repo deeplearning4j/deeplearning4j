@@ -7,11 +7,14 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheQuantize;
 import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.linalg.indexing.NDArrayIndex;
 
 import java.util.Arrays;
 import java.util.List;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -195,6 +198,252 @@ public class TestInt8AttnIsolation {
         assertTrue(maxScoreErr < 0.05, "INT8 vs float attention scores maxAbsErr " + maxScoreErr);
         assertTrue(maxLogitErr < 0.05 * maxLogit,
                 "INT8 vs float attention logits maxAbsErr " + maxLogitErr + " (max |logit| " + maxLogit + ")");
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────────
+    // INT8 in-place route with query mask, value mask and training dropout
+    // ─────────────────────────────────────────────────────────────────────────────
+    //
+    // Contract: with INT8 caches the op equals the FLOAT in-place route run on the DEQUANTIZED caches
+    // (the current window rows come from the float window in both): value mask = keys excluded with
+    // -inf (weight 0, a fully masked row gives zero weights and a zero output, never NaN), query
+    // mask scales only the returned weights, training dropout p gives a binary keep mask M (output 3)
+    // with returned weights P * M / (1 - p) and output = those weights times the attended values.
+
+    private static final int MB = 2, MQH = 4, MKVH = 2, MHD = 8, MS = 6, MPOS = MS - 1;
+    private static final double MSCALE = 1.0 / Math.sqrt(MHD);
+    private static final double MASKED_TOLERANCE = 1e-4;
+
+    /** Query mask, value mask, both, and a fully masked batch on both INT8 layouts. */
+    @Test
+    public void testQuantisedDecodeMasksMatchFloatOnDequantizedCache() {
+        for (boolean inline : new boolean[]{false, true}) {
+            MaskedFixture f = new MaskedFixture(inline, 4242L);
+            String layout = inline ? "row-inline" : "separate-scale";
+            INDArray qMask = Nd4j.ones(DataType.FLOAT, MB, 1);
+            qMask.putScalar(new long[]{1, 0}, 0.0);
+            INDArray vMask = keyKeep(new int[][]{{1, 3}, {0}});
+            INDArray fullyMasked = keyKeep(new int[][]{{2}, {0, 1, 2, 3, 4, 5}});
+            INDArray[][] cases = {{qMask, null}, {null, vMask}, {qMask, vMask}, {null, fullyMasked}};
+            String[] names = {"query mask", "value mask", "query + value mask", "fully masked batch"};
+            for (int c = 0; c < cases.length; c++) {
+                String label = layout + " " + names[c];
+                INDArray[] quant = f.execQuant(cases[c][0], cases[c][1], 0.0, false);
+                INDArray[] ref = f.execFloat(cases[c][0], cases[c][1], 0.0, false);
+                assertEquals(3, quant.length, label + " output count");
+                assertNoNaN(quant, label);
+                assertMaxAbs(ref[0], quant[0], MASKED_TOLERANCE, label + " output");
+                assertMaxAbs(ref[1], quant[1], MASKED_TOLERANCE, label + " weights");
+                assertFiniteLogits(ref[2], quant[2], label);
+            }
+            INDArray[] quant = f.execQuant(null, fullyMasked, 0.0, false);
+            assertAllZero(quant[0].get(NDArrayIndex.point(1)), layout + " fully masked batch output");
+            assertAllZero(quant[1].get(NDArrayIndex.point(1)), layout + " fully masked batch weights");
+            INDArray[] qMasked = f.execQuant(qMask, null, 0.0, false);
+            assertAllZero(qMasked[1].get(NDArrayIndex.point(1)), layout + " query-masked weights");
+        }
+    }
+
+    /**
+     * Training dropout (with and without a value mask) on both INT8 layouts: binary keep mask, kept
+     * weights = the float route's undropped weights / (1 - p), dropped weights 0, logits untouched,
+     * output = returned weights times (dequantized V with the current row from the window). p = 1
+     * drops everything without NaN.
+     */
+    @Test
+    public void testQuantisedDecodeTrainingDropoutMatchesContract() {
+        final double p = 0.25;
+        for (boolean inline : new boolean[]{false, true}) {
+            MaskedFixture f = new MaskedFixture(inline, 777L);
+            for (INDArray vMask : new INDArray[]{null, keyKeep(new int[][]{{0, 4}, {2}})}) {
+                String label = (inline ? "row-inline" : "separate-scale") + " dropout"
+                        + (vMask == null ? "" : " + value mask");
+                INDArray[] quant = f.execQuant(null, vMask, p, true);
+                INDArray[] undropped = f.execFloat(null, vMask, 0.0, false);
+                assertEquals(4, quant.length, label + " output count");
+                assertNoNaN(quant, label);
+                assertArrayEquals(quant[1].shape(), quant[3].shape(), label + " keep mask shape");
+                float[] keep = quant[3].castTo(DataType.FLOAT).dup('c').data().asFloat();
+                float[] weights = quant[1].castTo(DataType.FLOAT).dup('c').data().asFloat();
+                float[] before = undropped[1].castTo(DataType.FLOAT).dup('c').data().asFloat();
+                for (int i = 0; i < keep.length; i++) {
+                    assertTrue(keep[i] == 0.0f || keep[i] == 1.0f, label + " keep mask must be binary at " + i);
+                    double expected = keep[i] == 0.0f ? 0.0 : before[i] / (1.0 - p);
+                    assertEquals(expected, weights[i], MASKED_TOLERANCE * Math.max(1.0, Math.abs(expected)),
+                            label + " weight at " + i);
+                }
+                assertFiniteLogits(undropped[2], quant[2], label);
+                assertMaxAbs(weightedValues(quant[1], f.attendedValues()), quant[0], MASKED_TOLERANCE,
+                        label + " output equals the dropped weights times V");
+            }
+            INDArray[] allDropped = f.execQuant(null, null, 1.0, true);
+            assertNoNaN(allDropped, "p=1");
+            assertAllZero(allDropped[0], "p=1 output");
+            assertAllZero(allDropped[1], "p=1 weights");
+            assertAllZero(allDropped[3], "p=1 keep mask");
+        }
+    }
+
+    /** Float caches, their INT8 quantization (separate scales or row-inline) and the dequantized caches. */
+    private final class MaskedFixture {
+        final INDArray query, keyCur, valCur, keyCacheI8, valCacheI8, keyScale, valScale, keyDeq, valDeq;
+        final INDArray cachePos = Nd4j.scalar((long) MPOS).castTo(DataType.INT64);
+
+        MaskedFixture(boolean inline, long seed) {
+            Nd4j.getRandom().setSeed(seed);
+            query = Nd4j.rand(DataType.FLOAT, MB, 1, MQH, MHD).subi(0.5).muli(2.0);
+            keyCur = Nd4j.rand(DataType.FLOAT, MB, 1, MKVH, MHD).subi(0.5).muli(2.0);
+            valCur = Nd4j.rand(DataType.FLOAT, MB, 1, MKVH, MHD).subi(0.5).muli(2.0);
+            INDArray keyCacheF = Nd4j.rand(DataType.FLOAT, MB, MS, MKVH, MHD).subi(0.5).muli(2.0);
+            INDArray valCacheF = Nd4j.rand(DataType.FLOAT, MB, MS, MKVH, MHD).subi(0.5).muli(2.0);
+            if (inline) {
+                keyCacheI8 = quantizeCacheInline(keyCacheF, MB, MS, MKVH, MHD);
+                valCacheI8 = quantizeCacheInline(valCacheF, MB, MS, MKVH, MHD);
+                keyScale = null;
+                valScale = null;
+            } else {
+                INDArray[] kq = quantizeCache(keyCacheF, MB * MS * MKVH, MHD, MB, MS, MKVH);
+                INDArray[] vq = quantizeCache(valCacheF, MB * MS * MKVH, MHD, MB, MS, MKVH);
+                keyCacheI8 = kq[0];
+                keyScale = kq[1];
+                valCacheI8 = vq[0];
+                valScale = vq[1];
+            }
+            keyDeq = dequantize(keyCacheI8, keyScale);
+            valDeq = dequantize(valCacheI8, valScale);
+        }
+
+        /** INT8 route on fresh copies of the caches (the op writes the current row in place). */
+        INDArray[] execQuant(INDArray qMask, INDArray vMask, double p, boolean training) {
+            INDArray empty = Nd4j.empty(DataType.FLOAT);
+            DynamicCustomOp.DynamicCustomOpsBuilder b = DynamicCustomOp.builder("dot_product_attention_v2");
+            INDArray qm = qMask == null ? empty : qMask;
+            INDArray vm = vMask == null ? empty : vMask;
+            if (keyScale != null) {
+                b.addInputs(query, valCur, keyCur, qm, vm, keyCacheI8.dup(), valCacheI8.dup(), cachePos, empty,
+                        keyScale.dup(), valScale.dup());
+            } else {
+                b.addInputs(query, valCur, keyCur, qm, vm, keyCacheI8.dup(), valCacheI8.dup(), cachePos, empty);
+            }
+            b.addFloatingPointArguments(MSCALE, p);
+            b.addBooleanArguments(false, training, true);
+            return Nd4j.exec(b.build());
+        }
+
+        /** FLOAT in-place route on the dequantized caches. */
+        INDArray[] execFloat(INDArray qMask, INDArray vMask, double p, boolean training) {
+            INDArray empty = Nd4j.empty(DataType.FLOAT);
+            DynamicCustomOp op = DynamicCustomOp.builder("dot_product_attention_v2")
+                    .addInputs(query, valCur, keyCur, qMask == null ? empty : qMask, vMask == null ? empty : vMask,
+                            keyDeq.dup(), valDeq.dup(), cachePos, empty)
+                    .addFloatingPointArguments(MSCALE, p)
+                    .addBooleanArguments(false, training, true)
+                    .build();
+            return Nd4j.exec(op);
+        }
+
+        /** The values the decode attends: dequantized V with the current row taken from the window. */
+        INDArray attendedValues() {
+            INDArray values = valDeq.dup();
+            values.get(NDArrayIndex.all(), NDArrayIndex.point(MPOS), NDArrayIndex.all(), NDArrayIndex.all())
+                    .assign(valCur.get(NDArrayIndex.all(), NDArrayIndex.point(0), NDArrayIndex.all(),
+                            NDArrayIndex.all()));
+            return values;
+        }
+    }
+
+    /**
+     * INT8 [B, S, kvH, hd] times separate FLOAT32 scales [B, S, kvH], or row-inline [B, S, kvH, hd + 4]
+     * whose last 4 bytes are the row's little-endian FLOAT32 scale (scales == null), to FLOAT.
+     */
+    private static INDArray dequantize(INDArray int8, INDArray scales) {
+        int b = (int) int8.size(0), s = (int) int8.size(1), g = (int) int8.size(2);
+        int hd = (int) (scales == null ? int8.size(3) - 4 : int8.size(3));
+        INDArray out = Nd4j.create(DataType.FLOAT, b, s, g, hd);
+        for (int bi = 0; bi < b; bi++) {
+            for (int t = 0; t < s; t++) {
+                for (int gi = 0; gi < g; gi++) {
+                    float scale;
+                    if (scales != null) {
+                        scale = scales.getFloat(bi, t, gi);
+                    } else {
+                        int bits = 0;
+                        for (int byteIndex = 0; byteIndex < 4; byteIndex++) {
+                            int value = (int) int8.getDouble(bi, t, gi, hd + byteIndex);
+                            bits |= (value & 0xff) << (8 * byteIndex);
+                        }
+                        scale = Float.intBitsToFloat(bits);
+                    }
+                    for (int d = 0; d < hd; d++) {
+                        out.putScalar(new long[]{bi, t, gi, d}, int8.getDouble(bi, t, gi, d) * scale);
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    /** FLOAT [MB, MS] key keep mask: 1 except maskedKeys[b] in batch b. */
+    private static INDArray keyKeep(int[][] maskedKeys) {
+        INDArray mask = Nd4j.ones(DataType.FLOAT, MB, MS);
+        for (int b = 0; b < maskedKeys.length; b++) {
+            for (int t : maskedKeys[b]) mask.putScalar(new long[]{b, t}, 0.0);
+        }
+        return mask;
+    }
+
+    /** Weights [b, qH, 1, S] times BSHD values [b, S, kvH, hd] -> [b, 1, qH, hd] (GQA head mapping). */
+    private static INDArray weightedValues(INDArray weights, INDArray values) {
+        int batch = (int) weights.size(0), heads = (int) weights.size(1), seqKV = (int) weights.size(3);
+        int kvHeads = (int) values.size(2), dim = (int) values.size(3);
+        int headsPerKv = heads / kvHeads;
+        INDArray out = Nd4j.create(DataType.DOUBLE, batch, 1, heads, dim);
+        for (int b = 0; b < batch; b++) {
+            for (int h = 0; h < heads; h++) {
+                for (int d = 0; d < dim; d++) {
+                    double acc = 0;
+                    for (int t = 0; t < seqKV; t++) {
+                        acc += weights.getDouble(b, h, 0, t) * values.getDouble(b, t, h / headsPerKv, d);
+                    }
+                    out.putScalar(new long[]{b, 0, h, d}, acc);
+                }
+            }
+        }
+        return out;
+    }
+
+    /** Logits agree wherever the float route's logit is finite (an excluded key is masked in both). */
+    private static void assertFiniteLogits(INDArray expected, INDArray actual, String what) {
+        assertArrayEquals(expected.shape(), actual.shape(), what + " logits shape");
+        float[] e = expected.castTo(DataType.FLOAT).dup('c').data().asFloat();
+        float[] a = actual.castTo(DataType.FLOAT).dup('c').data().asFloat();
+        for (int i = 0; i < e.length; i++) {
+            if (Float.isInfinite(e[i]) || Math.abs(e[i]) > 1e30f) {
+                assertTrue(Float.isInfinite(a[i]) || a[i] < -1e30f,
+                        what + " logit " + i + " is excluded in the float route but " + a[i] + " in INT8");
+                continue;
+            }
+            assertEquals(e[i], a[i], MASKED_TOLERANCE * Math.max(1.0, Math.abs(e[i])), what + " logit at " + i);
+        }
+    }
+
+    private static void assertMaxAbs(INDArray expected, INDArray actual, double tolerance, String what) {
+        assertArrayEquals(expected.shape(), actual.shape(), what + " shape");
+        double maxDiff = expected.castTo(DataType.DOUBLE).sub(actual.castTo(DataType.DOUBLE)).amaxNumber().doubleValue();
+        assertTrue(maxDiff < tolerance, what + " differs by " + maxDiff);
+    }
+
+    private static void assertAllZero(INDArray array, String what) {
+        double[] values = array.castTo(DataType.DOUBLE).dup('c').data().asDouble();
+        for (int i = 0; i < values.length; i++) {
+            assertTrue(values[i] == 0.0, what + " must be zero at flat index " + i + ", got " + values[i]);
+        }
+    }
+
+    private static void assertNoNaN(INDArray[] outputs, String what) {
+        for (int i = 0; i < outputs.length; i++) {
+            assertFalse(outputs[i].isNaN().any(), what + ": output " + i + " contains NaN");
+        }
     }
 
     private INDArray[] execDpaV2WithBias(INDArray query, INDArray values, INDArray keys,

@@ -211,6 +211,12 @@ SD_HOST_DEVICE SD_INLINE Z sd_floor(T val);
 template <typename X, typename Z>
 SD_HOST_DEVICE SD_INLINE Z sd_log(X val);
 
+template <typename X, typename Z>
+SD_HOST_DEVICE SD_INLINE Z sd_expm1(X val);
+
+template <typename X, typename Z>
+SD_HOST_DEVICE SD_INLINE Z sd_log1p(X val);
+
 template <typename X, typename Y, typename Z>
 SD_HOST_DEVICE SD_INLINE Z sd_pow(X val, Y val2);
 
@@ -277,7 +283,7 @@ SD_HOST_DEVICE SD_INLINE Z sd_elu(T val, T alpha) {
  if (val >= (T)0.f)
    result = static_cast<Z>(val);
  else
-   result = static_cast<Z>(alpha) * (sd_exp<T, Z>(val) - static_cast<Z>(1.0f));
+   result = static_cast<Z>(alpha) * sd_expm1<T, Z>(val);
  SD_PRINT_MATH_FUNC2("sd_elu", val, alpha, result,Z);
  return result;
 }
@@ -312,12 +318,13 @@ SD_HOST_DEVICE SD_INLINE Z sd_sinh(T val);
 
 template <typename T, typename Z>
 SD_HOST_DEVICE SD_INLINE Z sd_softplus(T val) {
- // Numerically stable softplus: max(0,x) + log(1 + exp(-|x|))
- // Avoids exp(x) overflow for large positive x.
+ // Numerically stable softplus: max(0,x) + log1p(exp(-|x|))
+ // Avoids exp(x) overflow for large positive x; log1p keeps the e^x tail for
+ // x < 0 that log(1 + e^x) rounded away (softplus(-20) = 2.06e-9, not 0).
  Z x = static_cast<Z>(val);
  Z absX = x < static_cast<Z>(0) ? -x : x;
  Z maxVal = x > static_cast<Z>(0) ? x : static_cast<Z>(0);
- Z result = maxVal + sd_log<Z, Z>(static_cast<Z>(1) + sd_exp<Z, Z>(-absX));
+ Z result = maxVal + sd_log1p<Z, Z>(sd_exp<Z, Z>(-absX));
  SD_PRINT_MATH_FUNC("sd_softplus", val, result,Z);
  return result;
 }
@@ -456,7 +463,15 @@ SD_HOST_DEVICE SD_INLINE Z sd_asinh(T val);
 
 template <typename T, typename Z>
 SD_HOST_DEVICE SD_INLINE Z sd_asinh(T val) {
- Z result = sd_log<Z, Z>(sd_sqrt<Z, Z>(sd_pow<T, T, Z>(val, (T)2) + (Z)1.f) + (Z)val);
+ // log(x + sqrt(x^2 + 1)) cancels to log(0) for large negative x, returns 0
+ // for tiny |x|, and overflows x^2; the C math library evaluates asinh stably
+ // (same libm route as the other inverse-hyperbolic ops: p_acosh, p_atanh).
+ Z result;
+ if constexpr (std::is_same<Z, double>::value) {
+   result = asinh(static_cast<double>(val));
+ } else {
+   result = static_cast<Z>(asinhf(static_cast<float>(val)));
+ }
  SD_PRINT_MATH_FUNC("sd_asinh", val, result,Z);
  return result;
 }
@@ -921,42 +936,76 @@ SD_HOST_DEVICE SD_INLINE sd::LongType sd_copysign<sd::LongType>(sd::LongType val
 }
 #endif // HAS_LONG
 
+// Regularized incomplete gamma in double: P(a, x) when upper is false, Q(a, x) = 1 - P otherwise.
+// The power series only converges quickly for x < a + 1; beyond that the Lentz continued fraction
+// for Q is used, and the side not computed directly is its complement. The prefactor
+// x^a e^-x / Gamma(a) is formed in log space, since pow, exp and gamma each overflow separately
+// for large a or x; p_exp is the unclamped exp (sd_exp clamps at +-88). a <= 1e-6 keeps the
+// historical P = 0; x < 0 is outside the domain.
+SD_HOST_DEVICE SD_INLINE double sd_igamma_regularized(double a, double x, bool upper) {
+  if (a <= 0.000001) return upper ? 1. : 0.;
+  if (x != x || a != a) return x + a;
+  // x < 0: 0/0 formed at run time, because a constant 0./0. is rejected by some compilers.
+  if (x < 0.) return (x - x) / (x - x);
+  if (x == 0.) return upper ? 1. : 0.;
+  // a - a and x - x are NaN only for infinities here, since NaN inputs returned above.
+  if (a - a != 0.) return upper ? 1. : 0.;
+  if (x - x != 0.) return upper ? 0. : 1.;
+  const int maxIterations = 1000;
+  const double epsilon = 1.0e-15;
+  const double logPrefactor = a * sd_log<double, double>(x) - x - sd_lgamma<double, double>(a);
+  if (x < a + 1.) {
+    double ap = a;
+    double term = 1. / a;
+    double sum = term;
+    for (int n = 0; n < maxIterations; n++) {
+      ap += 1.;
+      term *= x / ap;
+      sum += term;
+      if (sd_abs<double, double>(term) < sd_abs<double, double>(sum) * epsilon) break;
+    }
+    const double p = sum * p_exp<double>(logPrefactor);
+    return upper ? 1. - p : p;
+  }
+  const double tiny = 1.0e-300;
+  double b = x + 1. - a;
+  double c = 1. / tiny;
+  double d = 1. / b;
+  double h = d;
+  for (int i = 1; i <= maxIterations; i++) {
+    const double an = -i * (i - a);
+    b += 2.;
+    d = an * d + b;
+    if (sd_abs<double, double>(d) < tiny) d = tiny;
+    c = b + an / c;
+    if (sd_abs<double, double>(c) < tiny) c = tiny;
+    d = 1. / d;
+    const double delta = d * c;
+    h *= delta;
+    if (sd_abs<double, double>(delta - 1.) < epsilon) break;
+  }
+  const double q = p_exp<double>(logPrefactor) * h;
+  return upper ? q : 1. - q;
+}
+
 template <typename X, typename Y, typename Z>
 SD_HOST_DEVICE SD_INLINE Z sd_igamma(X a, Y x) {
-  Z result;
-  if (a <= X(0.000001)) {
-   result = Z(0);
-  } else {
-   // Widen each input independently: converting through the other input's
-   // storage type can lose values in mixed-type instantiations. Keep the
-   // convergence threshold and normalization in the accumulator type; do not
-   // instantiate an unused storage-precision gamma/power/exp expression here.
-   double d_x = static_cast<double>(x);
-   double d_a = static_cast<double>(a);
-   double d_aim = sd_pow<double, double, double>(d_x, d_a) /
-                  (sd_exp<double, double>(d_x) * sd_gamma<double, double>(d_a));
-   double d_sum = 0.;
-   double d_denom = 1.;
-   for (int i = 0; 1. / d_denom > 1.0e-12; i++) {
-     d_denom *= d_a + i;
-     d_sum += sd_pow<double, int, double>(d_x, i) / d_denom;
-   }
-   double d_result = d_aim * d_sum;
-   result = static_cast<Z>(d_result);
-  }
+  // Widen each input independently: converting through the other input's
+  // storage type can lose values in mixed-type instantiations.
+  Z result = static_cast<Z>(sd_igamma_regularized(static_cast<double>(a), static_cast<double>(x), false));
   SD_PRINT_MATH_FUNC2("sd_igamma", a, x, result, Z);
   return result;
 }
 
 #ifdef HAS_FLOAT16
 // Deduced low-precision calls and explicit template dispatch use the same
-// promoted implementation, including gamma (not log-gamma) normalization.
+// promoted double implementation.
 SD_HOST_DEVICE SD_INLINE float16 sd_igamma(float16 a, float16 x) {
   return sd_igamma<float16, float16, float16>(a, x);
 }
 
 SD_HOST_DEVICE SD_INLINE float16 sd_igammac(float16 a, float16 x) {
-  return static_cast<float16>(1. - sd_igamma<float16, float16, double>(a, x));
+  return static_cast<float16>(sd_igamma_regularized(static_cast<double>(a), static_cast<double>(x), true));
 }
 #endif // HAS_FLOAT16
 
@@ -967,13 +1016,14 @@ SD_HOST_DEVICE SD_INLINE bfloat16 sd_igamma(bfloat16 a, bfloat16 x) {
 }
 
 SD_HOST_DEVICE SD_INLINE bfloat16 sd_igammac(bfloat16 a, bfloat16 x) {
-  return static_cast<bfloat16>(1. - sd_igamma<bfloat16, bfloat16, double>(a, x));
+  return static_cast<bfloat16>(sd_igamma_regularized(static_cast<double>(a), static_cast<double>(x), true));
 }
 #endif // HAS_BFLOAT16
 
 template <typename X, typename Y, typename Z>
 SD_HOST_DEVICE SD_INLINE Z sd_igammac(X a, Y x) {
-  Z result = static_cast<Z>(1. - sd_igamma<X, Y, double>(a, x));
+  // Q directly: 1 - P cancels to zero long before Q underflows for large x.
+  Z result = static_cast<Z>(sd_igamma_regularized(static_cast<double>(a), static_cast<double>(x), true));
   SD_PRINT_MATH_FUNC2("sd_igammac", a, x, result,Z);
   return result;
 }
@@ -1127,6 +1177,52 @@ SD_HOST_DEVICE SD_INLINE float16 sd_exp<float16, float16>(float16 val) {
   return result;
 }
 #endif // HAS_FLOAT16
+
+// e^x - 1 without the cancellation of sd_exp(x) - 1 near 0 (which returned 0
+// for |x| < 2^-25 in float and lost every digit below ulp(1)). The edge
+// policy is sd_exp's: the input is clamped to [-88, 88], so wherever
+// sd_exp(x) - 1 is exact (x >= ~0.5, and x <= -88 where it is -1) the two
+// agree, and +-inf give expm1(+-88). NaN passes through. Computed through X
+// like sd_exp; float16/bfloat16 evaluate in float and round once.
+template <typename X, typename Z>
+SD_HOST_DEVICE SD_INLINE Z sd_expm1(X val) {
+  const X maxExp = static_cast<X>(88.0f);
+  const X minExp = static_cast<X>(-88.0f);
+  X clampedVal = val;
+  if (clampedVal > maxExp) clampedVal = maxExp;
+  if (clampedVal < minExp) clampedVal = minExp;
+  Z result = static_cast<Z>(p_expm1<X>(clampedVal));
+  SD_PRINT_MATH_FUNC("sd_expm1", static_cast<Z>(val), result, Z);
+  return result;
+}
+
+#ifdef HAS_FLOAT16
+template <>
+SD_HOST_DEVICE SD_INLINE float16 sd_expm1<float16, float16>(float16 val) {
+  // sd_exp<float16>'s clamps: input to [-88, 88], result to the float16 max.
+  float fval = (float)val;
+  if (fval > 88.0f) fval = 88.0f;
+  if (fval < -88.0f) fval = -88.0f;
+  float result_f32 = p_expm1<float>(fval);
+  if (result_f32 > 65504.0f) result_f32 = 65504.0f;
+  float16 result = (float16)result_f32;
+  SD_PRINT_MATH_FUNC("sd_expm1<float16>", val, result, float16);
+  return result;
+}
+#endif // HAS_FLOAT16
+
+// log(1 + x) without the cancellation of sd_log(1 + x) near 0 (which returned
+// 0 for |x| < 2^-25 in float). The edge policy is sd_log's: at the pole
+// x == -1 it returns sd_log(0), i.e. p_log's log(SD_EPSILON); x < -1 is NaN,
+// +inf is +inf and NaN passes through. Computed through X like sd_log;
+// float16/bfloat16 evaluate in float and round once.
+template <typename X, typename Z>
+SD_HOST_DEVICE SD_INLINE Z sd_log1p(X val) {
+  Z result = val == static_cast<X>(-1.0f) ? static_cast<Z>(p_log<X>(static_cast<X>(0.0f)))
+                                          : static_cast<Z>(p_log1p<X>(val));
+  SD_PRINT_MATH_FUNC("sd_log1p", static_cast<Z>(val), result, Z);
+  return result;
+}
 
 // Implement sd_lgamma with print statements
 template <typename X, typename Z>

@@ -29,7 +29,9 @@
 #include <helpers/PointersManager.h>
 #include <helpers/ShapeUtils.h>
 #include <math/templatemath.h>
+#include <memory/cuda/CudaMemoryPool.h>
 #include <ops/declarable/helpers/gather_bp.h>
+#include <ops/declarable/helpers/cuda/gather_index_cast.cuh>
 #include <system/op_boilerplate.h>
 #include <types/types.h>
 
@@ -85,8 +87,8 @@ SD_KERNEL static void gatherBpCudaKernel(
 
   const LongType indicesRank = yRank;
 
-  for (LongType j = blockIdx.x * blockDim.x + threadIdx.x; j < gradLen;
-       j += blockDim.x * gridDim.x) {
+  for (LongType j = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; j < gradLen;
+       j += static_cast<LongType>(blockDim.x) * gridDim.x) {
     // ---- 1. Decompose flat index j into gradOut coordinates ----
     LongType zCoords[SD_MAX_RANK] = {};
     INDEX2COORDS(j, zRank, zShape, zCoords);
@@ -102,8 +104,10 @@ SD_KERNEL static void gatherBpCudaKernel(
     COORDS2INDEX(yRank, yStride, yCoords, yOffset);
     LongType gatherIdx = static_cast<LongType>(idxBuf[yOffset]);
 
-    // Bounds check: skip out-of-range indices
-    if (gatherIdx < 0 || gatherIdx >= dimSize) continue;
+    // Clamp exactly like the forward gather kernels (cross-backend contract: out-of-range index ->
+    // [0, dimSize - 1] of the gathered axis, negatives -> 0). The forward pass read the clamped
+    // slice, so its gradient must accumulate into that same slice - skipping would drop it.
+    gatherIdx = gatherIdx < 0 ? 0 : (gatherIdx >= dimSize ? dimSize - 1 : gatherIdx);
 
     // ---- 3. Build dInput coordinates ----
     // pre-axis:  zCoords[0..axis-1]                 → xCoords[0..axis-1]
@@ -124,16 +128,22 @@ SD_KERNEL static void gatherBpCudaKernel(
 
 ////////////////////////////////////////////////////////////////////////
 template <typename X, typename Y>
-SD_HOST static void gatherBpCudaLauncher(const cudaStream_t* stream,
+SD_HOST static void gatherBpCudaLauncher(cudaStream_t* stream,
                                          const void*    vGradOut,     const LongType* gradOutShapeInfo,
                                          const void*    vIndices,     const LongType* indicesShapeInfo,
                                                void*    vDInput,      const LongType* dInputShapeInfo,
                                          LongType axis, LongType gradLen, LongType dimSize) {
-  dim3 launchDims = getLaunchDims("gather_linear");
-  gatherBpCudaKernel<X, Y><<<launchDims.y, launchDims.x, launchDims.z, *stream>>>(
+  if (gradLen <= 0) return;
+  // x = min(GRID_SIZE_GATHER_LINEAR cap, ceil(gradLen / threads)), y = threads, z = shared; all
+  // validated (env overrides included) by getGridStrideLaunchDims. The kernel is grid-strided.
+  const dim3 launchDims = getGridStrideLaunchDims("gather_linear", gradLen);
+  gatherBpCudaKernel<X, Y><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
       vGradOut, gradOutShapeInfo, vIndices, indicesShapeInfo, vDInput, dInputShapeInfo,
       axis, gradLen, dimSize);
-  DebugHelper::checkErrorCode(const_cast<cudaStream_t*>(stream), "gatherBpCudaKernel failed");
+  // capture-aware sticky launch-error check (checkErrorCode would synchronize the stream)
+  if (!DebugHelper::inGraphCapture(stream)) {
+    DebugHelper::checkGlobalErrorCode("gatherBpCudaKernel failed");
+  }
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -144,18 +154,38 @@ void gatherBp(LaunchContext* context, NDArray* indices,
 
   NDArray::prepareSpecialUse({dInput}, {indices, gradOut});
 
-  // Zero the device buffer before atomicAdd accumulation
-  cudaMemsetAsync(dInput->specialBuffer(), 0,
-                  static_cast<size_t>(dInput->lengthOf()) * dInput->sizeOfT(),
-                  *context->getCudaStream());
+  // Zero dInput before atomicAdd accumulation. An owning array covers its whole buffer, so an
+  // on-stream memset is exact; a (possibly strided/offset) view must be zeroed through its own
+  // strides (nullify -> view-aware assign) so memory outside the view is never touched.
+  if (dInput->isView()) {
+    dInput->nullify();
+  } else {
+    const cudaError_t memsetStatus = sd::memory::CudaMemoryPool::memsetAsync(
+        dInput->specialBuffer(), 0, static_cast<size_t>(dInput->lengthOf()) * dInput->sizeOfT(),
+        *context->getCudaStream());
+    if (memsetStatus != cudaSuccess) {
+      std::string error = "gather_bp: zeroing dInput failed: ";
+      error += cudaGetErrorString(memsetStatus);
+      THROW_EXCEPTION(error.c_str());
+    }
+  }
+
+  // Indices: INT32/INT64 are used in place; every other declared integer dtype is widened
+  // on-stream into a dense INT64 temporary owned by `manager` (released stream-ordered after the
+  // launch below; no synchronization, no host copy). See gather_index_cast.cuh.
+  PointersManager manager(context, "gather_bp");
+  const void* yBuffer = nullptr;
+  const LongType* yShapeInfo = nullptr;
+  DataType yType = INT64;
+  gatherResolveDeviceIndices(context, manager, indices, yBuffer, yShapeInfo, yType, "gather_bp");
 
   // specialShapeInfo() is already device-resident — pass it straight to the kernel
   // (do NOT replicatePointer it: that API expects a HOST source pointer).
   BUILD_DOUBLE_SELECTOR(
-      gradOut->dataType(), indices->dataType(), gatherBpCudaLauncher,
+      gradOut->dataType(), yType, gatherBpCudaLauncher,
       (context->getCudaStream(),
        gradOut->specialBuffer(), gradOut->specialShapeInfo(),
-       indices->specialBuffer(), indices->specialShapeInfo(),
+       yBuffer, yShapeInfo,
        dInput->specialBuffer(),  dInput->specialShapeInfo(),
        axis, gradLen, dimSize),
       SD_COMMON_TYPES, SD_INDEXING_TYPES);

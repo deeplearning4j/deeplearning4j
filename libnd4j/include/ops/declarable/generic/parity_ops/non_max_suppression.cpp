@@ -20,210 +20,160 @@
 // Created by GS <sgazeos@gmail.com> at 3/30/2018
 //
 
+#include <helpers/ConstantShapeHelper.h>
 #include <ops/declarable/headers/parity_ops.h>
 #include <ops/declarable/helpers/image_suppression.h>
 
+#include <algorithm>
+#include <limits>
+
 namespace sd {
 namespace ops {
-#if NOT_EXCLUDED(OP_non_max_suppression)
-CUSTOM_OP_IMPL(non_max_suppression, 2, 1, false, 0, 0) {
-  auto boxes = INPUT_VARIABLE(0);
-  auto scales = INPUT_VARIABLE(1);
-  auto output = OUTPUT_VARIABLE(0);
-  int maxOutputSize;  // = INT_ARG(0);
+#if NOT_EXCLUDED(OP_non_max_suppression) || NOT_EXCLUDED(OP_non_max_suppression_v3) || \
+    NOT_EXCLUDED(OP_non_max_suppression_overlaps)
+namespace helpers {
+
+// Argument and input names are the op-def descriptor names (libnd4j-gen reads them through these helpers), which
+// the TensorFlow and ONNX import rules map: maxOutputSize, scales (the scores input), overlapThreshold, scoreThreshold.
+static LongType nonMaxSuppressionMaxOut(graph::Context& block, const char* opName) {
+  LongType maxOutputSize = 0;
   if (block.width() > 2)
-    maxOutputSize = INPUT_VARIABLE(2)->e<int>(0);
-  else if (block.getIArguments()->size() == 1)
+    maxOutputSize = INPUT_VARIABLE(2)->e<LongType>(0);
+  else if (!block.getIArguments()->empty())
     maxOutputSize = INT_ARG(0);
   else
-  REQUIRE_TRUE(false, 0, "image.non_max_suppression: Max output size argument cannot be retrieved.");
+    REQUIRE_TRUE(false, 0, "%s: the max output size is neither input 2 nor an integer argument", opName);
+  REQUIRE_TRUE(maxOutputSize >= 0, 0, "%s: the max output size must be non-negative, but %lld was given", opName,
+               static_cast<long long>(maxOutputSize));
+  return maxOutputSize;
+}
 
-  double overlayThreshold = 0.5;
-  double scoreThreshold = -DataTypeUtils::infOrMax<float>();
+static LongType nonMaxSuppressionCapacity(LongType maxOut, LongType numBoxes) {
+  return maxOut < numBoxes ? maxOut : numBoxes;
+}
 
-  if (block.width() > 3) {
-    overlayThreshold = INPUT_VARIABLE(3)->e<double>(0);
-  } else if (block.getTArguments()->size() > 0) {
-    overlayThreshold = T_ARG(0);
-  }
+Status nonMaxSuppressionOp(graph::Context& block, NmsVariant variant, NDArray* output, const char* opName) {
+  auto boxes = INPUT_VARIABLE(0);
+  auto scales = INPUT_VARIABLE(1);
+  const LongType maxOutputSize = nonMaxSuppressionMaxOut(block, opName);
 
-  if (block.width() > 4) {
+  double overlapThreshold = 0.5;
+  double scoreThreshold = -std::numeric_limits<double>::infinity();
+  if (block.width() > 3)
+    overlapThreshold = INPUT_VARIABLE(3)->e<double>(0);
+  else if (!block.getTArguments()->empty())
+    overlapThreshold = T_ARG(0);
+  if (block.width() > 4)
     scoreThreshold = INPUT_VARIABLE(4)->e<double>(0);
-  } else if (block.getTArguments()->size() > 1) {
+  else if (block.getTArguments()->size() > 1)
     scoreThreshold = T_ARG(1);
+
+  REQUIRE_TRUE(boxes->rankOf() == 2, 0, "%s: boxes must be rank 2, but rank %i was given", opName, boxes->rankOf());
+  const LongType numBoxes = boxes->sizeAt(0);
+  if (variant == NmsVariant::OVERLAPS) {
+    REQUIRE_TRUE(boxes->sizeAt(1) == numBoxes, 0, "%s: the overlaps matrix must be square, but {%lld, %lld} was given",
+                 opName, static_cast<long long>(numBoxes), static_cast<long long>(boxes->sizeAt(1)));
+  } else {
+    REQUIRE_TRUE(boxes->sizeAt(1) == 4, 0, "%s: boxes must have 4 coordinates per row, but %lld were given", opName,
+                 static_cast<long long>(boxes->sizeAt(1)));
+    REQUIRE_TRUE(overlapThreshold >= 0. && overlapThreshold <= 1., 0,
+                 "%s: the IoU threshold must be in [0, 1], but %f was given", opName, overlapThreshold);
   }
-  if (boxes->isEmpty() || scales->isEmpty()) return Status::OK;
-
-  if (output->isEmpty()) return Status::OK;
-
-  REQUIRE_TRUE(boxes->rankOf() == 2, 0,
-               "image.non_max_suppression: The rank of boxes array should be 2, "
-               "but %i is given",
-               boxes->rankOf());
-  REQUIRE_TRUE(boxes->sizeAt(1) == 4, 0,
-               "image.non_max_suppression: The last dimension of boxes array "
-               "should be 4, but %i is given",
-               boxes->sizeAt(1));
-  REQUIRE_TRUE(scales->rankOf() == 1 && scales->lengthOf() == boxes->sizeAt(0), 0,
-               "image.non_max_suppression: The rank of scales array should be 1, but %i is given", boxes->rankOf());
-  REQUIRE_TRUE(overlayThreshold >= 0. && overlayThreshold <= 1., 0,
-               "image.non_max_suppressio: The overlay "
-               "threashold should be in [0, 1], but "
-               "%lf is given.",
-               overlayThreshold);
+  REQUIRE_TRUE(scales->rankOf() == 1 && scales->lengthOf() == numBoxes, 0,
+               "%s: scores must be a vector of %lld elements, but a rank %i array of %lld elements was given", opName,
+               static_cast<long long>(numBoxes), scales->rankOf(), static_cast<long long>(scales->lengthOf()));
   REQUIRE_TRUE(boxes->dataType() == scales->dataType(), 0,
-               "image.non_max_suppression: Boxes and scores inputs should have the same data type, but %s and %s "
-               "were given.",
+               "%s: boxes and scores must have the same data type, but %s and %s were given", opName,
                DataTypeUtils::asString(boxes->dataType()).c_str(), DataTypeUtils::asString(scales->dataType()).c_str());
-  helpers::nonMaxSuppression(block.launchContext(), boxes, scales, maxOutputSize, overlayThreshold, scoreThreshold,
-                             output);
+  REQUIRE_TRUE(DataTypeUtils::isR(boxes->dataType()), 0, "%s: boxes and scores must be floating point, but %s was given",
+               opName, DataTypeUtils::asString(boxes->dataType()).c_str());
+  REQUIRE_TRUE(numBoxes <= static_cast<LongType>(std::numeric_limits<int>::max()), 0,
+               "%s: %lld boxes exceed the INT32 range of the selected indices", opName,
+               static_cast<long long>(numBoxes));
+
+  const LongType capacity = nonMaxSuppressionCapacity(maxOutputSize, numBoxes);
+  REQUIRE_TRUE(output->dataType() == INT32, 0, "%s: the selected indices are INT32, but the output is %s", opName,
+               DataTypeUtils::asString(output->dataType()).c_str());
+  REQUIRE_TRUE(output->lengthOf() == capacity && (capacity == 0 || output->rankOf() == 1), 0,
+               "%s: the output must be the capacity vector [min(maxOut, N)] = [%lld], but a rank %i array of %lld "
+               "elements was given",
+               opName, static_cast<long long>(capacity), output->rankOf(), static_cast<long long>(output->lengthOf()));
+  if (capacity == 0) return Status::OK;
+  REQUIRE_TRUE(capacity == 1 || output->strideAt(0) == 1, 0,
+               "%s: the output vector must have unit stride, but stride %lld was given", opName,
+               static_cast<long long>(output->strideAt(0)));
+
+  NDArray count(INT64, block.launchContext());
+  nonMaxSuppression(block.launchContext(), variant, boxes, scales, overlapThreshold, scoreThreshold, output, &count);
+
+  // Stage 1 of runtime-sized outputs: the host reads the device-written count once and
+  // narrows the output view. The backend rejects CUDA graph capture before launching.
+  const LongType selected = count.e<LongType>(0);
+  REQUIRE_TRUE(selected >= 0 && selected <= capacity, 0,
+               "%s: the backend reported %lld selected boxes for a capacity of %lld", opName,
+               static_cast<long long>(selected), static_cast<long long>(capacity));
+  if (selected < capacity) {
+    std::vector<LongType> emptyShape = {0};
+    output->setShapeInfo(selected == 0
+                             ? ConstantShapeHelper::getInstance().emptyShapeInfoWithShape(INT32, emptyShape)
+                             : ConstantShapeHelper::getInstance().vectorShapeInfo(selected, INT32));
+  }
   return Status::OK;
+}
+
+ShapeList* nonMaxSuppressionShape(ShapeList* inputShape, graph::Context& block, const char* opName) {
+  auto in = inputShape->at(0);
+  REQUIRE_TRUE(shape::rank(in) == 2, 0, "%s: boxes must be rank 2, but rank %i was given", opName, shape::rank(in));
+  const LongType capacity = nonMaxSuppressionCapacity(nonMaxSuppressionMaxOut(block, opName), shape::sizeAt(in, 0));
+  if (capacity == 0) {
+    std::vector<LongType> emptyShape = {0};
+    return SHAPELIST(ConstantShapeHelper::getInstance().emptyShapeInfoWithShape(INT32, emptyShape));
+  }
+  return SHAPELIST(ConstantShapeHelper::getInstance().vectorShapeInfo(capacity, INT32));
+}
+
+}  // namespace helpers
+#endif
+
+#if NOT_EXCLUDED(OP_non_max_suppression)
+CUSTOM_OP_IMPL(non_max_suppression, 2, 1, false, 0, 0) {
+  return helpers::nonMaxSuppressionOp(block, helpers::NmsVariant::V2, OUTPUT_VARIABLE(0), "non_max_suppression");
 }
 
 DECLARE_SHAPE_FN(non_max_suppression) {
-  auto in = inputShape->at(0);
-  LongType *outputShape = nullptr;
-
-  int maxOutputSize;
-  if (block.width() > 2)
-    maxOutputSize = INPUT_VARIABLE(2)->e<int>(0);
-  else if (block.getIArguments()->size() == 1)
-    maxOutputSize = INT_ARG(0);
-  else
-  REQUIRE_TRUE(false, 0, "image.non_max_suppression: Max output size argument cannot be retrieved.");
-
-  if (maxOutputSize > 0) {
-    auto actualIndicesCount = shape::sizeAt(in, static_cast<LongType>(0));
-    if (block.getTArguments()->size() > 1 || block.width() > 4) {
-      auto scoreThreshold = block.getTArguments()->size() > 1 ? T_ARG(1) : INPUT_VARIABLE(4)->e<double>(0);
-      auto scales = INPUT_VARIABLE(1);
-      scales->syncToHost();
-      for (auto e = 0; e < scales->lengthOf(); e++) {
-        if (scales->e<float>(e) < (float)scoreThreshold) {
-          actualIndicesCount--;
-        }
-      }
-    }
-    if (actualIndicesCount < maxOutputSize) maxOutputSize = actualIndicesCount;
-  }
-
-
-  if(shape::isEmptyConst(in)) {
-    std::vector<LongType> shape = {maxOutputSize};
-    return SHAPELIST(ConstantShapeHelper::getInstance().emptyShapeInfoWithShape(DataType::INT32,shape));
-  }
-  outputShape = ConstantShapeHelper::getInstance().vectorShapeInfo(maxOutputSize, INT32);
-
-  return SHAPELIST(outputShape);
+  return helpers::nonMaxSuppressionShape(inputShape, block, "non_max_suppression");
 }
+
 DECLARE_TYPES(non_max_suppression) {
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_INDICES});
+  getOpDescriptor()
+      ->setAllowedInputTypes(0, {ALL_FLOATS})
+      ->setAllowedInputTypes(1, {ALL_FLOATS})
+      ->setAllowedInputTypes(2, {ALL_INTS})
+      ->setAllowedInputTypes(3, {ALL_FLOATS})
+      ->setAllowedInputTypes(4, {ALL_FLOATS})
+      ->setAllowedOutputTypes({INT32});
   getOpDescriptor()->addTraits(OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_DYNAMIC_OUTPUT_SIZE);
 }
 #endif
+
 #if NOT_EXCLUDED(OP_non_max_suppression_v3)
-DECLARE_TYPES(non_max_suppression_v3) {
-  getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_INDICES});
-  getOpDescriptor()->addTraits(OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_DYNAMIC_OUTPUT_SIZE);
-}
-
 CUSTOM_OP_IMPL(non_max_suppression_v3, 2, 1, false, 0, 0) {
-  auto boxes = INPUT_VARIABLE(0);
-  auto scales = INPUT_VARIABLE(1);
-  auto output = OUTPUT_VARIABLE(0);
-  int maxOutputSize;  // = INT_ARG(0);
-  if (block.width() > 2)
-    maxOutputSize = INPUT_VARIABLE(2)->e<int>(0);
-  else if (block.getIArguments()->size() == 1)
-    maxOutputSize = INT_ARG(0);
-  else
-  REQUIRE_TRUE(false, 0, "image.non_max_suppression: Max output size argument cannot be retrieved.");
-
-  double overlayThreshold = 0.5;
-  double scoreThreshold = -DataTypeUtils::infOrMax<float>();
-
-  if (block.width() > 3) {
-    overlayThreshold = INPUT_VARIABLE(3)->e<double>(0);
-  } else if (block.getTArguments()->size() > 0) {
-    overlayThreshold = T_ARG(0);
-  }
-
-  if (block.width() > 4) {
-    scoreThreshold = INPUT_VARIABLE(4)->e<double>(0);
-  } else if (block.getTArguments()->size() > 1) {
-    scoreThreshold = T_ARG(1);
-  }
-  if (boxes->isEmpty() || scales->isEmpty()) return Status::OK;
-  if (output->isEmpty()) return Status::OK;
-
-  REQUIRE_TRUE(boxes->rankOf() == 2, 0,
-               "image.non_max_suppression: The rank of boxes array should be 2, but "
-               "%i is given",
-               boxes->rankOf());
-  REQUIRE_TRUE(boxes->sizeAt(1) == 4, 0,
-               "image.non_max_suppression: The last dimension of boxes array should "
-               "be 4, but %i is given",
-               boxes->sizeAt(1));
-  REQUIRE_TRUE(scales->rankOf() == 1 && scales->lengthOf() == boxes->sizeAt(0), 0,
-               "image.non_max_suppression: The rank of scales array should be 1, but %i is given", boxes->rankOf());
-  REQUIRE_TRUE(overlayThreshold >= 0. && overlayThreshold <= 1., 0,
-               "image.non_max_suppression_v3: The overlay threashold should be in [0, 1], but %lf given.",
-               overlayThreshold);
-  REQUIRE_TRUE(boxes->dataType() == scales->dataType(), 0,
-               "image.non_max_suppression_v3: Boxes and scores inputs should have the same data type, but %s and %s "
-               "were given.",
-               DataTypeUtils::asString(boxes->dataType()).c_str(), DataTypeUtils::asString(scales->dataType()).c_str());
-
-  helpers::nonMaxSuppressionV3(block.launchContext(), boxes, scales, maxOutputSize, overlayThreshold, scoreThreshold,
-                               output);
-  return Status::OK;
+  return helpers::nonMaxSuppressionOp(block, helpers::NmsVariant::V3, OUTPUT_VARIABLE(0), "non_max_suppression_v3");
 }
 
 DECLARE_SHAPE_FN(non_max_suppression_v3) {
-  auto in = inputShape->at(0);
-  if(shape::isEmptyConst(in)) {
-    std::vector<LongType> shape = {0};
-    return SHAPELIST(ConstantShapeHelper::getInstance().emptyShapeInfoWithShape(DataType::INT32,shape));
-  }
-  int outRank = shape::rank(in);
+  return helpers::nonMaxSuppressionShape(inputShape, block, "non_max_suppression_v3");
+}
 
-  int maxOutputSize;
-  if (block.width() > 2)
-    maxOutputSize = INPUT_VARIABLE(2)->e<int>(0);
-  else if (block.getIArguments()->size() == 1)
-    maxOutputSize = INT_ARG(0);
-  else
-  REQUIRE_TRUE(false, 0, "image.non_max_suppression: Max output size argument cannot be retrieved.");
-  auto boxes = INPUT_VARIABLE(0);
-  auto scales = INPUT_VARIABLE(1);
-
-  double overlayThreshold = 0.5;
-  double scoreThreshold = -DataTypeUtils::infOrMax<float>();
-
-  if (block.width() > 3) {
-    overlayThreshold = INPUT_VARIABLE(3)->e<double>(0);
-  } else if (block.getTArguments()->size() > 0) {
-    overlayThreshold = T_ARG(0);
-  }
-
-  if (block.width() > 4) {
-    scoreThreshold = INPUT_VARIABLE(4)->e<double>(0);
-  } else if (block.getTArguments()->size() > 1) {
-    scoreThreshold = T_ARG(1);
-  }
-
-  auto len = maxOutputSize;
-  if (len > 0)
-    len = helpers::nonMaxSuppressionV3(block.launchContext(), boxes, scales, maxOutputSize, overlayThreshold,
-                                       scoreThreshold, nullptr);
-
-  if(len == 0) {
-    std::vector<LongType> shape = {0};
-    return SHAPELIST(ConstantShapeHelper::getInstance().emptyShapeInfoWithShape(DataType::INT32,shape));
-  }
-
-  auto outputShape = ConstantShapeHelper::getInstance().vectorShapeInfo(len, INT32);
-  return SHAPELIST(outputShape);
+DECLARE_TYPES(non_max_suppression_v3) {
+  getOpDescriptor()
+      ->setAllowedInputTypes(0, {ALL_FLOATS})
+      ->setAllowedInputTypes(1, {ALL_FLOATS})
+      ->setAllowedInputTypes(2, {ALL_INTS})
+      ->setAllowedInputTypes(3, {ALL_FLOATS})
+      ->setAllowedInputTypes(4, {ALL_FLOATS})
+      ->setAllowedOutputTypes({INT32});
+  getOpDescriptor()->addTraits(OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_DYNAMIC_OUTPUT_SIZE);
 }
 #endif
 

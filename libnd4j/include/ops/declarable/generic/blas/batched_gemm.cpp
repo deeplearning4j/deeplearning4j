@@ -103,24 +103,14 @@ CUSTOM_OP_IMPL(batched_gemm, -1, -1, false, 0, 2) {
   REQUIRE_TRUE(M > 0 && N > 0 && K > 0 && ldA > 0 && ldB > 0 && ldC > 0, 0, 
                "BatchedGemm: Invalid dimensions M=%d, N=%d, K=%d, ldA=%d, ldB=%d, ldC=%d", M, N, K, ldA, ldB, ldC);
 
-  // Handle alpha and beta
-  NDArray *alphaInput = nullptr;
-  if(alpha->isScalar()) {
-    std::vector<sd::LongType> shape = {batchSize};
-    alphaInput = new NDArray('c',shape,alpha->dataType());
-    alphaInput->assign(alpha);
-  } else {
-    alphaInput = alpha;
-  }
-
-  NDArray *betaInput = nullptr;
-  if(beta->isScalar()) {
-    std::vector<LongType> shape = {batchSize};
-    betaInput = new NDArray('c',shape,beta->dataType());
-    betaInput->assign(beta);
-  } else {
-    betaInput = beta;
-  }
+  // alpha and beta: one value for every batch entry, or one value per entry; the helpers broadcast a
+  // single value themselves (an empty array means the BLAS defaults 1 and 0)
+  REQUIRE_TRUE(alpha->lengthOf() <= 1 || alpha->lengthOf() == batchSize, 0,
+               "BatchedGemm: alpha must hold one value or one value per batch entry (%i), got %i values", batchSize,
+               (int)alpha->lengthOf());
+  REQUIRE_TRUE(beta->lengthOf() <= 1 || beta->lengthOf() == batchSize, 0,
+               "BatchedGemm: beta must hold one value or one value per batch entry (%i), got %i values", batchSize,
+               (int)beta->lengthOf());
 
   std::vector<NDArray*> vA(batchSize);
   std::vector<NDArray*> vB(batchSize);
@@ -156,15 +146,7 @@ CUSTOM_OP_IMPL(batched_gemm, -1, -1, false, 0, 2) {
     REQUIRE_TRUE(currN == N, 0, "BatchedGemm: batch %i, inconsistent N dimension: expected %d, got %d", e, N, currN);
   }
 
-  helpers::bgemm(vA, vB, vC, alphaInput, betaInput, transABlas, transBBlas, M, N, K, ldA, ldB, ldC);
-
-  if(alphaInput != alpha) {
-    delete alphaInput;
-  }
-
-  if(betaInput != beta) {
-    delete betaInput;
-  }
+  helpers::bgemm(vA, vB, vC, alpha, beta, transABlas, transBBlas, M, N, K, ldA, ldB, ldC);
 
   return Status::OK;
 };
@@ -223,126 +205,114 @@ DECLARE_TYPES(batched_gemm) {
 
 CUSTOM_OP_IMPL(batched_gemm_bp, -1, -1, false, 0, 2) {
   // Only require 2 IArgs: transposeA, transposeB
-  int transA = INT_ARG(0);
-  int transB = INT_ARG(1);
-  
-  // Calculate batch size
+  const int transA = INT_ARG(0);
+  const int transB = INT_ARG(1);
+  REQUIRE_TRUE((transA == 0 || transA == 1) && (transB == 0 || transB == 1), 0,
+               "BatchedGemmBp: valid values for transA and transB are: 0/1 for NoTrans/Trans respectively");
+
   // Inputs: alpha, beta, batchSize*A, batchSize*B, batchSize*dLdC
-  // So batchSize = (total - 2) / 3
-  int batchSize = (block.width() - 2) / 3;
-  
-  REQUIRE_TRUE(batchSize > 0, 0, "BatchedGemmBp: Invalid batch size calculated: %d", batchSize);
-  
-  // Get dimensions from first matrices
-  auto firstA = INPUT_VARIABLE(2);
-  auto firstB = INPUT_VARIABLE(2 + batchSize);
-  auto firstDlDOut = INPUT_VARIABLE(2 + batchSize * 2);
-  
-  int M = transA ? firstA->sizeAt(1) : firstA->sizeAt(0);
-  int K = transA ? firstA->sizeAt(0) : firstA->sizeAt(1);
-  int N = transB ? firstB->sizeAt(0) : firstB->sizeAt(1);
-  
-  // Infer leading dimensions
-  int ldA = firstA->sizeAt(0);
-  int ldB = firstB->sizeAt(0);
-  int ldC = M;
+  // Outputs: dLdAlpha, dLdBeta, batchSize*dLdA, batchSize*dLdB
+  REQUIRE_TRUE(block.width() > 2 && (block.width() - 2) % 3 == 0, 0,
+               "BatchedGemmBp: expected alpha, beta and three equally long lists of A, B and dLdC, got %i inputs",
+               (int)block.width());
+  const int batchSize = (block.width() - 2) / 3;
 
-  std::vector<NDArray *> matricesA;
-  std::vector<NDArray *> matricesB;
-  std::vector<NDArray *> dlDOut;
-  std::vector<NDArray *> dldXOutputs;
-  std::vector<NDArray *> dldYOutputs;
+  auto alpha = INPUT_VARIABLE(0);
+  auto beta = INPUT_VARIABLE(1);
+  auto dLdAlpha = OUTPUT_VARIABLE(0);
+  auto dLdBeta = OUTPUT_VARIABLE(1);
+  REQUIRE_TRUE(alpha->lengthOf() <= 1 || alpha->lengthOf() == batchSize, 0,
+               "BatchedGemmBp: alpha must hold one value or one value per batch entry (%i), got %i values", batchSize,
+               (int)alpha->lengthOf());
+  REQUIRE_TRUE(beta->lengthOf() <= 1 || beta->lengthOf() == batchSize, 0,
+               "BatchedGemmBp: beta must hold one value or one value per batch entry (%i), got %i values", batchSize,
+               (int)beta->lengthOf());
 
+  std::vector<NDArray *> matricesA, matricesB, dLdC, dLdA, dLdB;
   for (int e = 0; e < batchSize; e++) {
     matricesA.push_back(INPUT_VARIABLE(e + 2));
     matricesB.push_back(INPUT_VARIABLE(e + 2 + batchSize));
-    dlDOut.push_back(INPUT_VARIABLE(e + 2 + batchSize * 2));
-    //alphas and betas are also set for outputs even though they're zero,every input needs a gradient
-    dldXOutputs.push_back(OUTPUT_VARIABLE(e + 2));
-    dldYOutputs.push_back(OUTPUT_VARIABLE(e + 2 + batchSize));
+    dLdC.push_back(INPUT_VARIABLE(e + 2 + batchSize * 2));
+    dLdA.push_back(OUTPUT_VARIABLE(e + 2));
+    dLdB.push_back(OUTPUT_VARIABLE(e + 2 + batchSize));
   }
 
-  auto alpha = INPUT_VARIABLE(0);
-  NDArray *alphaInput = nullptr;
-  if(alpha->lengthOf() != batchSize) {
-    std::vector<sd::LongType> shape = {batchSize};
-    alphaInput = new NDArray('c',shape,alpha->dataType());
-    alphaInput->assign(alpha);
-  } else {
-    alphaInput = alpha;
+  const int rowsA = matricesA[0]->sizeAt(0);
+  const int rowsB = matricesB[0]->sizeAt(0);
+  const int M = transA ? matricesA[0]->sizeAt(1) : rowsA;
+  const int K = transA ? rowsA : matricesA[0]->sizeAt(1);
+  const int N = transB ? rowsB : matricesB[0]->sizeAt(1);
+  for (int e = 0; e < batchSize; e++) {
+    REQUIRE_TRUE(matricesA[e]->isSameShape(matricesA[0]) && matricesB[e]->isSameShape(matricesB[0]), 0,
+                 "BatchedGemmBp: batch %i, every A and every B must have the shape of the first", e);
+    REQUIRE_TRUE(dLdC[e]->rankOf() == 2 && dLdC[e]->sizeAt(0) == M && dLdC[e]->sizeAt(1) == N, 0,
+                 "BatchedGemmBp: batch %i, dLdC must be the forward output shape [%i, %i]", e, M, N);
+    REQUIRE_TRUE(dLdA[e]->isSameShape(matricesA[e]) && dLdB[e]->isSameShape(matricesB[e]), 0,
+                 "BatchedGemmBp: batch %i, the A/B gradients must have the shapes of A/B", e);
   }
 
-  auto beta = INPUT_VARIABLE(1);
-  NDArray *betaInput = nullptr;
-  if(beta->lengthOf() != batchSize) {
-    std::vector<sd::LongType> shape = {batchSize};
-    betaInput = new NDArray('c',shape,beta->dataType());
-    betaInput->assign(beta);
-  } else {
-    betaInput = beta;
+  // Forward: C = alpha * op(A) op(B) (+ beta * the output's prior content, which no input carries).
+  // dL/dop(A) = alpha * dLdC op(B)^T and dL/dop(B) = alpha * op(A)^T dLdC; a transposed operand gets the
+  // transpose of that. The gradient GEMMs scale by alpha and overwrite their outputs (beta 0).
+  constexpr int noTrans = 111, trans = 112;  // CblasNoTrans, CblasTrans
+  if (transA == 0)  // dLdA [M, K] = alpha * dLdC [M, N] x op(B)^T [N, K]
+    helpers::bgemm(dLdC, matricesB, dLdA, alpha, nullptr, noTrans, transB ? noTrans : trans, M, K, N, M, rowsB, M);
+  else  // dLdA [K, M] = alpha * op(B) [K, N] x dLdC^T [N, M]
+    helpers::bgemm(matricesB, dLdC, dLdA, alpha, nullptr, transB ? trans : noTrans, trans, K, M, N, rowsB, M, K);
+
+  if (transB == 0)  // dLdB [K, N] = alpha * op(A)^T [K, M] x dLdC [M, N]
+    helpers::bgemm(matricesA, dLdC, dLdB, alpha, nullptr, transA ? noTrans : trans, noTrans, K, N, M, rowsA, M, K);
+  else  // dLdB [N, K] = alpha * dLdC^T [N, M] x op(A) [M, K]
+    helpers::bgemm(dLdC, matricesA, dLdB, alpha, nullptr, trans, transA ? trans : noTrans, N, K, M, M, rowsA, N);
+
+  // dL/dalpha = <dLdC, op(A) op(B)> for each entry, summed over the entries when they share one alpha.
+  if (dLdAlpha->lengthOf() > 0) {
+    const auto matrixType = matricesA[0]->dataType();
+    std::vector<LongType> productShape = {M, N};
+    std::vector<LongType> sumsShape = {batchSize};
+    std::vector<NDArray *> products(batchSize);
+    for (int e = 0; e < batchSize; e++)
+      products[e] = new NDArray('f', productShape, matrixType, block.launchContext());
+    helpers::bgemm(matricesA, matricesB, products, nullptr, nullptr, transA ? trans : noTrans,
+                   transB ? trans : noTrans, M, N, K, rowsA, rowsB, M);
+
+    NDArray sums('c', sumsShape, matrixType, block.launchContext());
+    for (int e = 0; e < batchSize; e++) {
+      products[e]->applyPairwiseTransform(pairwise::Multiply, dLdC[e], products[e]);
+      NDArray *entry = sums({e, e + 1}, true);
+      products[e]->reduceNumber(reduce::Sum, entry);
+      delete entry;
+      delete products[e];
+    }
+
+    if (dLdAlpha->lengthOf() == 1) {
+      NDArray *total = sums.reduceNumber(reduce::Sum);
+      dLdAlpha->assign(total);
+      delete total;
+    } else {
+      std::vector<LongType> *alphaShape = dLdAlpha->getShapeAsVector();
+      NDArray *shaped = sums.reshape('c', *alphaShape, false);
+      dLdAlpha->assign(shaped);
+      delete shaped;
+      delete alphaShape;
+    }
   }
 
-  // Convert transpose flags to BLAS format for helper function
-  int transABlas = transA ? 112 : 111;
-  int transBBlas = transB ? 112 : 111;
-
-  // First gradient computation: dL/dA = dL/dC @ B^T
-  // Forward: C = op(A) * op(B) where op(X) = X if no-trans, X^T if trans
-  // Backward: dL/dA = dL/dC @ op(B)^T when transA=0, or dL/dA = op(B)^T @ dL/dC^T when transA=1
-  // We need to flip the B transpose relative to forward pass
-  int transB1 = transB ? 0 : 1;  // flip B transpose for gradient
-  // bgemm params: M1 x N1 result, k1 = shared dimension
-  int M1 = dldXOutputs[0]->sizeAt(0);  // rows of dL/dA = rows of op(A)
-  int N1 = dldXOutputs[0]->sizeAt(1);  // cols of dL/dA = cols of op(A)
-  int k1 = dlDOut[0]->sizeAt(1);       // shared dim = cols of dL/dC = N of original
-  int lda1 = dlDOut[0]->sizeAt(0);
-  int ldb1 = matricesB[0]->sizeAt(0);
-  int ldc1 = dldXOutputs[0]->sizeAt(0);
-
-  helpers::bgemm(dlDOut, matricesB, dldXOutputs, alphaInput, betaInput,
-                 111, transB1 ? 112 : 111, M1, N1, k1, lda1, ldb1, ldc1);
-
-  // Second gradient computation: dL/dB = A^T @ dL/dC
-  // We need to flip the A transpose relative to forward pass
-  int transA2 = transA ? 0 : 1;  // flip A transpose for gradient
-  int M2 = dldYOutputs[0]->sizeAt(0);  // rows of dL/dB
-  int N2 = dldYOutputs[0]->sizeAt(1);  // cols of dL/dB
-  int k2 = dlDOut[0]->sizeAt(0);       // shared dim = rows of dL/dC = M of original
-  int lda2 = matricesA[0]->sizeAt(0);
-  int ldb2 = dlDOut[0]->sizeAt(0);
-  int ldc2 = dldYOutputs[0]->sizeAt(0);
-
-  helpers::bgemm(matricesA, dlDOut, dldYOutputs, alphaInput, betaInput,
-                 transA2 ? 112 : 111, 111, M2, N2, k2, lda2, ldb2, ldc2);
-
-  if(alphaInput != alpha) {
-    delete alphaInput;
-  }
-
-  if(betaInput != beta) {
-    delete betaInput;
-  }
+  // dL/dbeta = 0: beta scales the output's prior content, which is no input of the op.
+  if (dLdBeta->lengthOf() > 0) dLdBeta->nullify();
 
   return Status::OK;
 };
 
 DECLARE_SHAPE_FN(batched_gemm_bp) {
-  // Calculate batch size
-  int batchSize = (block.width() - 2) / 3;
-  
-  auto xConstant = CONSTANT(inputShape->at(2));
-  auto yConstant = CONSTANT(inputShape->at(2 + batchSize));
-  auto ret = SHAPELIST();
-  //alpha
-  ret->push_back(xConstant);
-  //beta
-  ret->push_back(yConstant);
-  for(int i = 0; i < batchSize; i++) {
-    ret->push_back(xConstant);
-  }
+  const int batchSize = (block.width() - 2) / 3;
 
-  for(int i = 0; i < batchSize; i++) {
-    ret->push_back(yConstant);
+  // each gradient has the shape and dtype of the input it belongs to: alpha, beta, every A, every B
+  auto ret = SHAPELIST();
+  ret->push_back(CONSTANT(inputShape->at(0)));
+  ret->push_back(CONSTANT(inputShape->at(1)));
+  for (int i = 0; i < 2 * batchSize; i++) {
+    ret->push_back(CONSTANT(inputShape->at(2 + i)));
   }
   return ret;
 }

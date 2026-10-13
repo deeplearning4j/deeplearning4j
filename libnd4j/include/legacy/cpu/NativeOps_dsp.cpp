@@ -28,6 +28,7 @@
  */
 
 #include <dsp/NativeOpsDsp.h>
+#include <execution/LaunchContext.h>
 #include <graph/DspSegmentLifecycle.h>
 #include <graph/DspBufferPool.h>
 #include <graph/DspDiagnostics.h>
@@ -75,6 +76,7 @@ sd::Pointer compileDynamicShapePlan(sd::Pointer serializedPlan, sd::LongType pla
 
     return reinterpret_cast<sd::Pointer>(plan);
   } catch (const std::exception& e) {
+    safeSetErrorContext(1, e.what());
     DSP_DIAG(COMPILE, "compileDynamicShapePlan: exception: %s", e.what());
     return nullptr;
   }
@@ -86,6 +88,11 @@ static int executePlanContext(
     OpaqueContext* opContext,
     sd::Pointer stream, bool steadyState) {
   const char* entryPoint = steadyState ? "executeSteadyStatePlan" : "executeDynamicShapePlan";
+  // Also disarm on JNI validation failures that never reach NativeDynamicShapePlan::execute.
+  struct RandomBindingReset {
+    NativeDynamicShapePlan* plan;
+    ~RandomBindingReset() { if (plan != nullptr) plan->bindRandomGenerator(nullptr); }
+  } randomBindingReset{reinterpret_cast<NativeDynamicShapePlan*>(planHandle)};
   // Keep Java-visible error reporting in sync with CUDA NativeOps_dsp behavior.
   auto setError = [](int code, const char* msg) {
     sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(code);
@@ -270,7 +277,7 @@ sd::Pointer createNativePlanCache() {
   try {
     return reinterpret_cast<sd::Pointer>(new sd::graph::NativePlanCache());
   } catch (const std::exception& e) {
-    sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
+    safeSetErrorContext(1, e.what());
     return nullptr;
   }
 }
@@ -293,6 +300,25 @@ void clearNativePlanCacheHandle(sd::Pointer cacheHandle) {
   if (!cacheHandle) return;
   reinterpret_cast<sd::graph::NativePlanCache*>(cacheHandle)->clear();
 }
+
+void releaseOrphanedNativePlanCache(sd::Pointer cacheHandle) {
+  if (!cacheHandle) return;
+  if (sd::graph::NativePlanCache::isShutdownInProgress()) return;
+  try {
+    auto* cache = reinterpret_cast<sd::graph::NativePlanCache*>(cacheHandle);
+    // The owning SameDiff is unreachable, so every borrower of these leases is too.
+    cache->releaseOrphanedLeasesAndClear();
+    if (cache->size() != 0 || cache->pinnedCount() != 0) return;
+    delete cache;
+  } catch (const std::exception& e) {
+    safeSetErrorContext(1, e.what());
+  }
+}
+
+// The CPU backend has no persistent device allocations or cuBLAS workspaces.
+sd::LongType getDirectAllocationFailureCount(int deviceId) { return 0; }
+
+sd::LongType getCublasWorkspaceAllocationFailureCount(int deviceId) { return 0; }
 
 sd::Pointer dispatchNativePlan(sd::Pointer cacheHandle,
                                sd::Pointer planBytes,
@@ -363,7 +389,7 @@ sd::Pointer dispatchNativePlan(sd::Pointer cacheHandle,
     }
     return reinterpret_cast<sd::Pointer>(plan);
   } catch (const std::exception& e) {
-    sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
+    safeSetErrorContext(1, e.what());
     return nullptr;
   }
 }
@@ -580,8 +606,27 @@ void printPlanCapturedGraphDebug(sd::Pointer planHandle) {
 }
 
 const char* getPlanCaptureStats(sd::Pointer planHandle) {
-  static thread_local char buf[64];
-  snprintf(buf, sizeof(buf), "cpu-backend");
+  static thread_local char buf[512];
+  if (planHandle == nullptr) {
+    snprintf(buf, sizeof(buf), "null");
+    return buf;
+  }
+  const auto* plan = reinterpret_cast<NativeDynamicShapePlan*>(planHandle);
+  // These are real plan counters, not GPU-only placeholders. The checked KV
+  // scatter regression uses the same no-wait/no-transfer contract on CPU.
+  snprintf(buf, sizeof(buf),
+      "cpu-backend hostWaits=%llu reboundCopies=%llu reboundCopyBytes=%llu "
+      "reboundWritebacks=%llu reboundWritebackBytes=%llu stateCopies=%llu "
+      "stateCopyBytes=%llu stateWritebacks=%llu stateWritebackBytes=%llu",
+      static_cast<unsigned long long>(plan->getHostWaitCount()),
+      static_cast<unsigned long long>(plan->getReboundCopyCount()),
+      static_cast<unsigned long long>(plan->getReboundCopyBytes()),
+      static_cast<unsigned long long>(plan->getReboundWritebackCount()),
+      static_cast<unsigned long long>(plan->getReboundWritebackBytes()),
+      static_cast<unsigned long long>(plan->getStateCopyCount()),
+      static_cast<unsigned long long>(plan->getStateCopyBytes()),
+      static_cast<unsigned long long>(plan->getStateWritebackCount()),
+      static_cast<unsigned long long>(plan->getStateWritebackBytes()));
   return buf;
 }
 
@@ -770,6 +815,16 @@ int getPlanSlotFlags(sd::Pointer planHandle, int slotIdx) {
   if (slot.shapeCache.shapeStatic)                   flags |= (1 << 9);
   if (slot.slotPhase.isSealed() && slot.slotPhase.isConstant) flags |= (1 << 10);
   return flags;
+}
+
+int getPlanSlotTargetDevice(sd::Pointer planHandle, int slotIdx) {
+  if (planHandle == nullptr) return -2;
+  return reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->getSlotTargetDevice(slotIdx);
+}
+
+int getPlanSegmentTargetDevice(sd::Pointer planHandle, int segmentIdx) {
+  if (planHandle == nullptr) return -2;
+  return reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->getSegmentTargetDevice(segmentIdx);
 }
 
 int getPlanSlotIOCounts(sd::Pointer planHandle, int slotIdx,
@@ -1109,6 +1164,15 @@ sd::LongType getTritonKernelLaunchCount() { return 0; }
 sd::LongType getTritonCacheHitCount() { return 0; }
 void resetTritonCounters() {}
 void invalidateTritonCache() {}
+// -1 = no Vulkan pipeline cache in this backend (see NativeOpsDsp.h).
+sd::LongType getVulkanPipelineCompileCount() { return -1; }
+sd::LongType getVulkanSpirvCompileCount() { return -1; }
+void resetVulkanPipelineCompileCount() {}
+// -1 = no compiled device modules in the CPU backend (see NativeOpsDsp.h).
+sd::LongType getModuleResidencyBytes(int deviceId) { return -1; }
+sd::LongType getModuleResidencyPinnedBytes(int deviceId) { return -1; }
+sd::LongType enforceModuleResidencyBudget(int deviceId) { return -1; }
+const char* getModuleResidencyKeys(int deviceId) { return nullptr; }
 
 // Triton cache bundle — CPU backend has no Triton, stubs return error
 int exportTritonCacheBundle(const char* outputPath) { return -1; }
@@ -1194,6 +1258,14 @@ bool getDspFreezeMergeSegments() {
 
 bool getDspFreezeRecompile() {
     return sd::Environment::getInstance().dspFreezeRecompile();
+}
+
+void setMtpMultiRowCommit(bool enable) {
+    sd::Environment::getInstance().dsp().setMtpMultiRowCommit(enable);
+}
+
+bool getMtpMultiRowCommit() {
+    return sd::Environment::getInstance().dsp().mtpMultiRowCommit();
 }
 
 const char* getPlanSegmentsSummaryJson(sd::Pointer planHandle) {
@@ -1400,6 +1472,13 @@ long long getPlanStagingBufferAddress(sd::Pointer planHandle, int extIdx) {
   return reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->getStagingBufferAddress(extIdx);
 }
 
+long long getPlanStagingBufferAddressOnDevice(sd::Pointer planHandle, int extIdx, int deviceId) {
+  if (planHandle == nullptr) return 0;
+  // A host plan has a single staging table, the device-0 one.
+  return reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->getStagingBufferAddressOnDevice(
+      extIdx, deviceId < 0 ? 0 : deviceId);
+}
+
 long long getPlanEffectiveExternalAddress(sd::Pointer planHandle, int extIdx) {
   if (planHandle == nullptr) return 0;
   return reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->getEffectiveExternalAddress(extIdx);
@@ -1430,6 +1509,12 @@ OpaqueNDArray getPlanSlotOutputArray(sd::Pointer planHandle, int slotIdx) {
   return reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->getSlotOutputArray(slotIdx);
 }
 
+sd::LongType getPlanOwnedArrayBytes(sd::Pointer planHandle) {
+  if (planHandle == nullptr) return 0;
+  return static_cast<sd::LongType>(
+      reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->estimatedOwnedBytes(false));
+}
+
 int getTotalPlanOutputSlots(sd::Pointer planHandle) {
   if (planHandle == nullptr) return 0;
   return reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->getTotalOutputSlots();
@@ -1447,6 +1532,31 @@ int getPlanSlotGeneration(sd::Pointer planHandle, int slotIdx) {
 int getPlanSegmentReplayMode(sd::Pointer planHandle, int segIdx) {
   if (planHandle == nullptr) return 0;
   return reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->getSegmentReplayMode(segIdx);
+}
+
+int getPlanSegmentGapUnitCount(sd::Pointer planHandle, int segIdx) {
+  if (planHandle == nullptr) return 0;
+  return reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->getSegmentGapUnitCount(segIdx);
+}
+
+int getPlanSegmentIslandUnitCount(sd::Pointer planHandle, int segIdx) {
+  if (planHandle == nullptr) return 0;
+  return reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->getSegmentIslandUnitCount(segIdx);
+}
+
+int getPlanSegmentGapSlotCount(sd::Pointer planHandle, int segIdx) {
+  if (planHandle == nullptr) return 0;
+  return reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->getSegmentGapSlotCount(segIdx);
+}
+
+int getPlanSegmentIslandHandleReady(sd::Pointer planHandle, int segIdx, int islandIdx) {
+  if (planHandle == nullptr) return -1;
+  return reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->getSegmentIslandHandleReady(segIdx, islandIdx);
+}
+
+int getPlanSegmentMonolithicHandleReady(sd::Pointer planHandle, int segIdx) {
+  if (planHandle == nullptr) return -1;
+  return reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->getSegmentMonolithicHandleReady(segIdx);
 }
 
 long long getPlanSegmentArgGeneration(sd::Pointer planHandle, int segIdx) {

@@ -59,7 +59,11 @@ public class CudaTf32AccuracyTest extends BaseNd4jTestWithBackends {
 
     @AfterEach
     public void restoreTf32Setting() {
-        Nd4j.getEnvironment().setCublasTf32Enabled(originalTf32Setting);
+        // The CUDA-only tests below assume a CUDA backend; on a backend with no native cuBLAS
+        // TF32 reader (Vulkan rejects the setter) nothing was changed, so there is nothing to restore.
+        if (Nd4j.getEnvironment().isCublasTf32Supported()) {
+            Nd4j.getEnvironment().setCublasTf32Enabled(originalTf32Setting);
+        }
     }
 
     /**

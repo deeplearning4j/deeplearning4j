@@ -4,8 +4,11 @@ import lombok.extern.slf4j.Slf4j;
 import org.eclipse.deeplearning4j.llm.generation.GenerationResult;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
 import org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate;
+import org.eclipse.deeplearning4j.llm.tokenizer.HuggingFaceTokenizer;
 import org.eclipse.deeplearning4j.vlm.model.VisionLanguageModel;
 import org.eclipse.deeplearning4j.vlm.model.loading.OnnxModelCache;
+import org.eclipse.deeplearning4j.vlm.preprocessing.ImagePromptBuilder;
+import org.eclipse.deeplearning4j.vlm.preprocessing.ImageTiler;
 import org.junit.jupiter.api.*;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
@@ -23,6 +26,8 @@ import org.nd4j.samediff.frameworkimport.onnx.importer.OnnxFrameworkImporter;
 import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
 import java.io.File;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -55,6 +60,43 @@ public class TestVLMOnnxReference {
      * constants imported as [1] broke the position ids and gave 1.71.
      */
     private static final double MAX_RELATIVE_L2 = 1e-4;
+
+    @Test
+    @DisplayName("captured ordinary image chat: exact Python/Java prompt and token parity without model loading")
+    public void testCapturedChatPromptTokens() throws Exception {
+        String prefix = System.getProperty("vlm.chat.ref.prefix");
+        assumeTrue(prefix != null && !prefix.isBlank(),
+                "Run ort_reference.py --request --prompt-only --dump-prefix first");
+        String imagePath = System.getProperty("vlm.chat.image.path");
+        assertNotNull(imagePath, "Provide the image from the captured request");
+        BufferedImage image = ImageIO.read(new File(imagePath));
+        assertNotNull(image);
+        // The staged SmolDocling fixture uses longest edge 2048 and frame edge 512.
+        var split = ImageTiler.splitImageForVLM(ImageTiler.resizeLongestEdge(image, 2048), 512, -1);
+        int[] geometry = Arrays.stream(Files.readString(Path.of(prefix + "_geometry.csv")).split(","))
+                .mapToInt(Integer::parseInt).toArray();
+        assertArrayEquals(geometry, new int[]{split.numRows, split.numCols, split.getTotalFrames()});
+        String expandedImage = ImagePromptBuilder.buildImagePromptString(split.numRows, split.numCols, 64);
+        String system = Files.readString(Path.of(prefix + "_system.txt"));
+        String user = Files.readString(Path.of(prefix + "_user.txt"));
+        var messages = List.of(new ChatTemplate.Message("system", system),
+                new ChatTemplate.Message("user", user, List.of(
+                        ChatTemplate.ContentPart.image(expandedImage), ChatTemplate.ContentPart.text(user))));
+        try (var tokenizer = HuggingFaceTokenizer.fromDirectory(MODEL_DIR)) {
+            String rendered = new ChatTemplate(tokenizer.getChatTemplate(), tokenizer.getBosToken(),
+                    tokenizer.getEosToken()).apply(messages, true);
+            assertEquals(Files.readString(Path.of(prefix + "_prompt.txt")), rendered,
+                    "Compare the same captured request, including its ordinary system prompt");
+            int[] expected = Arrays.stream(Files.readString(Path.of(prefix + "_token_ids.csv")).split(","))
+                    .mapToInt(Integer::parseInt).toArray();
+            int[] actual = tokenizer.encode(rendered, false).getIds();
+            assertArrayEquals(expected, actual, "Every token ID must match, not only the token count");
+            assertEquals(split.getTotalFrames() * 64,
+                    ImagePromptBuilder.countOccurrences(actual, ImagePromptBuilder.resolveImageTokenId(tokenizer)));
+            log.info("Captured ordinary chat prompt parity: messages={} frames={} tokens={} all IDs equal",
+                    messages.size(), split.getTotalFrames(), actual.length);
+        }
+    }
 
     @Test
     @DisplayName("embed_tokens: SameDiff vs ONNX Runtime")

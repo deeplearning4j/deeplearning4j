@@ -28,6 +28,7 @@
 #include <helpers/ShapeUtils.h>
 #include <ops/BroadcastBoolOpsTuple.h>
 #include <ops/BroadcastOpsTuple.h>
+#include <system/common.h>
 
 namespace sd {
 namespace ops {

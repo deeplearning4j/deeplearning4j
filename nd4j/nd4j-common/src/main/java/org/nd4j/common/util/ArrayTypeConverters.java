@@ -662,8 +662,8 @@ public final class ArrayTypeConverters {
         if (Float.isNaN(v))              return (short) 0x7fff;
         if (v == Float.POSITIVE_INFINITY) return (short) 0x7c00;
         if (v == Float.NEGATIVE_INFINITY) return (short) 0xfc00;
-        if (v == 0.0f)                   return (short) 0x0000;
-        if (v == -0.0f)                  return (short) 0x8000;
+        // -0.0f == 0.0f, so the sign of a zero has to come from its bits.
+        if (v == 0.0f)                   return (short) ((Float.floatToRawIntBits(v) >>> 16) & 0x8000);
         if (v > 65504.0f)                return 0x7bff;
         if (v < -65504.0f)               return (short) (0x7bff | 0x8000);
         if (v > 0.0f && v < 5.96046E-8f) return 0x0001;

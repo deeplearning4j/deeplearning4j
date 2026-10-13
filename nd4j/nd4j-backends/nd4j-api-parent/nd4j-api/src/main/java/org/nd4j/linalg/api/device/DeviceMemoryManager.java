@@ -25,6 +25,8 @@ import lombok.extern.slf4j.Slf4j;
 import org.bytedeco.javacpp.Pointer;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.BackendRegistry;
+import org.nd4j.nativeblas.MultiBackendNativeOpsHolder;
+import org.nd4j.nativeblas.NativeOps;
 import org.nd4j.nativeblas.NativeOpsHolder;
 
 import java.util.*;
@@ -376,6 +378,25 @@ public class DeviceMemoryManager {
     }
 
     /**
+     * Get the registered device of an exact backend device type. A process can hold several
+     * accelerator backends at once (CUDA and Vulkan both enumerate index 0), so callers that
+     * know their backend resolve by type instead of by index alone.
+     *
+     * @param deviceType the backend device type
+     * @param deviceIndex the device index within that backend
+     * @return the registered descriptor, or null when none is registered
+     */
+    public DeviceDescriptor getRegisteredDevice(DeviceType deviceType, int deviceIndex) {
+        ensureDevicesRegistered();
+        for (DeviceDescriptor device : registeredDevices.values()) {
+            if (device.getDeviceIndex() == deviceIndex && device.getDeviceType() == deviceType) {
+                return device;
+            }
+        }
+        return null;
+    }
+
+    /**
      * Get the number of registered devices.
      *
      * @return count of registered devices
@@ -701,8 +722,12 @@ public class DeviceMemoryManager {
 
         if (device.getDeviceType().isGpu()) {
             try {
-                return NativeOpsHolder.getInstance().getDeviceNativeOps()
-                        .getDeviceFreeMemory(device.getDeviceIndex());
+                // Ask the device's own backend: with several accelerator backends loaded,
+                // the primary NativeOps does not own this device index.
+                NativeOps ops = MultiBackendNativeOpsHolder.isMultiBackendEnabled()
+                        ? MultiBackendNativeOpsHolder.getInstance().getOpsForDevice(device)
+                        : NativeOpsHolder.getInstance().getDeviceNativeOps();
+                return ops.getDeviceFreeMemory(device.getDeviceIndex());
             } catch (Exception e) {
                 log.debug("Failed to query actual free memory for {}: {}", device.getDeviceId(), e.getMessage());
             }
@@ -1155,13 +1180,13 @@ public class DeviceMemoryManager {
         log.info("=== Device Memory Statistics ===");
         for (DeviceDescriptor device : registeredDevices.values()) {
             DeviceMemoryStats stats = getMemoryStats(device);
-            log.info("{}: allocated={} MB, available={} MB, peak={} MB, cap={} MB, util={:.1f}%",
+            log.info("{}: allocated={} MB, available={} MB, peak={} MB, cap={} MB, util={}%",
                     stats.deviceId,
                     stats.allocated / (1024 * 1024),
                     stats.available / (1024 * 1024),
                     stats.peak / (1024 * 1024),
                     stats.cap / (1024 * 1024),
-                    stats.utilization * 100);
+                    String.format("%.1f", stats.utilization * 100));
         }
     }
 

@@ -33,6 +33,14 @@ namespace sd {
 namespace ops {
 namespace helpers {
 
+// Pool-aware stream-ordered byte-zero on the launch stream (waits for allocation readiness).
+static void cooZeroAsync(void* dst, size_t bytes, cudaStream_t stream, const char* what) {
+  const cudaError_t s = sd::memory::CudaMemoryPool::memsetAsync(dst, 0, bytes, stream);
+  if (s != cudaSuccess)
+    THROW_EXCEPTION(("coo_to_csr: zeroing " + std::string(what) + " failed: " +
+                     std::string(cudaGetErrorString(s))).c_str());
+}
+
 // ===========================================================================
 // Portable chunked inclusive prefix-sum (int32_t specialisation)
 //
@@ -386,8 +394,7 @@ static void cooToCsrCuda_(sd::LaunchContext* context,
 
   // Zero rowPtr (rows+1 int32 elements) so rowPtr[0]=0 and Phase 5's
   // portableInclusiveScan can write into rowPtr[1..rows].
-  cudaMemsetAsync(rowPtr->specialBuffer(), 0,
-                  static_cast<size_t>(rows + 1) * sizeof(int32_t), stream);
+  cooZeroAsync(rowPtr->specialBuffer(), static_cast<size_t>(rows + 1) * sizeof(int32_t), stream, "rowPtr");
 
   if (nnz == 0) return;
 
@@ -429,9 +436,9 @@ static void cooToCsrCuda_(sd::LaunchContext* context,
 
   // Zero the counters and the rowStart[0] sentinel (entire rowStart zeroed for
   // safety; rowStart[0]=0 must hold for the exclusive-scan trick).
-  cudaMemsetAsync(dRowCount, 0, rowBytes, stream);
-  cudaMemsetAsync(dRowFill,  0, rowBytes, stream);
-  cudaMemsetAsync(dRowStart, 0, rsBytes,  stream);
+  cooZeroAsync(dRowCount, rowBytes, stream, "row counts");
+  cooZeroAsync(dRowFill,  rowBytes, stream, "row fill counters");
+  cooZeroAsync(dRowStart, rsBytes,  stream, "row starts");
 
   const I* dIdxIn  = reinterpret_cast<const I*>(cooIndices->specialBuffer());
   const X* dValIn  = reinterpret_cast<const X*>(cooValues->specialBuffer());

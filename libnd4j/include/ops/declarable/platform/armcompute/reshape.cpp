@@ -29,7 +29,7 @@ namespace ops {
 namespace platforms {
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_IMPL(reshape, ENGINE_CPU) {
+PLATFORM_IMPL(reshape, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 
@@ -74,7 +74,7 @@ PLATFORM_IMPL(reshape, ENGINE_CPU) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(reshape, ENGINE_CPU) {
+PLATFORM_CHECK(reshape, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 

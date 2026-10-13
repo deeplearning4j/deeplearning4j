@@ -125,6 +125,45 @@ class SD_LIB_EXPORT KernelSelectionEnvironment {
 class SD_LIB_EXPORT KernelDispatchHelper {
  public:
   /**
+   * Upper bound of helperEngines(): callers select into a fixed stack array of
+   * this size, so dispatch never allocates.
+   */
+  static constexpr int kMaxHelperEngines = 6;
+
+  /**
+   * The ONE deterministic helper-engine order for this artifact, shared by the
+   * named (DeclarableOp) path, the legacy transform path
+   * (OpRegistrator::tryInvokeHelperLegacy) and MultiPlatformDispatcher.
+   *
+   *   CPU artifact (DEFAULT_ENGINE == ENGINE_CPU):
+   *     ENGINE_CPU, ENGINE_ONEDNN, ENGINE_ARM, ENGINE_ACCELERATE, ENGINE_MLIR, ENGINE_MPS
+   *   any other artifact (CUDA, TPU, Vulkan): DEFAULT_ENGINE only.
+   *
+   * Every engine a CPU-artifact platform library registers under (platform/mkldnn,
+   * armcompute, accelerate, mlir, mps) is in that list, so a co-built ARM +
+   * Accelerate + MLIR artifact keeps every helper reachable with distinct
+   * (op hash, engine) keys. Host-memory helper engines are never admitted on a
+   * device artifact: their buffers are not the artifact's primary buffers.
+   *
+   * @return the number of engines written to `engines` (<= kMaxHelperEngines)
+   */
+  static int helperEngines(const samediff::Engine*& engines);
+
+  /**
+   * Per-engine enablement. ONEDNN, MPS and ACCELERATE are runtime opt-outs
+   * (Context/Environment useONEDNN/useMPS/useAccelerate). CPU, ARM and MLIR are
+   * build-time choices with no separate runtime flag: like every engine they are
+   * still gated by helpersAllowed and SD_KERNEL_DISABLE_ENGINES.
+   */
+  static bool helperEngineEnabled(samediff::Engine engine, bool useONEDNN, bool useMPS, bool useAccelerate);
+
+  /**
+   * True when `engine` is in helperEngines(), not disabled through
+   * SD_KERNEL_DISABLE_ENGINES, and enabled for this context.
+   */
+  static bool isHelperEngineAdmitted(samediff::Engine engine, sd::graph::Context& context);
+
+  /**
    * Check if the operation should use a platform helper
    */
   static bool shouldUseHelper(DeclarableOp* op, sd::graph::Context& context);

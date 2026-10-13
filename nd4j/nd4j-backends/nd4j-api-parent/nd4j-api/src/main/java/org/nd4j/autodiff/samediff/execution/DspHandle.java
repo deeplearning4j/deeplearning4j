@@ -219,14 +219,43 @@ public final class DspHandle {
         return result;
     }
 
-    /** Device address of the staging buffer for ext[extIdx], or 0. */
+    /**
+     * Device address of the staging buffer for ext[extIdx] in the table of the device whose
+     * segment staged last, or 0. Multi-device plans: use {@link #stagingBufferAddressOnDevice}.
+     */
     public long stagingBufferAddress(int extIdx) {
         return nativeOps().getPlanStagingBufferAddress(requireHandle(), extIdx);
+    }
+
+    /**
+     * Device address of the staging buffer for ext[extIdx] on CUDA device {@code deviceId}, or 0
+     * if that device holds none. A multi-device plan keeps one staging table per device, so ask
+     * about the device of a slot that consumes the input ({@link #slotTargetDevice}).
+     */
+    public long stagingBufferAddressOnDevice(int extIdx, int deviceId) {
+        return nativeOps().getPlanStagingBufferAddressOnDevice(requireHandle(), extIdx, deviceId);
     }
 
     /** Device address the CUDA graph reads from for ext[extIdx]. */
     public long effectiveExternalAddress(int extIdx) {
         return nativeOps().getPlanEffectiveExternalAddress(requireHandle(), extIdx);
+    }
+
+    /**
+     * True when the plan treats ext[extIdx] as device-managed state: variable but not a
+     * placeholder, such as in-place attention K/V or an input marked mutable that is not a feed.
+     * Staging skips such an input and the graph reads the caller's buffer directly, so it has no
+     * D2D copy and its effective address is meaningful only while the caller's array is open.
+     * This reads the classification flags; a placeholder that is passthrough only because its
+     * address was registered as device-managed natively is not detected.
+     */
+    public boolean isManagedPassthroughInput(int extIdx) {
+        return isManagedPassthroughInput(nativeOps(), requireHandle(), extIdx);
+    }
+
+    private static boolean isManagedPassthroughInput(NativeOps ops, Pointer handle, int extIdx) {
+        return ops.getPlanIsExternalInputVariable(handle, extIdx)
+                && !ops.getPlanIsExternalInputPlaceholder(handle, extIdx);
     }
 
     /** Device address of the last externalArrays[extIdx] passed to execute/executeSteadyState. */
@@ -292,7 +321,9 @@ public final class DspHandle {
      * Snapshot staging buffer state for all variable ext inputs.
      * Returns map: extIndex -&gt; {name, stagingAddr, effectiveAddr, match, stagingSum}.
      * The "match" flag indicates whether staging and effective addresses are the same
-     * (they should be for variables with staging buffers during replay).
+     * (they should be for variables with staging buffers during replay). Managed passthrough
+     * inputs ({@link #isManagedPassthroughInput}) are listed without effective address or
+     * staging content: the graph reads the caller's buffer and never writes their staging.
      */
     public Map<Integer, String> snapshotStagingState() {
         Pointer handle = requireHandle();
@@ -306,6 +337,10 @@ public final class DspHandle {
             if (extIdx < 0 || extIdx >= numExt) continue;
 
             long stagingAddr = ops.getPlanStagingBufferAddress(handle, extIdx);
+            if (isManagedPassthroughInput(ops, handle, extIdx)) {
+                result.put(extIdx, String.format("ext[%d] staging=0x%x managed passthrough", extIdx, stagingAddr));
+                continue;
+            }
             long effectiveAddr = ops.getPlanEffectiveExternalAddress(handle, extIdx);
             boolean match = (stagingAddr != 0 && stagingAddr == effectiveAddr);
 
@@ -489,6 +524,35 @@ public final class DspHandle {
         int idx = slotIndexForOp(opNameSubstring);
         if (idx < 0) return null;
         return getSlotOutput(idx);
+    }
+
+    /**
+     * Device holding an internal slot output's device storage, read from the
+     * pointer itself without synchronizing or migrating the storage.
+     * Returns -1 if the slot has no device storage.
+     */
+    public int slotOutputDevice(int slotIdx) {
+        Pointer handle = requireHandle();
+        NativeOps ops = nativeOps();
+
+        OpaqueNDArray opaqueOut = owned(ops.getPlanSlotOutputArray(handle, slotIdx));
+        if (opaqueOut == null || opaqueOut.isNull()) return -1;
+
+        long[] shapeInfo = OpaqueNDArray.getOpaqueNDArrayShapeInfo(opaqueOut);
+        Pointer nativeSpecial = ops.getOpaqueNDArraySpecialBufferNoSync(opaqueOut);
+        if (shapeInfo == null || nativeSpecial == null || nativeSpecial.isNull()) return -1;
+
+        // A borrowed, allocation-free view of the pointer; dbDeviceId reads the
+        // device from the pointer's own attributes.
+        OpaqueDataBuffer probe = ops.dbCreateExternalDataBuffer(
+                OpaqueNDArray.getOpaqueNDArrayLength(opaqueOut),
+                ArrayOptionsHelper.dataType(shapeInfo).toInt(), null, nativeSpecial);
+        if (probe == null) return -1;
+        try {
+            return ops.dbDeviceId(probe);
+        } finally {
+            ops.deleteDataBuffer(probe);
+        }
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -709,6 +773,14 @@ public final class DspHandle {
         return nativeOps().getPlanSegmentCount(requireHandle());
     }
 
+    /**
+     * CUDA device the segment binds before it runs (its first slot's placement).
+     * -1 = the executing thread's device, -2 = invalid segment.
+     */
+    public int segmentTargetDevice(int segIdx) {
+        return nativeOps().getPlanSegmentTargetDevice(requireHandle(), segIdx);
+    }
+
     /** Execution phase for a segment (see ExecutionPhase ordinals). */
     public int segmentExecutionPhase(int segIdx) {
         return nativeOps().getPlanSegmentExecutionPhase(requireHandle(), segIdx);
@@ -827,6 +899,14 @@ public final class DspHandle {
         return nativeOps().getPlanSlotFlags(requireHandle(), slotIdx);
     }
 
+    /**
+     * CUDA device the slot is placed on, as the native plan holds it now.
+     * -1 = the executing thread's device, -2 = invalid slot.
+     */
+    public int slotTargetDevice(int slotIdx) {
+        return nativeOps().getPlanSlotTargetDevice(requireHandle(), slotIdx);
+    }
+
     /** Slot op name. */
     public String slotOpName(int slotIdx) {
         return nativeOps().getPlanSlotOpName(requireHandle(), slotIdx);
@@ -906,7 +986,12 @@ public final class DspHandle {
 
     /** Current KV cache position (decode step count). */
     public long kvCachePosition() {
-        return nativeOps().getPlanKvCachePosition(requireHandle());
+        NativeOps ops = nativeOps();
+        long position = ops.getPlanKvCachePosition(requireHandle());
+        if (ops.lastErrorCode() != 0) {
+            throw new IllegalStateException("plan KV scatter: " + ops.lastErrorMessage());
+        }
+        return position;
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -963,8 +1048,10 @@ public final class DspHandle {
             int extIdx = ops.getPlanCachedVariableExtIndex(handle, ci);
             if (extIdx < 0) continue;
             long stagingAddr = ops.getPlanStagingBufferAddress(handle, extIdx);
-            long effectiveAddr = ops.getPlanEffectiveExternalAddress(handle, extIdx);
-            d2dMap.put(extIdx, new D2DStatus(extIdx, stagingAddr, effectiveAddr));
+            // A passthrough's effective entry is the caller's array, which the caller may have closed
+            boolean managed = isManagedPassthroughInput(ops, handle, extIdx);
+            long effectiveAddr = managed ? 0L : ops.getPlanEffectiveExternalAddress(handle, extIdx);
+            d2dMap.put(extIdx, new D2DStatus(extIdx, stagingAddr, effectiveAddr, managed));
         }
 
         // Segment execution state
@@ -997,22 +1084,38 @@ public final class DspHandle {
     public static final class D2DStatus {
         public final int extIdx;
         public final long stagingAddr;
+        /** Address the graph reads for a staged input; 0 for a managed passthrough (not queried). */
         public final long effectiveAddr;
+        /**
+         * True when the plan treats the input as device-managed state (see
+         * {@link DspHandle#isManagedPassthroughInput}): the graph reads the caller's buffer and no
+         * staging D2D runs, so {@link #fired} and {@link #addressDrift} do not apply.
+         */
+        public final boolean managedPassthrough;
         /** True when staging buffer exists and effective address matches it. */
         public final boolean fired;
         /** True when staging exists but effective differs (graph reads stale data). */
         public final boolean addressDrift;
 
+        /** Status of a staged input. */
         public D2DStatus(int extIdx, long stagingAddr, long effectiveAddr) {
+            this(extIdx, stagingAddr, effectiveAddr, false);
+        }
+
+        public D2DStatus(int extIdx, long stagingAddr, long effectiveAddr, boolean managedPassthrough) {
             this.extIdx = extIdx;
             this.stagingAddr = stagingAddr;
             this.effectiveAddr = effectiveAddr;
-            this.fired = stagingAddr != 0 && stagingAddr == effectiveAddr;
-            this.addressDrift = stagingAddr != 0 && stagingAddr != effectiveAddr;
+            this.managedPassthrough = managedPassthrough;
+            this.fired = !managedPassthrough && stagingAddr != 0 && stagingAddr == effectiveAddr;
+            this.addressDrift = !managedPassthrough && stagingAddr != 0 && stagingAddr != effectiveAddr;
         }
 
         @Override
         public String toString() {
+            if (managedPassthrough) {
+                return String.format("ext[%d] staging=0x%x managed passthrough", extIdx, stagingAddr);
+            }
             return String.format("ext[%d] staging=0x%x effective=0x%x fired=%s drift=%s",
                     extIdx, stagingAddr, effectiveAddr, fired, addressDrift);
         }
@@ -1118,9 +1221,19 @@ public final class DspHandle {
             this.driftingSegments = Collections.unmodifiableList(driftingSegments);
         }
 
-        /** Q1: Did D2D copy fire for every variable ext input with a staging buffer? */
+        /** Q1: Did D2D copy fire for every staged variable ext input? Managed passthrough inputs have no D2D. */
         public boolean allD2DCopiesFired() {
-            return d2dStatusByExtIdx.values().stream().allMatch(s -> s.fired);
+            return d2dStatusByExtIdx.values().stream().allMatch(s -> s.managedPassthrough || s.fired);
+        }
+
+        /** Number of variable ext inputs the plan stages through a D2D copy (not managed passthrough). */
+        public long stagedInputCount() {
+            return d2dStatusByExtIdx.values().stream().filter(s -> !s.managedPassthrough).count();
+        }
+
+        /** Number of variable ext inputs the graph reads in place from the caller's buffer. */
+        public long managedPassthroughCount() {
+            return d2dStatusByExtIdx.values().stream().filter(s -> s.managedPassthrough).count();
         }
 
         /** Ext input indices where D2D has a staging buffer but address drifted (did not fire correctly). */
@@ -1212,10 +1325,10 @@ public final class DspHandle {
         @Override
         public String toString() {
             return String.format(
-                    "StepSnapshot{exec=%d phase=%d ptrsStable=%s frozenExec=%d d2d=%d/%d segs=%d capture=%s drift=%s}",
+                    "StepSnapshot{exec=%d phase=%d ptrsStable=%s frozenExec=%d d2d=%d/%d passthrough=%d segs=%d capture=%s drift=%s}",
                     executeCount, planPhase, pointersStable, frozenExecCount,
                     d2dStatusByExtIdx.values().stream().filter(s -> s.fired).count(),
-                    d2dStatusByExtIdx.size(),
+                    stagedInputCount(), managedPassthroughCount(),
                     segments.size(), captureStats, driftingSegments);
         }
     }

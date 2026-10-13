@@ -19,23 +19,34 @@
 //
 // csr_edge_gather / csr_edge_gather_bp — CUDA implementation.
 //
-// Forward kernel: one thread per (edge, feature).
-//   tid = blockIdx.x * blockDim.x + threadIdx.x  covers [0, nnz*F).
-//   e    = tid / F;  f = tid % F.
-//   edgeFeat[e, f] = X[colIdx[e], f]    (stride-aware read/write)
+// Forward kernel: grid-stride over (edge, feature) pairs, linear index in [0, nnz*F).
+//   e = linearIndex / F;  f = linearIndex % F.
+//   edgeFeat[e, f] = X[clamp(colIdx[e]), f]    (stride-aware read/write)
 //   No atomics (each thread owns its own output element).
 //
-// Backward kernel: one thread per (edge, feature).
+// Backward kernel: grid-stride over (edge, feature) pairs.
 //   Scatter-accumulate upstream gradient into dX:
-//   dX[colIdx[e], f] += gradEdge[e, f]
-//   Multiple edges may share the same colIdx → sd::math::atomics::sd_atomicAdd.
-//   dX is zero-filled on the context stream via cudaMemsetAsync before the kernel.
+//   dX[clamp(colIdx[e]), f] += gradEdge[e, f]
+//   Multiple edges may share the same (clamped) node → sd::math::atomics::sd_atomicAdd.
+//   dX is zeroed by the helper via NDArray::nullify() (stream-ordered memset for a whole buffer,
+//   a view-safe assign for a view) before the kernel; the special-buffer write event orders it.
 //
-// No raw cudaMalloc; no host-compute shim.
+// Index contract (shared with helpers/cpu/sparse_edge_gather.cpp and the gather family):
+//   an out-of-range node id is CLAMPED to [0, n - 1] (n = X.shape[0]); negative ids are not
+//   wrapped. The backward accumulates into the clamped row — the exact derivative of the clamped
+//   forward read.
+//
+// Launch dims: the named entry "csr_edge_gather" (GRID/BLOCK/SHARED_MEM_SIZE_CSR_EDGE_GATHER;
+// x = grid cap, y = block size, z = dynamic shared, default 0 - the kernels use none), resolved and
+// validated (env overrides included) by getGridStrideLaunchDims.
+//
+// No raw cudaMalloc; no host-compute shim; no host synchronization.
 // prepareSpecialUse / registerSpecialUse bracket each kernel launch.
 //
 
 #include <cuda_runtime.h>
+#include <execution/cuda/LaunchDims.h>
+#include <helpers/DebugHelper.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/sparse_edge_gather.h>
 #include <system/op_boilerplate.h>
@@ -46,137 +57,159 @@ namespace sd {
 namespace ops {
 namespace helpers {
 
+static SD_DEVICE SD_INLINE LongType clampEdgeNode(const LongType v, const LongType numNodes) {
+  return v < 0 ? 0 : (v >= numNodes ? numNodes - 1 : v);
+}
+
 // ────────────────────────────────────────────────────────────────────────────
-// Forward kernel: one thread per (edge, feature)
+// Forward kernel
 // ────────────────────────────────────────────────────────────────────────────
+
+#if NOT_EXCLUDED(OP_csr_edge_gather)
 
 template <typename X, typename I>
 static SD_KERNEL void csrEdgeGatherKernel(
     const I* colIdx,   // [nnz]
     const X* xBuf,     // [n, F]  device buffer, stride-aware
     X*       efBuf,    // [nnz, F] device buffer of edgeFeat
-    LongType nnz,
+    LongType total,    // nnz * F
     LongType F,
+    LongType numNodes, // n = X.shape[0] (clamp bound)
+    LongType cs0,      // colIdx stride
     LongType xs0,      // X strides
     LongType xs1,
     LongType es0,      // edgeFeat strides
     LongType es1)
 {
-  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (tid >= nnz * F) return;
+  for (LongType linearIndex = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+       linearIndex < total;
+       linearIndex += static_cast<LongType>(gridDim.x) * blockDim.x) {
+    const LongType e    = linearIndex / F;
+    const LongType f    = linearIndex % F;
+    const LongType node = clampEdgeNode(static_cast<LongType>(colIdx[e * cs0]), numNodes);
 
-  const LongType e    = tid / F;
-  const LongType f    = tid % F;
-  const LongType node = static_cast<LongType>(colIdx[e]);
-
-  efBuf[e * es0 + f * es1] = xBuf[node * xs0 + f * xs1];
+    efBuf[e * es0 + f * es1] = xBuf[node * xs0 + f * xs1];
+  }
 }
 
 template <typename X, typename I>
-static void csrEdgeGatherCuda_(NDArray& colIdx, NDArray& xArr, NDArray& edgeFeat) {
-  auto* stream = xArr.getContext()->getCudaStream();
-
-  const I* ciBuf  = reinterpret_cast<const I*>(colIdx.specialBuffer());
-  const X* xBuf   = reinterpret_cast<const X*>(xArr.specialBuffer());
-  X*       efBuf  = reinterpret_cast<X*>(edgeFeat.specialBuffer());
-
-  const LongType nnz  = colIdx.lengthOf();
-  const LongType F    = xArr.sizeAt(1);
-  const LongType xs0  = xArr.strideAt(0);
-  const LongType xs1  = xArr.strideAt(1);
-  const LongType es0  = edgeFeat.strideAt(0);
-  const LongType es1  = edgeFeat.strideAt(1);
+static void csrEdgeGatherCuda_(cudaStream_t* stream, NDArray& colIdx, NDArray& xArr, NDArray& edgeFeat) {
+  const LongType nnz      = colIdx.lengthOf();
+  const LongType numNodes = xArr.sizeAt(0);
+  const LongType F        = xArr.sizeAt(1);
 
   const LongType total = nnz * F;
   if (total == 0) return;
 
-  const int blockSize = 256;
-  const int gridSize  = static_cast<int>((total + blockSize - 1) / blockSize);
+  // specialBuffer() is already shifted to each view's base: only stride-derived relative offsets.
+  const I* ciBuf  = reinterpret_cast<const I*>(colIdx.specialBuffer());
+  const X* xBuf   = reinterpret_cast<const X*>(xArr.specialBuffer());
+  X*       efBuf  = reinterpret_cast<X*>(edgeFeat.specialBuffer());
 
-  csrEdgeGatherKernel<X, I><<<gridSize, blockSize, 0, *stream>>>(
-      ciBuf, xBuf, efBuf, nnz, F, xs0, xs1, es0, es1);
+  const dim3 launchDims = getGridStrideLaunchDims("csr_edge_gather", total);
+
+  csrEdgeGatherKernel<X, I><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
+      ciBuf, xBuf, efBuf, total, F, numNodes,
+      colIdx.strideAt(0), xArr.strideAt(0), xArr.strideAt(1), edgeFeat.strideAt(0), edgeFeat.strideAt(1));
+
+  if (!DebugHelper::inGraphCapture(stream)) {
+    DebugHelper::checkGlobalErrorCode("csrEdgeGatherKernel failed");
+  }
 }
 
 void csr_edge_gather(NDArray& colIdx, NDArray& xArr, NDArray& edgeFeat) {
   NDArray::prepareSpecialUse({&edgeFeat}, {&colIdx, &xArr});
 
+  // The helper ABI carries no LaunchContext; the framework allocated edgeFeat with the op's launch
+  // context, so its stream is the op's stream.
+  auto* stream = edgeFeat.getContext()->getCudaStream();
   BUILD_DOUBLE_SELECTOR(xArr.dataType(), colIdx.dataType(), csrEdgeGatherCuda_,
-                        (colIdx, xArr, edgeFeat),
+                        (stream, colIdx, xArr, edgeFeat),
                         SD_FLOAT_TYPES, SD_INDEXING_TYPES);
 
   NDArray::registerSpecialUse({&edgeFeat}, {&colIdx, &xArr});
 }
 
+#endif  // NOT_EXCLUDED(OP_csr_edge_gather)
+
 // ────────────────────────────────────────────────────────────────────────────
-// Backward kernel: one thread per (edge, feature)
-//   Scatter-accumulates upstream gradient; multiple edges can share a node →
-//   sd_atomicAdd.  dX is pre-zeroed on the stream before this kernel.
+// Backward kernel
+//   Scatter-accumulates upstream gradient; multiple edges can share a (clamped)
+//   node → sd_atomicAdd.  dX is pre-zeroed, stream-ordered, before this kernel.
 // ────────────────────────────────────────────────────────────────────────────
+
+#if NOT_EXCLUDED(OP_csr_edge_gather_bp)
 
 template <typename X, typename I>
 static SD_KERNEL void csrEdgeGatherBpKernel(
     const I* colIdx,   // [nnz]
     const X* geBuf,    // [nnz, F]  gradEdge device buffer
     X*       dxBuf,    // [n, F]   dX device buffer (pre-zeroed)
-    LongType nnz,
+    LongType total,    // nnz * F
     LongType F,
+    LongType numNodes, // n = dX.shape[0] (clamp bound)
+    LongType cs0,      // colIdx stride
     LongType ges0,     // gradEdge strides
     LongType ges1,
     LongType ds0,      // dX strides
     LongType ds1)
 {
-  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (tid >= nnz * F) return;
+  for (LongType linearIndex = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+       linearIndex < total;
+       linearIndex += static_cast<LongType>(gridDim.x) * blockDim.x) {
+    const LongType e    = linearIndex / F;
+    const LongType f    = linearIndex % F;
+    const LongType node = clampEdgeNode(static_cast<LongType>(colIdx[e * cs0]), numNodes);
 
-  const LongType e    = tid / F;
-  const LongType f    = tid % F;
-  const LongType node = static_cast<LongType>(colIdx[e]);
-
-  // Multiple edges may reference the same node → use sd_atomicAdd
-  sd::math::atomics::sd_atomicAdd(
-      dxBuf + node * ds0 + f * ds1,
-      geBuf[e * ges0 + f * ges1]);
+    // Multiple edges may reference the same (clamped) node → use sd_atomicAdd
+    sd::math::atomics::sd_atomicAdd(
+        dxBuf + node * ds0 + f * ds1,
+        geBuf[e * ges0 + f * ges1]);
+  }
 }
 
 template <typename X, typename I>
-static void csrEdgeGatherBpCuda_(NDArray& colIdx, NDArray& xArr, NDArray& gradEdge, NDArray& dX) {
-  // xArr is passed for its shape (n = xArr.sizeAt(0), F = xArr.sizeAt(1));
-  // its values are NOT read — dX is already shaped [n, F] by DECLARE_SHAPE_FN.
-  auto* stream = gradEdge.getContext()->getCudaStream();
+static void csrEdgeGatherBpCuda_(cudaStream_t* stream, NDArray& colIdx, NDArray& gradEdge, NDArray& dX) {
+  const LongType nnz      = colIdx.lengthOf();
+  const LongType numNodes = dX.sizeAt(0);
+  const LongType F        = dX.sizeAt(1);
+
+  const LongType total = nnz * F;
+  if (total == 0) return;
 
   const I* ciBuf  = reinterpret_cast<const I*>(colIdx.specialBuffer());
   const X* geBuf  = reinterpret_cast<const X*>(gradEdge.specialBuffer());
   X*       dxBuf  = reinterpret_cast<X*>(dX.specialBuffer());
 
-  const LongType nnz  = colIdx.lengthOf();
-  const LongType F    = dX.sizeAt(1);
-  const LongType ges0 = gradEdge.strideAt(0);
-  const LongType ges1 = gradEdge.strideAt(1);
-  const LongType ds0  = dX.strideAt(0);
-  const LongType ds1  = dX.strideAt(1);
+  const dim3 launchDims = getGridStrideLaunchDims("csr_edge_gather", total);
 
-  // Zero dX on the context stream before scatter-accumulation
-  cudaMemsetAsync(dxBuf, 0, sizeof(X) * static_cast<size_t>(dX.lengthOf()), *stream);
+  csrEdgeGatherBpKernel<X, I><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
+      ciBuf, geBuf, dxBuf, total, F, numNodes,
+      colIdx.strideAt(0), gradEdge.strideAt(0), gradEdge.strideAt(1), dX.strideAt(0), dX.strideAt(1));
 
-  const LongType total = nnz * F;
-  if (total == 0) return;
-
-  const int blockSize = 256;
-  const int gridSize  = static_cast<int>((total + blockSize - 1) / blockSize);
-
-  csrEdgeGatherBpKernel<X, I><<<gridSize, blockSize, 0, *stream>>>(
-      ciBuf, geBuf, dxBuf, nnz, F, ges0, ges1, ds0, ds1);
+  if (!DebugHelper::inGraphCapture(stream)) {
+    DebugHelper::checkGlobalErrorCode("csrEdgeGatherBpKernel failed");
+  }
 }
 
 void csr_edge_gather_bp(NDArray& colIdx, NDArray& xArr, NDArray& gradEdge, NDArray& dX) {
-  NDArray::prepareSpecialUse({&dX}, {&colIdx, &xArr, &gradEdge});
+  // xArr only shapes dX (via DECLARE_SHAPE_FN); its values are never read.
+  // dX is an accumulation target: zero it completely before the scatter-add. nullify() is a
+  // stream-ordered memset that records the special write event (whole buffer) or a view-safe
+  // assign (view) — never a raw memset over a view's parent storage.
+  dX.nullify();
 
+  NDArray::prepareSpecialUse({&dX}, {&colIdx, &gradEdge});
+
+  auto* stream = dX.getContext()->getCudaStream();
   BUILD_DOUBLE_SELECTOR(gradEdge.dataType(), colIdx.dataType(), csrEdgeGatherBpCuda_,
-                        (colIdx, xArr, gradEdge, dX),
+                        (stream, colIdx, gradEdge, dX),
                         SD_FLOAT_TYPES, SD_INDEXING_TYPES);
 
-  NDArray::registerSpecialUse({&dX}, {&colIdx, &xArr, &gradEdge});
+  NDArray::registerSpecialUse({&dX}, {&colIdx, &gradEdge});
 }
+
+#endif  // NOT_EXCLUDED(OP_csr_edge_gather_bp)
 
 }  // namespace helpers
 }  // namespace ops

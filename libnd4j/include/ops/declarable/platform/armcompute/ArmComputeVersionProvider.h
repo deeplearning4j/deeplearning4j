@@ -26,6 +26,7 @@
 #define SD_ARM_COMPUTE_VERSION_PROVIDER_H
 
 #include <helpers/HelperVersionRegistry.h>
+#include <sstream>
 
 #if HAVE_ARMCOMPUTE
 #include <arm_compute/core/Version.h>
@@ -78,30 +79,21 @@ class SD_LIB_EXPORT ArmComputeVersionProvider {
    * Parse ARM Compute version string (e.g., "v25.04" -> {25, 4, 0})
    */
   static HelperVersion parseVersionString(const std::string& versionStr) {
-    // ARM Compute uses format like "v25.04" or "25.04"
-    std::string ver = versionStr;
-
-    // Remove 'v' prefix if present
-    if (!ver.empty() && ver[0] == 'v') {
-      ver = ver.substr(1);
-    }
-
+    // Accept both a bare vYY.MM[.patch] and build_information()'s
+    // arm_compute_version=... record. Malformed/unknown versions fail closed,
+    // rather than throwing from an optional helper's admission check.
+    auto start = versionStr.find("arm_compute_version=");
+    if (start == std::string::npos) start = 0;
+    start = versionStr.find_first_of("0123456789", start);
+    if (start == std::string::npos) return HelperVersion(0, 0, 0);
+    std::istringstream input(versionStr.substr(start));
     int major = 0, minor = 0, patch = 0;
-
-    size_t dotPos = ver.find('.');
-    if (dotPos != std::string::npos) {
-      major = std::stoi(ver.substr(0, dotPos));
-      std::string rest = ver.substr(dotPos + 1);
-
-      size_t dotPos2 = rest.find('.');
-      if (dotPos2 != std::string::npos) {
-        minor = std::stoi(rest.substr(0, dotPos2));
-        patch = std::stoi(rest.substr(dotPos2 + 1));
-      } else {
-        minor = std::stoi(rest);
-      }
+    char dot = 0;
+    if (!(input >> major >> dot >> minor) || dot != '.') return HelperVersion(0, 0, 0);
+    if (input.peek() == '.') {
+      input.get();
+      if (!(input >> patch)) return HelperVersion(0, 0, 0);
     }
-
     return HelperVersion(major, minor, patch);
   }
 

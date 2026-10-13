@@ -16,6 +16,7 @@
  ******************************************************************************/
 
 #include <helpers/KernelAutoTuner.h>
+#include <system/common.h>
 #include <ops/declarable/DeclarableOp.h>
 #include <math/templatemath.h>
 
@@ -160,9 +161,11 @@ BenchmarkResult KernelAutoTuner::benchmark(graph::Context& context, KernelExecut
     _totalBenchmarkTimeNanos += static_cast<int64_t>(sum);
 
   } catch (const std::exception& e) {
+    safeSetErrorContext(1, e.what());
     result.success = false;
     result.errorMessage = e.what();
   } catch (...) {
+    safeSetErrorContext(1, "KernelAutoTuner::benchmark: kernel benchmarking failed with an unknown exception");
     result.success = false;
     result.errorMessage = "Unknown exception";
   }

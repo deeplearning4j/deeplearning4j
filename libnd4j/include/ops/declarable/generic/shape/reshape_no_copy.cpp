@@ -322,7 +322,11 @@ DECLARE_TYPES(reshape_no_copy) {
       ->setAllowedInputTypes(sd::DataType::ANY)
       ->setAllowedOutputTypes(sd::DataType::ANY)
       ->setSameMode(true);
-  getOpDescriptor()->addTraits(OP_TRAIT_VIEW_PRODUCING | OP_TRAIT_VALUE_DEPENDENT_SHAPE | OP_TRAIT_DATA_DEPENDENT);
+  // Same traits as reshape: when the result cannot alias, the op copies every
+  // output element (DATA_MOVEMENT, FULLY_WRITING).
+  getOpDescriptor()->addTraits(OP_TRAIT_VIEW_PRODUCING | OP_TRAIT_DATA_MOVEMENT |
+                               OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE |
+                               OP_TRAIT_DATA_DEPENDENT);
   // Input 0 contributes only shape/strides. Only the optional shape tensor is read.
   getOpDescriptor()->setShapeValueInputs({1});
 }

@@ -199,6 +199,40 @@ public final class ConstantCacheSubsystem {
     }
 
     /**
+     * Resolve {@code shapeInfo} through the native shape cache (the same
+     * ConstantShapeHelper::bufferForShapeInfo path every op's calculateOutputShape() goes
+     * through) and return a stable handle to the resulting ConstantShapeBuffer.
+     *
+     * Test/debug hook, paired with {@link #getShapeBufferRefCount(org.nd4j.nativeblas.OpaqueConstantShapeBuffer)}.
+     * NOTE: like cacheAndStoreShapeBuffer itself, this call takes a reference that is never
+     * released (the cache owns ConstantShapeBuffer objects for process lifetime - see
+     * deleteConstantShapeBuffer()'s no-op), so call it once per measurement window and reuse
+     * the returned handle for repeated reads rather than re-resolving the same shape.
+     */
+    public org.nd4j.nativeblas.OpaqueConstantShapeBuffer getOrCreateShapeBufferHandle(long[] shapeInfo) {
+        return nativeOps().cacheAndStoreShapeBuffer(shapeInfo);
+    }
+
+    /**
+     * Read-only: current manual reference count of a ConstantShapeBuffer previously obtained
+     * from {@link #getOrCreateShapeBufferHandle(long[])}. Does not itself change the refcount.
+     *
+     * Test/debug hook: used to prove that repeatedly resolving the same shape (e.g. via
+     * ConstantShapeHelper::createShapeInfo, exercised indirectly through op execution) does not
+     * grow the buffer's refcount without bound. Fails closed - returns -1 (an impossible real
+     * refcount) if the native call throws or the handle fails its validity check, so a test
+     * comparing two snapshots cannot mistake "native call broke" for "refcount is stable".
+     */
+    public int getShapeBufferRefCount(org.nd4j.nativeblas.OpaqueConstantShapeBuffer handle) {
+        try {
+            return nativeOps().getConstantShapeBufferRefCount(handle);
+        } catch (Exception e) {
+            log.debug("Failed to get shape buffer refcount", e);
+            return -1;
+        }
+    }
+
+    /**
      * Clear the shape cache.
      * NOTE: Will return early without action if shape cache shutdown is in progress.
      */

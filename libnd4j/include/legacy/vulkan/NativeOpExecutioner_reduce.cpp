@@ -9,6 +9,7 @@
 
 #if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
 
+#include <array/ArrayOptions.h>
 #include <legacy/NativeOpExecutioner.h>
 #include <legacy/vulkan/VulkanLegacyExecutor.h>
 
@@ -29,14 +30,6 @@ graph::VulkanLegacyTensor outputTensor(void* hostData, void* deviceData,
                                        const sd::LongType* hostShapeInfo,
                                        const sd::LongType* deviceShapeInfo) {
   return {hostData, deviceData, hostShapeInfo, deviceShapeInfo};
-}
-
-void requireNoOpaqueExtraParameters(const void* extraParameters) {
-  if (extraParameters != nullptr) {
-    THROW_EXCEPTION(
-        "Vulkan legacy reduction descriptor execution cannot infer the typed "
-        "argument count from non-null extra parameters");
-  }
 }
 
 void appendDimensions(graph::VulkanLegacyInvocation& invocation,
@@ -79,21 +72,11 @@ void executeUnaryReduction(
     void* hZ, const sd::LongType* hZShapeInfo, void* dZ,
     const sd::LongType* dZShapeInfo, const sd::LongType* dimensions,
     sd::LongType dimensionLength, const bool* biasCorrected = nullptr) {
-  requireNoOpaqueExtraParameters(extraParameters);
-
-  graph::VulkanLegacyInvocation invocation(family, opNum);
-  invocation.inputs.emplace_back(
-      inputTensor(hX, dX, hXShapeInfo, dXShapeInfo));
-  invocation.outputs.emplace_back(
-      outputTensor(hZ, dZ, hZShapeInfo, dZShapeInfo));
-  appendDimensions(invocation, dimensions, dimensionLength);
-  const bool keepDims =
-      shape::rank(hZShapeInfo) == shape::rank(hXShapeInfo);
-  invocation.booleanArguments.emplace_back(keepDims);
-  if (biasCorrected != nullptr) {
-    invocation.booleanArguments.emplace_back(*biasCorrected);
-  }
-  graph::requireVulkanLegacyExecution(launchContext, invocation);
+  graph::executeVulkanLegacyReduce(
+      launchContext, family, opNum,
+      inputTensor(hX, dX, hXShapeInfo, dXShapeInfo), extraParameters,
+      outputTensor(hZ, dZ, hZShapeInfo, dZShapeInfo), dimensions,
+      dimensionLength, biasCorrected);
 }
 
 void executeBinaryReduction(
@@ -105,21 +88,59 @@ void executeBinaryReduction(
     const sd::LongType* hZShapeInfo, void* dZ,
     const sd::LongType* dZShapeInfo, const sd::LongType* dimensions,
     sd::LongType dimensionLength) {
-  requireNoOpaqueExtraParameters(extraParameters);
-
-  graph::VulkanLegacyInvocation invocation(
-      graph::VulkanLegacyOpFamily::REDUCE3, opNum);
-  invocation.inputs.emplace_back(
-      inputTensor(hX, dX, hXShapeInfo, dXShapeInfo));
-  invocation.inputs.emplace_back(
-      inputTensor(hY, dY, hYShapeInfo, dYShapeInfo));
-  invocation.outputs.emplace_back(
-      outputTensor(hZ, dZ, hZShapeInfo, dZShapeInfo));
-  appendDimensions(invocation, dimensions, dimensionLength);
-  graph::requireVulkanLegacyExecution(launchContext, invocation);
+  graph::executeVulkanLegacyReduce3(
+      launchContext, opNum, inputTensor(hX, dX, hXShapeInfo, dXShapeInfo),
+      extraParameters, inputTensor(hY, dY, hYShapeInfo, dYShapeInfo),
+      outputTensor(hZ, dZ, hZShapeInfo, dZShapeInfo), dimensions,
+      dimensionLength);
 }
 
 }  // namespace
+
+namespace graph {
+
+void executeVulkanLegacyReduce(
+    sd::LaunchContext* launchContext, VulkanLegacyOpFamily family, int opNum,
+    const VulkanLegacyTensor& x, void* extraParameters,
+    const VulkanLegacyTensor& z, const sd::LongType* dimensions,
+    sd::LongType dimensionLength, const bool* biasCorrected) {
+  VulkanLegacyInvocation invocation(family, opNum);
+  invocation.inputs.emplace_back(x);
+  invocation.outputs.emplace_back(z);
+  appendDimensions(invocation, dimensions, dimensionLength);
+  const bool keepDims =
+      shape::rank(z.hostShapeInfo) == shape::rank(x.hostShapeInfo);
+  invocation.booleanArguments.emplace_back(keepDims);
+  if (biasCorrected != nullptr) {
+    invocation.booleanArguments.emplace_back(*biasCorrected);
+  }
+  // The shared extraParams policy forwards exactly what CPU reads: NormP's p,
+  // REDUCE_LONG MatchCondition's {compare, eps, mode}; every other plain
+  // reduction ignores the buffer as CPU does.
+  appendVulkanLegacyFloatingArguments(
+      family, opNum, extraParameters,
+      sd::ArrayOptions::dataType(x.hostShapeInfo), invocation);
+  requireVulkanLegacyExecution(launchContext, invocation);
+}
+
+void executeVulkanLegacyReduce3(
+    sd::LaunchContext* launchContext, int opNum, const VulkanLegacyTensor& x,
+    void* extraParameters, const VulkanLegacyTensor& y,
+    const VulkanLegacyTensor& z, const sd::LongType* dimensions,
+    sd::LongType dimensionLength) {
+  VulkanLegacyInvocation invocation(VulkanLegacyOpFamily::REDUCE3, opNum);
+  invocation.inputs.emplace_back(x);
+  invocation.inputs.emplace_back(y);
+  invocation.outputs.emplace_back(z);
+  appendDimensions(invocation, dimensions, dimensionLength);
+  // CPU's reduce3 execScalar casts extraParams to the output/compute dtype Z.
+  appendVulkanLegacyReduce3FloatingArguments(
+      opNum, extraParameters, sd::ArrayOptions::dataType(z.hostShapeInfo),
+      invocation);
+  requireVulkanLegacyExecution(launchContext, invocation);
+}
+
+}  // namespace graph
 
 void NativeOpExecutioner::execReduceSame(
     sd::LaunchContext* lc, int opNum, const void* hX,

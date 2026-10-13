@@ -18,12 +18,15 @@
 #include <array/NDArray.h>
 #include <helpers/logger.h>
 #include <system/env_functions.h>
+#include <system/common.h>
 #include <cuda_runtime.h>
 
 #include <legacy/NativeOps.h>
 
 /**
- * CUDA implementation of deleteNDArray - deletes an NDArray with device synchronization.
+ * CUDA implementation of deleteNDArray - deletes an NDArray. No host wait: the device memory the
+ * array references is released by its DataBuffer, whose free is GPU-ordered after the buffer's
+ * recorded uses (dbClose owns that lifecycle).
  *
  * This function is called from OpaqueNDArrayDeallocator.deallocate() via JNI.
  */
@@ -53,6 +56,7 @@ void deleteNDArray(OpaqueNDArray array) {
     }
 #ifdef __cpp_exceptions
   } catch (...) {
+    safeSetErrorContext(1, "deleteNDArray: failed to read array device ID");
     // Array is corrupted, use default device 0
     sd_debug("deleteNDArray [CUDA]: Could not get device ID from array, using device 0%s\n", 0, "");
     gotDeviceId = false;

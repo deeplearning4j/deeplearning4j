@@ -142,8 +142,7 @@ void batchnorm(NDArray* input, NDArray* mean, NDArray* variance, NDArray* gamma,
                          output->specialBuffer(), output->specialShapeInfo(), axes.size(), dims, epsilon),
                         SD_FLOAT_TYPES);
   NDArray::registerSpecialUse({output}, {input, mean, variance, gamma, beta});
-
-  manager.synchronize();
+  // `dims` is a PointersManager temporary: freed stream-ordered at scope exit, no host sync needed.
 }
 
 }  // namespace helpers

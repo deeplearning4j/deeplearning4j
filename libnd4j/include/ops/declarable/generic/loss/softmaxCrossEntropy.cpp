@@ -28,6 +28,37 @@
 namespace sd {
 namespace ops {
 
+namespace {
+// The reduction scalars of modes 2 and 3 stay on the device. A host read (e<T>()) during CUDA graph
+// capture skips the D2H, returns the stale host copy and bakes it into every replay: DSP training
+// reported loss 0 from the first replay on. The denominators and the divisions use FLOAT32 (DOUBLE for
+// DOUBLE losses), so a large non-zero weight count stays exact for HALF/BFLOAT16 losses, as it did when
+// the division ran in double on the host.
+DataType lossDivisionType(DataType lossType) {
+  return lossType == DataType::DOUBLE ? DataType::DOUBLE : DataType::FLOAT32;
+}
+
+// denominator = sum(weightsBroad) for mode 2, count_nonzero(weightsBroad) for mode 3. A scalar weight
+// stands for numLosses copies of itself.
+void lossReductionDenominator(int reductionMode, NDArray* weights, NDArray* weightsBroad, LongType numLosses,
+                              NDArray* denominator) {
+  if (reductionMode == 2 && !weights->isScalar()) {
+    NDArray weightSum(weightsBroad->dataType(), weightsBroad->getContext());
+    weightsBroad->reduceNumber(reduce::Sum, &weightSum);
+    weightSum.applyTransform(transform::Assign, denominator);
+    return;
+  }
+  if (reductionMode == 2) {
+    weights->applyTransform(transform::Assign, denominator);
+  } else {
+    NDArray count(DataType::INT64, weightsBroad->getContext());
+    weightsBroad->reduceNumber(reduce::CountNonZero, &count);
+    count.applyTransform(transform::Assign, denominator);
+  }
+  if (weights->isScalar()) denominator->applyScalar(scalar::Multiply, static_cast<double>(numLosses), denominator);
+}
+}  // namespace
+
 //////////////////////////////////////////////////////////////////////////
 CUSTOM_OP_IMPL(softmax_cross_entropy_loss, 3, 1, false, 1, 1) {
   auto logits = INPUT_VARIABLE(0);
@@ -135,47 +166,18 @@ CUSTOM_OP_IMPL(softmax_cross_entropy_loss, 3, 1, false, 1, 1) {
       E->reduceNumber(reduce::Sum, output);
       break;
     }
-    case 2: {  // 2 - "weighted_mean"
-      double sum;
-      if (weights->isScalar())
-        sum = weights->e<double>(0) * E->lengthOf();
-      else {
-        NDArray* sumPtr = weightsBroad->reduceNumber(reduce::Sum);
-        sum = sumPtr->e<double>(0);
-        delete sumPtr;
-      }
-
-      if (sum == 0.) {
-        *output = 0.;
-      } else {
-        NDArray* eSum = E->reduceNumber(reduce::Sum);
-        NDArray* result = (*eSum) / sum;
-        output->assign(result);
-        delete eSum;
-        delete result;
-      }
-      break;
-    }
-    case 3: {  // 3 - "weighted_sum_by_nonzero_weights"
-      LongType numOfNonZeroWeights = 0;
-      if (weights->isScalar()) {
-        if (weights->e<double>(0) != 0.) numOfNonZeroWeights = E->lengthOf();
-      } else {
-        NDArray* countNonZero = weightsBroad->reduceNumber(reduce::CountNonZero);
-        numOfNonZeroWeights = countNonZero->e<LongType>(0);
-        delete countNonZero;
-      }
-
-      if (numOfNonZeroWeights == 0) {
-        double zero = 0.0;
-        output->assign(zero);
-      } else {
-        NDArray* eSum = E->reduceNumber(reduce::Sum);
-        double eSumVal = eSum->e<double>(0);
-        delete eSum;
-        double result = eSumVal / double(numOfNonZeroWeights);
-        output->assign(result);
-      }
+    case 2:    // 2 - "weighted_mean": sum(E) / sum(weights)
+    case 3: {  // 3 - "weighted_sum_by_nonzero_weights": sum(E) / count_nonzero(weights)
+      // A zero denominator yields 0 (DivideNoNan), as the former host branch did.
+      const DataType divType = lossDivisionType(E->dataType());
+      NDArray eSum(E->dataType(), ctx);
+      E->reduceNumber(reduce::Sum, &eSum);
+      NDArray loss(divType, ctx);
+      eSum.applyTransform(transform::Assign, &loss);
+      NDArray denominator(divType, ctx);
+      lossReductionDenominator(reductionMode, weights, weightsBroad, E->lengthOf(), &denominator);
+      loss.applyScalarArr(scalar::DivideNoNan, &denominator, &loss);
+      loss.applyTransform(transform::Assign, output);
       break;
     }
   }
@@ -398,15 +400,16 @@ CUSTOM_OP_IMPL(softmax_cross_entropy_loss_grad, 3, 3, false, 1, 1) {
 
   auto excludeDims = ShapeUtils::evalDimsToExclude(dLdp->rankOf(), dimensions->size(), dimensions->data());
 
+  // Every scalar below stays on the device, as in the forward op. The scalar kernel writes its output as
+  // the input's dtype, so each applyScalarArr target has the dtype of the array it is called on.
   switch (reductionMode) {
     case 1: {  // 1 - "none" and "weighted_sum"
       if (weights->isScalar() || weights->lengthOf() == 1) {
         NDArray eSum(E->dataType(), ctx);
         E->reduceNumber(reduce::Sum, &eSum);
         dLdw->assign(&eSum);
-        double wVal = weights->e<double>(0);
-        dLdp->applyScalar(scalar::Multiply, wVal, dLdp);
-        dLdl->applyScalar(scalar::Multiply, wVal, dLdl);
+        dLdp->applyScalarArr(scalar::Multiply, weights, dLdp);
+        dLdl->applyScalarArr(scalar::Multiply, weights, dLdl);
       } else {
         dLdp->applyBroadcast(broadcast::Multiply, excludeDims, weightsBroad, dLdp);
         dLdl->applyBroadcast(broadcast::Multiply, excludeDims, weightsBroad, dLdl);
@@ -421,118 +424,88 @@ CUSTOM_OP_IMPL(softmax_cross_entropy_loss_grad, 3, 3, false, 1, 1) {
       break;
     }
     case 2: {  // 2 - "weighted_mean"
-      double sumD;
-      if (weights->isScalar()) {
-        sumD = weights->e<double>(0) * E->lengthOf();
-      } else {
-        NDArray* sumPtr = weightsBroad->reduceNumber(reduce::Sum);
-        sumD = sumPtr->e<double>(0);
-        delete sumPtr;
-      }
-
-      if (sumD == 0.) {
+      // A zero sum of weights gives zero gradients (DivideNoNan), as the former host branch did.
+      NDArray sumW(lossDivisionType(E->dataType()), ctx);
+      lossReductionDenominator(2, weights, weightsBroad, E->lengthOf(), &sumW);
+      if (weights->isScalar() || weights->lengthOf() == 1) {
+        // dLdp *= weights / sumW
+        NDArray wDivSum(weights->shapeInfo(), sumW.dataType(), false, ctx);
+        weights->applyTransform(transform::Assign, &wDivSum);
+        wDivSum.applyScalarArr(scalar::DivideNoNan, &sumW, &wDivSum);
+        dLdp->applyScalarArr(scalar::Multiply, &wDivSum, dLdp);
+        dLdl->applyScalarArr(scalar::Multiply, &wDivSum, dLdl);
         double zero = 0.0;
-        dLdp->assign(zero);
-        dLdl->assign(zero);
         dLdw->assign(zero);
       } else {
-        if (weights->isScalar() || weights->lengthOf() == 1) {
-          // dLdp *= weights / sumD
-          double wVal = weights->e<double>(0);
-          double wDivSum = wVal / sumD;
-          dLdp->applyScalar(scalar::Multiply, wDivSum, dLdp);
-          dLdl->applyScalar(scalar::Multiply, wDivSum, dLdl);
-          double zero = 0.0;
-          dLdw->assign(zero);
+        // Scale dLdp and dLdl by (w / sumW) row-wise.
+        // weightsBroadFull has shape matching dLdp (tiled in the setup above).
+        NDArray wbDivSum(weightsBroadFull->shapeInfo(), false, ctx);
+        weightsBroadFull->applyScalarArr(scalar::DivideNoNan, &sumW, &wbDivSum);
+        dLdp->applyPairwiseTransform(pairwise::Multiply, &wbDivSum, dLdp);
+        dLdl->applyPairwiseTransform(pairwise::Multiply, &wbDivSum, dLdl);
+
+        // dLdw = (E * sumW - sum(E * weightsBroad)) / sumW^2
+        NDArray ETimesSum(E->shapeInfo(), false, ctx);
+        E->applyScalarArr(scalar::Multiply, &sumW, &ETimesSum);
+
+        // ETimesWeights = E * weightsBroad  (stack)
+        NDArray ETimesWeights(E->shapeInfo(), false, ctx);
+        E->applyPairwiseTransform(pairwise::Multiply, weightsBroad, &ETimesWeights);
+        NDArray ETimesWeightsSum(E->dataType(), ctx);
+        ETimesWeights.reduceNumber(reduce::Sum, &ETimesWeightsSum);
+
+        // Dividing by sumW twice keeps a HALF sumW^2 from overflowing to infinity.
+        NDArray result(E->shapeInfo(), false, ctx);
+        ETimesSum.applyScalarArr(scalar::Subtract, &ETimesWeightsSum, &result);
+        result.applyScalarArr(scalar::DivideNoNan, &sumW, &result);
+        result.applyScalarArr(scalar::DivideNoNan, &sumW, &result);
+
+        if (weights != weightsBroad) {
+          std::vector<LongType> axesToReduceAlong =
+              ShapeUtils::evalBroadcastBackwardAxis(weights->shapeInfo(), weightsBroad->shapeInfo());
+          result.reduceAlongDimension(reduce::Sum, dLdw, &axesToReduceAlong, true);
         } else {
-          // Scale dLdp and dLdl by (w / sumW) row-wise.
-          // weightsBroadFull has shape matching dLdp (tiled in the setup above).
-          NDArray wbDivSum(dLdp->shapeInfo(), false, ctx);
-          weightsBroadFull->applyScalar(scalar::Divide, sumD, &wbDivSum);
-          dLdp->applyPairwiseTransform(pairwise::Multiply, &wbDivSum, dLdp);
-          dLdl->applyPairwiseTransform(pairwise::Multiply, &wbDivSum, dLdl);
-
-          // dLdw = (E * sumD - E * sum(weightsBroad)) / sumD^2
-          // ETimesSum = E * sumD  (stack)
-          NDArray ETimesSum(E->shapeInfo(), false, ctx);
-          E->applyScalar(scalar::Multiply, sumD, &ETimesSum);
-
-          // ETimesWeights = E * weightsBroad  (stack)
-          NDArray ETimesWeights(E->shapeInfo(), false, ctx);
-          E->applyPairwiseTransform(pairwise::Multiply, weightsBroad, &ETimesWeights);
-
-          // ETimesWeightsSum: heap via no-target overload (avoids type-check issues)
-          NDArray* ETimesWeightsSum = ETimesWeights.reduceNumber(reduce::Sum);
-          double ewsVal = ETimesWeightsSum->e<double>(0);
-          delete ETimesWeightsSum;
-
-          // numerator = ETimesSum - ewsVal  (stack)
-          // ETimesSum - ewsVal = ETimesSum + (-ewsVal)
-          NDArray numerator(ETimesSum.shapeInfo(), false, ctx);
-          ETimesSum.applyScalar(scalar::Add, -ewsVal, &numerator);
-
-          double sumSquared = sumD * sumD;
-          // result = numerator / sumSquared  (stack)
-          NDArray result(numerator.shapeInfo(), false, ctx);
-          numerator.applyScalar(scalar::Divide, sumSquared, &result);
-
-          if (weights != weightsBroad) {
-            std::vector<LongType> axesToReduceAlong =
-                ShapeUtils::evalBroadcastBackwardAxis(weights->shapeInfo(), weightsBroad->shapeInfo());
-            result.reduceAlongDimension(reduce::Sum, dLdw, &axesToReduceAlong, true);
-          } else {
-            dLdw->assign(&result);
-          }
+          dLdw->assign(&result);
         }
       }
       break;
     }
     case 3: {  // 3 - "weighted_sum_by_nonzero_weights"
-      LongType numOfNonZeroWeights = 0;
-      if (weights->isScalar()) {
-        if (weights->e<double>(0) != 0.) numOfNonZeroWeights = E->lengthOf();
-      } else {
-        NDArray* countNonZero = weightsBroad->reduceNumber(reduce::CountNonZero);
-        numOfNonZeroWeights = countNonZero->e<LongType>(0);
-        delete countNonZero;
-      }
+      // No non-zero weight gives zero gradients (DivideNoNan), as the former host branch did.
+      NDArray count(lossDivisionType(E->dataType()), ctx);
+      lossReductionDenominator(3, weights, weightsBroad, E->lengthOf(), &count);
+      if (weights->isScalar() || weights->lengthOf() == 1) {
+        NDArray wDivNum(weights->shapeInfo(), count.dataType(), false, ctx);
+        weights->applyTransform(transform::Assign, &wDivNum);
+        wDivNum.applyScalarArr(scalar::DivideNoNan, &count, &wDivNum);
+        dLdp->applyScalarArr(scalar::Multiply, &wDivNum, dLdp);
+        dLdl->applyScalarArr(scalar::Multiply, &wDivNum, dLdl);
 
-      if (numOfNonZeroWeights == 0) {
-        double zero = 0.0;
-        dLdp->assign(zero);
-        dLdl->assign(zero);
-        dLdw->assign(zero);
+        // dLdw = sum(E) / count
+        NDArray eSum(E->dataType(), ctx);
+        E->reduceNumber(reduce::Sum, &eSum);
+        NDArray eSumDivNum(count.dataType(), ctx);
+        eSum.applyTransform(transform::Assign, &eSumDivNum);
+        eSumDivNum.applyScalarArr(scalar::DivideNoNan, &count, &eSumDivNum);
+        dLdw->assign(&eSumDivNum);
       } else {
-        if (weights->isScalar() || weights->lengthOf() == 1) {
-          double wVal = weights->e<double>(0);
-          double wDivNum = wVal / numOfNonZeroWeights;
-          dLdp->applyScalar(scalar::Multiply, wDivNum, dLdp);
-          dLdl->applyScalar(scalar::Multiply, wDivNum, dLdl);
+        // Scale dLdp and dLdl by (w / numNonZeroWeights) row-wise.
+        // weightsBroadFull has shape matching dLdp (tiled in the setup above).
+        NDArray wbDivNum(weightsBroadFull->shapeInfo(), false, ctx);
+        weightsBroadFull->applyScalarArr(scalar::DivideNoNan, &count, &wbDivNum);
+        dLdp->applyPairwiseTransform(pairwise::Multiply, &wbDivNum, dLdp);
+        dLdl->applyPairwiseTransform(pairwise::Multiply, &wbDivNum, dLdl);
 
-          NDArray* eSum = E->reduceNumber(reduce::Sum);
-          double eSumVal = eSum->e<double>(0);
-          delete eSum;
-          double result = eSumVal / double(numOfNonZeroWeights);
-          dLdw->assign(result);
+        if (weights != weightsBroad) {
+          std::vector<LongType> axesToReduceAlong =
+              ShapeUtils::evalBroadcastBackwardAxis(weights->shapeInfo(), weightsBroad->shapeInfo());
+          E->reduceAlongDimension(reduce::Sum, dLdw, &axesToReduceAlong, true);
+          dLdw->applyScalarArr(scalar::DivideNoNan, &count, dLdw);
         } else {
-          // Scale dLdp and dLdl by (w / numNonZeroWeights) row-wise.
-          // weightsBroadFull has shape matching dLdp (tiled in the setup above).
-          NDArray wbDivNum(dLdp->shapeInfo(), false, ctx);
-          weightsBroadFull->applyScalar(scalar::Divide, double(numOfNonZeroWeights), &wbDivNum);
-          dLdp->applyPairwiseTransform(pairwise::Multiply, &wbDivNum, dLdp);
-          dLdl->applyPairwiseTransform(pairwise::Multiply, &wbDivNum, dLdl);
-
-          if (weights != weightsBroad) {
-            std::vector<LongType> axesToReduceAlong =
-                ShapeUtils::evalBroadcastBackwardAxis(weights->shapeInfo(), weightsBroad->shapeInfo());
-            E->reduceAlongDimension(reduce::Sum, dLdw, &axesToReduceAlong, true);
-            dLdw->applyScalar(scalar::Divide, double(numOfNonZeroWeights), dLdw);
-          } else {
-            // eDivNum = E / numOfNonZeroWeights  (stack)
-            NDArray eDivNum(E->shapeInfo(), false, ctx);
-            E->applyScalar(scalar::Divide, double(numOfNonZeroWeights), &eDivNum);
-            dLdw->assign(&eDivNum);
-          }
+          // eDivNum = E / numOfNonZeroWeights  (stack)
+          NDArray eDivNum(E->shapeInfo(), false, ctx);
+          E->applyScalarArr(scalar::DivideNoNan, &count, &eDivNum);
+          dLdw->assign(&eDivNum);
         }
       }
       break;

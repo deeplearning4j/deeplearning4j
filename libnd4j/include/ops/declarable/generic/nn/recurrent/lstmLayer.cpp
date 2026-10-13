@@ -151,14 +151,31 @@ CUSTOM_OP_IMPL(lstmLayer, 3, 1, false, 1, 5) {
   const auto cellActHasBeta = cellAct == 3 || cellAct == 6;
   const auto outActHasBeta = outAct == 3 || outAct == 6;
 
+  // Old callers (including the typed Java wrapper) omit HardSigmoid pairs. Keep
+  // their 0.2/0.5 defaults; an explicit packet supplies a pair for EVERY selected
+  // HardSigmoid, interleaved with the existing gate/cell/output parameters.
+  const LongType legacyNumT = 1 + gateActHasAlpha + gateActHasBeta + cellActHasAlpha + cellActHasBeta +
+                             outActHasAlpha + outActHasBeta;
+  const LongType hardSigmoidNumT = 2 * ((gateAct == 7) + (cellAct == 7) + (outAct == 7));
+  const bool hasHardSigmoidParams = hardSigmoidNumT != 0 && block.numT() == legacyNumT + hardSigmoidNumT;
+  REQUIRE_TRUE(hardSigmoidNumT == 0 || block.numT() == legacyNumT || hasHardSigmoidParams, 0,
+               "LSTM_LAYER operation: supply either no HardSigmoid parameters or alpha/beta for every "
+               "HardSigmoid activation !");
+
   LongType count = 1;
   const auto cellClip = T_ARG(0);  // cell clipping value, if it = 0 then do not apply clipping
-  const auto gateAlpha = gateActHasAlpha ? T_ARG(count++) : 0;
-  const auto gateBeta = gateActHasBeta ? T_ARG(count++) : 0;
-  const auto cellAlpha = cellActHasAlpha ? T_ARG(count++) : 0;
-  const auto cellBeta = cellActHasBeta ? T_ARG(count++) : 0;
-  const auto outAlpha = outActHasAlpha ? T_ARG(count++) : 0;
-  const auto outBeta = outActHasBeta ? T_ARG(count++) : 0;
+  const auto gateAlpha = gateAct == 7 ? (hasHardSigmoidParams ? T_ARG(count++) : 0.2) :
+                                      (gateActHasAlpha ? T_ARG(count++) : 0);
+  const auto gateBeta = gateAct == 7 ? (hasHardSigmoidParams ? T_ARG(count++) : 0.5) :
+                                     (gateActHasBeta ? T_ARG(count++) : 0);
+  const auto cellAlpha = cellAct == 7 ? (hasHardSigmoidParams ? T_ARG(count++) : 0.2) :
+                                      (cellActHasAlpha ? T_ARG(count++) : 0);
+  const auto cellBeta = cellAct == 7 ? (hasHardSigmoidParams ? T_ARG(count++) : 0.5) :
+                                     (cellActHasBeta ? T_ARG(count++) : 0);
+  const auto outAlpha = outAct == 7 ? (hasHardSigmoidParams ? T_ARG(count++) : 0.2) :
+                                    (outActHasAlpha ? T_ARG(count++) : 0);
+  const auto outBeta = outAct == 7 ? (hasHardSigmoidParams ? T_ARG(count++) : 0.5) :
+                                   (outActHasBeta ? T_ARG(count++) : 0);
 
   const auto x = INPUT_VARIABLE(0);   // input
   const auto Wx = INPUT_VARIABLE(1);  // input weights
@@ -591,14 +608,29 @@ CUSTOM_OP_IMPL(lstmLayer_bp, 4, 1, false, 1, 5) {
   const auto cellActHasBeta = cellAct == 3 || cellAct == 6;
   const auto outActHasBeta = outAct == 3 || outAct == 6;
 
+  // Match forward decoding exactly, including omitted legacy HardSigmoid pairs.
+  const LongType legacyNumT = 1 + gateActHasAlpha + gateActHasBeta + cellActHasAlpha + cellActHasBeta +
+                             outActHasAlpha + outActHasBeta;
+  const LongType hardSigmoidNumT = 2 * ((gateAct == 7) + (cellAct == 7) + (outAct == 7));
+  const bool hasHardSigmoidParams = hardSigmoidNumT != 0 && block.numT() == legacyNumT + hardSigmoidNumT;
+  REQUIRE_TRUE(hardSigmoidNumT == 0 || block.numT() == legacyNumT || hasHardSigmoidParams, 0,
+               "LSTM_LAYER_BP operation: supply either no HardSigmoid parameters or alpha/beta for every "
+               "HardSigmoid activation !");
+
   LongType count = 1;
   const auto cellClip = T_ARG(0);  // cell clipping value, if it = 0 then do not apply clipping
-  const auto gateAlpha = gateActHasAlpha ? T_ARG(count++) : 0;
-  const auto gateBeta = gateActHasBeta ? T_ARG(count++) : 0;
-  const auto cellAlpha = cellActHasAlpha ? T_ARG(count++) : 0;
-  const auto cellBeta = cellActHasBeta ? T_ARG(count++) : 0;
-  const auto outAlpha = outActHasAlpha ? T_ARG(count++) : 0;
-  const auto outBeta = outActHasBeta ? T_ARG(count++) : 0;
+  const auto gateAlpha = gateAct == 7 ? (hasHardSigmoidParams ? T_ARG(count++) : 0.2) :
+                                      (gateActHasAlpha ? T_ARG(count++) : 0);
+  const auto gateBeta = gateAct == 7 ? (hasHardSigmoidParams ? T_ARG(count++) : 0.5) :
+                                     (gateActHasBeta ? T_ARG(count++) : 0);
+  const auto cellAlpha = cellAct == 7 ? (hasHardSigmoidParams ? T_ARG(count++) : 0.2) :
+                                      (cellActHasAlpha ? T_ARG(count++) : 0);
+  const auto cellBeta = cellAct == 7 ? (hasHardSigmoidParams ? T_ARG(count++) : 0.5) :
+                                     (cellActHasBeta ? T_ARG(count++) : 0);
+  const auto outAlpha = outAct == 7 ? (hasHardSigmoidParams ? T_ARG(count++) : 0.2) :
+                                    (outActHasAlpha ? T_ARG(count++) : 0);
+  const auto outBeta = outAct == 7 ? (hasHardSigmoidParams ? T_ARG(count++) : 0.5) :
+                                   (outActHasBeta ? T_ARG(count++) : 0);
 
   REQUIRE_TRUE(dataFormat < 3 || (dataFormat == 3 && directionMode == 4), 0,
                "LSTM_LAYER_BP operation: if argument dataFormat = 3, then directionMode = 4, but got dataFormat = %i "

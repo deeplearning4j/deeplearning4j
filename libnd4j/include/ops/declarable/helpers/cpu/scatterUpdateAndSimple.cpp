@@ -23,6 +23,11 @@
 #include <helpers/ConstantTadHelper.h>
 #include <helpers/ShapeUtils.h>
 #include <ops/declarable/helpers/transforms.h>
+
+#include <algorithm>
+#include <memory>
+#include <numeric>
+#include <vector>
 #if NOT_EXCLUDED(OP_scatter_update)
 namespace sd {
 namespace ops {
@@ -75,65 +80,120 @@ static void scatterSimpleCopy(NDArray& input, NDArray& updates, NDArray& indices
 }
 
 //////////////////////////////////////////////////////////////////////////
-void scatterUpdate(sd::LaunchContext* context, NDArray& input, NDArray& updates, const std::vector<LongType>* intArgs) {
-  sd::LongType opCode = (*intArgs)[0];
-  sd::LongType dimSize = (*intArgs)[1];
-  sd::LongType e;
-  sd::LongType limg = 2 + dimSize;
-  std::vector<sd::LongType> tadDimensions(dimSize);
-  for (e = 2; e < limg; e++) tadDimensions[e - 2] = (*intArgs)[e];
-
-  std::vector<sd::LongType> *dimsToExclude = ShapeUtils::evalDimsToExclude(input.rankOf(), tadDimensions.size(),tadDimensions.data());
-
-  // increasing counter to skip numIndices
-  e++;
-  std::vector<sd::LongType> indices;
-  for (; e < static_cast<sd::LongType>(intArgs->size()); e++) indices.push_back((*intArgs)[e]);
+// Applies the grouped entries: item (g, k) owns element k (C order over the
+// TAD's own shape) of group g's target TAD and applies the group's rows to it
+// in ascending entry order with the CUDA kernel's per-element expressions, so
+// every z element has one writer and the result is deterministic.
+template <typename T>
+static void scatterUpdateTads(NDArray& input, NDArray& updates, const LongType opCode, TadPack& packX,
+                              TadPack& packY, const LongType* indices, const std::vector<LongType>& order,
+                              const std::vector<LongType>& groupStarts) {
+  auto* x = input.bufferAsT<T>();
+  const auto* y = updates.bufferAsT<T>();
+  const LongType* xTadShapeInfo = packX.primaryShapeInfo();
+  const LongType* yTadShapeInfo = packY.primaryShapeInfo();
+  const LongType* xTadOffsets = packX.primaryOffsets();
+  const LongType* yTadOffsets = packY.primaryOffsets();
+  const LongType xRank = shape::rank(xTadShapeInfo);
+  const LongType yRank = shape::rank(yTadShapeInfo);
+  const LongType* xShape = shape::shapeOf(xTadShapeInfo);
+  const LongType* yShape = shape::shapeOf(yTadShapeInfo);
+  const LongType* xStride = shape::stride(xTadShapeInfo);
+  const LongType* yStride = shape::stride(yTadShapeInfo);
+  const LongType tadLength = shape::length(xTadShapeInfo);
+  const LongType numGroups = static_cast<LongType>(groupStarts.size()) - 1;
 
   auto func = PRAGMA_THREADS_FOR {
-    for (auto i = start; i < stop; i++) {
-      auto inSubArr = input(indices[i], *dimsToExclude, true);
-      auto updSubArr = updates(i, *dimsToExclude, true);
-      if (inSubArr->lengthOf() != updSubArr->lengthOf())  {
-        delete inSubArr;
-        continue;
+    LongType xCoords[SD_MAX_RANK];
+    LongType yCoords[SD_MAX_RANK];
+    for (auto item = start; item < stop; item++) {
+      const LongType g = item / tadLength;
+      const LongType linearIndex = item % tadLength;
+      LongType xOffset;
+      LongType yOffset;
+      INDEX2COORDS(linearIndex, xRank, xShape, xCoords);
+      COORDS2INDEX(xRank, xStride, xCoords, xOffset);
+      INDEX2COORDS(linearIndex, yRank, yShape, yCoords);
+      COORDS2INDEX(yRank, yStride, yCoords, yOffset);
+      T* target = x + xTadOffsets[indices[order[groupStarts[g]]]] + xOffset;
+      for (LongType p = groupStarts[g]; p < groupStarts[g + 1]; p++) {
+        const T value = y[yTadOffsets[order[p]] + yOffset];
+        switch (opCode) {
+          case 0: *target += value; break;
+          case 1: *target -= value; break;
+          case 2: *target *= value; break;
+          case 3: *target /= value; break;
+          case 4: *target = value - *target; break;
+          case 5: *target = value / *target; break;
+          case 6: *target = value; break;
+          default: break;
+        }
       }
-
-      switch (opCode) {
-        case 0:
-          inSubArr->applyPairwiseTransform(pairwise::Add, updSubArr, inSubArr);
-          break;
-        case 1:
-          inSubArr->applyPairwiseTransform(pairwise::Subtract, updSubArr, inSubArr);
-          break;
-        case 2:
-          inSubArr->applyPairwiseTransform(pairwise::Multiply, updSubArr, inSubArr);
-          break;
-        case 3:
-          inSubArr->applyPairwiseTransform(pairwise::Divide, updSubArr, inSubArr);
-          break;
-        case 4:
-          inSubArr->applyPairwiseTransform(pairwise::ReverseSubtract, updSubArr, inSubArr);
-          break;
-        case 5:
-          inSubArr->applyPairwiseTransform(pairwise::ReverseDivide, updSubArr, inSubArr);
-          break;
-        case 6:
-          inSubArr->applyPairwiseTransform(pairwise::CopyPws, updSubArr, inSubArr);
-          break;
-        default:
-          continue;
-      }
-
-      delete inSubArr;
-      delete updSubArr;
     }
   };
 
-  samediff::Threads::parallel_tad(func, 0, indices.size());
+  samediff::Threads::parallel_for(func, 0, numGroups * tadLength);
+}
 
+//////////////////////////////////////////////////////////////////////////
+// IArgs: opCode, numOfDims, dims..., numOfInd, indices... -- the CUDA helper's
+// contract (helpers/cuda/scatter_update.cu): the sub-arrays are each operand's
+// ConstantTadHelper TADs over `dims` (no dims or the lone -1 / SD_MAX_INT
+// sentinel = the whole array, negative dims counted from the end of THAT
+// operand's rank, repeats collapsed, a rank-0 operand = one scalar TAD), TADs
+// numbered in C order over the outer dims; entry e pairs operand TAD
+// indices[e] with updates TAD e element by element in C order over each TAD's
+// own shape. The DECLARED index count is used and validated; an unknown
+// opCode or a TAD-length mismatch leaves the seed. Duplicate indices apply
+// in ascending index-position order: entries are stably grouped by target,
+// (group, element) items run in parallel (disjoint z elements) and each item
+// applies its group's rows serially -- CUDA's per-block owner loop.
+void scatterUpdate(sd::LaunchContext* context, NDArray& input, NDArray& updates, const std::vector<LongType>* intArgs) {
+  const auto numArgs = static_cast<sd::LongType>(intArgs->size());
+  if (numArgs < 2) THROW_EXCEPTION("scatterUpdate: IArgs need an op code and a TAD dimension count");
+  const sd::LongType opCode = (*intArgs)[0];
+  const sd::LongType numOfDims = (*intArgs)[1];
+  if (numOfDims < 0 || numOfDims > numArgs - 3) {
+    THROW_EXCEPTION("scatterUpdate: IArgs do not hold the declared TAD dimensions and the index count");
+  }
+  std::vector<sd::LongType> tadDimensions(intArgs->begin() + 2, intArgs->begin() + 2 + numOfDims);
+  const sd::LongType numOfInd = (*intArgs)[2 + numOfDims];
 
-  delete dimsToExclude;
+  auto packX = ConstantTadHelper::getInstance().tadForDimensions(input.shapeInfo(), &tadDimensions);
+  auto packY = ConstantTadHelper::getInstance().tadForDimensions(updates.shapeInfo(), &tadDimensions);
+
+  if (numOfInd <= 0) return;
+  if (numOfInd > numArgs - 3 - numOfDims) THROW_EXCEPTION("scatterUpdate: IArgs hold fewer indices than declared");
+  const sd::LongType* indices = intArgs->data() + 3 + numOfDims;
+
+  // Same host validation as the CUDA helper: every index must name an operand
+  // TAD and every index position an updates TAD.
+  const sd::LongType inputTads = packX->numberOfTads();
+  if (packY->numberOfTads() < numOfInd) THROW_EXCEPTION("scatterUpdate: updates have fewer sub-arrays than indices");
+  for (sd::LongType e = 0; e < numOfInd; e++) {
+    if (indices[e] < 0 || indices[e] >= inputTads) {
+      THROW_EXCEPTION("scatterUpdate: index is outside the operand's sub-array range");
+    }
+  }
+
+  // CUDA: an unknown opCode skips every entry, and so does a TAD length
+  // mismatch (the kernel's arrLenX != arrLenY return).
+  if (opCode < 0 || opCode > 6) return;
+  if (shape::length(packX->primaryShapeInfo()) != shape::length(packY->primaryShapeInfo())) return;
+
+  // Stable grouping by target: ascending index position within each group.
+  std::vector<sd::LongType> order(static_cast<size_t>(numOfInd));
+  std::iota(order.begin(), order.end(), static_cast<sd::LongType>(0));
+  std::stable_sort(order.begin(), order.end(),
+                   [indices](sd::LongType a, sd::LongType b) { return indices[a] < indices[b]; });
+  std::vector<sd::LongType> groupStarts;
+  for (sd::LongType p = 0; p < numOfInd; p++) {
+    if (p == 0 || indices[order[p]] != indices[order[p - 1]]) groupStarts.push_back(p);
+  }
+  groupStarts.push_back(numOfInd);
+
+  BUILD_SINGLE_SELECTOR(input.dataType(), scatterUpdateTads,
+                        (input, updates, opCode, *packX, *packY, indices, order, groupStarts), SD_COMMON_TYPES);
 }
 
 //////////////////////////////////////////////////////////////////////////

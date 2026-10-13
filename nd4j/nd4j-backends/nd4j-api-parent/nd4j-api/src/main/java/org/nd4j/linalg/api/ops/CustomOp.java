@@ -172,6 +172,28 @@ public interface CustomOp  {
   return false;
  }
 
+ /**
+  * Return true if the native op writes its outputs into their HOST (primary) buffers and
+  * leaves the device copy untouched, e.g. the async device-to-host checkpoint offload.
+  * The native op already marks those outputs host-current (and, on CUDA, records the event
+  * a later host read waits on), so device backends must not mark them device-written
+  * afterwards: that would make the next host read copy the never-written device buffer.
+  */
+ default boolean outputsWrittenOnHost() {
+  return false;
+ }
+
+ /**
+  * Return true if the native op writes input {@code index} in place (for example a KV cache
+  * the op appends to) when {@code wiredInputs} inputs are wired. Mirrors the native
+  * {@code OpDescriptor::writesInputInPlace}. Such an input is part of the caller's storage
+  * contract exactly like an allocated output: device backends must never execute the op against
+  * a replica of it, or the write lands in a buffer that is discarded after the op.
+  */
+ default boolean writesInputInPlace(int index, int wiredInputs) {
+  return false;
+ }
+
 
  default void setupOpContextFromCustomOp(OpContext opContext) {
   // Set input arguments

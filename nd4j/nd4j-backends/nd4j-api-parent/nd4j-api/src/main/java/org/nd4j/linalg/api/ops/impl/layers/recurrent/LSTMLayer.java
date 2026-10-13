@@ -158,10 +158,10 @@ public class LSTMLayer extends DynamicCustomOp {
     public Map<String, Object> propertiesForFunction() {
         Map<String,Object> base =  configuration.toProperties(true, true);
         if(cLast != null) {
-            base.put("cLastName",cLast);
+            base.put("cLastName",cLast.name());
         }
         if(yLast != null) {
-            base.put("yLastName",yLast);
+            base.put("yLastName",yLast.name());
         }
 
         return base;
@@ -202,9 +202,10 @@ public class LSTMLayer extends DynamicCustomOp {
     public void configureFromArguments() {
         if(configuration == null && !bArguments.isEmpty() && !iArguments.isEmpty() && !tArguments.isEmpty()) {
             LSTMLayerConfig.LSTMLayerConfigBuilder builder = LSTMLayerConfig.builder();
-            builder.retLastH(bArguments.get(6));
+            // Same layout as bArgs() and iArgs().
             builder.retFullSequence(bArguments.get(5));
-            builder.retLastC(bArguments.get(4));
+            builder.retLastH(bArguments.get(6));
+            builder.retLastC(bArguments.get(7));
 
 
             //this.configuration.getCellClip()}; // T_ARG(0)
@@ -214,8 +215,8 @@ public class LSTMLayer extends DynamicCustomOp {
             builder.lstmdataformat(LSTMDataFormat.values()[iArguments.get(0).intValue()]);
             builder.directionMode(LSTMDirectionMode.values()[iArguments.get(1).intValue()]);
             builder.gateAct(LSTMActivations.values()[iArguments.get(2).intValue()]);
-            builder.outAct(LSTMActivations.values()[iArguments.get(3).intValue()]);
-            builder.cellAct(LSTMActivations.values()[iArguments.get(4).intValue()]);
+            builder.cellAct(LSTMActivations.values()[iArguments.get(3).intValue()]);
+            builder.outAct(LSTMActivations.values()[iArguments.get(4).intValue()]);
             this.configuration = builder.build();
 
         }

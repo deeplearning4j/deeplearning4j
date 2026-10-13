@@ -46,9 +46,14 @@
 #include <system/Environment.h>
 #include <system/common.h>
 
+#include <execution/ContextBuffers.h>
+
 #include <cuda_runtime.h>
 #include <cstdlib>
 #include <cstring>
+
+// Per-thread, per-device launch buffers (LaunchContext.cu).
+sd::ContextBuffers& contextBuffersForCurrentDevice();
 
 namespace sd {
 namespace graph {
@@ -278,6 +283,15 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
              "%s device transition %d->%d: reset per-device staging sync",
              diagTag, previousDevice, currentDevice);
   }
+  // execCtx->crossStreamEvent belongs to execCtx->deviceId, and cudaEventRecord
+  // rejects a stream of another device (cudaErrorInvalidResourceHandle). A
+  // segment bound to a secondary GPU orders with that device's segment event,
+  // created when the segment was bound.
+  cudaEvent_t orderEvent = reinterpret_cast<cudaEvent_t>(execCtx->crossStreamEvent);
+  if (needsStaging && currentDevice != execCtx->deviceId) {
+    orderEvent = currentDevice >= 0 && currentDevice < kMaxSegmentDevices
+        ? segmentDeviceEvents_[currentDevice] : nullptr;
+  }
 
   DSP_DIAG(EXECUTE,
            "%s performPreReplaySync: execTarget=%s syncPhase=%s",
@@ -296,14 +310,14 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
     if (defaultStreamPtr != nullptr) {
       defaultStream = *defaultStreamPtr;
     }
-    cudaEvent_t crossEvt = reinterpret_cast<cudaEvent_t>(execCtx->crossStreamEvent);
+    cudaEvent_t crossEvt = orderEvent;
     const char* injectedFault = std::getenv("ND4J_DSP_STAGING_FAULT");
     if (cudaStr == nullptr || defaultStream == nullptr ||
         (defaultStream != cudaStr && crossEvt == nullptr)) {
       DSP_DIAG(STREAM_SYNC,
-               "%s cross-stream sync unavailable: default=%p dsp=%p event=%p",
+               "%s cross-stream sync unavailable: default=%p dsp=%p event=%p device=%d",
                diagTag, (void*)defaultStream, (void*)cudaStr,
-               execCtx->crossStreamEvent);
+               (void*)crossEvt, currentDevice);
       return {nullptr, DspStagingSyncStatus::SYNCHRONIZATION_FAILED,
               static_cast<int>(cudaErrorInvalidValue), false};
     }
@@ -512,7 +526,7 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
         if (target == ExecTarget::GRAPH_REPLAY) {
           auto* lcStreamPtr = LaunchContext::defaultContext()->getCudaStream();
           cudaStream_t lcStream = (lcStreamPtr != nullptr) ? *lcStreamPtr : nullptr;
-          cudaEvent_t stageEvt = reinterpret_cast<cudaEvent_t>(execCtx->crossStreamEvent);
+          cudaEvent_t stageEvt = orderEvent;
           if (lcStream != nullptr && lcStream != cudaStr && cudaStr != nullptr) {
             if (injectedFault != nullptr && std::strcmp(injectedFault, "stream_sync") == 0) {
               return {nullptr, DspStagingSyncStatus::SYNCHRONIZATION_FAILED,
@@ -562,28 +576,67 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
                    diagTag, (void*)cudaStr);
         }
         // Slot-by-slot warmup/replay kernels can resolve their own NDArray context
-        // stream rather than the DSP staging stream.  Complete the staging stream
-        // at this boundary so a consumer on any context stream cannot race the
-        // freshly copied external value.
+        // stream rather than the DSP staging stream. Order every stream this
+        // thread can launch on (the LaunchContext stream, the DSP execution and
+        // gap streams, the thread's ContextBuffers launch stream and the
+        // per-thread default stream) after the staging copies with one event, so
+        // a consumer on any context stream cannot race the freshly copied
+        // external value. Device-side ordering: no host wait on the decode path.
+        // Capturing streams are skipped (they cannot wait on an eager event; a
+        // capture orders by same-stream submission instead).
         if (target == ExecTarget::GRAPH_REPLAY && cudaStr != nullptr) {
           if (injectedFault != nullptr && std::strcmp(injectedFault, "stream_sync") == 0) {
             stagingMaintainedThisExec_ = false;
             return {nullptr, DspStagingSyncStatus::SYNCHRONIZATION_FAILED,
                     static_cast<int>(cudaErrorUnknown), false};
           }
-          const auto stagingSyncErr = cudaStreamSynchronize(cudaStr);
-          if (stagingSyncErr != cudaSuccess) {
+          cudaStream_t readers[5] = {nullptr, nullptr, nullptr, nullptr, cudaStreamPerThread};
+          {
+            auto* lcStreamPtr = LaunchContext::defaultContext()->getCudaStream();
+            readers[0] = lcStreamPtr != nullptr ? *lcStreamPtr : nullptr;
+          }
+          readers[1] = reinterpret_cast<cudaStream_t>(dspGetExecutionStream());
+          readers[2] = reinterpret_cast<cudaStream_t>(dspGetGapStream());
+          {
+            auto& launchBuffers = contextBuffersForCurrentDevice();
+            if (launchBuffers.isInitialized()) {
+              auto* launchStream = reinterpret_cast<cudaStream_t*>(launchBuffers.execStream());
+              readers[3] = launchStream != nullptr ? *launchStream : nullptr;
+            }
+          }
+          cudaEvent_t orderEvt = orderEvent;
+          const bool ownsOrderEvt = orderEvt == nullptr;
+          cudaError_t orderErr = cudaSuccess;
+          if (ownsOrderEvt) orderErr = cudaEventCreateWithFlags(&orderEvt, cudaEventDisableTiming);
+          if (orderErr == cudaSuccess) orderErr = cudaEventRecord(orderEvt, cudaStr);
+          int ordered = 0;
+          for (int r = 0; r < 5 && orderErr == cudaSuccess; r++) {
+            cudaStream_t reader = readers[r];
+            // nullptr would name the legacy stream, which implicitly orders against
+            // every blocking stream (and other threads' captures): never wait on it.
+            if (reader == nullptr || reader == cudaStr) continue;
+            bool duplicate = false;
+            for (int p = 0; p < r; p++) duplicate |= readers[p] == reader;
+            if (duplicate || DebugHelper::streamIsCapturing(&reader)) continue;
+            orderErr = cudaStreamWaitEvent(reader, orderEvt, 0);
+            if (orderErr == cudaSuccess) ordered++;
+          }
+          if (ownsOrderEvt && orderEvt != nullptr) {
+            const cudaError_t destroyErr = cudaEventDestroy(orderEvt);
+            if (orderErr == cudaSuccess) orderErr = destroyErr;
+          }
+          if (orderErr != cudaSuccess) {
             DSP_DIAG(STREAM_SYNC,
-                     "%s: staging stream synchronization failed stream=%p err=%s",
-                     diagTag, (void*)cudaStr, cudaGetErrorString(stagingSyncErr));
+                     "%s: staging stream ordering failed stream=%p err=%s",
+                     diagTag, (void*)cudaStr, cudaGetErrorString(orderErr));
             cudaGetLastError();
             stagingMaintainedThisExec_ = false;
             return {nullptr, DspStagingSyncStatus::SYNCHRONIZATION_FAILED,
-                    static_cast<int>(stagingSyncErr), false};
+                    static_cast<int>(orderErr), false};
           }
           DSP_DIAG(STREAM_SYNC,
-                   "%s: staging stream synchronized before slot dispatch stream=%p",
-                   diagTag, (void*)cudaStr);
+                   "%s: slot dispatch streams ordered after staging stream=%p (readers=%d, no host wait)",
+                   diagTag, (void*)cudaStr, ordered);
         }
         DSP_DIAG(EXECUTE, "%s: staging buffers synced for %d ext inputs — "
                  "using staged pointers (effectiveExternals_=%p) execTarget=%s",

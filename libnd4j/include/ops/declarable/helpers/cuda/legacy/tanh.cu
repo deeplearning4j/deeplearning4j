@@ -20,6 +20,7 @@
 //  @author GS <sgazeos@gmail.com>
 //
 #include <array/NDArrayFactory.h>
+#include <ops/declarable/helpers/cuda/elementwise_grad.cuh>
 #include <ops/declarable/helpers/legacy_helpers.h>
 #include <ops/ops.h>
 #include <system/op_boilerplate.h>
@@ -29,53 +30,73 @@ namespace sd {
 namespace ops {
 namespace helpers {
 ////////////////////////////////////////////////////////////////////////
+// Each functor is the CPU lambda body of cpu/legacy_helper.cpp, evaluated in one device pass.
+
 template <typename T>
-void tanhDerivative_(NDArray* input, NDArray* epsilon, NDArray* output) {
-  // Compute output = 1 - tanh²(input) using the native CUDA transform op (device-side),
-  // then multiply by epsilon.  applyPairwiseLambda with std::function cannot invoke the
-  // lambda inside a CUDA kernel (the kernel is a no-op placeholder), so we use the
-  // correct native-op path that works on both CPU and CUDA.
-  input->applyTransform(transform::TanhDerivative, output);
-  output->applyPairwiseTransform(pairwise::Multiply, epsilon, output);
+struct TanhGrad {
+  SD_DEVICE SD_INLINE T operator()(T x, T dLdz) const {
+    T th = sd::math::sd_tanh<T, T>(x);
+    return dLdz * ((T)1.0f - (th * th));
+  }
+};
+
+template <typename T>
+struct HardTanhGrad {
+  SD_DEVICE SD_INLINE T operator()(T x, T dLdz) const { return dLdz * simdOps::HardTanhDerivative<T>::op(x, nullptr); }
+};
+
+template <typename T>
+struct RationalTanhGrad {
+  SD_DEVICE SD_INLINE T operator()(T x, T dLdz) const {
+    return dLdz * simdOps::RationalTanhDerivative<T>::op(x, nullptr);
+  }
+};
+
+// A select, not a product: x <= 0 (or NaN) gives +0 whatever dLdz holds.
+template <typename T>
+struct RectifiedTanhGrad {
+  SD_DEVICE SD_INLINE T operator()(T x, T dLdz) const {
+    return x > (T)0.0f ? dLdz * (sd::math::sd_tanhderivative<T, T>(x)) : (T)0.0f;
+  }
+};
+
+template <typename T>
+static void tanhDerivative_(LaunchContext* context, NDArray* input, NDArray* epsilon, NDArray* output) {
+  elementwiseGrad<T>(context, input, epsilon, output, TanhGrad<T>{}, "tanh_bp");
 }
 
 void tanhDerivative(LaunchContext* context, NDArray* theFirst, NDArray* theSecond, NDArray* theOutput) {
-  BUILD_SINGLE_SELECTOR(theFirst->dataType(), tanhDerivative_, (theFirst, theSecond, theOutput), SD_FLOAT_TYPES);
-}
-
-template <typename T>
-void hardTanhDerivative_(NDArray* input, NDArray* epsilon, NDArray* output) {
-  // Native CUDA transform + pairwise multiply (applyPairwiseLambda is broken on CUDA).
-  input->applyTransform(transform::HardTanhDerivative, output);
-  output->applyPairwiseTransform(pairwise::Multiply, epsilon, output);
-}
-
-void hardTanhDerivative(LaunchContext* context, NDArray* theFirst, NDArray* theSecond, NDArray* theOutput) {
-  BUILD_SINGLE_SELECTOR(theFirst->dataType(), hardTanhDerivative_, (theFirst, theSecond, theOutput), SD_FLOAT_TYPES);
-}
-
-template <typename T>
-void rationalTanhDerivative_(NDArray* input, NDArray* epsilon, NDArray* output) {
-  // Native CUDA transform + pairwise multiply (applyPairwiseLambda is broken on CUDA).
-  input->applyTransform(transform::RationalTanhDerivative, output);
-  output->applyPairwiseTransform(pairwise::Multiply, epsilon, output);
-}
-
-void rationalTanhDerivative(LaunchContext* context, NDArray* theFirst, NDArray* theSecond, NDArray* theOutput) {
-  BUILD_SINGLE_SELECTOR(theFirst->dataType(), rationalTanhDerivative_, (theFirst, theSecond, theOutput),
+  BUILD_SINGLE_SELECTOR(theFirst->dataType(), tanhDerivative_, (context, theFirst, theSecond, theOutput),
                         SD_FLOAT_TYPES);
 }
 
 template <typename T>
-void rectifiedTanhDerivative_(NDArray* input, NDArray* epsilon, NDArray* output) {
-  // Native CUDA transform + pairwise multiply (applyPairwiseLambda is broken on CUDA).
-  // transform::RectifiedTanhDerivative computes: x > 0 ? (1 - tanh²(x)) : 0
-  input->applyTransform(transform::RectifiedTanhDerivative, output);
-  output->applyPairwiseTransform(pairwise::Multiply, epsilon, output);
+static void hardTanhDerivative_(LaunchContext* context, NDArray* input, NDArray* epsilon, NDArray* output) {
+  elementwiseGrad<T>(context, input, epsilon, output, HardTanhGrad<T>{}, "hardtanh_bp");
+}
+
+void hardTanhDerivative(LaunchContext* context, NDArray* theFirst, NDArray* theSecond, NDArray* theOutput) {
+  BUILD_SINGLE_SELECTOR(theFirst->dataType(), hardTanhDerivative_, (context, theFirst, theSecond, theOutput),
+                        SD_FLOAT_TYPES);
+}
+
+template <typename T>
+static void rationalTanhDerivative_(LaunchContext* context, NDArray* input, NDArray* epsilon, NDArray* output) {
+  elementwiseGrad<T>(context, input, epsilon, output, RationalTanhGrad<T>{}, "rationaltanh_bp");
+}
+
+void rationalTanhDerivative(LaunchContext* context, NDArray* theFirst, NDArray* theSecond, NDArray* theOutput) {
+  BUILD_SINGLE_SELECTOR(theFirst->dataType(), rationalTanhDerivative_, (context, theFirst, theSecond, theOutput),
+                        SD_FLOAT_TYPES);
+}
+
+template <typename T>
+static void rectifiedTanhDerivative_(LaunchContext* context, NDArray* input, NDArray* epsilon, NDArray* output) {
+  elementwiseGrad<T>(context, input, epsilon, output, RectifiedTanhGrad<T>{}, "rectifiedtanh_bp");
 }
 
 void rectifiedTanhDerivative(LaunchContext* context, NDArray* theFirst, NDArray* theSecond, NDArray* theOutput) {
-  BUILD_SINGLE_SELECTOR(theFirst->dataType(), rectifiedTanhDerivative_, (theFirst, theSecond, theOutput),
+  BUILD_SINGLE_SELECTOR(theFirst->dataType(), rectifiedTanhDerivative_, (context, theFirst, theSecond, theOutput),
                         SD_FLOAT_TYPES);
 }
 }  // namespace helpers

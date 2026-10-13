@@ -25,10 +25,16 @@
 #define SD_ACCELERATEUTILS_H
 
 #include <array/NDArray.h>
+#include <execution/Threads.h>
 #include <graph/Context.h>
+#include <system/env_functions.h>
 #include <ops/declarable/PlatformHelper.h>
 #include <system/platform_boilerplate.h>
-#include <system/Requirements.h>
+#include "AccelerateVersionProvider.h"
+static sd::ops::platforms::VersionProviderRegistrar legacyAccelerateVersion(
+    sd::ops::platforms::HelperNames::ACCELERATE,
+    sd::ops::platforms::accelerate::AccelerateVersionProvider::getInfo);
+#include <system/RequirementsHelper.h>
 
 #ifdef HAVE_ACCELERATE
 #include <Accelerate/Accelerate.h>
@@ -42,186 +48,183 @@ namespace platforms {
 // No file-level SD_NS wrap: DECLARE_PLATFORM opens it per declaration
 // (platform_boilerplate.h); wrapping the list again nests SD_NS in itself.
 
+// Legacy helper admission by work per native thread.
+//
+// A legacy helper (PLATFORM_TRANSFORM_* / PLATFORM_REDUCE3_*) preempts the native transform or reduce3 whenever its
+// CHECK passes, so it must beat native, not just match it. The helper and native split the array over the same
+// number of threads (legacyedges::fusedBlocks and dot.cpp reuse the native partition), so the wall-clock saving is
+// the per-element saving times the elements ONE thread processes, while the dispatch cost (Context and NDArray views
+// built by OpRegistrator::tryInvokeHelperLegacy*, the CHECK itself, about 1-2 us) is paid once. Each threshold below
+// is the elements per native thread at which saving >= ~3x the dispatch cost:
+//  - trigonometric / hyperbolic: libm sinf/asinhf/... cost ~5-20 ns per element, vForce ~1 ns: >= 4 ns saved,
+//    1024 elements per thread -> >= 4 us saved;
+//  - Exp / Log / Expm1 / Log1p: libm expf/logf/expm1f/log1pf ~2-4 ns per element, vvexpf/vvlogf/vvexpm1f/vvlog1pf
+//    ~0.3-0.5 ns: >= 1.5 ns saved, 4096 elements;
+//  - Dot: the native per-chunk sum is one loop-carried FP add chain (~1 ns per element at 3-4 cycles latency, not
+//    reassociated without fast-math), cblas_sdot/ddot accumulate in SIMD lanes (~0.1 ns): ~0.9 ns saved, 8192.
+// One-pass memory-bound transforms (Abs, Neg, Sqrt, Floor, Ceiling, Sign) save nothing per element against a native
+// loop that already streams at memory bandwidth, so they have no Accelerate legacy helper. These are static
+// estimates; PlatformLegacyHelperPerfTests measures every registered legacy helper against native on an Accelerate
+// build and fails any admitted size where the helper is not faster.
+static constexpr sd::LongType kAccelerateTrigMinElementsPerThread = 1024;
+static constexpr sd::LongType kAccelerateExpLogMinElementsPerThread = 4096;
+static constexpr sd::LongType kAccelerateDotMinElementsPerThread = 8192;
+
+// Elements one thread processes when native splits n elements over at most maxThreads threads
+// (Threads::parallel_for / parallel_do: max(1, min(n / 1024, maxThreads)) threads).
+static inline sd::LongType accelerateElementsPerNativeThread(sd::LongType n, int maxThreads) {
+  return n / samediff::ThreadsHelper::numberOfThreads(maxThreads < 1 ? 1 : maxThreads, static_cast<uint64_t>(n));
+}
+
 /**
  * Platform helper declarations for Apple Accelerate framework
  */
 
 // BLAS operations (via vecLib)
-DECLARE_PLATFORM(matmul, ENGINE_CPU);
-DECLARE_PLATFORM(gemv, ENGINE_CPU);
-DECLARE_PLATFORM(dot, ENGINE_CPU);
-DECLARE_PLATFORM(axpy, ENGINE_CPU);
+DECLARE_PLATFORM(matmul, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(axpy, ENGINE_ACCELERATE);
+// Legacy reduce3 Dot, full reduction only, from kAccelerateDotMinElementsPerThread elements per native chunk
+// (dot.cpp; no declarable op named "dot" exists).
+DECLARE_PLATFORM_REDUCE3(Dot, ENGINE_ACCELERATE);
 
 // Element-wise arithmetic operations (via vDSP)
-DECLARE_PLATFORM(add, ENGINE_CPU);
-DECLARE_PLATFORM(subtract, ENGINE_CPU);
-DECLARE_PLATFORM(multiply, ENGINE_CPU);
-DECLARE_PLATFORM(divide, ENGINE_CPU);
+DECLARE_PLATFORM(add, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(subtract, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(multiply, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(divide, ENGINE_ACCELERATE);
 
-// Transcendental functions (via vDSP/vForce)
-DECLARE_PLATFORM(exp, ENGINE_CPU);
-DECLARE_PLATFORM(log, ENGINE_CPU);
-DECLARE_PLATFORM(sqrt, ENGINE_CPU);
-DECLARE_PLATFORM(abs, ENGINE_CPU);
-DECLARE_PLATFORM(neg, ENGINE_CPU);
-DECLARE_PLATFORM(pow, ENGINE_CPU);
+// vForce kernel + native recompute of the elements outside the trusted domain, fused per block
+// (legacy_transform_edges.h fusedUnary), from kAccelerateExpLogMinElementsPerThread.
+DECLARE_PLATFORM_TRANSFORM_STRICT(Exp, ENGINE_ACCELERATE);
+DECLARE_PLATFORM_TRANSFORM_STRICT(Log, ENGINE_ACCELERATE);
+// True expm1 / log1p in vForce (vvexpm1f / vvlog1pf), matching the native sd_expm1 / sd_log1p at every |x|.
+DECLARE_PLATFORM_TRANSFORM_STRICT(Expm1, ENGINE_ACCELERATE);
+DECLARE_PLATFORM_TRANSFORM_STRICT(Log1p, ENGINE_ACCELERATE);
+// Binary declarable Pow; lowercase pow is the unrelated legacy scalar op.
+DECLARE_PLATFORM(Pow, ENGINE_ACCELERATE);
 
 // Convolution operations (via BNNS)
-DECLARE_PLATFORM(conv2d, ENGINE_CPU);
-DECLARE_PLATFORM(conv2d_bp, ENGINE_CPU);
+DECLARE_PLATFORM(conv2d, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(conv2d_bp, ENGINE_ACCELERATE);
 
 // Pooling operations (via BNNS)
-DECLARE_PLATFORM(avgpool2d, ENGINE_CPU);
-DECLARE_PLATFORM(maxpool2d, ENGINE_CPU);
+DECLARE_PLATFORM(avgpool2d, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(maxpool2d, ENGINE_ACCELERATE);
 
 // Normalization (via BNNS)
-DECLARE_PLATFORM(batchnorm, ENGINE_CPU);
+DECLARE_PLATFORM(batchnorm, ENGINE_ACCELERATE);
 
 // Activation functions (via BNNS/vDSP)
-DECLARE_PLATFORM(relu, ENGINE_CPU);
-DECLARE_PLATFORM(relu6, ENGINE_CPU);
-DECLARE_PLATFORM(lrelu, ENGINE_CPU);
-DECLARE_PLATFORM(elu, ENGINE_CPU);
-DECLARE_PLATFORM(selu, ENGINE_CPU);
-DECLARE_PLATFORM(softmax, ENGINE_CPU);
-DECLARE_PLATFORM(tanh, ENGINE_CPU);
-DECLARE_PLATFORM(sigmoid, ENGINE_CPU);
-DECLARE_PLATFORM(swish, ENGINE_CPU);
-DECLARE_PLATFORM(softplus, ENGINE_CPU);
-DECLARE_PLATFORM(hardsigmoid, ENGINE_CPU);
-DECLARE_PLATFORM(softsign, ENGINE_CPU);
+DECLARE_PLATFORM(relu, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(relu6, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(lrelu, ENGINE_ACCELERATE);
+// elu / selu / softplus: vForce true expm1 / log1p, blocked over the native thread count (elementwise.cpp).
+DECLARE_PLATFORM(elu, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(selu, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(softmax, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(tanh, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(sigmoid, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(silu, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(softplus, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(hardsigmoid, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(softsign, ENGINE_ACCELERATE);
 
-// Trigonometric functions (via vForce)
-DECLARE_PLATFORM(sin, ENGINE_CPU);
-DECLARE_PLATFORM(cos, ENGINE_CPU);
-DECLARE_PLATFORM(tan, ENGINE_CPU);
-DECLARE_PLATFORM(asin, ENGINE_CPU);
-DECLARE_PLATFORM(acos, ENGINE_CPU);
-DECLARE_PLATFORM(atan, ENGINE_CPU);
-DECLARE_PLATFORM(sinh, ENGINE_CPU);
-DECLARE_PLATFORM(cosh, ENGINE_CPU);
-DECLARE_PLATFORM(asinh, ENGINE_CPU);
-DECLARE_PLATFORM(acosh, ENGINE_CPU);
-DECLARE_PLATFORM(atanh, ENGINE_CPU);
+// Trigonometric functions (via vForce, blocked over the native thread count; from
+// kAccelerateTrigMinElementsPerThread)
+DECLARE_PLATFORM_TRANSFORM_STRICT(Sin, ENGINE_ACCELERATE);
+DECLARE_PLATFORM_TRANSFORM_STRICT(Cosine, ENGINE_ACCELERATE);
+DECLARE_PLATFORM_TRANSFORM_STRICT(Tan, ENGINE_ACCELERATE);
+DECLARE_PLATFORM_TRANSFORM_STRICT(ASin, ENGINE_ACCELERATE);
+DECLARE_PLATFORM_TRANSFORM_STRICT(ACos, ENGINE_ACCELERATE);
+DECLARE_PLATFORM_TRANSFORM_STRICT(ATan, ENGINE_ACCELERATE);
+DECLARE_PLATFORM_TRANSFORM_STRICT(Sinh, ENGINE_ACCELERATE);
+DECLARE_PLATFORM_TRANSFORM_STRICT(Cosh, ENGINE_ACCELERATE);
+DECLARE_PLATFORM_TRANSFORM_STRICT(ASinh, ENGINE_ACCELERATE);
+DECLARE_PLATFORM_TRANSFORM_STRICT(ACosh, ENGINE_ACCELERATE);
+DECLARE_PLATFORM_TRANSFORM_STRICT(ATanh, ENGINE_ACCELERATE);
 
 // Reduction operations (via vDSP)
-DECLARE_PLATFORM(reduce_sum, ENGINE_CPU);
-DECLARE_PLATFORM(reduce_mean, ENGINE_CPU);
-DECLARE_PLATFORM(reduce_max, ENGINE_CPU);
-DECLARE_PLATFORM(reduce_min, ENGINE_CPU);
-DECLARE_PLATFORM(reduce_prod, ENGINE_CPU);
-DECLARE_PLATFORM(reduce_norm1, ENGINE_CPU);
-DECLARE_PLATFORM(reduce_norm2, ENGINE_CPU);
+DECLARE_PLATFORM(reduce_sum, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(reduce_mean, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(reduce_max, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(reduce_min, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(reduce_prod, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(reduce_norm1, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(reduce_norm2, ENGINE_ACCELERATE);
 
 // Rounding functions (via vForce)
-DECLARE_PLATFORM(ceil, ENGINE_CPU);
-DECLARE_PLATFORM(floor, ENGINE_CPU);
-DECLARE_PLATFORM(round, ENGINE_CPU);
-DECLARE_PLATFORM(rint, ENGINE_CPU);
-DECLARE_PLATFORM(truncate, ENGINE_CPU);
+DECLARE_PLATFORM(rint, ENGINE_ACCELERATE);
 
-// Additional math functions (via vForce/vDSP)
-DECLARE_PLATFORM(reciprocal, ENGINE_CPU);
-DECLARE_PLATFORM(rsqrt, ENGINE_CPU);
-DECLARE_PLATFORM(square, ENGINE_CPU);
-DECLARE_PLATFORM(log10, ENGINE_CPU);
-DECLARE_PLATFORM(log1p, ENGINE_CPU);
-DECLARE_PLATFORM(expm1, ENGINE_CPU);
-
-// FFT operations (via vDSP)
-DECLARE_PLATFORM(fft, ENGINE_CPU);
-DECLARE_PLATFORM(ifft, ENGINE_CPU);
-DECLARE_PLATFORM(rfft, ENGINE_CPU);
-DECLARE_PLATFORM(irfft, ENGINE_CPU);
+// Additional math functions (via vDSP)
+DECLARE_PLATFORM(square, ENGINE_ACCELERATE);
 
 // Comparison and element-wise min/max (via vDSP)
-DECLARE_PLATFORM(maximum, ENGINE_CPU);
-DECLARE_PLATFORM(minimum, ENGINE_CPU);
-DECLARE_PLATFORM(clip_by_value, ENGINE_CPU);
-DECLARE_PLATFORM(sign, ENGINE_CPU);
-DECLARE_PLATFORM(argmax, ENGINE_CPU);
-DECLARE_PLATFORM(argmin, ENGINE_CPU);
-DECLARE_PLATFORM(reduce_amax, ENGINE_CPU);
+DECLARE_PLATFORM(maximum, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(minimum, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(clipbyvalue, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(argmax, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(argmin, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(reduce_norm_max, ENGINE_ACCELERATE);
 
 // 1D Convolution (via vDSP)
-DECLARE_PLATFORM(conv1d, ENGINE_CPU);
-DECLARE_PLATFORM(cross_correlate, ENGINE_CPU);
-DECLARE_PLATFORM(depthwise_conv2d, ENGINE_CPU);
+DECLARE_PLATFORM(conv1d, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(depthwise_conv2d, ENGINE_ACCELERATE);
 
-// Additional BLAS operations (via vecLib)
-DECLARE_PLATFORM(scal, ENGINE_CPU);
-DECLARE_PLATFORM(ger, ENGINE_CPU);
-DECLARE_PLATFORM(copy, ENGINE_CPU);
-DECLARE_PLATFORM(swap, ENGINE_CPU);
-DECLARE_PLATFORM(rotg, ENGINE_CPU);
-DECLARE_PLATFORM(rot, ENGINE_CPU);
-DECLARE_PLATFORM(symm, ENGINE_CPU);
-DECLARE_PLATFORM(syrk, ENGINE_CPU);
-DECLARE_PLATFORM(trmm, ENGINE_CPU);
-DECLARE_PLATFORM(trsm, ENGINE_CPU);
+// Native copy aliases assign; use its canonical descriptor hash (via vecLib).
+DECLARE_PLATFORM(assign, ENGINE_ACCELERATE);
 
 // Linear algebra operations (via LAPACK)
-DECLARE_PLATFORM(lu, ENGINE_CPU);
-DECLARE_PLATFORM(cholesky, ENGINE_CPU);
-DECLARE_PLATFORM(qr, ENGINE_CPU);
-DECLARE_PLATFORM(svd, ENGINE_CPU);
-DECLARE_PLATFORM(solve, ENGINE_CPU);
-DECLARE_PLATFORM(matrix_inverse, ENGINE_CPU);
-DECLARE_PLATFORM(matrix_determinant, ENGINE_CPU);
-DECLARE_PLATFORM(eigvalsh, ENGINE_CPU);
+DECLARE_PLATFORM(lu, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(cholesky, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(qr, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(svd, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(solve, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(matrix_inverse, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(matrix_determinant, ENGINE_ACCELERATE);
 
 // Utility operations (via vDSP)
-DECLARE_PLATFORM(reverse, ENGINE_CPU);
-DECLARE_PLATFORM(sort, ENGINE_CPU);
-DECLARE_PLATFORM(linspace, ENGINE_CPU);
-DECLARE_PLATFORM(fill, ENGINE_CPU);
-DECLARE_PLATFORM(polyval, ENGINE_CPU);
-DECLARE_PLATFORM(interp, ENGINE_CPU);
-
-// Distance operations
-DECLARE_PLATFORM(hamming_distance, ENGINE_CPU);
-DECLARE_PLATFORM(cosine_distance, ENGINE_CPU);
-DECLARE_PLATFORM(euclidean_distance, ENGINE_CPU);
-DECLARE_PLATFORM(manhattan_distance, ENGINE_CPU);
+DECLARE_PLATFORM(reverse, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(legacy_sort, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(fill, ENGINE_ACCELERATE);
 
 // Selection and indexing operations
-DECLARE_PLATFORM(where, ENGINE_CPU);
-DECLARE_PLATFORM(gather, ENGINE_CPU);
-DECLARE_PLATFORM(scatter_update, ENGINE_CPU);
-DECLARE_PLATFORM(scatter_add, ENGINE_CPU);
-DECLARE_PLATFORM(pad, ENGINE_CPU);
-DECLARE_PLATFORM(tile, ENGINE_CPU);
-DECLARE_PLATFORM(concat, ENGINE_CPU);
+DECLARE_PLATFORM(Where, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(gather, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(scatter_upd, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(scatter_add, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(pad, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(tile, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(concat, ENGINE_ACCELERATE);
 
 // Gradient/backward operations
-DECLARE_PLATFORM(relu_bp, ENGINE_CPU);
-DECLARE_PLATFORM(sigmoid_bp, ENGINE_CPU);
-DECLARE_PLATFORM(tanh_bp, ENGINE_CPU);
-DECLARE_PLATFORM(elu_bp, ENGINE_CPU);
-DECLARE_PLATFORM(softplus_bp, ENGINE_CPU);
-DECLARE_PLATFORM(lrelu_bp, ENGINE_CPU);
-DECLARE_PLATFORM(selu_bp, ENGINE_CPU);
-DECLARE_PLATFORM(softmax_bp, ENGINE_CPU);
-DECLARE_PLATFORM(swish_bp, ENGINE_CPU);
-DECLARE_PLATFORM(hardsigmoid_bp, ENGINE_CPU);
-DECLARE_PLATFORM(softsign_bp, ENGINE_CPU);
+DECLARE_PLATFORM(relu_bp, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(sigmoid_bp, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(tanh_bp, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(elu_bp, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(softplus_bp, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(lrelu_bp, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(selu_bp, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(softmax_bp, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(silu_bp, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(hardsigmoid_bp, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(softsign_bp, ENGINE_ACCELERATE);
 
 // Statistical reductions (via vDSP)
-DECLARE_PLATFORM(reduce_variance, ENGINE_CPU);
-DECLARE_PLATFORM(reduce_stdev, ENGINE_CPU);
-DECLARE_PLATFORM(reduce_logsumexp, ENGINE_CPU);
-DECLARE_PLATFORM(moments, ENGINE_CPU);
+DECLARE_PLATFORM(reduce_variance, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(reduce_stdev, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(reduce_logsumexp, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(moments, ENGINE_ACCELERATE);
 
 // Normalization operations
-DECLARE_PLATFORM(layer_norm, ENGINE_CPU);
-DECLARE_PLATFORM(layer_norm_bp, ENGINE_CPU);
+DECLARE_PLATFORM(layer_norm, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(layer_norm_bp, ENGINE_ACCELERATE);
 
 // Cumulative operations (via vDSP)
-DECLARE_PLATFORM(cumsum, ENGINE_CPU);
-DECLARE_PLATFORM(cumprod, ENGINE_CPU);
+DECLARE_PLATFORM(cumsum, ENGINE_ACCELERATE);
+DECLARE_PLATFORM(cumprod, ENGINE_ACCELERATE);
 
 // Batch operations (via vecLib)
-DECLARE_PLATFORM(batched_gemm, ENGINE_CPU);
+DECLARE_PLATFORM(batched_gemm, ENGINE_ACCELERATE);
 
 }  // namespace platforms
 

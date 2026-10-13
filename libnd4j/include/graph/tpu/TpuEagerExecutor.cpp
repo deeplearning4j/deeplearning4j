@@ -111,6 +111,8 @@ Status TpuEagerExecutor::execute(LongType descriptorHash, Context& context,
   for (int i = 0; i < slot.wiring.numOutputs; ++i)
     slot.wiring.outputSlotIndices[i] = i;
   copyContextArguments(context, slot);
+  // Argument-gated random ops: STATEFUL only when these arguments draw.
+  slot.resolveArgumentGatedRandomState();
 
   std::vector<int> requestedOutputs(static_cast<size_t>(slot.wiring.numOutputs));
   for (int i = 0; i < slot.wiring.numOutputs; ++i) requestedOutputs[i] = i;

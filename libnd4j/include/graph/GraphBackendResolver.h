@@ -171,13 +171,16 @@ class GraphBackendResolver {
           request, segment, slots, externalInputs, numExternalInputs,
           outputSlots, totalOutputSlots, shapeKey, totalSlots,
           requestedOutputSlotIndices, numRequestedOutputs);
-      const auto audit = !segment.compilationAudit.empty()
-                             ? segment.compilationAudit
-                             : backend->getLastCompilationAudit();
+      // A backend that keeps its audit (Triton) reports it only through
+      // getLastCompilationAudit(). The segment still owns the queryable
+      // copy, whichever caller lowered it.
+      if (segment.compilationAudit.empty()) {
+        segment.compilationAudit = backend->getLastCompilationAudit();
+      }
       LoweringAttempt attempt;
       attempt.backend = backend;
       attempt.succeeded = succeeded;
-      attempt.audit = audit;
+      attempt.audit = segment.compilationAudit;
       result.attempts.push_back(std::move(attempt));
       if (succeeded) {
         result.backend = backend;
@@ -214,6 +217,7 @@ class GraphBackendResolver {
       combined.requiresCompleteLowering |= policy.requiresCompleteLowering;
       combined.requiresPlatformReplayHandle |=
           policy.requiresPlatformReplayHandle;
+      combined.requiresCaptureSafeNativeRanges |= policy.requiresCaptureSafeNativeRanges;
       combined.separateMatrixMultiplySegments |=
           policy.separateMatrixMultiplySegments;
       if (policy.preferredMaxSegmentOps > 0 &&

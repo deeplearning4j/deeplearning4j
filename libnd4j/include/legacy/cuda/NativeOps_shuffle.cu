@@ -25,6 +25,7 @@
 #include <execution/LaunchContext.h>
 #include <helpers/ConstantTadHelper.h>
 #include <helpers/DebugHelper.h>
+#include <helpers/ShuffleSlotPlan.h>
 #include <legacy/NativeOps.h>
 #include <loops/special_kernels.h>
 #include <memory/cuda/CudaMemoryPool.h>
@@ -33,6 +34,14 @@
 #include <helpers/shape.h>
 #include <execution/cuda/LaunchDims.h>
 
+#include <string>
+#include <vector>
+
+// Same contract on every backend (helpers/ShuffleSlotPlan.h): for r = 0 .. slots - 1 in order, when
+// map[r] >= 0, slot r of x is swapped with slot map[r] of z (a slot is a TAD, or an element of a rank-1
+// array). Swaps that share a slot are order-dependent, so they are never run concurrently: the ordered
+// swaps are composed on the host over the shuffle map (index metadata only) into the final origin of
+// every slot, and the device then moves each displaced slot once, in parallel, through scratch.
 void shuffle(sd::Pointer *extras,
              OpaqueNDArrayArr x,
              OpaqueNDArrayArr z,
@@ -40,82 +49,107 @@ void shuffle(sd::Pointer *extras,
              OpaqueNDArray dimension,
              OpaqueNDArray shuffleMap) {
   try {
-    cudaStream_t *stream = reinterpret_cast<cudaStream_t *>(extras[1]);
+    if (N <= 0) return;
+    if (x == nullptr || z == nullptr || dimension == nullptr || shuffleMap == nullptr) {
+      THROW_EXCEPTION("shuffle requires non-null arrays");
+    }
 
-    auto xType = x[0]->dataType();
-    dim3 launchDims = getLaunchDims("shuffle");
+    std::string error;
+    std::vector<int> map;
+    if (!sd::shuffle_plan::readShuffleMap(shuffleMap, map, error)) THROW_EXCEPTION(error.c_str());
 
-    // Extract buffers from each NDArray in the array (host-side vectors)
-    std::vector<void*> xBuffers(N);
-    std::vector<sd::LongType*> xShapeInfos(N);
-    std::vector<sd::LongType*> tadShapeInfoBuffers(N);
-    std::vector<sd::LongType*> tadOffsetsBuffers(N);
-    std::vector<void*> zBuffers(N);
-    std::vector<sd::LongType*> zShapeInfos(N);
-
-    // Extract dimensions once
     sd::LongType* dimensions = reinterpret_cast<sd::LongType*>(dimension->buffer());
     sd::LongType dimLength = shape::length(dimension->shapeInfo());
 
-    // Keep all TadPacks alive until after the kernel launches.
-    // CUDA TadPack::~TadPack() calls delete _tadShape which frees the GPU shape
-    // info buffer (non-cached CudaShapeBufferCreator output). If tadPackX goes
-    // out of scope at the END of each loop body, the raw GPU pointer stored in
-    // tadShapeInfoBuffers[i] becomes dangling before the kernel reads it →
-    // CUDA error 700 (illegal memory access). Holding all shared_ptr refs here
-    // keeps the CUDA device memory alive through the kernel launch.
-    std::vector<std::shared_ptr<sd::TadPack>> tadPacks(N);
-
+    // Validate and plan every array before any device work, so a rejected map leaves all arrays untouched.
+    struct ArrayPlan {
+      sd::shuffle_plan::ShuffleSlotLayout layout;
+      std::vector<sd::LongType> moves;
+    };
+    std::vector<ArrayPlan> plans(static_cast<size_t>(N));
     for (int i = 0; i < N; ++i) {
-      xBuffers[i] = x[i]->specialBuffer();
-      xShapeInfos[i] = const_cast<sd::LongType*>(x[i]->specialShapeInfo());
-
-      zBuffers[i] = z[i]->specialBuffer();
-      zShapeInfos[i] = const_cast<sd::LongType*>(z[i]->specialShapeInfo());
-
-      // Calculate TADs for each x — keep the shared_ptr alive in tadPacks[i]
-      // so that _tadShape (and its GPU device buffer) is not freed until we
-      // are done with the kernel launch below.
-      tadPacks[i] = sd::ConstantTadHelper::getInstance().tadForDimensions(x[i]->shapeInfo(), dimensions, dimLength);
-      tadShapeInfoBuffers[i] = const_cast<sd::LongType*>(tadPacks[i]->specialShapeInfo());
-      tadOffsetsBuffers[i] = const_cast<sd::LongType*>(tadPacks[i]->specialOffsets());
+      auto* source = x[i];
+      auto* target = z[i];
+      auto& plan = plans[static_cast<size_t>(i)];
+      if (!sd::shuffle_plan::resolveShuffleSlotLayout(source, target, dimensions, dimLength, plan.layout, error)) {
+        THROW_EXCEPTION(error.c_str());
+      }
+      if (source->lengthOf() == 0) continue;
+      const bool inPlace = sd::shuffle_plan::shuffleIsInPlace(source->specialBuffer(), source->shapeInfo(),
+                                                             target->specialBuffer(), target->shapeInfo());
+      if (!sd::shuffle_plan::composeShuffleMoves(map, plan.layout.slots, inPlace, plan.moves, error)) {
+        THROW_EXCEPTION(error.c_str());
+      }
     }
 
-    // Ensure shuffleMap data is on device - use specialBuffer for CUDA kernel access
-    shuffleMap->syncToDevice();
+    cudaStream_t *stream = nullptr;
+    if (extras != nullptr && extras[1] != nullptr) {
+      stream = reinterpret_cast<cudaStream_t *>(extras[1]);
+    } else {
+      stream = sd::LaunchContext::defaultContext()->getCudaStream();
+    }
+    // The move table is composed on the host from a host-drawn shuffle map and uploaded from a
+    // local vector: a captured graph would bake this one permutation in and replay an upload from
+    // a host vector that no longer exists. Reject capture explicitly instead.
+    if (sd::DebugHelper::inGraphCapture(stream)) {
+      THROW_EXCEPTION("shuffle: cannot run during CUDA graph capture (host-composed move table)");
+    }
+    dim3 launchDims = getLaunchDims("shuffle");
 
-    // Allocate device memory for pointer arrays (kernel needs to read these from device memory)
     int deviceId = 0;
     cudaGetDevice(&deviceId);
     auto& pool = sd::memory::CudaMemoryPool::getInstance();
 
-    void** d_xBuffers = reinterpret_cast<void**>(pool.allocate(N * sizeof(void*), deviceId, *stream));
-    sd::LongType** d_xShapeInfos = reinterpret_cast<sd::LongType**>(pool.allocate(N * sizeof(sd::LongType*), deviceId, *stream));
-    void** d_zBuffers = reinterpret_cast<void**>(pool.allocate(N * sizeof(void*), deviceId, *stream));
-    sd::LongType** d_tadShapeInfoBuffers = reinterpret_cast<sd::LongType**>(pool.allocate(N * sizeof(sd::LongType*), deviceId, *stream));
-    sd::LongType** d_tadOffsetsBuffers = reinterpret_cast<sd::LongType**>(pool.allocate(N * sizeof(sd::LongType*), deviceId, *stream));
+    for (int i = 0; i < N; ++i) {
+      auto* source = x[i];
+      auto* target = z[i];
+      auto& plan = plans[static_cast<size_t>(i)];
+      const auto moveCount = static_cast<sd::LongType>(plan.moves.size() / 2);
+      if (moveCount == 0) continue;
 
-    // Copy pointer arrays from host to device
-    cudaMemcpyAsync(d_xBuffers, xBuffers.data(), N * sizeof(void*), cudaMemcpyHostToDevice, *stream);
-    cudaMemcpyAsync(d_xShapeInfos, xShapeInfos.data(), N * sizeof(sd::LongType*), cudaMemcpyHostToDevice, *stream);
-    cudaMemcpyAsync(d_zBuffers, zBuffers.data(), N * sizeof(void*), cudaMemcpyHostToDevice, *stream);
-    cudaMemcpyAsync(d_tadShapeInfoBuffers, tadShapeInfoBuffers.data(), N * sizeof(sd::LongType*), cudaMemcpyHostToDevice, *stream);
-    cudaMemcpyAsync(d_tadOffsetsBuffers, tadOffsetsBuffers.data(), N * sizeof(sd::LongType*), cudaMemcpyHostToDevice, *stream);
+      // TadPacks own the device TAD shape/offset buffers read by the kernels; plan.layout keeps them alive.
+      const sd::LongType* xSlotShapeInfo = source->specialShapeInfo();
+      const sd::LongType* zSlotShapeInfo = target->specialShapeInfo();
+      const sd::LongType* xTadOffsets = nullptr;
+      const sd::LongType* zTadOffsets = nullptr;
+      if (plan.layout.xPack != nullptr) {
+        xSlotShapeInfo = plan.layout.xPack->specialShapeInfo();
+        zSlotShapeInfo = plan.layout.zPack->specialShapeInfo();
+        xTadOffsets = plan.layout.xPack->specialOffsets();
+        zTadOffsets = plan.layout.zPack->specialOffsets();
+      }
+      const sd::LongType xSlots = plan.layout.slots;
+      const sd::LongType slotLength = plan.layout.slotLength;
 
-    BUILD_SINGLE_SELECTOR(xType, sd::shuffleKernelGeneric,
-                          (launchDims, stream, d_xBuffers, d_xShapeInfos, d_zBuffers, N,
-                              reinterpret_cast<int*>(shuffleMap->specialBuffer()), d_tadShapeInfoBuffers,
-                              d_tadOffsetsBuffers),
-                          SD_COMMON_TYPES);
+      source->prepareSpecialUse({source, target}, {source, target});
+
+      auto* deviceMoves = reinterpret_cast<sd::LongType*>(
+          pool.allocate(plan.moves.size() * sizeof(sd::LongType), deviceId, *stream));
+      void* scratch = pool.allocate(static_cast<size_t>(moveCount * slotLength) * source->sizeOfT(), deviceId, *stream);
+      // Pool memory: readiness-aware pool copy on the launch stream. Pageable source: the call
+      // returns once the host vector has been staged, so no host wait is needed for its lifetime.
+      cudaError_t uploadErr = sd::memory::CudaMemoryPool::memcpyAsync(
+          deviceMoves, plan.moves.data(), plan.moves.size() * sizeof(sd::LongType), cudaMemcpyHostToDevice, *stream);
+      if (uploadErr != cudaSuccess) {
+        cudaGetLastError();
+        pool.free(scratch, deviceId, *stream);
+        pool.free(deviceMoves, deviceId, *stream);
+        THROW_EXCEPTION((std::string("shuffle: move table upload failed: ") + cudaGetErrorString(uploadErr)).c_str());
+      }
+
+      BUILD_SINGLE_SELECTOR(source->dataType(), sd::shuffleKernelGeneric,
+                            (launchDims, stream, source->specialBuffer(), xSlotShapeInfo, xTadOffsets,
+                                target->specialBuffer(), zSlotShapeInfo, zTadOffsets, xSlots, deviceMoves,
+                                deviceMoves + moveCount, moveCount, slotLength, scratch),
+                            SD_COMMON_TYPES);
+
+      pool.free(scratch, deviceId, *stream);
+      pool.free(deviceMoves, deviceId, *stream);
+
+      source->registerSpecialUse({source, target}, {source, target});
+    }
 
     sd::DebugHelper::checkErrorCode(stream, "shuffle(...) failed");
-
-    // Free device memory for pointer arrays via pool (async)
-    pool.free(d_xBuffers, deviceId, *stream);
-    pool.free(d_xShapeInfos, deviceId, *stream);
-    pool.free(d_zBuffers, deviceId, *stream);
-    pool.free(d_tadShapeInfoBuffers, deviceId, *stream);
-    pool.free(d_tadOffsetsBuffers, deviceId, *stream);
   } catch (std::exception &e) {
     sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
     sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());

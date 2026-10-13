@@ -108,15 +108,14 @@ public class Nd4jOperationClassScannerTest {
                 "nd4j-api must activate its operation and JavaCPP reachability feature");
     }
 
+    /**
+     * Whether an optional backend artifact is on the test classpath. The CPU binding cannot be
+     * imported as a class literal because the backend dependency is chosen by the platform-tests
+     * profile (a CUDA or Vulkan run has no nd4j-native on the compile classpath), so presence is
+     * decided by the class-file resource the scanner itself reads, without loading the class.
+     */
     private static boolean isPresent(String className) {
-        try {
-            Class.forName(
-                    className,
-                    false,
-                    Thread.currentThread().getContextClassLoader());
-            return true;
-        } catch (ClassNotFoundException e) {
-            return false;
-        }
+        return Thread.currentThread().getContextClassLoader()
+                .getResource(className.replace('.', '/') + ".class") != null;
     }
 }

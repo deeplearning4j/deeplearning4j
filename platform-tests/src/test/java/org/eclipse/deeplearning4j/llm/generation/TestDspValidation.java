@@ -32,6 +32,7 @@ import org.eclipse.deeplearning4j.vlm.preprocessing.ImagePromptBuilder;
 import org.eclipse.deeplearning4j.vlm.preprocessing.ImageTiler;
 import org.eclipse.deeplearning4j.llm.config.PreprocessorConfig;
 import org.eclipse.deeplearning4j.vlm.preprocessing.VLMImagePreprocessor;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -41,10 +42,13 @@ import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.execution.DspHandle;
 import org.nd4j.autodiff.samediff.execution.DspPlanAssertions;
+import org.nd4j.autodiff.samediff.execution.DynamicShapePlan;
 import org.nd4j.autodiff.samediff.execution.DynamicShapePlanExecutor;
+import org.nd4j.autodiff.samediff.execution.DynamicShapeSlot;
 import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
 import org.nd4j.autodiff.samediff.execution.PlanIntrospection;
-import org.nd4j.autodiff.samediff.internal.InferenceSession;
+import org.nd4j.autodiff.samediff.execution.TritonCacheManager;
+import org.nd4j.autodiff.samediff.internal.SameDiffOp;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
 import org.nd4j.linalg.api.ndarray.INDArray;
@@ -57,11 +61,13 @@ import org.nd4j.nativeblas.NativeOps;
 import org.nd4j.nativeblas.NativeOpsHolder;
 import java.awt.*;
 import java.awt.image.BufferedImage;
+import java.io.IOException;
 import java.util.*;
 import java.util.List;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * DSP Validation Test Framework.
@@ -77,7 +83,7 @@ import static org.junit.jupiter.api.Assertions.*;
  *
  * System properties:
  *   -Dvlm.validation.tokens=N       Override max decode tokens (default: 5 for accuracy, 10 for decode)
- *   -Dvlm.validation.configs=LIST   Comma-separated configs for outputAccuracy (SLOT_BY_SLOT,TRITON_NO_GC,OPTIMAL)
+ *   -Dvlm.validation.configs=LIST   Comma-separated configs for outputAccuracy (SLOT_BY_SLOT,AUTO,TRITON_NO_GC,OPTIMAL)
  *   -Dvlm.validation.tolerance=NAME Tolerance preset: standard, strict, tf32 (default: standard)
  *   -Dvlm.validation.matchRate=N    Minimum token match rate percent (default: 90)
  *   -Dvlm.validation.verbose=true   Enable verbose per-step logging
@@ -99,6 +105,11 @@ public class TestDspValidation {
     private static boolean verbose = false;
     private static String tolerancePreset = "standard";
     private static String configFilter = null;        // null = all configs
+
+    // GenerationPipeline.create runs GraphOptimizer, which dup()s the decoder: each pipeline
+    // owns a full weight copy plus that copy's native DSP plans. resetModelState(decoder)
+    // never reaches the copy, so only GenerationPipeline.close() frees it.
+    private final List<GenerationPipeline> openPipelines = new ArrayList<>();
 
     @BeforeAll
     public static void setup() {
@@ -138,6 +149,26 @@ public class TestDspValidation {
 
     private static int getTokens(int defaultTokens) {
         return configuredTokens > 0 ? configuredTokens : defaultTokens;
+    }
+
+    /** Assumption message tail naming the active backend that has no Triton support. */
+    private static String noTritonOn() {
+        return "; active backend " + Nd4j.getBackend().getClass().getSimpleName()
+                + " reports TritonCacheManager.isTritonAvailable()=false";
+    }
+
+    /**
+     * Decode config for tests whose subject is the executed decoder's DSP plan rather than Triton:
+     * OPTIMAL (Triton + graph capture) when the backend has Triton, otherwise the backend's AUTO
+     * DSP mode. The asserted plan contracts hold for both.
+     */
+    private static BenchmarkConfig executedPlanConfig(int maxTokens) {
+        if (TritonCacheManager.isTritonAvailable()) {
+            return BenchmarkConfig.optimal().maxTokens(maxTokens);
+        }
+        return BenchmarkConfig.create("AUTO")
+                .executionMode(GraphExecutionMode.AUTO)
+                .maxTokens(maxTokens);
     }
 
     private static ValidationConfig getValidationConfig() {
@@ -290,7 +321,12 @@ public class TestDspValidation {
                 .executionMode(GraphExecutionMode.SLOT_BY_SLOT)
                 .maxTokens(tokens));
 
-        if (Nd4j.getNativeOps().isTritonAvailable()) {
+        // The backend's own compiled DSP mode: runs on every backend, Triton or not
+        allConfigs.add(BenchmarkConfig.create("AUTO")
+                .executionMode(GraphExecutionMode.AUTO)
+                .maxTokens(tokens));
+
+        if (TritonCacheManager.isTritonAvailable()) {
             allConfigs.add(BenchmarkConfig.create("TRITON_NO_GC")
                     .tritonIncludeTypes("CONST_GEN,GATHER,CONCAT,SPLIT,STACK,NORMALIZATION,ATTENTION")
                     .tritonSectionFusion(true).tritonCompileAll(true)
@@ -464,10 +500,9 @@ public class TestDspValidation {
     @Test
     @DisplayName("Single forward pass: SLOT_BY_SLOT vs Triton on decoder")
     public void testSingleForwardPassComparison() throws Exception {
-        if (!Nd4j.getNativeOps().isTritonAvailable()) {
-            log.info("Triton not available — skipping");
-            return;
-        }
+        assumeTrue(TritonCacheManager.isTritonAvailable(),
+                () -> "Prefill forward-pass parity SLOT_BY_SLOT vs GraphExecutionMode.TRITON needs Triton kernels"
+                        + noTritonOn());
         ensureModelsLoaded();
 
         Map<String, INDArray> placeholders = buildDecoderStep0Inputs();
@@ -525,10 +560,9 @@ public class TestDspValidation {
     @Test
     @DisplayName("Decode-shape forward pass: SLOT_BY_SLOT vs Triton (seqLen=1, populated KV)")
     public void testDecodeShapeForwardPassComparison() throws Exception {
-        if (!Nd4j.getNativeOps().isTritonAvailable()) {
-            log.info("Triton not available — skipping");
-            return;
-        }
+        assumeTrue(TritonCacheManager.isTritonAvailable(),
+                () -> "Decode-shape forward-pass parity SLOT_BY_SLOT vs GraphExecutionMode.TRITON needs Triton kernels"
+                        + noTritonOn());
         ensureModelsLoaded();
 
         // First run a prefill step with SLOT_BY_SLOT to populate KV caches
@@ -539,43 +573,57 @@ public class TestDspValidation {
         log.info("Prefill done: token={}", prefillResult.getTokenIds()[0]);
 
         // Build decode-shape inputs: seqLen=1 embedding, populated KV caches
-        ModelIOConfig ioConfig = ModelIOConfig.discover(decoder);
         int maxKvLen = 2048;
         int kvSeqLen = 18;  // 17 prefill + 1 decode
-        Map<String, INDArray> decodePlaceholders = new LinkedHashMap<>();
+        Map<String, INDArray> decodePlaceholders;
+        if (ModelIOConfig.isOnnxMhaInPlaceKvCache(decoder)) {
+            // In-place ONNX MHA KV: fixed-capacity BHSD buffers written at cache_position.
+            // Random data in [0:kvSeqLen] stands in for the prefilled positions.
+            Map<String, INDArray> kvBuffers = InPlaceKvTestInputs.allocateKvBuffers(decoder, maxKvLen);
+            for (INDArray kv : kvBuffers.values()) {
+                INDArray slice = kv.get(NDArrayIndex.all(), NDArrayIndex.all(),
+                        NDArrayIndex.interval(0, kvSeqLen), NDArrayIndex.all());
+                slice.assign(Nd4j.randn(slice.shape()).muli(0.1f));
+            }
+            DataType embedsType = decoder.getVariable("inputs_embeds").dataType();
+            decodePlaceholders = InPlaceKvTestInputs.buildInputs(decoder,
+                    Nd4j.randn(embedsType, 1, 1, hiddenSize).muli(0.02f), kvSeqLen, kvBuffers, hiddenSize);
+        } else {
+            decodePlaceholders = new LinkedHashMap<>();
 
-        // inputs_embeds: [1, 1, 576] — single token embedding
-        decodePlaceholders.put("inputs_embeds",
-                Nd4j.randn(DataType.FLOAT, 1, 1, hiddenSize).muli(0.02f));
+            // inputs_embeds: [1, 1, 576] — single token embedding
+            decodePlaceholders.put("inputs_embeds",
+                    Nd4j.randn(DataType.FLOAT, 1, 1, hiddenSize).muli(0.02f));
 
-        // attention_mask: [1, maxKvLen+1] — covers all static KV positions + current token.
-        // In static KV mode, mask is 0 for unused positions and 1 for valid ones.
-        INDArray mask = Nd4j.zeros(DataType.INT64, 1, maxKvLen + 1);
-        // Mark valid positions: 0..kvSeqLen-1 (past) and kvSeqLen (current)
-        for (int i = 0; i <= kvSeqLen; i++) {
-            mask.putScalar(0, i, 1);
-        }
-        decodePlaceholders.put("attention_mask", mask);
+            // attention_mask: [1, maxKvLen+1] — covers all static KV positions + current token.
+            // In static KV mode, mask is 0 for unused positions and 1 for valid ones.
+            INDArray mask = Nd4j.zeros(DataType.INT64, 1, maxKvLen + 1);
+            // Mark valid positions: 0..kvSeqLen-1 (past) and kvSeqLen (current)
+            for (int i = 0; i <= kvSeqLen; i++) {
+                mask.putScalar(0, i, 1);
+            }
+            decodePlaceholders.put("attention_mask", mask);
 
-        // position_ids: [1, 1] = kvSeqLen
-        decodePlaceholders.put("position_ids",
-                Nd4j.createFromArray(new long[][]{{kvSeqLen}}));
+            // position_ids: [1, 1] = kvSeqLen
+            decodePlaceholders.put("position_ids",
+                    Nd4j.createFromArray(new long[][]{{kvSeqLen}}));
 
-        // past_key_values: [1, numKvHeads, maxKvLen, headDim] with random data in [0:kvSeqLen]
-        for (String inputName : decoder.inputs()) {
-            if (inputName.startsWith("past_key_values.")) {
-                INDArray kv = ModelIOConfig.createEmptyKvCache(decoder, inputName, 1, hiddenSize);
-                // Resize to maxKvLen if the method returned a 0-length sequence dim
-                if (kv.size(2) == 0) {
-                    kv = Nd4j.zeros(kv.dataType(), kv.size(0), kv.size(1), maxKvLen, kv.size(3));
+            // past_key_values: [1, numKvHeads, maxKvLen, headDim] with random data in [0:kvSeqLen]
+            for (String inputName : decoder.inputs()) {
+                if (inputName.startsWith("past_key_values.")) {
+                    INDArray kv = ModelIOConfig.createEmptyKvCache(decoder, inputName, 1, hiddenSize);
+                    // Resize to maxKvLen if the method returned a 0-length sequence dim
+                    if (kv.size(2) == 0) {
+                        kv = Nd4j.zeros(kv.dataType(), kv.size(0), kv.size(1), maxKvLen, kv.size(3));
+                    }
+                    // Fill first kvSeqLen positions with random data
+                    if (kvSeqLen > 0 && kv.size(2) >= kvSeqLen) {
+                        INDArray slice = kv.get(NDArrayIndex.all(), NDArrayIndex.all(),
+                                NDArrayIndex.interval(0, kvSeqLen), NDArrayIndex.all());
+                        slice.assign(Nd4j.randn(slice.shape()).muli(0.1f));
+                    }
+                    decodePlaceholders.put(inputName, kv);
                 }
-                // Fill first kvSeqLen positions with random data
-                if (kvSeqLen > 0 && kv.size(2) >= kvSeqLen) {
-                    INDArray slice = kv.get(NDArrayIndex.all(), NDArrayIndex.all(),
-                            NDArrayIndex.interval(0, kvSeqLen), NDArrayIndex.all());
-                    slice.assign(Nd4j.randn(slice.shape()).muli(0.1f));
-                }
-                decodePlaceholders.put(inputName, kv);
             }
         }
 
@@ -609,11 +657,8 @@ public class TestDspValidation {
             if (arr != null && arr.closeable() && !arr.wasClosed()) arr.close();
         }
 
-        if (!slotVsTriton.isEmpty()) {
-            log.error("Decode-shape forward pass diverges between SLOT_BY_SLOT and Triton!");
-        } else {
-            log.info("Decode-shape forward pass: SLOT_BY_SLOT and Triton match perfectly");
-        }
+        assertTrue(slotVsTriton.isEmpty(),
+                "Decode-shape forward pass diverges between SLOT_BY_SLOT and Triton: " + slotVsTriton);
     }
 
     // ─── Test: Multi-step decode mode comparison ──────────────────────────
@@ -621,10 +666,9 @@ public class TestDspValidation {
     @Test
     @DisplayName("Multi-step decode: SLOT_BY_SLOT vs TRITON_NO_GC per-token comparison")
     public void testMultiStepDecodeComparison() throws Exception {
-        if (!Nd4j.getNativeOps().isTritonAvailable()) {
-            log.info("Triton not available — skipping");
-            return;
-        }
+        assumeTrue(TritonCacheManager.isTritonAvailable(),
+                () -> "Multi-step decode bisection of TRITON_SKIP_KERNELS / TRITON_VERIFY / TRITON_NO_GC"
+                        + " against SLOT_BY_SLOT needs Triton kernels" + noTritonOn());
         ensureModelsLoaded();
 
         int maxTokens = getTokens(5);
@@ -659,11 +703,6 @@ public class TestDspValidation {
         double skipMatchRate = skipMinLen > 0 ? (double) skipMatches / skipMinLen : 1.0;
         log.info("SKIP_KERNELS vs SLOT_BY_SLOT: {}/{} ({}%)",
                 skipMatches, skipMinLen, String.format("%.1f", skipMatchRate * 100));
-        if (skipMatchRate >= 0.99) {
-            log.info("CONFIRMED: Triton sub-kernels cause the divergence (skip matches baseline)");
-        } else {
-            log.error("UNEXPECTED: Even with kernels skipped, output diverges — DSP orchestration issue?");
-        }
 
         // Run TRITON_VERIFY: Triton backend runs BOTH Triton AND native for each sub-kernel,
         // comparing outputs. Logs HASH_MISMATCH for any kernel that produces different results.
@@ -704,6 +743,14 @@ public class TestDspValidation {
         double matchRate = minLen > 0 ? (double) matches / minLen : 1.0;
         log.info("Token match rate: {}/{} ({}%) first_divergent_step={}",
                 matches, minLen, String.format("%.1f", matchRate * 100), firstDivergentStep);
+        // The skip run only localizes a divergence that TRITON_NO_GC actually shows
+        if (matchRate >= 0.99) {
+            log.info("No divergence: TRITON_NO_GC matches SLOT_BY_SLOT");
+        } else if (skipMatchRate >= 0.99) {
+            log.info("Triton sub-kernels cause the divergence: TRITON_SKIP_KERNELS matches SLOT_BY_SLOT, TRITON_NO_GC does not");
+        } else {
+            log.error("Output diverges even with Triton sub-kernels skipped, so the divergence is in DSP orchestration");
+        }
 
         // Summary
         log.info("=== BISECTION SUMMARY ===");
@@ -714,20 +761,18 @@ public class TestDspValidation {
         log.info("SKIP match rate: {}%", String.format("%.1f", skipMatchRate * 100));
         log.info("NO_GC match rate: {}%", String.format("%.1f", matchRate * 100));
 
-        // Soft assertion — log but don't fail, since we're investigating
-        if (matchRate < 0.9) {
-            log.error("Token match rate {}% is below 90% threshold. First divergence at step {}.",
-                    String.format("%.1f", matchRate * 100), firstDivergentStep);
-        }
+        assertTrue(matchRate >= 0.9,
+                String.format("TRITON_NO_GC token match rate %.1f%% is below the 90%% threshold vs SLOT_BY_SLOT;"
+                                + " first divergence at step %d (TRITON_SKIP_KERNELS match rate %.1f%%)",
+                        matchRate * 100, firstDivergentStep, skipMatchRate * 100));
     }
 
     @Test
     @DisplayName("Per-slot fingerprint comparison: SLOT_BY_SLOT vs TRITON_NO_GC")
     public void testPerSlotFingerprint() throws Exception {
-        if (!Nd4j.getNativeOps().isTritonAvailable()) {
-            log.info("Triton not available — skipping");
-            return;
-        }
+        assumeTrue(TritonCacheManager.isTritonAvailable(),
+                () -> "Per-slot DSP_FINGERPRINT comparison SLOT_BY_SLOT vs TRITON_NO_GC needs Triton kernels"
+                        + noTritonOn());
         ensureModelsLoaded();
 
         int maxTokens = 5;
@@ -761,20 +806,41 @@ public class TestDspValidation {
         // Compare tokens
         int[] slotTokens = slotResult.getTokenIds();
         int[] tritonTokens = tritonResult.getTokenIds();
+        assertTrue(slotTokens.length > 0, "SLOT_BY_SLOT produced no tokens");
+        assertTrue(tritonTokens.length > 0, "TRITON_NO_GC produced no tokens");
         int minLen = Math.min(slotTokens.length, tritonTokens.length);
+        int firstDivergentStep = -1;
         for (int i = 0; i < minLen; i++) {
             log.info("Step {}: SLOT={} TRITON={} {}",
                     i, slotTokens[i], tritonTokens[i],
                     slotTokens[i] == tritonTokens[i] ? "MATCH" : "DIVERGE");
+            if (firstDivergentStep < 0 && slotTokens[i] != tritonTokens[i]) {
+                firstDivergentStep = i;
+            }
         }
-        log.info("Fingerprint lines are in test output — grep for DSP_FINGERPRINT");
+        // Greedy decode of the same prompt must give the same tokens; the per-slot
+        // DSP_FINGERPRINT lines logged above locate the first slot that differs.
+        assertEquals(-1, firstDivergentStep,
+                "TRITON_NO_GC diverged from SLOT_BY_SLOT at decode step " + firstDivergentStep
+                        + "; compare the DSP_FINGERPRINT lines of that step. SLOT="
+                        + Arrays.toString(slotTokens) + " TRITON=" + Arrays.toString(tritonTokens));
+        assertEquals(slotTokens.length, tritonTokens.length,
+                "TRITON_NO_GC and SLOT_BY_SLOT generated different token counts. SLOT="
+                        + Arrays.toString(slotTokens) + " TRITON=" + Arrays.toString(tritonTokens));
     }
 
     /**
      * Build decoder placeholders for step 0 (prefill) — reusable for any single-pass test.
-     * Discovers KV cache inputs dynamically from the model's input variables.
+     * Discovers KV cache inputs dynamically from the model's input variables; in-place ONNX MHA
+     * decoders get GenerationPipeline's fixed-capacity prefill inputs instead.
      */
     private Map<String, INDArray> buildDecoderStep0Inputs() {
+        if (ModelIOConfig.isOnnxMhaInPlaceKvCache(decoder)) {
+            // Prompt plus decode room, like GenerationPipeline's maxKvLen
+            long capacity = inputsEmbeds.size(1) + getTokens(5);
+            return InPlaceKvTestInputs.buildInputs(decoder, inputsEmbeds.dup(), 0,
+                    InPlaceKvTestInputs.allocateKvBuffers(decoder, capacity), hiddenSize);
+        }
         Map<String, INDArray> placeholders = new LinkedHashMap<>();
         placeholders.put("inputs_embeds", inputsEmbeds.dup());
 
@@ -800,26 +866,14 @@ public class TestDspValidation {
         return placeholders;
     }
 
-    // ─── Test: Per-op slot validation ──────────────────────────────────────
-
-    @Test
-    @DisplayName("Per-op slot validation: interceptor captures during decode")
-    public void testPerOpSlotValidation() throws Exception {
-        // TODO: Re-enable when slot interceptor infrastructure is re-implemented in C++.
-        // This test relied on CapturingSlotInterceptor and setSlotOutputInterceptor which
-        // have been removed (non-functional with native C++ execution).
-        log.info("Skipping: interceptor classes removed (CapturingSlotInterceptor, setSlotOutputInterceptor)");
-    }
-
     // ─── Test: Decode step validation ──────────────────────────────────────
 
     @Test
     @DisplayName("Decode step comparison: fresh Triton execution vs OPTIMAL (graph replay)")
     public void testDecodeStepValidation() throws Exception {
-        if (!Nd4j.getNativeOps().isTritonAvailable()) {
-            log.info("Triton not available, skipping decode step validation");
-            return;
-        }
+        assumeTrue(TritonCacheManager.isTritonAvailable(),
+                () -> "OPTIMAL vs FORCE_RECAPTURE vs no-capture decode compares Triton graph-capture"
+                        + " (tritonGraphCapture/tritonForceRecapture) paths, which need Triton kernels" + noTritonOn());
         ensureModelsLoaded();
         log.info("Running decode step validation...");
 
@@ -856,9 +910,8 @@ public class TestDspValidation {
                 .maxTokens(maxTokens);
         GenerationResult forceRecapResult = runDecode(forceRecapCfg, maxTokens);
 
-        // Also run no-capture as a diagnostic (not used for assertions).
-        // REF_TRITON_NO_CAPTURE has a known bug with value-dependent shape ops
-        // causing degenerate output. Log it for tracking but don't gate on it.
+        // No-capture run: same numerics (TF32, batched GEMM) as OPTIMAL without graph capture or
+        // the consolidated arg table, so it is held to the same token contract as FORCE_RECAPTURE.
         BenchmarkConfig noCaptureConfig = BenchmarkConfig.create("REF_TRITON_NO_CAPTURE")
                 .tritonIncludeTypes(optimalCfg.getTritonIncludeTypes())
                 .tritonSectionFusion(optimalCfg.isTritonSectionFusion())
@@ -873,18 +926,12 @@ public class TestDspValidation {
                 .tritonTf32(optimalCfg.isTritonTf32())
                 .dspBatchedGemm(optimalCfg.isDspBatchedGemm())
                 .maxTokens(maxTokens);
-        GenerationResult noCaptureResult = null;
-        try {
-            noCaptureResult = runDecode(noCaptureConfig, maxTokens);
-        } catch (Exception e) {
-            log.warn("KNOWN BUG: REF_TRITON_NO_CAPTURE crashed (value-dependent shape op bug): {}",
-                    e.getMessage() != null ? e.getMessage().substring(0, Math.min(200, e.getMessage().length())) : "null");
-        }
+        GenerationResult noCaptureResult = runDecode(noCaptureConfig, maxTokens);
 
         // Compare generated token IDs
         int[] refTokens = refResult.getTokenIds();
         int[] forceRecapTokens = forceRecapResult.getTokenIds();
-        int[] noCaptureTokens = noCaptureResult != null ? noCaptureResult.getTokenIds() : new int[0];
+        int[] noCaptureTokens = noCaptureResult.getTokenIds();
 
         // --- Force-recapture vs OPTIMAL ---
         int forceRecapMinLen = Math.min(refTokens.length, forceRecapTokens.length);
@@ -907,20 +954,16 @@ public class TestDspValidation {
                     forceRecapFirstDiv, refTokens[forceRecapFirstDiv], forceRecapTokens[forceRecapFirstDiv]);
         }
 
-        // --- No-capture diagnostic (informational only) ---
+        // --- No-capture vs OPTIMAL ---
         int noCaptureMinLen = Math.min(refTokens.length, noCaptureTokens.length);
         int noCaptureMatches = 0;
         for (int i = 0; i < noCaptureMinLen; i++) {
             if (refTokens[i] == noCaptureTokens[i]) noCaptureMatches++;
         }
         double noCaptureMatchRate = noCaptureMinLen > 0 ? (double) noCaptureMatches / noCaptureMinLen : 1.0;
-        log.info("=== NO-CAPTURE vs OPTIMAL (diagnostic): {}/{} ({}%) ===",
+        log.info("=== NO-CAPTURE vs OPTIMAL: {}/{} ({}%) ===",
                 noCaptureMatches, noCaptureMinLen, String.format("%.1f", noCaptureMatchRate * 100));
-        log.info("  No-capture text: {}", noCaptureResult != null ? noCaptureResult.getText() : "<CRASHED>");
-        if (noCaptureMatchRate < 0.5) {
-            log.warn("KNOWN BUG: REF_TRITON_NO_CAPTURE produces degenerate output — " +
-                    "no-capture Triton path has value-dependent shape op handling issues");
-        }
+        log.info("  No-capture text: {}", noCaptureResult.getText());
 
         if (verbose) {
             for (int i = 0; i < forceRecapMinLen; i++) {
@@ -939,6 +982,10 @@ public class TestDspValidation {
                 "Token match rate too low: FORCE_RECAPTURE vs OPTIMAL="
                         + String.format("%.1f%% (required %.1f%%)",
                         forceRecapMatchRate * 100, requiredRate * 100));
+        assertTrue(noCaptureMatchRate >= requiredRate,
+                "Token match rate too low: REF_TRITON_NO_CAPTURE vs OPTIMAL="
+                        + String.format("%.1f%% (required %.1f%%); no-capture text: %s",
+                        noCaptureMatchRate * 100, requiredRate * 100, noCaptureResult.getText()));
     }
 
     // ─── Test: executeSteadyState fast path isolation ─────────────────────
@@ -962,10 +1009,9 @@ public class TestDspValidation {
     @Test
     @DisplayName("Isolate executeSteadyState fast path vs execute() path divergence")
     public void testSteadyStateFastPathIsolation() throws Exception {
-        if (!Nd4j.getNativeOps().isTritonAvailable()) {
-            log.info("Triton not available, skipping fast path isolation test");
-            return;
-        }
+        assumeTrue(TritonCacheManager.isTritonAvailable(),
+                () -> "executeSteadyState fast-path isolation forces the execute() path through"
+                        + " tritonVerifyKernels on the Triton OPTIMAL config, which needs Triton kernels" + noTritonOn());
         ensureModelsLoaded();
         int maxTokens = getTokens(10);
         log.info("=== STEADY STATE FAST PATH ISOLATION (tokens={}) ===", maxTokens);
@@ -982,27 +1028,30 @@ public class TestDspValidation {
 
         // 2. OPTIMAL (executeSteadyState fast path active)
         BenchmarkConfig optimalCfg = BenchmarkConfig.optimal().maxTokens(maxTokens);
-        GenerationResult optimalResult = runDecode(optimalCfg, maxTokens);
-        int[] optimalTokens = optimalResult.getTokenIds();
-        log.info("[ISO_OPTIMAL] tokens={} text='{}'",
-                optimalTokens.length, optimalResult.getText());
+        GenerationResult optimalResult;
+        try (GenerationPipeline pipeline = GenerationPipeline.create(prepareDecodePipeline(optimalCfg, maxTokens))) {
+            optimalResult = pipeline.generate(inputsEmbeds.dup(), promptTokenIds);
+            log.info("[ISO_OPTIMAL] tokens={} text='{}'",
+                    optimalResult.getTokenIds().length, optimalResult.getText());
 
-        // Use DspHandle to inspect post-decode slot state
-        DspHandle h = decoder.dsp();
-        if (h.isCompiled()) {
-            int nanSlot = h.firstNaNSlot();
-            log.info("[ISO_OPTIMAL] DspHandle: totalSlots={} firstNaNSlot={}",
-                    h.totalSlots(), nanSlot);
-            if (nanSlot >= 0) {
-                Map<Integer, String> snapshot = h.snapshotAllSlots();
-                int count = 0;
-                for (Map.Entry<Integer, String> e : snapshot.entrySet()) {
-                    if (e.getValue().contains("NaN") && count++ < 5) {
-                        log.info("  NaN: {}", e.getValue());
+            // Use DspHandle to inspect post-decode slot state of the decoder copy the pipeline executed
+            DspHandle h = pipeline.getDecoder().dsp();
+            if (h.isCompiled()) {
+                int nanSlot = h.firstNaNSlot();
+                log.info("[ISO_OPTIMAL] DspHandle: totalSlots={} firstNaNSlot={}",
+                        h.totalSlots(), nanSlot);
+                if (nanSlot >= 0) {
+                    Map<Integer, String> snapshot = h.snapshotAllSlots();
+                    int count = 0;
+                    for (Map.Entry<Integer, String> e : snapshot.entrySet()) {
+                        if (e.getValue().contains("NaN") && count++ < 5) {
+                            log.info("  NaN: {}", e.getValue());
+                        }
                     }
                 }
             }
         }
+        int[] optimalTokens = optimalResult.getTokenIds();
 
         // 3. OPTIMAL + tritonVerifyKernels=true (forces execute() path, bypasses fast path)
         // The C++ precondition is: if (tritonVerifyKernels()) return execute(...)
@@ -1096,10 +1145,13 @@ public class TestDspValidation {
             }
         }
 
-        // Assert that at least one non-baseline config diverges (otherwise test is not exercising the bug)
-        // But don't fail on the divergence itself — this is a diagnostic test.
-        // The key output is the DIAGNOSIS log section above.
         log.info("=== END FAST PATH ISOLATION ===");
+
+        // The fast path must not diverge from baseline where the execute() path with the same
+        // config does not; that is the "fast path is the bug" verdict of the diagnosis above.
+        assertFalse(optVsBase >= 0 && noFastVsBase < 0,
+                "executeSteadyState fast path diverges from SLOT_BY_SLOT at step " + optVsBase
+                        + " while the execute() path (tritonVerifyKernels) with the same config matches it");
     }
 
     /**
@@ -1135,51 +1187,25 @@ public class TestDspValidation {
     @Test
     @DisplayName("Staging buffer introspection: verify D2D copies during graph replay")
     public void testStagingBufferReplayIntrospection() throws Exception {
-        if (!Nd4j.getNativeOps().isTritonAvailable()) {
-            log.info("Triton not available, skipping staging introspection test");
-            return;
-        }
+        assumeTrue(TritonCacheManager.isTritonAvailable(),
+                () -> "Staging-buffer D2D introspection runs the Triton OPTIMAL config's graph capture + replay,"
+                        + " which needs Triton kernels" + noTritonOn());
         ensureModelsLoaded();
         int maxTokens = getTokens(8);
         log.info("=== STAGING BUFFER REPLAY INTROSPECTION (tokens={}) ===", maxTokens);
 
         // Run OPTIMAL config to exercise CUDA graph capture + replay
-        BenchmarkConfig cfg = BenchmarkConfig.optimal().maxTokens(maxTokens);
-        BenchmarkConfigApplier.resetModelState(decoder);
-        BenchmarkConfigApplier.resetModelState(embedTokens);
-        BenchmarkConfigApplier.apply(cfg);
-
-        decoder.setDspAutoCompileEnabled(true);
-        decoder.setDspNativeAutoCompileEnabled(true);
-        List<String> outputs = new ArrayList<>(decoder.outputs());
-        BenchmarkConfigApplier.compileModel(decoder, "decoder", outputs, cfg);
-
-        embedTokens.setDspAutoCompileEnabled(true);
-        embedTokens.setDspNativeAutoCompileEnabled(true);
-        List<String> embedOutputs = new ArrayList<>(embedTokens.outputs());
-        BenchmarkConfigApplier.compileModel(embedTokens, "embed_tokens", embedOutputs, cfg);
-
-        ModelIOConfig ioConfig = ModelIOConfig.discover(decoder);
-        GenerationPipeline pipeline = GenerationPipeline.create(GenerationPipelineConfig.builder()
-                .decoder(decoder)
-                .embedTokens(embedTokens)
-                .tokenizer(tokenizer)
-                .ioConfig(ioConfig)
-                .samplingConfig(SamplingConfig.greedy())
-                .maxNewTokens(maxTokens)
-                .hiddenSize(hiddenSize)
-                .build());
+        GenerationPipeline pipeline = openPipeline(
+                prepareDecodePipeline(BenchmarkConfig.optimal().maxTokens(maxTokens), maxTokens));
 
         GenerationResult result = pipeline.generate(inputsEmbeds.dup(), promptTokenIds);
         int[] tokens = result.getTokenIds();
         log.info("[STAGING] generated {} tokens: '{}'", tokens.length, result.getText());
 
-        // Now inspect the plan state via DspHandle
-        DspHandle h = decoder.dsp();
-        if (!h.isCompiled()) {
-            log.warn("[STAGING] Plan not compiled — cannot introspect");
-            return;
-        }
+        // Now inspect the plan state via DspHandle. GenerationPipeline.create optimizes a dup()
+        // of the decoder, so the plan lives on that copy.
+        DspHandle h = pipeline.getDecoder().dsp();
+        assertTrue(h.isCompiled(), "plan should be compiled after decode");
 
         int execCount = h.executeCount();
         int numStaging = h.numStagingBuffers();
@@ -1207,19 +1233,33 @@ public class TestDspValidation {
         assertTrue(numCachedVar > 0,
                 "Expected cached variable ext indices, got 0");
 
-        // Verify effective addresses match staging addresses for variable inputs
+        // Verify the graph reads each staged input from its staging buffer. Managed passthrough
+        // inputs (in-place K/V, mutable non-feed inputs) are read from the caller's buffer, which
+        // generate() has closed by now, so they have no staging address to compare against.
         int addressMismatches = 0;
+        int stagedInputs = 0;
+        int passthroughInputs = 0;
         for (int extIdx : varIndices) {
+            if (h.isManagedPassthroughInput(extIdx)) {
+                passthroughInputs++;
+                continue;
+            }
+            stagedInputs++;
             long stagingAddr = h.stagingBufferAddress(extIdx);
             long effectiveAddr = h.effectiveExternalAddress(extIdx);
-            if (stagingAddr != 0 && effectiveAddr != 0 && stagingAddr != effectiveAddr) {
+            if (stagingAddr != 0 && stagingAddr != effectiveAddr) {
                 log.warn("[STAGING] ADDRESS MISMATCH ext[{}]: staging=0x{} effective=0x{} — " +
-                         "CUDA graph reads from effective but staging was D2D-copied to",
+                         "the D2D copy wrote staging but the graph reads the effective address",
                         extIdx, Long.toHexString(stagingAddr), Long.toHexString(effectiveAddr));
                 addressMismatches++;
             }
         }
-        log.info("[STAGING] Address mismatches: {}/{}", addressMismatches, varIndices.size());
+        log.info("[STAGING] Address mismatches: {}/{} staged ({} managed passthrough)",
+                addressMismatches, stagedInputs, passthroughInputs);
+        assertTrue(stagedInputs > 0,
+                "Expected staged variable ext inputs, got 0 of " + varIndices.size());
+        assertEquals(0, addressMismatches,
+                "staged inputs whose effective address is not their staging buffer");
 
         // Check for stuck tokens (repeating pattern starting at step 4)
         boolean hasStuckTokens = false;
@@ -1292,10 +1332,10 @@ public class TestDspValidation {
 
         log.info("=== END STAGING BUFFER REPLAY INTROSPECTION ===");
 
-        if (hasStuckTokens) {
-            log.error("[STAGING] REPLAY BUG CONFIRMED: tokens stuck at step 4. " +
-                      "Staging state and address info above can pinpoint the cause.");
-        }
+        assertFalse(hasStuckTokens,
+                "Replay bug: token " + (tokens.length > 3 ? tokens[3] : -1)
+                        + " repeats from step 4 onward; staging state and addresses are logged above. Tokens: "
+                        + Arrays.toString(tokens));
     }
 
     // ─── Test: TF32 impact isolation ──────────────────────────────────────
@@ -1303,10 +1343,9 @@ public class TestDspValidation {
     @Test
     @DisplayName("TF32 impact isolation: same config with/without TF32")
     public void testTf32ImpactIsolation() throws Exception {
-        if (!Nd4j.getNativeOps().isTritonAvailable()) {
-            log.info("Triton not available, skipping TF32 isolation test");
-            return;
-        }
+        assumeTrue(TritonCacheManager.isTritonAvailable(),
+                () -> "TF32 impact isolation compares two Triton-compiled configs (cublasTf32 off/on),"
+                        + " which need Triton kernels" + noTritonOn());
         ensureModelsLoaded();
         log.info("Running TF32 impact isolation...");
 
@@ -1340,368 +1379,299 @@ public class TestDspValidation {
         for (int i = 0; i < minLen; i++) {
             if (noTf32Tokens[i] == tf32Tokens[i]) matches++;
         }
-        double matchRate = minLen > 0 ? (double) matches / minLen : 1.0;
+        assertTrue(noTf32Tokens.length > 0, "NO_TF32 run produced no tokens");
+        assertTrue(tf32Tokens.length > 0, "WITH_TF32 run produced no tokens");
+        double matchRate = (double) matches / minLen;
 
         log.info("TF32 token match rate: {}/{} ({}%)", matches, minLen,
                 String.format("%.1f", matchRate * 100));
         log.info("NO_TF32 text: {}", noTf32Result.getText());
         log.info("TF32 text:    {}", tf32Result.getText());
+
+        // Same 90% threshold the Triton-vs-SLOT_BY_SLOT bisection uses: TF32 GEMMs must not
+        // change the greedy decode of this prompt.
+        assertTrue(matchRate >= 0.9,
+                String.format("cublasTf32=true changed greedy decode: token match rate %.1f%% (%d/%d) is below"
+                                + " the 90%% threshold. NO_TF32=%s WITH_TF32=%s",
+                        matchRate * 100, matches, minLen,
+                        Arrays.toString(noTf32Tokens), Arrays.toString(tf32Tokens)));
+        assertEquals(noTf32Tokens.length, tf32Tokens.length,
+                "cublasTf32 on/off generated different token counts. NO_TF32=" + Arrays.toString(noTf32Tokens)
+                        + " WITH_TF32=" + Arrays.toString(tf32Tokens));
     }
 
-    @Test
-    @DisplayName("Decoder plan introspection: slots 348-358 boundary")
-    public void testDecoderPlanBoundary348To358() throws Exception {
-        if (!Nd4j.getNativeOps().isTritonAvailable()) {
-            log.info("Triton not available, skipping boundary introspection");
-            return;
-        }
-        ensureModelsLoaded();
+    // The four region tests below used to hardcode slot windows (348-358, 400-430, 431-453,
+    // 455-523) from one historical plan layout. Slot indices move with every optimizer or
+    // compiler change, so each window is now derived from the executed plan by the layer-0
+    // ops that delimit it, and the wiring inside the window is checked, not just logged.
 
-        BenchmarkConfig config = BenchmarkConfig.optimal().maxTokens(getTokens(5));
-        BenchmarkConfigApplier.resetModelState(decoder);
-        BenchmarkConfigApplier.resetModelState(embedTokens);
-        BenchmarkConfigApplier.apply(config);
-
-        ModelIOConfig ioConfig = ModelIOConfig.discover(decoder);
-
-        decoder.setDspAutoCompileEnabled(true);
-        decoder.setDspNativeAutoCompileEnabled(true);
-        List<String> outputs = new ArrayList<>(decoder.outputs());
-        BenchmarkConfigApplier.compileModel(decoder, "decoder", outputs, config);
-
-        embedTokens.setDspAutoCompileEnabled(true);
-        embedTokens.setDspNativeAutoCompileEnabled(true);
-        List<String> embedOutputs = new ArrayList<>(embedTokens.outputs());
-        BenchmarkConfigApplier.compileModel(embedTokens, "embed_tokens", embedOutputs, config);
-
-        GenerationPipeline pipeline = GenerationPipeline.create(GenerationPipelineConfig.builder()
-                .decoder(decoder)
-                .embedTokens(embedTokens)
-                .tokenizer(tokenizer)
-                .ioConfig(ioConfig)
-                .samplingConfig(SamplingConfig.greedy())
-                .maxNewTokens(getTokens(5))
-                .hiddenSize(hiddenSize)
-                .build());
-
-        GenerationResult result = pipeline.generate(inputsEmbeds.dup(), promptTokenIds);
-        assertNotNull(result, "Decode result should exist");
-
-        InferenceSession session = decoder.getOrCreateSession();
-        DynamicShapePlanExecutor executor = session.getDynamicShapePlanExecutor();
-        assertNotNull(executor, "DSP executor must exist");
-        assertNotNull(executor.getCurrentPlan(), "Current plan must exist");
-
-        var plan = executor.getCurrentPlan();
-        assertTrue(plan.getSlots().length > 358, "Expected decoder plan to include slot 358");
-
-        log.info("=== DECODER PLAN BOUNDARY: slots 348-358 ===");
-        for (int slotIdx = 348; slotIdx <= 358; slotIdx++) {
-            log.info(PlanIntrospection.formatSlot(plan, slotIdx));
-        }
-
-        String[] auxVarNames = {
-                "/model/layers.0/attn/v_proj/repeat_kv/Unsqueeze_2/output_0",
-                "/model/layers.0/attn/v_proj/repeat_kv/Mul_1/output_0",
-                "/model/layers.0/attn/v_proj/repeat_kv/Unsqueeze_4/output_0"
-        };
-        log.info("=== DECODER PLAN AUXILIARY ARRAYS (348-358) ===");
-        for (String varName : auxVarNames) {
-            SDVariable var = decoder.getVariable(varName);
-            INDArray arr = decoder.getArrForVarName(varName);
-            String creator = (var != null && var.getCreator() != null) ? var.getCreator().getOwnName() : "null";
-            String type = (var != null) ? String.valueOf(var.getVariableType()) : "null";
-            log.info("  {} -> type={} creator={} shape={} dtype={} values={}",
-                    varName, type, creator,
-                    arr != null ? Arrays.toString(arr.shape()) : "null",
-                    arr != null ? arr.dataType() : "null",
-                    (arr != null && arr.length() <= 16) ? arr.toStringFull() : "<len=" + (arr != null ? arr.length() : -1) + ">");
-        }
-    }
+    private static final String LAYER0 = "/model/layers.0/";
+    private static final String LAYER0_INPUT_NORM = "/model/layers.0/input_layernorm/";
+    private static final String LAYER0_V_PROJ_MATMUL = "/model/layers.0/attn/v_proj/MatMul";
+    // The imported decoder runs plan-owned ONNX MultiHeadAttention, which expands the GQA KV
+    // heads inside the kernel; the old repeat_kv subgraph is no longer in the plan.
+    private static final String LAYER0_ATTENTION = "/model/layers.0/attn/MultiHeadAttention";
+    private static final String REPEAT_KV = "repeat_kv";
 
     @Test
-    @DisplayName("Decoder plan introspection: slots 400-430 boundary")
-    public void testDecoderPlanBoundary400To430() throws Exception {
-        if (!Nd4j.getNativeOps().isTritonAvailable()) {
-            log.info("Triton not available, skipping boundary introspection");
-            return;
-        }
+    @DisplayName("Decoder plan introspection: layer-0 attention region")
+    public void testDecoderPlanAttentionRegion() throws Exception {
         ensureModelsLoaded();
+        SameDiff executed = runExecutedDecoder();
+        DynamicShapePlan plan = executedDecoderPlan(executed);
 
-        BenchmarkConfig config = BenchmarkConfig.optimal().maxTokens(getTokens(5));
-        BenchmarkConfigApplier.resetModelState(decoder);
-        BenchmarkConfigApplier.resetModelState(embedTokens);
-        BenchmarkConfigApplier.apply(config);
-
-        ModelIOConfig ioConfig = ModelIOConfig.discover(decoder);
-
-        decoder.setDspAutoCompileEnabled(true);
-        decoder.setDspNativeAutoCompileEnabled(true);
-        List<String> outputs = new ArrayList<>(decoder.outputs());
-        BenchmarkConfigApplier.compileModel(decoder, "decoder", outputs, config);
-
-        embedTokens.setDspAutoCompileEnabled(true);
-        embedTokens.setDspNativeAutoCompileEnabled(true);
-        List<String> embedOutputs = new ArrayList<>(embedTokens.outputs());
-        BenchmarkConfigApplier.compileModel(embedTokens, "embed_tokens", embedOutputs, config);
-
-        GenerationPipeline pipeline = GenerationPipeline.create(GenerationPipelineConfig.builder()
-                .decoder(decoder)
-                .embedTokens(embedTokens)
-                .tokenizer(tokenizer)
-                .ioConfig(ioConfig)
-                .samplingConfig(SamplingConfig.greedy())
-                .maxNewTokens(getTokens(5))
-                .hiddenSize(hiddenSize)
-                .build());
-
-        GenerationResult result = pipeline.generate(inputsEmbeds.dup(), promptTokenIds);
-        assertNotNull(result, "Decode result should exist");
-
-        InferenceSession session = decoder.getOrCreateSession();
-        DynamicShapePlanExecutor executor = session.getDynamicShapePlanExecutor();
-        assertNotNull(executor, "DSP executor must exist");
-        assertNotNull(executor.getCurrentPlan(), "Current plan must exist");
-
-        var plan = executor.getCurrentPlan();
-        assertTrue(plan.getSlots().length > 430, "Expected decoder plan to include slot 430");
-
-        log.info("=== DECODER PLAN BOUNDARY: slots 400-430 ===");
-        for (int slotIdx = 400; slotIdx <= 430; slotIdx++) {
-            log.info(PlanIntrospection.formatSlot(plan, slotIdx));
-        }
-
-        int[] auxSlots = {399, 420, 421, 430, 431, 432};
-        log.info("=== DECODER PLAN AUXILIARY SLOTS (400-430) ===");
-        for (int slotIdx : auxSlots) {
-            log.info(PlanIntrospection.formatSlot(plan, slotIdx));
-        }
-
-        String[] auxVarNames = {
-                "/model/layers.0/input_layernorm/output_0",
-                "/model/layers.0/attn/v_proj/MatMul/output_0",
-                "model.layers.0.attn.v_proj.MatMul.weight",
-                "model.layers.0.input_layernorm.weight"
-        };
-        log.info("=== DECODER PLAN AUXILIARY ARRAYS (400-430) ===");
-        for (String varName : auxVarNames) {
-            INDArray arr = decoder.getArrForVarName(varName);
-            if (arr == null) {
-                log.info("  {} -> null", varName);
-                continue;
+        List<Integer> attention = requireSlotsProducing(plan, LAYER0_ATTENTION);
+        assertTrue(slotsProducing(plan, REPEAT_KV).isEmpty(),
+                "Executed decoder plan materializes a repeat_kv subgraph; attention must expand GQA KV heads"
+                        + " in-kernel: " + slotsProducing(plan, REPEAT_KV));
+        for (int s : attention) {
+            DynamicShapeSlot slot = plan.getSlots()[s];
+            assertNotNull(slot.getOp(), "Attention slot " + s + " [" + slot.getOpName() + "] has no op");
+            SameDiffOp op = executed.getOps().get(slot.getOp().getOwnName());
+            assertNotNull(op, "Attention slot " + s + " is not an op of the executed decoder");
+            for (String input : op.getInputsToOp()) {
+                assertFalse(input.contains(REPEAT_KV),
+                        "Layer-0 attention slot " + s + " reads repeated KV '" + input + "'");
             }
-            log.info("  {} -> shape={} dtype={} values={}",
-                    varName, Arrays.toString(arr.shape()), arr.dataType(),
-                    arr.length() <= 16 ? arr.toStringFull() : "<len=" + arr.length() + ">");
         }
+        int from = Math.max(0, attention.get(0) - 1);
+        int to = Math.min(plan.getSlots().length - 1, attention.get(attention.size() - 1) + 1);
+        inspectSlotWindow(executed, plan, "layer-0 attention", from, to);
     }
 
     @Test
-    @DisplayName("Decoder plan introspection: slots 431-453 boundary")
-    public void testDecoderPlanBoundary431To453() throws Exception {
-        if (!Nd4j.getNativeOps().isTritonAvailable()) {
-            log.info("Triton not available, skipping boundary introspection");
-            return;
-        }
+    @DisplayName("Decoder plan introspection: layer-0 input_layernorm through v_proj MatMul")
+    public void testDecoderPlanInputNormToVProjRegion() throws Exception {
         ensureModelsLoaded();
+        SameDiff executed = runExecutedDecoder();
+        DynamicShapePlan plan = executedDecoderPlan(executed);
 
-        BenchmarkConfig config = BenchmarkConfig.optimal().maxTokens(getTokens(5));
-        BenchmarkConfigApplier.resetModelState(decoder);
-        BenchmarkConfigApplier.resetModelState(embedTokens);
-        BenchmarkConfigApplier.apply(config);
-
-        ModelIOConfig ioConfig = ModelIOConfig.discover(decoder);
-
-        decoder.setDspAutoCompileEnabled(true);
-        decoder.setDspNativeAutoCompileEnabled(true);
-        List<String> outputs = new ArrayList<>(decoder.outputs());
-        BenchmarkConfigApplier.compileModel(decoder, "decoder", outputs, config);
-
-        embedTokens.setDspAutoCompileEnabled(true);
-        embedTokens.setDspNativeAutoCompileEnabled(true);
-        List<String> embedOutputs = new ArrayList<>(embedTokens.outputs());
-        BenchmarkConfigApplier.compileModel(embedTokens, "embed_tokens", embedOutputs, config);
-
-        GenerationPipeline pipeline = GenerationPipeline.create(GenerationPipelineConfig.builder()
-                .decoder(decoder)
-                .embedTokens(embedTokens)
-                .tokenizer(tokenizer)
-                .ioConfig(ioConfig)
-                .samplingConfig(SamplingConfig.greedy())
-                .maxNewTokens(getTokens(5))
-                .hiddenSize(hiddenSize)
-                .build());
-
-        GenerationResult result = pipeline.generate(inputsEmbeds.dup(), promptTokenIds);
-        assertNotNull(result, "Decode result should exist");
-
-        InferenceSession session = decoder.getOrCreateSession();
-        DynamicShapePlanExecutor executor = session.getDynamicShapePlanExecutor();
-        assertNotNull(executor, "DSP executor must exist");
-        assertNotNull(executor.getCurrentPlan(), "Current plan must exist");
-
-        var plan = executor.getCurrentPlan();
-        assertTrue(plan.getSlots().length > 453, "Expected decoder plan to include slot 453");
-
-        log.info("=== DECODER PLAN BOUNDARY: slots 431-453 ===");
-        for (int slotIdx = 431; slotIdx <= 453; slotIdx++) {
-            log.info(PlanIntrospection.formatSlot(plan, slotIdx));
-        }
-
-        int[] auxSlots = {263, 265, 276, 277, 278, 430};
-        log.info("=== DECODER PLAN AUXILIARY SLOTS ===");
-        for (int slotIdx : auxSlots) {
-            log.info(PlanIntrospection.formatSlot(plan, slotIdx));
-        }
-
-        String[] auxVarNames = {
-                "/model/layers.0/attn/v_proj/repeat_kv/Mul_1/output_0",
-                "/model/layers.0/attn/v_proj/repeat_kv/Unsqueeze_4/output_0",
-                "/model/layers.0/attn/v_proj/repeat_kv/Unsqueeze_2/output_0",
-                "sd_var_21",
-                "sd_var_22",
-                "sd_var_23",
-                "sd_var_24",
-                "sd_var_25",
-                "sd_var_26",
-                "sd_var_27",
-                "sd_var_28",
-                "sd_var_29"
-        };
-        log.info("=== DECODER PLAN AUXILIARY ARRAYS ===");
-        for (String varName : auxVarNames) {
-            INDArray arr = decoder.getArrForVarName(varName);
-            if (arr == null) {
-                log.info("  {} -> null", varName);
-                continue;
-            }
-            log.info("  {} -> shape={} dtype={} values={}",
-                    varName, Arrays.toString(arr.shape()), arr.dataType(),
-                    arr.length() <= 16 ? arr.toStringFull() : "<len=" + arr.length() + ">");
-        }
+        int from = requireSlotsProducing(plan, LAYER0_INPUT_NORM).get(0);
+        List<Integer> vProj = requireSlotsProducing(plan, LAYER0_V_PROJ_MATMUL);
+        int to = vProj.get(vProj.size() - 1);
+        inspectSlotWindow(executed, plan, "layer-0 input_layernorm -> v_proj MatMul", from, to);
     }
 
     @Test
-    @DisplayName("Decoder plan introspection: slots 455-523 boundary")
-    public void testDecoderPlanBoundary455To523() throws Exception {
-        if (!Nd4j.getNativeOps().isTritonAvailable()) {
-            log.info("Triton not available, skipping boundary introspection");
-            return;
-        }
+    @DisplayName("Decoder plan introspection: layer-0 v_proj MatMul through attention")
+    public void testDecoderPlanVProjToAttentionRegion() throws Exception {
         ensureModelsLoaded();
+        SameDiff executed = runExecutedDecoder();
+        DynamicShapePlan plan = executedDecoderPlan(executed);
 
-        BenchmarkConfig config = BenchmarkConfig.optimal().maxTokens(getTokens(5));
-        BenchmarkConfigApplier.resetModelState(decoder);
-        BenchmarkConfigApplier.resetModelState(embedTokens);
-        BenchmarkConfigApplier.apply(config);
-
-        ModelIOConfig ioConfig = ModelIOConfig.discover(decoder);
-
-        decoder.setDspAutoCompileEnabled(true);
-        decoder.setDspNativeAutoCompileEnabled(true);
-        List<String> outputs = new ArrayList<>(decoder.outputs());
-        BenchmarkConfigApplier.compileModel(decoder, "decoder", outputs, config);
-
-        embedTokens.setDspAutoCompileEnabled(true);
-        embedTokens.setDspNativeAutoCompileEnabled(true);
-        List<String> embedOutputs = new ArrayList<>(embedTokens.outputs());
-        BenchmarkConfigApplier.compileModel(embedTokens, "embed_tokens", embedOutputs, config);
-
-        GenerationPipeline pipeline = GenerationPipeline.create(GenerationPipelineConfig.builder()
-                .decoder(decoder)
-                .embedTokens(embedTokens)
-                .tokenizer(tokenizer)
-                .ioConfig(ioConfig)
-                .samplingConfig(SamplingConfig.greedy())
-                .maxNewTokens(getTokens(5))
-                .hiddenSize(hiddenSize)
-                .build());
-
-        GenerationResult result = pipeline.generate(inputsEmbeds.dup(), promptTokenIds);
-        assertNotNull(result, "Decode result should exist");
-
-        InferenceSession session = decoder.getOrCreateSession();
-        DynamicShapePlanExecutor executor = session.getDynamicShapePlanExecutor();
-        assertNotNull(executor, "DSP executor must exist");
-        assertNotNull(executor.getCurrentPlan(), "Current plan must exist");
-
-        var plan = executor.getCurrentPlan();
-        assertTrue(plan.getSlots().length > 523, "Expected decoder plan to include slot 523");
-
-        log.info("=== DECODER PLAN BOUNDARY: slots 455-523 ===");
-        for (int slotIdx = 455; slotIdx <= 523; slotIdx++) {
-            log.info(PlanIntrospection.formatSlot(plan, slotIdx));
-        }
-
-        int[] auxSlots = {455, 467, 489, 503, 523, 524};
-        log.info("=== DECODER PLAN AUXILIARY SLOTS (455-523) ===");
-        for (int slotIdx : auxSlots) {
-            log.info(PlanIntrospection.formatSlot(plan, slotIdx));
-        }
+        List<Integer> vProj = requireSlotsProducing(plan, LAYER0_V_PROJ_MATMUL);
+        List<Integer> attention = requireSlotsProducing(plan, LAYER0_ATTENTION);
+        inspectSlotWindow(executed, plan, "layer-0 v_proj MatMul -> attention",
+                vProj.get(vProj.size() - 1), attention.get(attention.size() - 1));
     }
 
     @Test
-    @DisplayName("Decoder plan introspection: slots 793-846 boundary")
-    public void testDecoderPlanBoundary793To846() throws Exception {
-        if (!Nd4j.getNativeOps().isTritonAvailable()) {
-            log.info("Triton not available, skipping boundary introspection");
-            return;
-        }
+    @DisplayName("Decoder plan introspection: layer-0 tail after attention")
+    public void testDecoderPlanLayer0TailRegion() throws Exception {
+        ensureModelsLoaded();
+        SameDiff executed = runExecutedDecoder();
+        DynamicShapePlan plan = executedDecoderPlan(executed);
+
+        List<Integer> attention = requireSlotsProducing(plan, LAYER0_ATTENTION);
+        List<Integer> layer0 = requireSlotsProducing(plan, LAYER0);
+        inspectSlotWindow(executed, plan, "layer-0 after attention",
+                attention.get(attention.size() - 1) + 1, layer0.get(layer0.size() - 1));
+    }
+
+    @Test
+    @DisplayName("Decoder plan introspection: final 54 slots")
+    public void testDecoderPlanTailBoundary() throws Exception {
         ensureModelsLoaded();
 
-        BenchmarkConfig config = BenchmarkConfig.optimal().maxTokens(getTokens(5));
-        BenchmarkConfigApplier.resetModelState(decoder);
-        BenchmarkConfigApplier.resetModelState(embedTokens);
-        BenchmarkConfigApplier.apply(config);
-
-        ModelIOConfig ioConfig = ModelIOConfig.discover(decoder);
-
-        decoder.setDspAutoCompileEnabled(true);
-        decoder.setDspNativeAutoCompileEnabled(true);
-        List<String> outputs = new ArrayList<>(decoder.outputs());
-        BenchmarkConfigApplier.compileModel(decoder, "decoder", outputs, config);
-
-        embedTokens.setDspAutoCompileEnabled(true);
-        embedTokens.setDspNativeAutoCompileEnabled(true);
-        List<String> embedOutputs = new ArrayList<>(embedTokens.outputs());
-        BenchmarkConfigApplier.compileModel(embedTokens, "embed_tokens", embedOutputs, config);
-
-        GenerationPipeline pipeline = GenerationPipeline.create(GenerationPipelineConfig.builder()
-                .decoder(decoder)
-                .embedTokens(embedTokens)
-                .tokenizer(tokenizer)
-                .ioConfig(ioConfig)
-                .samplingConfig(SamplingConfig.greedy())
-                .maxNewTokens(getTokens(5))
-                .hiddenSize(hiddenSize)
-                .build());
-
+        GenerationPipeline pipeline = openPipeline(
+                prepareDecodePipeline(executedPlanConfig(getTokens(5)), getTokens(5)));
         GenerationResult result = pipeline.generate(inputsEmbeds.dup(), promptTokenIds);
         assertNotNull(result, "Decode result should exist");
 
-        InferenceSession session = decoder.getOrCreateSession();
-        DynamicShapePlanExecutor executor = session.getDynamicShapePlanExecutor();
-        assertNotNull(executor, "DSP executor must exist");
-        assertNotNull(executor.getCurrentPlan(), "Current plan must exist");
+        // GenerationPipeline.create optimizes a dup() of the decoder, so the plan lives on that copy
+        SameDiff executed = pipeline.getDecoder();
+        DynamicShapePlan plan = executedDecoderPlan(executed);
+        // The window was hardcoded as slots 793-846 from the 020707c37f (2026-04-09) plan layout.
+        // Slot indices move with every optimizer or compiler change (the executed plan had 813
+        // slots on 2026-10-04), so the window is anchored to the end of the plan.
+        int numSlots = plan.getSlots().length;
+        int window = 54;
+        assertTrue(numSlots > window,
+                "Expected decoder plan to have more than " + window + " slots, got " + numSlots);
 
-        var plan = executor.getCurrentPlan();
-        assertTrue(plan.getSlots().length > 846, "Expected decoder plan to include slot 846");
-
-        log.info("=== DECODER PLAN BOUNDARY: slots 793-846 ===");
-        for (int slotIdx = 793; slotIdx <= 846; slotIdx++) {
-            log.info(PlanIntrospection.formatSlot(plan, slotIdx));
-        }
-
-        int[] auxSlots = {792, 793, 819, 820, 821, 822, 823, 846, 847};
-        log.info("=== DECODER PLAN AUXILIARY SLOTS (793-846) ===");
-        for (int slotIdx : auxSlots) {
+        log.info("=== DECODER PLAN TAIL: slots {}-{} of {} (preceded by slot {}) ===",
+                numSlots - window, numSlots - 1, numSlots, numSlots - window - 1);
+        for (int slotIdx = numSlots - window - 1; slotIdx < numSlots; slotIdx++) {
             log.info(PlanIntrospection.formatSlot(plan, slotIdx));
         }
     }
 
     // ─── Helpers ──────────────────────────────────────────────────────────
 
-    private GenerationResult runDecode(BenchmarkConfig config, int maxTokens) throws Exception {
+    /** Runs a short decode and returns the decoder copy the pipeline executed. */
+    private SameDiff runExecutedDecoder() throws Exception {
+        GenerationPipeline pipeline = openPipeline(
+                prepareDecodePipeline(executedPlanConfig(getTokens(5)), getTokens(5)));
+        GenerationResult result = pipeline.generate(inputsEmbeds.dup(), promptTokenIds);
+        assertNotNull(result, "Decode result should exist");
+        assertTrue(result.getTokenIds().length > 0, "Decode produced no tokens");
+        // GenerationPipeline.create optimizes a dup() of the decoder, so the plan lives on that copy
+        return pipeline.getDecoder();
+    }
+
+    /** Plan-order indices of the slots whose op name or an output variable name contains {@code fragment}. */
+    private static List<Integer> slotsProducing(DynamicShapePlan plan, String fragment) {
+        List<Integer> matches = new ArrayList<>();
+        DynamicShapeSlot[] slots = plan.getSlots();
+        for (int i = 0; i < slots.length; i++) {
+            DynamicShapeSlot slot = slots[i];
+            boolean match = slot.getOp() != null && slot.getOp().getOwnName() != null
+                    && slot.getOp().getOwnName().contains(fragment);
+            String[] outputs = slot.getOutputVarNames();
+            if (!match && outputs != null) {
+                for (String output : outputs) {
+                    if (output != null && output.contains(fragment)) {
+                        match = true;
+                        break;
+                    }
+                }
+            }
+            if (match) {
+                matches.add(i);
+            }
+        }
+        return matches;
+    }
+
+    private static List<Integer> requireSlotsProducing(DynamicShapePlan plan, String fragment) {
+        List<Integer> matches = slotsProducing(plan, fragment);
+        if (matches.isEmpty()) {
+            List<String> layer0 = new ArrayList<>();
+            for (int idx : slotsProducing(plan, LAYER0)) {
+                if (layer0.size() >= 24) break;
+                DynamicShapeSlot slot = plan.getSlots()[idx];
+                layer0.add(idx + ":" + (slot.getOp() != null ? slot.getOp().getOwnName() : slot.getOpName()));
+            }
+            fail("Executed decoder plan (" + plan.getSlots().length + " slots) has no slot producing '"
+                    + fragment + "'; first layer-0 slots: " + layer0);
+        }
+        return matches;
+    }
+
+    /**
+     * Logs slots {@code [from, to]} of the executed plan and checks the wiring inside the window:
+     * every op-output input is produced by an earlier slot of the plan, and every constant or
+     * variable input resolves to an array on the executed decoder.
+     */
+    private static void inspectSlotWindow(SameDiff executed, DynamicShapePlan plan, String label,
+                                          int from, int to) {
+        DynamicShapeSlot[] slots = plan.getSlots();
+        assertTrue(from >= 0 && from <= to && to < slots.length,
+                label + ": derived window [" + from + ", " + to + "] is empty or outside the plan of "
+                        + slots.length + " slots");
+
+        Map<Integer, Integer> producerOfOutputSlot = new HashMap<>();
+        for (int s = 0; s < slots.length; s++) {
+            for (int outputSlot : slots[s].getOutputSlotIndices()) {
+                producerOfOutputSlot.putIfAbsent(outputSlot, s);
+            }
+        }
+
+        log.info("=== DECODER PLAN {}: slots {}-{} of {} ===", label, from, to, slots.length);
+        Set<String> externalArrays = new LinkedHashSet<>();
+        for (int s = from; s <= to; s++) {
+            log.info(PlanIntrospection.formatSlot(plan, s));
+            DynamicShapeSlot slot = slots[s];
+            boolean inLoop = slot.getLoopRegionIndex() >= 0
+                    || slot.getControlFlowType() != DynamicShapeSlot.CF_NONE;
+            for (PlanIntrospection.DecodedInput in : PlanIntrospection.getDecodedInputs(plan, s)) {
+                if (in.getSourceType() == DynamicShapeSlot.SOURCE_OP_OUTPUT) {
+                    Integer producer = producerOfOutputSlot.get(in.getFromSlot());
+                    assertNotNull(producer, label + ": slot " + s + " [" + slot.getOpName()
+                            + "] reads output slot " + in.getFromSlot() + " that no plan slot produces");
+                    if (!inLoop) {
+                        assertTrue(producer < s, label + ": slot " + s + " [" + slot.getOpName()
+                                + "] reads output slot " + in.getFromSlot() + " produced later, by slot " + producer);
+                    }
+                } else if (in.getSourceType() == DynamicShapeSlot.SOURCE_CONSTANT
+                        || in.getSourceType() == DynamicShapeSlot.SOURCE_VARIABLE) {
+                    String key = in.getExternalKey() != null ? in.getExternalKey() : in.getSourceName();
+                    externalArrays.add(key);
+                    assertNotNull(executed.getArrForVarName(key), label + ": slot " + s + " ["
+                            + slot.getOpName() + "] reads " + in.getSourceTypeName() + " '" + key
+                            + "' that has no array on the executed decoder");
+                }
+            }
+        }
+
+        log.info("=== DECODER PLAN {}: constant/variable inputs ===", label);
+        for (String key : externalArrays) {
+            INDArray arr = executed.getArrForVarName(key);
+            log.info("  {} -> shape={} dtype={} values={}",
+                    key, Arrays.toString(arr.shape()), arr.dataType(),
+                    arr.length() <= 16 ? arr.toStringFull() : "<len=" + arr.length() + ">");
+        }
+    }
+
+    /** Creates a pipeline that stays open for inspection until {@link #closePipelines()}. */
+    private GenerationPipeline openPipeline(GenerationPipelineConfig config) throws IOException {
+        GenerationPipeline pipeline = GenerationPipeline.create(config);
+        openPipelines.add(pipeline);
+        return pipeline;
+    }
+
+    @AfterEach
+    public void closePipelines() {
+        RuntimeException failure = null;
+        for (int i = openPipelines.size() - 1; i >= 0; i--) {
+            try {
+                openPipelines.get(i).close();
+            } catch (RuntimeException e) {
+                if (failure == null) failure = e;
+                else failure.addSuppressed(e);
+            }
+        }
+        openPipelines.clear();
+        if (failure != null) throw failure;
+    }
+
+    /**
+     * Returns the current plan of {@code executed}, the decoder copy a pipeline ran
+     * ({@link GenerationPipeline#getDecoder()}), after checking every slot is an op of that copy.
+     */
+    private static DynamicShapePlan executedDecoderPlan(SameDiff executed) {
+        DynamicShapePlanExecutor executor = executed.getOrCreateSession().getDynamicShapePlanExecutor();
+        assertNotNull(executor, "DSP executor must exist on the executed decoder");
+        DynamicShapePlan plan = executor.getCurrentPlan();
+        assertNotNull(plan, "Current plan must exist on the executed decoder");
+        assertTrue(plan.getSlots().length > 0, "Executed decoder plan has no slots");
+        List<String> foreign = new ArrayList<>();
+        for (DynamicShapeSlot slot : plan.getSlots()) {
+            String name = slot.getOp() != null ? slot.getOp().getOwnName() : null;
+            SameDiffOp op = name != null ? executed.getOps().get(name) : null;
+            if (op == null || op.getOp() != slot.getOp()) {
+                foreign.add(name + " [" + slot.getOpName() + "]");
+            }
+        }
+        assertTrue(foreign.isEmpty(), foreign.size() + " plan slots are not ops of the executed decoder, first: "
+                + foreign.subList(0, Math.min(5, foreign.size())));
+        return plan;
+    }
+
+    /** Closes the arrays of {@code inputs} that are not in the identity set {@code owned}. */
+    private static void closeStepInputs(Map<String, INDArray> inputs, Set<INDArray> owned) {
+        for (INDArray arr : inputs.values()) {
+            if (arr != null && !owned.contains(arr) && arr.closeable() && !arr.wasClosed()) arr.close();
+        }
+    }
+
+    /**
+     * Resets both models, applies {@code config}, compiles the original models and returns the
+     * pipeline config. {@link GenerationPipeline#create} optimizes and executes a dup() of the
+     * decoder, so post-decode plan state lives on {@link GenerationPipeline#getDecoder()}, and
+     * only while that pipeline is open (see {@link #openPipeline}).
+     */
+    private GenerationPipelineConfig prepareDecodePipeline(BenchmarkConfig config, int maxTokens) throws Exception {
         BenchmarkConfigApplier.resetModelState(decoder);
         BenchmarkConfigApplier.resetModelState(embedTokens);
         BenchmarkConfigApplier.apply(config);
@@ -1725,7 +1695,7 @@ public class TestDspValidation {
             decoder.compileNativeDynamicShapePlan(outputs, config.getExecutionMode(), true);
         }
 
-        GenerationPipeline pipeline = GenerationPipeline.create(GenerationPipelineConfig.builder()
+        return GenerationPipelineConfig.builder()
                 .decoder(decoder)
                 .embedTokens(embedTokens)
                 .tokenizer(tokenizer)
@@ -1733,9 +1703,13 @@ public class TestDspValidation {
                 .samplingConfig(SamplingConfig.greedy())
                 .maxNewTokens(maxTokens)
                 .hiddenSize(hiddenSize)
-                .build());
+                .build();
+    }
 
-        return pipeline.generate(inputsEmbeds.dup(), promptTokenIds);
+    private GenerationResult runDecode(BenchmarkConfig config, int maxTokens) throws Exception {
+        try (GenerationPipeline pipeline = GenerationPipeline.create(prepareDecodePipeline(config, maxTokens))) {
+            return pipeline.generate(inputsEmbeds.dup(), promptTokenIds);
+        }
     }
 
     // ─── Memory diagnostics ──────────────────────────────────────────────
@@ -1751,9 +1725,8 @@ public class TestDspValidation {
     @DisplayName("Trim impact on per-step GPU memory in real decode loop")
     public void testTrimImpactOnDecodeMemory() throws Exception {
         ensureModelsLoaded();
-        var nativeOps = org.nd4j.nativeblas.NativeOpsHolder.getInstance().getDeviceNativeOps();
-        int device = org.nd4j.linalg.factory.Nd4j.getAffinityManager()
-                .getDeviceForCurrentThread().intValue();
+        var nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
+        int device = Nd4j.getAffinityManager().getDeviceForCurrentThread().intValue();
         int steps = 20;
 
         log.info("=== TRIM IMPACT TEST: {} steps on device {} ===", steps, device);
@@ -1780,7 +1753,7 @@ public class TestDspValidation {
                 (totalMem - baselineFree) / (1024*1024));
 
         ModelIOConfig ioConfig = ModelIOConfig.discover(decoder);
-        GenerationPipeline pipeline = GenerationPipeline.create(GenerationPipelineConfig.builder()
+        GenerationPipeline pipeline = openPipeline(GenerationPipelineConfig.builder()
                 .decoder(decoder).embedTokens(embedTokens).tokenizer(tokenizer)
                 .ioConfig(ioConfig).samplingConfig(SamplingConfig.greedy())
                 .maxNewTokens(steps).hiddenSize(hiddenSize)
@@ -1952,7 +1925,7 @@ public class TestDspValidation {
      *   recoveredTrim  = afterTrimFree - afterCloseFree  (positive = freed)
      */
     private long[][] runPerPhaseDecodeSteps(
-            org.nd4j.nativeblas.NativeOps nativeOps,
+            NativeOps nativeOps,
             int device,
             SameDiff decoder,
             List<String> decoderInputNames,
@@ -1971,8 +1944,8 @@ public class TestDspValidation {
         int steps = 5;
         long[][] phases = new long[steps][3];
 
-        // Apply optimal config for consistent execution
-        BenchmarkConfig config = BenchmarkConfig.optimal().maxTokens(steps);
+        // OPTIMAL on Triton backends, the backend's AUTO DSP mode elsewhere
+        BenchmarkConfig config = executedPlanConfig(steps);
         BenchmarkConfigApplier.resetModelState(decoder);
         BenchmarkConfigApplier.apply(config);
         decoder.setDspAutoCompileEnabled(true);
@@ -1980,11 +1953,25 @@ public class TestDspValidation {
         List<String> outputs = new ArrayList<>(decoder.outputs());
         BenchmarkConfigApplier.compileModel(decoder, "decoder", outputs, config);
 
-        // Build initial KV cache: empty [1, numHeads, 0, headDim]
+        // In-place ONNX MHA decoders write K/V into fixed-capacity past_key_values.* buffers at
+        // cache_position and take causal_mask/cache_position; the steps continue a seqLen-token
+        // prompt, so the buffers hold positions [0, seqLen + steps).
+        final boolean inPlaceKv = ModelIOConfig.isOnnxMhaInPlaceKvCache(decoder);
+        Map<String, INDArray> kvBuffers = inPlaceKv
+                ? InPlaceKvTestInputs.allocateKvBuffers(decoder, seqLen + steps)
+                : Collections.emptyMap();
+        Set<INDArray> ownedKv = Collections.newSetFromMap(new IdentityHashMap<>());
+        ownedKv.addAll(kvBuffers.values());
+        DataType embedsType = decoder.hasVariable("inputs_embeds")
+                ? decoder.getVariable("inputs_embeds").dataType() : DataType.HALF;
+
+        // Concat-KV decoders return present.* and take growing caches, starting empty [1, numHeads, 0, headDim]
         Map<String, INDArray> kvCaches = new LinkedHashMap<>();
-        for (int i = 0; i < numLayers; i++) {
-            kvCaches.put("past_key_values." + i + ".key", Nd4j.zeros(kvType, 1, numHeads, 0, headDim));
-            kvCaches.put("past_key_values." + i + ".value", Nd4j.zeros(kvType, 1, numHeads, 0, headDim));
+        if (!inPlaceKv) {
+            for (int i = 0; i < numLayers; i++) {
+                kvCaches.put("past_key_values." + i + ".key", Nd4j.zeros(kvType, 1, numHeads, 0, headDim));
+                kvCaches.put("past_key_values." + i + ".value", Nd4j.zeros(kvType, 1, numHeads, 0, headDim));
+            }
         }
 
         // Establish a clean baseline
@@ -1995,69 +1982,59 @@ public class TestDspValidation {
         String modeName = useDirect ? "outputDirect" : "output";
 
         log.info("");
-        log.info("--- {} decode steps (mode={}) ---", steps, modeName);
+        log.info("--- {} decode steps (mode={}, inPlaceKv={}) ---", steps, modeName, inPlaceKv);
 
         for (int step = 0; step < steps; step++) {
             // ── Phase 1: Record GPU free memory BEFORE the step ──
             long beforeFree = nativeOps.getDeviceFreeMemoryDefault();
 
             // Build decoder inputs for this step
-            Map<String, INDArray> inputMap = new LinkedHashMap<>();
+            Map<String, INDArray> inputMap;
+            if (inPlaceKv) {
+                INDArray embeds = Nd4j.zeros(embedsType, 1, 1, hiddenSize);
+                inputMap = InPlaceKvTestInputs.buildInputs(decoder, embeds, currentSeqLen, kvBuffers, hiddenSize);
+            } else {
+                inputMap = new LinkedHashMap<>();
 
-            // input_ids: [1, 1] INT64
-            long nextTokenId = 100L + step;
-            INDArray inputIds = Nd4j.createFromArray(new long[][]{{nextTokenId}});
-            if (decoderInputNames.contains("input_ids")) {
-                inputMap.put("input_ids", inputIds);
-            }
-
-            // attention_mask: [1, currentSeqLen] INT64, all 1s
-            long[] maskData = new long[currentSeqLen];
-            Arrays.fill(maskData, 1L);
-            INDArray attentionMask = Nd4j.createFromArray(maskData).reshape(1, currentSeqLen);
-            for (String inputName : decoderInputNames) {
-                if (inputName.contains("attention_mask")) {
-                    inputMap.put(inputName, attentionMask);
-                    break;
+                // input_ids: [1, 1] INT64
+                long nextTokenId = 100L + step;
+                if (decoderInputNames.contains("input_ids")) {
+                    inputMap.put("input_ids", Nd4j.createFromArray(new long[][]{{nextTokenId}}));
                 }
-            }
 
-            // position_ids: [1, 1] INT64
-            INDArray positionIds = Nd4j.createFromArray(new long[][]{{currentSeqLen - 1}});
-            if (decoderInputNames.contains("position_ids")) {
-                inputMap.put("position_ids", positionIds);
-            }
+                // attention_mask: [1, currentSeqLen] INT64, all 1s
+                long[] maskData = new long[currentSeqLen];
+                Arrays.fill(maskData, 1L);
+                for (String inputName : decoderInputNames) {
+                    if (inputName.contains("attention_mask")) {
+                        inputMap.put(inputName, Nd4j.createFromArray(maskData).reshape(1, currentSeqLen));
+                        break;
+                    }
+                }
 
-            // inputs_embeds: [1, 1, hiddenSize] FLOAT16 if needed
-            if (decoderInputNames.contains("inputs_embeds")) {
-                long hiddenSizeVal = 576; // SmolDocling hidden size
-                INDArray embeds = Nd4j.zeros(DataType.HALF, 1, 1, hiddenSizeVal);
-                inputMap.put("inputs_embeds", embeds);
-            }
+                // position_ids: [1, 1] INT64
+                if (decoderInputNames.contains("position_ids")) {
+                    inputMap.put("position_ids", Nd4j.createFromArray(new long[][]{{currentSeqLen - 1}}));
+                }
 
-            // KV cache inputs
-            for (Map.Entry<String, INDArray> entry : kvCaches.entrySet()) {
-                if (decoderInputNames.contains(entry.getKey())) {
-                    inputMap.put(entry.getKey(), entry.getValue());
+                if (decoderInputNames.contains("inputs_embeds")) {
+                    inputMap.put("inputs_embeds", Nd4j.zeros(embedsType, 1, 1, hiddenSize));
+                }
+
+                // KV cache inputs
+                for (Map.Entry<String, INDArray> entry : kvCaches.entrySet()) {
+                    if (decoderInputNames.contains(entry.getKey())) {
+                        inputMap.put(entry.getKey(), entry.getValue());
+                    }
                 }
             }
 
             // ── Phase 2: Call decoder output ──
-            Map<String, INDArray> decoderOutputs;
-            try {
-                if (useDirect) {
-                    decoderOutputs = decoder.outputDirect(inputMap, fullOutputArray);
-                } else {
-                    decoderOutputs = decoder.output(inputMap, fullOutputArray);
-                }
-            } catch (Exception e) {
-                log.warn("Step {} decoder {} failed: {}", step + 1, modeName, e.getMessage());
-                phases[step] = new long[]{-1, -1, -1};
-                for (INDArray arr : inputMap.values()) {
-                    if (arr != null && arr.closeable() && !arr.wasClosed()) arr.close();
-                }
-                continue;
-            }
+            Map<String, INDArray> decoderOutputs = useDirect
+                    ? decoder.outputDirect(inputMap, fullOutputArray)
+                    : decoder.output(inputMap, fullOutputArray);
+            assertNotNull(decoderOutputs.get(logitsOutputName),
+                    "Step " + (step + 1) + " decoder " + modeName + " returned no " + logitsOutputName);
 
             long afterOutputFree = nativeOps.getDeviceFreeMemoryDefault();
             long deltaOutput = beforeFree - afterOutputFree; // positive = consumed
@@ -2071,7 +2048,7 @@ public class TestDspValidation {
             }
             kvCaches.clear();
 
-            for (int i = 0; i < numLayers; i++) {
+            for (int i = 0; i < numLayers && !inPlaceKv; i++) {
                 String presentKeyName = findLayerOutput(presentKeyNames, i);
                 String presentValueName = findLayerOutput(presentValueNames, i);
 
@@ -2112,14 +2089,9 @@ public class TestDspValidation {
 
             phases[step] = new long[]{deltaOutput, recoveredClose, recoveredTrim};
 
-            // Close input arrays (except KV cache entries which are reused)
-            for (Map.Entry<String, INDArray> entry : inputMap.entrySet()) {
-                if (kvCaches.containsKey(entry.getKey())) continue; // don't close reused KV
-                INDArray arr = entry.getValue();
-                if (arr != null && arr.closeable() && !arr.wasClosed()) {
-                    arr.close();
-                }
-            }
+            // Close this step's inputs; the in-place KV buffers persist across steps and the
+            // concat-KV inputs were closed above when their present.* replacements were taken
+            closeStepInputs(inputMap, ownedKv);
 
             currentSeqLen++;
 
@@ -2134,6 +2106,11 @@ public class TestDspValidation {
 
         // Clean up remaining KV caches
         for (INDArray arr : kvCaches.values()) {
+            if (arr != null && arr.closeable() && !arr.wasClosed()) {
+                arr.close();
+            }
+        }
+        for (INDArray arr : kvBuffers.values()) {
             if (arr != null && arr.closeable() && !arr.wasClosed()) {
                 arr.close();
             }
@@ -2219,27 +2196,43 @@ public class TestDspValidation {
         attentionMask.putScalar(0, 0, 1); // one attended position
         attentionMask.putScalar(0, maxKvLen, 1); // current token
         INDArray positionIds = Nd4j.createFromArray(new long[][]{{0L}});
-        INDArray inputsEmbeds = Nd4j.zeros(DataType.HALF, 1, 1, hiddenSizeVal);
+        DataType embedsType = decoder.hasVariable("inputs_embeds")
+                ? decoder.getVariable("inputs_embeds").dataType() : DataType.HALF;
+        INDArray inputsEmbeds = Nd4j.zeros(embedsType, 1, 1, hiddenSizeVal);
+        // In-place ONNX MHA decoders take fixed-capacity KV plus causal_mask/cache_position
+        final boolean inPlaceKv = ModelIOConfig.isOnnxMhaInPlaceKvCache(decoder);
 
         // Build static KV buffers (fixed shape, reused)
         Map<String, INDArray> staticKvBuffers = new LinkedHashMap<>();
-        for (int i = 0; i < numLayers; i++) {
-            staticKvBuffers.put("past_key_values." + i + ".key",
-                    Nd4j.zeros(kvType, 1, numHeads, maxKvLen, headDim));
-            staticKvBuffers.put("past_key_values." + i + ".value",
-                    Nd4j.zeros(kvType, 1, numHeads, maxKvLen, headDim));
+        if (inPlaceKv) {
+            staticKvBuffers.putAll(InPlaceKvTestInputs.allocateKvBuffers(decoder, maxKvLen));
+        } else {
+            for (int i = 0; i < numLayers; i++) {
+                staticKvBuffers.put("past_key_values." + i + ".key",
+                        Nd4j.zeros(kvType, 1, numHeads, maxKvLen, headDim));
+                staticKvBuffers.put("past_key_values." + i + ".value",
+                        Nd4j.zeros(kvType, 1, numHeads, maxKvLen, headDim));
+            }
         }
+        // Arrays this test owns; per-step maps close everything else
+        Set<INDArray> ownedArrays = Collections.newSetFromMap(new IdentityHashMap<>());
+        ownedArrays.addAll(Arrays.asList(inputIds, attentionMask, positionIds, inputsEmbeds));
+        ownedArrays.addAll(staticKvBuffers.values());
 
         // Build the fixed input map
         Map<String, INDArray> fixedInputMap = new LinkedHashMap<>();
-        if (decoderInputNames.contains("input_ids")) fixedInputMap.put("input_ids", inputIds);
-        for (String name : decoderInputNames) {
-            if (name.contains("attention_mask")) { fixedInputMap.put(name, attentionMask); break; }
-        }
-        if (decoderInputNames.contains("position_ids")) fixedInputMap.put("position_ids", positionIds);
-        if (decoderInputNames.contains("inputs_embeds")) fixedInputMap.put("inputs_embeds", inputsEmbeds);
-        for (Map.Entry<String, INDArray> kv : staticKvBuffers.entrySet()) {
-            if (decoderInputNames.contains(kv.getKey())) fixedInputMap.put(kv.getKey(), kv.getValue());
+        if (inPlaceKv) {
+            fixedInputMap.putAll(InPlaceKvTestInputs.buildInputs(decoder, inputsEmbeds, 0, staticKvBuffers, hiddenSize));
+        } else {
+            if (decoderInputNames.contains("input_ids")) fixedInputMap.put("input_ids", inputIds);
+            for (String name : decoderInputNames) {
+                if (name.contains("attention_mask")) { fixedInputMap.put(name, attentionMask); break; }
+            }
+            if (decoderInputNames.contains("position_ids")) fixedInputMap.put("position_ids", positionIds);
+            if (decoderInputNames.contains("inputs_embeds")) fixedInputMap.put("inputs_embeds", inputsEmbeds);
+            for (Map.Entry<String, INDArray> kv : staticKvBuffers.entrySet()) {
+                if (decoderInputNames.contains(kv.getKey())) fixedInputMap.put(kv.getKey(), kv.getValue());
+            }
         }
 
         log.info("=== EXACT DECODE LOOP MEMORY ISOLATION ===");
@@ -2295,7 +2288,19 @@ public class TestDspValidation {
         // ── VARIANT D: New attention_mask + KV caches each step (growing by 1 element) ──
         // The model derives the causal mask from KV cache seqLen, so attention mask and
         // KV cache dimensions must grow together to avoid shape mismatches in the add op.
-        runVariant("D_GROWING_ATTN_MASK", nativeOps, device, 5, step -> {
+        // In-place KV has a fixed capacity, so there the variant advances cache_position with
+        // fresh per-step mask and position arrays instead.
+        runVariant(inPlaceKv ? "D_ADVANCING_POSITION" : "D_GROWING_ATTN_MASK", nativeOps, device, 5, step -> {
+            if (inPlaceKv) {
+                Map<String, INDArray> stepMap = InPlaceKvTestInputs.buildInputs(decoder, inputsEmbeds, step + 1,
+                        staticKvBuffers, hiddenSize);
+                Map<String, INDArray> out = decoder.output(stepMap, fullOutputArray);
+                for (INDArray arr : out.values()) {
+                    if (arr != null && arr.closeable() && !arr.wasClosed()) arr.close();
+                }
+                closeStepInputs(stepMap, ownedArrays);
+                return;
+            }
             int kvSeqLen = maxKvLen + step;     // KV cache grows each step
             int maskLen = kvSeqLen + 1;          // mask = kvSeqLen + 1 (current token)
             INDArray newMask = Nd4j.zeros(DataType.LONG, 1, maskLen);
@@ -2342,22 +2347,23 @@ public class TestDspValidation {
                     /*usingStaticKv=*/ true, hiddenSizeVal,
                     /*reusableInputs=*/ null,
                     /*dspActive=*/ true);
+            if (inPlaceKv) {
+                // The builder's causal mask has the external-concat width; in-place MHA takes capacity
+                String causalName = ioConfig.getCausalMaskName();
+                INDArray concatWidthMask = builtMap.put(causalName, DecoderInputBuilder.buildInGraphDecodeMask(
+                        cachePos, maxKvLen, decoder.getVariable(causalName).dataType()));
+                if (concatWidthMask != null && !concatWidthMask.wasClosed()) concatWidthMask.close();
+            }
             Map<String, INDArray> out = decoder.output(builtMap, fullOutputArray);
             for (INDArray arr : out.values()) {
                 if (arr != null && arr.closeable() && !arr.wasClosed()) arr.close();
             }
             // Close any newly allocated arrays in builtMap that aren't our fixed buffers
-            for (Map.Entry<String, INDArray> e : builtMap.entrySet()) {
-                INDArray arr = e.getValue();
-                if (arr != null && arr != inputsEmbeds && arr != inputIds
-                        && !staticKvBuffers.containsValue(arr)
-                        && arr.closeable() && !arr.wasClosed()) {
-                    arr.close();
-                }
-            }
+            closeStepInputs(builtMap, ownedArrays);
         });
 
         // ── Cleanup ──
+        closeStepInputs(fixedInputMap, ownedArrays);
         for (INDArray arr : staticKvBuffers.values()) {
             if (arr != null && arr.closeable() && !arr.wasClosed()) arr.close();
         }
@@ -2411,7 +2417,7 @@ public class TestDspValidation {
                 new ArrayList<>(decoder.outputs()), GraphExecutionMode.SLOT_BY_SLOT, true);
 
         ModelIOConfig ioConfig = ModelIOConfig.discover(decoder);
-        GenerationPipeline paddedPipeline = GenerationPipeline.create(GenerationPipelineConfig.builder()
+        GenerationPipeline paddedPipeline = openPipeline(GenerationPipelineConfig.builder()
                 .decoder(decoder).embedTokens(embedTokens).tokenizer(tokenizer)
                 .ioConfig(ioConfig).samplingConfig(SamplingConfig.greedy())
                 .maxNewTokens(decodeSteps).hiddenSize(hiddenSize)
@@ -2460,7 +2466,7 @@ public class TestDspValidation {
         decoder.compileNativeDynamicShapePlan(
                 new ArrayList<>(decoder.outputs()), GraphExecutionMode.SLOT_BY_SLOT, true);
 
-        GenerationPipeline paddedPipeline2 = GenerationPipeline.create(GenerationPipelineConfig.builder()
+        GenerationPipeline paddedPipeline2 = openPipeline(GenerationPipelineConfig.builder()
                 .decoder(decoder).embedTokens(embedTokens).tokenizer(tokenizer)
                 .ioConfig(ioConfig).samplingConfig(SamplingConfig.greedy())
                 .maxNewTokens(decodeSteps).hiddenSize(hiddenSize)
@@ -2500,7 +2506,7 @@ public class TestDspValidation {
                     new ArrayList<>(decoder.outputs()), GraphExecutionMode.SLOT_BY_SLOT, true);
 
             ModelIOConfig nonPaddedIoConfig = ModelIOConfig.discover(decoder);
-            GenerationPipeline nonPaddedPipeline = GenerationPipeline.create(GenerationPipelineConfig.builder()
+            GenerationPipeline nonPaddedPipeline = openPipeline(GenerationPipelineConfig.builder()
                     .decoder(decoder).embedTokens(embedTokens).tokenizer(tokenizer)
                     .ioConfig(nonPaddedIoConfig).samplingConfig(SamplingConfig.greedy())
                     .maxNewTokens(decodeSteps).hiddenSize(hiddenSize)
@@ -2530,7 +2536,7 @@ public class TestDspValidation {
             decoder.compileNativeDynamicShapePlan(
                     new ArrayList<>(decoder.outputs()), GraphExecutionMode.SLOT_BY_SLOT, true);
 
-            GenerationPipeline nonPaddedPipeline2 = GenerationPipeline.create(GenerationPipelineConfig.builder()
+            GenerationPipeline nonPaddedPipeline2 = openPipeline(GenerationPipelineConfig.builder()
                     .decoder(decoder).embedTokens(embedTokens).tokenizer(tokenizer)
                     .ioConfig(nonPaddedIoConfig).samplingConfig(SamplingConfig.greedy())
                     .maxNewTokens(decodeSteps).hiddenSize(hiddenSize)
@@ -2592,7 +2598,7 @@ public class TestDspValidation {
         void run(int step) throws Exception;
     }
 
-    private void runVariant(String name, org.nd4j.nativeblas.NativeOps nativeOps,
+    private void runVariant(String name, NativeOps nativeOps,
                             int device, int steps, VariantStep action) throws Exception {
         log.info("--- VARIANT {} ({} steps) ---", name, steps);
         Nd4j.getExecutioner().commit();
@@ -2689,10 +2695,9 @@ public class TestDspValidation {
     @MethodSource("bisectionConfigs")
     @DisplayName("Flag bisection: TRITON_NO_GC → OPTIMAL")
     public void testOptimalFlagBisection(BenchmarkConfig config) throws Exception {
-        if (!Nd4j.getNativeOps().isTritonAvailable()) {
-            log.info("Triton not available — skipping bisection test");
-            return;
-        }
+        assumeTrue(TritonCacheManager.isTritonAvailable(),
+                () -> "Flag bisection " + config.getName() + " layers OPTIMAL Triton flags onto TRITON_NO_GC,"
+                        + " which needs Triton kernels" + noTritonOn());
         ensureModelsLoaded();
         int maxTokens = config.getMaxTokens();
 
@@ -2760,7 +2765,7 @@ public class TestDspValidation {
     /**
      * Verify D2D copy integrity across decode steps.
      * After decode, captures a StepSnapshot and asserts:
-     * - All D2D copies fired for variable ext inputs
+     * - All D2D copies fired for staged variable ext inputs (managed passthrough inputs have none)
      * - No address drift in any segment
      * - No pointer drift
      *
@@ -2769,34 +2774,40 @@ public class TestDspValidation {
     @Test
     @DisplayName("D2D Copy Integrity — assert D2D copies fire and pointers are stable")
     void testD2DCopyIntegrity() throws Exception {
+        assumeTrue(TritonCacheManager.isTritonAvailable(),
+                () -> "D2D staging-copy integrity runs the Triton OPTIMAL config's graph capture + replay,"
+                        + " which needs Triton kernels" + noTritonOn());
         ensureModelsLoaded();
         int maxTokens = getTokens(5);
         log.info("=== testD2DCopyIntegrity: maxTokens={} ===", maxTokens);
 
-        GenerationResult result = runDecode(BenchmarkConfig.optimal().maxTokens(maxTokens), maxTokens);
+        GenerationPipeline pipeline = openPipeline(
+                prepareDecodePipeline(BenchmarkConfig.optimal().maxTokens(maxTokens), maxTokens));
+        GenerationResult result = pipeline.generate(inputsEmbeds.dup(), promptTokenIds);
         int[] tokens = result.getTokenIds();
         assertNotNull(tokens, "decode returned null");
         assertTrue(tokens.length > 0, "decode returned 0 tokens");
 
-        DspHandle h = decoder.dsp();
+        // GenerationPipeline.create optimizes a dup() of the decoder, so the plan lives on that copy
+        SameDiff executed = pipeline.getDecoder();
+        DspHandle h = executed.dsp();
         assertTrue(h.isCompiled(), "plan should be compiled after decode");
 
         // Capture snapshot and verify D2D status
         DspHandle.StepSnapshot snap = h.captureStepSnapshot();
         log.info("StepSnapshot: {}", snap);
 
-        // Assert all D2D copies fired
-        if (!snap.d2dStatusByExtIdx.isEmpty()) {
-            DspPlanAssertions.assertAllD2DCopiesFired(decoder, "post-decode");
-            log.info("D2D: {}/{} copies fired",
-                    snap.d2dStatusByExtIdx.values().stream()
-                            .filter(s -> s.fired).count(),
-                    snap.d2dStatusByExtIdx.size());
-        }
+        // Every staged variable input must have fired its D2D copy. Managed passthrough inputs
+        // (in-place K/V, mutable non-feed inputs) are read from the caller's buffer and have no D2D.
+        assertTrue(snap.stagedInputCount() > 0, "expected staged variable ext inputs: " + snap);
+        DspPlanAssertions.assertAllD2DCopiesFired(executed, "post-decode");
+        log.info("D2D: {}/{} staged copies fired, {} managed passthrough",
+                snap.d2dStatusByExtIdx.values().stream().filter(s -> s.fired).count(),
+                snap.stagedInputCount(), snap.managedPassthroughCount());
 
         // Assert no address drift
-        DspPlanAssertions.assertNoStagingAddressDrift(decoder, "post-decode");
-        DspPlanAssertions.assertNoAddressDrift(decoder, "post-decode");
+        DspPlanAssertions.assertNoStagingAddressDrift(executed, "post-decode");
+        DspPlanAssertions.assertNoAddressDrift(executed, "post-decode");
 
         // Log D2D status for each variable ext input
         for (Map.Entry<Integer, DspHandle.D2DStatus> e : snap.d2dStatusByExtIdx.entrySet()) {
@@ -2827,14 +2838,21 @@ public class TestDspValidation {
     @Test
     @DisplayName("Capture Completeness — assert no perm failures, report host-only ops")
     void testCaptureCompleteness() throws Exception {
+        assumeTrue(TritonCacheManager.isTritonAvailable(),
+                () -> "Capture completeness checks the Triton OPTIMAL config's graph capture,"
+                        + " which needs Triton kernels" + noTritonOn());
         ensureModelsLoaded();
         int maxTokens = getTokens(5);
         log.info("=== testCaptureCompleteness: maxTokens={} ===", maxTokens);
 
-        GenerationResult result = runDecode(BenchmarkConfig.optimal().maxTokens(maxTokens), maxTokens);
+        GenerationPipeline pipeline = openPipeline(
+                prepareDecodePipeline(BenchmarkConfig.optimal().maxTokens(maxTokens), maxTokens));
+        GenerationResult result = pipeline.generate(inputsEmbeds.dup(), promptTokenIds);
         assertNotNull(result.getTokenIds(), "decode returned null");
 
-        DspHandle h = decoder.dsp();
+        // GenerationPipeline.create optimizes a dup() of the decoder, so the plan lives on that copy
+        SameDiff executed = pipeline.getDecoder();
+        DspHandle h = executed.dsp();
         assertTrue(h.isCompiled(), "plan should be compiled after decode");
 
         // Log capture stats
@@ -2842,7 +2860,7 @@ public class TestDspValidation {
         log.info("Capture stats: {}", cs);
 
         // Assert no permanent failures
-        DspPlanAssertions.assertZeroPermCaptureFailures(decoder, "post-decode");
+        DspPlanAssertions.assertZeroPermCaptureFailures(executed, "post-decode");
 
         // Check host-only ops
         int hostOps = h.numHostOnlyOps();
@@ -2883,12 +2901,17 @@ public class TestDspValidation {
         int maxTokens = getTokens(5);
         log.info("=== testOutputStalenessDetection: maxTokens={} ===", maxTokens);
 
-        GenerationResult result = runDecode(BenchmarkConfig.optimal().maxTokens(maxTokens), maxTokens);
+        // Output validity and freshness are plan contracts on every backend, not Triton-only
+        GenerationPipeline pipeline = openPipeline(
+                prepareDecodePipeline(executedPlanConfig(maxTokens), maxTokens));
+        GenerationResult result = pipeline.generate(inputsEmbeds.dup(), promptTokenIds);
         int[] tokens = result.getTokenIds();
         assertNotNull(tokens, "decode returned null");
         assertTrue(tokens.length > 0, "decode returned 0 tokens");
 
-        DspHandle h = decoder.dsp();
+        // GenerationPipeline.create optimizes a dup() of the decoder, so the plan lives on that copy
+        SameDiff executed = pipeline.getDecoder();
+        DspHandle h = executed.dsp();
         assertTrue(h.isCompiled(), "plan should be compiled after decode");
 
         // Validate outputs
@@ -2903,7 +2926,7 @@ public class TestDspValidation {
         assertFalse(anyIssues, "outputs should be valid (no NaN/Inf/null/all-zero)");
 
         // Log full state snapshot for diagnosis
-        String fullState = DspPlanAssertions.snapshotFullState(decoder);
+        String fullState = DspPlanAssertions.snapshotFullState(executed);
         log.info("Full plan state:\n{}", fullState);
 
         // Check for stuck tokens (stale output symptom)

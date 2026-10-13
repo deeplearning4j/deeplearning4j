@@ -41,6 +41,10 @@ static std::atomic<int64_t> g_dbClose_notOwner{0};
 static std::atomic<int64_t> g_dbClose_deviceError{0};
 static std::atomic<int64_t> g_dbClose_deleted{0};
 static std::atomic<int64_t> g_dbClose_freedBytes{0};
+// Owner-release calls that arrived while a frozen DSP plan still pinned the
+// buffer; not exposed via the 9-slot public diagnostics array (kept for
+// internal visibility, mirrors the CPU backend's counter of the same name).
+static std::atomic<int64_t> g_dbClose_deferredFrozen{0};
 
 void dbCloseGetDiagnostics(int64_t* outStats) {
   // outStats must have space for 9 int64_t values
@@ -51,8 +55,14 @@ void dbCloseGetDiagnostics(int64_t* outStats) {
   outStats[4] = g_dbClose_noDataBuffer.load();
   outStats[5] = g_dbClose_notOwner.load();
   outStats[6] = g_dbClose_deviceError.load();
-  outStats[7] = g_dbClose_deleted.load();
-  outStats[8] = g_dbClose_freedBytes.load();
+  // A release deferred past this wrapper's own call (a frozen DSP plan still
+  // pinned the buffer when the owner let go of it) is counted by
+  // DataBuffer::recordOwnerRelease() once the plan's last removeFrozenRef()
+  // actually performs it -- fold that in here so index 7/8 report every
+  // owner-released buffer, not just the ones that happened to be unpinned
+  // already. See the doc comment on DataBuffer::recordOwnerRelease().
+  outStats[7] = g_dbClose_deleted.load() + sd::DataBuffer::ownerReleaseDeletedCount();
+  outStats[8] = g_dbClose_freedBytes.load() + sd::DataBuffer::ownerReleaseFreedBytes();
 }
 
 void dbCloseResetDiagnostics() {
@@ -65,6 +75,8 @@ void dbCloseResetDiagnostics() {
   g_dbClose_deviceError.store(0);
   g_dbClose_deleted.store(0);
   g_dbClose_freedBytes.store(0);
+  g_dbClose_deferredFrozen.store(0);
+  sd::DataBuffer::resetOwnerReleaseStats();
 }
 
 void dbClose(OpaqueDataBuffer *dataBuffer) {
@@ -173,47 +185,47 @@ void dbClose(OpaqueDataBuffer *dataBuffer) {
 
   dataBuffer->waitForNoReaders();
 
-  // Wait for any in-flight CUDA work on this buffer's write event.
-  // The DataBuffer records a cudaEvent after GPU writes, and we wait on it
-  // here from the GC thread to ensure the GPU is done before freeing.
-  if (db != nullptr) {
-    auto evt = db->writeEvent();
-    if (evt != nullptr && db->writeEventRecorded()) {
-      auto syncErr = cudaEventSynchronize(reinterpret_cast<cudaEvent_t>(evt));
-      if (syncErr != cudaSuccess) {
-        g_dbClose_deviceError.fetch_add(1, std::memory_order_relaxed);
-        char errMsg[256];
-        std::snprintf(errMsg, sizeof(errMsg),
-                      "dbClose: cudaEventSynchronize failed for write event on buffer %p: %s",
-                      dataBuffer, cudaGetErrorString(syncErr));
-        THROW_EXCEPTION(errMsg);
-      }
-    }
-  }
+  // No host wait on in-flight GPU work: DataBuffer::deleteSpecial frees the device storage
+  // stream-ordered (prepareSpecialFree makes the free stream wait on the write event and on every
+  // recorded use stream), so the pool cannot hand the memory out before that work has finished.
 
   // Invalidate the DataBuffer pointer BEFORE deleting to prevent concurrent access
   // Note: _closed was already set to true via tryClose() at the start
   dataBuffer->invalidateDataBuffer();
 
-  // Delete the DataBuffer if we have one and we own it
-  // This is safe because:
+  // Release + delete the DataBuffer if we have one and we own it. This is
+  // safe because:
   // 1. We passed the isOwner() check above
   // 2. tryClose() ensures only ONE thread executes this code
-  // 3. We waited for all in-flight accesses to complete
-  // 4. We synchronized the CUDA device before freeing
+  // 3. We waited for all in-flight host-side accesses to complete
+  // 4. The device free is ordered on the GPU after the buffer's last write and uses
+  //
+  // DataBuffer::releaseForOwner() replaces a direct `delete db`: if a frozen
+  // DSP plan still pins this buffer, the free AND the delete below are
+  // deferred until the plan's last removeFrozenRef() drains the pin count to
+  // zero, instead of freeing storage a still-replayable frozen plan's
+  // baked-in device addresses depend on. See DataBuffer.h.
   if(db != nullptr) {
-    g_dbClose_deleted.fetch_add(1, std::memory_order_relaxed);
-    g_dbClose_freedBytes.fetch_add(bytes, std::memory_order_relaxed);
     if(sd::env_isLogNativeNDArrayCreation()) {
-      sd_printf("dbClose: about to delete DataBuffer %p (primary=%p, special=%p, lenInBytes=%lld, isConstant=%d) for InteropDataBuffer %p\n",
+      sd_printf("dbClose: about to release DataBuffer %p (primary=%p, special=%p, lenInBytes=%lld, isConstant=%d) for InteropDataBuffer %p\n",
                 db, db->primary(), db->special(), (long long)db->getLenInBytes(),
                 db->isConstant ? 1 : 0, dataBuffer);
       fflush(stdout);
     }
-    delete db;
-    if(sd::env_isLogNativeNDArrayCreation()) {
-      sd_printf("dbClose: successfully deleted DataBuffer for InteropDataBuffer %p\n", dataBuffer);
-      fflush(stdout);
+    if (db->releaseForOwner(sd::DataBuffer::ReleaseKind::CLOSE)) {
+      g_dbClose_deleted.fetch_add(1, std::memory_order_relaxed);
+      g_dbClose_freedBytes.fetch_add(bytes, std::memory_order_relaxed);
+      delete db;
+      if(sd::env_isLogNativeNDArrayCreation()) {
+        sd_printf("dbClose: successfully deleted DataBuffer for InteropDataBuffer %p\n", dataBuffer);
+        fflush(stdout);
+      }
+    } else {
+      g_dbClose_deferredFrozen.fetch_add(1, std::memory_order_relaxed);
+      if(sd::env_isLogNativeNDArrayCreation()) {
+        sd_printf("dbClose: deferred release of frozen DataBuffer for InteropDataBuffer %p\n", dataBuffer);
+        fflush(stdout);
+      }
     }
   }
 
@@ -245,19 +257,24 @@ void dbFreeBuffersOnly(OpaqueDataBuffer *dataBuffer) {
 
   size_t bytes = dataBuffer->_cachedLenInBytes;
 
-  db->freeGpuOnly();
-
-  // Update tracking counters
-  g_dataBufferCount.fetch_sub(1, std::memory_order_relaxed);
-  g_dataBufferBytes.fetch_sub(bytes, std::memory_order_relaxed);
-  g_dbClose_deleted.fetch_add(1, std::memory_order_relaxed);
-  g_dbClose_freedBytes.fetch_add(bytes, std::memory_order_relaxed);
-
-  // Invalidate the pointer to prevent future access
+  // Invalidate the ODB pointer BEFORE releasing to prevent concurrent access,
+  // mirroring dbClose(). DataBuffer::releaseForOwner() replaces the direct
+  // `db->freeGpuOnly(); delete db;` pair: if a frozen DSP plan still pins
+  // this buffer, both the free and the delete are deferred until the plan's
+  // last removeFrozenRef() drains the pin count to zero, instead of freeing
+  // storage a still-replayable frozen plan's baked-in device addresses
+  // depend on. See DataBuffer.h.
   dataBuffer->invalidateDataBuffer();
 
-  // freeGpuOnly() freed GPU + host and set closed=true. Delete the C++ object.
-  delete db;
+  if (db->releaseForOwner(sd::DataBuffer::ReleaseKind::FREE_GPU_ONLY)) {
+    g_dataBufferCount.fetch_sub(1, std::memory_order_relaxed);
+    g_dataBufferBytes.fetch_sub(bytes, std::memory_order_relaxed);
+    g_dbClose_deleted.fetch_add(1, std::memory_order_relaxed);
+    g_dbClose_freedBytes.fetch_add(bytes, std::memory_order_relaxed);
+    delete db;
+  } else {
+    g_dbClose_deferredFrozen.fetch_add(1, std::memory_order_relaxed);
+  }
 
   if (currentDevice != bufferDeviceId) {
     cudaSetDevice(currentDevice);
@@ -293,20 +310,33 @@ void dbFreeBuffersOnStream(OpaqueDataBuffer *dataBuffer, void *stream) {
   // Free GPU memory on the specified stream.
   // If the buffer is on a different device than the caller's stream, the stream
   // is invalid for that device. Use nullptr (default stream) for cross-device frees.
+  //
+  // This `freeStream` value is only ever used on the SYNCHRONOUS release path
+  // below (no frozen plan pinning the buffer) -- releaseForOwner() never
+  // replays a caller-supplied stream pointer on the deferred path, since by
+  // the time a frozen plan's last removeFrozenRef() drains the pin count to
+  // zero this stream handle may no longer be live. See DataBuffer.h.
   void* freeStream = (currentDevice != bufferDeviceId) ? nullptr : stream;
-  db->freeGpuOnStream(freeStream);
+
+  // Invalidate ODB pointer BEFORE releasing to prevent concurrent access.
+  dataBuffer->invalidateDataBuffer();
 
   g_dataBufferCount.fetch_sub(1, std::memory_order_relaxed);
   g_dataBufferBytes.fetch_sub(bytes, std::memory_order_relaxed);
-  g_dbClose_deleted.fetch_add(1, std::memory_order_relaxed);
-  g_dbClose_freedBytes.fetch_add(bytes, std::memory_order_relaxed);
 
-  // Invalidate ODB pointer BEFORE deleting the DataBuffer to prevent concurrent access.
-  dataBuffer->invalidateDataBuffer();
-
-  // freeGpuOnStream() freed GPU, didn't set closed=true.
-  // Destructor runs deletePrimary() → free() to release host buffer.
-  delete db;
+  // DataBuffer::releaseForOwner() replaces the direct
+  // `db->freeGpuOnStream(freeStream); delete db;` pair: if a frozen DSP plan
+  // still pins this buffer, both the free and the delete are deferred until
+  // the plan's last removeFrozenRef() drains the pin count to zero.
+  if (db->releaseForOwner(sd::DataBuffer::ReleaseKind::FREE_GPU_ON_STREAM, freeStream)) {
+    g_dbClose_deleted.fetch_add(1, std::memory_order_relaxed);
+    g_dbClose_freedBytes.fetch_add(bytes, std::memory_order_relaxed);
+    // freeGpuOnStream() freed GPU, didn't set closed=true.
+    // Destructor runs deletePrimary() → free() to release host buffer.
+    delete db;
+  } else {
+    g_dbClose_deferredFrozen.fetch_add(1, std::memory_order_relaxed);
+  }
 
   if (currentDevice != bufferDeviceId) {
     cudaSetDevice(currentDevice);

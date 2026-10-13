@@ -607,7 +607,7 @@ public class MultiLayerNetworkSameDiffConverter {
         SDVariable embeddingMatrix = sd.var(layerName + "_W", weights);
 
         // Embedding lookup
-        return sd.gather(layerName, embeddingMatrix, input, 0);
+        return sd.gather(layerName, embeddingMatrix, embeddingIndices(sd, layerName, input), 0);
     }
 
     /**
@@ -622,7 +622,8 @@ public class MultiLayerNetworkSameDiffConverter {
         SDVariable embeddingMatrix = sd.var(layerName + "_W", weights);
 
         // Embedding lookup then transpose to get [batch, features, seqLen] (NCW format)
-        SDVariable gathered = sd.gather(layerName + "_gather", embeddingMatrix, input, 0);
+        SDVariable gathered = sd.gather(layerName + "_gather", embeddingMatrix,
+                embeddingIndices(sd, layerName, input), 0);
         // Output shape is [batch, seqLen, features] - need to permute to [batch, features, seqLen] for NCW
         return sd.permute(layerName, gathered, 0, 2, 1);
     }
@@ -798,6 +799,20 @@ public class MultiLayerNetworkSameDiffConverter {
         // Expand dims to [batch, 1, features] then tile
         SDVariable expanded = sd.expandDims(input, 1);
         return sd.tile(layerName, expanded, 1, n, 1);
+    }
+
+    /**
+     * Index operand for an embedding lookup. The native gather contract takes
+     * integer indices only; DL4J embedding layers accept floating-point class
+     * ids (their native path truncates them to int), so a non-integer input is
+     * cast to INT here — the same truncation toward zero.
+     */
+    public static SDVariable embeddingIndices(SameDiff sd, String baseName, SDVariable input) {
+        DataType inputType = input.dataType();
+        if (inputType != null && inputType.isIntType()) {
+            return input;
+        }
+        return sd.castTo(baseName + "_indices", input, DataType.INT);
     }
 
     /**

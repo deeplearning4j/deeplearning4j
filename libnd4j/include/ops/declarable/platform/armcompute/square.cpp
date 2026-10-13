@@ -29,7 +29,7 @@ namespace ops {
 namespace platforms {
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_IMPL(square, ENGINE_CPU) {
+PLATFORM_IMPL(square, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 
@@ -75,7 +75,7 @@ PLATFORM_IMPL(square, ENGINE_CPU) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(square, ENGINE_CPU) {
+PLATFORM_CHECK(square, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 

@@ -22,15 +22,19 @@
 #include <array/NDArrayFactory.h>
 #include <array/DataTypeUtils.h>
 #include <system/env_functions.h>
+#include <system/common.h>
 #include <graph/profiling/GraphProfile.h>
 #include <graph/profiling/NodeProfile.h>
 #include <graph/profiling/OpTimingTracker.h>
+#include <graph/DspDeviceDispatch.h>
+#include <graph/DspDiagnostics.h>
 #include <graph/DspLifecycleContext.h>
 #include <helpers/KernelSelectionEnvironment.h>
 #include <helpers/ShapeUtils.h>
 #include <helpers/StringUtils.h>
 #include <ops/declarable/DeclarableOp.h>
 #include <ops/declarable/OpRegistrator.h>
+#include <ops/declarable/OwnedOutputShapes.h>
 #include <array/DataTypeUtils.h>
 
 #if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
@@ -53,7 +57,9 @@ thread_local std::string sd::ops::OpExecutionLogger::_currentOpName;
 
 #include <cstdarg>
 #include <cstring>
+#include <mutex>
 #include <sstream>
+#include <unordered_set>
 #include <vector>
 #ifdef __linux__
 #include <malloc.h>
@@ -62,6 +68,40 @@ thread_local std::string sd::ops::OpExecutionLogger::_currentOpName;
 namespace sd {
 namespace ops {
 SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
+
+/**
+ * Debug op-I/O value previews copy device data to the host through DataBuffer::syncToPrimary,
+ * which runs on legacy stream 0. Inside DSP execution the op ran on the plan's non-blocking
+ * stream (tl_dspGapStream, pinned by platformBeginExecution), which stream 0 does not order, so
+ * an undrained preview copies pre-kernel pool bytes and syncToPrimary marks them primary-actual.
+ * The DSP producer drains key on isSpecialActual() && !isPrimaryActual(), so they then skip that
+ * buffer and the next host read of the same control (shape pre-pass materialization, reshape's
+ * shape operand) consumes the garbage. Drain the DSP streams before a preview reads device data.
+ * In a capture or replay context a D2H is illegal or reads baked addresses: return false.
+ */
+static bool drainDspStreamsForDebugPreview() {
+  if (sd::graph::DspLifecycleContext::isCaptureActive() ||
+      sd::graph::DspLifecycleContext::isDspReplaying() || tl_compositeCaptureStream != nullptr) {
+    return false;
+  }
+  void* gapStream = sd::graph::dspGetGapStream();
+  void* executionStream = sd::graph::dspGetExecutionStream();
+  if (sd::graph::dspStreamIsCapturing(sd::graph::dspGetGraphCaptureStream()) ||
+      sd::graph::dspStreamIsCapturing(gapStream) || sd::graph::dspStreamIsCapturing(executionStream)) {
+    return false;
+  }
+  if (gapStream != nullptr && !sd::graph::dspSynchronizeStream(gapStream)) {
+    sd_debug("debug value preview: drain of DSP gap stream %p failed; device values not read\n", gapStream);
+    return false;
+  }
+  if (executionStream != nullptr && executionStream != gapStream &&
+      !sd::graph::dspSynchronizeStream(executionStream)) {
+    sd_debug("debug value preview: drain of DSP execution stream %p failed; device values not read\n",
+             executionStream);
+    return false;
+  }
+  return true;
+}
 
 /**
  * Helper function to dump all stack traces for arrays and shape info in a Context.
@@ -99,6 +139,7 @@ static std::string dumpContextStackTraces(Context* block, const char* opName) {
         oss << "\n";
       }
     } catch (const std::exception& e) {
+      safeSetErrorContext(1, e.what());
       oss << "Input " << i << ": Error accessing array - " << e.what() << "\n\n";
     }
 #else
@@ -145,6 +186,7 @@ static std::string dumpContextStackTraces(Context* block, const char* opName) {
         oss << "Type: " << DataTypeUtils::asString(input->dataType()) << "\n";
       }
     } catch (const std::exception& e) {
+      safeSetErrorContext(1, e.what());
       oss << "Input " << i << ": Error - " << e.what() << "\n";
     }
 #else
@@ -485,7 +527,8 @@ int sd::ops::DeclarableOp::prepareOutputs(Context &ctx) {
 
     int cnt = 0;
     for (int jj = 0; jj < outSha->size(); jj++) {
-      auto out = outSha->at(jj);
+      // Shape functions may return an input view's shapeInfo; arrays allocated here own their buffer.
+      auto out = ownedOutputShapeInfo(outSha->at(jj));
       if (!fp) {
         // we need to check, if Z is really needed
         std::pair<int, int> pair(ctx.nodeId(), cnt++);
@@ -976,6 +1019,17 @@ sd::Status sd::ops::DeclarableOp::validateDataTypes(Context &block) {
   return sd::Status::OK;
 }
 
+namespace {
+// One STALE_HOST_READ line per (op, node): a gap op runs on every replay, so unthrottled reports flood.
+bool firstStaleHostRead(const char* opName, int nodeId) {
+  static std::mutex mutex;
+  static std::unordered_set<std::string> reported;
+  std::string key = std::string(opName) + "#" + std::to_string(nodeId);
+  std::lock_guard<std::mutex> lock(mutex);
+  return reported.insert(std::move(key)).second;
+}
+}  // namespace
+
 sd::Status sd::ops::DeclarableOp::execute(Context *block) {
   auto* _opNamePtr = this->getOpName();
   const char* _safeOpName = (_opNamePtr && !_opNamePtr->empty()) ? _opNamePtr->c_str() : "<unknown>";
@@ -1012,8 +1066,12 @@ sd::Status sd::ops::DeclarableOp::execute(Context *block) {
     timingRecord.timestampNanos = timingTracker.getTraceTimestamp();
     timingStart = std::chrono::high_resolution_clock::now();
 
-    // Enter indirect helper tracking - track when nested ops use helpers
-    graph::getIndirectHelperTracker().enter();
+    // Enter indirect helper tracking - track when nested ops use helpers. A top-level op starts
+    // clean: helpers that ran while timing was off marked the tracker at depth 0, and that mark
+    // must not be attributed to this op.
+    auto& indirectHelpers = graph::getIndirectHelperTracker();
+    if (indirectHelpers.depth == 0) indirectHelpers.anyHelperUsed = false;
+    indirectHelpers.enter();
   }
 
   sd::LongType memoryBefore =
@@ -1051,10 +1109,19 @@ sd::Status sd::ops::DeclarableOp::execute(Context *block) {
   }
 
   // Empty input short-circuit: if any input is empty and this op uses EMPTY_SKIP
-  // (the default for all ops), skip kernel execution entirely.
-  // TF semantics: op(x, empty) -> empty. The output shape has already been computed
-  // correctly by calculateOutputShape; the output array is already allocated as empty.
-  // Executing the kernel would crash on NULL DataBuffer dereference.
+  // (the default for all ops), skip kernel execution -- but ONLY when every
+  // output is ALSO empty, i.e. there is genuinely nothing to write.
+  // TF semantics: op(x, empty) -> empty covers ops whose output shape itself
+  // comes out empty (shape inference already produced that empty output;
+  // executing the kernel would crash on a NULL/zero-length DataBuffer). It does
+  // NOT cover ops like size/rank/shape_of/size_at, or full reductions, whose
+  // output is a non-empty scalar (or shape vector) even when the input is
+  // empty. Skipping those left the output holding whatever a *reused* buffer
+  // (e.g. a DSP plan slot) last contained -- a fresh allocation is zero-filled,
+  // which hid the bug outside slot reuse. So: skip only when every output is
+  // also empty; otherwise run the kernel and let it define its own
+  // empty-input contract (as size/rank/shape_of/size_at and the Legacy
+  // reduce ops already do).
   if (this->emptyHandling() == samediff::EmptyHandling::EMPTY_SKIP) {
     int firstEmptyInput = -1;
     for (int i = 0; i < block->width(); i++) {
@@ -1065,16 +1132,37 @@ sd::Status sd::ops::DeclarableOp::execute(Context *block) {
       }
     }
     if (firstEmptyInput >= 0) {
-      if (sd::env_isDebugAndVerbose()) {
-        sd_debug("node_%i (%s): EMPTY_SKIP short-circuit on empty input %i\n", block->nodeId(), _safeOpName,
-                 firstEmptyInput);
+      bool allOutputsEmpty = true;
+      auto vs = block->isFastPath() ? nullptr : block->getVariableSpace();
+      for (int e = 0; e < numOutputs; e++) {
+        NDArray* outArr = nullptr;
+        if (block->isFastPath()) {
+          if (static_cast<size_t>(e) >= block->fastpath_out().size()) break;
+          outArr = block->fastpath_out()[e];
+        } else {
+          if (vs == nullptr || !vs->hasVariable(block->nodeId(), e)) break;
+          outArr = vs->getVariable(block->nodeId(), e)->getNDArray();
+        }
+        if (outArr != nullptr && !outArr->isEmpty()) {
+          allOutputsEmpty = false;
+          break;
+        }
       }
-      return sd::Status::OK;
+      if (allOutputsEmpty) {
+        if (sd::env_isDebugAndVerbose()) {
+          sd_debug("node_%i (%s): EMPTY_SKIP short-circuit on empty input %i (all outputs empty)\n",
+                   block->nodeId(), _safeOpName, firstEmptyInput);
+        }
+        return sd::Status::OK;
+      }
     }
   }
 
   sd::Status status;
   bool hasHelper = false;
+  // DataBuffer::syncToPrimary counts the host reads whose D2H it skipped under capture or replay.
+  const bool staleHostReadDiag = DSP_DIAG_ENABLED(GRAPH_REPLAY);
+  const long long staleHostReadsBefore = staleHostReadDiag ? tl_staleHostReadSkips : 0;
 
 #if defined(SD_GCC_FUNCTRACE)
   // Log operation start before execution
@@ -1112,8 +1200,14 @@ sd::Status sd::ops::DeclarableOp::execute(Context *block) {
       graph::OpPhaseTimer nativeExecTimer(doDetailedTiming ? &timingRecord : nullptr, graph::OpPhase::NATIVE_EXEC);
 #if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
       // A Vulkan artifact owns descriptor execution, never the source-authored
-      // CPU/CUDA validateAndExecute body.
-      status = graph::VulkanEagerExecutor::execute(this->getOpHash(), *block);
+      // CPU/CUDA validateAndExecute body. A plan/session executing this op
+      // lends its artifact policy through the context.
+      const graph::GraphCompilationPolicy standalonePolicy =
+          graph::GraphCompilationPolicy::standaloneEagerOp();
+      status = graph::VulkanEagerExecutor::execute(
+          this->getOpHash(), *block,
+          block->compilationPolicy() != nullptr ? *block->compilationPolicy()
+                                                : standalonePolicy);
 #elif defined(SD_TPU)
       // TPU eager execution uses the same trait/KernelSpec/StableHLO/PJRT lane
       // as DSP. Unsupported descriptors fail instead of invoking CPU numerics.
@@ -1195,7 +1289,12 @@ sd::Status sd::ops::DeclarableOp::execute(Context *block) {
     // Phase: NATIVE_EXEC
     graph::OpPhaseTimer nativeExecTimer(doDetailedTiming ? &timingRecord : nullptr, graph::OpPhase::NATIVE_EXEC);
 #if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
-    status = graph::VulkanEagerExecutor::execute(this->getOpHash(), *block);
+    const graph::GraphCompilationPolicy standalonePolicy =
+        graph::GraphCompilationPolicy::standaloneEagerOp();
+    status = graph::VulkanEagerExecutor::execute(
+        this->getOpHash(), *block,
+        block->compilationPolicy() != nullptr ? *block->compilationPolicy()
+                                              : standalonePolicy);
 #elif defined(SD_TPU)
     status = graph::TpuEagerExecutor::execute(this->getOpHash(), *block);
 #else
@@ -1214,6 +1313,17 @@ sd::Status sd::ops::DeclarableOp::execute(Context *block) {
   OpExecutionLogger::clearCurrentOpName();
 #endif
 #endif
+  // The op read device data on the host and got the stale host copy. Under capture that value is
+  // baked into every replay. Reads of static shape data are harmless, so this only reports.
+  if (staleHostReadDiag) {
+    const long long staleHostReads = tl_staleHostReadSkips - staleHostReadsBefore;
+    if (staleHostReads > 0 && firstStaleHostRead(_safeOpName, block->nodeId())) {
+      DSP_DIAG(GRAPH_REPLAY,
+               "STALE_HOST_READ op=%s node=%d reads=%lld replay=%d: host read skipped its D2H under "
+               "graph capture or DSP replay, so any data-dependent value it produced is stale",
+               _safeOpName, block->nodeId(), staleHostReads, tl_dspReplayActive ? 1 : 0);
+    }
+  }
   // optionally saving execution time
   if (sd::env_isProfiling()) {
     timeEnd = std::chrono::system_clock::now();
@@ -1237,6 +1347,12 @@ sd::Status sd::ops::DeclarableOp::execute(Context *block) {
       THROW_EXCEPTION("Block is null!");
     }
     sd_debug("Op with name %s and num inputs %i \n", _dbgSafeName, block->width());
+    // One drain per op orders every preview that reads device data after this op's stream.
+    int devicePreviewState = -1;  // -1 not drained yet, 1 drained, 0 device data must not be read
+    auto devicePreviewReadable = [&devicePreviewState]() {
+      if (devicePreviewState < 0) devicePreviewState = drainDspStreamsForDebugPreview() ? 1 : 0;
+      return devicePreviewState == 1;
+    };
     auto vs = block->getVariableSpace();
     int numInputs = block->width();
     for (int e = 0; e < numInputs; e++) {
@@ -1292,17 +1408,22 @@ sd::Status sd::ops::DeclarableOp::execute(Context *block) {
       } else if (dataBuffer->isValid()) {
         // Device-only buffers (view-producer outputs: expand_dims/broadcast/permute) have a null host
         // buffer, so asString() bails out with "nullptr". Allocate host + sync D2H so the values show.
-        // DSP-AWARE: only when DSP does NOT own the thread — isOwned() is true for capture OR replay,
-        // and a D2H is illegal during capture (err 900) and reads baked addresses during replay. So this
-        // is strictly SLOT-BY-SLOT. (The whole dump is also gated by isDebugAndVerbose = debug runs.)
+        // Every preview whose host copy is not current reads device data (the forced sync below, or
+        // asString()'s syncToHost), so it first needs devicePreviewReadable(): the DSP stream drain,
+        // refused during capture (err 900) and replay (baked addresses). The whole dump is gated by
+        // isDebugAndVerbose = debug runs.
         // Capture coherence flags BEFORE any sync mutates them — pa==true here is exactly the
         // condition under which a non-forced syncToHost would have skipped the D2H and the dump
         // would have shown the zero allocatePrimary host instead of the real device data.
         const int __saIn = (int)dataBuffer->isSpecialActual();
         const int __paIn = (int)dataBuffer->isPrimaryActual();
-        if (dataBuffer->primary() == nullptr && dataBuffer->special() != nullptr &&
-            !sd::graph::DspLifecycleContext::isCaptureActive() &&
-            !sd::graph::DspLifecycleContext::isDspReplaying()) {
+        if ((dataBuffer->primary() == nullptr || !__paIn) && !devicePreviewReadable()) {
+          sd_debug("node_%i:%i input  shape: %s; dtype: %s; length: %lld; sa=%d pa=%d sp=%p; values: (device read skipped: DSP capture/replay or stream drain failure)\n",
+                    block->nodeId(), e, shape.c_str(), type.c_str(), (long long)array->lengthOf(), __saIn, __paIn,
+                    dataBuffer->special());
+          continue;
+        }
+        if (dataBuffer->primary() == nullptr && dataBuffer->special() != nullptr) {
           dataBuffer->allocatePrimary();
           // forceSync=true bypasses syncToPrimary's isPrimaryActual early-return (~line 990) so the
           // device-only view's REAL device data reaches host; a non-forced sync would leave the
@@ -1373,14 +1494,16 @@ sd::Status sd::ops::DeclarableOp::execute(Context *block) {
       } else if (dataBuffer->isValid()) {
         // Device-only buffers (view-producer outputs: expand_dims/broadcast/permute) have a null host
         // buffer, so asString() bails out with "nullptr". Allocate host + sync D2H so the values show.
-        // DSP-AWARE: only when DSP does NOT own the thread — isOwned() is true for capture OR replay,
-        // and a D2H is illegal during capture (err 900) and reads baked addresses during replay. So this
-        // is strictly SLOT-BY-SLOT. (The whole dump is also gated by isDebugAndVerbose = debug runs.)
+        // Device reads need devicePreviewReadable() first — see the input-dump comment above.
         const int __saR = (int)dataBuffer->isSpecialActual();
         const int __paR = (int)dataBuffer->isPrimaryActual();
-        if (dataBuffer->primary() == nullptr && dataBuffer->special() != nullptr &&
-            !sd::graph::DspLifecycleContext::isCaptureActive() &&
-            !sd::graph::DspLifecycleContext::isDspReplaying()) {
+        if ((dataBuffer->primary() == nullptr || !__paR) && !devicePreviewReadable()) {
+          sd_debug("node_%i:%i result shape: %s; dtype: %s; length: %lld; sa=%d pa=%d sp=%p; values: (device read skipped: DSP capture/replay or stream drain failure)\n",
+                    block->nodeId(), (int)e, shape.c_str(), type.c_str(), (long long)array->lengthOf(), __saR, __paR,
+                    dataBuffer->special());
+          continue;
+        }
+        if (dataBuffer->primary() == nullptr && dataBuffer->special() != nullptr) {
           dataBuffer->allocatePrimary();
           // forceSync=true: see input-dump comment — bypass the isPrimaryActual skip so the dump
           // reflects real DEVICE data, not the zero allocatePrimary host.

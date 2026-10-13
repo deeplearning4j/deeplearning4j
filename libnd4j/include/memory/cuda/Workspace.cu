@@ -23,9 +23,11 @@
 //
 #include <cuda.h>
 #include <cuda_runtime.h>
+#include <helpers/DebugHelper.h>
 #include <helpers/logger.h>
 #include <string>
 #include <math/templatemath.h>
+#include <memory/cuda/BackingLeases.h>
 #include <memory/cuda/CudaMemoryPool.h>
 #include <graph/DspDiagnostics.h>
 #include <stdio.h>
@@ -81,6 +83,63 @@ void recordLargeWorkspaceHostFree(void* workspace, void* pointer, const char* ki
              static_cast<int>(result));
   }
 }
+
+// Device and pinned host storage is registered with the generation ledger
+// (memory/cuda/BackingLeases.h): reused bytes are handed out only after every
+// access of an earlier generation is ordered on the GPU, and storage that a
+// captured graph addresses is never reused. All of it is released through the
+// ledger, never freed directly.
+
+void throwCudaFailure(const char* what, cudaError_t status) {
+  cudaGetLastError();
+  std::string msg = std::string(what) + ": " + cudaGetErrorString(status);
+  THROW_EXCEPTION(msg.c_str());
+}
+
+// Fresh device storage is zero-filled on `stream`. The fill ends generation 0,
+// so a stream that first touches the storage through a bump allocation or a
+// pool copy waits for it on the GPU; no host barrier is needed.
+char* allocateDeviceBacking(LongType bytes, int deviceId, cudaStream_t stream) {
+  auto* ptr = reinterpret_cast<char*>(CudaMemoryPool::getInstance().allocate(bytes, deviceId, stream));
+  if (ptr == nullptr) {
+    std::string msg = "Can't allocate [DEVICE] memory; Error code: [" + std::to_string((int)cudaErrorMemoryAllocation) + "]";
+    THROW_EXCEPTION(msg.c_str());
+  }
+  leases::registerBacking(ptr, static_cast<size_t>(bytes), deviceId, leases::BackingKind::DEVICE);
+  auto status = CudaMemoryPool::memsetAsync(ptr, 0, static_cast<size_t>(bytes), stream);
+  if (status != cudaSuccess) {
+    cudaGetLastError();
+    leases::releaseBacking(ptr, stream);
+    throwCudaFailure("Can't zero-fill [DEVICE] workspace memory", status);
+  }
+  leases::endGeneration(ptr, stream);
+  return ptr;
+}
+
+char* allocatePinnedBacking(void* owner, LongType usableBytes, LongType paddingBytes, const char* kind) {
+  char* ptr = nullptr;
+  auto res = cudaHostAlloc(reinterpret_cast<void **>(&ptr), usableBytes + paddingBytes, cudaHostAllocDefault);
+  if (res != 0) {
+    std::string msg = "Can't allocate [HOST] memory; Error code: [" + std::to_string(res) + "]";
+    THROW_EXCEPTION(msg.c_str());
+  }
+  trackLargeWorkspaceHostAllocation(owner, ptr, usableBytes, usableBytes + paddingBytes, kind);
+  int device = -1;
+  cudaGetDevice(&device);
+  leases::registerBacking(ptr, static_cast<size_t>(usableBytes + paddingBytes), device,
+                          leases::BackingKind::PINNED_HOST);
+  return ptr;
+}
+
+void releaseHostStorage(void* owner, void* ptr, bool plainMalloc, const char* kind) {
+  if (plainMalloc) {
+    free(ptr);
+    return;
+  }
+  // Freed once every GPU access recorded against it has completed.
+  leases::releaseBacking(ptr, nullptr);
+  recordLargeWorkspaceHostFree(owner, ptr, kind, cudaSuccess);
+}
 }  // namespace
 
 // Helper: get the current CUDA compute stream (never nullptr unless no context).
@@ -106,6 +165,8 @@ Workspace::Workspace(ExternalWorkspace *external) {
     this->_spillsSize = 0;
     this->_spillsSizeSecondary = 0;
 
+    // External storage is never registered or released here: _allocatedHost and
+    // _allocatedDevice stay false until init() replaces it with owned storage.
     _externalized = true;
   }
 }
@@ -123,14 +184,7 @@ Workspace::Workspace(LongType primarySize, LongType secondarySize, bool secondar
         THROW_EXCEPTION(msg.c_str());
       }
     } else {
-      auto res = cudaHostAlloc(reinterpret_cast<void **>(&_ptrHost),
-                               secondarySize + CANARY_SIZE, cudaHostAllocDefault);
-      if (res != 0) {
-        std::string msg = "Can't allocate [HOST] memory; Error code: [" + std::to_string(res) + "]";
-        THROW_EXCEPTION(msg.c_str());
-      }
-      trackLargeWorkspaceHostAllocation(this, _ptrHost, secondarySize,
-                                        secondarySize + CANARY_SIZE, "base-constructor");
+      _ptrHost = allocatePinnedBacking(this, secondarySize, CANARY_SIZE, "base-constructor");
     }
 
     // Host memory is CPU-accessible, use memset directly
@@ -146,20 +200,14 @@ Workspace::Workspace(LongType primarySize, LongType secondarySize, bool secondar
     int deviceId = 0;
     cudaGetDevice(&deviceId);
     this->_deviceId = deviceId;  // Store device ID for proper deallocation
-    cudaStream_t stream = currentStream();
-    _ptrDevice = reinterpret_cast<char*>(CudaMemoryPool::getInstance().allocate(primarySize, deviceId, stream));
-    if (_ptrDevice == nullptr) {
-      std::string msg = "Can't allocate [DEVICE] memory; Error code: [" + std::to_string((int)cudaErrorMemoryAllocation) + "]";
-      THROW_EXCEPTION(msg.c_str());
+    try {
+      _ptrDevice = allocateDeviceBacking(primarySize, deviceId, currentStream());
+    } catch (...) {
+      // The destructor does not run for a throwing constructor.
+      if (this->_allocatedHost)
+        releaseHostStorage(this, this->_ptrHost, _secondaryUsePlainMalloc, "base-constructor");
+      throw;
     }
-
-    // Use cudaMemsetAsync on the SAME stream as the allocation to maintain correct
-    // stream ordering. cudaMallocAsync makes memory available on its stream, so
-    // cudaMemsetAsync on the same stream is guaranteed to execute after the allocation.
-    // Using synchronous cudaMemset (which runs on stream 0) would require implicit
-    // synchronization via legacy default stream semantics, which breaks under
-    // per-thread default stream mode.
-    cudaMemsetAsync(this->_ptrDevice, 0, primarySize, stream);
     this->_allocatedDevice = true;
   } else {
     this->_allocatedDevice = false;
@@ -179,39 +227,35 @@ Workspace::Workspace(LongType primarySize, LongType secondarySize, bool secondar
 }
 
 void Workspace::init(LongType primaryBytes, LongType secondaryBytes) {
-  if (this->_currentSize < primaryBytes) {
+  // Reallocation does not copy: a region that holds allocations keeps its
+  // storage. Later allocations spill and the next outermost scopeIn sizes it.
+  if (this->_currentSize < primaryBytes && _offset.load() == 0) {
     int deviceId = 0;
     cudaGetDevice(&deviceId);
     cudaStream_t stream = currentStream();
-    if (this->_allocatedDevice && !_externalized) {
-      // Use stored device ID if available, otherwise use current device
-      int freeDeviceId = (this->_deviceId >= 0) ? this->_deviceId : deviceId;
-      CudaMemoryPool::getInstance().free((void *)this->_ptrDevice, freeDeviceId, stream);
+    if (this->_allocatedDevice) {
+      // Returned to the pool once every access of its generations is ordered.
+      leases::releaseBacking(this->_ptrDevice, stream);
+      this->_ptrDevice = nullptr;
+      this->_allocatedDevice = false;
+      this->_currentSize = 0;
     }
 
-    _ptrDevice = reinterpret_cast<char*>(CudaMemoryPool::getInstance().allocate(primaryBytes, deviceId, stream));
-    if (_ptrDevice == nullptr) {
-      std::string msg = "Can't allocate [DEVICE] memory; Error code: [" + std::to_string((int)cudaErrorMemoryAllocation) + "]";
-      THROW_EXCEPTION(msg.c_str());
-    }
+    _ptrDevice = allocateDeviceBacking(primaryBytes, deviceId, stream);
 
     // Store device ID for proper deallocation later
     this->_deviceId = deviceId;
-
-    // Use same stream as allocation for correct stream ordering
-    cudaMemsetAsync(this->_ptrDevice, 0, primaryBytes, stream);
     this->_currentSize = primaryBytes;
     this->_allocatedDevice = true;
   }
 
-  if (this->_currentSizeSecondary < secondaryBytes) {
-    if (this->_allocatedHost && !_externalized) {
-      if (_secondaryUsePlainMalloc)
-        free((void *)this->_ptrHost);
-      else {
-        auto freeResult = cudaFreeHost((void *)this->_ptrHost);
-        recordLargeWorkspaceHostFree(this, (void *)this->_ptrHost, "base-resize", freeResult);
-      }
+  if (this->_currentSizeSecondary < secondaryBytes && _offsetSecondary.load() == 0) {
+    if (this->_allocatedHost) {
+      releaseHostStorage(this, this->_ptrHost, _secondaryUsePlainMalloc, "base-resize");
+      this->_ptrHost = nullptr;
+      this->_allocatedHost = false;
+      this->_currentSizeSecondary = 0;
+      _canaryEnabled = false;
     }
 
     if (_secondaryUsePlainMalloc) {
@@ -221,14 +265,7 @@ void Workspace::init(LongType primaryBytes, LongType secondaryBytes) {
         THROW_EXCEPTION(msg.c_str());
       }
     } else {
-      auto res = cudaHostAlloc(reinterpret_cast<void **>(&_ptrHost),
-                               secondaryBytes + CANARY_SIZE, cudaHostAllocDefault);
-      if (res != 0) {
-        std::string msg = "Can't allocate [HOST] memory; Error code: [" + std::to_string(res) + "]";
-        THROW_EXCEPTION(msg.c_str());
-      }
-      trackLargeWorkspaceHostAllocation(this, _ptrHost, secondaryBytes,
-                                        secondaryBytes + CANARY_SIZE, "base-resize");
+      _ptrHost = allocatePinnedBacking(this, secondaryBytes, CANARY_SIZE, "base-resize");
     }
 
     // Host memory is CPU-accessible, use memset directly
@@ -251,55 +288,33 @@ void Workspace::freeSpills() {
   _spillsSize = 0;
   _spillsSizeSecondary = 0;
 
-  // Only fetch device/stream if there are actual spills to free.
+  // Only fetch the stream if there are actual spills to free.
   // currentStream() triggers ContextBuffers::initialize() which creates CUDA streams.
   // When called from scopeIn() on a fresh workspace (no spills), this unnecessary
   // initialization can fail with cudaErrorMemoryAllocation if GPU memory is tight
   // (e.g., after a large DSP execution that hasn't fully released pool memory).
   if (!_spills.empty()) {
-    int deviceId = (this->_deviceId >= 0) ? this->_deviceId : 0;
-    if (this->_deviceId < 0) {
-      cudaGetDevice(&deviceId);
-    }
     cudaStream_t stream = currentStream();
     for (auto v : _spills) {
-      CudaMemoryPool::getInstance().free(v, deviceId, stream);
+      // A spill can outlive its scope in a borrowed buffer that another stream still reads:
+      // it returns to the pool on a stream ordered after every recorded access.
+      leases::releaseBacking(v, stream);
     }
     _spills.clear();
   }
 
   if (!_spillsSecondary.empty()) {
-    for (auto v : _spillsSecondary) {
-      if (_secondaryUsePlainMalloc)
-        free(v);
-      else {
-        auto freeResult = cudaFreeHost(v);
-        recordLargeWorkspaceHostFree(this, v, "spill", freeResult);
-      }
-    }
+    for (auto v : _spillsSecondary) releaseHostStorage(this, v, _secondaryUsePlainMalloc, "spill");
     _spillsSecondary.clear();
   }
 }
 
 Workspace::~Workspace() {
-  if (this->_allocatedHost && !_externalized) {
-    if (_secondaryUsePlainMalloc)
-      free((void *)this->_ptrHost);
-    else {
-      auto freeResult = cudaFreeHost((void *)this->_ptrHost);
-      recordLargeWorkspaceHostFree(this, (void *)this->_ptrHost, "base-destructor", freeResult);
-    }
-  }
+  // Only owned storage is released: _allocatedHost/_allocatedDevice are false for the
+  // storage of an external workspace and true for storage init() allocated to replace it.
+  if (this->_allocatedHost) releaseHostStorage(this, this->_ptrHost, _secondaryUsePlainMalloc, "base-destructor");
 
-  if (this->_allocatedDevice && !_externalized) {
-    // Use stored device ID if available, otherwise fall back to current device
-    int deviceId = (this->_deviceId >= 0) ? this->_deviceId : 0;
-    if (this->_deviceId < 0) {
-      // Fallback: get current device if stored ID is not available
-      cudaGetDevice(&deviceId);
-    }
-    CudaMemoryPool::getInstance().free((void *)this->_ptrDevice, deviceId, currentStream());
-  }
+  if (this->_allocatedDevice) leases::releaseBacking(this->_ptrDevice, currentStream());
 
   freeSpills();
 }
@@ -334,6 +349,45 @@ void Workspace::scopeOut() {
       std::memset(_ptrHost + _currentSizeSecondary, CANARY_BYTE, CANARY_SIZE);
     }
   }
+
+  // The next scope reuses these bytes. Ending the generation turns this scope's accesses
+  // into fences that later users wait for on the GPU. Storage that a captured graph still
+  // addresses keeps its contents for the graph's replays: the leases take it over and the
+  // workspace continues on fresh storage.
+  if (this->_allocatedDevice && this->_ptrDevice != nullptr) {
+    cudaStream_t stream = currentStream();
+    if (leases::endGeneration(this->_ptrDevice, stream)) {
+      if (DebugHelper::inGraphCapture(&stream))
+        THROW_EXCEPTION("Workspace::scopeOut: DEVICE storage addressed by a captured graph cannot be replaced "
+                        "while this thread is capturing");
+      int deviceId = this->_deviceId;
+      if (deviceId < 0) cudaGetDevice(&deviceId);
+      char* replacement = allocateDeviceBacking(_currentSize, deviceId, stream);
+      DSP_DIAG(MEMORY, "WORKSPACE_STORAGE_SWAP: workspace=%p kind=device old=%p new=%p bytes=%lld",
+               (void*)this, (void*)this->_ptrDevice, (void*)replacement, static_cast<long long>(_currentSize));
+      leases::releaseBacking(this->_ptrDevice, stream);
+      this->_ptrDevice = replacement;
+      this->_deviceId = deviceId;
+    }
+  }
+
+  // The host writes reused pinned bytes directly, so they are reused only once every GPU
+  // access has completed; otherwise the workspace continues on fresh pinned storage and
+  // the old storage is freed when its accesses complete. No host wait.
+  if (this->_allocatedHost && !_secondaryUsePlainMalloc && this->_ptrHost != nullptr) {
+    const bool leased = leases::endGeneration(this->_ptrHost, nullptr);
+    if (leased || !leases::hostReusable(this->_ptrHost)) {
+      char* replacement = allocatePinnedBacking(this, _currentSizeSecondary, CANARY_SIZE, "base-swap");
+      std::memset(replacement + _currentSizeSecondary, CANARY_BYTE, CANARY_SIZE);
+      DSP_DIAG(MEMORY, "WORKSPACE_STORAGE_SWAP: workspace=%p kind=pinned-host old=%p new=%p bytes=%lld leased=%d",
+               (void*)this, (void*)this->_ptrHost, (void*)replacement,
+               static_cast<long long>(_currentSizeSecondary), leased ? 1 : 0);
+      releaseHostStorage(this, this->_ptrHost, false, "base-swap");
+      this->_ptrHost = replacement;
+      _canaryEnabled = true;
+    }
+  }
+
   _offset = 0;
   _offsetSecondary = 0;
 }
@@ -387,13 +441,7 @@ void *Workspace::allocateBytes(MemoryType type, LongType numBytes) {
             THROW_EXCEPTION(msg.c_str());
           }
         } else {
-          auto res = cudaHostAlloc(reinterpret_cast<void **>(&p), numBytes + SD_ALLOC_PADDING, cudaHostAllocDefault);
-          if (res != 0) {
-            std::string msg = "Can't allocate [HOST] memory; Error code: [" + std::to_string(res) + "]";
-            THROW_EXCEPTION(msg.c_str());
-          }
-          trackLargeWorkspaceHostAllocation(this, p, numBytes,
-                                            numBytes + SD_ALLOC_PADDING, "spill");
+          p = allocatePinnedBacking(this, numBytes, SD_ALLOC_PADDING, "spill");
         }
 
         _mutexSpills.lock();
@@ -440,6 +488,7 @@ void *Workspace::allocateBytes(MemoryType type, LongType numBytes) {
           // Re-route to HOST allocation path to keep accounting consistent
           return allocateBytes(HOST, numBytes);
         }
+        leases::registerBacking(p, static_cast<size_t>(numBytes), deviceId, leases::BackingKind::DEVICE);
 
         _mutexSpills.lock();
         _spills.push_back(p);
@@ -458,6 +507,11 @@ void *Workspace::allocateBytes(MemoryType type, LongType numBytes) {
                result, _offset.load());
 
       this->_mutexAllocation.unlock();
+
+      // Reused bytes may still be read or written by an earlier generation's work on another
+      // stream: the allocating stream waits for it on the GPU.
+      auto status = leases::orderBeforeAccess(result, static_cast<size_t>(numBytes), currentStream());
+      if (status != cudaSuccess) throwCudaFailure("Can't order reuse of [DEVICE] workspace memory", status);
 
       return result;
     } break;

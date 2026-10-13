@@ -145,8 +145,6 @@ static void meshgrid_(LaunchContext *context, const std::vector<NDArray *> &inAr
   meshgridKernel<T><<<launchDims.y, launchDims.x, launchDims.z, *context->getCudaStream()>>>(rank, dOutBuffers, dOutTadShapes, dOutTadOffsets,
                                                                    dNumTads, dInBuffers, dInShapes);
   sd::DebugHelper::checkErrorCode(context->getCudaStream(), "meshgridKernel failed");
-
-  pm.synchronize();
 }
 
 //////////////////////////////////////////////////////////////////////////

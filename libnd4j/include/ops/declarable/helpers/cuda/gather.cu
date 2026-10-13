@@ -20,11 +20,14 @@
 // @author Yurii Shyrma (iuriish@yahoo.com), created on 07.03.2019
 //
 
+#include <helpers/ConstantShapeHelper.h>
+#include <helpers/ConstantTadHelper.h>
 #include <helpers/PointersManager.h>
 #include <helpers/ShapeUtils.h>
 #include <ops/declarable/helpers/gather.h>
+#include <ops/declarable/helpers/cuda/gather_index_cast.cuh>
 
-#include <numeric>
+#include <string>
 
 #include "execution/cuda/LaunchDims.h"
 #include "helpers/DebugHelper.h"
@@ -34,33 +37,40 @@ namespace sd {
 namespace ops {
 namespace helpers {
 
+////////////////////////////////////////////////////////////////////////
+// Cross-backend gather index contract (identical to helpers/cpu/gather.cpp and to gather_nd on
+// CPU/CUDA): an out-of-range index is CLAMPED to [0, dim - 1], where dim is the size of the
+// gathered axis (per axis, never the total input length). Negative indices are not wrapped (they
+// clamp to 0); framework wrapping happens at import time. Every output element is written.
+template <typename Y>
+static SD_DEVICE SD_INLINE LongType clampGatherIndexDevice(const Y value, const LongType dim) {
+  const LongType v = static_cast<LongType>(value);
+  return v < 0 ? 0 : (v >= dim ? dim - 1 : v);
+}
+
+////////////////////////////////////////////////////////////////////////
+// Rank-1 input (axis 0): every gathered slice is one element and output shape == indices shape,
+// so output logical index i pairs with indices logical index i. All operands may be arbitrary
+// (offset/stepped) views: special buffers are already shifted and offsets are stride-derived.
 template <typename X, typename Y>
 SD_KERNEL static void gatherCudaLinearKernel(const void* vx, const LongType* xShapeInfo, const void* vy,
                                              const LongType* yShapeInfo, void* vz, const LongType* zShapeInfo) {
-  __shared__ const X* x;
-  __shared__ const Y* y;
-  __shared__ X* z;
-  __shared__ LongType xLen, yLen, zLen;
-  __shared__ LongType xRank, yRank, zRank;
-  __shared__ const LongType *xShapePtr, *xStridePtr;
+  const X* x = reinterpret_cast<const X*>(vx);
+  const Y* y = reinterpret_cast<const Y*>(vy);
+  X* z = reinterpret_cast<X*>(vz);
+
+  __shared__ LongType zLen, yRank, zRank, xDim, xStride;
   __shared__ const LongType *yShapePtr, *yStridePtr;
   __shared__ const LongType *zShapePtr, *zStridePtr;
 
   if (threadIdx.x == 0) {
-    x = reinterpret_cast<const X*>(vx);
-    z = reinterpret_cast<X*>(vz);
-    y = reinterpret_cast<const Y*>(vy);
-
-    xLen = shape::length(xShapeInfo);
-    yLen = shape::length(yShapeInfo);
     zLen = shape::length(zShapeInfo);
-
-    xRank = shape::rank(xShapeInfo);
     yRank = shape::rank(yShapeInfo);
     zRank = shape::rank(zShapeInfo);
 
-    xShapePtr = shape::shapeOf(xShapeInfo);
-    xStridePtr = shape::stride(xShapeInfo);
+    // rank-1 input: clamp limit is the size of the (only) gathered axis
+    xDim = shape::shapeOf(xShapeInfo)[0];
+    xStride = shape::stride(xShapeInfo)[0];
 
     yShapePtr = shape::shapeOf(yShapeInfo);
     yStridePtr = shape::stride(yShapeInfo);
@@ -70,51 +80,45 @@ SD_KERNEL static void gatherCudaLinearKernel(const void* vx, const LongType* xSh
   }
   __syncthreads();
 
-  auto start = blockIdx.x * blockDim.x + threadIdx.x;
-  auto step = blockDim.x * gridDim.x;
+  const LongType start = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const LongType step = static_cast<LongType>(blockDim.x) * gridDim.x;
 
-  for (LongType j = start; j < zLen; j += step) {
-    LongType zIndex, yIndex;
+  for (LongType linearIndex = start; linearIndex < zLen; linearIndex += step) {
+    LongType zOffset, yOffset;
     LongType zCoords[SD_MAX_RANK], yCoords[SD_MAX_RANK];
 
-    // Compute z coordinates and offset
-    INDEX2COORDS(j, zRank, zShapePtr, zCoords);
-    COORDS2INDEX(zRank, zStridePtr, zCoords, zIndex);
+    INDEX2COORDS(linearIndex, zRank, zShapePtr, zCoords);
+    COORDS2INDEX(zRank, zStridePtr, zCoords, zOffset);
 
-    // Compute y coordinates and offset to get the gather index
-    INDEX2COORDS(j, yRank, yShapePtr, yCoords);
-    COORDS2INDEX(yRank, yStridePtr, yCoords, yIndex);
+    INDEX2COORDS(linearIndex, yRank, yShapePtr, yCoords);
+    COORDS2INDEX(yRank, yStridePtr, yCoords, yOffset);
 
-    // Get the gather index directly from y - this is the element index to gather from x
-    LongType gatherIdx = y[yIndex];
-
-    // Bounds check: skip if gather index is out of range
-    if (gatherIdx < 0 || gatherIdx >= xLen) continue;
-
-    // For linear gather, use the gather index directly with x stride
-    // x is 1D so we just need to multiply by stride
-    LongType xIndex = gatherIdx * xStridePtr[0];
-
-    // Assign value to z
-    z[zIndex] = x[xIndex];
+    const LongType gatherIndex = clampGatherIndexDevice<Y>(y[yOffset], xDim);
+    z[zOffset] = x[gatherIndex * xStride];
   }
 }
 
 
 //////////////////////////////////////////////////////////////////////
+// Rank >= 2 input: one block per output sub-array (grid-strided). Output sub-array i (TAD over
+// every output dim except the indices dims) receives input sub-array clamp(indices[i]) (TAD over
+// every input dim except the gathered axis). numInputTads == input->sizeAt(axis) is the per-axis
+// clamp limit. TAD shapes/offsets are device-resident constant TAD packs; both TADs have the same
+// logical shape, and each side maps the shared logical element index through its own strides.
 template <typename X, typename Y>
-SD_KERNEL static void gatherCuda(const int numOfSubArrs, const int numInputTads, const void* vx, const LongType* xShapeInfo,
-                                 const LongType* xOffsets, const void* vy, const LongType* yShapeInfo, void* vz,
-                                 const LongType* zShapeInfo, const LongType* zOffsets) {
+SD_KERNEL static void gatherCuda(const LongType numOfSubArrs, const LongType numInputTads, const void* vx,
+                                 const LongType* xShapeInfo, const LongType* xOffsets, const void* vy,
+                                 const LongType* yShapeInfo, void* vz, const LongType* zShapeInfo,
+                                 const LongType* zOffsets) {
   const Y* y = reinterpret_cast<const Y*>(vy);
 
   __shared__ const X* x;
   __shared__ X* z;
-  __shared__ LongType xLen, yRank, xRank, zRank;
+  __shared__ LongType tadLen, yRank, xRank, zRank;
   __shared__ const LongType *xShapePtr, *xStridePtr, *yShapePtr, *yStridePtr, *zShapePtr, *zStridePtr;
 
   if (threadIdx.x == 0) {
-    xLen = shape::length(xShapeInfo);
+    tadLen = shape::length(xShapeInfo);
     yRank = shape::rank(yShapeInfo);
     xRank = shape::rank(xShapeInfo);
     zRank = shape::rank(zShapeInfo);
@@ -128,73 +132,72 @@ SD_KERNEL static void gatherCuda(const int numOfSubArrs, const int numInputTads,
   }
   __syncthreads();
 
-  for (LongType i = blockIdx.x; i < numOfSubArrs; i += gridDim.x) {
+  // block-uniform loop bound: every thread of a block reaches the same barriers
+  for (LongType subArrIndex = blockIdx.x; subArrIndex < numOfSubArrs; subArrIndex += gridDim.x) {
     if (threadIdx.x == 0) {
-      LongType yIndex;
+      LongType yOffset;
       LongType yCoords[SD_MAX_RANK];
 
-      // Calculate y index to get the gather index value
-      INDEX2COORDS(i, yRank, yShapePtr, yCoords);
-      COORDS2INDEX(yRank, yStridePtr, yCoords, yIndex);
+      INDEX2COORDS(subArrIndex, yRank, yShapePtr, yCoords);
+      COORDS2INDEX(yRank, yStridePtr, yCoords, yOffset);
 
-      // Get the gather index directly from y - this is the TAD index to gather from input
-      LongType gatherIdx = y[yIndex];
+      // index read on device and clamped per axis (never skipped)
+      const LongType gatherIndex = clampGatherIndexDevice<Y>(y[yOffset], numInputTads);
 
-      // Bounds-clamp to prevent OOB access on xOffsets array
-      if (gatherIdx < 0) gatherIdx = 0;
-      if (gatherIdx >= numInputTads) gatherIdx = numInputTads - 1;
-
-      // Use gather index directly to look up input TAD offset
-      // Use i directly for output TAD offset (output TADs are in order)
-      x = reinterpret_cast<const X*>(vx) + xOffsets[gatherIdx];
-      z = reinterpret_cast<X*>(vz) + zOffsets[i];
+      x = reinterpret_cast<const X*>(vx) + xOffsets[gatherIndex];
+      z = reinterpret_cast<X*>(vz) + zOffsets[subArrIndex];
     }
     __syncthreads();
 
-    // Copy data from x to z
-    for (LongType j = threadIdx.x; j < xLen; j += blockDim.x) {
-      LongType zIndex, xIndex;
+    for (LongType elementIndex = threadIdx.x; elementIndex < tadLen; elementIndex += blockDim.x) {
+      LongType zOffset, xOffset;
       LongType zCoords[SD_MAX_RANK], xCoords[SD_MAX_RANK];
 
-      // Calculate z index
-      INDEX2COORDS(j, zRank, zShapePtr, zCoords);
-      COORDS2INDEX(zRank, zStridePtr, zCoords, zIndex);
+      INDEX2COORDS(elementIndex, zRank, zShapePtr, zCoords);
+      COORDS2INDEX(zRank, zStridePtr, zCoords, zOffset);
 
-      // Calculate x index
-      INDEX2COORDS(j, xRank, xShapePtr, xCoords);
-      COORDS2INDEX(xRank, xStridePtr, xCoords, xIndex);
+      INDEX2COORDS(elementIndex, xRank, xShapePtr, xCoords);
+      COORDS2INDEX(xRank, xStridePtr, xCoords, xOffset);
 
-      // Copy value
-      z[zIndex] = x[xIndex];
+      z[zOffset] = x[xOffset];
     }
+    // protect the shared x/z sub-array pointers before thread 0 rewrites them
     __syncthreads();
   }
 }
 
-
+//////////////////////////////////////////////////////////////////////
 template <typename X, typename Y>
-SD_HOST static void gatherCudaLinear(const cudaStream_t* stream, const void* vx, const LongType* xShapeInfo,
+SD_HOST static void gatherCudaLinear(cudaStream_t* stream, const void* vx, const LongType* xShapeInfo,
                                      const void* vy, const LongType* yShapeInfo, void* vz,
-                                     const LongType* zShapeInfo) {
- //note gather linear and gather are different kernels
-   dim3 gatherLinear = getLaunchDims("gather_linear");
-  gatherCudaLinearKernel<X, Y><<<gatherLinear.y, gatherLinear.x, gatherLinear.z, *stream>>>(vx, xShapeInfo, vy, yShapeInfo, vz, zShapeInfo);
-  DebugHelper::checkErrorCode(const_cast<cudaStream_t *>(stream),"gatherCudaLinearKernel failed");
-
+                                     const LongType* zShapeInfo, const LongType outputLength) {
+  if (outputLength <= 0) return;
+  // x = min(GRID_SIZE_GATHER_LINEAR cap, ceil(len / threads)), y = threads, z = shared; every
+  // value (including env overrides) is validated by getGridStrideLaunchDims. The kernel is
+  // grid-strided, so any positive grid covers the whole output.
+  const dim3 launchDims = getGridStrideLaunchDims("gather_linear", outputLength);
+  gatherCudaLinearKernel<X, Y><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(vx, xShapeInfo, vy, yShapeInfo,
+                                                                                      vz, zShapeInfo);
+  if (!DebugHelper::inGraphCapture(stream)) {
+    DebugHelper::checkGlobalErrorCode("gatherCudaLinearKernel failed");
+  }
 }
 
 //////////////////////////////////////////////////////////////////////
 template <typename X, typename Y>
-SD_HOST static void gatherCudaLauncher(const cudaStream_t* stream, const int numOfSubArrs, const int numInputTads,
-                                       const void* vx,
-                                       const LongType* xShapeInfo, const LongType* xOffsets, const void* vy,
-                                       const LongType* yShapeInfo, void* vz, const LongType* zShapeInfo,
-                                       const LongType* zOffsets) {
-  dim3 gatherLinear = getGatherLinear(numOfSubArrs);
-  gatherCuda<X, Y><<<gatherLinear.y, gatherLinear.x, gatherLinear.z, *stream>>>(numOfSubArrs, numInputTads, vx, xShapeInfo, xOffsets, vy,
-                                                                        yShapeInfo, vz, zShapeInfo, zOffsets);
-  DebugHelper::checkErrorCode(const_cast<cudaStream_t *>(stream),"gatherCudaLauncher failed");
-
+SD_HOST static void gatherCudaLauncher(cudaStream_t* stream, const LongType numOfSubArrs,
+                                       const LongType numInputTads, const void* vx, const LongType* xShapeInfo,
+                                       const LongType* xOffsets, const void* vy, const LongType* yShapeInfo, void* vz,
+                                       const LongType* zShapeInfo, const LongType* zOffsets) {
+  if (numOfSubArrs <= 0) return;
+  // getGatherLinear returns x = blocks (one per sub-array, capped to INT_MAX or the validated
+  // GRID_SIZE_GATHER override), y = threads, z = shared; the kernel grid-strides over the rest.
+  const dim3 launchDims = getGatherLinear(numOfSubArrs);
+  gatherCuda<X, Y><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
+      numOfSubArrs, numInputTads, vx, xShapeInfo, xOffsets, vy, yShapeInfo, vz, zShapeInfo, zOffsets);
+  if (!DebugHelper::inGraphCapture(stream)) {
+    DebugHelper::checkGlobalErrorCode("gatherCudaLauncher failed");
+  }
 }
 
 //////////////////////////////////////////////////////////////////////
@@ -206,92 +209,118 @@ void gather(LaunchContext* context, NDArray* input, NDArray* indices, NDArray* o
   LongType axis = numOfIntArgs > 0 ? intArgs[0] : 0;
   if (axis < 0) axis += inputRank;
 
-  // Special handling for 1D input with axis=0 (matches CPU implementation)
-  // This handles cases like gathering from shape arrays where we want flat indexing
-  bool is1DFlatGather = (inputRank == 1 && axis == 0);
+  // Clamp limit: size of the gathered axis (for rank-1 input this equals the length).
+  const LongType dimSize = input->sizeAt(axis);
 
-  if (indices == nullptr && numOfIntArgs == 2) {  // scalar case
-    NDArray* scalar = (*input)(intArgs[1], {axis});
+  // NOTE: eager index validation (checkIndices=true) is done in the generic gather op only when
+  // the indices are already host-visible; every kernel below clamps so gather stays memory-safe
+  // and backend-consistent when validation is off, skipped, or the indices are device-only.
+
+  if (indices == nullptr && numOfIntArgs == 2) {
+    // Single int-arg index: a host value, so it is clamped on the host (no device read, no sync).
+    // The sub-array view + assign is an on-stream device copy.
+    const LongType hostIndex = intArgs[1] < 0 ? 0 : (intArgs[1] >= dimSize ? dimSize - 1 : intArgs[1]);
+    NDArray* scalar = (*input)(hostIndex, {axis});
     output->assign(scalar);
     delete scalar;
-  } else if (indices != nullptr && is1DFlatGather) {
-    // 1D input with axis=0: use GPU kernel for flat indexing.
-    // Handles both scalar and non-scalar indices entirely on the GPU,
-    // avoiding syncToHost which breaks CUDA graph capture (error 906).
-    // Critical for shape_of → gather patterns in transformers.
-    NDArray::prepareSpecialUse({output}, {input, indices});
-    BUILD_DOUBLE_SELECTOR(
-        input->dataType(), indices->dataType(), gatherCudaLinear,
-        (context->getCudaStream(), input->specialBuffer(), input->specialShapeInfo(), indices->specialBuffer(),
-         indices->specialShapeInfo(), output->specialBuffer(), output->specialShapeInfo()),
-        SD_COMMON_TYPES, SD_INDEXING_TYPES);
-    NDArray::registerSpecialUse({output}, {input, indices});
-  } else if (indices != nullptr && indices->isScalar()) {
-    // Scalar indices for multi-dim input — must sync to host to read the index value.
-    // This path is NOT captured by CUDA graphs (host-only work).
-    indices->syncToHost();
-    input->syncToHost();
-
-    NDArray* inSubArr = (*input)(indices->e<LongType>(0), {axis});
-    output->assign(inSubArr);
-    delete inSubArr;
-  } else {
-    NDArray* pIndices = const_cast<NDArray*>(indices);
-    if (indices == nullptr) {
-      std::vector<LongType> firstShape = {numOfIntArgs - 1};
-      std::vector<double> data =  std::vector<double>(intArgs.begin() + 1, intArgs.end());
-      pIndices = new NDArray(input->ordering(),firstShape,
-                             data, INT64, input->getContext());
-    }
-    std::vector<LongType> dimsOut(pIndices->rankOf());
-    std::iota(dimsOut.begin(), dimsOut.end(), axis);  // fill with axis, axis+1, ... axis+pIndices->rankOf()-1
-
-    const LongType numOfSubArrs = pIndices->lengthOf();
-
-    LongType *outSubArrShapeInfo(nullptr), *inSubArrShapeInfo(nullptr), *outSubArrOffsets(nullptr),
-        *inSubArrOffsets(nullptr);
-    input->getSubArrShapeAndOffsets({axis}, inSubArrShapeInfo, inSubArrOffsets);
-    output->getSubArrShapeAndOffsets(dimsOut, outSubArrShapeInfo, outSubArrOffsets);
-    // Number of input TADs along the gather axis — used for bounds checking in the kernel
-    const int numInputTads = static_cast<int>(input->sizeAt(axis));
-    if (output->rankOf() > 1) {
-      PointersManager manager(context, "gather");
-      auto xShapeInfo = reinterpret_cast<LongType*>(
-          manager.replicatePointer(inSubArrShapeInfo, shape::shapeInfoByteLength(inSubArrShapeInfo)));
-      auto zShapeInfo = reinterpret_cast<LongType*>(
-          manager.replicatePointer(outSubArrShapeInfo, shape::shapeInfoByteLength(outSubArrShapeInfo)));
-      auto xOffsets = reinterpret_cast<LongType*>(manager.replicatePointer(
-          inSubArrOffsets, (input->lengthOf() / shape::length(inSubArrShapeInfo)) * sizeof(LongType)));
-      auto zOffsets = reinterpret_cast<LongType*>(manager.replicatePointer(
-          outSubArrOffsets, (output->lengthOf() / shape::length(outSubArrShapeInfo)) * sizeof(LongType)));
-
-      NDArray::prepareSpecialUse({output}, {input, pIndices});
-      BUILD_DOUBLE_SELECTOR(
-          input->dataType(), pIndices->dataType(), gatherCudaLauncher,
-          (context->getCudaStream(), numOfSubArrs, numInputTads, input->specialBuffer(), xShapeInfo, xOffsets,
-           pIndices->specialBuffer(), pIndices->specialShapeInfo(), output->specialBuffer(), zShapeInfo, zOffsets),
-          SD_COMMON_TYPES, SD_INDEXING_TYPES);
-      NDArray::registerSpecialUse({output}, {input, pIndices});
-      manager.synchronize();
-    } else {
-      NDArray::prepareSpecialUse({output}, {input, pIndices});
-      BUILD_DOUBLE_SELECTOR(
-          input->dataType(), pIndices->dataType(), gatherCudaLinear,
-          (context->getCudaStream(), input->specialBuffer(), input->specialShapeInfo(), pIndices->specialBuffer(),
-           pIndices->specialShapeInfo(), output->specialBuffer(), output->specialShapeInfo()),
-          SD_COMMON_TYPES, SD_INDEXING_TYPES);
-      NDArray::registerSpecialUse({output}, {input, pIndices});
-    }
-
-    // Free sub-array shape/offset arrays allocated by getSubArrShapeAndOffsets.
-    // Uses RELEASE to match ALLOCATE (handles workspace vs heap correctly).
-    RELEASE(inSubArrShapeInfo, input->getContext()->getWorkspace());
-    RELEASE(inSubArrOffsets, input->getContext()->getWorkspace());
-    RELEASE(outSubArrShapeInfo, output->getContext()->getWorkspace());
-    RELEASE(outSubArrOffsets, output->getContext()->getWorkspace());
-
-    if (indices == nullptr) delete pIndices;
+    return;
   }
+
+  // Device path for indices arrays (any rank, including scalar) and int-arg index vectors.
+  // PointersManager owns only the replicated int-arg index table: replicatePointer issues an
+  // on-stream H2D copy (staged through the capture host workspace under graph capture) and the
+  // destructor frees through the stream-ordered pool, so the table outlives the kernel without a
+  // host synchronization.
+  PointersManager manager(context, "gather");
+  cudaStream_t* stream = context->getCudaStream();
+
+  NDArray::prepareSpecialUse({output}, {input, indices});
+
+  const void* yBuffer = nullptr;
+  const LongType* yShapeInfo = nullptr;
+  DataType yType = INT64;
+  LongType indicesRank = 0;
+  LongType numIndices = 0;
+  if (indices != nullptr) {
+    // INT32/INT64 in place; any other integer dtype widened on-stream to a dense INT64 temporary
+    // owned by `manager` (CPU value semantics, see gather_index_cast.cuh).
+    gatherResolveDeviceIndices(context, manager, indices, yBuffer, yShapeInfo, yType, "gather");
+    indicesRank = indices->rankOf();
+    numIndices = indices->lengthOf();
+  } else {
+    // int-arg vector (numOfIntArgs > 2 here; the shape function gives it rank 1)
+    numIndices = numOfIntArgs - 1;
+    indicesRank = 1;
+    yBuffer = manager.replicatePointer(intArgs.data() + 1, static_cast<size_t>(numIndices) * sizeof(LongType));
+    yShapeInfo = ConstantShapeHelper::getInstance().bufferForShapeInfo(INT64, 'c', {numIndices})->special();
+    yType = INT64;
+  }
+
+  if (inputRank == 1) {
+    // Rank-1 input: element gather (output shape == indices shape). Routed on INPUT rank: the
+    // linear kernel indexes x through its single stride and clamps to the axis size.
+    BUILD_DOUBLE_SELECTOR(input->dataType(), yType, gatherCudaLinear,
+                          (stream, input->specialBuffer(), input->specialShapeInfo(), yBuffer, yShapeInfo,
+                           output->specialBuffer(), output->specialShapeInfo(), output->lengthOf()),
+                          SD_COMMON_TYPES, SD_INDEXING_TYPES);
+  } else {
+    // Rank >= 2 input. Input sub-arrays: TADs over every dim except the axis (sizeAt(axis) of
+    // them). Output sub-arrays: TADs over every dim except [axis, axis + indicesRank) (one per
+    // index; scalar indices -> the whole output is a single TAD). Constant TAD packs carry
+    // device-resident shapes/offsets built with the same sub-array algorithm as
+    // getSubArrShapeAndOffsets, so no host tables are replicated and nothing host-side must
+    // outlive the launch.
+    std::vector<LongType> inTadDims;
+    inTadDims.reserve(static_cast<size_t>(inputRank - 1));
+    for (LongType d = 0; d < inputRank; d++) {
+      if (d != axis) inTadDims.push_back(d);
+    }
+    const LongType outputRank = output->rankOf();
+    std::vector<LongType> outTadDims;
+    outTadDims.reserve(static_cast<size_t>(outputRank));
+    for (LongType d = 0; d < outputRank; d++) {
+      if (d < axis || d >= axis + indicesRank) outTadDims.push_back(d);
+    }
+
+    auto inPack = ConstantTadHelper::getInstance().tadForDimensions(input->shapeInfo(), &inTadDims);
+    auto outPack = ConstantTadHelper::getInstance().tadForDimensions(output->shapeInfo(), &outTadDims);
+
+    const LongType inTadLen = shape::length(inPack->primaryShapeInfo());
+    const LongType outTadLen = shape::length(outPack->primaryShapeInfo());
+    if (inTadLen != outTadLen || inPack->numberOfTads() != dimSize || outPack->numberOfTads() != numIndices) {
+      std::string error = "gather: sub-array mismatch - input TAD length ";
+      error += std::to_string(inTadLen);
+      error += " x ";
+      error += std::to_string(inPack->numberOfTads());
+      error += " (axis size ";
+      error += std::to_string(dimSize);
+      error += "), output TAD length ";
+      error += std::to_string(outTadLen);
+      error += " x ";
+      error += std::to_string(outPack->numberOfTads());
+      error += " (indices ";
+      error += std::to_string(numIndices);
+      error += "). Input shape: ";
+      error += ShapeUtils::shapeAsString(input->shapeInfo());
+      error += ", Output shape: ";
+      error += ShapeUtils::shapeAsString(output->shapeInfo());
+      error += ", axis: ";
+      error += std::to_string(axis);
+      THROW_EXCEPTION(error.c_str());
+    }
+
+    const LongType* xTadShapeInfo = inPack->specialShapeInfo();
+    const LongType* xTadOffsets = inPack->specialOffsets();
+    const LongType* zTadShapeInfo = outPack->specialShapeInfo();
+    const LongType* zTadOffsets = outPack->specialOffsets();
+
+    BUILD_DOUBLE_SELECTOR(input->dataType(), yType, gatherCudaLauncher,
+                          (stream, numIndices, dimSize, input->specialBuffer(), xTadShapeInfo, xTadOffsets, yBuffer,
+                           yShapeInfo, output->specialBuffer(), zTadShapeInfo, zTadOffsets),
+                          SD_COMMON_TYPES, SD_INDEXING_TYPES);
+  }
+
+  NDArray::registerSpecialUse({output}, {input, indices});
 }
 
 }  // namespace helpers

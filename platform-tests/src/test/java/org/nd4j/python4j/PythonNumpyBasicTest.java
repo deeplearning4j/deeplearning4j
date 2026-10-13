@@ -34,7 +34,6 @@ import org.nd4j.nativeblas.OpaqueDataBuffer;
 import org.nd4j.python4j.numpy.NumpyArray;
 
 import javax.annotation.concurrent.NotThreadSafe;
-import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -174,17 +173,12 @@ public class PythonNumpyBasicTest {
             throw new IllegalStateException("Cannot ge device pointer for non-CUDA device");
         }
 
-        //Use reflection here as OpaqueDataBuffer is only available on BaseCudaDataBuffer and BaseCpuDataBuffer - not DataBuffer/BaseDataBuffer
-        // due to it being defined in nd4j-native-api, not nd4j-api
-        try {
-            Class<?> c = Class.forName("org.nd4j.linalg.jcublas.buffer.BaseCudaDataBuffer");
-            Method m = c.getMethod("getOpaqueDataBuffer");
-            OpaqueDataBuffer db = (OpaqueDataBuffer) m.invoke(array.data());
-            long address = db.specialBuffer().address();
-            return address;
-        } catch (Throwable t){
-            throw new RuntimeException("Error getting OpaqueDataBuffer", t);
+        // DataBuffer.opaqueBuffer() is the backend-neutral public accessor for the native buffer.
+        OpaqueDataBuffer db = array.data().opaqueBuffer();
+        if (db == null) {
+            throw new IllegalStateException("No OpaqueDataBuffer for " + array.data().getClass().getName());
         }
+        return db.specialBuffer().address();
     }
 
 

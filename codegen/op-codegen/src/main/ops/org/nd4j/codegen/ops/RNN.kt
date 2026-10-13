@@ -181,6 +181,30 @@ fun SDRNN() = Namespace("RNN") {
 
 
     val namespaceJavaPackage = "org.nd4j.linalg.api.ops.impl.layers.recurrent"
+    Op("gruWithOptions") {
+        javaPackage = namespaceJavaPackage
+        javaOpClass = "GRU"
+        Input(NUMERIC, "x") { description = "Sequence-major input [time,batch,input]" }
+        Input(NUMERIC, "hLast") { description = "Initial state [batch,hidden]" }
+        Input(NUMERIC, "Wx") { description = "Input weights [input,3*hidden], gates [r,u,c]" }
+        Input(NUMERIC, "Wh") { description = "Recurrent weights [hidden,3*hidden], gates [r,u,c]" }
+        Input(NUMERIC, "biases") { description = "Combined biases [3*hidden]" }
+        Input(NUMERIC, "recurrentCellBias") { description = "Optional recurrent candidate bias [hidden]; may be null"; defaultValue = null }
+        Input(INT, "sequenceLengths") { description = "Optional integer [batch] lengths in [0,time]; may be null"; defaultValue = null }
+        Arg(BOOL, "linearBeforeReset") { description = "Select reset-after-linear versus reset-before-linear" }
+        Arg(INT, "gateActivation") { description = "lstmLayer activation ID 0..10 (default sigmoid=2)" }
+        Arg(INT, "candidateActivation") { description = "lstmLayer activation ID 0..10 (default tanh=0)" }
+        Arg(NUMERIC, "clip") { description = "Preactivation clipping threshold; -1 disables, 0 clips to zero" }
+        Arg(NUMERIC, "gateAlpha") { description = "Gate activation alpha" }
+        Arg(NUMERIC, "gateBeta") { description = "Gate activation beta" }
+        Arg(NUMERIC, "candidateAlpha") { description = "Candidate activation alpha" }
+        Arg(NUMERIC, "candidateBeta") { description = "Candidate activation beta" }
+        Output(NUMERIC, "h") { description = "[time,batch,hidden]; zero outside each valid prefix" }
+        Doc(Language.ANY, DocScope.ALL) {
+            """Configurable GRU using the existing lstmLayer activation implementations. Does not alter the legacy gru overload."""
+        }
+    }
+
     Op("gruCell") {
         javaPackage = namespaceJavaPackage
         javaOpClass = "GRUCell"

@@ -45,6 +45,24 @@ namespace graph {
 
 Status NativeDynamicShapePlan::platformExecuteSlot(const NativeSlot& slot,
                                                    Context& context) {
+  // An eager slot reads and writes the LIVE buffers. A drifted in-place
+  // external whose replayed writes still sit only in its captured copy
+  // (flushReboundWritebacks defers them to the last writer's range) is
+  // published first, ordered onto this slot's stream - no host wait.
+  if (!pendingReboundWritebacks_.empty() && slots_ != nullptr && numSlots_ > 0 &&
+      &slot >= slots_ && &slot < slots_ + numSlots_) {
+    const int slotIndex = static_cast<int>(&slot - slots_);
+    void* liveStream = dspGetExecutionStream();
+    const cudaStream_t orderStream =
+        liveStream != nullptr ? reinterpret_cast<cudaStream_t>(liveStream) : cudaStreamPerThread;
+    const std::string writebackError = flushDirtyReboundWritebacks(slotIndex, orderStream);
+    if (!writebackError.empty()) {
+      DSP_DIAG(EXECUTE, "platformExecuteSlot: REBOUND write-back before slot %d (%s) failed: %s",
+               slotIndex, slot.ident.opName.c_str(), writebackError.c_str());
+      return Status::KERNEL_FAILURE;
+    }
+  }
+
   // During warmup, record the CUDA provenance of every pointer handed to the op.
   // This is intentionally diagnostic-only: it identifies cross-device slot
   // allocation before the asynchronous kernel can report an opaque error 700.
@@ -60,7 +78,12 @@ Status NativeDynamicShapePlan::platformExecuteSlot(const NativeSlot& slot,
     auto logPointer = [&](const char* kind, int index, NDArray* array) {
       if (array == nullptr || array->isEmpty()) return;
       auto* buffer = array->dataBuffer();
-      void* pointer = array->specialBuffer();
+      // The raw storage pointer: specialBuffer() would sync or migrate the
+      // storage this diagnostic only reports.
+      void* pointer = nullptr;
+      if (buffer != nullptr && buffer->special() != nullptr) {
+        pointer = static_cast<int8_t*>(buffer->special()) + array->offset() * array->sizeOfT();
+      }
       if (buffer == nullptr || pointer == nullptr) {
         DSP_DIAG(EXECUTE,
                  "SLOT_POINTER_PROVENANCE op=%s kind=%s[%d] ptr=%p currentDevice=%d "
@@ -99,6 +122,12 @@ Status NativeDynamicShapePlan::platformExecuteSlot(const NativeSlot& slot,
       logPointer("output", i, outputs[i]);
     }
   }
+
+  // A random slot needs the generator armed by bindRandomGenerator for this execution.
+  // Its draws read the plan generator's device-resident state in place; the few ops that use
+  // it on the host read only the never-advancing root or write the host value
+  // (NativeSlot::readsGeneratorStateOnHost), so no host catch-up is needed here.
+  requireBoundRandomGeneratorForSlot(slot);
 
   // Runtime-controlled slice-family ops materialize begin/size tensors on the
   // host inside execute(). Composite replay normally suppresses D2H synchronization,

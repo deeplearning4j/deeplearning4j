@@ -23,6 +23,7 @@ import org.nd4j.common.tests.tags.NativeTag;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.impl.loss.DistillationKLLoss;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.factory.Nd4jBackend;
 import org.nd4j.linalg.ops.transforms.Transforms;
@@ -411,5 +412,229 @@ public class TestBugFixes20260702 extends BaseOpValidation {
                     .addFloatingPointArguments(4.0, 0.5)
                     .build());
         }, "rank-1 input must throw a Java exception, not kill the JVM");
+    }
+
+    // ── Hard-label CE term + teacher gradient vs a double-precision reference (every backend) ──
+
+    /**
+     * Double-precision reference of distillation_kl_loss / distillation_kl_loss_grad over row-major
+     * [rows, V] data. Returns {loss}, dL/dStudent, dL/dTeacher. Labels are class indices; a label
+     * outside [0, V) contributes no CE term but the row still counts in the mean.
+     */
+    private static double[][] distillationReference(double[] s, double[] t, double[] labels, int rows, int v,
+                                                    double temp, double alpha) {
+        boolean ce = labels != null && alpha < 1.0;
+        double klSum = 0, ceSum = 0;
+        double[] dS = new double[rows * v];
+        double[] dT = new double[rows * v];
+        for (int r = 0; r < rows; r++) {
+            double[] lps = logSoftmax(s, r * v, v, temp);
+            double[] lpt = logSoftmax(t, r * v, v, temp);
+            double kl = 0;
+            for (int c = 0; c < v; c++) kl += Math.exp(lpt[c]) * (lpt[c] - lps[c]);
+            klSum += kl;
+            int label = -1;
+            double[] ls1 = null;
+            if (ce) {
+                double lv = labels[r];
+                label = (lv > -1 && lv < v) ? (int) lv : -1;
+                ls1 = logSoftmax(s, r * v, v, 1.0);
+                if (label >= 0) ceSum += -ls1[label];
+            }
+            for (int c = 0; c < v; c++) {
+                double ps = Math.exp(lps[c]), pt = Math.exp(lpt[c]);
+                double g = alpha * temp * (ps - pt);
+                if (label >= 0) g += (1 - alpha) * (Math.exp(ls1[c]) - (c == label ? 1 : 0));
+                dS[r * v + c] = g / rows;
+                dT[r * v + c] = alpha * temp * pt * ((lpt[c] - lps[c]) - kl) / rows;
+            }
+        }
+        double loss = alpha * temp * temp * (klSum / rows) + (1 - alpha) * (ceSum / rows);
+        return new double[][]{{loss}, dS, dT};
+    }
+
+    private static double[] logSoftmax(double[] x, int offset, int v, double temp) {
+        double max = Double.NEGATIVE_INFINITY;
+        for (int c = 0; c < v; c++) max = Math.max(max, x[offset + c] / temp);
+        double sum = 0;
+        for (int c = 0; c < v; c++) sum += Math.exp(x[offset + c] / temp - max);
+        double lse = Math.log(sum);
+        double[] out = new double[v];
+        for (int c = 0; c < v; c++) out[c] = x[offset + c] / temp - max - lse;
+        return out;
+    }
+
+    /** Logical C-order values of any array/view, as doubles. */
+    private static double[] flatC(INDArray a) {
+        return a.castTo(DataType.DOUBLE).dup('c').reshape(a.length()).toDoubleVector();
+    }
+
+    private static void assertClose(double[] expected, INDArray actual, double tol, String what) {
+        double[] got = flatC(actual);
+        assertEquals(expected.length, got.length, what + ": length");
+        for (int i = 0; i < expected.length; i++) {
+            double err = Math.abs(expected[i] - got[i]);
+            assertTrue(err <= tol * Math.max(1.0, Math.abs(expected[i])),
+                    what + "[" + i + "]: expected " + expected[i] + " got " + got[i] + " (err " + err + ")");
+        }
+    }
+
+    /** Runs forward + grad and checks both against {@link #distillationReference}. */
+    private static void checkDistillationAgainstReference(INDArray student, INDArray teacher, INDArray labels,
+                                                          double temp, double alpha, double tol) {
+        int v = (int) student.size(student.rank() - 1);
+        int rows = (int) (student.length() / v);
+        double[][] ref = distillationReference(flatC(student), flatC(teacher),
+                labels == null ? null : flatC(labels), rows, v, temp, alpha);
+
+        DynamicCustomOp.DynamicCustomOpsBuilder fwd = DynamicCustomOp.builder("distillation_kl_loss")
+                .addFloatingPointArguments(temp, alpha);
+        DynamicCustomOp.DynamicCustomOpsBuilder bwd = DynamicCustomOp.builder("distillation_kl_loss_grad")
+                .addFloatingPointArguments(temp, alpha);
+        if (labels == null) {
+            fwd.addInputs(student, teacher);
+            bwd.addInputs(student, teacher);
+        } else {
+            fwd.addInputs(student, teacher, labels);
+            bwd.addInputs(student, teacher, labels);
+        }
+        INDArray loss = Nd4j.scalar(student.dataType(), 0.0);
+        Nd4j.exec(fwd.addOutputs(loss).build());
+        INDArray dS = Nd4j.create(student.dataType(), student.shape());
+        INDArray dT = Nd4j.create(teacher.dataType(), student.shape());
+        Nd4j.exec(bwd.addOutputs(dS, dT).build());
+
+        assertClose(ref[0], loss, tol, "loss");
+        assertClose(ref[1], dS, tol, "dL/dStudent");
+        assertClose(ref[2], dT, tol, "dL/dTeacher");
+        double maxTeacher = 0;
+        for (double g : ref[2]) maxTeacher = Math.max(maxTeacher, Math.abs(g));
+        assertTrue(maxTeacher > 1e-4, "reference teacher gradient must be nonzero for this case");
+        assertTrue(Transforms.abs(dT.castTo(DataType.DOUBLE)).maxNumber().doubleValue() > 1e-4,
+                "dL/dTeacher must be nonzero (KL(teacher || student) depends on the teacher)");
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testDistillationKLLossHardLabelsRank2MatchesReference(Nd4jBackend backend) {
+        // alpha < 1 with labels adds the hard-label CE term; labels -1 and 7 are out of range for
+        // V = 5 and contribute nothing, but their rows still count in the mean.
+        Nd4j.getRandom().setSeed(20260702L);
+        INDArray student = Nd4j.randn(DataType.DOUBLE, 4, 5).muli(2.0);
+        INDArray teacher = Nd4j.randn(DataType.DOUBLE, 4, 5).muli(2.0);
+        INDArray labels = Nd4j.createFromArray(1.0, 4.0, -1.0, 7.0);
+        checkDistillationAgainstReference(student, teacher, labels, 2.0, 0.3, 1e-9);
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testDistillationKLLossHardLabelsRank3MatchesReference(Nd4jBackend backend) {
+        // Rank 3 [B,S,V] with [B,S] labels; the teacher is a permuted (non-contiguous) view, so every
+        // backend must pair elements by logical index rather than by raw buffer position.
+        Nd4j.getRandom().setSeed(42L);
+        int B = 2, S = 3, V = 6;
+        INDArray student = Nd4j.randn(DataType.DOUBLE, B, S, V).muli(1.5);
+        INDArray teacher = Nd4j.randn(DataType.DOUBLE, B, V, S).muli(1.5).permute(0, 2, 1);
+        INDArray labels = Nd4j.createFromArray(new double[][]{{0, 5, 2}, {3, 1, 4}});
+        checkDistillationAgainstReference(student, teacher, labels, 3.0, 0.25, 1e-9);
+        // alpha = 1 disables the CE term even when labels are supplied.
+        checkDistillationAgainstReference(student, teacher, labels, 3.0, 1.0, 1e-9);
+        // No labels: KD term only, with the (1 - alpha) CE weight multiplying zero.
+        checkDistillationAgainstReference(student, teacher, null, 3.0, 0.25, 1e-9);
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testDistillationKLLossHardLabelsFloatRank3MatchesReference(Nd4jBackend backend) {
+        // FLOAT logits with HALF class-index labels (small integers are exact in half); a wider vocab
+        // spans several warps per row on GPU backends.
+        Nd4j.getRandom().setSeed(7L);
+        int B = 2, S = 4, V = 300;
+        INDArray student = Nd4j.randn(DataType.FLOAT, B, S, V);
+        INDArray teacher = Nd4j.randn(DataType.FLOAT, B, S, V);
+        INDArray labels = Nd4j.createFromArray(new float[][]{{0, 17, 299, 150}, {42, -1, 300, 7}})
+                .castTo(DataType.HALF);
+        checkDistillationAgainstReference(student, teacher, labels, 2.0, 0.6, 1e-4);
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testDistillationKLLossShortLabelsThrowsJavaException(Nd4jBackend backend) {
+        // Rank-3 logits need one label per [B,S] row. [B] labels used to be read out of range inside
+        // a parallel region on CPU (std::terminate); they must now raise a Java exception.
+        INDArray student = Nd4j.randn(DataType.DOUBLE, 2, 3, 4);
+        INDArray teacher = Nd4j.randn(DataType.DOUBLE, 2, 3, 4);
+        INDArray labels = Nd4j.createFromArray(1.0, 2.0);
+        assertThrows(Exception.class, () -> Nd4j.exec(DynamicCustomOp.builder("distillation_kl_loss")
+                .addInputs(student, teacher, labels)
+                .addOutputs(Nd4j.scalar(DataType.DOUBLE, 0.0))
+                .addFloatingPointArguments(2.0, 0.5)
+                .build()), "short hard labels must throw for the forward op");
+        assertThrows(Exception.class, () -> Nd4j.exec(DynamicCustomOp.builder("distillation_kl_loss_grad")
+                .addInputs(student, teacher, labels)
+                .addOutputs(Nd4j.create(DataType.DOUBLE, 2, 3, 4), Nd4j.create(DataType.DOUBLE, 2, 3, 4))
+                .addFloatingPointArguments(2.0, 0.5)
+                .build()), "short hard labels must throw for the grad op");
+        // A teacher whose length differs from the student's must also be rejected.
+        INDArray shortTeacher = Nd4j.randn(DataType.DOUBLE, 2, 3, 3);
+        assertThrows(Exception.class, () -> Nd4j.exec(DynamicCustomOp.builder("distillation_kl_loss")
+                .addInputs(student, shortTeacher)
+                .addOutputs(Nd4j.scalar(DataType.DOUBLE, 0.0))
+                .addFloatingPointArguments(2.0, 0.5)
+                .build()), "mismatched teacher length must throw");
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testDistillationKLLossIntegerHardLabelsMatchReference(Nd4jBackend backend) {
+        // Hard labels are class indices, so INT32 / INT64 / INT8 storage must be accepted and decoded
+        // exactly like float labels (valid only in [0, V)); -1 and V are out of range.
+        Nd4j.getRandom().setSeed(11L);
+        int B = 2, S = 3, V = 7;
+        INDArray student = Nd4j.randn(DataType.DOUBLE, B, S, V).muli(1.5);
+        INDArray teacher = Nd4j.randn(DataType.DOUBLE, B, S, V).muli(1.5);
+        int[][] classIds = {{0, 6, -1}, {3, 7, 2}};
+        for (DataType labelType : new DataType[]{DataType.INT32, DataType.INT64, DataType.INT8}) {
+            INDArray labels = Nd4j.createFromArray(classIds).castTo(labelType);
+            checkDistillationAgainstReference(student, teacher, labels, 2.5, 0.4, 1e-9);
+        }
+        INDArray floatStudent = student.castTo(DataType.FLOAT);
+        INDArray floatTeacher = teacher.castTo(DataType.FLOAT);
+        checkDistillationAgainstReference(floatStudent, floatTeacher,
+                Nd4j.createFromArray(classIds).castTo(DataType.INT64), 2.5, 0.4, 1e-4);
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testDistillationKLLossSameDiffChainsUpstreamGradient(Nd4jBackend backend) {
+        // DistillationKLLoss.doDiff must multiply the op's dL/dStudent and dL/dTeacher by the upstream
+        // gradient: for out = 3 * loss, d(out)/d(student) = 3 * distillation_kl_loss_grad.
+        Nd4j.getRandom().setSeed(23L);
+        int rows = 4, v = 5;
+        double temp = 2.0, alpha = 0.3, scale = 3.0;
+        INDArray studentArr = Nd4j.randn(DataType.DOUBLE, rows, v);
+        INDArray teacherArr = Nd4j.randn(DataType.DOUBLE, rows, v);
+        INDArray labelArr = Nd4j.createFromArray(1, 4, 0, 2);
+        double[][] ref = distillationReference(flatC(studentArr), flatC(teacherArr), flatC(labelArr),
+                rows, v, temp, alpha);
+
+        SameDiff sd = SameDiff.create();
+        SDVariable student = sd.var("student", studentArr.dup());
+        SDVariable teacher = sd.var("teacher", teacherArr.dup());
+        SDVariable labels = sd.constant("labels", labelArr);
+        SDVariable loss = new DistillationKLLoss(sd, student, teacher, labels,
+                temp, alpha).outputVariable();
+        SDVariable out = loss.mul("out", scale);
+        sd.setLossVariables(out);
+        Map<String, INDArray> grads = sd.calculateGradients(null, "student", "teacher");
+
+        double[] scaledS = new double[ref[1].length];
+        double[] scaledT = new double[ref[2].length];
+        for (int i = 0; i < scaledS.length; i++) {
+            scaledS[i] = scale * ref[1][i];
+            scaledT[i] = scale * ref[2][i];
+        }
+        assertClose(scaledS, grads.get("student"), 1e-9, "upstream-scaled dL/dStudent");
+        assertClose(scaledT, grads.get("teacher"), 1e-9, "upstream-scaled dL/dTeacher");
     }
 }

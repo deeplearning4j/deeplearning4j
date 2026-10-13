@@ -19,6 +19,7 @@
  */
 
 #include <ops/declarable/helpers/sampling_penalties.h>
+#include <ops/declarable/helpers/token_sample_semantics.h>
 #include <array/DataTypeUtils.h>
 #include <execution/Threads.h>
 #include <math/templatemath.h>
@@ -26,6 +27,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 #include <cfloat>
@@ -33,6 +36,15 @@
 namespace sd {
 namespace ops {
 namespace helpers {
+
+// CUDA's accumulator per dtype (sampling_penalties.cu AccType): double for
+// double logits, float for float/half/bfloat16. Each filter stage below uses it
+// exactly where its CUDA kernel does -- the row max, softmax sums, entropy,
+// probabilities and XTC/typical-p thresholds -- while the penalty arithmetic and
+// the min-p compare stay in float, as in CUDA (tokenSamplePenalize,
+// tokenSampleMinPKeeps).
+template <typename T>
+using SamplerAcc = typename std::conditional<std::is_same<T, double>::value, double, float>::type;
 
 // ─── Repetition / frequency / presence penalties ────────────────────────────
 
@@ -70,7 +82,13 @@ static void applyLogitPenalties_(NDArray* logits, NDArray* inputIds,
     T* logitsBuf = logits->bufferAsT<T>();
     auto logitsStrides = logits->stridesOf();
 
-    auto idsBuf = inputIds->bufferAsT<LongType>();
+    // The op accepts INT32 and INT64 ids; widen from the buffer's own type.
+    const DataType idsType = inputIds->dataType();
+    if (idsType != INT64 && idsType != INT32) {
+        THROW_EXCEPTION("applyLogitPenalties: inputIds must be INT32 or INT64");
+    }
+    const bool idsAreInt64 = idsType == INT64;
+    const void* idsBuf = inputIds->buffer();
     auto idsStrides = inputIds->stridesOf();
 
     // Precompute logits strides
@@ -106,7 +124,10 @@ static void applyLogitPenalties_(NDArray* logits, NDArray* inputIds,
             // Count token frequencies from input IDs
             std::unordered_map<LongType, int> tokenCounts;
             for (LongType s = 0; s < seqLen; s++) {
-                LongType tokenId = idsBuf[idsBase + s * idsElemStride];
+                const LongType idOffset = idsBase + s * idsElemStride;
+                LongType tokenId = idsAreInt64
+                                       ? static_cast<const LongType*>(idsBuf)[idOffset]
+                                       : static_cast<LongType>(static_cast<const int*>(idsBuf)[idOffset]);
                 if (tokenId >= 0 && tokenId < vocabSize) {
                     tokenCounts[tokenId]++;
                 }
@@ -118,19 +139,18 @@ static void applyLogitPenalties_(NDArray* logits, NDArray* inputIds,
                 int count = pair.second;
 
                 LongType offset = logitsBase + tokenId * logitsElemStride;
+                // A masked column (tokenSampleIsMasked) stays masked: left
+                // untouched, as on CUDA and Vulkan.
+                if (tokenSampleIsMasked<T>(static_cast<SamplerAcc<T>>(logitsBuf[offset]))) continue;
                 float logit = static_cast<float>(logitsBuf[offset]);
 
-                if (repF != 1.0f) {
-                    logit = logit > 0.0f ? logit / repF : logit * repF;
-                }
-                if (freqF != 0.0f) {
-                    logit -= static_cast<float>(count) * freqF;
-                }
-                if (presF != 0.0f) {
-                    logit -= presF;
-                }
+                // Saturating penalty arithmetic and a store clamped to T's finite
+                // unmasked range: a finite unmasked logit stays finite and
+                // unmasked (no +-inf, NaN or half/bfloat16 sentinel), as on CUDA
+                // and Vulkan.
+                logit = tokenSamplePenalize(logit, count, repF, freqF, presF);
 
-                logitsBuf[offset] = static_cast<T>(logit);
+                logitsBuf[offset] = tokenSampleStorePenalized<T>(logit);
             }
         }
     };
@@ -195,30 +215,28 @@ static void applyMinPFilter_(NDArray* logits, float minPF) {
         for (auto b = start; b < stop; b++) {
             LongType base = b * batchStride + rowOffset;
 
-            // Pass 1: find max logit for numerical stability
-            float maxLogit = -FLT_MAX;
+            // Pass 1: row max in AccT (`val > max` from -max<AccT>, CUDA
+            // minPFilterKernel), then narrowed to float for the compare.
+            using AccT = SamplerAcc<T>;
+            AccT rowMax = -std::numeric_limits<AccT>::max();
             for (LongType v = 0; v < vocabSize; v++) {
-                float val = static_cast<float>(buf[base + v * elemStride]);
-                if (val > maxLogit) maxLogit = val;
+                AccT val = static_cast<AccT>(buf[base + v * elemStride]);
+                if (val > rowMax) rowMax = val;
             }
+            const float maxLogit = static_cast<float>(rowMax);
 
-            // Pass 2: compute softmax probabilities and sum
-            float sumExp = 0.0f;
-            for (LongType v = 0; v < vocabSize; v++) {
-                float val = static_cast<float>(buf[base + v * elemStride]);
-                sumExp += sd::math::sd_exp<float, float>(val - maxLogit);
-            }
+            // Pass 2 (log-space, exact on every backend): keep iff
+            // (logit - rowMax) >= log(minP) — see tokenSampleMinPKeeps. No
+            // exp()/sum needed, since maxProb = 1/sumExp makes the exp-space
+            // threshold minP*maxProb*sumExp collapse to minP itself.
+            const float logMinP = tokenSampleMinPLogThreshold(minPF);
 
-            // maxProb = exp(maxLogit - maxLogit) / sumExp = 1.0 / sumExp
-            // threshold in exp-space = minP * maxProb * sumExp = minP
-            float threshold = minPF;
-
-            // Pass 3: filter — set logits to -inf where prob < minP * maxProb
+            // A masked column fails the compare (or, in an all-masked row,
+            // keeps its masked value), so min-p never unmasks it.
             for (LongType v = 0; v < vocabSize; v++) {
                 LongType offset = base + v * elemStride;
-                float val = static_cast<float>(buf[offset]);
-                float expVal = sd::math::sd_exp<float, float>(val - maxLogit);
-                if (expVal < threshold) {
+                float val = static_cast<float>(static_cast<AccT>(buf[offset]));
+                if (!tokenSampleMinPKeeps(val, maxLogit, logMinP)) {
                     buf[offset] = static_cast<T>(-sd::DataTypeUtils::infOrMax<T>());
                 }
             }
@@ -287,50 +305,63 @@ static void applyTypicalPFilter_(NDArray* logits, float typicalPF) {
         for (auto b = start; b < stop; b++) {
             LongType base = b * batchStride + rowOffset;
 
-            // Pass 1: softmax numerics (max-shift for stability)
-            float maxLogit = -FLT_MAX;
+            // Per-element math is CUDA typicalPFilterKernel's, in its AccT:
+            //   rowMax: `val > max` from -max<AccT>;
+            //   p = sd_exp(val - rowMax) / sumExp, EXACTLY 0 for a masked column
+            //       (tokenSampleIsMasked; never sd_exp's clamped exp(-88));
+            //   H = -sum_{p > 0} p * sd_log(p);
+            //   dev = |negLogP - H|, negLogP = p > 0 ? -sd_log(p) : max<AccT>;
+            //   typicalP and the 1e-6 tie epsilon widened to AccT.
+            using AccT = SamplerAcc<T>;
+            const AccT zero = static_cast<AccT>(0.0);
+            const AccT typicalPAcc = static_cast<AccT>(typicalPF);
+
+            AccT rowMax = -std::numeric_limits<AccT>::max();
             for (LongType v = 0; v < vocabSize; v++) {
-                float val = static_cast<float>(buf[base + v * elemStride]);
-                if (val > maxLogit) maxLogit = val;
+                AccT val = static_cast<AccT>(buf[base + v * elemStride]);
+                if (val > rowMax) rowMax = val;
             }
-            float sumExp = 0.0f;
+            std::vector<AccT> probs(vocabSize);
+            std::vector<char> masked(vocabSize);
+            AccT sumExp = zero;
             for (LongType v = 0; v < vocabSize; v++) {
-                sumExp += sd::math::sd_exp<float, float>(
-                    static_cast<float>(buf[base + v * elemStride]) - maxLogit);
+                const AccT val = static_cast<AccT>(buf[base + v * elemStride]);
+                masked[v] = tokenSampleIsMasked<T>(val) ? 1 : 0;
+                probs[v] = masked[v] ? zero : sd::math::sd_exp<AccT, AccT>(val - rowMax);
+                sumExp += probs[v];
+            }
+            // An all-masked row has sumExp == 0 and every p stays 0.
+            for (LongType v = 0; v < vocabSize; v++) {
+                if (!masked[v]) probs[v] /= sumExp;
             }
 
-            // Pass 2: compute entropy H = -sum p_i log(p_i)
-            // and (deviation, index) pairs
-            float entropy = 0.0f;
-            std::vector<std::pair<float, LongType>> devs(vocabSize);
+            // Pass 2: entropy H = -sum p_i log(p_i) over p_i > 0
+            AccT entropy = zero;
             for (LongType v = 0; v < vocabSize; v++) {
-                float expVal = sd::math::sd_exp<float, float>(
-                    static_cast<float>(buf[base + v * elemStride]) - maxLogit);
-                float p = expVal / sumExp;
-                float negLogP = -sd::math::sd_log<float, float>(p + 1e-10f);
-                entropy += p * negLogP;
-                devs[v] = {negLogP, v};  // store -log p; subtract entropy after
+                const AccT p = probs[v];
+                if (p > zero) entropy -= p * sd::math::sd_log<AccT, AccT>(p);
             }
 
             // Pass 3: deviation = |(-log p_i) - H|; sort ascending by deviation
-            for (auto& dv : devs) {
-                dv.first = std::abs(dv.first - entropy);
+            std::vector<std::pair<AccT, LongType>> devs(vocabSize);
+            for (LongType v = 0; v < vocabSize; v++) {
+                const AccT p = probs[v];
+                const AccT negLogP = p > zero ? -sd::math::sd_log<AccT, AccT>(p)
+                                              : std::numeric_limits<AccT>::max();
+                devs[v] = {std::abs(negLogP - entropy), v};
             }
             std::sort(devs.begin(), devs.end(),
-                      [](const std::pair<float, LongType>& a,
-                         const std::pair<float, LongType>& b) {
+                      [](const std::pair<AccT, LongType>& a,
+                         const std::pair<AccT, LongType>& b) {
                           return a.first < b.first;
                       });
 
             // Pass 4: accumulate probability along sorted order; find cutoff
-            float cumProb = 0.0f;
+            AccT cumProb = zero;
             LongType cutoff = vocabSize;
             for (LongType k = 0; k < vocabSize; k++) {
-                LongType v = devs[k].second;
-                float expVal = sd::math::sd_exp<float, float>(
-                    static_cast<float>(buf[base + v * elemStride]) - maxLogit);
-                cumProb += expVal / sumExp;
-                if (cumProb >= typicalPF) {
+                cumProb += probs[devs[k].second];
+                if (cumProb >= typicalPAcc) {
                     cutoff = k + 1;
                     break;
                 }
@@ -342,14 +373,20 @@ static void applyTypicalPFilter_(NDArray* logits, float typicalPF) {
             // always includes whole deviation classes. 1e-6 absorbs float noise in
             // -log(p) - H for identical probabilities.
             if (cutoff > 0 && cutoff < vocabSize) {
-                float cutDev = devs[cutoff - 1].first;
-                while (cutoff < vocabSize && devs[cutoff].first <= cutDev + 1e-6f) cutoff++;
+                AccT cutDev = devs[cutoff - 1].first;
+                while (cutoff < vocabSize && devs[cutoff].first <= cutDev + static_cast<AccT>(1e-6)) cutoff++;
             }
 
-            // Pass 5: mask all tokens beyond the cutoff
+            // Pass 5: mask all tokens beyond the cutoff. A masked column (dev =
+            // max<AccT> - H) always lands there on CUDA (dev > thr + 1e-6), so it
+            // is re-stored as the sentinel even when the cut never closes.
+            const T sentinel = static_cast<T>(-sd::DataTypeUtils::infOrMax<T>());
             for (LongType k = cutoff; k < vocabSize; k++) {
                 LongType v = devs[k].second;
-                buf[base + v * elemStride] = static_cast<T>(-sd::DataTypeUtils::infOrMax<T>());
+                buf[base + v * elemStride] = sentinel;
+            }
+            for (LongType v = 0; v < vocabSize; v++) {
+                if (masked[v]) buf[base + v * elemStride] = sentinel;
             }
         }
     };
@@ -375,11 +412,13 @@ void applyTypicalPFilter(NDArray* logits, double typicalP, LaunchContext* contex
 // if there are >= 2 such tokens, keep only the LOWEST-probability one (mask the rest).
 // Tie-breaking: lowest index among equal probabilities is kept (stable argmin).
 //
-// RNG for the apply/skip decision: LCG mixing of seed to produce a uniform scalar.
+// RNG for the apply/skip decision: the shared token-sampling draw
+// (tokenSampleUniform, draw index kTokenSampleDrawXtcGate), bit-identical to
+// CUDA and the Vulkan sampler kernels — see token_sample_semantics.h.
 
 template <typename T>
 static void applyXtcFilter_(NDArray* logits, float xtcProbF, float xtcThrF,
-                              LongType seed, LongType batchOffset) {
+                              LongType rootSeed, LongType batchOffset) {
     auto rank = logits->rankOf();
 
     LongType batch = 1;
@@ -417,46 +456,55 @@ static void applyXtcFilter_(NDArray* logits, float xtcProbF, float xtcThrF,
 
     auto func = PRAGMA_THREADS_FOR {
         for (auto b = start; b < stop; b++) {
-            // Per-batch RNG decision: mix seed + batch index
-            // Simple LCG + xorshift to get a float in [0, 1)
-            uint64_t state = static_cast<uint64_t>(seed) ^ (static_cast<uint64_t>(b + batchOffset) * 6364136223846793005ULL + 1442695040888963407ULL);
-            state ^= (state >> 30);
-            state *= 0xbf58476d1ce4e5b9ULL;
-            state ^= (state >> 27);
-            state *= 0x94d049bb133111ebULL;
-            state ^= (state >> 31);
-            float u = static_cast<float>(state >> 11) / static_cast<float>(1ULL << 53);
+            // Per-batch RNG decision: the shared gate draw, identical across
+            // CPU, CUDA and Vulkan for the same rootSeed/row.
+            const float u = tokenSampleUniform(rootSeed, b + batchOffset, kTokenSampleDrawXtcGate);
 
-            if (u > xtcProbF) {
+            if (!tokenSampleXtcFires(u, xtcProbF)) {
                 // Skip XTC for this batch element
                 continue;
             }
 
             LongType base = b * batchStride + rowOffset;
 
-            // Compute softmax probabilities for threshold comparison
-            float maxLogit = -FLT_MAX;
+            // Softmax probabilities in CUDA xtcFilterKernel's AccT: rowMax
+            // `val > max` from -max<AccT>, sumExp, p = sd_exp(val - rowMax) /
+            // sumExp, xtcThr = (AccT)(float)xtcThreshold. A masked column
+            // (tokenSampleIsMasked) weighs EXACTLY 0 and never qualifies, even
+            // for a threshold <= 0, so it is neither the survivor nor counted.
+            using AccT = SamplerAcc<T>;
+            const AccT xtcThr = static_cast<AccT>(xtcThrF);
+            AccT rowMax = -std::numeric_limits<AccT>::max();
             for (LongType v = 0; v < vocabSize; v++) {
-                float val = static_cast<float>(buf[base + v * elemStride]);
-                if (val > maxLogit) maxLogit = val;
+                AccT val = static_cast<AccT>(buf[base + v * elemStride]);
+                if (val > rowMax) rowMax = val;
             }
-            float sumExp = 0.0f;
+            AccT sumExp = static_cast<AccT>(0.0);
             for (LongType v = 0; v < vocabSize; v++) {
-                sumExp += sd::math::sd_exp<float, float>(
-                    static_cast<float>(buf[base + v * elemStride]) - maxLogit);
+                const AccT val = static_cast<AccT>(buf[base + v * elemStride]);
+                if (!tokenSampleIsMasked<T>(val)) sumExp += sd::math::sd_exp<AccT, AccT>(val - rowMax);
             }
+            // p of an unmasked column; the caller has excluded masked ones.
+            auto probOf = [&](LongType v) {
+                return sd::math::sd_exp<AccT, AccT>(static_cast<AccT>(buf[base + v * elemStride]) - rowMax) /
+                       sumExp;
+            };
+            auto maskedAt = [&](LongType v) {
+                return tokenSampleIsMasked<T>(static_cast<AccT>(buf[base + v * elemStride]));
+            };
 
-            // Find tokens with p >= xtcThrF and track the argmin-probability one
-            float minP = FLT_MAX;
-            LongType minIdx = -1;
+            // Find tokens with p >= xtcThr and track the argmin-probability one
+            // (probability, index) argmin via the shared tokenSampleXtcTakeOther:
+            // the ascending scan and CUDA/Vulkan's tree agree on the survivor.
+            AccT minP = std::numeric_limits<AccT>::max();
+            LongType minIdx = vocabSize;  // absent: never wins
             int countAbove = 0;
             for (LongType v = 0; v < vocabSize; v++) {
-                float expVal = sd::math::sd_exp<float, float>(
-                    static_cast<float>(buf[base + v * elemStride]) - maxLogit);
-                float p = expVal / sumExp;
-                if (p >= xtcThrF) {
+                if (maskedAt(v)) continue;
+                const AccT p = probOf(v);
+                if (p >= xtcThr) {
                     countAbove++;
-                    if (p < minP) {
+                    if (tokenSampleXtcTakeOther<AccT>(minP, minIdx, p, v, vocabSize)) {
                         minP = p;
                         minIdx = v;
                     }
@@ -468,11 +516,8 @@ static void applyXtcFilter_(NDArray* logits, float xtcProbF, float xtcThrF,
 
             // Mask all qualifying tokens EXCEPT the lowest-probability one
             for (LongType v = 0; v < vocabSize; v++) {
-                if (v == static_cast<LongType>(minIdx)) continue;
-                float expVal = sd::math::sd_exp<float, float>(
-                    static_cast<float>(buf[base + v * elemStride]) - maxLogit);
-                float p = expVal / sumExp;
-                if (p >= xtcThrF) {
+                if (v == static_cast<LongType>(minIdx) || maskedAt(v)) continue;
+                if (probOf(v) >= xtcThr) {
                     buf[base + v * elemStride] = static_cast<T>(-sd::DataTypeUtils::infOrMax<T>());
                 }
             }
@@ -486,10 +531,14 @@ void applyXtcFilter(NDArray* logits, double xtcProbability, double xtcThreshold,
                     LongType seed, LaunchContext* context) {
     if (xtcProbability <= 0.0) return;
 
+    // Resolved once per call (never per row): seed<=0 asks for a
+    // nondeterministic stream via RandomGenerator's own time-based root.
+    const LongType rootSeed = resolveTokenSampleSeed(seed);
+
     BUILD_SINGLE_SELECTOR(logits->dataType(), applyXtcFilter_,
                           (logits, static_cast<float>(xtcProbability),
                            static_cast<float>(xtcThreshold),
-                           seed, static_cast<LongType>(0)),
+                           rootSeed, static_cast<LongType>(0)),
                           SD_FLOAT_TYPES);
 }
 

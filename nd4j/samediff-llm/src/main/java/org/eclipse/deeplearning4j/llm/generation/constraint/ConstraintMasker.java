@@ -21,6 +21,7 @@
 package org.eclipse.deeplearning4j.llm.generation.constraint;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Set;
@@ -30,26 +31,30 @@ import java.util.function.IntFunction;
  * The main integration point for constrained decoding.
  *
  * <p>{@code ConstraintMasker} wraps a {@link TextConstraint} and a
- * {@link ConstraintVocabCache}, tracks the accumulated text emitted so far, and
- * provides the {@link #maskLogits} method that the sampling loop calls after every
- * forward pass.</p>
+ * {@link ConstraintVocabCache}, tracks the accumulated text emitted so far, and turns the
+ * ranked candidate ids of a decode step into the allowed-token {@link TokenMask} the device
+ * sampler applies ({@link #allowedTokensByDecodedCandidate}, {@link #allowedTokens}). The masker
+ * never sees logit values: the caller ranks the row on the device (top-K) and reads back only
+ * the candidate ids. {@link #maskLogits} / {@link #maskLogitsByDecodedCandidate} are the host
+ * references over a {@code float[]} row built on the same API.</p>
  *
  * <h2>Masking strategy</h2>
  * <ol>
- *   <li>Find the top-{@link #evalTopK} token indices by raw logit value.</li>
- *   <li>Check each against the constraint using the vocab cache.</li>
- *   <li>If at least one top-K token is allowed: mask <em>all other</em> tokens to
- *       {@link Float#NEGATIVE_INFINITY}.</li>
+ *   <li>Rank the top-{@code evalTopK} token ids by raw logit (larger first, equal logits by
+ *       lower id; NaN and -inf columns are never candidates).</li>
+ *   <li>Check each against the constraint.</li>
+ *   <li>If at least one top-K token is allowed: allow exactly the allowed top-K tokens.</li>
  *   <li>If <em>none</em> of the top-K tokens are allowed: widen to the full vocabulary
  *       and mask only the disallowed tokens. This prevents generation from getting
  *       permanently stuck on a low-probability constraint-satisfying token.</li>
- *   <li>EOS ({@code eosTokenId}) is allowed only when the constraint is in an
- *       {@link TextConstraint#isAccepting(String) accepting} state.</li>
+ *   <li>Terminal tokens are allowed only when the constraint is in an
+ *       {@link TextConstraint#isAccepting(String) accepting} state or owns the terminal
+ *       transition.</li>
  * </ol>
  *
  * <h2>Thread safety</h2>
  * <p>Not thread-safe. Each concurrent generation stream should own its own
- * {@code ConstraintMasker} instance.</p>
+ * {@code ConstraintMasker} instance (a {@link ConstraintVocabCache} may be shared).</p>
  *
  * <h2>Typical usage</h2>
  * <pre>{@code
@@ -57,9 +62,9 @@ import java.util.function.IntFunction;
  * ConstraintMasker masker = new ConstraintMasker(cfg.buildConstraint(), cfg.getEvalTopK());
  *
  * while (!masker.isComplete()) {
- *     float[] logits = model.nextLogits();                       // [vocabSize]
- *     float[] masked = masker.maskLogits(logits, eosId, idToPiece);
- *     int tokenId = sampler.sample(masked);
+ *     int[] ranked = deviceTopK(logits, masker.candidateLimit(vocabSize)); // ids only
+ *     TokenMask mask = masker.allowedTokens(vocabSize, ranked, Set.of(eosId), Set.of(), idToPiece);
+ *     int tokenId = deviceSample(logits, mask.words());                   // mask applied on device
  *     masker.tokenEmitted(tokenId, idToPiece);
  *     if (tokenId == eosId) break;
  * }
@@ -190,24 +195,242 @@ public class ConstraintMasker {
         return outputBlockClosureRequired;
     }
 
+    /** Number of top-ranked candidates evaluated before widening to the full vocabulary. */
+    public int getEvalTopK() {
+        return evalTopK;
+    }
+
     /**
-     * Applies the constraint mask to the raw logits array.
+     * How many ranked candidates a step over a {@code vocabSize}-wide row evaluates:
+     * {@code min(evalTopK, vocabSize)}. The caller ranks exactly this many (device top-K).
+     */
+    public int candidateLimit(int vocabSize) {
+        return Math.min(evalTopK, Math.max(0, vocabSize));
+    }
+
+    // -------------------------------------------------------------------------
+    // Candidate-only masking (the device decode path)
+    //
+    // The allowed-token set depends on the constraint state, the tokenizer and WHICH tokens rank
+    // highest - never on logit values. The decode path ranks the row on the device (top-K) and
+    // passes only the ranked ids; the result is a packed TokenMask the sampler applies on the
+    // device (token_sample / sampling_penalties / typical_p_filter / xtc_filter mask input).
+    //
+    // rankedCandidates contract: token ids in rank order - larger logit first, equal logits by
+    // LOWER id - excluding every NaN and -inf column (and, when the row is HALF/BFLOAT16, the
+    // caller may keep finite sentinel columns: they are ordinary values here). Only the first
+    // candidateLimit(vocabSize) entries are evaluated; every id must lie in [0, vocabSize).
+    // -------------------------------------------------------------------------
+
+    /**
+     * Piece-level mask from the ranked candidates (strategy of {@link #maskLogits}):
+     * <ol>
+     *   <li>A: when some evaluated candidate is a non-terminal whose piece the constraint allows,
+     *       exactly those candidates are allowed.</li>
+     *   <li>B: otherwise every token whose piece the constraint allows (the cached per-state
+     *       vocabulary scan).</li>
+     *   <li>Terminals in {@code [0, V)} are then allowed iff the constraint is accepting or owns
+     *       the terminal's piece as a special-token transition, overriding A/B.</li>
+     * </ol>
+     */
+    public TokenMask allowedTokens(
+            int vocabSize,
+            int[] rankedCandidates,
+            Set<Integer> stopTokenIds,
+            Set<Integer> specialTokenIds,
+            IntFunction<String> idToPiece) {
+        if (idToPiece == null) {
+            throw new IllegalArgumentException("idToPiece must not be null");
+        }
+        int evaluated = evaluatedCandidates(vocabSize, rankedCandidates);
+        boolean accepting = constraint.isAccepting(emittedText);
+        Set<Integer> terminals = stopTokenIds == null ? Collections.emptySet() : stopTokenIds;
+        Set<Integer> specials = specialTokenIds == null ? Collections.emptySet() : specialTokenIds;
+        List<String> specialPieces = specialTokenPieces(specials, idToPiece);
+        boolean[] allowed = cache.getAllowedTokens(constraint, emittedText, vocabSize, idToPiece);
+
+        boolean anyTopKAllowed = false;
+        for (int i = 0; i < evaluated && !anyTopKAllowed; i++) {
+            int idx = rankedCandidates[i];
+            anyTopKAllowed = !terminals.contains(idx)
+                    && isAllowedToken(idx, allowed, specials, specialPieces, idToPiece);
+        }
+
+        TokenMask mask = new TokenMask(vocabSize, anyTopKAllowed);
+        if (anyTopKAllowed) {
+            for (int i = 0; i < evaluated; i++) {
+                int idx = rankedCandidates[i];
+                if (!terminals.contains(idx)
+                        && isAllowedToken(idx, allowed, specials, specialPieces, idToPiece)) {
+                    mask.allow(idx);
+                }
+            }
+        } else {
+            for (int idx : cache.getAllowedTokenIds(constraint, emittedText, vocabSize, idToPiece)) {
+                if (isAllowedToken(idx, allowed, specials, specialPieces, idToPiece)) {
+                    mask.allow(idx);
+                }
+            }
+        }
+
+        for (Integer terminal : terminals) {
+            if (terminal == null || terminal < 0 || terminal >= vocabSize) {
+                continue;
+            }
+            String piece = idToPiece.apply(terminal);
+            boolean ownedTransition = constraint.allowsSpecialToken(emittedText, piece)
+                    && constraint.canExtend(emittedText, piece);
+            mask.set(terminal, accepting || ownedTransition);
+        }
+        return mask;
+    }
+
+    /**
+     * Exact mask from the ranked candidates (strategy of {@link #maskLogitsByDecodedCandidate}):
+     * <ol>
+     *   <li>A: when some evaluated candidate is a non-terminal whose exact full-sequence decode
+     *       the constraint accepts, exactly those candidates are allowed.</li>
+     *   <li>B: otherwise every non-terminal that passes the cached piece-level scan AND the exact
+     *       decode; when that is empty (piece lookup is a false negative for byte-level /
+     *       boundary rewrites), every non-terminal over the full vocabulary that passes the exact
+     *       decode.</li>
+     *   <li>Terminals in {@code [0, V)} are then allowed iff the constraint is complete or the
+     *       terminal itself passes the exact check, overriding A/B.</li>
+     * </ol>
+     * Registered special-token ids are checked by token identity against the constraint-owned
+     * protocol transition, never by their (possibly omitted) decoded text.
+     */
+    public TokenMask allowedTokensByDecodedCandidate(
+            int vocabSize,
+            int[] rankedCandidates,
+            Set<Integer> stopTokenIds,
+            Set<Integer> specialTokenIds,
+            IntFunction<String> idToPiece,
+            IntFunction<String> idToDecodedCandidate,
+            List<String> specialPieces) {
+        if (idToDecodedCandidate == null) {
+            throw new IllegalArgumentException("idToDecodedCandidate must not be null");
+        }
+        int evaluated = evaluatedCandidates(vocabSize, rankedCandidates);
+        Set<Integer> terminals = stopTokenIds == null ? Collections.emptySet() : stopTokenIds;
+        Set<Integer> specialsById = specialTokenIds == null ? Collections.emptySet() : specialTokenIds;
+        IntFunction<String> pieceLookup = idToPiece == null ? ignored -> null : idToPiece;
+        List<String> specials = specialPieces == null ? Collections.emptyList() : specialPieces;
+        boolean accepting = isComplete();
+
+        // Each evaluated candidate is exact-decoded once; strategy A reuses the verdicts.
+        boolean[] candidateAllowed = new boolean[evaluated];
+        boolean anyTopKAllowed = false;
+        for (int i = 0; i < evaluated; i++) {
+            int tokenId = rankedCandidates[i];
+            candidateAllowed[i] = !terminals.contains(tokenId)
+                    && allowsDecodedCandidate(
+                    tokenId, specialsById, pieceLookup, idToDecodedCandidate, specials);
+            anyTopKAllowed |= candidateAllowed[i];
+        }
+
+        TokenMask mask = new TokenMask(vocabSize, anyTopKAllowed);
+        if (anyTopKAllowed) {
+            for (int i = 0; i < evaluated; i++) {
+                if (candidateAllowed[i]) {
+                    mask.allow(rankedCandidates[i]);
+                }
+            }
+        } else {
+            // Narrow the exact widening pass with the inexpensive piece-level automaton first.
+            // Exact full-sequence decode remains the authority, but decoding every vocabulary item
+            // through a native tokenizer at every structural boundary is prohibitively expensive.
+            boolean[] approximatelyAllowed = cache.getAllowedTokens(
+                    constraint, emittedText, vocabSize, pieceLookup);
+            for (int tokenId : cache.getAllowedTokenIds(constraint, emittedText, vocabSize, pieceLookup)) {
+                if (!terminals.contains(tokenId)
+                        && isAllowedToken(
+                        tokenId, approximatelyAllowed, specialsById, specials, pieceLookup)
+                        && allowsDecodedCandidate(
+                        tokenId, specialsById, pieceLookup, idToDecodedCandidate, specials)) {
+                    mask.allow(tokenId);
+                }
+            }
+            // Piece lookup can be a false negative for byte-level/token-boundary rewrites. Preserve
+            // the exact decoder's widening guarantee when the fast candidate set finds nothing.
+            if (mask.isEmpty()) {
+                for (int tokenId = 0; tokenId < vocabSize; tokenId++) {
+                    if (!terminals.contains(tokenId)
+                            && allowsDecodedCandidate(
+                            tokenId, specialsById, pieceLookup, idToDecodedCandidate, specials)) {
+                        mask.allow(tokenId);
+                    }
+                }
+            }
+        }
+
+        // Terminal semantics: an already complete constraint may stop, and a constraint-owned
+        // terminal may itself be the exact transition that closes the envelope.
+        for (Integer terminal : terminals) {
+            if (terminal == null || terminal < 0 || terminal >= vocabSize) {
+                continue;
+            }
+            mask.set(terminal, accepting
+                    || allowsDecodedCandidate(
+                    terminal, specialsById, pieceLookup, idToDecodedCandidate, specials));
+        }
+        return mask;
+    }
+
+    /**
+     * Start the piece-level vocabulary scan of the CURRENT state (the one the next step masks
+     * against) on the shared prefetch thread, so it overlaps the device forward pass. Skipped
+     * when the next step would first narrow the constraint ({@link #enforceOutputBlockBudget}),
+     * since that step masks against another automaton. {@code idToPiece} must be safe to call
+     * from another thread (a {@link ConstraintPieceTable}).
      *
-     * <p>The input {@code logits} array is <em>not</em> mutated; a new array is
-     * returned. If no masking is necessary (all top-K tokens are allowed and EOS
-     * handling requires no change) the returned array may share storage with the
-     * input — callers should not assume independence.</p>
+     * @param nextGeneratedTokenCount tokens generated before the next sampling step
+     */
+    public void prefetchAllowedTokens(int nextGeneratedTokenCount, int vocabSize, IntFunction<String> idToPiece) {
+        if (!outputBlockClosureRequired && nextGeneratedTokenCount >= outputBlockClosureToken) {
+            return;
+        }
+        cache.prefetch(constraint, emittedText, vocabSize, idToPiece);
+    }
+
+    private int evaluatedCandidates(int vocabSize, int[] rankedCandidates) {
+        if (vocabSize <= 0) {
+            throw new IllegalArgumentException("vocabSize must be positive; got: " + vocabSize);
+        }
+        if (rankedCandidates == null) {
+            throw new IllegalArgumentException("rankedCandidates must not be null");
+        }
+        int evaluated = Math.min(rankedCandidates.length, candidateLimit(vocabSize));
+        for (int i = 0; i < evaluated; i++) {
+            int id = rankedCandidates[i];
+            if (id < 0 || id >= vocabSize) {
+                throw new IllegalArgumentException("ranked candidate " + id + " at rank " + i
+                        + " is outside [0, " + vocabSize + ")");
+            }
+        }
+        return evaluated;
+    }
+
+    // -------------------------------------------------------------------------
+    // Host references over a logits array
+    //
+    // Rank the row on the host exactly as the device path ranks it (topKIndices: value desc, ties
+    // to the lower id, NaN and -inf excluded), build the same TokenMask, and apply it on the
+    // host (TokenMask#applyTo: allowed non-NaN columns keep their value, everything else -inf).
+    // -------------------------------------------------------------------------
+
+    /**
+     * Applies the constraint mask to the raw logits array (host reference of
+     * {@link #allowedTokens}). The input is not mutated; a new array is returned.
      *
-     * <p>EOS is allowed only when the constraint is in an accepting state.
-     * When in an accepting state EOS is always allowed regardless of constraint
-     * evaluation (the generation loop may choose to stop).</p>
+     * <p>EOS is allowed only when the constraint is in an accepting state.</p>
      *
      * @param logits      1-D float array of shape [vocabSize], raw model output
      * @param eosTokenId  the end-of-sequence token ID; pass {@code -1} to disable
      *                    EOS gating
      * @param idToPiece   maps a token ID to its decoded string piece; may return
      *                    {@code null} for special / out-of-vocab tokens
-     * @return a new {@code float[vocabSize]} with disallowed tokens set to
+     * @return a new {@code float[vocabSize]} with disallowed (and NaN) tokens set to
      *         {@link Float#NEGATIVE_INFINITY}
      */
     public float[] maskLogits(
@@ -250,79 +473,24 @@ public class ConstraintMasker {
             Set<Integer> stopTokenIds,
             Set<Integer> specialTokenIds,
             IntFunction<String> idToPiece) {
-
-        int vocabSize = logits.length;
-        boolean accepting = constraint.isAccepting(emittedText);
-        Set<Integer> terminals = stopTokenIds == null
-                ? Collections.emptySet()
-                : stopTokenIds;
-        Set<Integer> specials = specialTokenIds == null
-                ? Collections.emptySet()
-                : specialTokenIds;
-        List<String> specialPieces = specialTokenPieces(specials, idToPiece);
-
-        // Get the allowed-token mask from the cache for the current emitted text.
-        boolean[] allowed = cache.getAllowedTokens(constraint, emittedText, vocabSize, idToPiece);
-
-        // Find top-evalTopK indices by raw logit value.
-        int k = Math.min(evalTopK, vocabSize);
-        int[] topKIndices = topKIndices(logits, k);
-
-        // Check how many top-K candidates are allowed (ignoring terminals for now).
-        boolean anyTopKAllowed = false;
-        for (int idx : topKIndices) {
-            if (idx < 0 || terminals.contains(idx)) continue;
-            if (isAllowedToken(idx, allowed, specials, specialPieces, idToPiece)) {
-                anyTopKAllowed = true;
-                break;
-            }
+        if (logits == null) {
+            throw new IllegalArgumentException("logits must not be null");
         }
-
-        float[] masked = new float[vocabSize];
-
-        if (anyTopKAllowed) {
-            // Mask strategy A: keep only the allowed top-K tokens.
-            // Initialise everything to -inf, then restore allowed top-K logits.
-            for (int i = 0; i < vocabSize; i++) {
-                masked[i] = Float.NEGATIVE_INFINITY;
-            }
-            for (int idx : topKIndices) {
-                if (idx < 0 || terminals.contains(idx)) continue;
-                if (isAllowedToken(idx, allowed, specials, specialPieces, idToPiece)) {
-                    masked[idx] = logits[idx];
-                }
-            }
-        } else {
-            // Mask strategy B: widen to full vocab — mask only disallowed tokens.
-            for (int i = 0; i < vocabSize; i++) {
-                masked[i] = isAllowedToken(i, allowed, specials, specialPieces, idToPiece)
-                        ? logits[i] : Float.NEGATIVE_INFINITY;
-            }
-        }
-
-        // Terminal gating: a constraint-owned terminal may be the transition that completes its
-        // envelope (for example <|tool_call_end|>). Other stop tokens remain blocked until the
-        // constraint is already accepting.
-        for (Integer terminal : terminals) {
-            if (terminal == null || terminal < 0 || terminal >= vocabSize) {
-                continue;
-            }
-            String piece = idToPiece.apply(terminal);
-            boolean ownedTransition = constraint.allowsSpecialToken(emittedText, piece)
-                    && constraint.canExtend(emittedText, piece);
-            masked[terminal] = accepting || ownedTransition
-                    ? logits[terminal]
-                    : Float.NEGATIVE_INFINITY;
-        }
-
-        return masked;
+        TokenMask mask = allowedTokens(
+                logits.length,
+                topKIndices(logits, candidateLimit(logits.length)),
+                stopTokenIds,
+                specialTokenIds,
+                idToPiece);
+        return mask.applyTo(logits);
     }
 
     /**
      * Builds a constraint mask from the tokenizer's exact decode of the complete candidate
-     * sequence. Token-piece lookup is deliberately approximate: for tokenizers with whitespace
-     * cleanup or byte-level composition, {@code decode(prefix + token)} is not necessarily equal
-     * to {@code decode(prefix) + decode(token)}. This method therefore checks the top-K candidates
+     * sequence (host reference of {@link #allowedTokensByDecodedCandidate}). Token-piece lookup
+     * is deliberately approximate: for tokenizers with whitespace cleanup or byte-level
+     * composition, {@code decode(prefix + token)} is not necessarily equal to
+     * {@code decode(prefix) + decode(token)}. This method therefore checks the top-K candidates
      * using their exact sequence decodes and widens to the full vocabulary only when none is legal.
      *
      * @param logits raw vocabulary logits
@@ -363,80 +531,15 @@ public class ConstraintMasker {
         if (logits == null) {
             throw new IllegalArgumentException("logits must not be null");
         }
-        if (idToDecodedCandidate == null) {
-            throw new IllegalArgumentException("idToDecodedCandidate must not be null");
-        }
-        Set<Integer> terminals = stopTokenIds == null
-                ? Collections.emptySet() : stopTokenIds;
-        Set<Integer> specialsById = specialTokenIds == null
-                ? Collections.emptySet() : specialTokenIds;
-        IntFunction<String> pieceLookup = idToPiece == null ? ignored -> null : idToPiece;
-        List<String> specials = specialPieces == null
-                ? Collections.emptyList() : specialPieces;
-        boolean accepting = isComplete();
-        int[] topKIndices = topKIndices(logits, Math.min(evalTopK, logits.length));
-        boolean anyTopKAllowed = false;
-        for (int tokenId : topKIndices) {
-            if (tokenId >= 0 && !terminals.contains(tokenId)
-                    && allowsDecodedCandidate(
-                    tokenId, specialsById, pieceLookup, idToDecodedCandidate, specials)) {
-                anyTopKAllowed = true;
-                break;
-            }
-        }
-
-        float[] masked = new float[logits.length];
-        java.util.Arrays.fill(masked, Float.NEGATIVE_INFINITY);
-        if (anyTopKAllowed) {
-            for (int tokenId : topKIndices) {
-                if (tokenId >= 0 && !terminals.contains(tokenId)
-                        && allowsDecodedCandidate(
-                        tokenId, specialsById, pieceLookup, idToDecodedCandidate, specials)) {
-                    masked[tokenId] = logits[tokenId];
-                }
-            }
-        } else {
-            // Narrow the exact widening pass with the inexpensive piece-level automaton first.
-            // Exact full-sequence decode remains the authority, but decoding every vocabulary item
-            // through a native tokenizer at every structural boundary is prohibitively expensive.
-            boolean[] approximatelyAllowed = cache.getAllowedTokens(
-                    constraint, emittedText, logits.length, pieceLookup);
-            boolean foundExactCandidate = false;
-            for (int tokenId = 0; tokenId < logits.length; tokenId++) {
-                if (!terminals.contains(tokenId)
-                        && isAllowedToken(
-                        tokenId, approximatelyAllowed, specialsById, specials, pieceLookup)
-                        && allowsDecodedCandidate(
-                        tokenId, specialsById, pieceLookup, idToDecodedCandidate, specials)) {
-                    masked[tokenId] = logits[tokenId];
-                    foundExactCandidate = true;
-                }
-            }
-            // Piece lookup can be a false negative for byte-level/token-boundary rewrites. Preserve
-            // the exact decoder's widening guarantee when the fast candidate set finds nothing.
-            if (!foundExactCandidate) {
-                for (int tokenId = 0; tokenId < logits.length; tokenId++) {
-                    if (!terminals.contains(tokenId)
-                            && allowsDecodedCandidate(
-                            tokenId, specialsById, pieceLookup, idToDecodedCandidate, specials)) {
-                        masked[tokenId] = logits[tokenId];
-                    }
-                }
-            }
-        }
-
-        // Preserve the existing terminal semantics: an already complete constraint may stop, and
-        // a constraint-owned terminal may itself be the exact transition that closes the envelope.
-        for (Integer terminal : terminals) {
-            if (terminal == null || terminal < 0 || terminal >= logits.length) {
-                continue;
-            }
-            boolean allowed = accepting
-                    || allowsDecodedCandidate(
-                    terminal, specialsById, pieceLookup, idToDecodedCandidate, specials);
-            masked[terminal] = allowed ? logits[terminal] : Float.NEGATIVE_INFINITY;
-        }
-        return masked;
+        TokenMask mask = allowedTokensByDecodedCandidate(
+                logits.length,
+                topKIndices(logits, candidateLimit(logits.length)),
+                stopTokenIds,
+                specialTokenIds,
+                idToPiece,
+                idToDecodedCandidate,
+                specialPieces);
+        return mask.applyTo(logits);
     }
 
     private boolean allowsDecodedCandidate(
@@ -657,45 +760,52 @@ public class ConstraintMasker {
     // -------------------------------------------------------------------------
 
     /**
-     * Returns the indices of the {@code k} largest values in {@code values} using a
-     * simple selection sort over the top-k positions.  O(vocabSize * k) but k is
-     * typically small (default 256) so this is acceptable.
+     * The ranked candidate ids of a host logit row, in the SAME order the device ranking
+     * ({@code top_k}, sorted) produces once its NaN entries are dropped: larger value first,
+     * equal values by LOWER index. NaN and -inf columns are never candidates, so the result
+     * holds {@code min(k, #columns that are neither NaN nor -inf)} ids.
      *
      * @param values the full logit array
-     * @param k      how many top indices to return
-     * @return array of length {@code k} containing the top-k indices (order may vary)
+     * @param k      maximum number of ids to return
+     * @return the ranked ids (length &lt;= k)
      */
     static int[] topKIndices(float[] values, int k) {
-        int n = values.length;
-        // Use a min-heap simulation via a simple partial sort.
-        // For small k (e.g., 256) vs large n (e.g., 32000) this is O(n log k) equivalent.
-        int[] indices = new int[k];
-        float[] topValues = new float[k];
-        // Initialise with -inf sentinels.
-        for (int i = 0; i < k; i++) {
-            topValues[i] = Float.NEGATIVE_INFINITY;
-            indices[i] = -1;
+        if (values == null) {
+            throw new IllegalArgumentException("values must not be null");
         }
-        // Find the position of the minimum in the top-k window.
-        int minPos = 0;
-        float minVal = Float.NEGATIVE_INFINITY;
-
-        for (int i = 0; i < n; i++) {
+        int limit = Math.max(0, Math.min(k, values.length));
+        int[] indices = new int[limit];
+        float[] topValues = new float[limit];
+        int count = 0;
+        for (int i = 0; i < values.length && limit > 0; i++) {
             float v = values[i];
-            if (v > minVal) {
-                topValues[minPos] = v;
-                indices[minPos] = i;
-                // Find new minimum.
-                minPos = 0;
-                minVal = topValues[0];
-                for (int j = 1; j < k; j++) {
-                    if (topValues[j] < minVal) {
-                        minVal = topValues[j];
-                        minPos = j;
-                    }
+            if (Float.isNaN(v) || v == Float.NEGATIVE_INFINITY) {
+                continue;
+            }
+            // Ascending index scan: an equal value already held ranks first (lower index), so
+            // the new entry goes after every held value >= v.
+            if (count == limit && !(v > topValues[limit - 1])) {
+                continue;
+            }
+            int lo = 0;
+            int hi = count;
+            while (lo < hi) {
+                int mid = (lo + hi) >>> 1;
+                if (topValues[mid] >= v) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
                 }
             }
+            int last = count < limit ? count : limit - 1;
+            System.arraycopy(indices, lo, indices, lo + 1, last - lo);
+            System.arraycopy(topValues, lo, topValues, lo + 1, last - lo);
+            indices[lo] = i;
+            topValues[lo] = v;
+            if (count < limit) {
+                count++;
+            }
         }
-        return indices;
+        return count == limit ? indices : Arrays.copyOf(indices, count);
     }
 }

@@ -68,10 +68,9 @@ static void batchnormMIOpen(const LaunchContext* context,
         miopenTensor4D(input->dataType(), 1, channels, 1, 1);
 
     NDArray::prepareSpecialUse({output}, {input, mean, variance, gamma, beta});
-    synchronizeZludaForMIOpen(context);
     checkMIOpenBridge(
         miopen_bridge::batchNormForwardInference(
-            context->getDeviceID(), tensor, parameterTensor,
+            context->getDeviceID(), miopenOpStream(context), tensor, parameterTensor,
             input->specialBuffer(), output->specialBuffer(),
             gamma->specialBuffer(), beta->specialBuffer(),
             mean->specialBuffer(), variance->specialBuffer(), epsilon),
@@ -126,10 +125,9 @@ static void batchnormBpMIOpen(const LaunchContext* context,
 
     NDArray::prepareSpecialUse({gradI, gradGamma, gradBeta},
                                {input, gradO, mean, variance, gamma});
-    synchronizeZludaForMIOpen(context);
     checkMIOpenBridge(
         miopen_bridge::batchNormBackward(
-            context->getDeviceID(), tensor, parameterTensor,
+            context->getDeviceID(), miopenOpStream(context), tensor, parameterTensor,
             input->specialBuffer(), gradO->specialBuffer(),
             gamma->specialBuffer(), mean->specialBuffer(),
             variance->specialBuffer(), gradI->specialBuffer(),

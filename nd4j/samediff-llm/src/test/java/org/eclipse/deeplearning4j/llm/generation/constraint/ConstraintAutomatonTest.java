@@ -20,6 +20,7 @@
 
 package org.eclipse.deeplearning4j.llm.generation.constraint;
 
+import org.eclipse.deeplearning4j.llm.generation.sampling.TokenCandidates;
 import org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate;
 import org.junit.jupiter.api.Test;
 
@@ -28,6 +29,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.IntFunction;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -1132,6 +1134,46 @@ class ConstraintAutomatonTest {
         List<Integer> all = new java.util.ArrayList<>();
         for (int idx : topK) all.add(idx);
         assertTrue(all.contains(0) && all.contains(1) && all.contains(2));
+    }
+
+    @Test
+    void topKIndices_canonicalOrderMatchesDeviceRankingReference() {
+        float[] values = {
+                2.0f, Float.NaN, 5.0f, Float.NEGATIVE_INFINITY, 5.0f,
+                Float.POSITIVE_INFINITY, 2.0f, -0.0f, 0.0f, Float.NaN
+        };
+        // +inf first, equal values by LOWER index, NaN and -inf never candidates.
+        assertArrayEquals(new int[]{5, 2, 4, 0, 6, 7, 8}, ConstraintMasker.topKIndices(values, 10));
+        assertArrayEquals(new int[]{5, 2, 4}, ConstraintMasker.topKIndices(values, 3));
+        assertArrayEquals(new int[0], ConstraintMasker.topKIndices(values, 0));
+        // The device ranking (TokenCandidates) has exactly this order; its host reference proves it.
+        for (int k = 0; k <= values.length; k++) {
+            assertArrayEquals(ConstraintMasker.topKIndices(values, k),
+                    TokenCandidates.rank(values, k).rankedIds(), "k=" + k);
+        }
+        TokenCandidates candidates = TokenCandidates.rank(values, 3);
+        assertArrayEquals(new int[]{1, 9}, candidates.nanIds());
+        assertArrayEquals(new int[]{5}, candidates.positiveInfinityIds());
+        assertTrue(candidates.hasFiniteValue());
+    }
+
+    @Test
+    void allowedTokensByDecodedCandidate_evaluatesOnlyTheCandidateLimit() {
+        ConstraintMasker masker = new ConstraintMasker(new JsonObjectConstraint(), 2);
+        assertEquals(2, masker.candidateLimit(10));
+        assertEquals(1, masker.candidateLimit(1));
+        IntFunction<String> pieces = id -> id == 0 ? "{" : (id == 1 ? "x" : "[");
+        // Candidate 0 ('{') is allowed: strategy A narrows to the evaluated candidates only;
+        // id 2 lies past candidateLimit and is never consulted.
+        TokenMask mask = masker.allowedTokensByDecodedCandidate(
+                10, new int[]{1, 0, 2}, Set.of(), Set.of(), pieces, pieces, List.of());
+        assertTrue(mask.isNarrowedToTopK());
+        assertArrayEquals(new int[]{0}, mask.allowedTokens());
+        assertEquals(1, mask.allowedCount());
+        assertEquals(TokenMask.wordCount(10), mask.words().length);
+        assertEquals(1, mask.words()[0]);
+        assertThrows(IllegalArgumentException.class, () -> masker.allowedTokensByDecodedCandidate(
+                10, new int[]{10}, Set.of(), Set.of(), pieces, pieces, List.of()));
     }
 
     // =========================================================================

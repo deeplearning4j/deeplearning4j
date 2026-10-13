@@ -36,6 +36,7 @@
 
 #include <cassert>
 #include <cstdint>
+#include <string>
 // DspDiagnostics.h is included here so that the inline transition methods on
 // SegmentPhase, SlotPhase, and PlanLifecycle can emit DSP_DIAG lifecycle events.
 // The include guard on DspDiagnostics.h prevents double-inclusion when
@@ -600,6 +601,10 @@ struct PlanLifecycle {
 
   // Property flags
   bool compilationDone = false;   // Precompilation step completed
+  // Why compilationDone is false after the plan was compiled or a compile was attempted.
+  // Empty only while compilation has never been attempted. A dispatch that requires
+  // compilation reports it, so the error names the invalidation or failure.
+  std::string compilationInvalidReason;
 
   // ── Phase queries ───────────────────────────────────────────────────────
   bool isBuilding()  const { return phase == GraphNodePhase::BUILDING; }
@@ -679,7 +684,19 @@ struct PlanLifecycle {
     buildStage = BuildStage::SLOT_BY_SLOT;
     pointersStableCount = 0;
     postFreezeExecCount = 0;
+    invalidateCompilation("plan lifecycle reset by GPU resource teardown");
+  }
+
+  /** Compile phase completed for every segment that requires it */
+  void sealCompilation() {
+    compilationDone = true;
+    compilationInvalidReason.clear();
+  }
+
+  /** Drop the compilation seal, recording why for a later dispatch that requires it */
+  void invalidateCompilation(const std::string& reason) {
     compilationDone = false;
+    compilationInvalidReason = reason;
   }
 
   /** Record one stable-pointers observation */

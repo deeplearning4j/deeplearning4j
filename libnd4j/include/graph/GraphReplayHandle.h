@@ -65,7 +65,7 @@ enum class ReplayBackend : uint8_t {
   NONE = 0,
   FUNCTIONAL,
   CUDA,
-  HIP,
+  HIP,  // Reserved: HIP was removed (AMD runs via ZLUDA); never has a handle.
   LEVEL_ZERO,
   VULKAN,
   METAL,
@@ -89,7 +89,6 @@ struct ReplayBackendCapability {
 struct ReplayCapabilityMatrix {
   ReplayBackendCapability functional;
   ReplayBackendCapability cuda;
-  ReplayBackendCapability hip;
   ReplayBackendCapability levelZero;
   ReplayBackendCapability vulkan;
   ReplayBackendCapability metal;
@@ -100,7 +99,6 @@ struct ReplayCapabilityMatrix {
     switch (backend) {
       case ReplayBackend::FUNCTIONAL: return functional;
       case ReplayBackend::CUDA: return cuda;
-      case ReplayBackend::HIP: return hip;
       case ReplayBackend::LEVEL_ZERO: return levelZero;
       case ReplayBackend::VULKAN: return vulkan;
       case ReplayBackend::METAL: return metal;
@@ -120,14 +118,13 @@ struct ReplayCapabilityMatrix {
   }
 
   bool hasExecutableHardwareReplay() const {
-    return cuda.executable() || hip.executable() || levelZero.executable() ||
+    return cuda.executable() || levelZero.executable() ||
            vulkan.executable() || metal.executable() || tpu.executable() ||
            hexagon.executable();
   }
 
   ReplayBackend preferredExecutable() const {
     if (cuda.executable()) return ReplayBackend::CUDA;
-    if (hip.executable()) return ReplayBackend::HIP;
     if (levelZero.executable()) return ReplayBackend::LEVEL_ZERO;
     if (vulkan.executable()) return ReplayBackend::VULKAN;
     if (metal.executable()) return ReplayBackend::METAL;
@@ -146,7 +143,7 @@ struct ReplayCapabilityMatrix {
  *   - CUDA: wraps CudaGraphHandle (cudaGraph_t / cudaGraphExec_t)
  *   - Vulkan: records and resubmits native compute command buffers
  *   - Functional: cached typed op dispatch with late-bound operands
- *   - Handle scaffolds: HIP, Level Zero, Metal, TPU, and Hexagon
+ *   - Handle scaffolds: Level Zero, Metal, TPU, and Hexagon
  *
  * The handle owns address snapshots, pinned host pointers, and optional
  * capture workspace that must persist for the graph's lifetime.

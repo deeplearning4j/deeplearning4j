@@ -21,9 +21,14 @@
 package org.eclipse.deeplearning4j.llm.generation;
 
 import lombok.extern.slf4j.Slf4j;
+import org.eclipse.deeplearning4j.llm.generation.sampling.SamplerUtils;
 import org.nd4j.common.config.ND4JSystemProperties;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.impl.reduce.longer.MatchCondition;
+import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.NDArrayIndex;
+import org.nd4j.linalg.indexing.conditions.Condition;
+import org.nd4j.linalg.indexing.conditions.Conditions;
 
 import java.util.Arrays;
 import java.util.HashMap;
@@ -102,14 +107,24 @@ public class DecodeStepDiagnostics {
                              ModelIOConfig.KVCacheNames kvNames,
                              ModelIOConfig ioConfig,
                              int sampledTokenId) {
-        // Logit health runs even when not "active" — it triggers auto-enable
-        LogitHealth health = checkLogitHealth(step, logitsRaw, sampledTokenId);
+        // A normal step touches NOTHING on the device: the logit health check (device reductions
+        // plus scalar readbacks) runs only when diagnostics are explicitly on, or on a SUSPECT
+        // step for the auto-enable trigger. The suspect signal is the already-host-resident
+        // sampled id: the failure modes the trigger watches (an all-zero / collapsed logits row)
+        // pick id 0 under the greedy contract (exact ties go to the lowest index).
+        final boolean explicitHealth = logitHealthEnabled || isActive(step);
+        final boolean suspectStep = autoOnFailure && sampledTokenId == 0;
+        if (explicitHealth || suspectStep) {
+            LogitHealth health = checkLogitHealth(step, logitsRaw, sampledTokenId);
+            if (explicitHealth) {
+                logLogitHealth(step, health);
+            }
+        } else {
+            // The id is not 0, so the argmax-zero run is broken without reading the logits.
+            consecutiveArgmaxZeroSteps = 0;
+        }
 
         if (!isActive(step) && !kvFingerprintEnabled && !logitHealthEnabled) return;
-
-        if (logitHealthEnabled || isActive(step)) {
-            logLogitHealth(step, health);
-        }
 
         if ((kvFingerprintEnabled || isActive(step)) && decoderInputs != null && ioConfig != null) {
             checkKvCacheMutation(step, decoderInputs, ioConfig);
@@ -157,13 +172,17 @@ public class DecodeStepDiagnostics {
     }
 
     /**
-     * Analyze logits tensor health. Safe to call on any array — uses only getFloat().
-     * Never calls CUDA reduction ops which can fail on constant-flagged DSP outputs.
+     * Analyze logits tensor health on the device. The last-position row is copied once on the
+     * device (a plain, non-constant buffer the reductions may read), reduced there
+     * (NaN / Inf counts, min, max, mean, argmax) and only those scalars plus the first eight
+     * values are read back - the vocabulary row never crosses to the host. Called only on
+     * diagnostic or suspect steps (see {@link #diagnoseStep}).
      */
     public LogitHealth checkLogitHealth(int step, INDArray logitsRaw, int sampledTokenId) {
         if (logitsRaw == null) {
             return new LogitHealth(LogitHealthStatus.ALL_ZERO, 0, 0, 0, 0, 0, 0, new float[0]);
         }
+        INDArray row = null;
         try {
             INDArray lastLogits = logitsRaw.rank() == 3
                     ? logitsRaw.get(NDArrayIndex.point(0),
@@ -172,27 +191,27 @@ public class DecodeStepDiagnostics {
                     : logitsRaw.getRow(0);
 
             int len = (int) lastLogits.length();
-            // Bulk transfer to host — avoids 49K individual JNI getFloat() calls
-            float[] vals = lastLogits.dup().data().asFloat();
-
-            int argmaxId = 0;
-            float argmaxVal = vals[0];
-            float min = vals[0], max = vals[0];
-            double sum = vals[0];
-            boolean hasNaN = false, hasInf = false;
-
-            for (int i = 1; i < len; i++) {
-                float v = vals[i];
-                if (Float.isNaN(v)) hasNaN = true;
-                if (Float.isInfinite(v)) hasInf = true;
-                if (v > argmaxVal) { argmaxVal = v; argmaxId = i; }
-                if (v < min) min = v;
-                if (v > max) max = v;
-                sum += v;
+            row = lastLogits.dup();
+            final boolean hasNaN = countMatches(row, Conditions.isNan()) > 0;
+            final boolean hasInf = countMatches(row, Conditions.isInfinite()) > 0;
+            final float min = row.minNumber().floatValue();
+            final float max = row.maxNumber().floatValue();
+            final float mean = row.meanNumber().floatValue();
+            final INDArray argmaxArr = Nd4j.argMax(row);
+            final int argmaxId = argmaxArr.getInt(0);
+            argmaxArr.close();
+            // A host read of `row` itself would move the whole vocabulary row: the argmax value is
+            // a one-element device copy and the head an eight-element one.
+            final float argmaxVal = (float) SamplerUtils.deviceElement(row, argmaxId);
+            final int head = Math.min(8, len);
+            final float[] firstN;
+            if (head == 0) {
+                firstN = new float[0];
+            } else {
+                try (INDArray headCopy = row.get(NDArrayIndex.interval(0, head)).dup()) {
+                    firstN = headCopy.toFloatVector();
+                }
             }
-            float mean = (float) (sum / len);
-            float[] firstN = new float[Math.min(8, len)];
-            System.arraycopy(vals, 0, firstN, 0, firstN.length);
 
             LogitHealthStatus status;
             if (hasNaN) {
@@ -229,8 +248,20 @@ public class DecodeStepDiagnostics {
 
             return new LogitHealth(status, argmaxId, argmaxVal, min, max, mean, len, firstN);
         } catch (Exception e) {
-            log.warn("[DIAG] logit health check failed at step {}: {}", step, e.getMessage());
+            log.warn("[DIAG] logit health check failed at step {}: {}", step, e.getMessage(), e);
             return new LogitHealth(LogitHealthStatus.ALL_ZERO, 0, 0, 0, 0, 0, 0, new float[0]);
+        } finally {
+            if (row != null) row.close();
+        }
+    }
+
+    /** Device count of the elements matching {@code condition}; ONE scalar readback. */
+    static long countMatches(INDArray arr, Condition condition) {
+        final INDArray count = Nd4j.getExecutioner().exec(new MatchCondition(arr, condition));
+        try {
+            return count.getLong(0);
+        } finally {
+            count.close();
         }
     }
 
@@ -355,12 +386,15 @@ public class DecodeStepDiagnostics {
                     NDArrayIndex.point(0),
                     NDArrayIndex.point(lastPos),
                     NDArrayIndex.all());
-            float[] vals = lastSlice.dup().data().asFloat();
-            for (float v : vals) {
-                if (v != 0.0f) return false;
+            // Device reduction: the slice is zero iff no element differs from 0. One scalar read.
+            final INDArray slice = lastSlice.dup();
+            try {
+                return countMatches(slice, Conditions.notEquals(0.0)) == 0;
+            } finally {
+                slice.close();
             }
-            return true;
         } catch (Exception e) {
+            log.warn("[DIAG] present-KV zero check failed: {}", e.getMessage(), e);
             return false;
         }
     }

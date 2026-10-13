@@ -23,6 +23,8 @@
 //
 #include <array/ResultSet.h>
 #include <execution/Threads.h>
+#include <graph/RandomGeneratorDeviceState.h>
+#include <helpers/DebugHelper.h>
 #include <helpers/PointersManager.h>
 #include <helpers/ShapeUtils.h>
 #include <ops/declarable/helpers/transforms.h>
@@ -96,11 +98,7 @@ static SD_KERNEL void mergeShuffleCuda(graph::RandomGenerator* rng, void* vx, co
     while (true) {
       if (rng->relativeLong(ind++) % 2) {
         if (mid == totLen) break;
-        int first = (blockOffset + beg) * ews;
-        int second = blockOffset + mid * ews;
-        if(first >= len || second >= len) {
-          break;
-        }
+        if (blockOffset + beg >= len || blockOffset + mid >= len) break;
         math::sd_swap<T>(x[(blockOffset + beg) * ews], x[(blockOffset + mid++) * ews]);
       } else {
         if (beg == mid) break;
@@ -111,11 +109,7 @@ static SD_KERNEL void mergeShuffleCuda(graph::RandomGenerator* rng, void* vx, co
     // Fisher-Yates
     while (beg < totLen) {
       const LongType e = rng->relativeLong(ind++) % (beg + 1);
-      int first = (blockOffset + beg) * ews;
-      int second = blockOffset + e * ews;
-      if(first >= len || second >= len) {
-        break;
-      }
+      if (blockOffset + beg >= len) break;
       if (beg != e) math::sd_swap<T>(x[(blockOffset + beg) * ews], x[(blockOffset + e) * ews]);
       ++beg;
     }
@@ -150,6 +144,9 @@ static void randomShuffle_(LaunchContext* context, NDArray& input, NDArray& outp
     }
 
     const LongType len = arr->lengthOf();
+    // Element stride of the vector along its single non-unit dimension (the kernels index
+    // x[element * stride]; arr is either the input or the freshly assigned output).
+    const LongType elementStride = arr->strideAt(temp);
 
     const int threadsPerBlock = SD_MAX_NUM_THREADS;
 
@@ -160,32 +157,48 @@ static void randomShuffle_(LaunchContext* context, NDArray& input, NDArray& outp
     const int blocksPerGrid = fisherDims.y;
     const int sharedMem = fisherDims.z;
 
-    PointersManager manager(context, "NDArray::randomShuffle cuda");
-
-    graph::RandomGenerator* pRng = reinterpret_cast<graph::RandomGenerator*>(
-        manager.replicatePointer(&rng, sizeof(graph::RandomGenerator)));
+    auto stream = context->getCudaStream();
+    // Every kernel below reads the generator state as it was when the op started; the state then
+    // advances by (len + 1) * power once per merge pass. The lease is either the generator's
+    // device-resident state (advanced on the stream, so CUDA graph replays draw fresh permutations)
+    // or a stream-ordered scratch copy when the generator was never captured.
+    auto lease = graph::randomStateAcquire(&rng, *stream);
 
     NDArray::prepareSpecialUse({arr}, {arr});
 
-    fisherYatesCuda<T><<<fisherDims.y, fisherDims.x, fisherDims.z, *context->getCudaStream()>>>(
-        pRng, arr->specialBuffer(),0, len, power);
-    sd::DebugHelper::checkErrorCode(context->getCudaStream(), "fisherYatesCuda failed");
+    fisherYatesCuda<T><<<fisherDims.y, fisherDims.x, fisherDims.z, *stream>>>(
+        lease.device, arr->specialBuffer(), elementStride, len, power);
+    sd::DebugHelper::checkErrorCode(stream, "fisherYatesCuda failed");
 
+    uint64_t mergePasses = 0;
     for (LongType j = 1, i = 1; j < blocksPerGrid; j += j, ++i) {
       dim3 mergeShuffleDims = randomShuffleMergeDims(j, power);
-      mergeShuffleCuda<T><<<mergeShuffleDims.x, mergeShuffleDims.y, mergeShuffleDims.z, *context->getCudaStream()>>>(
-          pRng, arr->specialBuffer(), 0, len, power, i);
-      sd::DebugHelper::checkErrorCode(context->getCudaStream(), "mergeShuffleCuda failed");
-
-      NDArray::registerSpecialUse({arr}, {arr});
-
-      manager.synchronize();
-
-      rng.rewindH((len + 1) * power);
+      mergeShuffleCuda<T><<<mergeShuffleDims.x, mergeShuffleDims.y, mergeShuffleDims.z, *stream>>>(
+          lease.device, arr->specialBuffer(), elementStride, len, power, i);
+      sd::DebugHelper::checkErrorCode(stream, "mergeShuffleCuda failed");
+      ++mergePasses;
     }
+
+    // power is loop-invariant, so the per-pass rewinds are mergePasses repeats of one step count
+    // (rewindH is applied sequentially, exactly as the per-pass host rewinds did). Zero passes
+    // leaves the state untouched and only releases a scratch lease.
+    graph::randomStateAdvance(&rng, lease, *stream, static_cast<uint64_t>((len + 1) * power), mergePasses);
+
+    // Register the device write once, after the Fisher-Yates kernel and every merge pass (also covers
+    // the single-block case where the merge loop does not run).
+    NDArray::registerSpecialUse({arr}, {arr});
   } else {
     LongType dim = 0;
     auto dimsToExclude = ShapeUtils::evalDimsToExclude(input.rankOf(),1 ,&dim);
+
+    // This rank-dependent path draws the permutation on the host, not in the graph.
+    // Admission is resolved after shape propagation; fail closed if a caller missed it.
+    auto stream = context->getCudaStream();
+    if (DebugHelper::inGraphCapture(stream)) {
+      THROW_EXCEPTION("random_shuffle: non-vector row permutation requires live host execution, not CUDA capture");
+    }
+    // Catch up only this live host consumer (a no-op for generators never captured).
+    graph::randomStateSyncToHost(&rng);
 
     if (isInplace) {
       auto subArrsList = input.allTensorsAlongDimension(*dimsToExclude);
@@ -213,6 +226,8 @@ static void randomShuffle_(LaunchContext* context, NDArray& input, NDArray& outp
     }
 
     rng.rewindH(firstDim - 1);
+    // Host write: the next device consumer re-uploads this state in stream order.
+    graph::randomStateHostWritten(&rng);
 
     delete dimsToExclude;
   }

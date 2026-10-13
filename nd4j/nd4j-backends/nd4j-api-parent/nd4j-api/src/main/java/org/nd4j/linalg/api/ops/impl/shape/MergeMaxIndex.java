@@ -80,6 +80,15 @@ public class MergeMaxIndex extends DynamicCustomOp {
     }
 
     @Override
+    public void configureFromArguments() {
+        // calculateOutputDataTypes needs dataType back after deserialization.
+        // iArguments[0] is dataType.toInt() (see constructors above) - not a dArgument.
+        if (!iArguments.isEmpty()) {
+            this.dataType = DataType.fromInt(iArguments.get(0).intValue());
+        }
+    }
+
+    @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> dataTypes) {
         return Collections.singletonList(this.dataType);
     }

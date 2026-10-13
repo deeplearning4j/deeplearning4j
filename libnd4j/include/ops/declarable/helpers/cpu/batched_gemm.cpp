@@ -27,6 +27,7 @@
 #include <types/float16.h>
 #include <indexing/NDIndexUtils.h>
 #include <ops/declarable/CustomOperations.h>
+#include <ops/ops.h>
 
 #if NOT_EXCLUDED(OP_batched_gemm)
 namespace sd {
@@ -37,13 +38,9 @@ namespace helpers {
 void bgemm(NDArray *a,  NDArray *b,  NDArray *c,   NDArray *alphas,   NDArray *betas,
            int transA, int transB, int M, int N, int K,  int lda,  int ldb,  int ldc,
            NDArray *all) {
-  NDArray *allIndex = nullptr;
-  if(all != nullptr)
-    allIndex = all;
-  else {
-    NDArray *allLocal = NDIndexUtils::createAll();
-    allIndex = allLocal;
-  }
+  // a caller-supplied index belongs to the caller; only the one created here is deleted
+  const bool ownsAllIndex = all == nullptr;
+  NDArray *allIndex = ownsAllIndex ? NDIndexUtils::createAll() : all;
 
   int batchSize = a->sizeAt(0);
   std::vector<NDArray *>inputs;
@@ -52,24 +49,59 @@ void bgemm(NDArray *a,  NDArray *b,  NDArray *c,   NDArray *alphas,   NDArray *b
 
   ops::create_view createView;
 
-  //divide by 2: queries and keys
   for(int i = 0; i < batchSize; i++) {
     auto point = NDIndexUtils::createPoint(i);
     auto aSlice = createView.evaluate({a,point,allIndex,allIndex},{},{});
     auto bSlice = createView.evaluate({b,point,allIndex,allIndex},{},{});
     auto outSlice = createView.evaluate({c,point,allIndex,allIndex},{},{});
+    // the slices are used after these ResultSets go out of scope, so take them over and delete them below
+    aSlice.setNonRemovable();
+    bSlice.setNonRemovable();
+    outSlice.setNonRemovable();
     inputs.push_back(aSlice.at(0));
     bInputs.push_back(bSlice.at(0));
     outputs.push_back(outSlice.at(0));
     delete point;
   }
 
-  delete allIndex;
-
-
+  if (ownsAllIndex) delete allIndex;
 
   bgemm(inputs, bInputs,outputs,alphas,betas,transA,transB,M,N,K,lda,ldb,ldc);
 
+  for (auto slice : inputs) delete slice;
+  for (auto slice : bInputs) delete slice;
+  for (auto slice : outputs) delete slice;
+}
+
+// Every operand is read as a column-major matrix whose leading dimension is its row count (the
+// callers pass ld = sizeAt(0)). An operand is used in place only when its strides already give
+// that layout; any other layout (C order, a stepped or transposed view) goes through an F-order
+// copy, and a copied C is assigned back afterwards - the contract the CUDA helper keeps with dup('f').
+static bool isColumnMajorWithRowLd(NDArray *arr) {
+  const LongType rows = arr->sizeAt(0);
+  const LongType cols = arr->sizeAt(1);
+  return (rows == 1 || arr->strideAt(0) == 1) && (cols == 1 || arr->strideAt(1) == rows);
+}
+
+static NDArray *columnMajorOperand(NDArray *arr, std::vector<NDArray *> &copies) {
+  if (isColumnMajorWithRowLd(arr)) return arr;
+  NDArray *copy = arr->dup('f');
+  copies.push_back(copy);
+  return copy;
+}
+
+// alpha/beta come as one value or one value per batch entry, in their own dtype; empty means the default
+template <typename S>
+static std::vector<S> gemmScalars(NDArray *values, int batchSize, S defaultValue, const char *name) {
+  std::vector<S> result(batchSize, defaultValue);
+  if (values == nullptr || values->lengthOf() == 0) return result;
+  if (values->lengthOf() != 1 && values->lengthOf() != batchSize) {
+    std::string msg = std::string("batched_gemm: ") + name + " must hold one value or one value per batch entry (" +
+                      std::to_string(batchSize) + "), got " + std::to_string(values->lengthOf()) + " values";
+    THROW_EXCEPTION(msg.c_str());
+  }
+  for (int e = 0; e < batchSize; e++) result[e] = values->e<S>(values->lengthOf() == 1 ? 0 : e);
+  return result;
 }
 
 template <typename T>
@@ -78,12 +110,23 @@ static void bgemm_( std::vector<NDArray *> &vA,  std::vector<NDArray *> &vB, std
                     int lda,  int ldb,  int ldc) {
   int batchSize = vA.size();
 
+  if (lda != vA[0]->sizeAt(0) || ldb != vB[0]->sizeAt(0) || ldc != vC[0]->sizeAt(0))
+    THROW_EXCEPTION("batched_gemm: the leading dimensions must be the row counts of the column-major operands");
 
-  
-  // Use batched BLAS only when: 1) batched GEMM is available AND 2) BLAS is enabled
-  // Previously used || which incorrectly entered BLAS path when BLAS was disabled
-  if (BlasHelper::getInstance().hasBatchedGEMM<T>() && sd::env_isEnableBlas()) {
-    auto arr = vA.at(0);
+  std::vector<NDArray *> copies;
+  std::vector<NDArray *> pA(batchSize), pB(batchSize), pC(batchSize);
+  for (int e = 0; e < batchSize; e++) {
+    pA[e] = columnMajorOperand(vA[e], copies);
+    pB[e] = columnMajorOperand(vB[e], copies);
+    pC[e] = columnMajorOperand(vC[e], copies);
+  }
+
+  // Use batched BLAS only when: 1) batched GEMM is available AND 2) BLAS is enabled AND 3) the call
+  // below exists for T. hasBatchedGEMM<float16/bfloat16>() can be true under MKL, but only the
+  // sgemm/dgemm batch entry points are wired here: HALF and BFLOAT16 take the AccT loop.
+  constexpr bool blasCallable = std::is_same<T, float>::value || std::is_same<T, double>::value;
+  if (blasCallable && BlasHelper::getInstance().hasBatchedGEMM<T>() && sd::env_isEnableBlas()) {
+    auto arr = pA.at(0);
     CBLAS_TRANSPOSE *tA, *tB;
     int *tM, *tN, *tK, *tldA, *tldB, *tldC, *tsize;
     // mkl requires mnk etc as arrays, cuda doesn't
@@ -111,13 +154,14 @@ static void bgemm_( std::vector<NDArray *> &vA,  std::vector<NDArray *> &vB, std
     std::vector<T *> buffersA;
     std::vector<T *> buffersB;
     std::vector<T *> buffersC;
-
-
+    // one alpha and one beta per GEMM group, in the GEMM's own type (the inputs may be another dtype)
+    std::vector<T> alphaValues = gemmScalars<T>(alphas, batchSize, static_cast<T>(1), "alpha");
+    std::vector<T> betaValues = gemmScalars<T>(betas, batchSize, static_cast<T>(0), "beta");
 
     for (int e = 0; e < batchSize; e++) {
-      buffersA.push_back(reinterpret_cast<T *>(vA[e]->buffer()));
-      buffersB.push_back(reinterpret_cast<T *>(vB[e]->buffer()));
-      buffersC.push_back(reinterpret_cast<T *>(vC[e]->buffer()));
+      buffersA.push_back(reinterpret_cast<T *>(pA[e]->buffer()));
+      buffersB.push_back(reinterpret_cast<T *>(pB[e]->buffer()));
+      buffersC.push_back(reinterpret_cast<T *>(pC[e]->buffer()));
     }
 
     // Acquire BLAS lock to prevent OpenBLAS TLS corruption and race conditions
@@ -125,14 +169,15 @@ static void bgemm_( std::vector<NDArray *> &vA,  std::vector<NDArray *> &vB, std
 
     // Inside BLAS block, only check type - BLAS enablement was already verified in outer condition
     if (std::is_same<T, double>::value) {
-      BlasHelper::getInstance().dgemmBatched()(CblasColMajor, tA, tB, tM, tN, tK, (double *)alphas->buffer(),
+      BlasHelper::getInstance().dgemmBatched()(CblasColMajor, tA, tB, tM, tN, tK, (double *)alphaValues.data(),
                                                (double **)buffersA.data(), tldA, (double **)buffersB.data(), tldB,
-                                               (double *)betas->buffer(), (double **)buffersC.data(), tldC, vA.size(),
-                                               tsize);
+                                               (double *)betaValues.data(), (double **)buffersC.data(), tldC,
+                                               batchSize, tsize);
     } else if (std::is_same<T, float>::value) {
       BlasHelper::getInstance().sgemmBatched()(
-          CblasColMajor, tA, tB, tM, tN, tK, (float *)alphas->buffer(), (float **)buffersA.data(), tldA,
-          (float **)buffersB.data(), tldB, (float *)betas->buffer(), (float **)buffersC.data(), tldC, vA.size(), tsize);
+          CblasColMajor, tA, tB, tM, tN, tK, (float *)alphaValues.data(), (float **)buffersA.data(), tldA,
+          (float **)buffersB.data(), tldB, (float *)betaValues.data(), (float **)buffersC.data(), tldC, batchSize,
+          tsize);
     }
 
 
@@ -149,38 +194,49 @@ static void bgemm_( std::vector<NDArray *> &vA,  std::vector<NDArray *> &vB, std
     RELEASE(tsize, arr->getContext()->getWorkspace());
   } else {
 
+    // products and the alpha/beta combination accumulate in AccT (FLOAT for HALF/BFLOAT16) and are
+    // rounded to T once, at the store
+    using AccT = typename simdOps::AggregateType<T>::type;
     CBLAS_TRANSPOSE tA = (CBLAS_TRANSPOSE)transA;
     CBLAS_TRANSPOSE tB = (CBLAS_TRANSPOSE)transB;
-    int vaSize = vA.size();
+    const std::vector<AccT> alphaValues = gemmScalars<AccT>(alphas, batchSize, static_cast<AccT>(1), "alpha");
+    const std::vector<AccT> betaValues = gemmScalars<AccT>(betas, batchSize, static_cast<AccT>(0), "beta");
     auto func = PRAGMA_THREADS_FOR {
       for (auto p = start; p < stop; p++) {
-        auto A = reinterpret_cast<T *>(vA.at(p)->buffer());
-        auto B = reinterpret_cast<T *>(vB.at(p)->buffer());
-        auto C = reinterpret_cast<T *>(vC.at(p)->buffer());
-        // Handle scalar, single-element, or empty arrays (use defaults for empty)
-        auto alpha = (alphas->isScalar() || alphas->lengthOf() <= 1)
-                     ? (alphas->lengthOf() > 0 ? alphas->e<T>(0) : static_cast<T>(1))
-                     : alphas->e<T>(p);
-        auto beta = (betas->isScalar() || betas->lengthOf() <= 1)
-                    ? (betas->lengthOf() > 0 ? betas->e<T>(0) : static_cast<T>(0))
-                    : betas->e<T>(p);
+        auto A = reinterpret_cast<T *>(pA.at(p)->buffer());
+        auto B = reinterpret_cast<T *>(pB.at(p)->buffer());
+        auto C = reinterpret_cast<T *>(pC.at(p)->buffer());
+        const AccT alpha = alphaValues[p];
+        const AccT beta = betaValues[p];
+        // reference BLAS semantics, which the batched BLAS path above follows: A and B are not read
+        // when alpha is zero, and C is not read when beta is zero (a fresh output may hold anything,
+        // NaN included)
         for (int m = 0; m < M; m++) {
           for (int n = 0; n < N; n++) {
-            T c_mnp = static_cast<T>(0);
-            PRAGMA_OMP_SIMD
-            for (int k = 0; k < K; k++) {
-              c_mnp += A[tA == CblasNoTrans ? (m + k * lda) : (m * lda + k)] *
-                       B[tB == CblasNoTrans ? (k + n * ldb) : (k * ldb + n)];
+            AccT value = static_cast<AccT>(0);
+            if (alpha != static_cast<AccT>(0)) {
+              AccT acc = static_cast<AccT>(0);
+              PRAGMA_OMP_SIMD_ARGS(reduction(+ : acc))
+              for (int k = 0; k < K; k++) {
+                acc += static_cast<AccT>(A[tA == CblasNoTrans ? (m + k * lda) : (m * lda + k)]) *
+                       static_cast<AccT>(B[tB == CblasNoTrans ? (k + n * ldb) : (k * ldb + n)]);
+              }
+              value = alpha * acc;
             }
-            C[m + n * ldc] = alpha * c_mnp + beta * C[m + n * ldc];
+            if (beta != static_cast<AccT>(0)) value += beta * static_cast<AccT>(C[m + n * ldc]);
+            C[m + n * ldc] = static_cast<T>(value);
           }
         }
       }
     };
 
-    samediff::Threads::parallel_tad(func, 0, vaSize);
+    samediff::Threads::parallel_tad(func, 0, batchSize);
 
   }
+
+  for (int e = 0; e < batchSize; e++)
+    if (pC[e] != vC[e]) vC[e]->assign(pC[e]);
+  for (auto copy : copies) delete copy;
 }
 
 void bgemm( std::vector<NDArray *> &vA,  std::vector<NDArray *> &vB, std::vector<NDArray *> &vC,

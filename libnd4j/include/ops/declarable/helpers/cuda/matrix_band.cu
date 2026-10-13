@@ -27,7 +27,7 @@
 
 #include "helpers/DebugHelper.h"
 
-
+#if NOT_EXCLUDED(OP_matrix_band_part)
 namespace sd {
 namespace ops {
 namespace helpers {
@@ -88,6 +88,7 @@ static SD_KERNEL SD_INLINE void matrixBandKernel(const void* inputBuffer, const 
 //
 template <typename T>
 void matrixBandPart_(LaunchContext* context, NDArray* input, NDArray* output, LongType lowerBand, LongType upperBand) {
+  if (input->lengthOf() == 0) return;
   dim3 launchDims = getLaunchDims("matrixBand");
   auto stream = context->getCudaStream();
 
@@ -110,13 +111,14 @@ void matrixBandPart_(LaunchContext* context, NDArray* input, NDArray* output, Lo
 
   delete dimsToExclude;
 }
-BUILD_SINGLE_TEMPLATE(void matrixBandPart_, (LaunchContext* context, NDArray* input, NDArray* output, LongType lowerBand, LongType upperBand), SD_FLOAT_TYPES);
+BUILD_SINGLE_TEMPLATE(void matrixBandPart_, (LaunchContext* context, NDArray* input, NDArray* output, LongType lowerBand, LongType upperBand), SD_NUMERIC_TYPES);
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 void matrixBandPart(LaunchContext* context, NDArray* input, NDArray* output, LongType lowerBand, LongType upperBand) {
   BUILD_SINGLE_SELECTOR(input->dataType(), matrixBandPart_, (context, input, output, lowerBand, upperBand),
-                        SD_FLOAT_TYPES);
+                        SD_NUMERIC_TYPES);
 }
 }  // namespace helpers
 }  // namespace ops
 }  // namespace sd
+#endif

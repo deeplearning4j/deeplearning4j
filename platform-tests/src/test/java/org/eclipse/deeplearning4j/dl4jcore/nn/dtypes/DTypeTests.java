@@ -26,7 +26,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import lombok.extern.slf4j.Slf4j;
 import org.deeplearning4j.BaseDL4JTest;
 import org.eclipse.deeplearning4j.dl4jcore.TestUtils;
-import org.deeplearning4j.config.DL4JClassLoading;
 import org.deeplearning4j.nn.conf.ComputationGraphConfiguration;
 import org.deeplearning4j.nn.conf.ConvolutionMode;
 import org.deeplearning4j.nn.conf.InputPreProcessor;
@@ -68,7 +67,6 @@ import org.deeplearning4j.nn.conf.layers.CenterLossOutputLayer;
 import org.deeplearning4j.nn.conf.layers.Cnn3DLossLayer;
 import org.deeplearning4j.nn.conf.layers.CnnLossLayer;
 import org.deeplearning4j.nn.conf.layers.Convolution1D;
-import org.deeplearning4j.nn.conf.layers.Convolution2D;
 import org.deeplearning4j.nn.conf.layers.Convolution3D;
 import org.deeplearning4j.nn.conf.layers.ConvolutionLayer;
 import org.deeplearning4j.nn.conf.layers.Deconvolution2D;
@@ -88,7 +86,6 @@ import org.deeplearning4j.nn.conf.layers.LocallyConnected2D;
 import org.deeplearning4j.nn.conf.layers.LossLayer;
 import org.deeplearning4j.nn.conf.layers.OutputLayer;
 import org.deeplearning4j.nn.conf.layers.PReLULayer;
-import org.deeplearning4j.nn.conf.layers.Pooling1D;
 import org.deeplearning4j.nn.conf.layers.Pooling2D;
 import org.deeplearning4j.nn.conf.layers.PoolingType;
 import org.deeplearning4j.nn.conf.layers.PrimaryCapsules;
@@ -135,11 +132,9 @@ import org.deeplearning4j.nn.layers.util.IdentityLayer;
 import org.deeplearning4j.preprocessors.KerasFlattenRnnPreprocessor;
 import org.deeplearning4j.preprocessors.PermutePreprocessor;
 import org.deeplearning4j.preprocessors.ReshapePreprocessor;
-import org.deeplearning4j.nn.modelimport.keras.preprocessors.TensorFlowCnnToFeedForwardPreProcessor;
 import org.deeplearning4j.nn.multilayer.MultiLayerNetwork;
 import org.deeplearning4j.nn.weights.WeightInit;
 import org.deeplearning4j.nn.weights.WeightInitDistribution;
-import org.junit.AfterClass;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -158,12 +153,7 @@ import org.nd4j.linalg.learning.config.NoOp;
 import org.nd4j.linalg.lossfunctions.LossFunctions;
 import org.nd4j.linalg.lossfunctions.impl.LossNegativeLogLikelihood;
 import org.nd4j.linalg.profiler.ProfilerConfig;
-import org.nd4j.shade.guava.collect.ImmutableSet;
-import org.nd4j.shade.guava.reflect.ClassPath;
 
-import java.io.IOException;
-import java.lang.reflect.Modifier;
-import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -179,88 +169,9 @@ public class DTypeTests extends BaseDL4JTest {
     protected static Set<Class<?>> seenPreprocs = new HashSet<>();
     protected static Set<Class<?>> seenVertices = new HashSet<>();
 
-    protected static Set<Class<?>> ignoreClasses = new HashSet<>(Arrays.<Class<?>>asList(
-            Pooling2D.class,        //Alias for SubsamplingLayer
-            Convolution2D.class,    //Alias for ConvolutionLayer
-            Pooling1D.class,        //Alias for Subsampling1D
-            Convolution1D.class,    //Alias for  Convolution1DLayer
-            TensorFlowCnnToFeedForwardPreProcessor.class    //Deprecated
-    ));
-
     @Override
     public long getTimeoutMilliseconds() {
         return 600000;
-    }
-
-    @AfterClass
-    public static void after() {
-        ImmutableSet<ClassPath.ClassInfo> info;
-        try {
-            //Dependency note: this ClassPath class was added in Guava 14
-            info = ClassPath.from(DTypeTests.class.getClassLoader())
-                    .getTopLevelClassesRecursive("org.deeplearning4j");
-        } catch (IOException e) {
-            //Should never happen
-            throw new RuntimeException(e);
-        }
-
-        Set<Class<?>> layerClasses = new HashSet<>();
-        Set<Class<?>> preprocClasses = new HashSet<>();
-        Set<Class<?>> vertexClasses = new HashSet<>();
-        for (ClassPath.ClassInfo ci : info) {
-            Class<?> clazz = DL4JClassLoading.loadClassByName(ci.getName());
-
-            if (Modifier.isAbstract(clazz.getModifiers()) || clazz.isInterface()) {
-                // Skip TFOpLayer here - dtype depends on imported model dtype
-                continue;
-            }
-
-            if (clazz.getName().toLowerCase().contains("custom")
-                    || clazz.getName().contains("samediff.testlayers")
-                    || clazz.getName().toLowerCase().contains("test")
-                    || ignoreClasses.contains(clazz)) {
-                continue;
-            }
-
-            if (Layer.class.isAssignableFrom(clazz)) {
-                layerClasses.add(clazz);
-            } else if (InputPreProcessor.class.isAssignableFrom(clazz)) {
-                preprocClasses.add(clazz);
-            } else if (GraphVertex.class.isAssignableFrom(clazz)) {
-                vertexClasses.add(clazz);
-            }
-        }
-
-        boolean fail = false;
-        if (seenLayers.size() < layerClasses.size()) {
-            for (Class<?> c : layerClasses) {
-                if (!seenLayers.contains(c) && !ignoreClasses.contains(c)) {
-                    log.warn("Layer class not tested for global vs. network datatypes: {}", c);
-                    fail = true;
-                }
-            }
-        }
-        if (seenPreprocs.size() < preprocClasses.size()) {
-            for (Class<?> c : preprocClasses) {
-                if (!seenPreprocs.contains(c) && !ignoreClasses.contains(c)) {
-                    log.warn("Preprocessor class not tested for global vs. network datatypes: {}", c);
-                    fail = true;
-                }
-            }
-        }
-        if (seenVertices.size() < vertexClasses.size()) {
-            for (Class<?> c : vertexClasses) {
-                if (!seenVertices.contains(c) && !ignoreClasses.contains(c)) {
-                    log.warn("GraphVertex class not tested for global vs. network datatypes: {}", c);
-                    fail = true;
-                }
-            }
-        }
-
-       /* if (fail) {
-            fail("Tested " + seenLayers.size() + " of " + layerClasses.size() + " layers, " + seenPreprocs.size() + " of " + preprocClasses.size() +
-                    " preprocessors, " + seenVertices.size() + " of " + vertexClasses.size() + " vertices");
-        }*/
     }
 
     public static void logUsedClasses(MultiLayerNetwork net) {

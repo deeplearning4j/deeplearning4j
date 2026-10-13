@@ -15,6 +15,7 @@ import org.nd4j.common.util.ArrayUtil;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.buffer.DataTypeEx;
+import org.nd4j.linalg.api.buffer.HybridDataBuffer;
 import org.nd4j.linalg.api.memory.MemoryWorkspace;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.custom.Flatten;
@@ -624,8 +625,19 @@ public class VulkanNDArrayFactory extends BaseNativeNDArrayFactory {
     @Override
     public void convertDataEx(DataTypeEx typeSrc, DataBuffer source,
                               DataTypeEx typeDst, DataBuffer target) {
+        // addressPointer() synchronizes each host primary; native convertTypes converts on the host
         convertDataEx(typeSrc, source.addressPointer(), typeDst,
                 target.addressPointer(), target.length());
+        markConvertedOnHost(target);
+    }
+
+    /**
+     * convertTypes writes the target's host primary on this backend, so the device plane must be
+     * refreshed from the host before the next device read.
+     */
+    private static void markConvertedOnHost(DataBuffer target) {
+        if (target instanceof HybridDataBuffer)
+            ((HybridDataBuffer) target).markHostDirty();
     }
 
     @Override
@@ -640,6 +652,7 @@ public class VulkanNDArrayFactory extends BaseNativeNDArrayFactory {
     public void convertDataEx(DataTypeEx typeSrc, Pointer source,
                               DataTypeEx typeDst, DataBuffer buffer) {
         convertDataEx(typeSrc, source, typeDst, buffer.addressPointer(), buffer.length());
+        markConvertedOnHost(buffer);
     }
 
     @Override

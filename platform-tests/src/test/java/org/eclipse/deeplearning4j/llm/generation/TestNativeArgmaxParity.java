@@ -15,13 +15,16 @@ import org.nd4j.autodiff.samediff.execution.DynamicShapePlanExecutor;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.AutoregressiveDecode;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.TokenSample;
 import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -155,6 +158,106 @@ public class TestNativeArgmaxParity {
      * Greedy scalar step: the native controller's SINGLE-ROW selector runs over
      * one [1,1,V] logits row; assert the emitted token equals expectedToken.
      */
+    /** Exercises the common loop driver across several complete scalar commits. */
+    @Test
+    public void testCommonLoopEmittedCapacityAndPositions() {
+        ScalarLoopResult result = runScalarLoop(new float[]{0, 1, 4}, 5, 0.0, Set.of(), op -> {});
+        assertArrayEquals(new long[]{2, 2, 2, 2, 2}, result.tokens,
+                "capacity is an emitted-token bound, with no extra final step");
+        assertEquals(BASE_TARGET_POSITION + 5, result.position);
+        assertEquals(result.position, result.positionOffset);
+        assertEquals(result.position, result.cachePosition);
+    }
+
+    /** The sampling floor uses the global offset; termination uses the committed count. */
+    @Test
+    public void testCommonLoopStopFloorAndOffset() {
+        ScalarLoopResult result = runScalarLoop(new float[]{0, 2, 9}, 8, 0.0, Set.of(2),
+                op -> op.withSamplingPolicy(0.0, 0.0, 0.0, 5, 3, 17L));
+        assertArrayEquals(new long[]{1, 1, 2}, result.tokens,
+                "offsets 3/4 suppress stop; offset 5 emits the stop exactly once");
+        assertTrue(result.finishMarker >= 0, "stop is not a repetition finish");
+    }
+
+    /** Both matchers consume a committed token, but a stop wins a simultaneous match. */
+    @Test
+    public void testCommonLoopStopPrecedesRepetition() {
+        float[] row = {0, 1, 4};
+        ScalarLoopResult repetition = runScalarLoop(row, 8, 0.0, Set.of(),
+                op -> op.withNativeRepetitionLoopTermination(1, 3));
+        assertArrayEquals(new long[]{2, 2, 2}, repetition.tokens);
+        assertEquals(-1.0, repetition.finishMarker);
+
+        ScalarLoopResult stop = runScalarLoop(row, 8, 0.0, Set.of(), op -> {
+            op.withNativeRepetitionLoopTermination(1, 3);
+            op.withStopSequences(List.of(new int[]{2, 2, 2}));
+        });
+        assertArrayEquals(new long[]{2, 2, 2}, stop.tokens);
+        assertTrue(stop.finishMarker >= 0, "a matching stop takes precedence over repetition");
+    }
+
+    /** Compare each draw with the public native sampler, not another decode invocation. */
+    @Test
+    public void testCommonLoopSeedAdvancesPerStep() {
+        float[] row = {-0.6f, 0.3f, 0.1f, -0.2f, 0.8f, 0.4f, -0.4f};
+        long seed = 0x1234DEADBEEFL;
+        long[] expected = new long[6];
+        for (int step = 0; step < expected.length; step++) {
+            try (INDArray logits = Nd4j.createFromArray(row).reshape(1, row.length)) {
+                INDArray[] sample = Nd4j.getExecutioner().exec(new TokenSample(logits, 1.0, 0, 1.0, seed + step));
+                try {
+                    expected[step] = sample[0].getLong(0);
+                } finally {
+                    for (INDArray array : sample) array.close();
+                }
+            }
+        }
+        ScalarLoopResult result = runScalarLoop(row, expected.length, 1.0, Set.of(),
+                op -> op.withSamplingPolicy(0.0, 0.0, 0.0, 0, 0, seed));
+        assertArrayEquals(expected, result.tokens, "decode must retain the sampler's step-seed contract");
+    }
+
+    private static final class ScalarLoopResult {
+        long[] tokens;
+        double finishMarker;
+        long position;
+        long positionOffset;
+        long cachePosition;
+    }
+
+    private ScalarLoopResult runScalarLoop(float[] row, int limit, double temperature, Set<Integer> stops,
+                                           Consumer<AutoregressiveDecode> configure) {
+        // Computed logits keep stop/filter stages from mutating a graph constant.
+        try (TinyScalarPlan plan = new TinyScalarPlan(row, true);
+             INDArray embeddings = Nd4j.zeros(DataType.FLOAT, 1, 1, 1);
+             INDArray table = Nd4j.ones(DataType.FLOAT, 2, 1);
+             INDArray positions = Nd4j.valueArrayOf(new long[]{1, 1}, BASE_TARGET_POSITION, DataType.INT64)) {
+            AutoregressiveDecode op = new AutoregressiveDecode(
+                    embeddings, table, plan.input("ids"), plan.input("mask"), positions,
+                    null, plan.executor.getNativePlanHandle(), plan.executor.getCachedOpContext(),
+                    plan.executor.getCurrentPlan().getExternalInputKeys().length, plan.outputs.size(),
+                    -1, -1, plan.ext("mask"), -1, plan.ext("ids"), plan.out("logits"),
+                    -1, plan.ext("position"), plan.ext("cache_position"),
+                    new int[0], new int[0], new int[0], new int[0], new int[0], new int[0],
+                    limit, -1, 0, BASE_TARGET_POSITION, temperature, 0, 1.0, 1.0, stops);
+            configure.accept(op);
+            INDArray[] outputs = Nd4j.getExecutioner().exec(op);
+            try {
+                int count = Math.toIntExact(outputs[1].getLong(0));
+                assertTrue(count > 0 && count <= limit);
+                ScalarLoopResult result = new ScalarLoopResult();
+                result.tokens = Arrays.copyOf(outputs[0].toLongVector(), count);
+                result.finishMarker = outputs[2].getDouble(6);
+                result.position = positions.getLong(0);
+                result.positionOffset = plan.input("position").getLong(0);
+                result.cachePosition = plan.input("cache_position").getLong(0);
+                return result;
+            } finally {
+                for (INDArray array : outputs) array.close();
+            }
+        }
+    }
+
     private void runScalarRow(float[] logits, long expectedToken, String message) {
         try (TinyScalarPlan plan = new TinyScalarPlan(logits)) {
             try (INDArray embeddings = Nd4j.zeros(DataType.FLOAT, 1, 1, 1);
@@ -259,6 +362,10 @@ public class TestNativeArgmaxParity {
         private final DynamicShapePlanExecutor executor;
 
         private TinyScalarPlan(float[] logitsRow) {
+            this(logitsRow, false);
+        }
+
+        private TinyScalarPlan(float[] logitsRow, boolean computedLogits) {
             // ids needs an output consumer: a placeholder without a downstream
             // op is dropped from the compiled plan's external-input list.
             SDVariable ids = placeholder("ids", Nd4j.ones(DataType.INT64, 1, 1));
@@ -269,8 +376,10 @@ public class TestNativeArgmaxParity {
             output(placeholder("position", Nd4j.valueArrayOf(new long[]{1}, BASE_TARGET_POSITION, DataType.INT64)).add("position_echo", 1));
             output(placeholder("cache_position", Nd4j.valueArrayOf(new long[]{1}, BASE_TARGET_POSITION, DataType.INT64)).add("cache_echo", 1));
             output(placeholder("actual_length", Nd4j.ones(DataType.INT64, 1)).add("len_echo", 1));
-            SDVariable logits = graph.reshape("logits", graph.constant(
-                    Nd4j.createFromArray(logitsRow).reshape(1, 1, logitsRow.length)), 1, 1, logitsRow.length);
+            SDVariable row = graph.constant(Nd4j.createFromArray(logitsRow).reshape(1, 1, logitsRow.length));
+            SDVariable logits = graph.reshape("logits",
+                    computedLogits ? ids.castTo(DataType.FLOAT).mul(0).add(row) : row,
+                    1, 1, logitsRow.length);
             output(logits);
             graph.setDspAutoCompileEnabled(true);
             graph.setDspNativeAutoCompileEnabled(true);

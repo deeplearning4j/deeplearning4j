@@ -64,8 +64,9 @@ public class GroupedQueryAttentionBp extends DynamicCustomOp {
         this.numKvHeads = numKvHeads;
         this.isCausal = isCausal;
         this.scale = scale;
-        addIArgument(numHeads, numKvHeads, isCausal ? 1 : 0);
+        addIArgument(numHeads, numKvHeads);
         addTArgument(scale);
+        addBArgument(isCausal);
     }
 
     /**
@@ -79,8 +80,9 @@ public class GroupedQueryAttentionBp extends DynamicCustomOp {
         this.numKvHeads = numKvHeads;
         this.isCausal = isCausal;
         this.scale = scale;
-        addIArgument(numHeads, numKvHeads, isCausal ? 1 : 0);
+        addIArgument(numHeads, numKvHeads);
         addTArgument(scale);
+        addBArgument(isCausal);
     }
 
     @Override
@@ -92,8 +94,9 @@ public class GroupedQueryAttentionBp extends DynamicCustomOp {
         if (iArguments.size() > 1) {
             this.numKvHeads = iArguments.get(1).intValue();
         }
-        if (iArguments.size() > 2) {
-            this.isCausal = iArguments.get(2) != 0;
+        //the native op reads isCausal as B_ARG(0) (default true), not as an integer argument
+        if (!bArguments.isEmpty()) {
+            this.isCausal = bArguments.get(0);
         }
         if (!tArguments.isEmpty()) {
             this.scale = tArguments.get(0);

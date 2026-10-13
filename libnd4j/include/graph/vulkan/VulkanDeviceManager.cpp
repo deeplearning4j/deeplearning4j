@@ -73,6 +73,7 @@ void VulkanDeviceManager::shutdown() {
   trackedBytes_.reset();
   trackedBytesCount_ = 0;
   negotiatedApiVersion_ = 0;
+  deviceGroupCreationEnabled_ = false;
   physicalDeviceFeatures2Fn_ = nullptr;
   physicalDeviceMemoryProperties2Fn_ = nullptr;
   initialized_ = false;
@@ -118,6 +119,7 @@ bool VulkanDeviceManager::doInitialize() {
   // device extensions whose feature/property structures depend on that path.
   std::vector<const char*> enabledInstanceExtensions;
   bool properties2ExtensionEnabled = false;
+  bool deviceGroupExtensionEnabled = false;
   if (negotiatedApiVersion < VK_API_VERSION_1_1) {
     std::vector<VkExtensionProperties> instanceExtensions;
     VkResult extensionResult = VK_SUCCESS;
@@ -156,6 +158,12 @@ bool VulkanDeviceManager::doInitialize() {
       enabledInstanceExtensions.push_back(
           VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
     }
+    deviceGroupExtensionEnabled = std::any_of(instanceExtensions.begin(), instanceExtensions.end(),
+        [](const VkExtensionProperties& extension) {
+          return strcmp(extension.extensionName, VK_KHR_DEVICE_GROUP_CREATION_EXTENSION_NAME) == 0;
+        });
+    if (deviceGroupExtensionEnabled)
+      enabledInstanceExtensions.push_back(VK_KHR_DEVICE_GROUP_CREATION_EXTENSION_NAME);
   }
 
   VkApplicationInfo appInfo = {};
@@ -215,6 +223,7 @@ bool VulkanDeviceManager::doInitialize() {
     }
   }
   negotiatedApiVersion_ = negotiatedApiVersion;
+  deviceGroupCreationEnabled_ = deviceGroupExtensionEnabled;
 
   // ── Enumerate physical devices ──────────────────────────────────────
   std::vector<VkPhysicalDevice> physDevs;
@@ -310,6 +319,31 @@ bool VulkanDeviceManager::doInitialize() {
 
     sortBuf.push_back(
         {phys, deviceTypePriority(props.deviceType), largest, computeQueueFamily});
+  }
+
+  // A VK_PHYSICAL_DEVICE_TYPE_CPU adapter (llvmpipe/lavapipe, SwiftShader) is
+  // a software rasterizer executing on the host CPU, not an accelerator.
+  // Counting it as a compute device makes DSP placement, sharding, memory
+  // pools and stream maps treat host threads as a peer GPU. Software adapters
+  // stay eligible only when no hardware adapter exists (GPU-less CI).
+  constexpr int kCpuTypePriority = 3;
+  const bool hasHardwareAdapter =
+      std::any_of(sortBuf.begin(), sortBuf.end(), [](const SortEntry& e) {
+        return e.typePriority < kCpuTypePriority;
+      });
+  if (hasHardwareAdapter) {
+    for (auto it = sortBuf.begin(); it != sortBuf.end();) {
+      if (it->typePriority != kCpuTypePriority) {
+        ++it;
+        continue;
+      }
+      VkPhysicalDeviceProperties props;
+      vkGetPhysicalDeviceProperties(it->phys, &props);
+      sd_printf("VulkanDeviceManager: excluding software CPU adapter \"%s\"; "
+                "hardware Vulkan adapters are present\n",
+                props.deviceName);
+      it = sortBuf.erase(it);
+    }
   }
 
   std::stable_sort(sortBuf.begin(), sortBuf.end(), [](const SortEntry& a, const SortEntry& b) {
@@ -494,6 +528,39 @@ uint64_t VulkanDeviceManager::getFreeMemory(int deviceId) const {
       ? trackedBytes_[static_cast<size_t>(deviceId)].load(std::memory_order_relaxed) : 0u;
   uint64_t total = info.totalMemoryBytes;
   return (total > tracked) ? (total - tracked) : 0u;
+}
+
+bool VulkanDeviceManager::getHeapBudget(int deviceId, uint32_t heapIndex,
+                                        uint64_t& heapSize, uint64_t& budget,
+                                        uint64_t& usage) const {
+  heapSize = 0;
+  budget = 0;
+  usage = 0;
+  std::lock_guard<std::mutex> lk(mutex_);
+  if (!initialized_ || deviceId < 0 || deviceId >= static_cast<int>(devices_.size()))
+    return false;
+
+  const VulkanDeviceInfo& info = devices_[static_cast<size_t>(deviceId)];
+  if (info.memoryBudgetExt && physicalDeviceMemoryProperties2Fn_ != nullptr) {
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budgetProps = {};
+    budgetProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+    VkPhysicalDeviceMemoryProperties2 memProps2 = {};
+    memProps2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+    memProps2.pNext = &budgetProps;
+    physicalDeviceMemoryProperties2Fn_(info.physicalDevice, &memProps2);
+    if (heapIndex >= memProps2.memoryProperties.memoryHeapCount) return false;
+    heapSize = memProps2.memoryProperties.memoryHeaps[heapIndex].size;
+    budget = budgetProps.heapBudget[heapIndex];
+    usage = budgetProps.heapUsage[heapIndex];
+    return true;
+  }
+
+  VkPhysicalDeviceMemoryProperties memProps = {};
+  vkGetPhysicalDeviceMemoryProperties(info.physicalDevice, &memProps);
+  if (heapIndex < memProps.memoryHeapCount) {
+    heapSize = memProps.memoryHeaps[heapIndex].size;
+  }
+  return false;
 }
 
 }  // namespace graph

@@ -26,6 +26,7 @@
 #ifdef SD_CUDA
 
 #include <execution/AffinityManager.h>
+#include <graph/RandomGeneratorDeviceState.h>
 #include <helpers/logger.h>
 
 
@@ -173,6 +174,9 @@ bool CudaGraphScheduler::beginCapture(cudaStream_t stream, int deviceId) {
         return false;
     }
 
+    // Random ops recorded from here on read and advance their generator's device-resident state.
+    sd::graph::randomStateCaptureBegin(stream);
+
     // Record capture state
     CaptureState state;
     state.isCapturing = true;
@@ -217,12 +221,17 @@ std::shared_ptr<CudaGraphHandle> CudaGraphScheduler::endCapture(cudaStream_t str
         cudaSetDevice(state.deviceId);
     }
 
-    cudaGraph_t cudaGraph;
+    cudaGraph_t cudaGraph = nullptr;
     cudaError_t err = cudaStreamEndCapture(stream, &cudaGraph);
 
     if (state.deviceId != prevDevice) {
         cudaSetDevice(prevDevice);
     }
+
+    // Generator device states this capture recorded belong to the returned handle (forgotten
+    // when it is destroyed); a failed capture produced no graph that reads them.
+    sd::graph::randomStateCaptureEnd(stream, err == cudaSuccess && cudaGraph != nullptr
+                                                 ? static_cast<const void*>(graph.get()) : nullptr);
 
     // Clean up capture state
     state.isCapturing = false;
@@ -230,18 +239,17 @@ std::shared_ptr<CudaGraphHandle> CudaGraphScheduler::endCapture(cudaStream_t str
 
     if (err != cudaSuccess || cudaGraph == nullptr) {
         sd_printf("Failed to end capture: %s\n", cudaGetErrorString(err));
+        if (cudaGraph != nullptr) cudaGraphDestroy(cudaGraph);
         return nullptr;
     }
 
-    // Transfer graph to handle (using internal access - in production would need friend or accessor)
-    // For now, re-capture using the handle's methods
-
-    // Instantiate the graph
+    // Instantiate the graph; the handle adopts both below and destroys them (and releases
+    // the generator device states keyed to it) when it is destroyed.
     if (state.deviceId != prevDevice) {
         cudaSetDevice(state.deviceId);
     }
 
-    cudaGraphExec_t graphExec;
+    cudaGraphExec_t graphExec = nullptr;
     cudaGraphNode_t errorNode;
     char logBuffer[1024] = {0};
 
@@ -270,8 +278,7 @@ std::shared_ptr<CudaGraphHandle> CudaGraphScheduler::endCapture(cudaStream_t str
                  state.deviceId, captureTime);
     }
 
-    // Create a proper graph handle (simplified - actual implementation would set internal state)
-    // For now, return a placeholder that indicates success
+    graph->adoptCaptured(cudaGraph, graphExec);
     return graph;
 }
 
@@ -310,11 +317,12 @@ void CudaGraphScheduler::abortCapture(cudaStream_t stream) {
     auto it = _captureStates.find(stream);
     if (it != _captureStates.end() && it->second.isCapturing) {
         // End capture and discard the graph
-        cudaGraph_t graph;
+        cudaGraph_t graph = nullptr;
         cudaStreamEndCapture(stream, &graph);
         if (graph != nullptr) {
             cudaGraphDestroy(graph);
         }
+        sd::graph::randomStateCaptureAbort(stream);
         _captureStates.erase(it);
 
         if (_config.verbose) {
@@ -328,11 +336,13 @@ void CudaGraphScheduler::abortAllCaptures() {
 
     for (auto it = _captureStates.begin(); it != _captureStates.end(); ++it) {
         if (it->second.isCapturing) {
-            cudaGraph_t graph;
+            cudaGraph_t graph = nullptr;
             cudaStreamEndCapture(it->first, &graph);
             if (graph != nullptr) {
                 cudaGraphDestroy(graph);
             }
+            // Per stream: the registry is keyed by capture, so this is correct from any thread.
+            sd::graph::randomStateCaptureAbort(it->first);
         }
     }
     _captureStates.clear();

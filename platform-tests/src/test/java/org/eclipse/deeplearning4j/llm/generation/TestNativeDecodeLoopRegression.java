@@ -44,8 +44,12 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.NDArrayIndex;
+import org.nd4j.nativeblas.NativeBufferOwner;
 import org.nd4j.nativeblas.NativeOps;
 import org.nd4j.nativeblas.NativeOpsHolder;
+import org.nd4j.nativeblas.OpaqueContext;
+import org.nd4j.nativeblas.OpaqueNDArray;
+import org.bytedeco.javacpp.LongPointer;
 import org.bytedeco.javacpp.Pointer;
 import org.eclipse.deeplearning4j.model.benchmark.BenchmarkConfigApplier;
 
@@ -262,6 +266,9 @@ public class TestNativeDecodeLoopRegression {
         decoder.compileNativeDynamicShapePlan(outputNames, GraphExecutionMode.SLOT_BY_SLOT, true);
 
         ModelIOConfig ioConfig = ModelIOConfig.discover(decoder);
+        if (ModelIOConfig.isOnnxMhaInPlaceKvCache(decoder)) {
+            return runInPlaceJavaDecodeLoop(ioConfig, maxTokens);
+        }
         ModelIOConfig.KVCacheNames kvNames = ioConfig.getKvCacheNames();
         if (kvNames == null) kvNames = ModelIOConfig.findKVCacheOutputNames(decoder);
 
@@ -439,9 +446,85 @@ public class TestNativeDecodeLoopRegression {
     }
 
     /**
+     * {@link #runJavaDecodeLoop} for an in-place ONNX MHA decoder (SmolDocling as rewritten by
+     * {@code SmolDoclingExternalKvToInPlacePatch}). There are no present.* outputs to pad or scatter:
+     * every call writes its K/V into the fixed-capacity past_key_values.* buffers at cache_position,
+     * and every call gets fresh inputs built the way GenerationPipeline builds them.
+     */
+    private JavaDecodeResult runInPlaceJavaDecodeLoop(ModelIOConfig ioConfig, int maxTokens) {
+        int prefillSeqLen = promptTokenIds.length;
+        Map<String, INDArray> kvBuffers = InPlaceKvTestInputs.allocateKvBuffers(decoder, prefillSeqLen + maxTokens);
+        String logitsName = ioConfig.getLogitsOutputName();
+
+        // ── Prefill ──
+        Map<String, INDArray> prefillInputs = InPlaceKvTestInputs.buildInputs(
+                decoder, inputsEmbeds.dup(), 0, kvBuffers, hiddenSize);
+        INDArray prefillLogits = decoder.output(prefillInputs, logitsName).get(logitsName);
+        int firstTokenId = Nd4j.argMax(
+                prefillLogits.get(NDArrayIndex.point(0),
+                        NDArrayIndex.point(prefillLogits.shape()[1] - 1),
+                        NDArrayIndex.all()).dup(), -1).getInt(0);
+        prefillLogits.close();
+        closeCallInputs(prefillInputs, kvBuffers);
+
+        INDArray embeddingTable = extractEmbeddingTable();
+
+        // ── Decode steps ──
+        List<Integer> allTokens = new ArrayList<>();
+        allTokens.add(firstTokenId);
+        List<INDArray> allLogits = new ArrayList<>();
+        List<Long> allPositions = new ArrayList<>();
+        allPositions.add((long) prefillSeqLen);
+
+        int cachePos = prefillSeqLen;
+        int currentToken = firstTokenId;
+
+        for (int step = 0; step < maxTokens - 1; step++) {
+            INDArray stepEmbedding = embeddingTable.getRow(currentToken).reshape(1, 1, hiddenSize).dup();
+            Map<String, INDArray> stepInputs = InPlaceKvTestInputs.buildInputs(
+                    decoder, stepEmbedding, cachePos, kvBuffers, hiddenSize);
+            INDArray logits = decoder.output(stepInputs, logitsName).get(logitsName);
+            allLogits.add(logits.dup());
+
+            int nextToken = Nd4j.argMax(
+                    logits.get(NDArrayIndex.point(0),
+                            NDArrayIndex.point(0),
+                            NDArrayIndex.all()).dup(), -1).getInt(0);
+            logits.close();
+            closeCallInputs(stepInputs, kvBuffers);
+
+            allTokens.add(nextToken);
+            allPositions.add((long) cachePos);
+            cachePos++;
+            currentToken = nextToken;
+
+            if (nextToken == tokenizer.getEosTokenId()) break;
+        }
+
+        JavaDecodeResult result = new JavaDecodeResult();
+        result.tokenIds = allTokens.stream().mapToInt(Integer::intValue).toArray();
+        result.logitsPerStep = allLogits.toArray(new INDArray[0]);
+        result.staticKvBuffers = kvBuffers;
+        result.positionPerStep = allPositions.stream().mapToLong(Long::longValue).toArray();
+        result.text = tokenizer.decode(result.tokenIds, true);
+        return result;
+    }
+
+    /**
      * Run the native decode path via GenerationPipeline.
      */
     private GenerationResult runNativeDecodeLoop(int maxTokens) throws Exception {
+        return generateAndCapture(createNativePipeline(maxTokens, 0, 0));
+    }
+
+    /**
+     * Build a native-decode pipeline over the shared decoder after resetting its session.
+     * {@code maxPrefillLength = 0} selects variable-size buffers, which generate() closes on
+     * return; a positive value selects fixed buffers, which stay alive with the frozen plan for
+     * the next generate() on the same pipeline.
+     */
+    private GenerationPipeline createNativePipeline(int maxTokens, int maxPrefillLength,
+                                                    int maxKvCacheLength) throws Exception {
         BenchmarkConfigApplier.resetModelState(decoder);
         BenchmarkConfigApplier.resetModelState(embedTokens);
 
@@ -454,17 +537,24 @@ public class TestNativeDecodeLoopRegression {
         // (nd4j.optimizer.enabled=true in @BeforeAll). Running the optimizer again would
         // dup the decoder (GraphOptimizer.optimize always calls graph.dup()), creating a
         // new SameDiff instance that disconnects from the test's decoder reference.
-        GenerationPipeline pipeline = GenerationPipeline.create(GenerationPipelineConfig.builder()
+        return GenerationPipeline.create(GenerationPipelineConfig.builder()
                 .decoder(decoder)
                 .embedTokens(embedTokens)
                 .tokenizer(tokenizer)
                 .ioConfig(ioConfig)
                 .samplingConfig(SamplingConfig.greedy())
                 .maxNewTokens(maxTokens)
+                .maxPrefillLength(maxPrefillLength)
+                .maxKvCacheLength(maxKvCacheLength)
                 .hiddenSize(hiddenSize)
                 .graphOptimizerEnabled(false)
                 .build());
+    }
 
+    /**
+     * Generate once on {@code pipeline} and capture the decoder's executor state.
+     */
+    private GenerationResult generateAndCapture(GenerationPipeline pipeline) throws Exception {
         GenerationResult result = pipeline.generate(inputsEmbeds.dup(), promptTokenIds);
 
         // Capture executor state IMMEDIATELY after generate() returns, before any session
@@ -837,63 +927,144 @@ public class TestNativeDecodeLoopRegression {
                 NDArrayIndex.point(cachePos), NDArrayIndex.all()).assign(slice);
     }
 
+    /** Closes the arrays of one decoder call's {@code inputs}; the KV buffers outlive the call. */
+    private static void closeCallInputs(Map<String, INDArray> inputs, Map<String, INDArray> kvBuffers) {
+        for (Map.Entry<String, INDArray> entry : inputs.entrySet()) {
+            INDArray arr = entry.getValue();
+            if (!kvBuffers.containsKey(entry.getKey()) && arr.closeable() && !arr.wasClosed()) arr.close();
+        }
+    }
+
     // ═══════════════════════════════════════════════════════════════════════
     // Diagnostic tests P1-P5
     // ═══════════════════════════════════════════════════════════════════════
 
     /**
-     * P1: Verify OpaqueContext external input device pointers match current INDArrays.
+     * P1: Verify the OpaqueContext's external inputs are the current INDArrays' native arrays.
      * If the OpaqueContext holds stale wrappers from the warmup decode, the native
      * loop will read stale device data → degenerate output.
+     *
+     * <p>This runs the fixed-buffer path ({@code maxPrefillLength > 0}), the only path whose
+     * context inputs outlive generate(): the variable path closes the decode inputs and KV
+     * buffers on return, which deletes the native arrays the context still points at. Because
+     * {@code Context::array} dereferences an input to validate it, reading a slot whose array
+     * was closed is itself a use-after-free, so the executor's own reuse precondition is
+     * asserted before any context read.</p>
+     *
+     * <p>Each slot is checked two ways. Identity: the executor binds an array with live data
+     * through that array's cached wrapper, so the slot must hold the native array of
+     * {@link INDArray#getOrCreateOpaqueNDArray()}. Data: the slot's primary and special pointers
+     * must equal those of a fresh wrapper over the array's current DataBuffer. Both sides are
+     * read with the NoSync accessors, so the comparison is like-for-like on every backend and
+     * synchronizes nothing. A second generate() on the same pipeline reuses the frozen plan,
+     * and the checks repeat after the frozen fast path's rebinds.</p>
      */
     @Test
     @DisplayName("P1: OpaqueContext external inputs are fresh after warmup decode")
     public void testOpaqueContextInputFreshness() throws Exception {
         ensureModelsLoaded();
 
-        // Run warmup decode exactly like GenerationPipeline does.
-        // Executor state is captured inside runNativeDecodeLoop() immediately after
-        // pipeline.generate() returns, before any session teardown can occur.
         int maxTokens = 3;
-        GenerationResult nativeResult = runNativeDecodeLoop(maxTokens);
-        log.info("Native warmup produced {} tokens: {}", nativeResult.getTokenIds().length,
-                Arrays.toString(nativeResult.getTokenIds()));
+        // Fixed buffers sized to the prompt, rounded up to 64 like the other fixed-buffer tests.
+        int maxPrefill = ((promptTokenIds.length + 63) / 64) * 64;
+        try (GenerationPipeline pipeline = createNativePipeline(maxTokens, maxPrefill, maxPrefill + 64)) {
+            GenerationResult first = generateAndCapture(pipeline);
+            log.info("P1 first generate produced {} tokens: {}", first.getTokenIds().length,
+                    Arrays.toString(first.getTokenIds()));
 
-        // Use the executor captured inside runNativeDecodeLoop() — it reflects the state
-        // immediately after generation, before resetModelState() can null the handle.
-        DynamicShapePlanExecutor executor = lastRunExecutor;
-        assertNotNull(executor, "DSP executor must exist after native decode");
+            DynamicShapePlanExecutor executor = lastRunExecutor;
+            assertNotNull(executor, "DSP executor must exist after native decode");
+            assertTrue(executor.isShapesFrozen(),
+                    "P1: the fixed-buffer path must leave the plan frozen for reuse");
+            INDArray[] firstInputs = assertContextInputsFresh(executor, "first generate");
 
-        assertTrue(lastRunCachedOpContextNonNull, "OpaqueContext must exist after warmup decode");
-        org.nd4j.nativeblas.OpaqueContext ctx = executor.getCachedOpContext();
-        assertNotNull(ctx, "OpaqueContext must exist after warmup decode");
+            GenerationResult second = generateAndCapture(pipeline);
+            log.info("P1 second generate produced {} tokens: {}", second.getTokenIds().length,
+                    Arrays.toString(second.getTokenIds()));
+            assertSame(executor, lastRunExecutor,
+                    "P1: the second generate must reuse the frozen executor");
+            INDArray[] secondInputs = assertContextInputsFresh(executor, "second generate");
 
-        NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
-        int numInputs = (int) nativeOps.numInputsNative(ctx);
-        log.info("OpaqueContext has {} inputs", numInputs);
+            int changedIdentity = 0;
+            for (int i = 0; i < secondInputs.length; i++) {
+                if (secondInputs[i] != firstInputs[i]) changedIdentity++;
+            }
+            log.info("P1: {} of {} external inputs changed identity between generations",
+                    changedIdentity, secondInputs.length);
+        }
+    }
 
-        int mismatchCount = 0;
-        for (int i = 0; i < numInputs; i++) {
-            org.nd4j.nativeblas.OpaqueNDArray opaqueArr = nativeOps.getInputArrayNative(ctx, i);
-            if (opaqueArr == null || opaqueArr.isNull()) continue;
+    /**
+     * Assert that every input of the executor's cached native context is the current wrapper
+     * of the matching external input, over that input's current data buffer.
+     *
+     * @return the external-input snapshot that was checked
+     */
+    private static INDArray[] assertContextInputsFresh(DynamicShapePlanExecutor executor, String phase) {
+        INDArray[] inputs = executor.getExternalInputsSnapshot();
+        assertTrue(DynamicShapePlanExecutor.areExternalInputsReusable(inputs),
+                "P1 (" + phase + "): every external input and its DataBuffer must stay open");
+        assertEquals(executor.getCurrentPlan().getExternalInputKeys().length, inputs.length,
+                "P1 (" + phase + "): the snapshot must cover every external input key");
 
-            Pointer ctxSpecialBuf = opaqueArr.specialBuffer();
-            INDArray[] extInputs = executor.getExternalInputsSnapshot();
-            if (extInputs == null || i >= extInputs.length || extInputs[i] == null) continue;
+        OpaqueContext ctx = executor.getCachedOpContext();
+        assertNotNull(ctx, "P1 (" + phase + "): OpaqueContext must exist after native decode");
+        NativeBufferOwner owner = ctx.backendOwner();
+        NativeOps nativeOps = owner.nativeOps();
+        assertEquals(inputs.length, nativeOps.numInputsNative(ctx),
+                "P1 (" + phase + "): the context must hold one input per external input");
 
-            Pointer javaSpecialBuf = extInputs[i].data().pointer();
-            if (ctxSpecialBuf == null || javaSpecialBuf == null) continue;
-
-            boolean match = ctxSpecialBuf.address() == javaSpecialBuf.address();
-            if (!match) {
-                log.warn("P1 MISMATCH: extInput[{}] ctxSpecialBuf={} javaSpecialBuf={} diff={}",
-                        i, ctxSpecialBuf.address(), javaSpecialBuf.address(),
-                        ctxSpecialBuf.address() - javaSpecialBuf.address());
-                mismatchCount++;
+        int staleWrappers = 0;
+        int staleBuffers = 0;
+        for (int i = 0; i < inputs.length; i++) {
+            // Borrowed from the context: no deallocator, so never close it.
+            OpaqueNDArray bound = nativeOps.getInputArrayNative(ctx, i);
+            long boundArray = nativeArray(bound);
+            long currentArray = nativeArray(inputs[i].getOrCreateOpaqueNDArray());
+            if (boundArray == 0 || boundArray != currentArray) {
+                log.warn("P1 STALE WRAPPER ({}): input[{}] context NDArray*={} current NDArray*={}",
+                        phase, i, boundArray, currentArray);
+                staleWrappers++;
+                continue;
+            }
+            bound.attachOwner(owner);
+            OpaqueNDArray fresh = OpaqueNDArray.fromINDArrayUncached(owner, inputs[i]);
+            try {
+                long boundPrimary = address(nativeOps.getOpaqueNDArrayPrimaryBufferNoSync(bound));
+                long boundSpecial = address(nativeOps.getOpaqueNDArraySpecialBufferNoSync(bound));
+                long freshPrimary = address(nativeOps.getOpaqueNDArrayPrimaryBufferNoSync(fresh));
+                long freshSpecial = address(nativeOps.getOpaqueNDArraySpecialBufferNoSync(fresh));
+                if (boundPrimary != freshPrimary || boundSpecial != freshSpecial) {
+                    log.warn("P1 STALE BUFFER ({}): input[{}] primary context={} current={}, "
+                                    + "special context={} current={}", phase, i,
+                            boundPrimary, freshPrimary, boundSpecial, freshSpecial);
+                    staleBuffers++;
+                }
+            } finally {
+                fresh.close();
             }
         }
-        assertEquals(0, mismatchCount,
-                "P1: " + mismatchCount + " OpaqueContext external inputs have stale device pointers");
+        log.info("P1 ({}): checked {} context inputs: {} stale wrappers, {} stale buffers",
+                phase, inputs.length, staleWrappers, staleBuffers);
+        assertEquals(0, staleWrappers,
+                "P1 (" + phase + "): " + staleWrappers + " context inputs are not the arrays' current wrappers");
+        assertEquals(0, staleBuffers,
+                "P1 (" + phase + "): " + staleBuffers + " context inputs point at stale data buffers");
+        return inputs;
+    }
+
+    private static long address(Pointer pointer) {
+        return pointer == null ? 0 : pointer.address();
+    }
+
+    /**
+     * The {@code sd::NDArray*} behind a wrapper. OpaqueNDArray is a JavaCPP {@code @ByVal}
+     * handle: {@code address()} is the cell holding the pointer, and every native call that
+     * returns one allocates a new cell, so two wrappers of one native array never share an
+     * address.
+     */
+    private static long nativeArray(OpaqueNDArray handle) {
+        return handle == null || handle.isNull() ? 0 : new LongPointer(handle).get(0L);
     }
 
     /**
@@ -948,6 +1119,10 @@ public class TestNativeDecodeLoopRegression {
         decoder.compileNativeDynamicShapePlan(outputNames, GraphExecutionMode.SLOT_BY_SLOT, true);
 
         ModelIOConfig ioConfig = ModelIOConfig.discover(decoder);
+        if (ModelIOConfig.isOnnxMhaInPlaceKvCache(decoder)) {
+            assertInPlaceStep2MatchesReference(ioConfig, maxTokens);
+            return;
+        }
         ModelIOConfig.KVCacheNames kvNames = ioConfig.getKvCacheNames();
         if (kvNames == null) kvNames = ModelIOConfig.findKVCacheOutputNames(decoder);
 
@@ -1111,5 +1286,84 @@ public class TestNativeDecodeLoopRegression {
         assertEquals(javaStep2Token, step2Token,
                 "P5: Java decode via OpaqueContext path diverges from pure Java path. " +
                         "This confirms OpaqueContext/external input freshness is the root cause.");
+    }
+
+    /**
+     * P5 for an in-place ONNX MHA decoder. Step 2 reuses the warmup decode's mask and position
+     * arrays, advanced on the host the way the native loop advances them, with a fresh embedding;
+     * the KV buffers hold the prefill and warmup writes. Its token must match the reference loop,
+     * which builds fresh inputs for every call.
+     */
+    private void assertInPlaceStep2MatchesReference(ModelIOConfig ioConfig, int maxTokens) throws Exception {
+        int prefillSeqLen = promptTokenIds.length;
+        Map<String, INDArray> kvBuffers = InPlaceKvTestInputs.allocateKvBuffers(decoder, prefillSeqLen + maxTokens);
+        String logitsName = ioConfig.getLogitsOutputName();
+
+        // Prefill
+        Map<String, INDArray> prefillInputs = InPlaceKvTestInputs.buildInputs(
+                decoder, inputsEmbeds.dup(), 0, kvBuffers, hiddenSize);
+        INDArray prefillLogits = decoder.output(prefillInputs, logitsName).get(logitsName);
+        int firstTokenId = Nd4j.argMax(
+                prefillLogits.get(NDArrayIndex.point(0),
+                        NDArrayIndex.point(prefillLogits.shape()[1] - 1),
+                        NDArrayIndex.all()).dup(), -1).getInt(0);
+        prefillLogits.close();
+        closeCallInputs(prefillInputs, kvBuffers);
+
+        // Warmup decode step at cache position prefillSeqLen
+        INDArray embeddingTable = extractEmbeddingTable();
+        Map<String, INDArray> decodeInputs = InPlaceKvTestInputs.buildInputs(decoder,
+                embeddingTable.getRow(firstTokenId).reshape(1, 1, hiddenSize).dup(),
+                prefillSeqLen, kvBuffers, hiddenSize);
+        INDArray decodeLogits = decoder.output(decodeInputs, logitsName).get(logitsName);
+        int secondTokenId = Nd4j.argMax(
+                decodeLogits.get(NDArrayIndex.point(0),
+                        NDArrayIndex.point(0),
+                        NDArrayIndex.all()).dup(), -1).getInt(0);
+        decodeLogits.close();
+
+        // Advance the same arrays to step 2: unmask the next KV position, move the positions
+        int step2Pos = prefillSeqLen + 1;
+        for (Map.Entry<String, INDArray> entry : decodeInputs.entrySet()) {
+            String name = entry.getKey();
+            INDArray arr = entry.getValue();
+            if (ioConfig.isInputEmbeddings(name)) {
+                arr.close();
+                entry.setValue(embeddingTable.getRow(secondTokenId).reshape(1, 1, hiddenSize).dup());
+            } else if (ioConfig.isCausalMask(name)) {
+                arr.putScalar(new long[]{0, 0, 0, step2Pos}, 0.0f);
+            } else if (ioConfig.isAttentionMask(name)) {
+                arr.putScalar(new long[]{0, step2Pos}, 1);
+            } else if (ioConfig.isPositionIds(name)) {
+                arr.putScalar(new long[]{0, 0}, step2Pos);
+            } else if (ioConfig.isCachePosition(name)) {
+                arr.assign(step2Pos);
+            }
+        }
+
+        // Sync what the host wrote; the graph wrote the KV buffers on device
+        Nd4j.getExecutioner().commit();
+        for (Map.Entry<String, INDArray> entry : decodeInputs.entrySet()) {
+            if (!kvBuffers.containsKey(entry.getKey())) entry.getValue().syncToDevice();
+        }
+
+        INDArray step2Logits = decoder.output(decodeInputs, logitsName).get(logitsName);
+        int step2Token = Nd4j.argMax(
+                step2Logits.get(NDArrayIndex.point(0),
+                        NDArrayIndex.point(0),
+                        NDArrayIndex.all()).dup(), -1).getInt(0);
+        step2Logits.close();
+        closeCallInputs(decodeInputs, kvBuffers);
+
+        // Compare against full Java reference
+        JavaDecodeResult javaResult = runJavaDecodeLoop(3);
+        int javaStep2Token = javaResult.tokenIds[2];
+
+        log.info("P5: Java step 2 with fresh inputs = {}", javaStep2Token);
+        log.info("P5: Java step 2 with reused, advanced inputs = {}", step2Token);
+
+        assertEquals(javaStep2Token, step2Token,
+                "P5: step 2 with reused, host-advanced inputs diverges from the reference loop's fresh inputs. "
+                        + "This points at external input freshness.");
     }
 }

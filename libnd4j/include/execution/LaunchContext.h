@@ -185,6 +185,15 @@ class SD_LIB_EXPORT LaunchContext {
   static bool instantiateGraph(cudaGraph_t graph, cudaGraphExec_t* outGraphExec);
 
   /**
+   * Destroy a graph / graph exec obtained from endGraphCapture / instantiateGraph. Use these
+   * instead of cudaGraphDestroy / cudaGraphExecDestroy: they release the references the
+   * graph holds on RandomGenerator device states (whose addresses it baked), so states of
+   * destroyed generators are freed once the last graph reading them is gone.
+   */
+  static void destroyGraph(cudaGraph_t graph);
+  static void destroyGraphExec(cudaGraphExec_t graphExec);
+
+  /**
    * Launch an executable graph on this context's stream
    * @param graphExec The executable graph
    * @return true if launch succeeded
@@ -227,6 +236,11 @@ class SD_LIB_EXPORT LaunchContext {
 #endif
 
   static bool isInitialized();
+  // The calling thread's error reference for its current device, or nullptr
+  // when the backend cannot provide one yet. Needs no LaunchContext and no
+  // device buffers, so errors raised on a thread that has not run device work
+  // still reach lastErrorCode().
+  static ErrorReference* currentErrorReference();
   static void releaseBuffers();
 
   static LaunchContext* defaultContext();

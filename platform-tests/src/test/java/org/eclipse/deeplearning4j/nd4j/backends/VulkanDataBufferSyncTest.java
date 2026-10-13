@@ -28,6 +28,8 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.nd4j.common.tests.tags.TagNames;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.factory.Nd4jBackend;
+import org.nd4j.nativeblas.NativeOps;
 import org.nd4j.nativeblas.OpaqueDataBuffer;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -63,9 +65,9 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 @DisplayName("VulkanDataBuffer sync/actuality state machine (ADR-0111 §4, ADR-0112 T2)")
 public class VulkanDataBufferSyncTest {
 
-    private static final String VULKAN_BINDINGS_CLASS = "org.nd4j.linalg.vulkan.bindings.Nd4jVulkan";
+    private static final String VULKAN_BACKEND_CLASS = "org.nd4j.linalg.vulkan.VulkanBackend";
 
-    /** True when the Nd4jVulkan class is on the classpath (i.e. -Ptest-vulkan is active). */
+    /** True when the Nd4jVulkan binding loads (i.e. -Ptest-vulkan is active). */
     private static boolean vulkanClassAvailable = false;
 
     /** True when at least one Vulkan device is enumerated. */
@@ -73,14 +75,18 @@ public class VulkanDataBufferSyncTest {
 
     @BeforeAll
     static void probeVulkan() {
+        Nd4jBackend backend = RegisteredBackends.byClassName(VULKAN_BACKEND_CLASS);
+        if (backend == null) {
+            log.warn("VulkanDataBufferSyncTest: VulkanBackend not registered — run with -Ptest-vulkan");
+            return;
+        }
         try {
-            Class<?> cls = Class.forName(VULKAN_BINDINGS_CLASS);
-            Object nativeOps = cls.getDeclaredConstructor().newInstance();
-            int count = (int) cls.getMethod("getAvailableDevices").invoke(nativeOps);
+            // Fresh packaged Nd4jVulkan binding, independent of the runtime registry
+            int count = backend.createNativeOps().getAvailableDevices();
             vulkanClassAvailable = true;
             vulkanDevicePresent = (count > 0);
             log.info("VulkanDataBufferSyncTest: vulkanClassAvailable=true, deviceCount={}", count);
-        } catch (Exception e) {
+        } catch (Exception | LinkageError e) {
             log.warn("VulkanDataBufferSyncTest: Vulkan bindings unavailable ({}: {})",
                     e.getClass().getSimpleName(), e.getMessage());
             vulkanClassAvailable = false;
@@ -102,12 +108,9 @@ public class VulkanDataBufferSyncTest {
                 + "Ensure a Vulkan ICD is installed.");
     }
 
-    private static boolean invokeBooleanBuffer(String method, OpaqueDataBuffer buffer)
-            throws Exception {
-        Object ownerOps = buffer.backendOwner().nativeOps();
-        return (boolean) ownerOps.getClass()
-                .getMethod(method, OpaqueDataBuffer.class)
-                .invoke(ownerOps, buffer);
+    /** The NativeOps of the backend that owns {@code buffer} (the actuality probes are owner-scoped). */
+    private static NativeOps ownerOps(OpaqueDataBuffer buffer) {
+        return buffer.backendOwner().nativeOps();
     }
 
     // =========================================================================
@@ -273,26 +276,26 @@ public class VulkanDataBufferSyncTest {
 
         OpaqueDataBuffer buf = OpaqueDataBuffer.allocateDataBuffer(16, DataType.FLOAT, true);
         try {
-            assertFalse(invokeBooleanBuffer("dbIsPrimaryActual", buf),
+            assertFalse(ownerOps(buf).dbIsPrimaryActual(buf),
                     "CUDA-style allocation makes special authoritative initially");
-            assertTrue(invokeBooleanBuffer("dbIsSpecialActual", buf),
+            assertTrue(ownerOps(buf).dbIsSpecialActual(buf),
                     "special must be actual immediately after allocation");
 
             buf.backendOwner().nativeOps().dbTickHostWrite(buf);
             buf.syncToSpecial();
-            assertTrue(invokeBooleanBuffer("dbIsPrimaryActual", buf),
+            assertTrue(ownerOps(buf).dbIsPrimaryActual(buf),
                     "primary must remain actual after H2D");
-            assertTrue(invokeBooleanBuffer("dbIsSpecialActual", buf),
+            assertTrue(ownerOps(buf).dbIsSpecialActual(buf),
                     "special must become actual after H2D");
 
             buf.backendOwner().nativeOps().dbTickDeviceWrite(buf);
-            assertFalse(invokeBooleanBuffer("dbIsPrimaryActual", buf),
+            assertFalse(ownerOps(buf).dbIsPrimaryActual(buf),
                     "device write must make primary stale");
-            assertTrue(invokeBooleanBuffer("dbIsSpecialActual", buf),
+            assertTrue(ownerOps(buf).dbIsSpecialActual(buf),
                     "device write must keep special actual");
 
             buf.syncToPrimary();
-            assertTrue(invokeBooleanBuffer("dbIsPrimaryActual", buf),
+            assertTrue(ownerOps(buf).dbIsPrimaryActual(buf),
                     "D2H must make primary actual");
         } finally {
             buf.close();

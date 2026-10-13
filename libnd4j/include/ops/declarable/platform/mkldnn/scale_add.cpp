@@ -19,11 +19,14 @@
  */
 
 //
-// OneDNN implementation of scale and add operations
-// Includes: axpy (a*x + y), scalaradd (x + scalar), scalarmul (x * scalar)
+// OneDNN implementation of axpy.
+// Native contract (generic/blas/axpy.cpp): z = a * INPUT1 + INPUT0, with a from the scalar
+// input 2 when present, else T_ARG(0), else 1.0. Computed as one binary_add with a runtime
+// common scale on the INPUT1 operand.
 //
 
 #include <helpers/MKLDNNStream.h>
+#include <helpers/shape.h>
 #include <ops/declarable/OpRegistrator.h>
 #include <ops/declarable/PlatformHelper.h>
 #include <system/platform_boilerplate.h>
@@ -37,162 +40,47 @@ namespace ops {
 namespace platforms {
 
 //////////////////////////////////////////////////////////////////////
-// SCALAR ADD: x + scalar
-static void scalarAddMKLDNN(NDArray* x, float scalar, NDArray* z) {
-  dnnl::memory::dims shape = *x->getShapeAsFlatVector();
-
-  dnnl::memory::desc x_md = dnnl::memory::desc(shape, dnnl::memory::data_type::f32, onednnUtils::getFormat(*x));
-  dnnl::memory::desc z_md = dnnl::memory::desc(shape, dnnl::memory::data_type::f32, onednnUtils::getFormat(*z));
-
-  auto engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
-  dnnl::primitive_attr attr;
-  dnnl::stream stream(engine);
-
-  // x + scalar using linear: y = 1*x + scalar
-  // OneDNN 3.x API: primitive_desc(engine, prop_kind, algorithm, src_md, dst_md, alpha, beta)
-  dnnl::eltwise_forward::primitive_desc op_prim_desc(engine, dnnl::prop_kind::forward_inference,
-                                                      algorithm::eltwise_linear, x_md, z_md, 1.0f, scalar);
-
-  std::unordered_map<int, dnnl::memory> args;
-
-  dnnl::memory x_mem(x_md, engine, x->buffer());
-  args[DNNL_ARG_SRC] = x_mem;
-
-  dnnl::memory z_mem(z_md, engine, z->buffer());
-  args[DNNL_ARG_DST] = z_mem;
-
-  dnnl::eltwise_forward(op_prim_desc).execute(stream, args);
-
-  stream.wait();
-}
-
-PLATFORM_IMPL(add_scalar, ENGINE_ONEDNN) {
-  auto input = INPUT_VARIABLE(0);
-  auto output = OUTPUT_VARIABLE(0);
-
-  float scalar = T_ARG(0);
-
-  REQUIRE_TRUE(input->rankOf() <= 6, 0, "ADD_SCALAR_MKLDNN OP: rank must be <= 6, but got rank = %i",
-               input->rankOf());
-
-  scalarAddMKLDNN(input, scalar, output);
-
-  return sd::Status::OK;
-}
-
-PLATFORM_CHECK(add_scalar, ENGINE_ONEDNN) {
-  auto x = INPUT_VARIABLE(0);
-  auto z = OUTPUT_VARIABLE(0);
-
-  Requirements req("ONEDNN ADD_SCALAR OP");
-  req.expectFalse(makeInfoVariable(x->isEmpty(), IS_EMPTY_MSG_INPUT), EXPECTED_FALSE) &&
-      req.expectLess(makeInfoVariable(x->rankOf(), RANK_MSG_INPUT), 7) &&
-      req.expectGreater(makeInfoVariable(x->rankOf(), RANK_MSG_INPUT), 0) &&
-      req.expectEq(makeInfoVariable(x->dataType(), TYPE_MSG_INPUT), DataType::FLOAT32) &&
-      req.expectEq(makeInfoVariable(z->dataType(), TYPE_MSG_OUTPUT), DataType::FLOAT32);
-  req.logTheSuccess();
-  return req;
-}
-
-//////////////////////////////////////////////////////////////////////
-// SCALAR MULTIPLY: x * scalar
-static void scalarMulMKLDNN(NDArray* x, float scalar, NDArray* z) {
-  dnnl::memory::dims shape = *x->getShapeAsFlatVector();
-
-  dnnl::memory::desc x_md = dnnl::memory::desc(shape, dnnl::memory::data_type::f32, onednnUtils::getFormat(*x));
-  dnnl::memory::desc z_md = dnnl::memory::desc(shape, dnnl::memory::data_type::f32, onednnUtils::getFormat(*z));
-
-  auto engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
-  dnnl::primitive_attr attr;
-  dnnl::stream stream(engine);
-
-  // x * scalar using linear: y = scalar*x + 0
-  // OneDNN 3.x API: primitive_desc(engine, prop_kind, algorithm, src_md, dst_md, alpha, beta)
-  dnnl::eltwise_forward::primitive_desc op_prim_desc(engine, dnnl::prop_kind::forward_inference,
-                                                      algorithm::eltwise_linear, x_md, z_md, scalar, 0.0f);
-
-  std::unordered_map<int, dnnl::memory> args;
-
-  dnnl::memory x_mem(x_md, engine, x->buffer());
-  args[DNNL_ARG_SRC] = x_mem;
-
-  dnnl::memory z_mem(z_md, engine, z->buffer());
-  args[DNNL_ARG_DST] = z_mem;
-
-  dnnl::eltwise_forward(op_prim_desc).execute(stream, args);
-
-  stream.wait();
-}
-
-PLATFORM_IMPL(multiply_scalar, ENGINE_ONEDNN) {
-  auto input = INPUT_VARIABLE(0);
-  auto output = OUTPUT_VARIABLE(0);
-
-  float scalar = T_ARG(0);
-
-  REQUIRE_TRUE(input->rankOf() <= 6, 0, "MULTIPLY_SCALAR_MKLDNN OP: rank must be <= 6, but got rank = %i",
-               input->rankOf());
-
-  scalarMulMKLDNN(input, scalar, output);
-
-  return sd::Status::OK;
-}
-
-PLATFORM_CHECK(multiply_scalar, ENGINE_ONEDNN) {
-  auto x = INPUT_VARIABLE(0);
-  auto z = OUTPUT_VARIABLE(0);
-
-  Requirements req("ONEDNN MULTIPLY_SCALAR OP");
-  req.expectFalse(makeInfoVariable(x->isEmpty(), IS_EMPTY_MSG_INPUT), EXPECTED_FALSE) &&
-      req.expectLess(makeInfoVariable(x->rankOf(), RANK_MSG_INPUT), 7) &&
-      req.expectGreater(makeInfoVariable(x->rankOf(), RANK_MSG_INPUT), 0) &&
-      req.expectEq(makeInfoVariable(x->dataType(), TYPE_MSG_INPUT), DataType::FLOAT32) &&
-      req.expectEq(makeInfoVariable(z->dataType(), TYPE_MSG_OUTPUT), DataType::FLOAT32);
-  req.logTheSuccess();
-  return req;
-}
-
-//////////////////////////////////////////////////////////////////////
-// AXPY: alpha * x + y
+// z = alpha * y + x (x = INPUT0, y = INPUT1), f32.
 static void axpyMKLDNN(NDArray* x, NDArray* y, float alpha, NDArray* z) {
-  dnnl::memory::dims shape = *x->getShapeAsFlatVector();
+  const auto rank = x->rankOf();
+  dnnl::memory::dims shape(rank);
+  for (int i = 0; i < rank; ++i) shape[i] = x->sizeAt(i);
 
-  dnnl::memory::desc x_md = dnnl::memory::desc(shape, dnnl::memory::data_type::f32, onednnUtils::getFormat(*x));
-  dnnl::memory::desc y_md = dnnl::memory::desc(shape, dnnl::memory::data_type::f32, onednnUtils::getFormat(*y));
-  dnnl::memory::desc z_md = dnnl::memory::desc(shape, dnnl::memory::data_type::f32, onednnUtils::getFormat(*z));
+  dnnl::memory::desc x_md(shape, dnnl::memory::data_type::f32, onednnUtils::getFormat(*x));
+  onednnUtils::setBlockStrides(*x, x_md);
+  dnnl::memory::desc y_md(shape, dnnl::memory::data_type::f32, onednnUtils::getFormat(*y));
+  onednnUtils::setBlockStrides(*y, y_md);
+  dnnl::memory::desc z_md(shape, dnnl::memory::data_type::f32, onednnUtils::getFormat(*z));
+  onednnUtils::setBlockStrides(*z, z_md);
 
   auto engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
   dnnl::stream stream(engine);
 
-  // Step 1: alpha * x using linear
-  // OneDNN 3.x API: primitive_desc(engine, prop_kind, algorithm, src_md, dst_md, alpha, beta)
-  dnnl::eltwise_forward::primitive_desc scale_prim_desc(engine, dnnl::prop_kind::forward_inference,
-                                                         algorithm::eltwise_linear, x_md, x_md, alpha, 0.0f);
+  // oneDNN binary runs in place only with dst == src0. z aliasing x: src0 = x, src1 = y scaled.
+  // Otherwise src0 = y scaled, src1 = x (z aliasing y is then in place on src0).
+  const bool zIsX = z->buffer() == x->buffer();
+  NDArray* src0 = zIsX ? x : y;
+  NDArray* src1 = zIsX ? y : x;
+  const dnnl::memory::desc& src0_md = zIsX ? x_md : y_md;
+  const dnnl::memory::desc& src1_md = zIsX ? y_md : x_md;
+  const int scaledArg = zIsX ? DNNL_ARG_SRC_1 : DNNL_ARG_SRC_0;
 
-  dnnl::memory scaled_x_mem(scale_prim_desc.dst_desc(), engine);
+  dnnl::primitive_attr attr;
+  attr.set_scales_mask(scaledArg, 0);  // one common scale for the whole tensor
 
-  std::unordered_map<int, dnnl::memory> scale_args;
-  dnnl::memory x_mem(x_md, engine, x->buffer());
-  scale_args[DNNL_ARG_SRC] = x_mem;
-  scale_args[DNNL_ARG_DST] = scaled_x_mem;
+  // OneDNN 3.x API: binary::primitive_desc(engine, algorithm, src0_md, src1_md, dst_md, attr)
+  dnnl::binary::primitive_desc add_prim_desc(engine, dnnl::algorithm::binary_add, src0_md, src1_md, z_md, attr);
 
-  dnnl::eltwise_forward(scale_prim_desc).execute(stream, scale_args);
+  float scale = alpha;
+  std::unordered_map<int, dnnl::memory> args;
+  args[DNNL_ARG_SRC_0] = dnnl::memory(src0_md, engine, src0->buffer());
+  args[DNNL_ARG_SRC_1] = dnnl::memory(src1_md, engine, src1->buffer());
+  args[DNNL_ARG_DST] = dnnl::memory(z_md, engine, z->buffer());
+  args[DNNL_ARG_ATTR_SCALES | scaledArg] =
+      dnnl::memory(dnnl::memory::desc({1}, dnnl::memory::data_type::f32, dnnl::memory::format_tag::x), engine,
+                   &scale);
 
-  // Step 2: scaled_x + y using binary add
-  // OneDNN 3.x API: binary::primitive_desc(engine, algorithm, src0_md, src1_md, dst_md)
-  dnnl::binary::primitive_desc add_prim_desc(engine, dnnl::algorithm::binary_add,
-                                              scale_prim_desc.dst_desc(), y_md, z_md);
-
-  std::unordered_map<int, dnnl::memory> add_args;
-  add_args[DNNL_ARG_SRC_0] = scaled_x_mem;
-
-  dnnl::memory y_mem(y_md, engine, y->buffer());
-  add_args[DNNL_ARG_SRC_1] = y_mem;
-
-  dnnl::memory z_mem(z_md, engine, z->buffer());
-  add_args[DNNL_ARG_DST] = z_mem;
-
-  dnnl::binary(add_prim_desc).execute(stream, add_args);
+  dnnl::binary(add_prim_desc).execute(stream, args);
 
   stream.wait();
 }
@@ -202,12 +90,15 @@ PLATFORM_IMPL(axpy, ENGINE_ONEDNN) {
   auto y = INPUT_VARIABLE(1);
   auto z = OUTPUT_VARIABLE(0);
 
-  float alpha = T_ARG(0);
+  // Same alpha source as the generic op; the CHECK admitted only a scalar input 2. The generic op
+  // hands alpha to the kernel cast to the op dtype (float here).
+  const double alpha = block.width() > 2 ? INPUT_VARIABLE(2)->e<double>(0)
+                                         : (block.getTArguments()->size() > 0 ? T_ARG(0) : 1.0);
 
   REQUIRE_TRUE(x->rankOf() <= 6, 0, "AXPY_MKLDNN OP: rank must be <= 6, but got rank = %i", x->rankOf());
   REQUIRE_TRUE(x->isSameShape(y), 0, "AXPY_MKLDNN OP: x and y must have same shape");
 
-  axpyMKLDNN(x, y, alpha, z);
+  axpyMKLDNN(x, y, static_cast<float>(alpha), z);
 
   return sd::Status::OK;
 }
@@ -217,15 +108,27 @@ PLATFORM_CHECK(axpy, ENGINE_ONEDNN) {
   auto y = INPUT_VARIABLE(1);
   auto z = OUTPUT_VARIABLE(0);
 
+  // oneDNN in-place needs dst and src0 to share one memory desc; an output aliasing an input
+  // through a different layout stays native.
+  auto sameLayoutIfAliased = [z](NDArray* in) {
+    return z->buffer() != in->buffer() || shape::haveSameShapeAndStrides(z->shapeInfo(), in->shapeInfo());
+  };
+
   Requirements req("ONEDNN AXPY OP");
   req.expectTrue(makeInfoVariable(x->isSameShape(y), "SAME_SHAPE"), "x and y must have same shape") &&
+      req.expectTrue(makeInfoVariable(z->isSameShape(x), "SAME_SHAPE_OUTPUT"), "z must have the shape of x") &&
       req.expectFalse(makeInfoVariable(x->isEmpty(), IS_EMPTY_MSG_INPUT0), EXPECTED_FALSE) &&
       req.expectFalse(makeInfoVariable(y->isEmpty(), IS_EMPTY_MSG_INPUT1), EXPECTED_FALSE) &&
       req.expectLess(makeInfoVariable(x->rankOf(), RANK_MSG_INPUT), 7) &&
       req.expectGreater(makeInfoVariable(x->rankOf(), RANK_MSG_INPUT), 0) &&
       req.expectEq(makeInfoVariable(x->dataType(), TYPE_MSG_INPUT0), DataType::FLOAT32) &&
       req.expectEq(makeInfoVariable(y->dataType(), TYPE_MSG_INPUT1), DataType::FLOAT32) &&
-      req.expectEq(makeInfoVariable(z->dataType(), TYPE_MSG_OUTPUT), DataType::FLOAT32);
+      req.expectEq(makeInfoVariable(z->dataType(), TYPE_MSG_OUTPUT), DataType::FLOAT32) &&
+      // the generic op requires the alpha input to be a scalar (and fails otherwise)
+      req.expectTrue(makeInfoVariable(block.width() <= 2 || INPUT_VARIABLE(2)->isScalar(), "ALPHA_SCALAR"),
+                     "alpha input must be a scalar") &&
+      req.expectTrue(makeInfoVariable(sameLayoutIfAliased(x) && sameLayoutIfAliased(y), "ALIAS_LAYOUT"),
+                     "an output aliasing an input must share its layout");
   req.logTheSuccess();
   return req;
 }

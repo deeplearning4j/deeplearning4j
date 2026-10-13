@@ -1835,14 +1835,13 @@ Java code uses static methods on `DspDiagnostics`:
 | `TritonGraphBackend_kernel.cu` | 22 | EXECUTE, MEMORY, FALLBACK, COMPILE | Kernel argument setup, arg table allocation, cooperative sync, launch |
 | `TritonGraphBackend_binary.cu` | 19 | COMPILE, JIT | IR build, MLIR verification, TTIR-to-PTX compilation, cache integration, cooperative launch |
 | `TritonGraphBackend_execute.cu` | 16 | EXECUTE, FALLBACK, VERIFY | Segment execution, golden comparison, gap handling, stream sync |
-| `NvrtcKernelCache.cu` | 11 | COMPILE, EXECUTE | NVRTC program creation, compilation, PTX loading, kernel launch |
 | `TritonIRBuilder_analysis.cpp` | 8 | JIT | Section feasibility analysis, op classification |
 | `TritonIRBuilder_sections.cu` | 8 | SEGMENT | Section boundary analysis, arg mapping dumps |
 | `NvrtcGraphBackend.cu` | 6 | COMPILE | CUDA source generation, NVRTC compilation, module loading |
 | `TritonIRBuilder_emitters.cpp` | 5 | FALLBACK | Unsupported binary/unary/comparison/logical ops |
 | `PtxGraphBackend.cu` | 5 | COMPILE, JIT | PTX generation, module loading, kernel param limits |
 | `TritonGraphBackend_cache.cpp` | 3 | JIT | Disk cache hits, stores, stale detection |
-| `JitGraphBackendCommon.cu` | 3 | EXECUTE | Shared JIT segment execution, arg binding, launch |
+| `JitGraphBackendCommon.cu` | 3 | EXECUTE | Shared JIT segment planning (written outputs), strided/broadcast launch layout, execution, launch |
 | `TritonIRBuilder_kernels.cpp` | 3 | JIT | Kernel data structure building |
 | `TritonGraphBackend.cpp` | 2 | COMPILE | Backend initialization |
 | `TritonIRBuilder.cu` | 1 | JIT | IR builder entry point |
@@ -2341,8 +2340,9 @@ The current test surface includes:
 ### Other GPU Backends
 
 - `libnd4j/include/graph/gpu/NvrtcGraphBackend.cu`
-- `libnd4j/include/graph/gpu/NvrtcKernelCache.cu`
+- `libnd4j/include/graph/gpu/NvrtcEagerMath.h`
 - `libnd4j/include/graph/gpu/PtxGraphBackend.cu`
+- `libnd4j/include/graph/gpu/JitGraphBackendCommon.cu`
 
 ### CPU and Alternative Backends
 

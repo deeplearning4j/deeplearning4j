@@ -28,7 +28,9 @@
 //
 
 #include <cuda_runtime.h>
+#include <helpers/DebugHelper.h>
 #include <helpers/PointersManager.h>
+#include <memory/cuda/CudaMemoryPool.h>
 #include <ops/declarable/helpers/moe_weighted_sum.h>
 #include <system/op_boilerplate.h>
 #include <system/selective_rendering.h>
@@ -120,8 +122,6 @@ static void moeWeightedSumDenseCuda_(sd::LaunchContext* context,
     // Shmem: topK AccT values for per-token weights; block size must be >= topK for the load above
     const size_t shmem = static_cast<size_t>(topK) * sizeof(typename AccType<T>::type);
 
-    PointersManager pm(context, "moeWeightedSumDense");
-
     const T* eoPtr  = expertOutputs->specialBufferasT<T>();
     const T* wPtr   = weights->specialBufferasT<T>();
     T*       outPtr = output->specialBufferasT<T>();
@@ -132,8 +132,7 @@ static void moeWeightedSumDenseCuda_(sd::LaunchContext* context,
         eoStrideT, eoStrideK, eoStrideD,
         wStrideT, wStrideK,
         outStrideT, outStrideD);
-
-    pm.synchronize();
+    sd::DebugHelper::checkErrorCode(context->getCudaStream(), "moeWeightedSumDenseKernel failed");
 }
 
 void moeWeightedSumDense(sd::LaunchContext* context,
@@ -243,11 +242,15 @@ static void moeWeightedSumFlatCuda_(sd::LaunchContext* context,
     cudaStream_t stream = *context->getCudaStream();
     PointersManager pm(context, "moeWeightedSumFlat");
 
-    // Allocate temporary fp32 accumulator [T_tokens * D] on device
+    // Temporary fp32 accumulator [T_tokens * D] on the launch stream, released when pm leaves scope.
     const sd::LongType accumElems = T_tokens * D;
-    float* d_accum = nullptr;
-    cudaMallocAsync(&d_accum, accumElems * sizeof(float), stream);
-    cudaMemsetAsync(d_accum, 0, accumElems * sizeof(float), stream);
+    float* d_accum = reinterpret_cast<float*>(pm.allocateDevMem(accumElems * sizeof(float)));
+    auto zeroStatus = sd::memory::CudaMemoryPool::memsetAsync(d_accum, 0, accumElems * sizeof(float), stream);
+    if (zeroStatus != cudaSuccess) {
+        std::string msg = std::string("moe_weighted_sum (flat, CUDA): zeroing the accumulator failed: ") +
+                          cudaGetErrorString(zeroStatus);
+        THROW_EXCEPTION(msg.c_str());
+    }
 
     float* d_eoFp32 = reinterpret_cast<float*>(expertOutputs->specialBufferasT<T>());
     float* d_wFp32  = reinterpret_cast<float*>(weights->specialBufferasT<T>());
@@ -261,6 +264,7 @@ static void moeWeightedSumFlatCuda_(sd::LaunchContext* context,
         eoStrideRow, eoStrideD,
         wStrideT, wStrideK,
         riStrideRow, D /* accumOut D stride (contiguous) */);
+    sd::DebugHelper::checkErrorCode(context->getCudaStream(), "moeWeightedSumFlatAccumKernel failed");
 
     // Cast fp32 accumulator to output type
     const sd::LongType castTotal = T_tokens * D;
@@ -268,9 +272,7 @@ static void moeWeightedSumFlatCuda_(sd::LaunchContext* context,
     moeWeightedSumFlatCastKernel<T><<<castBlocks, blockSize, 0, stream>>>(
         d_accum, output->specialBufferasT<T>(),
         T_tokens, D, outStrideT, outStrideD);
-
-    cudaFreeAsync(d_accum, stream);
-    pm.synchronize();
+    sd::DebugHelper::checkErrorCode(context->getCudaStream(), "moeWeightedSumFlatCastKernel failed");
 }
 
 // Outer dispatch: index type then element type

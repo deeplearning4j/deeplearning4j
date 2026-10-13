@@ -30,6 +30,11 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
+/**
+ * @deprecated Use {@link LogicalOr}. Both execute {@code boolean_or}; only {@link LogicalOr} is registered
+ * for op-name resolution, so a graph built with this class deserializes as {@link LogicalOr}.
+ */
+@Deprecated
 public class BooleanOr extends BaseDynamicTransformOp {
     public BooleanOr() {}
 

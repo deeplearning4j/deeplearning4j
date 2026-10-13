@@ -138,6 +138,7 @@ struct PlanExecutionContext {
   void* streamGuard = nullptr;      // Owned, explicit delete in platformEndExecution
   void* previousAttentionWorkspaceScope = nullptr;  // Restored at platformEndExecution
   int deviceId = 0;                 // CUDA device captured at platformBeginExecution
+  size_t segmentDeviceFrameDepth = 0;  // segment-device frames open at platformBeginExecution
 
   /**
    * Cross-stream sync event for this execution.

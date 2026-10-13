@@ -132,8 +132,6 @@ BUILD_SINGLE_TEMPLATE(void rmsPropUpdaterCudaLauncher, (const int blocksPerGrid,
 ///////////////////////////////////////////////////////////////////
 void updaterRmsProp(LaunchContext *context, NDArray&gradient, NDArray&initState, NDArray &update,
                     NDArray &stateG, const double dLr, const double dRmsDecay, const double dEpsilon) {
-  PointersManager manager(context, "rmsPropUpdater");
-
   dim3 launchDims = updaterDims(gradient.lengthOf());
   NDArray::prepareSpecialUse({&update, &stateG}, {&gradient, &initState});
 
@@ -145,8 +143,6 @@ void updaterRmsProp(LaunchContext *context, NDArray&gradient, NDArray&initState,
       SD_FLOAT_TYPES);
 
   NDArray::registerSpecialUse({&update, &stateG}, {&gradient, &initState});
-
-  manager.synchronize();
 }
 
 }  // namespace helpers

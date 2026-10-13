@@ -200,7 +200,6 @@ function(collect_all_sources out_source_list)
             ./include/graph/cuda/*.cpp
             ./include/graph/gpu/*.cpp
             ./include/graph/hexagon/*.cpp
-            ./include/graph/hip/*.cpp
             ./include/graph/levelzero/*.cpp
             ./include/graph/tpu/*.cpp
         )
@@ -434,17 +433,20 @@ function(collect_all_sources out_source_list)
             ./include/ops/declarable/helpers/vulkan/*.cpp)
 
         # Autoregressive generation is a host-orchestrated control loop around
-        # backend-owned plan execution. Reuse the canonical scalar controller,
-        # sampling policy, and KV quantization implementation on Vulkan instead
-        # of introducing an Android/Kotlin loop or a second Vulkan-specific
-        # sampler. Tensor forwards and KV scatter remain Vulkan-owned; logits are
-        # synchronized only at the sampling boundary. These sources retain their
-        # historical cpu/ location until the CPU/Vulkan host-control split is
-        # moved mechanically into a shared host/ directory.
+        # backend-owned plan execution. Reuse the canonical scalar controller
+        # and KV quantization implementation on Vulkan instead of introducing
+        # an Android/Kotlin loop. Token sampling itself (temperature/top-k/
+        # top-p/min-p/typical-p/XTC/greedy) now has a real device-side Vulkan
+        # implementation under helpers/vulkan/token_sample.cpp (picked up by
+        # the CUSTOMOPS_HELPERS_SOURCES glob above) so the cpu/ sampler
+        # sources below are intentionally NOT reused on Vulkan: a decode step
+        # never copies its full logits row to the host to sample it. Tensor
+        # forwards, KV scatter, and now sampling all stay Vulkan-owned; only
+        # the autoregressive control loop and KV quantization remain host-
+        # orchestrated, and retain their historical cpu/ location until that
+        # split is moved mechanically into a shared host/ directory.
         set(_vulkan_host_generation_helpers
             "${CMAKE_CURRENT_SOURCE_DIR}/include/ops/declarable/helpers/cpu/autoregressive_decode.cpp"
-            "${CMAKE_CURRENT_SOURCE_DIR}/include/ops/declarable/helpers/cpu/token_sample.cpp"
-            "${CMAKE_CURRENT_SOURCE_DIR}/include/ops/declarable/helpers/cpu/sampling_penalties.cpp"
             "${CMAKE_CURRENT_SOURCE_DIR}/include/ops/declarable/helpers/cpu/kv_cache_quantize.cpp")
         list(APPEND CUSTOMOPS_HELPERS_SOURCES ${_vulkan_host_generation_helpers})
 
@@ -467,6 +469,7 @@ function(collect_all_sources out_source_list)
             DebugHelper.cpp
             DynamicKernelLoader.cpp
             EnumUtils.cpp
+            FlashAttentionHelper_shape.cpp
             HelperVersionRegistry.cpp
             KernelAutoTuner.cpp
             KernelPerformanceRegistry.cpp
@@ -520,8 +523,34 @@ function(collect_all_sources out_source_list)
             ./include/legacy/vulkan/*.cpp)
         file(GLOB_RECURSE LOOPS_SOURCES
             ./include/loops/vulkan/*.cpp)
-        file(GLOB_RECURSE _vulkan_excluded_host_loop_sources
+
+        # loops/impl is otherwise host-compute (CPU reduction/transform loops) and
+        # stays excluded from Vulkan. type_conversions.cpp is the lone exception:
+        # TypeCast::convertToThreshold/convertFromThreshold (THRESHOLD/FTHRESHOLD
+        # encode-decode) and convertToQuantized/convertFromQuantized are portable
+        # host algorithms with no CPU-backend-specific dependency, already the
+        # pattern every other Vulkan numeric conversion in convertTypes uses (see
+        # legacy/impl/NativeOpsHelpers_TypeConversions.cpp). Admitting just this
+        # file closes the Vulkan THRESHOLD/FTHRESHOLD gap without reopening the
+        # CPU loop directory. This is an ownership allowlist, not a denylist,
+        # mirroring _vulkan_common_helper_relpaths above.
+        set(_vulkan_common_loop_relpaths
+            type_conversions.cpp)
+        foreach(_vulkan_common_loop_relpath IN LISTS _vulkan_common_loop_relpaths)
+            set(_vulkan_common_loop
+                "${CMAKE_CURRENT_SOURCE_DIR}/include/loops/impl/${_vulkan_common_loop_relpath}")
+            if(NOT EXISTS "${_vulkan_common_loop}")
+                message(FATAL_ERROR
+                    "SD_VULKAN loop allowlist entry does not exist: ${_vulkan_common_loop}")
+            endif()
+            list(APPEND LOOPS_SOURCES "${_vulkan_common_loop}")
+        endforeach()
+
+        file(GLOB_RECURSE _vulkan_all_common_loop_sources
             ./include/loops/impl/*.cpp)
+        set(_vulkan_excluded_host_loop_sources ${_vulkan_all_common_loop_sources})
+        list(REMOVE_ITEM _vulkan_excluded_host_loop_sources
+            "${CMAKE_CURRENT_SOURCE_DIR}/include/loops/impl/type_conversions.cpp")
         list(LENGTH _vulkan_excluded_host_loop_sources _vulkan_excluded_host_loop_count)
         message(STATUS
             "SD_VULKAN loop boundary: ${_vulkan_excluded_host_loop_count} host loop TUs excluded")
@@ -649,16 +678,6 @@ function(collect_all_sources out_source_list)
             list(APPEND ALL_SOURCES_LIST ${CUSTOMOPS_ACCELERATE_SOURCES})
             list(LENGTH CUSTOMOPS_ACCELERATE_SOURCES accelerate_count)
             message(STATUS "✅ Added Accelerate platform sources: ${accelerate_count} files")
-        endif()
-
-        # VLM (Vision-Language Model) operations
-        if(HAVE_VLM)
-            file(GLOB_RECURSE CUSTOMOPS_VLM_SOURCES ./include/ops/declarable/platform/vlm/*.cpp)
-            if(CUSTOMOPS_VLM_SOURCES)
-                list(APPEND ALL_SOURCES_LIST ${CUSTOMOPS_VLM_SOURCES})
-                list(LENGTH CUSTOMOPS_VLM_SOURCES vlm_count)
-                message(STATUS "✅ Added VLM platform sources: ${vlm_count} files")
-            endif()
         endif()
 
         # --- Multi-Backend Dispatcher Sources ---
@@ -794,6 +813,49 @@ function(configure_vulkan_linking main_target_name)
         target_include_directories(${_vulkan_object_target} SYSTEM PRIVATE
             "${VULKAN_INCLUDE_DIR}")
     endif()
+
+    # Lowering-ABI fingerprint for portable SPIR-V artifacts. The artifact key
+    # hashes pre-lowering MLIR, so VulkanSpirvDiskCache records this content
+    # hash of the lowering sources in every .meta and requires it on bundle
+    # load. Regenerated whenever one of these sources changes.
+    set(_vulkan_lowering_relative_sources
+        "include/graph/vulkan/VulkanPipelineCache.cpp"
+        "include/graph/vulkan/VulkanOpLowerings.cpp"
+        "include/graph/vulkan/VulkanOpLowerings.h"
+        "include/graph/vulkan/VulkanKernelEmitterCatalog.cpp"
+        "include/graph/vulkan/VulkanKernelEmitterCatalog.h"
+        "include/graph/vulkan/VulkanMatmulSchedule.h"
+        "include/graph/vulkan/VulkanRowSchedule.h"
+        "include/graph/vulkan/VulkanAttentionSchedule.h")
+    set(_vulkan_lowering_dependencies
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/GenerateVulkanLoweringAbi.cmake")
+    foreach(_vulkan_lowering_relative IN LISTS _vulkan_lowering_relative_sources)
+        list(APPEND _vulkan_lowering_dependencies
+            "${CMAKE_CURRENT_SOURCE_DIR}/${_vulkan_lowering_relative}")
+    endforeach()
+    list(JOIN _vulkan_lowering_relative_sources "|" _vulkan_lowering_sources_arg)
+    set(_vulkan_lowering_abi_file "${CMAKE_CURRENT_BINARY_DIR}/include/vulkan_lowering_abi.h")
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/include")
+    add_custom_command(
+        OUTPUT "${_vulkan_lowering_abi_file}"
+        COMMAND ${CMAKE_COMMAND}
+            "-DOUT_FILE=${_vulkan_lowering_abi_file}"
+            "-DSOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}"
+            "-DLOWERING_SOURCES=${_vulkan_lowering_sources_arg}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/GenerateVulkanLoweringAbi.cmake"
+        DEPENDS ${_vulkan_lowering_dependencies}
+        COMMENT "Hashing Vulkan MLIR->SPIR-V lowering sources (vulkan_lowering_abi.h)"
+        VERBATIM)
+    add_custom_target(generate_vulkan_lowering_abi
+        DEPENDS "${_vulkan_lowering_abi_file}")
+    if(TARGET ${_vulkan_object_target})
+        target_include_directories(${_vulkan_object_target} PRIVATE
+            "${CMAKE_CURRENT_BINARY_DIR}/include")
+        add_dependencies(${_vulkan_object_target} generate_vulkan_lowering_abi)
+    endif()
+    target_include_directories(${main_target_name} PRIVATE
+        "${CMAKE_CURRENT_BINARY_DIR}/include")
+    add_dependencies(${main_target_name} generate_vulkan_lowering_abi)
 
     # Vulkan consumes the validated MLIR::SPIRV target. On MinGW that target is
     # the upstream static component graph; supported hosts retain shared DSOs.
@@ -1716,6 +1778,10 @@ endfunction()
 setup_initial_configuration()
 include(Dependencies)
 setup_flatbuffers()
+# FlatBuffers is a required dependency: setup_flatbuffers() either provides it (fresh build or
+# dep-cache restore) or fails configuration. Record that so config.h's #cmakedefine01
+# HAVE_FLATBUFFERS (PostBuild.cmake / TypeRegistryGenerator.cmake) and buildInfo() report it.
+set(HAVE_FLATBUFFERS ON)
 
 # --- Set library name and default engine first ---
 if(NOT DEFINED SD_LIBRARY_NAME)
@@ -1792,7 +1858,6 @@ if(SD_VULKAN)
     set(HAVE_MKL_VML FALSE)
     set(HAVE_MKL FALSE)
     set(HAVE_ARMCOMPUTE FALSE)
-    set(HAVE_VLM FALSE)
     set(HAVE_MPS FALSE)
     set(HAVE_MLX FALSE)
     set(HAVE_OPENVINO FALSE)
@@ -1802,7 +1867,6 @@ else()
     # Must be called after setup_onednn() since it depends on HELPERS_onednn.
     setup_mkl_vml()
     setup_armcompute()
-    setup_vlm()
 endif()
 
 # UPDATED: Modern cuDNN setup
@@ -1872,7 +1936,6 @@ message(STATUS "   MPS:         ${HAVE_MPS}")
 message(STATUS "   ACCELERATE:  ${HAVE_ACCELERATE}")
 message(STATUS "   MIOPEN:      ${HAVE_MIOPEN}")
 message(STATUS "   PJRT:        ${HAVE_PJRT}")
-message(STATUS "   VLM:         ${HAVE_VLM}")
 message(STATUS "   TRITON:      ${HAVE_TRITON}")
 message(STATUS "   CUTLASS:     ${HAVE_CUTLASS}")
 message(STATUS "   NCCL:        ${HAVE_NCCL}")

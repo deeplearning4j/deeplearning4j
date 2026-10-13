@@ -719,6 +719,8 @@ void NativeDynamicShapePlan::platformMigrateWeightsAndClearCaches() {
 
 Status NativeDynamicShapePlan::platformExecuteSlot(const NativeSlot& slot,
                                                    Context& context) {
+  // A random slot needs the generator armed by bindRandomGenerator for this execution.
+  requireBoundRandomGeneratorForSlot(slot);
   return slot.ident.op->execute(&context);
 }
 
@@ -774,9 +776,18 @@ bool NativeDynamicShapePlan::platformValidateReusableSlotBuffer(NDArray* cached)
   if (cached == nullptr) return true;
   auto* db = cached->dataBuffer();
   if (db == nullptr) return true;
-  // On CPU, a non-empty array with null primary buffer is invalid
+  if (!db->isValid() || db->isClosed()) return false;
   if (db->primary() == nullptr && !cached->isEmpty()) {
-    return false;
+    // Automatic shape inference creates owned metadata-only outputs. They are
+    // not stale: aliases may already reference this exact wrapper at freeze.
+    // Materialize its payload here instead of discarding/replacing the wrapper.
+    // Borrowed inputs and views must never acquire fabricated backing storage.
+    if (planOwnedArrays_.count(cached) == 0 || cached->isView() ||
+        cached->offset() != 0) {
+      return false;
+    }
+    db->allocatePrimary();
+    return db->primary() != nullptr;
   }
   return true;
 }

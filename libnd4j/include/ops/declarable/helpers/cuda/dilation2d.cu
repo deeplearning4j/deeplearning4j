@@ -123,7 +123,6 @@ static void dilation2dCudaLauncher(const int blocksPerGrid, const int threadsPer
 
 void dilation2d(LaunchContext* context, NDArray* input, NDArray* weights, NDArray* output, const LongType sH,
                 const LongType sW, const LongType pH, const LongType pW, const LongType dH, const LongType dW) {
-  PointersManager manager(context, "dilation2d");
   dim3 dilation = getDilation(output->lengthOf(),weights->rankOf(),output->rankOf());
 
   NDArray::prepareSpecialUse({output}, {input, weights});
@@ -134,8 +133,6 @@ void dilation2d(LaunchContext* context, NDArray* input, NDArray* weights, NDArra
        output->specialShapeInfo(), sH, sW, pH, pW, dH, dW),
       SD_FLOAT_TYPES);
   NDArray::registerSpecialUse({output}, {input, weights});
-
-  manager.synchronize();
 }
 
 }  // namespace helpers

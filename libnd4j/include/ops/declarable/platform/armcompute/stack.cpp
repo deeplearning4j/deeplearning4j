@@ -29,7 +29,7 @@ namespace ops {
 namespace platforms {
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_IMPL(stack, ENGINE_CPU) {
+PLATFORM_IMPL(stack, ENGINE_ARM) {
   auto output = OUTPUT_VARIABLE(0);
 
   // Get axis
@@ -102,7 +102,7 @@ PLATFORM_IMPL(stack, ENGINE_CPU) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(stack, ENGINE_CPU) {
+PLATFORM_CHECK(stack, ENGINE_ARM) {
   auto output = OUTPUT_VARIABLE(0);
 
   Requirements req("ARMCOMPUTE STACK OP");

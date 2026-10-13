@@ -38,6 +38,8 @@
 
 namespace sd {
 namespace graph {
+struct GraphCompilationPolicy;
+
 /**
  * This class defines input desired for any given node/operation within graph
  */
@@ -70,6 +72,10 @@ class SD_LIB_EXPORT Context : public ContextPrototype {
 
   // special flag used during conversion from Graph exec to FastPath exec
   bool _forbidFastPath = false;
+
+  // Artifact policy of the plan/session executing this op, borrowed for the
+  // duration of that execution. nullptr = standalone op invocation.
+  const GraphCompilationPolicy* _compilationPolicy = nullptr;
 
  public:
   Context(ContextPrototype* prototype, VariableSpace* variableSpace);
@@ -327,6 +333,18 @@ class SD_LIB_EXPORT Context : public ContextPrototype {
 
   void allowHelpers(bool reallyAllow);
   bool helpersAllowed();
+
+#ifndef __JAVACPP_HACK__
+  /**
+   * Artifact policy of the owning plan/session (borrowed; the owner keeps it
+   * alive while the op executes and resets it to nullptr afterwards). Backends
+   * that lower kernels (Vulkan) honour it so a precompiled-only plan never
+   * lowers on demand through slot-by-slot execution. nullptr means a
+   * standalone op invocation (GraphCompilationPolicy::standaloneEagerOp()).
+   */
+  void setCompilationPolicy(const GraphCompilationPolicy* policy) { _compilationPolicy = policy; }
+  const GraphCompilationPolicy* compilationPolicy() const { return _compilationPolicy; }
+#endif
 
   void setShapeFunctionOverride(bool reallyOverride);
   bool shapeFunctionOverride();

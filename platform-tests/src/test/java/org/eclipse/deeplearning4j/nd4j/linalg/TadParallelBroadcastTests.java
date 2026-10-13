@@ -300,8 +300,8 @@ public class TadParallelBroadcastTests {
             executorService.submit(() -> {
                 try {
                     startLatch.await(); // Wait for all threads to be ready
-                    // Get column view and check its shape and length
-                    INDArray colView = matrix.getColumn(1);
+                    // Get column view and check its shape and length; getColumn(c) alone is rank 1
+                    INDArray colView = matrix.getColumn(1, true);
                     
                     if (colView.rank() != 2) {
                         String msg = "Column view has incorrect rank: " + colView.rank();
@@ -383,7 +383,7 @@ public class TadParallelBroadcastTests {
                         }
                     } else {
                         // Odd threads work with column views
-                        INDArray colView = matrix.getColumn(1);
+                        INDArray colView = matrix.getColumn(1, true);
                         INDArray result = colView.add(colVector);
                         INDArray expected = Nd4j.create(new double[] {12, 25, 38}).reshape(3, 1);
                         
@@ -541,7 +541,7 @@ public class TadParallelBroadcastTests {
                             break;
                             
                         case 1: // Column view check
-                            INDArray colView = matrix.getColumn(2);
+                            INDArray colView = matrix.getColumn(2, true);
                             if (colView.length() != 4 || !Shape.shapeEquals(colView.shape(), new long[] {4, 1})) {
                                 String msg = "Column view has incorrect shape: " + colView.shapeInfoToString();
                                 firstError.compareAndSet(null, msg);
@@ -647,7 +647,7 @@ public class TadParallelBroadcastTests {
                             failures.incrementAndGet();
                         }
                         
-                        INDArray colView = matrix.getColumn(threadIdx % 3);
+                        INDArray colView = matrix.getColumn(threadIdx % 3, true);
                         if (colView.length() != 3 || !Shape.shapeEquals(colView.shape(), new long[] {3, 1})) {
                             String msg = "Column view has incorrect shape in thread " + threadIdx + ": " + colView.shapeInfoToString();
                             firstError.compareAndSet(null, msg);

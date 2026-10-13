@@ -60,7 +60,6 @@ static void ismax_(LaunchContext* context, NDArray* input, NDArray* output,
         (launchDims, stream, output->specialBuffer(),
          const_cast<sd::LongType *>(output->specialShapeInfo()), output->lengthOf(), targetIdx),
         SD_COMMON_TYPES);
-    manager.synchronize();
 
     delete indexMax;
   } else {
@@ -87,7 +86,6 @@ static void ismax_(LaunchContext* context, NDArray* input, NDArray* output,
          const_cast<sd::LongType *>(packZ->specialShapeInfo()),
          dimension, dimensionLength, const_cast<sd::LongType *>(packZ->specialOffsets())),
         SD_COMMON_TYPES);
-    manager.synchronize();
 
     delete indexMaxArr;
   }

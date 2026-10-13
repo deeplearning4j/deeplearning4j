@@ -116,6 +116,14 @@ public class Linspace extends DynamicCustomOp {
     }
 
     @Override
+    public void configureFromArguments() {
+        // calculateOutputDataTypes needs dataType back after deserialization: dArguments[0]
+        if (dArguments != null && !dArguments.isEmpty()) {
+            this.dataType = dArguments.get(0);
+        }
+    }
+
+    @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes){
         return Collections.singletonList(dataType);
     }

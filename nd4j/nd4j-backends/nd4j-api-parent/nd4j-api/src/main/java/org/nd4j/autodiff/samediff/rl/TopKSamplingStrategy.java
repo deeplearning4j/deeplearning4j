@@ -24,8 +24,8 @@ import lombok.Builder;
 import lombok.Data;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.TokenSample;
 import org.nd4j.linalg.factory.Nd4j;
-import org.nd4j.linalg.ops.transforms.Transforms;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -68,23 +68,19 @@ public class TopKSamplingStrategy implements SamplingStrategy {
             Map<String, INDArray> outputs = model.output(inputs, logitVariable);
             INDArray logits = outputs.get(logitVariable);
 
-            // Get logits for the last position
-            INDArray lastLogits = logits.get(
-                    org.nd4j.linalg.indexing.NDArrayIndex.all(),
-                    org.nd4j.linalg.indexing.NDArrayIndex.point(logits.size(1) - 1));
-
-            // Apply temperature
-            if (temperature != 1.0) {
-                lastLogits = lastLogits.div(temperature);
-            }
-
-            // Sample from the distribution
-            INDArray probs = Transforms.softmax(lastLogits);
+            // Native token_sample on the last position ([batch, seq, vocab] in whole - the op
+            // selects the last position): temperature by the saturating inverse-temperature
+            // multiply, top-k, softmax, top-p and the seeded multinomial pick in ONE launch with
+            // ONE bulk readback. The mask decision is taken on the raw logit, so a finite logit
+            // row never turns into -inf at temperature < 1, and a fully masked row yields V.
+            final long vocabSize = logits.size(logits.rank() - 1);
+            INDArray[] sampled = Nd4j.exec(new TokenSample(logits, temperature, topK, topP, nativeSeed(rng)));
+            long[] tokens = sampled[0].rank() == 0
+                    ? new long[]{sampled[0].getLong(0)} : sampled[0].toLongVector();
+            sampled[0].close();
 
             for (int b = 0; b < batchSize; b++) {
-                INDArray batchProbs = probs.getRow(b);
-                int sampledToken = sampleFromDistribution(batchProbs, rng);
-                completionTokens[b][t] = sampledToken;
+                completionTokens[b][t] = requireCandidate(tokens[b], vocabSize, t);
             }
 
             // Append sampled tokens to input for next step
@@ -107,17 +103,28 @@ public class TopKSamplingStrategy implements SamplingStrategy {
         return completions;
     }
 
-    private int sampleFromDistribution(INDArray probs, Random rng) {
-        double[] probArray = probs.toDoubleVector();
-        double cumSum = 0.0;
-        double target = rng.nextDouble();
+    /**
+     * Positive native sampler seed drawn from {@code rng} (a seed &lt;= 0 would make the native
+     * sampler use a nondeterministic wall-clock stream), so a seeded strategy is reproducible.
+     */
+    private static long nativeSeed(Random rng) {
+        final long value = rng.nextLong() & Long.MAX_VALUE;
+        return value != 0L ? value : 1L;
+    }
 
-        for (int i = 0; i < probArray.length; i++) {
-            cumSum += probArray[i];
-            if (cumSum >= target) {
-                return i;
-            }
+    /**
+     * The sampled-token contract: {@code token_sample} returns the no-candidate id {@code V} for a
+     * fully masked row, which is a terminal error, never a token.
+     */
+    private static long requireCandidate(long token, long vocabSize, int step) {
+        if (token >= 0 && token < vocabSize) {
+            return token;
         }
-        return probArray.length - 1;
+        throw new IllegalStateException("TopKSamplingStrategy: token_sample returned token " + token
+                + " at step " + step + ", outside [0," + vocabSize + "). "
+                + (token == vocabSize
+                        ? "Every logit in the row is masked (stop suppression or filters left no "
+                          + "valid candidate); generation cannot continue."
+                        : "The sampler produced an invalid token id."));
     }
 }

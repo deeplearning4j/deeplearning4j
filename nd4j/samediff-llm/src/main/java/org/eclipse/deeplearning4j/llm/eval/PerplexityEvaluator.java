@@ -162,7 +162,7 @@ public class PerplexityEvaluator {
 
             if (totalTokens > 0 && totalTokens % 1000 < stride) {
                 double currentPpl = Math.exp(totalNll / totalTokens);
-                log.debug("Progress: {}/{} tokens, current perplexity: {:.2f}", totalTokens, seqLen, currentPpl);
+                log.debug("Progress: {}/{} tokens, current perplexity: {}", totalTokens, seqLen, String.format("%.2f", currentPpl));
             }
         }
 
@@ -171,8 +171,8 @@ public class PerplexityEvaluator {
         double perplexity = Math.exp(avgNll);
         double bitsPerByte = avgNll / Math.log(2);
 
-        log.info("Perplexity: {:.4f}, bits/byte: {:.4f}, tokens: {}, time: {}ms",
-                perplexity, bitsPerByte, totalTokens, evalTimeMs);
+        log.info("Perplexity: {}, bits/byte: {}, tokens: {}, time: {}ms",
+                String.format("%.4f", perplexity), String.format("%.4f", bitsPerByte), totalTokens, evalTimeMs);
 
         return PerplexityResult.builder()
                 .perplexity(perplexity)

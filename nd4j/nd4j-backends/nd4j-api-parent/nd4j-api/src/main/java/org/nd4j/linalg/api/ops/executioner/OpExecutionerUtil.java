@@ -33,6 +33,7 @@ import org.nd4j.linalg.api.ops.impl.transforms.comparison.CompareAndSet;
 import org.nd4j.linalg.exception.ND4JOpProfilerException;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.conditions.Conditions;
+import org.nd4j.linalg.profiler.ProfilerConfig;
 
 import java.util.List;
 
@@ -51,6 +52,11 @@ public class OpExecutionerUtil {
     private static final ThreadLocal<Boolean> gatheringDiagnostics = ThreadLocal.withInitial(() -> false);
 
     public static void checkForNaN(INDArray z) {
+        // The BLAS wrappers call this directly rather than through the profiling hooks
+        ProfilerConfig config = Nd4j.getExecutioner().getProfilingConfig();
+        if (config == null || !config.isCheckForNAN())
+            return;
+
         if(z == null || z.isEmpty() || !z.dataType().isFPType() || z.wasClosed())
             return;
 
@@ -97,6 +103,11 @@ public class OpExecutionerUtil {
     }
 
     public static void checkForInf(INDArray z) {
+        // The BLAS wrappers call this directly rather than through the profiling hooks
+        ProfilerConfig config = Nd4j.getExecutioner().getProfilingConfig();
+        if (config == null || !config.isCheckForINF())
+            return;
+
         if(z == null || z.isEmpty() || !z.dataType().isFPType() || z.wasClosed())
             return;
 

@@ -139,6 +139,24 @@ public class GradCheckUtil {
             }
         }
 
+        // The numerical loop below perturbs every checked input in place (putScalar) and
+        // re-runs sd.output() on the SAME cached DSP plan. Declare all of them mutable
+        // BEFORE the first gradient/output execution, so no plan (this instance's forward
+        // plan or the "grad" function plan, which inherits the marks) ever classifies a
+        // checked input as an immutable weight and freezes slots derived from it.
+        // Marking is monotonic and idempotent; inputs already marked cost nothing.
+        Set<String> perturbedInputs = new LinkedHashSet<>();
+        for (String name : varsNeedingGrads) {
+            if (skipVariables == null || !skipVariables.contains(name)) {
+                perturbedInputs.add(name);
+            }
+        }
+        sd.markDynamicShapePlanInputsMutable(perturbedInputs);
+
+        // Common random numbers: every forward pass (the analytic one and each +/- eps pass)
+        // starts from the same framework RNG state, so stochastic ops (e.g. training-mode
+        // dropout) draw identical values and the loss is one deterministic function.
+        RngSnapshot rng = new RngSnapshot();
         Map<String,INDArray> gm = sd.calculateGradients(placeholderValues, varsNeedingGrads);
 
         Map<String,INDArray> grad = new HashMap<>();
@@ -176,17 +194,19 @@ public class GradCheckUtil {
         }
         gm.clear();
 
-        // After computing analytic gradients, the grad-function sub-SameDiff instance
-        // (sd.getFunction("grad")) may have accumulated enough SLOT_BY_SLOT warmup passes
-        // to reach SHAPES_FROZEN, adding addFrozenRef() counts on DataBuffers that are
-        // SHARED with the parent sd's weight arrays. If those frozen refs remain, the
-        // allocateSpecial() migration guard (DataBuffer.cu:658) silently skips device
-        // migration for those buffers when the numerical perturbation loop calls
-        // syncToDevice() — the device buffer stays stale and numerical scores are wrong.
-        // Invalidating all plan caches here releases those frozen refs before any
-        // perturbation starts. The per-iteration invalidateAllPlanCaches() calls in the
-        // loop below (lines ~266, ~281, ~304) maintain the invariant on every step.
-        sd.invalidateAllPlanCaches();
+        // No plan invalidation here or inside the perturbation loop. The forward plan is
+        // compiled once and reused for every numerical forward pass:
+        //  - every perturbed input was marked mutable above, so neither the forward nor the
+        //    grad plan freezes slots derived from it (a plan compiled before this call is
+        //    re-classified natively on its next execute: markExternalInputVariable unseals,
+        //    drops frozen-constant/snapshot/capture state and re-runs frozen-constant detection);
+        //  - a host putScalar ticks the buffer host-newer, and every native execute prepares
+        //    (H2D) any external input whose device copy is not actual; marked inputs on another
+        //    device go through the host-aware replica copy, and captured replays read them
+        //    through staging buffers refreshed after that prepare.
+        // Frozen refs taken by a sealed plan only block reallocation/migration of a buffer,
+        // never the same-buffer H2D sync, so the grad plan's refs on shared weight buffers
+        // cannot hide a perturbation (the forward plan takes the same refs when it seals).
 
         //Validate gradients for each variable:
         int totalNFailures = 0;
@@ -209,6 +229,14 @@ public class GradCheckUtil {
             }
 
             String name = s.name();
+            if(!grad.containsKey(name)) {
+                // No analytic gradient (e.g. an FP constant): there is nothing to compare, so
+                // do not perturb it — two forward passes per element would be discarded anyway.
+                log.warn("No gradient array for variable \"{}\" was found, skipping variable...", name);
+                continue;
+            }
+            // Already marked before the first execution; idempotent safety net for an input
+            // that only became gradient-bearing after that point.
             sd.markDynamicShapePlanInputsMutable(Collections.singleton(name));
             INDArray a = s.getArr();
             long n = a.length();
@@ -271,13 +299,11 @@ public class GradCheckUtil {
 
                 totalCount++;
                 double orig = a.getDouble(idx);
-                // Invalidate DSP plan cache after each putScalar so the next sd.output() call
-                // sees the perturbed value rather than a plan cached from the previous iteration.
-                // This avoids disabling DSP entirely, which would break ops like GRU/LSTM that
-                // rely on DSP for correct gradient propagation.
+                // The perturbation is an in-place host write to a mutable-marked input; the
+                // reused DSP plan syncs it on the next execute (see the note above the loop).
                 a.putScalar(idx, orig + eps);
-                sd.invalidateAllPlanCaches();
                 double scorePlus = 0.0;
+                rng.restore();
                 Map<String,INDArray> m = sd.output(placeholderValues, lossFnVariables);
                 for(INDArray arr : m.values()) {
                     scorePlus += arr.sumNumber().doubleValue();
@@ -291,7 +317,7 @@ public class GradCheckUtil {
                 }
 
                 a.putScalar(idx, orig-eps);
-                sd.invalidateAllPlanCaches();
+                rng.restore();
                 m = sd.output(placeholderValues, lossFnVariables);
                 double scoreMinus = 0.0;
                 for(INDArray arr : m.values()) {
@@ -304,14 +330,9 @@ public class GradCheckUtil {
                 }
 
                 a.putScalar(idx, orig);
-                sd.invalidateAllPlanCaches();
 
                 double numericalGrad = (scorePlus - scoreMinus) / (2 * eps);
                 INDArray aGrad = grad.get(s.name());
-                if(aGrad == null) {
-                    log.warn("No gradient array for variable \"{}\" was found, skipping variable...", s.name());
-                    continue;
-                }
                 double analyticGrad = aGrad.getDouble(idx);
 
                 if (Double.isInfinite(numericalGrad) || Double.isNaN(numericalGrad)) {
@@ -442,7 +463,9 @@ public class GradCheckUtil {
             varsRequiringGrads.add(s);
         }
 
-        //Calculate analytical gradients
+        //Calculate analytical gradients. Every forward pass below restores the same framework RNG
+        // state first (common random numbers), so stochastic ops draw identical values each time.
+        RngSnapshot rng = new RngSnapshot();
         Map<String,INDArray> grads = sd.calculateGradients(config.getPlaceholderValues(), new ArrayList<>(varsRequiringGrads));
         Map<String,INDArray> gradientsForAct = new HashMap<>();
         for(String s : actGrads){
@@ -469,15 +492,17 @@ public class GradCheckUtil {
         for(String s : actGrads){
             // Step 1 (per-variable): Compute the unperturbed baseline value for this activation.
             // This runs with NO placeholder overrides active, so the activation is computed
-            // naturally by the graph (e.g. sigmoid = tanh(mmul)).  We dup() immediately and
-            // mark setCloseable(false) so the buffer survives the addPlaceholderOverride() call
-            // below, which triggers invalidateAllPlanCaches() → clearAllCaches() →
-            // closeLatestRequestedOutputBuffers() and would otherwise close this buffer.
-            Map<String,INDArray> baselineRaw = sd.output(config.getPlaceholderValues(), Collections.singletonList(s));
-            INDArray baselineArr = baselineRaw.get(s).dup();
-            baselineArr.setCloseable(false);
+            // naturally by the graph (e.g. sigmoid = tanh(mmul)). The returned array belongs to
+            // this method, so the session teardown in addPlaceholderOverride() below
+            // (invalidateAllPlanCaches()) leaves it intact; it is closed in the finally block.
+            rng.restore();
+            INDArray baselineArr = sd.output(config.getPlaceholderValues(), Collections.singletonList(s)).get(s);
 
             // Step 2 (per-variable): Add a placeholder override ONLY for this activation.
+            // add/removePlaceholderOverride invalidate the plan caches because they change the
+            // graph STRUCTURE (the activation stops being computed and becomes an external
+            // input) — once per activation, never per perturbation. The perturbed values below
+            // are fresh placeholder arrays, which every plan re-binds and syncs on each execute.
             // Overriding one variable at a time is essential for correctness when activations
             // depend on each other (e.g. sigmoid = tanh(mmul)): if we override both, providing
             // baseline-mmul when checking sigmoid gives wrong numerical gradients because DSP
@@ -548,6 +573,7 @@ public class GradCheckUtil {
                 Map<String,INDArray> plusPlaceholders = new HashMap<>(config.getPlaceholderValues() != null ? config.getPlaceholderValues() : new HashMap<>());
                 plusPlaceholders.put(s, perturbedPlus);
                 double scorePlus = 0.0;
+                rng.restore();
                 Map<String,INDArray> mPlus = sd.output(plusPlaceholders, lossFnVariables);
                 for(INDArray arr : mPlus.values()){
                     scorePlus += arr.sumNumber().doubleValue();
@@ -559,6 +585,7 @@ public class GradCheckUtil {
                 Map<String,INDArray> minusPlaceholders = new HashMap<>(config.getPlaceholderValues() != null ? config.getPlaceholderValues() : new HashMap<>());
                 minusPlaceholders.put(s, perturbedMinus);
                 double scoreMinus = 0.0;
+                rng.restore();
                 Map<String,INDArray> mMinus = sd.output(minusPlaceholders, lossFnVariables);
                 for(INDArray arr : mMinus.values()){
                     scoreMinus += arr.sumNumber().doubleValue();
@@ -612,10 +639,10 @@ public class GradCheckUtil {
 
             }
             } finally {
-                // Remove the placeholder override for s and re-enable closeability on
-                // the baseline buffer.  Both must happen regardless of failure.
-                try { baselineArr.setCloseable(true); } catch (Exception ignored) {}
+                // Remove the placeholder override for s and release the baseline.
+                // Both must happen regardless of failure.
                 sd.removePlaceholderOverride(s);
+                baselineArr.close();
             }
         }
 
@@ -624,6 +651,22 @@ public class GradCheckUtil {
             // Safety net: clear any overrides that may remain if an exception interrupted
             // the per-variable finally blocks above.
             sd.clearPlaceholderOverrides();
+        }
+    }
+
+    /**
+     * Framework RNG state captured before the analytic pass and restored before every numerical
+     * forward pass (common random numbers), so ops that draw from the RNG (e.g. training-mode
+     * attention dropout) see identical draws in every evaluation and finite differences compare
+     * one deterministic function. The SameDiff counterpart of DL4J GradientCheckUtil's
+     * callEachIter RNG reset; a no-op for graphs without stochastic ops.
+     */
+    private static final class RngSnapshot {
+        private final long root = Nd4j.getRandom().rootState();
+        private final long node = Nd4j.getRandom().nodeState();
+
+        void restore() {
+            Nd4j.getRandom().setStates(root, node);
         }
     }
 

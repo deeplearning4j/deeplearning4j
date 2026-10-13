@@ -1341,6 +1341,24 @@ public class AutoregressiveDecode extends DynamicCustomOp {
         return "autoregressive_decode";
     }
 
+    /**
+     * The static KV buffers (bit 4), the seven MTP arrays (bit 256) and the five batched-repair
+     * arrays (bit 1024) are stable-address state the decode loop and its plans write every step.
+     */
+    @Override
+    public boolean writesInputInPlace(int index, int wiredInputs) {
+        if (iArguments.size() <= 4 || index >= wiredInputs) {
+            return false;
+        }
+        long mask = iArguments.get(4);
+        int stateStart = 3 + ((mask & 1L) != 0 ? 1 : 0) + ((mask & 2L) != 0 ? 1 : 0);
+        int stateEnd = stateStart
+                + ((mask & 4L) != 0 ? 2 * iArguments.get(2).intValue() : 0)
+                + ((mask & 256L) != 0 ? 7 : 0)
+                + ((mask & 1024L) != 0 ? 5 : 0);
+        return index >= stateStart && index < stateEnd;
+    }
+
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
         return Arrays.asList(DataType.INT64, DataType.INT64, DataType.FLOAT);

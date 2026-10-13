@@ -136,7 +136,7 @@ dnnl::memory loadDataToMklStream(NDArray& array, const dnnl::engine& engine, con
 //////////////////////////////////////////////////////////////////////
 void poolingONEDNN(NDArray* input, NDArray* output, const sd::LongType kD, const sd::LongType kH, const sd::LongType kW, const sd::LongType sD,
                    const sd::LongType sH, const sd::LongType sW, const sd::LongType pD, const sd::LongType pH, const sd::LongType pW, const int isNCHW,
-                   const dnnl::algorithm mode) {
+                   const dnnl::algorithm mode, const sd::LongType dD, const sd::LongType dH, const sd::LongType dW) {
   // unfortunately mkl dnn doesn't support any format (dnnl::memory::format_tag::any) for input
   const sd::LongType rank = input->rankOf();
 
@@ -146,6 +146,14 @@ void poolingONEDNN(NDArray* input, NDArray* output, const sd::LongType kD, const
 
   const auto type = dnnl::memory::data_type::f32;
 
+  // Effective (dilated) kernel sizes. OneDNN padding_r must be computed using the
+  // effective kernel size, not the raw kernel size -- matching the fix already applied
+  // to conv2dMKLDNN/conv2dBpMKLDNN for the same reason (negative/incorrect padding_r when
+  // dilation > 1 silently produces wrong results instead of a rejected primitive).
+  const sd::LongType eKD = (kD - 1) * dD + 1;
+  const sd::LongType eKH = (kH - 1) * dH + 1;
+  const sd::LongType eKW = (kW - 1) * dW + 1;
+
   if (rank == 4) {  // 2d
 
     ops::ConvolutionUtils::getSizesAndIndexesConv2d(isNCHW, 0, *input, *output, bS, iC, iH, iW, oC, oH, oW, indIOioC,
@@ -154,7 +162,7 @@ void poolingONEDNN(NDArray* input, NDArray* output, const sd::LongType kD, const
     strides = {sH, sW};
     kernel = {kH, kW};
     padding = {pH, pW};
-    padding_r = {(oH - 1) * sH - iH + kH - pH, (oW - 1) * sW - iW + kW - pW};
+    padding_r = {(oH - 1) * sH - iH + eKH - pH, (oW - 1) * sW - iW + eKW - pW};
     xDims = {bS, iC, iH, iW};
     zDims = {bS, oC, oH, oW};
 
@@ -167,7 +175,7 @@ void poolingONEDNN(NDArray* input, NDArray* output, const sd::LongType kD, const
     strides = {sD, sH, sW};
     kernel = {kD, kH, kW};
     padding = {pD, pH, pW};
-    padding_r = {(oD - 1) * sD - iD + kD - pD, (oH - 1) * sH - iH + kH - pH, (oW - 1) * sW - iW + kW - pW};
+    padding_r = {(oD - 1) * sD - iD + eKD - pD, (oH - 1) * sH - iH + eKH - pH, (oW - 1) * sW - iW + eKW - pW};
     xDims = {bS, iC, iD, iH, iW};
     zDims = {bS, oC, oD, oH, oW};
 
@@ -191,8 +199,10 @@ void poolingONEDNN(NDArray* input, NDArray* output, const sd::LongType kD, const
 
   auto engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
 
-  // OneDNN 3.x requires dilation parameter
-  dnnl::memory::dims dilation(strides.size(), 0);
+  // OneDNN dilation convention: 0 means "no dilation" (value = d - 1), same convention
+  // used by conv2dMKLDNN. Build per-rank so the vector size matches `strides`.
+  dnnl::memory::dims dilation = (rank == 4) ? dnnl::memory::dims{dH - 1, dW - 1}
+                                            : dnnl::memory::dims{dD - 1, dH - 1, dW - 1};
 
   // operation primitive description (OneDNN 3.x API)
   dnnl::pooling_forward::primitive_desc op_prim_desc(engine, dnnl::prop_kind::forward_inference, mode,
@@ -225,7 +235,7 @@ void poolingONEDNN(NDArray* input, NDArray* output, const sd::LongType kD, const
 //////////////////////////////////////////////////////////////////////
 void poolingBpONEDNN(NDArray* input, NDArray* gradO, NDArray* gradI, const sd::LongType kD, const sd::LongType kH,
                      const sd::LongType kW, const sd::LongType sD, const sd::LongType sH, const sd::LongType sW, const sd::LongType pD, const sd::LongType pH, const sd::LongType pW,
-                     const int isNCHW, const dnnl::algorithm mode) {
+                     const int isNCHW, const dnnl::algorithm mode, const sd::LongType dD, const sd::LongType dH, const sd::LongType dW) {
   // unfortunately mkl dnn doesn't support any format (dnnl::memory::format_tag::any) for input
 
   const sd::LongType rank = input->rankOf();
@@ -236,6 +246,11 @@ void poolingBpONEDNN(NDArray* input, NDArray* gradO, NDArray* gradI, const sd::L
 
   const auto type = dnnl::memory::data_type::f32;
 
+  // Effective (dilated) kernel sizes -- see poolingONEDNN for rationale.
+  const sd::LongType eKD = (kD - 1) * dD + 1;
+  const sd::LongType eKH = (kH - 1) * dH + 1;
+  const sd::LongType eKW = (kW - 1) * dW + 1;
+
   if (rank == 4) {  // 2d
 
     ops::ConvolutionUtils::getSizesAndIndexesConv2d(isNCHW, 0, *input, *gradO, bS, iC, iH, iW, oC, oH, oW, indIOioC,
@@ -244,7 +259,7 @@ void poolingBpONEDNN(NDArray* input, NDArray* gradO, NDArray* gradI, const sd::L
     strides = {sH, sW};
     kernel = {kH, kW};
     padding = {pH, pW};
-    padding_r = {(oH - 1) * sH - iH + kH - pH, (oW - 1) * sW - iW + kW - pW};
+    padding_r = {(oH - 1) * sH - iH + eKH - pH, (oW - 1) * sW - iW + eKW - pW};
     xDims = {bS, iC, iH, iW};
     zDims = {bS, oC, oH, oW};
 
@@ -257,7 +272,7 @@ void poolingBpONEDNN(NDArray* input, NDArray* gradO, NDArray* gradI, const sd::L
     strides = {sD, sH, sW};
     kernel = {kD, kH, kW};
     padding = {pD, pH, pW};
-    padding_r = {(oD - 1) * sD - iD + kD - pD, (oH - 1) * sH - iH + kH - pH, (oW - 1) * sW - iW + kW - pW};
+    padding_r = {(oD - 1) * sD - iD + eKD - pD, (oH - 1) * sH - iH + eKH - pH, (oW - 1) * sW - iW + eKW - pW};
     xDims = {bS, iC, iD, iH, iW};
     zDims = {bS, oC, oD, oH, oW};
 
@@ -287,8 +302,9 @@ void poolingBpONEDNN(NDArray* input, NDArray* gradO, NDArray* gradI, const sd::L
   auto engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
   dnnl::stream stream(engine);
 
-  // OneDNN 3.x requires dilation parameter
-  dnnl::memory::dims dilation(strides.size(), 0);
+  // OneDNN dilation convention: 0 means "no dilation" (value = d - 1) -- see poolingONEDNN.
+  dnnl::memory::dims dilation = (rank == 4) ? dnnl::memory::dims{dH - 1, dW - 1}
+                                            : dnnl::memory::dims{dD - 1, dH - 1, dW - 1};
 
   // forward primitive description (OneDNN 3.x API)
   dnnl::pooling_forward::primitive_desc op_ff_prim_desc(engine, dnnl::prop_kind::forward, mode,
@@ -442,15 +458,22 @@ void checkPoolingONEDNN(Requirements& reqs, sd::graph::Context& block, sd::NDArr
       if (paddingMode)  // SAME
         ops::ConvolutionUtils::calcPadding3D(pD, pH, pW, oD, oH, oW, iD, iH, iW, kD, kH, kW, sD, sH, sW, dD, dH, dW);
       // pad_l >=0
+      // pad_r + stride must be computed from the EFFECTIVE (dilated) kernel size, matching
+      // what poolingONEDNN/poolingBpONEDNN actually build the primitive descriptor with --
+      // otherwise this admission check validates a different padding_r than the one that
+      // will really be used whenever dilation > 1.
+      const sd::LongType eKD = (kD - 1) * dD + 1;
+      const sd::LongType eKH = (kH - 1) * dH + 1;
+      const sd::LongType eKW = (kW - 1) * dW + 1;
       reqs.expectGreaterEq(makeInfoVariable(pD, "padding_l#Depth"), 0) &&
           reqs.expectGreaterEq(makeInfoVariable(pH, "padding_l#Height"), 0) &&
           reqs.expectGreaterEq(makeInfoVariable(pW, "padding_l#Width"), 0) &&
           // pad_r+ stride
-          reqs.expectGreaterEq(makeInfoVariable(((oD - 1) * sD - iD + kD - pD) + sD, "padding_r#Depth + stride#Depth"),
+          reqs.expectGreaterEq(makeInfoVariable(((oD - 1) * sD - iD + eKD - pD) + sD, "padding_r#Depth + stride#Depth"),
                                0) &&
           reqs.expectGreaterEq(
-              makeInfoVariable(((oH - 1) * sH - iH + kH - pH) + sH, "padding_r#Height + stride#Height"), 0) &&
-          reqs.expectGreaterEq(makeInfoVariable(((oW - 1) * sW - iW + kW - pW) + sW, "padding_r#Width + stride#Width"),
+              makeInfoVariable(((oH - 1) * sH - iH + eKH - pH) + sH, "padding_r#Height + stride#Height"), 0) &&
+          reqs.expectGreaterEq(makeInfoVariable(((oW - 1) * sW - iW + eKW - pW) + sW, "padding_r#Width + stride#Width"),
                                0);
     }
   } else if (block.getIArguments()->size() > 8) {
@@ -479,12 +502,16 @@ void checkPoolingONEDNN(Requirements& reqs, sd::graph::Context& block, sd::NDArr
         ops::ConvolutionUtils::calcPadding2D(pH, pW, oH, oW, iH, iW, kH, kW, sH, sW, dH, dW);
       }
       // pad_l >=0
+      // pad_r + stride from the EFFECTIVE (dilated) kernel size -- see the 3D branch above
+      // for rationale; keeps this admission check consistent with the real primitive build.
+      const sd::LongType eKH = (kH - 1) * dH + 1;
+      const sd::LongType eKW = (kW - 1) * dW + 1;
       reqs.expectGreaterEq(makeInfoVariable(pH, "padding_l#Height"), 0) &&
           reqs.expectGreaterEq(makeInfoVariable(pW, "padding_l#Width"), 0) &&
           // pad_r+ stride
           reqs.expectGreaterEq(
-              makeInfoVariable(((oH - 1) * sH - iH + kH - pH) + sH, "padding_r#Height + stride#Height"), 0) &&
-          reqs.expectGreaterEq(makeInfoVariable(((oW - 1) * sW - iW + kW - pW) + sW, "padding_r#Width + stride#Width"),
+              makeInfoVariable(((oH - 1) * sH - iH + eKH - pH) + sH, "padding_r#Height + stride#Height"), 0) &&
+          reqs.expectGreaterEq(makeInfoVariable(((oW - 1) * sW - iW + eKW - pW) + sW, "padding_r#Width + stride#Width"),
                                0);
     }
   }

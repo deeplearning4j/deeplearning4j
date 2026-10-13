@@ -19,11 +19,13 @@
 package org.eclipse.deeplearning4j.nd4j.autodiff.samediff;
 
 import lombok.extern.slf4j.Slf4j;
+import org.bytedeco.javacpp.Pointer;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.diagnostics.DspDiagnostics;
 import org.nd4j.autodiff.samediff.execution.DspPlanAssertions;
 import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
 import org.nd4j.common.tests.tags.TagNames;
@@ -31,6 +33,9 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.ops.transforms.Transforms;
+import org.nd4j.nativeblas.NativeOps;
+import org.nd4j.nativeblas.NativeOpsHolder;
+import org.nd4j.nativeblas.OpaqueNDArray;
 
 import java.io.*;
 import java.nio.file.Files;
@@ -422,6 +427,56 @@ public class DspNativeOnlyCaptureTest {
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
+    @Test
+    @Order(5)
+    void test5c_MergedHandleCoverageUsesCurrentGapValues() {
+        Assumptions.assumeTrue(Nd4j.backends().isCudaAvailable() && Nd4j.getNativeOps().isTritonAvailable(),
+                "requires real Triton islands and CUDA handles");
+        int width = 128;
+        sd = buildPureTritonGraph(width);
+        configureMode(sd, GraphExecutionMode.TRITON);
+        double[] w1;
+        double[] w2;
+        try (INDArray first = sd.getVariable("w1").getArr().dup('c');
+             INDArray second = sd.getVariable("w2").getArr().dup('c')) {
+            w1 = first.data().asDouble();
+            w2 = second.data().asDouble();
+        }
+        try (INDArray input = Nd4j.create(DataType.FLOAT, 1, width)) {
+            for (int step = 0; step < 12; ++step) {
+                double[] expected = new double[width];
+                double squareSum = 0.0;
+                for (int i = 0; i < width; ++i) {
+                    float x = (float) ((i % 13 - 6) * 0.025 + step * 0.05);
+                    input.putScalar(i, x);
+                    expected[i] = x * w1[i];
+                    squareSum += expected[i] * expected[i];
+                }
+                double inverseRms = 1.0 / Math.sqrt(squareSum / width + 1e-5);
+                squareSum = 0.0;
+                for (int i = 0; i < width; ++i) {
+                    expected[i] = Math.tanh(expected[i] * inverseRms + w2[i]) * w1[i];
+                    squareSum += expected[i] * expected[i];
+                }
+                inverseRms = 1.0 / Math.sqrt(squareSum / width + 1e-5);
+                INDArray actual = sd.outputSingle(Map.of("input", input), "out");
+                try (INDArray readable = actual.dup('c')) {
+                    double[] result = readable.data().asDouble();
+                    for (int i = 0; i < width; ++i) {
+                        assertEquals(expected[i] * inverseRms, result[i], 1e-4,
+                                "ordered compiled/native/compiled values step=" + step + " index=" + i);
+                    }
+                }
+            }
+        }
+        DspPlanAssertions.assertCapturedGraphSegmentsAtLeast(sd, 1);
+        assertTrue(DspPlanAssertions.getTotalGraphReplays(sd) > 0, "must actually replay the ordered units");
+        DspPlanAssertions.assertNoCaptureFailures(sd);
+        DspPlanAssertions.assertNoHostOnlyOps(sd);
+        assertTrue(Nd4j.getNativeOps().validatePlanCapturedGraph(DspPlanAssertions.getPlanHandleForQuery(sd)),
+                "public validation must include the merged handle's own coverage, not stale plan-global audit");
+    }
+
     // TEST 6: Pure gap graph — all matmul, native-only capture
     //
     // A graph of only matmul ops has all gaps. Native-only capture should
@@ -5087,8 +5142,9 @@ public class DspNativeOnlyCaptureTest {
                 try {
                     result = g.outputSingle(ph, "result");
                 } catch (Exception e) {
+                    // Keep the cause: it names the native call that failed
                     fail("Step " + step + " (seqLen=" + seqLen + ") threw: " + e.getMessage() +
-                         "\nPlan: " + DspPlanAssertions.snapshotPlanState(g));
+                         "\nPlan: " + DspPlanAssertions.snapshotPlanState(g), e);
                     return;
                 }
 
@@ -6054,5 +6110,173 @@ public class DspNativeOnlyCaptureTest {
                  "replaysAfterReaching={}, opCount={}",
                  mode, totalSteps, replayingAtStep, totalReplays,
                  replaysAfterReaching, opCount);
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // TEST 81: Releasing a plan keeps the caller's placeholder
+    //
+    // The plan reshapes the placeholder through a view that borrows the caller's
+    // DataBuffer. Releasing the plan's GPU intermediates (resetSession here,
+    // capacity eviction in test70/72/74) must retire that view without freeing
+    // the caller's storage. When release freed it, the caller's next call failed
+    // with status 5 "stale buffer"; in test72 the freed DataBuffer address had
+    // been reused by the next step's live input.
+    // ═══════════════════════════════════════════════════════════════════════════
+
+    @ParameterizedTest(name = "81_releaseKeepsBorrowedPlaceholder mode={0}")
+    @EnumSource(value = GraphExecutionMode.class, names = {"AUTO", "TRITON"})
+    @Order(81)
+    void test81_ReleaseKeepsBorrowedPlaceholder(GraphExecutionMode mode) {
+        String prevExclude = Nd4j.getEnvironment().tritonExcludeOps();
+        Nd4j.getEnvironment().setTritonExcludeOps("mmul");
+
+        try {
+            int dim = 64;
+            SameDiff g = SameDiff.create();
+
+            SDVariable embed = g.placeHolder("inputs_embeds", DataType.FLOAT, 1, -1, dim);
+            SDVariable wq = g.var("wq", Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.01f));
+            SDVariable gamma = g.var("gamma", Nd4j.ones(DataType.FLOAT, dim));
+
+            // Same decoder as test72: the reshape is a view of the placeholder
+            SDVariable xFlat = g.reshape("xflat", embed, -1, dim);
+            SDVariable normed = g.nn().rmsNorm("norm", xFlat, gamma, 1e-5);
+            SDVariable out = g.mmul("out", normed, wq);
+            g.identity("result", out);
+
+            configureMode(g, mode);
+            sd = g;
+
+            INDArray embedIn = Nd4j.randn(DataType.FLOAT, 1, 4, dim).muli(0.1f);
+            INDArray expectedIn = embedIn.dup();
+            Map<String, INDArray> ph = new LinkedHashMap<>();
+            ph.put("inputs_embeds", embedIn);
+
+            INDArray first = g.outputSingle(ph, "result").dup();
+
+            // Releases the plan's GPU intermediates while the caller still owns embedIn
+            g.resetSession();
+
+            INDArray again;
+            try {
+                again = g.outputSingle(ph, "result");
+            } catch (Exception e) {
+                fail(mode + ": the call after resetSession() with the same input threw: " +
+                     e.getMessage() + "\nPlan: " + DspPlanAssertions.snapshotPlanState(g), e);
+                return;
+            }
+
+            // Read embedIn only after that call succeeded; freed storage is unsafe to read
+            assertEquals(expectedIn, embedIn,
+                         mode + ": resetSession() changed the caller's placeholder");
+            assertEquals(first, again, mode + ": output changed after resetSession()");
+            log.info("test81 mode={}: placeholder intact across resetSession()", mode);
+            DspPlanAssertions.assertNoPhaseContractViolations(g);
+        } finally {
+            Nd4j.getEnvironment().setTritonExcludeOps(prevExclude != null ? prevExclude : "");
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // TEST 82: Measuring a plan between calls never reads the caller's input
+    //
+    // Between calls a slot may still reference the caller's placeholder, or a view
+    // that borrows its DataBuffer, after the caller has freed it. Lease accounting
+    // used to measure a plan by walking its slots; in test72 that read a freed
+    // DataBuffer, threw "Unknown data type requested", and left the native error
+    // set, so the next step failed on a stale message. getPlanOwnedArrayBytes
+    // counts only arrays the plan allocated: freeing the input must not change
+    // it, throw or set an error, and the plan must keep serving new inputs.
+    // Reading a slot under MEMORY diagnostics must skip the freed storage the
+    // same way. Workspaces are not counted, so this small plan must report a few
+    // kilobytes, not the cuBLAS and capture workspaces it holds.
+    // ═══════════════════════════════════════════════════════════════════════════
+
+    @ParameterizedTest(name = "82_ownedBytesIgnoreFreedInput mode={0}")
+    @EnumSource(value = GraphExecutionMode.class, names = {"AUTO", "TRITON"})
+    @Order(82)
+    void test82_OwnedBytesIgnoreFreedInput(GraphExecutionMode mode) {
+        String prevExclude = Nd4j.getEnvironment().tritonExcludeOps();
+        Nd4j.getEnvironment().setTritonExcludeOps("mmul");
+
+        try {
+            int dim = 64;
+            SameDiff g = SameDiff.create();
+
+            SDVariable embed = g.placeHolder("inputs_embeds", DataType.FLOAT, 1, -1, dim);
+            SDVariable wq = g.var("wq", Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.01f));
+            SDVariable gamma = g.var("gamma", Nd4j.ones(DataType.FLOAT, dim));
+
+            // Same decoder as test72: the reshape is a view of the placeholder
+            SDVariable xFlat = g.reshape("xflat", embed, -1, dim);
+            SDVariable normed = g.nn().rmsNorm("norm", xFlat, gamma, 1e-5);
+            SDVariable out = g.mmul("out", normed, wq);
+            g.identity("result", out);
+
+            configureMode(g, mode);
+            sd = g;
+
+            INDArray embedIn = Nd4j.randn(DataType.FLOAT, 1, 4, dim).muli(0.1f);
+            INDArray sameValues = embedIn.dup();
+            Map<String, INDArray> ph = new LinkedHashMap<>();
+            ph.put("inputs_embeds", embedIn);
+            INDArray first = g.outputSingle(ph, "result").dup();
+
+            NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
+            Pointer plan = DspPlanAssertions.getPlanHandleForQuery(g);
+            long ownedWithInput = nativeOps.getPlanOwnedArrayBytes(plan);
+            assertTrue(ownedWithInput > 0, mode + ": the plan reports no owned bytes after a call. " +
+                       DspPlanAssertions.snapshotPlanState(g));
+            assertTrue(ownedWithInput < 16L * 1024 * 1024, mode + ": the plan reports " + ownedWithInput +
+                       " owned array bytes for a 4x64 decoder; workspaces must not be counted. " +
+                       DspPlanAssertions.snapshotPlanState(g));
+
+            // As in test72, the caller frees its input between calls
+            embedIn.close();
+
+            long ownedAfterFree = nativeOps.getPlanOwnedArrayBytes(plan);
+            int errorCode = nativeOps.lastErrorCode();
+            String errorMessage = errorCode == 0 ? "" : nativeOps.lastErrorMessage();
+            assertEquals(0, errorCode, mode + ": measuring the plan after the caller freed its " +
+                         "input set a native error: " + errorMessage);
+            assertEquals(ownedWithInput, ownedAfterFree,
+                         mode + ": the plan's owned bytes changed when the caller freed its input");
+
+            // Reading a slot under MEMORY diagnostics fingerprints its buffer. That
+            // read must skip a slot that holds the freed input or a view of it.
+            boolean memoryDiagWasOn = DspDiagnostics.isEnabled(DspDiagnostics.MEMORY);
+            DspDiagnostics.enableCategories(DspDiagnostics.MEMORY);
+            try {
+                int slots = nativeOps.getTotalPlanOutputSlots(plan);
+                for (int slot = 0; slot < slots; slot++) {
+                    OpaqueNDArray slotArray = nativeOps.getPlanSlotOutputArray(plan, slot);
+                    // Borrowed from the plan: closing it would delete the plan's array
+                    if (slotArray != null) slotArray.setNull();
+                }
+            } finally {
+                if (!memoryDiagWasOn) DspDiagnostics.disableCategories(DspDiagnostics.MEMORY);
+            }
+            int readErrorCode = nativeOps.lastErrorCode();
+            String readErrorMessage = readErrorCode == 0 ? "" : nativeOps.lastErrorMessage();
+            assertEquals(0, readErrorCode, mode + ": reading the plan's slots under MEMORY " +
+                         "diagnostics after the caller freed its input set a native error: " +
+                         readErrorMessage);
+
+            ph.put("inputs_embeds", sameValues);
+            INDArray again;
+            try {
+                again = g.outputSingle(ph, "result");
+            } catch (Exception e) {
+                fail(mode + ": the call after the caller freed the previous input threw: " +
+                     e.getMessage() + "\nPlan: " + DspPlanAssertions.snapshotPlanState(g), e);
+                return;
+            }
+            assertEquals(first, again, mode + ": output changed after the caller freed the previous input");
+            log.info("test82 mode={}: owned bytes {} unchanged after the input was freed",
+                     mode, ownedWithInput);
+            DspPlanAssertions.assertNoPhaseContractViolations(g);
+        } finally {
+            Nd4j.getEnvironment().setTritonExcludeOps(prevExclude != null ? prevExclude : "");
+        }
     }
 }

@@ -20,8 +20,10 @@ package org.eclipse.deeplearning4j.tests.extensions;
 
 import org.junit.jupiter.api.extension.*;
 import org.nd4j.common.tests.results.TestResultStore;
+import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.linalg.factory.Nd4jInitialization;
+import org.nd4j.nativeblas.NativeOps;
 
-import java.lang.reflect.Method;
 import java.util.*;
 
 /**
@@ -78,7 +80,7 @@ public class TestResultRecorderExtension implements
     public void testDisabled(ExtensionContext context, Optional<String> reason) {
         // For disabled tests, beforeTestExecution never fires — duration is 0
         String testClass = context.getTestClass().map(Class::getName).orElse("unknown");
-        String testMethod = context.getTestMethod().map(Method::getName).orElse(null);
+        String testMethod = context.getTestMethod().map(m -> m.getName()).orElse(null);
         String displayName = context.getDisplayName();
         Set<String> tags = context.getTags();
         String errorMsg = reason.orElse(null);
@@ -112,46 +114,38 @@ public class TestResultRecorderExtension implements
     }
 
     /**
-     * Attempts to capture DSP diagnostic metrics via reflection.
-     * Returns null if DSP is not active or not available.
+     * Captures DSP diagnostic metrics from the native diagnostics singleton through the
+     * public {@link NativeOps} diagnostics API. Returns null if DSP was not active.
+     * Only reads when the test already bootstrapped ND4J: this extension runs after every
+     * test, so it must never be the first ND4J touch in a fork (that would initialise the
+     * backend ahead of tests that configure it before first use).
      */
     private Map<String, Object> captureDspMetrics() {
+        if (!Nd4jInitialization.isReady()) {
+            return null;
+        }
         try {
-            // Check if DSP diagnostics class is available and has data
-            Class<?> diagClass = Class.forName(
-                    "org.nd4j.autodiff.samediff.diagnostics.DspDiagnostics");
+            NativeOps nativeOps = Nd4j.getNativeOps();
 
             // Get step count — if 0, DSP wasn't active for this test
-            Object stepCount = diagClass.getMethod("dspDiagGetStepCount").invoke(null);
-            if (stepCount == null || ((Number) stepCount).intValue() == 0) {
+            int stepCount = nativeOps.dspDiagGetStepCount();
+            if (stepCount == 0) {
                 return null;
             }
 
             Map<String, Object> metrics = new LinkedHashMap<>();
-            metrics.put("steps", ((Number) stepCount).intValue());
+            metrics.put("steps", stepCount);
+            metrics.put("events", nativeOps.dspDiagGetTotalEventCount());
 
-            // Get total event count
-            Object eventCount = diagClass.getMethod("dspDiagGetTotalEventCount").invoke(null);
-            if (eventCount != null) {
-                metrics.put("events", ((Number) eventCount).longValue());
+            String planReport = nativeOps.dspDiagGetPlanReport();
+            if (planReport != null && !planReport.trim().isEmpty()) {
+                // Record presence rather than storing the whole report
+                metrics.put("hasReport", true);
             }
 
-            // Get the plan report text (compact — first 200 chars)
-            Object planReport = diagClass.getMethod("dspDiagGetPlanReport").invoke(null);
-            if (planReport != null) {
-                String report = planReport.toString().trim();
-                if (!report.isEmpty()) {
-                    // Extract key numbers from the report rather than storing the whole thing
-                    metrics.put("hasReport", true);
-                }
-            }
-
-            return metrics.isEmpty() ? null : metrics;
-        } catch (ClassNotFoundException e) {
-            // DSP diagnostics not on classpath — normal for some configurations
-            return null;
-        } catch (Exception e) {
-            // Any other reflection error — don't break the test
+            return metrics;
+        } catch (RuntimeException | LinkageError e) {
+            // Backend/native diagnostics unavailable in this JVM — never break the test
             return null;
         }
     }

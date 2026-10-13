@@ -29,7 +29,7 @@ namespace ops {
 namespace platforms {
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_IMPL(reduce_mean, ENGINE_CPU) {
+PLATFORM_IMPL(reduce_mean, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 
@@ -46,19 +46,30 @@ PLATFORM_IMPL(reduce_mean, ENGINE_CPU) {
     }
   }
 
-  bool keepDims = block.getBArguments()->size() > 0 ? B_ARG(0) : false;
+  // Native reduce_mean: keepDims from B_ARG(0), else T_ARG(0).
+  bool keepDims = false;
+  if (block.getBArguments()->size() > 0)
+    keepDims = B_ARG(0);
+  else if (block.getTArguments()->size() > 0)
+    keepDims = static_cast<bool>(T_ARG(0));
 
   const int rank = input->rankOf();
 
-  // Handle negative dimensions
+  // Handle negative dimensions; no axis at all means a full reduction (native reduce_mean). An
+  // empty axes INPUT means "no reduction" natively and is rejected by the CHECK below.
   for (auto& dim : dimensions) {
     if (dim < 0) dim += rank;
   }
+  if (dimensions.empty()) {
+    for (int dim = 0; dim < rank; dim++) dimensions.push_back(dim);
+  }
 
-  // ARM Compute reduction axis (in reverse order from the end)
+  // ARM Compute reduction axes: one entry per reduced axis, in ACL's reversed dimension order.
+  // Coordinates::set(index, value) writes `value` at `index`, so each axis is appended at
+  // num_dimensions() (setting index rank-1-dim to 1 would list axis 1 instead of the real axis).
   arm_compute::Coordinates reductionAxis;
   for (auto dim : dimensions) {
-    reductionAxis.set(rank - 1 - dim, 1);
+    reductionAxis.set(reductionAxis.num_dimensions(), rank - 1 - dim);
   }
 
   // Create ARM Compute tensor info
@@ -102,12 +113,16 @@ PLATFORM_IMPL(reduce_mean, ENGINE_CPU) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(reduce_mean, ENGINE_CPU) {
+PLATFORM_CHECK(reduce_mean, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 
+  // Native reduce_mean returns the input unchanged for an EMPTY axes input (TF semantics).
+  const bool emptyAxesInput = block.width() > 1 && INPUT_VARIABLE(1)->lengthOf() == 0;
+
   Requirements req("ARMCOMPUTE REDUCE_MEAN OP");
-  req.expectEq(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT), DataType::FLOAT32) &&
+  req.expectFalse(makeInfoVariable(emptyAxesInput, "axes#emptyInput"), EXPECTED_FALSE) &&
+      req.expectEq(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT), DataType::FLOAT32) &&
       req.expectEq(makeInfoVariable(output->dataType(), TYPE_MSG_OUTPUT), DataType::FLOAT32) &&
       req.expectLessEq(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT), arm_compute::MAX_DIMS) &&
       req.expectGreater(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT), 0) &&

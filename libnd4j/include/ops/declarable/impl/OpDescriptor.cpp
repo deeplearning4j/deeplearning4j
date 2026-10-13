@@ -328,6 +328,51 @@ bool OpDescriptor::usesInputValuesForShape(int index) const {
   return false;
 }
 
+OpDescriptor* OpDescriptor::setInPlaceWrittenInputs(const std::initializer_list<int>& indices, int minWiredInputs,
+                                                    int groupStride) {
+  _inPlaceWrittenInputs.assign(indices.begin(), indices.end());
+  _inPlaceWrittenMinInputs = minWiredInputs < 0 ? 0 : minWiredInputs;
+  _inPlaceWrittenGroupStride = groupStride < 0 ? 0 : groupStride;
+  return this;
+}
+
+bool OpDescriptor::writesInputInPlace(int index, int wiredInputs) const {
+  if (_inPlaceWrittenInputs.empty() || index < 0 || wiredInputs < _inPlaceWrittenMinInputs || index >= wiredInputs)
+    return false;
+  const int position = _inPlaceWrittenGroupStride > 0 ? index % _inPlaceWrittenGroupStride : index;
+  for (int written : _inPlaceWrittenInputs) {
+    if (written == position) return true;
+  }
+  return false;
+}
+
+bool OpDescriptor::hasInPlaceWrittenInputs() const {
+  return !_inPlaceWrittenInputs.empty();
+}
+
+OpDescriptor* OpDescriptor::setRandomStateArgumentGate(int probabilityTArg, int enableBArg) {
+  _randomStateProbabilityTArg = probabilityTArg < 0 ? -1 : probabilityTArg;
+  _randomStateEnableBArg = enableBArg < 0 ? -1 : enableBArg;
+  return this;
+}
+
+bool OpDescriptor::consumesRandomState(const double* tArgs, int numTArgs, const bool* bArgs,
+                                       int numBArgs) const {
+  if ((_traits & OP_TRAIT_STATEFUL) == 0) return false;
+  if (_randomStateProbabilityTArg >= 0) {
+    const double probability = tArgs != nullptr && _randomStateProbabilityTArg < numTArgs
+                                   ? tArgs[_randomStateProbabilityTArg]
+                                   : 0.0;
+    // NaN compares false: no draw (the op itself rejects a NaN probability).
+    if (!(probability > 0.0)) return false;
+  }
+  if (_randomStateEnableBArg >= 0) {
+    const bool enabled = bArgs != nullptr && _randomStateEnableBArg < numBArgs && bArgs[_randomStateEnableBArg];
+    if (!enabled) return false;
+  }
+  return true;
+}
+
 OpDescriptor* OpDescriptor::setNumberOfStructuralIArgs(int count) {
   _numStructuralIArgs = count;
   return this;

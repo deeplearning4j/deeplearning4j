@@ -104,13 +104,16 @@ void lstmCell(sd::LaunchContext* context, NDArray* xt, NDArray* ht_1, NDArray* c
 
  // current sell state = ft*ct_1 + it*tanh(mmul(Wxc,xt) + mmul(Whc,ht_1) + bc
  NDArray *zftPlusBias = (*zft) + forgetBias;
- NDArray sigmoidZft = sigmoid(*zftPlusBias);
- NDArray sigmoidZit = sigmoid(*zit);
- NDArray tanhZct = tanh(*zct);
- NDArray *sigmoidZftMulCt1 = sigmoidZft * (*ct_1);
- NDArray *sigmoidZitMulTanhZct = sigmoidZit * tanhZct;
+ NDArray *sigmoidZft = sigmoid(*zftPlusBias);
+ NDArray *sigmoidZit = sigmoid(*zit);
+ NDArray *tanhZct = tanh(*zct);
+ NDArray *sigmoidZftMulCt1 = (*sigmoidZft) * (*ct_1);
+ NDArray *sigmoidZitMulTanhZct = (*sigmoidZit) * (*tanhZct);
  NDArray *sigmoidOut = (*sigmoidZftMulCt1) + (*sigmoidZitMulTanhZct);
  ct->assign(sigmoidOut);
+ delete sigmoidZft;
+ delete sigmoidZit;
+ delete tanhZct;
  delete zftPlusBias;
  delete sigmoidZftMulCt1;
  delete sigmoidZitMulTanhZct;
@@ -128,9 +131,11 @@ void lstmCell(sd::LaunchContext* context, NDArray* xt, NDArray* ht_1, NDArray* c
  }
 
  // current cell output = ot*tanh(ct)
- NDArray sigmoidZot = sigmoid(*zot);
- NDArray tanhCt = tanh(*ct);
- NDArray *htNoPeepHole = sigmoidZot * tanhCt;  // = [bS x nOut]
+ NDArray *sigmoidZot = sigmoid(*zot);
+ NDArray *tanhCt = tanh(*ct);
+ NDArray *htNoPeepHole = (*sigmoidZot) * (*tanhCt);  // = [bS x nOut]
+ delete sigmoidZot;
+ delete tanhCt;
 
  // apply projection
  if (projection) {

@@ -18,6 +18,7 @@
 #include <ops/declarable/KernelManager.h>
 #include <ops/declarable/OpRegistrator.h>
 #include <helpers/KernelPerformanceRegistry.h>
+#include <helpers/KernelSelectionEnvironment.h>
 
 #include <algorithm>
 #include <mutex>
@@ -25,18 +26,11 @@
 #include <sstream>
 
 namespace {
-// Helper function for engine names (internal linkage)
+// Helper function for engine names (internal linkage). The one engine-name
+// table lives in execution/Engine.h; importConfiguration parses it back with
+// KernelSelectionEnvironment::engineFromString.
 const char* getEngineNameInternal(samediff::Engine engine) {
-  switch (engine) {
-    case samediff::ENGINE_CPU:
-      return "CPU";
-    case samediff::ENGINE_CUDA:
-      return "CUDA";
-    case samediff::ENGINE_ONEDNN:
-      return "oneDNN";
-    default:
-      return "Unknown";
-  }
+  return samediff::getEngineName(engine);
 }
 }  // anonymous namespace
 
@@ -411,11 +405,10 @@ bool KernelManager::importConfiguration(const std::string& json) {
   // Supported keys: "globalPreferredEngine", "globallyDisabledEngines", "preferredEngines".
   // Returns false if any required key is missing or unparseable.
 
+  // Every name exportConfiguration writes (samediff::getEngineName) round-trips;
+  // an unknown engine name throws instead of silently becoming CPU.
   auto parseEngine = [](const std::string& name) -> samediff::Engine {
-    if (name == "CPU")    return samediff::ENGINE_CPU;
-    if (name == "CUDA")   return samediff::ENGINE_CUDA;
-    if (name == "oneDNN") return samediff::ENGINE_ONEDNN;
-    return samediff::ENGINE_CPU;
+    return platforms::KernelSelectionEnvironment::engineFromString(name);
   };
 
   // Extract a quoted string value following a key, e.g. "key": "value"

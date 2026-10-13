@@ -195,6 +195,8 @@ void turboQuantAttentionForward(
     const TurboQuantAttentionConfig& config,
     LaunchContext* context) {
 
+  // The header defaults the context to nullptr: resolve it, never dereference a null stream.
+  if (context == nullptr) context = LaunchContext::defaultContext();
   auto stream = context->getCudaStream();
 
   int batch = static_cast<int>(query->sizeAt(0));

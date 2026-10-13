@@ -37,6 +37,7 @@ import org.tensorflow.framework.NodeDef;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.common.base.Preconditions;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
@@ -58,7 +59,14 @@ public class SRU extends DynamicCustomOp {
 
     public SRU(INDArray x, INDArray initialC, INDArray mask, SRUWeights sruWeights) {
         super(wrapFilterNull(x, sruWeights.getIWeights(), sruWeights.getIBias(), initialC, mask), null);
-        this.mask = (SDVariable) mask;
+        // this.mask is an SDVariable: it only has meaning on the symbolic SameDiff construction
+        // path (the SDVariable-based constructor above), where it is also the SDVariable actually
+        // wired into this op's inputs. On this eager/INDArray path the mask (if any) is already
+        // passed straight into the op's INDArray inputs via wrapFilterNull above, so there is no
+        // SDVariable to store here. The previous `(SDVariable) mask` cast threw
+        // ClassCastException on every non-null (INDArray) mask, making this constructor unusable
+        // with a mask at all -- e.g. from the generated NDRNN#sru(INDArray, INDArray, INDArray,
+        // SRUWeights) facade.
         this.weights = sruWeights;
     }
 
@@ -81,6 +89,29 @@ public class SRU extends DynamicCustomOp {
     @Override
     public String opName() {
         return "sru";
+    }
+
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> grads) {
+        SDVariable gradH = grads.get(0);
+        // sru_bp's inGradCt input accepts the full per-timestep cotangent of this op's second
+        // output c [bS, inSize, time] (rank 3), not just the cotangent of the last time step.
+        // Passing the whole, un-sliced grads.get(1) through lets sru_bp fold each time step's
+        // own external contribution into its backward cell-state accumulator -- a graph that
+        // consumes c at an interior time step (e.g. c.get(all(), all(), point(k)).sum()) gets
+        // a correct dL/dx, dL/dw, dL/db and dL/dc0 instead of having that cotangent silently
+        // dropped. If c is not consumed downstream at all, SameDiff supplies an all-zero
+        // cotangent for it here, so this is naturally a no-op in that case.
+        SDVariable gradC = grads.get(1);
+        List<SDVariable> result = new ArrayList<>(Arrays.asList(
+                new SRUBp(sameDiff, this, gradH, gradC).outputVariables()));
+        // The optional mask has no gradient -- it's a fixed dropout pattern, not a learnable
+        // input. Match GRU.doDiff's convention of returning an explicit zero rather than no
+        // entry at all for a trailing non-differentiable input.
+        if (args().length > 4) {
+            result.add(sameDiff.zerosLike(arg(4)));
+        }
+        return result;
     }
 
 

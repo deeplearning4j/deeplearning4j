@@ -37,6 +37,9 @@
 #include <types/uint8.h>
 #include <execution/Threads.h>
 
+#include <cstring>
+#include <type_traits>
+
 #define LOG_NUM_BANKS 4
 #define NUM_BANKS 256
 namespace sd {
@@ -50,15 +53,25 @@ class SD_LIB_HIDDEN TypeCast {
  public:
   template <typename S, typename T>
   static SD_INLINE SD_HOST void convertGeneric(Pointer *extras, void *dx, LongType N, void *dz) {
+    if (N <= 0) return;
     auto x = reinterpret_cast<S *>(dx);
     auto z = reinterpret_cast<T *>(dz);
 
-    auto func = PRAGMA_THREADS_FOR {
-      for (auto i = start; i < stop; i++) {
-        z[i] = static_cast<T>(static_cast<float>(x[i]));
-      }
-    };
-    samediff::Threads::parallel_for(func, 0, N);
+    if constexpr (std::is_same<S, T>::value) {
+      // Same-type conversion is a copy: never round-trip through float (double/int precision).
+      if (dx != dz) std::memcpy(dz, dx, static_cast<size_t>(N) * sizeof(T));
+    } else {
+      // Widen through double whenever either side is double so FLOAT<->DOUBLE stays exact;
+      // every other DataTypeEx pair is exactly representable in float.
+      using Mid = typename std::conditional<std::is_same<S, double>::value || std::is_same<T, double>::value,
+                                            double, float>::type;
+      auto func = PRAGMA_THREADS_FOR {
+        for (auto i = start; i < stop; i++) {
+          z[i] = static_cast<T>(static_cast<Mid>(x[i]));
+        }
+      };
+      samediff::Threads::parallel_for(func, 0, N);
+    }
   }
 
   template <typename T>
@@ -80,9 +93,32 @@ class SD_LIB_HIDDEN TypeCast {
   template <typename T>
   static SD_HOST void convertFromQuantized(Pointer *extras, void *dx, LongType N, void *dz);
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(SD_CUDA)
+  // Declaration must stay visible to plain host TUs built as part of the CUDA backend (e.g.
+  // legacy/impl/NativeOpsHelpers_TypeConversions.cpp, compiled by the host compiler, not nvcc) so
+  // they can dispatch device-side type conversions without duplicating the dispatcher into a .cu
+  // file. The template is explicitly instantiated in loops/cuda/type_conversions.cu; this is just
+  // the prototype the linker resolves against.
+  // Device-side element conversion on the caller's stream (extras[1], or the default LaunchContext
+  // stream when extras is null). Asynchronous: no host synchronization outside of error checks.
   template <typename S, typename T>
   static SD_HOST void convertGenericCuda(Pointer *extras, void *dx, LongType N, void *dz);
+
+  // Device-side THRESHOLD decode (int32 wire format, see convertToThreshold) accumulating into the
+  // device buffer dz of N elements, on the caller's stream. Instantiated for SD_FLOAT_TYPES.
+  template <typename T>
+  static SD_HOST void convertFromThresholdCuda(Pointer *extras, const void *dx, LongType N, void *dz);
+
+  // Device-side THRESHOLD (flexible=false) / FTHRESHOLD (flexible=true: dz[2] holds a ratio, the
+  // effective threshold becomes max|x| - max|x| * ratio) encode into the device int32 buffer dz,
+  // updating the residual in dx. Same wire format as convertToThreshold. Stream-ordered, no sync.
+  template <typename T>
+  static SD_HOST void convertToThresholdCuda(Pointer *extras, void *dx, LongType N, void *dz, bool flexible);
+
+  // Residency classification for convertTypes: returns true for device or managed memory
+  // dereferenceable by kernels on the current device, false for pageable/pinned host memory.
+  // Throws when ptr is device memory owned by a device other than the current one.
+  static SD_HOST bool isDeviceResident(const void *ptr, const char *operandName);
 #endif
 };
 

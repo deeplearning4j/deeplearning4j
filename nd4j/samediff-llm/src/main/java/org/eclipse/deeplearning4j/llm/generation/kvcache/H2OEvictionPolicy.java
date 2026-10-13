@@ -22,10 +22,13 @@ package org.eclipse.deeplearning4j.llm.generation.kvcache;
 
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
+import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.TopK;
+import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.linalg.indexing.NDArrayIndex;
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 
 /**
@@ -56,8 +59,12 @@ public class H2OEvictionPolicy implements TokenEvictionPolicy {
     @Getter private final int topK;
     @Getter private final int recentWindow;
 
-    /** Cumulative attention scores per layer: [numLayers][maxSeqLen]. */
-    private final float[][] cumulativeScores;
+    /**
+     * Cumulative attention scores per layer, DEVICE-resident {@code [numLayers, maxSeqLen]}
+     * FLOAT. Accumulation runs on the device every step; only an eviction event reads back,
+     * and then only the ids of the kept heavy hitters (a device {@code top_k}).
+     */
+    private final INDArray cumulativeScores;
 
     /**
      * Optional per-layer budget overrides. When set, {@code perLayerBudgets[layerIdx]}
@@ -84,7 +91,7 @@ public class H2OEvictionPolicy implements TokenEvictionPolicy {
         this.numLayers = numLayers;
         this.topK = topK;
         this.recentWindow = recentWindow;
-        this.cumulativeScores = new float[numLayers][maxSeqLen];
+        this.cumulativeScores = Nd4j.zeros(DataType.FLOAT, numLayers, maxSeqLen);
         this.perLayerBudgets = null;
     }
 
@@ -115,14 +122,20 @@ public class H2OEvictionPolicy implements TokenEvictionPolicy {
         // Flatten to [keyLen] by summing all leading dimensions
         INDArray summed = attentionWeights;
         while (summed.rank() > 1) {
-            summed = summed.sum(0);
+            INDArray next = summed.sum(0);
+            if (summed != attentionWeights) summed.close();
+            summed = next;
         }
 
-        // Accumulate into per-position scores — bulk D2H transfer avoids O(seqLen) JNI calls
-        float[] summedValues = summed.toFloatVector();
-        for (int k = 0; k < len; k++) {
-            cumulativeScores[layerIdx][k] += summedValues[k];
+        // Accumulate into the per-position scores on the device - nothing is read back.
+        if (len > 0) {
+            INDArray contribution = summed.get(NDArrayIndex.interval(0, len));
+            INDArray contributionF = contribution.castTo(DataType.FLOAT);
+            cumulativeScores.get(NDArrayIndex.point(layerIdx), NDArrayIndex.interval(0, len))
+                    .addi(contributionF);
+            if (contributionF != contribution) contributionF.close();
         }
+        if (summed != attentionWeights) summed.close();
 
         log.trace("H2O updateScores layer={}, keyLen={}", layerIdx, keyLen);
     }
@@ -145,18 +158,12 @@ public class H2OEvictionPolicy implements TokenEvictionPolicy {
         // Determine which positions are protected by recency
         int recentStart = Math.max(0, currentLen - recentWindow);
 
-        // Build list of candidate positions (not in recent window)
-        // and find top-K among them by cumulative score
-        List<Integer> candidates = new ArrayList<>();
-        for (int i = 0; i < recentStart; i++) {
-            candidates.add(i);
-        }
-
-        // Sort candidates by cumulative score descending
-        candidates.sort((a, b) -> Float.compare(cumulativeScores[layerIdx][b], cumulativeScores[layerIdx][a]));
+        // Candidate positions are [0, recentStart) (not in the recent window); only positions
+        // with a tracked score (< maxSeqLen) can be heavy hitters.
+        int numCandidates = Math.min(recentStart, maxSeqLen);
 
         // Keep top-K candidates (heavy hitters) + all recent positions
-        int numToKeepFromCandidates = Math.min(topK, candidates.size());
+        int numToKeepFromCandidates = Math.min(topK, numCandidates);
         int totalKept = numToKeepFromCandidates + Math.min(recentWindow, currentLen);
 
         // If we are still over budget, reduce candidates kept
@@ -167,9 +174,21 @@ public class H2OEvictionPolicy implements TokenEvictionPolicy {
         // Positions to keep: top-K candidates + recent window
         boolean[] keep = new boolean[currentLen];
 
-        // Mark top-K candidates as kept
-        for (int i = 0; i < numToKeepFromCandidates; i++) {
-            keep[candidates.get(i)] = true;
+        // Mark top-K candidates as kept: the ranking runs on the device (top_k over the
+        // candidate scores); only the K kept ids are read back.
+        if (numToKeepFromCandidates > 0) {
+            INDArray candidateScores = cumulativeScores.get(
+                    NDArrayIndex.point(layerIdx), NDArrayIndex.interval(0, numCandidates));
+            INDArray[] top = Nd4j.exec(new TopK(candidateScores, numToKeepFromCandidates, true));
+            try {
+                for (long id : top[1].toLongVector()) {
+                    keep[(int) id] = true;
+                }
+            } finally {
+                for (INDArray out : top) {
+                    out.close();
+                }
+            }
         }
 
         // Mark recent window as kept
@@ -199,9 +218,7 @@ public class H2OEvictionPolicy implements TokenEvictionPolicy {
 
     @Override
     public void reset() {
-        for (int l = 0; l < numLayers; l++) {
-            Arrays.fill(cumulativeScores[l], 0.0f);
-        }
+        cumulativeScores.assign(0.0f);
         log.debug("H2O eviction policy reset");
     }
 

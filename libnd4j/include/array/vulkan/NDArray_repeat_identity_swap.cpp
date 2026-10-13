@@ -18,6 +18,7 @@
 #include <array/NDArray.h>
 #include <execution/AffinityManager.h>
 #include <execution/LaunchContext.h>
+#include <execution/vulkan/VulkanDeviceScope.h>
 #include <execution/vulkan/VulkanExecutionStream.h>
 #include <execution/vulkan/VulkanLaunchContext.h>
 #include <graph/Context.h>
@@ -26,6 +27,7 @@
 #include <legacy/NativeOpExecutioner.h>
 #include <ops/declarable/headers/transforms.h>
 #include <ops/ops.h>
+#include <system/common.h>
 #include <system/op_boilerplate.h>
 
 #include <string>
@@ -33,34 +35,6 @@
 
 namespace sd {
 namespace {
-
-class ScopedVulkanDevice {
- public:
-  explicit ScopedVulkanDevice(int deviceId)
-      : previousDeviceId_(AffinityManager::currentDeviceId()),
-        changed_(previousDeviceId_ != deviceId) {
-    if (deviceId < 0) {
-      THROW_EXCEPTION("NDArray Vulkan operation requires a physical device");
-    }
-    if (changed_) AffinityManager::setCurrentDevice(deviceId);
-  }
-
-  ~ScopedVulkanDevice() noexcept {
-    if (!changed_) return;
-    try {
-      AffinityManager::setCurrentDevice(previousDeviceId_);
-    } catch (...) {
-      // Device restoration must not throw while another exception is active.
-    }
-  }
-
-  ScopedVulkanDevice(const ScopedVulkanDevice&) = delete;
-  ScopedVulkanDevice& operator=(const ScopedVulkanDevice&) = delete;
-
- private:
-  int previousDeviceId_;
-  bool changed_;
-};
 
 int validateSameDevice(NDArray& input, NDArray& output,
                        const char* operation) {
@@ -103,7 +77,7 @@ void executeRepeat(NDArray& input, NDArray& target, int axis,
 #if NOT_EXCLUDED(OP_repeat)
   const int deviceId =
       validateSameDevice(input, target, "NDArray::repeat");
-  ScopedVulkanDevice deviceScope(deviceId);
+  VulkanDeviceScope deviceScope(deviceId, "NDArray::repeat");
 
   std::vector<LongType> iArguments(repeats);
   iArguments.push_back(axis);
@@ -121,7 +95,8 @@ void executeRepeat(NDArray& input, NDArray& target, int axis,
   std::string error;
   const Status status = graph::VulkanEagerExecutor::execute(
       descriptor.getOpHash(), opContext,
-      *resolveStream(input.getContext(), deviceId, "NDArray::repeat"), &error);
+      *resolveStream(input.getContext(), deviceId, "NDArray::repeat"),
+      graph::GraphCompilationPolicy::standaloneEagerOp(), &error);
   if (status != Status::OK) {
     if (error.empty()) error = "NDArray::repeat Vulkan execution failed";
     THROW_EXCEPTION(error.c_str());
@@ -196,7 +171,7 @@ void NDArray::setIdentity() {
     THROW_EXCEPTION(
         "NDArray::setIdentity requires the launch context's physical device");
   }
-  ScopedVulkanDevice deviceScope(deviceId);
+  VulkanDeviceScope deviceScope(deviceId, "NDArray::setIdentity");
 
   int zero = 0;
   assign(zero);
@@ -221,7 +196,7 @@ void NDArray::swapUnsafe(NDArray& other) {
 
   const int deviceId =
       validateSameDevice(*this, other, "NDArray::swapUnsafe");
-  ScopedVulkanDevice deviceScope(deviceId);
+  VulkanDeviceScope deviceScope(deviceId, "NDArray::swapUnsafe");
 
   std::vector<LongType> temporaryShape(shapeOf(), shapeOf() + rankOf());
   NDArray temporary(ordering(), temporaryShape, dataType(), getContext());

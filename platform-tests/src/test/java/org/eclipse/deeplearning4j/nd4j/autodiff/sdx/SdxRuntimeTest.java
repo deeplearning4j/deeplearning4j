@@ -39,7 +39,6 @@ import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.nativeblas.NativeOps;
 
 import java.io.File;
-import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -424,15 +423,11 @@ public class SdxRuntimeTest extends BaseND4JTest {
         Pointer modelHandle = nativeOps.loadModelFromFile(sdzFile.getAbsolutePath());
         assertNotNull(modelHandle, "loadModelFromFile should preserve placeholder metadata");
         try {
-            Method shapeMethod = nativeOps.getClass().getMethod(
-                    "getLoadedModelVariableShape",
-                    Pointer.class, String.class, long[].class, int.class);
-            int rank = (Integer) shapeMethod.invoke(
-                    nativeOps, modelHandle, kvName, null, 0);
+            int rank = nativeOps.getLoadedModelVariableShape(modelHandle, kvName, null, 0);
             assertEquals(4, rank, "FlatVariable must retain the placeholder rank");
             long[] shape = new long[rank];
-            int copiedRank = (Integer) shapeMethod.invoke(
-                    nativeOps, modelHandle, kvName, shape, shape.length);
+            int copiedRank = nativeOps.getLoadedModelVariableShape(
+                    modelHandle, kvName, shape, shape.length);
             assertEquals(rank, copiedRank);
             assertArrayEquals(new long[]{1, -1, 2, 4}, shape,
                     "Fixed-plan KV geometry must come from FlatVariable.shape");

@@ -55,7 +55,6 @@ import org.nd4j.linalg.lossfunctions.LossFunctions;
 import org.nd4j.linalg.ops.transforms.Transforms;
 import org.deeplearning4j.nn.workspace.LayerWorkspaceMgr;
 
-import java.lang.reflect.Method;
 import java.util.*;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -1083,11 +1082,11 @@ public class TestUpdaters extends BaseDL4JTest {
         net.init();
 
 
-        BaseMultiLayerUpdater u = (BaseMultiLayerUpdater) net.getUpdater();
-
-        Method m = BaseMultiLayerUpdater.class.getDeclaredMethod("divideByMinibatch", boolean.class, Gradient.class, int.class);
-        m.setAccessible(true);
-        m.invoke(u, false, null, 32);
+        // No output layer, so fit() cannot drive the updater: install a MultiLayerUpdater that
+        // exposes the protected minibatch division step and run it on the network's own gradient view.
+        MinibatchDivisionUpdater u = new MinibatchDivisionUpdater(net);
+        net.setUpdater(u);
+        u.divideNonExternalGradientByMinibatch(32);
 
         List<INDArray> l = u.getGradientsForMinibatchDivision();
         assertNotNull(l);
@@ -1119,5 +1118,20 @@ public class TestUpdaters extends BaseDL4JTest {
         long length3 = 5 * 4 * 2 * 2 + 4 + 2 * 4;
         INDArray expView3 = viewReshape.get(interval(start3, start3 + length3));
         assertEquals(expView3.reshape(l.get(2).shape()), l.get(2));
+    }
+
+    /**
+     * A {@link MultiLayerUpdater} that exposes the protected minibatch-division step so a test can
+     * run it without a full {@code update(...)} (which needs a loss/output layer to produce gradients).
+     */
+    private static class MinibatchDivisionUpdater extends MultiLayerUpdater {
+        MinibatchDivisionUpdater(MultiLayerNetwork network) {
+            super(network);
+        }
+
+        /** Divide the network's own (non-external) flattened gradient view by {@code batchSize}. */
+        void divideNonExternalGradientByMinibatch(int batchSize) {
+            divideByMinibatch(false, null, batchSize);
+        }
     }
 }

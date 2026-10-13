@@ -35,7 +35,7 @@ namespace platforms {
 
 #ifdef HAVE_ACCELERATE
 
-PLATFORM_IMPL(batchnorm, ENGINE_CPU) {
+PLATFORM_IMPL(batchnorm, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);     // [bS, iH, iW, iC] or [bS, iC, iH, iW]
     auto mean = INPUT_VARIABLE(1);      // [iC]
     auto variance = INPUT_VARIABLE(2);  // [iC]
@@ -147,7 +147,7 @@ PLATFORM_IMPL(batchnorm, ENGINE_CPU) {
     return sd::Status::KERNEL_FAILURE;
 }
 
-PLATFORM_CHECK(batchnorm, ENGINE_CPU) {
+PLATFORM_CHECK(batchnorm, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
 
     int isNCHW = block.getIArguments()->size() > 0 ? INT_ARG(0) : 1;

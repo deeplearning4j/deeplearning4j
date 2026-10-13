@@ -30,7 +30,7 @@ namespace platforms {
 
 //////////////////////////////////////////////////////////////////////////
 // Reverse sequence - reverse elements along seq_dim up to seq_lengths
-PLATFORM_IMPL(reverse_sequence, ENGINE_CPU) {
+PLATFORM_IMPL(reverse_sequence, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto seqLengths = INPUT_VARIABLE(1);
   auto output = OUTPUT_VARIABLE(0);
@@ -103,7 +103,7 @@ PLATFORM_IMPL(reverse_sequence, ENGINE_CPU) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(reverse_sequence, ENGINE_CPU) {
+PLATFORM_CHECK(reverse_sequence, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 

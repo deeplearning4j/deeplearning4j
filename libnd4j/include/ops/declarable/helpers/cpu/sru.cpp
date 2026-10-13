@@ -123,7 +123,9 @@ void sruTimeLoop(sd::LaunchContext* context, NDArray* x, NDArray* c0, NDArray* w
 
   const int time = x->sizeAt(2);
 
-  NDArray ct_1(*c0);
+  // dup, not the copy constructor: that makes a view of c0, and the per-step assign below
+  // would overwrite the c0 input with the cell states.
+  NDArray *ct_1 = c0->dup();
 
   // loop through time steps
   for (int t = 0; t < time; ++t) {
@@ -131,14 +133,15 @@ void sruTimeLoop(sd::LaunchContext* context, NDArray* x, NDArray* c0, NDArray* w
     NDArray *ht = (*h)({0, 0, 0, 0, t, t + 1});
     NDArray *ct = (*c)({0, 0, 0, 0, t, t + 1});
 
-    helpers::sruCell(context, xt, &ct_1, wT, b, ht, ct);
-    ct_1.assign(ct);
+    helpers::sruCell(context, xt, ct_1, wT, b, ht, ct);
+    ct_1->assign(ct);
 
     delete xt;
     delete ht;
     delete ct;
   }
 
+  delete ct_1;
   delete wT;
 }
 

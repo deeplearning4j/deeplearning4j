@@ -37,7 +37,7 @@ namespace platforms {
 // WHERE (SELECT) - Conditional selection: output = cond ? x : y
 //==============================================================================
 
-PLATFORM_IMPL(where, ENGINE_CPU) {
+PLATFORM_IMPL(Where, ENGINE_ACCELERATE) {
     auto condition = INPUT_VARIABLE(0);
     auto x = INPUT_VARIABLE(1);
     auto y = INPUT_VARIABLE(2);
@@ -70,11 +70,18 @@ PLATFORM_IMPL(where, ENGINE_CPU) {
     return Status::OK;
 }
 
-PLATFORM_CHECK(where, ENGINE_CPU) {
+PLATFORM_CHECK(Where, ENGINE_ACCELERATE) {
+    // Native Where accepts one or three inputs; this helper implements the ternary form.
+    if (block.width() != 3) return false;
     auto condition = INPUT_VARIABLE(0);
     auto x = INPUT_VARIABLE(1);
     auto y = INPUT_VARIABLE(2);
     auto z = OUTPUT_VARIABLE(0);
+    // The existing loop reads condition in X's floating storage type, not as a bool buffer.
+    if (condition->dataType() != x->dataType() || x->dataType() != y->dataType() ||
+        x->dataType() != z->dataType() || !x->isSameShape(z) ||
+        condition->ordering() != x->ordering() || y->ordering() != x->ordering() ||
+        z->ordering() != x->ordering()) return false;
 
     Requirements reqs("WHERE ACCELERATE");
     accelerateUtils::checkAccelerateRequirements(reqs, block, x, z);
@@ -87,14 +94,15 @@ PLATFORM_CHECK(where, ENGINE_CPU) {
     reqs.expectTrue(condition->isSameShape(x), "Condition must match x shape");
     reqs.expectTrue(x->isSameShape(y), "x and y must have same shape");
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 //==============================================================================
 // GATHER - Gather elements by indices
 //==============================================================================
 
-PLATFORM_IMPL(gather, ENGINE_CPU) {
+PLATFORM_IMPL(gather, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto indices = INPUT_VARIABLE(1);
     auto output = OUTPUT_VARIABLE(0);
@@ -137,7 +145,7 @@ PLATFORM_IMPL(gather, ENGINE_CPU) {
     return Status::KERNEL_FAILURE;
 }
 
-PLATFORM_CHECK(gather, ENGINE_CPU) {
+PLATFORM_CHECK(gather, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto indices = INPUT_VARIABLE(1);
     auto output = OUTPUT_VARIABLE(0);
@@ -150,14 +158,16 @@ PLATFORM_CHECK(gather, ENGINE_CPU) {
     // Only support 1D case
     reqs.expectTrue(input->rankOf() == 1 && indices->rankOf() == 1, "Only 1D gather supported");
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 //==============================================================================
-// SCATTER_UPDATE - Scatter values into tensor at indices
+// SCATTER_UPD - Scatter values into tensor at indices
+// (the 3-input scatter_upd op; the 2-input scatter_update op has another contract)
 //==============================================================================
 
-PLATFORM_IMPL(scatter_update, ENGINE_CPU) {
+PLATFORM_IMPL(scatter_upd, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto indices = INPUT_VARIABLE(1);
     auto updates = INPUT_VARIABLE(2);
@@ -196,28 +206,39 @@ PLATFORM_IMPL(scatter_update, ENGINE_CPU) {
     return Status::KERNEL_FAILURE;
 }
 
-PLATFORM_CHECK(scatter_update, ENGINE_CPU) {
+PLATFORM_CHECK(scatter_upd, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto indices = INPUT_VARIABLE(1);
     auto updates = INPUT_VARIABLE(2);
     auto output = OUTPUT_VARIABLE(0);
 
-    Requirements reqs("SCATTER_UPDATE ACCELERATE");
+    Requirements reqs("SCATTER_UPD ACCELERATE");
+    // Empty operands belong to the generic op (EMPTY_EXECUTE seeds z / no-ops an empty z).
+    reqs.expectFalse(input->isEmpty(), IS_EMPTY_MSG_INPUT0);
+    reqs.expectFalse(indices->isEmpty(), IS_EMPTY_MSG_INPUT1);
+    reqs.expectFalse(updates->isEmpty(), IS_EMPTY_MSG_INPUT2);
     accelerateUtils::checkAccelerateRequirements(reqs, block, input, output);
     reqs.expectTrue(accelerateUtils::isContiguous(*input), EWS_MSG_INPUT0);
     reqs.expectTrue(accelerateUtils::isContiguous(*updates), EWS_MSG_INPUT2);
     reqs.expectTrue(accelerateUtils::isContiguous(*output), EWS_MSG_OUTPUT0);
     reqs.expectTrue(accelerateUtils::isAccelerateSupported(input->dataType()), TYPE_MSG_INPUT0);
+    // The kernel reads updates and writes z as the input's element type.
+    reqs.expectTrue(updates->dataType() == input->dataType() && output->dataType() == input->dataType(),
+                    "Updates and output must share the input dtype");
     reqs.expectTrue(input->rankOf() == 1 && indices->rankOf() == 1, "Only 1D scatter supported");
+    // Malformed shapes and requested index validation are reported by the generic op.
+    reqs.expectTrue(indices->isSameShape(updates), "Indices and updates must share a shape");
+    reqs.expectTrue(block.getBArguments()->size() <= 1 || !B_ARG(1), "checkIndices is validated by the generic op");
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 //==============================================================================
 // SCATTER_ADD - Scatter-add values into tensor at indices
 //==============================================================================
 
-PLATFORM_IMPL(scatter_add, ENGINE_CPU) {
+PLATFORM_IMPL(scatter_add, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto indices = INPUT_VARIABLE(1);
     auto updates = INPUT_VARIABLE(2);
@@ -256,28 +277,39 @@ PLATFORM_IMPL(scatter_add, ENGINE_CPU) {
     return Status::KERNEL_FAILURE;
 }
 
-PLATFORM_CHECK(scatter_add, ENGINE_CPU) {
+PLATFORM_CHECK(scatter_add, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto indices = INPUT_VARIABLE(1);
     auto updates = INPUT_VARIABLE(2);
     auto output = OUTPUT_VARIABLE(0);
 
     Requirements reqs("SCATTER_ADD ACCELERATE");
+    // Empty operands belong to the generic op (EMPTY_EXECUTE seeds z / no-ops an empty z).
+    reqs.expectFalse(input->isEmpty(), IS_EMPTY_MSG_INPUT0);
+    reqs.expectFalse(indices->isEmpty(), IS_EMPTY_MSG_INPUT1);
+    reqs.expectFalse(updates->isEmpty(), IS_EMPTY_MSG_INPUT2);
     accelerateUtils::checkAccelerateRequirements(reqs, block, input, output);
     reqs.expectTrue(accelerateUtils::isContiguous(*input), EWS_MSG_INPUT0);
     reqs.expectTrue(accelerateUtils::isContiguous(*updates), EWS_MSG_INPUT2);
     reqs.expectTrue(accelerateUtils::isContiguous(*output), EWS_MSG_OUTPUT0);
     reqs.expectTrue(accelerateUtils::isAccelerateSupported(input->dataType()), TYPE_MSG_INPUT0);
+    // The kernel reads updates and writes z as the input's element type.
+    reqs.expectTrue(updates->dataType() == input->dataType() && output->dataType() == input->dataType(),
+                    "Updates and output must share the input dtype");
     reqs.expectTrue(input->rankOf() == 1 && indices->rankOf() == 1, "Only 1D scatter supported");
+    // Malformed shapes and requested index validation are reported by the generic op.
+    reqs.expectTrue(indices->isSameShape(updates), "Indices and updates must share a shape");
+    reqs.expectTrue(block.getBArguments()->size() <= 1 || !B_ARG(1), "checkIndices is validated by the generic op");
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 //==============================================================================
 // PAD - Pad tensor with constant value
 //==============================================================================
 
-PLATFORM_IMPL(pad, ENGINE_CPU) {
+PLATFORM_IMPL(pad, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto paddings = INPUT_VARIABLE(1);
     auto output = OUTPUT_VARIABLE(0);
@@ -314,7 +346,7 @@ PLATFORM_IMPL(pad, ENGINE_CPU) {
     return Status::KERNEL_FAILURE;
 }
 
-PLATFORM_CHECK(pad, ENGINE_CPU) {
+PLATFORM_CHECK(pad, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto output = OUTPUT_VARIABLE(0);
 
@@ -325,14 +357,15 @@ PLATFORM_CHECK(pad, ENGINE_CPU) {
     reqs.expectTrue(accelerateUtils::isAccelerateSupported(input->dataType()), TYPE_MSG_INPUT0);
     reqs.expectTrue(input->rankOf() == 1, "Only 1D padding supported");
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 //==============================================================================
 // TILE - Tile/repeat tensor
 //==============================================================================
 
-PLATFORM_IMPL(tile, ENGINE_CPU) {
+PLATFORM_IMPL(tile, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto reps = INPUT_VARIABLE(1);
     auto output = OUTPUT_VARIABLE(0);
@@ -365,7 +398,7 @@ PLATFORM_IMPL(tile, ENGINE_CPU) {
     return Status::KERNEL_FAILURE;
 }
 
-PLATFORM_CHECK(tile, ENGINE_CPU) {
+PLATFORM_CHECK(tile, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto output = OUTPUT_VARIABLE(0);
 
@@ -376,14 +409,15 @@ PLATFORM_CHECK(tile, ENGINE_CPU) {
     reqs.expectTrue(accelerateUtils::isAccelerateSupported(input->dataType()), TYPE_MSG_INPUT0);
     reqs.expectTrue(input->rankOf() == 1, "Only 1D tiling supported");
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 //==============================================================================
 // CONCAT - Concatenate arrays along axis
 //==============================================================================
 
-PLATFORM_IMPL(concat, ENGINE_CPU) {
+PLATFORM_IMPL(concat, ENGINE_ACCELERATE) {
     auto output = OUTPUT_VARIABLE(0);
     int axis = INT_ARG(0);
 
@@ -427,7 +461,7 @@ PLATFORM_IMPL(concat, ENGINE_CPU) {
     return Status::KERNEL_FAILURE;
 }
 
-PLATFORM_CHECK(concat, ENGINE_CPU) {
+PLATFORM_CHECK(concat, ENGINE_ACCELERATE) {
     auto output = OUTPUT_VARIABLE(0);
     int axis = INT_ARG(0);
 
@@ -450,7 +484,8 @@ PLATFORM_CHECK(concat, ENGINE_CPU) {
     reqs.expectTrue(allContiguous, "All inputs must be contiguous");
     reqs.expectTrue(allSupported, "All inputs must have supported dtype");
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 }  // namespace platforms

@@ -166,6 +166,10 @@ class SD_LIB_EXPORT NDArray {
   SD_INLINE R templatedGet(void  *buffer, const LongType index);
 
  protected:
+#ifndef __JAVACPP_HACK__
+  // NDArrayFactory::wrapOwned hands the arrays it builds ownership of their freshly allocated buffer.
+  friend class NDArrayFactory;
+#endif
 
   /**
    *  NDArray's DataBuffer pointer - ownership tracked by _ownsBuffer flag
@@ -390,13 +394,6 @@ class SD_LIB_EXPORT NDArray {
    * This method blocks until asynchronous operation finishes
    */
   void synchronize(const char *msg);
-
-  /**
-   * Like synchronize() but skips only during CUDA graph CAPTURE, not during REPLAY.
-   * Use this when a gap op must flush the default context stream before its
-   * stack NDArrays are destroyed and freed via cudaFreeAsync on the DSP stream.
-   */
-  void synchronizeExecStream(const char *msg);
 
   /**
    * This method allows to set _isAttached flag

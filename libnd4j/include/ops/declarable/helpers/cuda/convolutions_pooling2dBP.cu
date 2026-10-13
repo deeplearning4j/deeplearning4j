@@ -190,8 +190,6 @@ void ConvolutionUtils::pooling2dBP(graph::Context& block, NDArray& input, NDArra
                                   NDArray& gradI, const LongType kH, const LongType kW, const LongType sH, const LongType sW, const LongType pH,
                                   const LongType pW, const LongType dH, const LongType dW, const int poolingMode,
                                   const int extraParam0) {
- PointersManager manager(block.launchContext(), "pooling2dBP");
-
  auto inputBuff = input.specialBuffer();
  dim3 poolingDims = getPoolingDims(gradO.lengthOf(),gradO.rankOf());
 
@@ -211,8 +209,6 @@ void ConvolutionUtils::pooling2dBP(graph::Context& block, NDArray& input, NDArra
       gradI.specialShapeInfo(), kH, kW, sH, sW, pH, pW, dH, dW, poolingMode, extraParam0),
      SD_NUMERIC_TYPES);
  NDArray::registerSpecialUse({&gradI}, {&input, &gradO});
-
- manager.synchronize();
 }
 
 }  // namespace ops

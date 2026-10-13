@@ -81,6 +81,19 @@ SD_LIB_EXPORT void setGraphContextCudaContext(OpaqueContext *ptr, void *stream, 
                                               void *allocationPointer);
 SD_LIB_EXPORT OpaqueRandomGenerator* getGraphContextRandomGenerator(OpaqueContext *ptr);
 
+/**
+ * Bind (or unbind) a framework random generator to an op context for one eager execution.
+ * Call after the context's T/B arguments are set. When the op registered under `opHash`
+ * consumes random state for these arguments (OP_TRAIT_STATEFUL honoring its argument gate,
+ * e.g. dot_product_attention_v2 dropout; LegacyRandomOp and every distribution op included),
+ * the context draws from and advances `rng` in place, so no state is copied in or out: on CUDA
+ * a generator with a device-resident copy is read and advanced on the device without a host
+ * round-trip. Otherwise the context is unbound and the op never touches `rng`.
+ * Returns 1 when bound, 0 when unbound (not a random op, gate closed, unknown op or null rng).
+ */
+SD_LIB_EXPORT int bindGraphContextRandomGenerator(OpaqueContext *ptr, sd::LongType opHash,
+                                                  OpaqueRandomGenerator *rng);
+
 SD_LIB_EXPORT void shuffle(sd::Pointer *extras,
                            OpaqueNDArrayArr x,
                            OpaqueNDArrayArr z,
@@ -127,6 +140,25 @@ SD_LIB_EXPORT OpaqueNDArray createOpaqueNDArray(OpaqueDataBuffer *shapeInfo,
                                                 OpaqueDataBuffer *buffer,
                                                 OpaqueDataBuffer *specialBuffer,
                                                 sd::LongType offset);
+
+/**
+ * sd::NDArray::dup(order, false) on every backend: a new array with its own storage holding `array`'s values in
+ * `order` ('c', 'f', or 'a' to keep `array`'s order). An empty `array` yields the canonical rank-0 empty array.
+ * The caller owns the result and frees it with deleteNDArray. On failure (a null array, a failed copy) returns
+ * null and sets the error context (lastErrorCode/lastErrorMessage).
+ */
+SD_LIB_EXPORT OpaqueNDArray dupNDArray(OpaqueNDArray array, char order);
+/**
+ * sd::NDArray::assign: copies `source`'s values into `target` through the backend's assign kernel. On failure
+ * (a null array, incompatible shapes or types) sets the error context.
+ */
+SD_LIB_EXPORT void assignNDArray(OpaqueNDArray target, OpaqueNDArray source);
+/**
+ * sd::NDArray::syncToHost: makes `array`'s primary (host) buffer current, copying from the device when only the
+ * device side holds the latest values (a no-op on CPU). getOpaqueNDArrayBuffer then reads current values. On
+ * failure (a null array, a failed copy) sets the error context.
+ */
+SD_LIB_EXPORT void syncNDArrayToHost(OpaqueNDArray array);
 
 
 SD_LIB_EXPORT  sd::Pointer loadNpyFromHeader(sd::Pointer data);
@@ -190,6 +222,17 @@ SD_LIB_EXPORT void toggleOpTrace(bool opTrace) ;
 SD_LIB_EXPORT void purgeOpTrace() ;
 SD_LIB_EXPORT void printOpTrace() ;
 SD_LIB_EXPORT void copyBuffer(OpaqueDataBuffer *target, long n,  OpaqueDataBuffer *from, long fromOffset, long targetOffset) ;
+// Layout-preserving storage copy from the ORIGINAL DataBuffer. Offsets/count are
+// elements; n==0 means the remaining view length. Dense views allow partial ranges.
+// Whole nonnegative-stride views copy their reachable storage span (including holes),
+// so the destination must use the SAME strides and hold that span. Partial strided
+// ranges and negative strides fail; no gather, sync or migration is performed. Returns 0 on
+// success, -1 with the native error context on invalid storage/range or CUDA failure.
+// Callers must retain the NDArray and its owner through enqueue, and every captured
+// allocation owner through graph lifetime. Eager owning-DataBuffer release is
+// copy-event ordered; borrowed workspace reuse is ordered by the workspace generation ledger.
+SD_LIB_EXPORT int copyBufferFromNDArray(OpaqueDataBuffer* target, sd::LongType n, OpaqueNDArray from,
+                                       sd::LongType fromOffset, sd::LongType targetOffset);
 SD_LIB_EXPORT int contextNumInputs(void *contextPointer) ;
 SD_LIB_EXPORT int contextNumOutputs(void *contextPointer) ;
 SD_LIB_EXPORT int numInputs(void *execTrace) ;
@@ -436,6 +479,17 @@ SD_LIB_EXPORT sd::Pointer getConstantShapeBufferPrimary(OpaqueConstantShapeBuffe
 SD_LIB_EXPORT sd::Pointer getConstantShapeBufferSpecial(OpaqueConstantShapeBuffer dbf) ;
 
 /**
+ * Get the current manual reference count of a ConstantShapeBuffer (test/debug hook).
+ * Exists so Java-side tests can prove that repeatedly resolving the same shape through
+ * ConstantShapeHelper (e.g. via createShapeInfo) does not grow this count without bound -
+ * see ConstantShapeHelper.cpp's pinAndExtractPrimary() for the corresponding native-side fix.
+ *
+ * @param dbf The ConstantShapeBuffer to query
+ * @return current reference count, or -1 if dbf is null or fails validity check
+ */
+SD_LIB_EXPORT int getConstantShapeBufferRefCount(OpaqueConstantShapeBuffer dbf);
+
+/**
  * Get the stack trace for a ConstantShapeBuffer as a string.
  * Returns the allocation stack trace if functrace is enabled, empty string otherwise.
  * This is useful for debugging shape buffer lifecycle issues.
@@ -544,6 +598,35 @@ SD_LIB_EXPORT void dbMigrate(OpaqueDataBuffer *dataBuffer) ;
  */
 SD_LIB_EXPORT void dbAsyncCrossDeviceCopy(OpaqueDataBuffer *dstBuffer, OpaqueDataBuffer *srcBuffer, void *dstStream) ;
 
+/**
+ * Test hook: records one DataBuffer transfer under CUDA stream capture, then replays it.
+ *
+ * Captures `operation` onto a new stream of `captureDevice` (for operation 7, that device's per-thread stream)
+ * with the calling thread's capture state set
+ * the way the DSP capture paths set it: a pinned capture host workspace and, for operations 4 and 5 only, a
+ * device workspace the hook owns, so every other special the operation writes must already be allocated.
+ * Instantiates the graph and launches it `launches` times. Before each launch after the first, `refillBuffer`
+ * (when non-null) is copied eagerly into the source for operations 0, 1, 6 and 7, otherwise into the destination.
+ * Before every launch both buffers' host copies are overwritten with 0x5A bytes, so a replay that re-reads
+ * host memory instead of its capture-time snapshot writes garbage. Replays re-read a device-actual source;
+ * host data is recorded as a snapshot taken at capture. Afterwards the destination's special holds the
+ * result, and the source's host copy holds the overwrite pattern.
+ *
+ * Operations: 0 = DataBuffer::memcpy(dst, src), 1 = dst.copyBufferFrom(src), 2 = dst.setToZeroBuffers(),
+ * 3 = dst.syncToSpecial(), 4 = a DataBuffer built from src.primary() by the host-data constructor (its special
+ * comes from the device workspace; copyBufferFromHost uploads src's length, which must not exceed dst's), then
+ * DataBuffer::memcpy(dst, it), 5 = dst.expand(src's length) into the device workspace; src only supplies that
+ * length, which must exceed dst's. After an expansion the hook moves dst out of the workspace with one more,
+ * eager, expansion, so dst ends one element longer. 6 = memcpyAsync(dst.special(), src.special()) of src's
+ * length, which must not exceed dst's, as a device-to-device copy onto the capture stream, 7 = operation 6
+ * captured on cudaStreamPerThread, so memcpyAsync receives the per-thread handle. src is unused for 2 and 3.
+ *
+ * Restores the calling thread's device. Throws, naming the failing step; a failure after an expansion was
+ * captured leaves dst pointing into the freed workspace, so it may only be released. CUDA only: other
+ * backends throw.
+ */
+SD_LIB_EXPORT void dbCaptureAndReplay(OpaqueDataBuffer *dstBuffer, OpaqueDataBuffer *srcBuffer, OpaqueDataBuffer *refillBuffer, int captureDevice, int operation, int launches) ;
+
 SD_LIB_EXPORT void dbTickHostRead(OpaqueDataBuffer *dataBuffer) ;
 SD_LIB_EXPORT void dbTickHostWrite(OpaqueDataBuffer *dataBuffer) ;
 SD_LIB_EXPORT void dbTickDeviceRead(OpaqueDataBuffer *dataBuffer) ;
@@ -555,12 +638,125 @@ SD_LIB_EXPORT void dbFreeBuffersOnStream(OpaqueDataBuffer *dataBuffer, void *str
 SD_LIB_EXPORT bool dbIsOwner(OpaqueDataBuffer *dataBuffer) ;
 SD_LIB_EXPORT void dbCloseGetDiagnostics(sd::LongType* outStats) ;
 SD_LIB_EXPORT void dbCloseResetDiagnostics() ;
+/**
+ * Backend-neutral host-read counter (sd::DataBuffer::recordHostRead): every device-to-host
+ * refresh of a DataBuffer's host copy, its byte total, and the reads of at least the
+ * configured element count ("wide" reads; <= 0 switches wide counting off). The CPU backend
+ * has no device copy and never records a read.
+ */
+SD_LIB_EXPORT sd::LongType dbHostReadCount() ;
+SD_LIB_EXPORT sd::LongType dbHostReadBytes() ;
+SD_LIB_EXPORT sd::LongType dbHostWideReadCount() ;
+SD_LIB_EXPORT void dbSetHostWideReadThreshold(sd::LongType elements) ;
+SD_LIB_EXPORT void dbResetHostReadStats() ;
 SD_LIB_EXPORT int dbDeviceId(OpaqueDataBuffer *dataBuffer) ;
 SD_LIB_EXPORT void dbSetDeviceId(OpaqueDataBuffer *dataBuffer, int deviceId) ;
 SD_LIB_EXPORT int dbLocality(OpaqueDataBuffer *dataBuffer) ;
 SD_LIB_EXPORT OpaqueDataBuffer* dbCreateView(OpaqueDataBuffer* dataBuffer, sd::LongType length) ;
 SD_LIB_EXPORT OpaqueDataBuffer* dbAllocateDataBuffer(sd::LongType elements, int dataType, bool allocateBoth) ;
 SD_LIB_EXPORT OpaqueDataBuffer* dbCreateExternalDataBuffer(sd::LongType elements, int dataType, sd::Pointer primary, sd::Pointer special) ;
+
+/**
+ * DataBuffer::copyBufferFrom: copies `bytes` (0 = as many as both buffers hold after their offsets) from the
+ * source, starting `sourceOffset` elements in, into the target, starting `targetOffset` elements in. A closed
+ * source copies nothing; a closed target throws.
+ */
+SD_LIB_EXPORT void dbCopyBufferFrom(OpaqueDataBuffer *target, OpaqueDataBuffer *source, sd::LongType bytes,
+                                    sd::LongType targetOffset, sd::LongType sourceOffset) ;
+
+/**
+ * Test hooks for the DataTransferManager, on every backend (CUDA, CPU, Vulkan); where the backends differ is
+ * noted below.
+ *
+ * Each hook runs one manager call on the calling thread inside `scope`: 0 = none, 1 = a thread-local CUDA
+ * stream capture on cudaStreamPerThread that is ended and discarded after the call (the hook throws if the
+ * capture cannot begin or end cleanly; CPU and Vulkan have no stream capture and throw), 2 = a DSP replay
+ * scope. dtmTransfer, dtmCopyArray and dtmControl return the call's error message ("" when it succeeded) and
+ * write their results into `result`, which must hold 16 doubles or be null. Exceptions the manager throws
+ * propagate.
+ *
+ * dtmTransfer operations: 0 = transfer, 1 = transfer with async=true, 2 = p2pTransfer, 3 = p2pTransfer with
+ * async=true, 4 = submitAsync with a callback that records its calls, 5 = an AsyncTransfer that is then waited
+ * on, 6 = a raw copy that bypasses the manager and throws on failure: CUDA runs cudaMemcpyAsync
+ * (cudaMemcpyDefault) on a new non-blocking stream of `srcDevice` (the current device when negative), Vulkan the
+ * memory pool's synchronous copy for whichever pointers are pool device memory, pinned host memory counting as
+ * host memory (`srcDevice` is not used), CPU memmove.
+ * result: [0] success, [1] transfer id, [2] durationMs, [3] bandwidthGBps, [4] callback calls, [5] the id the
+ * callback received, [6] the status the callback received, [7] isComplete (after submitAsync returns; before
+ * the AsyncTransfer is waited on).
+ */
+SD_LIB_EXPORT const char* dtmTransfer(sd::Pointer src, sd::Pointer dst, sd::LongType bytes, int srcDevice, int dstDevice,
+                                      int operation, int scope, double* result) ;
+/**
+ * dtmCopyArray operations: 0 = copyToDevice(src, dst, dstDevice), 1 = copyToHost(src, dst),
+ * 2 = copyFromHost(src, dst, dstDevice), 3 = p2pCopy(src, dst, srcDevice, dstDevice); all with `async`.
+ * result: [0] success, [1] transfer id, [2] durationMs, [3] bandwidthGBps.
+ */
+SD_LIB_EXPORT const char* dtmCopyArray(OpaqueNDArray src, OpaqueNDArray dst, int srcDevice, int dstDevice, int operation,
+                                       bool async, int scope, double* result) ;
+/**
+ * dtmControl operations (`id` is `idOrBytes`; [n] are result slots):
+ *   0 waitFor(id): [0] success, [1] transfer id, [2] durationMs, [3] bandwidthGBps, returns its error message
+ *   1 isComplete(id): [0]          2 cancel(id): [0]          3 getPendingCount(): [0]
+ *   4 waitAll()                    5 synchronizeDevice(device)                      6 synchronizeAll()
+ *   7 getStats(): [0] total, [1] successful, [2] failed transfers, [3] bytes, [4] totalTimeMs,
+ *     [5] average and [6] peak GB/s, [7..10] transfers and [11..14] bytes by direction
+ *     (host-to-device, device-to-host, device-to-device, host-to-host)
+ *   8 resetStats()                 9 setBandwidthTracking(idOrBytes != 0)
+ *  10 initialize with a default ModelParallelConfig: [0] result, [1] its enableP2P, [2] its asyncCommunication
+ *  11 isInitialized(): [0]         12 the manager's address: [0]
+ *  13 isP2PAvailable(device, otherDevice): [0]
+ *  14 enableP2P(device, otherDevice): [0], [1] the runtime error it left (CUDA: cudaGetLastError, cleared
+ *     before the call; CPU and Vulkan keep no sticky error and report 0)
+ *  15 estimateTransferTime(idOrBytes, device, otherDevice): [0]
+ *  16 benchmarkBandwidth(device, otherDevice, idOrBytes, 0 = its default size): [0]
+ *  17 the runtime's view of the address idOrBytes: [0] memory type as a cudaMemoryType value (0 = unknown to
+ *     the runtime, 1 = host, 2 = device, 3 = managed), [1] its device. CUDA: cudaPointerGetAttributes. Vulkan:
+ *     the memory pool's record (pinned host memory 1, every other pool allocation 2, unknown pointers 0 with
+ *     device -1). CPU: always 0 and -1.
+ *  18 wait for all work on `device` (the current device when negative): CUDA cudaDeviceSynchronize, Vulkan
+ *     VulkanExecutionStream::synchronizeDevice, CPU nothing to wait for
+ *  19 [0] the runtime's current device (CUDA cudaGetDevice, Vulkan VulkanDeviceManager::currentDeviceId, CPU
+ *     AffinityManager::currentDeviceId), [1] AffinityManager::currentDeviceId
+ *  20 DeviceManager::initialize(): [0]
+ *  21 disableP2P(device, otherDevice): [1] the runtime error it left, as for 14
+ *  22 getP2PBandwidth(device, otherDevice): [0], the GB/s the last benchmarkBandwidth of that pair recorded
+ */
+SD_LIB_EXPORT const char* dtmControl(int operation, sd::LongType idOrBytes, int device, int otherDevice, int scope,
+                                     double* result) ;
+/**
+ * Allocates through the DataTransferManager. Kinds: 0 = pinned host memory, 1 = device memory on `deviceId`,
+ * 2 = a staging buffer, 3 = a raw allocation on `deviceId` that bypasses the manager (CUDA cudaMalloc, Vulkan
+ * VulkanMemoryPool::allocate, CPU malloc; the current device when negative). Raw allocations throw on failure.
+ * dtmRelease frees a pointer of the same kind.
+ */
+SD_LIB_EXPORT sd::Pointer dtmAllocate(int kind, int deviceId, sd::LongType bytes) ;
+SD_LIB_EXPORT void dtmRelease(int kind, int deviceId, sd::Pointer pointer) ;
+
+/**
+ * Test hook for the PipelineScheduler's stage-to-stage hand-off, on every backend (CUDA, CPU, Vulkan). Builds a
+ * real two-stage PipelineScheduler and MicroBatch and hands `source` from the producing stage on `srcDevice` to
+ * the consuming stage on `dstDevice` on the calling thread: gradients == false runs sendActivations then
+ * receiveActivations from stage 0 to stage 1 (forward), gradients == true runs sendGradients then
+ * receiveGradients from stage 1 to stage 0 (backward). Returns what the consuming stage received: `source`
+ * itself when both stages are on the same device (the scheduler aliases it; do not delete it separately),
+ * otherwise a new array on `dstDevice` holding the source's values that the caller owns and frees with
+ * deleteNDArray. The calling thread's current device is unchanged on return. On failure (a null source, a
+ * device the backend does not have, a failed copy) returns null and sets the error context
+ * (lastErrorCode/lastErrorMessage).
+ */
+SD_LIB_EXPORT OpaqueNDArray pipelineSchedulerHandoff(OpaqueNDArray source, int srcDevice, int dstDevice,
+                                                     bool gradients) ;
+
+/**
+ * Test hook for PipelineScheduler schedule generation, on every backend; nothing executes and no device is touched.
+ * Builds a scheduler with `numStages` stages and `numMicroBatches` micro-batches, selects `schedule` (PipelineSchedule
+ * ordinal: 0 GPIPE, 1 ONE_F_ONE_B, 2 INTERLEAVED_1F1B, 3 ZERO_BUBBLE, 4 ASYNC) and writes the first
+ * min(count, capacity) entries in list order to `out`, four ints each: timeStep, stageId, microBatchId, isForward
+ * (1 forward, 0 backward). Returns the entry count. On failure (numStages or numMicroBatches below 1, an unknown
+ * schedule, a negative capacity, a null `out` with capacity > 0) returns -1 and sets the error context.
+ */
+SD_LIB_EXPORT int pipelineSchedulerSchedule(int numStages, int numMicroBatches, int schedule, int* out, int capacity) ;
 
 /**
  * Create an externalized data buffer that is ALREADY marked as constant.
@@ -1554,6 +1750,17 @@ SD_LIB_EXPORT OpaqueMultiBackendWorkspace createNativeMultiBackendWorkspace(
     sd::LongType initialSize, int primaryDeviceType, int primaryDeviceIndex);
 
 /**
+ * Create a multi-backend workspace with full configuration, including
+ * crossDeviceMirroring: when true, allocateBytes keeps every other device that already
+ * holds a valid copy SHARED instead of invalidating it; when false (the 3-arg
+ * createNativeMultiBackendWorkspace's behavior), a new allocation claims its device
+ * EXCLUSIVE and invalidates the rest.
+ */
+SD_LIB_EXPORT OpaqueMultiBackendWorkspace createNativeMultiBackendWorkspaceWithConfig(
+    sd::LongType initialSize, sd::LongType maxSize, bool crossDeviceMirroring,
+    bool asyncTransfers, int primaryDeviceType, int primaryDeviceIndex, const char* id);
+
+/**
  * Destroy a multi-backend workspace.
  */
 SD_LIB_EXPORT void destroyNativeMultiBackendWorkspace(OpaqueMultiBackendWorkspace handle);
@@ -1582,9 +1789,118 @@ SD_LIB_EXPORT int nativeMbwGetCoherenceState(OpaqueMultiBackendWorkspace handle,
     int deviceType, int deviceIndex);
 
 /**
+ * Set coherence state for a device directly. Callers are expected to only claim SHARED,
+ * EXCLUSIVE or MODIFIED for a device that actually holds an allocation (nativeMbwHasDeviceAllocation);
+ * marking a device INVALID is always safe, including for a device with no allocation (a no-op).
+ */
+SD_LIB_EXPORT void nativeMbwSetCoherenceState(OpaqueMultiBackendWorkspace handle,
+    int deviceType, int deviceIndex, int state);
+
+/**
+ * Enable or disable crossDeviceMirroring after construction. Takes effect on the next
+ * allocation; it does not retroactively change the coherence state of existing copies.
+ */
+SD_LIB_EXPORT void nativeMbwSetCrossDeviceMirroring(OpaqueMultiBackendWorkspace handle, bool enabled);
+
+/**
  * Get total allocated size across all devices.
  */
 SD_LIB_EXPORT sd::LongType nativeMbwGetTotalAllocatedSize(OpaqueMultiBackendWorkspace handle);
+
+/**
+ * Allocate bytes on a specific device of a multi-backend workspace.
+ */
+SD_LIB_EXPORT void* nativeMbwAllocateBytesOnDevice(OpaqueMultiBackendWorkspace handle,
+    sd::LongType numBytes, int deviceType, int deviceIndex);
+
+/**
+ * Wait for the work queued on one device of a multi-backend workspace.
+ */
+SD_LIB_EXPORT void nativeMbwSyncDevice(OpaqueMultiBackendWorkspace handle,
+    int deviceType, int deviceIndex);
+
+/**
+ * Wait for the work queued on every device of a multi-backend workspace.
+ */
+SD_LIB_EXPORT void nativeMbwSyncAllDevices(OpaqueMultiBackendWorkspace handle);
+
+/**
+ * Get the allocated size on one device.
+ */
+SD_LIB_EXPORT sd::LongType nativeMbwGetAllocatedSizeOnDevice(OpaqueMultiBackendWorkspace handle,
+    int deviceType, int deviceIndex);
+
+/**
+ * Get the current offset on the primary device.
+ */
+SD_LIB_EXPORT sd::LongType nativeMbwGetCurrentOffset(OpaqueMultiBackendWorkspace handle);
+
+/**
+ * Get the current offset on a specific device.
+ */
+SD_LIB_EXPORT sd::LongType nativeMbwGetCurrentOffsetOnDevice(OpaqueMultiBackendWorkspace handle,
+    int deviceType, int deviceIndex);
+
+/**
+ * Release the allocation on a specific device (freeing its region entirely, not merely
+ * invalidating it). The primary device's allocation must not be released this way; destroy the
+ * whole workspace instead.
+ */
+SD_LIB_EXPORT void nativeMbwReleaseOnDevice(OpaqueMultiBackendWorkspace handle,
+    int deviceType, int deviceIndex);
+
+/**
+ * Get the number of devices that currently hold an allocation.
+ */
+SD_LIB_EXPORT int nativeMbwGetActiveDeviceCount(OpaqueMultiBackendWorkspace handle);
+
+/**
+ * Check whether a specific device currently holds an allocation.
+ */
+SD_LIB_EXPORT bool nativeMbwHasDeviceAllocation(OpaqueMultiBackendWorkspace handle,
+    int deviceType, int deviceIndex);
+
+/**
+ * Make one device's copy valid, transferring from the newest valid device
+ * when needed.
+ */
+SD_LIB_EXPORT void nativeMbwEnsureValidOn(OpaqueMultiBackendWorkspace handle,
+    int deviceType, int deviceIndex);
+
+/**
+ * Ensure one device has a workspace of at least minSize bytes. A region that
+ * holds allocations is not reallocated; a new workspace is INVALID while
+ * another device holds a valid copy.
+ */
+SD_LIB_EXPORT void nativeMbwEnsureWorkspaceOnDevice(OpaqueMultiBackendWorkspace handle,
+    int deviceType, int deviceIndex, sd::LongType minSize);
+
+/**
+ * Record a write to one device's copy: it becomes the newest copy and every
+ * other device's copy becomes stale. A device with no allocations is left alone.
+ */
+SD_LIB_EXPORT void nativeMbwMarkModified(OpaqueMultiBackendWorkspace handle,
+    int deviceType, int deviceIndex);
+
+/**
+ * Mark one device's copy stale.
+ */
+SD_LIB_EXPORT void nativeMbwInvalidateDevice(OpaqueMultiBackendWorkspace handle,
+    int deviceType, int deviceIndex);
+
+/**
+ * Invalidate every device's copy except the one given.
+ */
+SD_LIB_EXPORT void nativeMbwInvalidateAllExcept(OpaqueMultiBackendWorkspace handle,
+    int deviceType, int deviceIndex);
+
+/**
+ * Test-only fault injection: make the next cross-device transfer on this workspace fail
+ * after the target is marked INVALID and before any byte moves, leaving the target INVALID
+ * and the source untouched. Consumed by the first transfer attempt that follows. CPU is
+ * single-device and never reaches the check, so this is a documented no-op there.
+ */
+SD_LIB_EXPORT void nativeMbwSetFailNextTransfer(OpaqueMultiBackendWorkspace handle, bool fail);
 
 // DSP subsystem declarations are in dsp/NativeOpsDsp.h — parsed separately by JavaCPP
 // to avoid recompilation blast radius. ALL new DSP/plan/graph/triton/NCCL functions

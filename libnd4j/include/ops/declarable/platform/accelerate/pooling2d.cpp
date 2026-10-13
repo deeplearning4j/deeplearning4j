@@ -129,7 +129,7 @@ static sd::Status poolingBNNS(const NDArray* input, NDArray* output,
 // Max Pooling 2D
 //////////////////////////////////////////////////////////////////////////
 
-PLATFORM_IMPL(maxpool2d, ENGINE_CPU) {
+PLATFORM_IMPL(maxpool2d, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto output = OUTPUT_VARIABLE(0);
 
@@ -147,7 +147,7 @@ PLATFORM_IMPL(maxpool2d, ENGINE_CPU) {
     return poolingBNNS(input, output, kH, kW, sH, sW, pH, pW, isNCHW != 0, BNNSPoolingFunctionMax);
 }
 
-PLATFORM_CHECK(maxpool2d, ENGINE_CPU) {
+PLATFORM_CHECK(maxpool2d, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
 
     int isNCHW = block.getIArguments()->size() > 10 ? INT_ARG(10) : 1;
@@ -172,7 +172,7 @@ PLATFORM_CHECK(maxpool2d, ENGINE_CPU) {
 // Average Pooling 2D
 //////////////////////////////////////////////////////////////////////////
 
-PLATFORM_IMPL(avgpool2d, ENGINE_CPU) {
+PLATFORM_IMPL(avgpool2d, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto output = OUTPUT_VARIABLE(0);
 
@@ -188,7 +188,7 @@ PLATFORM_IMPL(avgpool2d, ENGINE_CPU) {
     return poolingBNNS(input, output, kH, kW, sH, sW, pH, pW, isNCHW != 0, BNNSPoolingFunctionAverage);
 }
 
-PLATFORM_CHECK(avgpool2d, ENGINE_CPU) {
+PLATFORM_CHECK(avgpool2d, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
 
     int isNCHW = block.getIArguments()->size() > 10 ? INT_ARG(10) : 1;

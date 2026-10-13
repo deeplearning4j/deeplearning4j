@@ -24,16 +24,11 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.nd4j.common.tests.tags.TagNames;
+import org.nd4j.linalg.factory.Nd4jBackend;
 
-import java.io.BufferedReader;
-import java.io.InputStreamReader;
-import java.lang.reflect.Method;
-import java.net.URL;
-import java.nio.charset.StandardCharsets;
-import java.util.Enumeration;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
-import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * Smoke tests for the Apple Metal / MLX backend wiring.
@@ -54,6 +49,10 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * {@code ND4J_METAL_LIBRARY_PATH} to the libnd4j_metal.dylib path once the native
  * build produces it. Until then all tests that require the dylib skip gracefully.</p>
  *
+ * <p>The backend is reached through ServiceLoader discovery and the abstract
+ * {@link Nd4jBackend} API ({@code canRun()}, {@code getCapabilities()}), so this class
+ * compiles without nd4j-metal on the classpath.</p>
+ *
  * <p><b>Hardware note:</b> These tests MUST run on {@code macos-14} (Apple Silicon)
  * runners — they will be skipped on linux-x86_64 hosted runners. See the companion
  * CI workflow {@code run-mlx-smoke-tests.yml}.</p>
@@ -65,44 +64,27 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 public class MetalBackendSmokeTest {
 
     private static final String METAL_BACKEND_CLASS = "org.nd4j.linalg.metal.JMetalBackend";
-    private static final String METAL_HELPER_CLASS  = "org.nd4j.presets.metal.Nd4jMetalHelper";
-    private static final String BACKEND_SERVICE     = "META-INF/services/org.nd4j.linalg.factory.Nd4jBackend";
+    private static final String MISSING_HINT = "run from platform-tests with -Ptest-metal "
+            + "(and install it first: mvn install -DskipTests -Pmetal -pl :nd4j-metal,:nd4j-metal-preset)";
+
+    // JMetalBackend.CAPABILITY_* keys (string literals: this class must not import nd4j-metal)
+    private static final String CAP_MACOS_ARM64    = "metal.macOSArm64";
+    private static final String CAP_MLX_AVAILABLE  = "metal.mlxAvailable";
+    private static final String CAP_METAL_AVAILABLE = "metal.available";
+    private static final String CAP_DEVICE_COUNT   = "metal.deviceCount";
 
     @Test
     @DisplayName("nd4j-metal is on the classpath and SPI-registered")
-    public void metalBackendOnClasspathAndRegistered() throws Exception {
-        Class<?> backendClass = assertDoesNotThrow(() -> Class.forName(METAL_BACKEND_CLASS),
-                "nd4j-metal is not on the classpath — run from platform-tests with -Ptest-metal "
-                        + "(and install it first: mvn install -DskipTests -Pmetal -pl :nd4j-metal,:nd4j-metal-preset)");
+    public void metalBackendOnClasspathAndRegistered() {
+        // ServiceLoader discovery proves both classpath presence and SPI registration
+        Nd4jBackend backend = RegisteredBackends.require(METAL_BACKEND_CLASS, MISSING_HINT);
 
-        boolean registered = false;
-        Enumeration<URL> serviceFiles =
-                Thread.currentThread().getContextClassLoader().getResources(BACKEND_SERVICE);
-        while (serviceFiles.hasMoreElements() && !registered) {
-            URL url = serviceFiles.nextElement();
-            try (BufferedReader reader = new BufferedReader(
-                    new InputStreamReader(url.openStream(), StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    if (line.trim().equals(METAL_BACKEND_CLASS)) {
-                        registered = true;
-                        log.info("JMetalBackend SPI registration found in {}", url);
-                        break;
-                    }
-                }
-            }
-        }
-        assertTrue(registered,
-                "JMetalBackend is on the classpath but not registered in " + BACKEND_SERVICE
-                        + " — Nd4jBackend discovery can never select it");
-
-        // Constructing and probing the backend must not throw even without Metal hardware
-        Object backend  = backendClass.getDeclaredConstructor().newInstance();
-        Object canRun   = backendClass.getMethod("canRun").invoke(backend);
-        Object priority = backendClass.getMethod("getPriority").invoke(backend);
+        // Probing the backend must not throw even without Metal hardware
+        boolean canRun = assertDoesNotThrow(backend::canRun, "JMetalBackend.canRun() must not throw");
+        int priority = backend.getPriority();
         log.info("JMetalBackend.canRun() = {} (stub returns false until MLX/MPS bindings land), priority = {}",
                 canRun, priority);
-        assertEquals(Boolean.FALSE, canRun,
+        assertFalse(canRun,
                 "JMetalBackend.canRun() no longer returns the stub value — MLX/MPS native bindings appear "
                         + "to have landed. Extend this smoke test with real Metal device enumeration and "
                         + "mx::core::eval() execution checks.");
@@ -110,12 +92,12 @@ public class MetalBackendSmokeTest {
 
     @Test
     @DisplayName("MetalEnvironment.isMacOSArm64() matches actual platform")
-    public void metalEnvironmentPlatformCheck() throws Exception {
-        Class<?> envClass = assertDoesNotThrow(
-                () -> Class.forName("org.nd4j.linalg.metal.MetalEnvironment"),
-                "MetalEnvironment not on classpath — ensure nd4j-metal is installed");
+    public void metalEnvironmentPlatformCheck() {
+        Map<String, Object> capabilities =
+                RegisteredBackends.require(METAL_BACKEND_CLASS, MISSING_HINT).getCapabilities();
 
-        boolean isMacArm = (Boolean) envClass.getMethod("isMacOSArm64").invoke(null);
+        boolean isMacArm = assertInstanceOf(Boolean.class, capabilities.get(CAP_MACOS_ARM64),
+                CAP_MACOS_ARM64 + " capability (MetalEnvironment.isMacOSArm64()) missing");
         String  os       = System.getProperty("os.name", "");
         String  arch     = System.getProperty("os.arch", "");
 
@@ -133,16 +115,13 @@ public class MetalBackendSmokeTest {
 
     @Test
     @DisplayName("Nd4jMetalHelper availability contract matches ND4J_METAL_LIBRARY_PATH env")
-    public void metalHelperAvailabilityContractMatchesEnv() throws Exception {
-        Class<?> helper;
-        try {
-            helper = Class.forName(METAL_HELPER_CLASS);
-        } catch (ClassNotFoundException e) {
-            assumeTrue(false, "nd4j-metal-preset not on the classpath — skipping helper contract check");
-            return;
-        }
+    public void metalHelperAvailabilityContractMatchesEnv() {
+        // nd4j-metal depends on nd4j-metal-preset, so the helper facts are always reported
+        Map<String, Object> capabilities =
+                RegisteredBackends.require(METAL_BACKEND_CLASS, MISSING_HINT).getCapabilities();
 
-        boolean available = (Boolean) helper.getMethod("isMetalAvailable").invoke(null);
+        boolean available = assertInstanceOf(Boolean.class, capabilities.get(CAP_METAL_AVAILABLE),
+                CAP_METAL_AVAILABLE + " capability (Nd4jMetalHelper.isMetalAvailable()) missing");
         String  metalEnv  = System.getenv("ND4J_METAL_LIBRARY_PATH");
         if (metalEnv != null && metalEnv.contains("${")) {
             log.warn("ND4J_METAL_LIBRARY_PATH contains an unresolved Maven placeholder ({}) — treated as unset.",
@@ -153,7 +132,11 @@ public class MetalBackendSmokeTest {
                 "Nd4jMetalHelper.isMetalAvailable() returned true before native bindings were generated. "
                         + "If bindings have landed, update this test to verify real device enumeration.");
 
-        Method deviceCount = helper.getMethod("getDeviceCount");
-        log.info("Nd4jMetalHelper: isMetalAvailable={}, deviceCount={}", available, deviceCount.invoke(null));
+        int deviceCount = assertInstanceOf(Integer.class, capabilities.get(CAP_DEVICE_COUNT),
+                CAP_DEVICE_COUNT + " capability (Nd4jMetalHelper.getDeviceCount()) missing");
+        boolean mlxAvailable = assertInstanceOf(Boolean.class, capabilities.get(CAP_MLX_AVAILABLE),
+                CAP_MLX_AVAILABLE + " capability (MetalEnvironment.isMlxAvailable()) missing");
+        log.info("Nd4jMetalHelper: isMetalAvailable={}, deviceCount={}, mlxAvailable={}",
+                available, deviceCount, mlxAvailable);
     }
 }

@@ -80,6 +80,15 @@ public class VulkanEnvironment implements Environment {
         }
     }
 
+    /**
+     * The Vulkan preset parses config.h, so the generated binding carries the
+     * library's HAVE_MLIR as a compile-time constant (Nd4jVulkan.HAVE_MLIR).
+     */
+    @Override
+    public boolean isMlirEnabled() {
+        return Nd4jVulkan.HAVE_MLIR == 1;
+    }
+
     @Override
     public boolean isEnableBlas() {
         return e.isEnableBlas();
@@ -328,6 +337,11 @@ public class VulkanEnvironment implements Environment {
     @Override
     public long getDeviceCounter(int deviceId) {
         return e.getDeviceCounter(deviceId);
+    }
+
+    @Override
+    public long getGroupCounter(int group) {
+        return e.getGroupCounter(group);
     }
 
     @Override
@@ -894,6 +908,8 @@ public class VulkanEnvironment implements Environment {
     @Override public void setTritonConsolidatedArgTable(boolean v) { e.setTritonConsolidatedArgTable(v); }
     @Override public boolean tritonArgDirtyTracking() { return e.tritonArgDirtyTracking(); }
     @Override public void setTritonArgDirtyTracking(boolean v) { e.setTritonArgDirtyTracking(v); }
+    @Override public boolean tritonInvalidateOnPlanFree() { return e.tritonInvalidateOnPlanFree(); }
+    @Override public void setTritonInvalidateOnPlanFree(boolean v) { e.setTritonInvalidateOnPlanFree(v); }
 
     // DSP settings
     @Override public boolean dspBatchZero() { return e.dspBatchZero(); }
@@ -916,8 +932,19 @@ public class VulkanEnvironment implements Environment {
     @Override public void setCublasTf32Enabled(boolean v) { throw cudaUnsupported(); }
     @Override public boolean tritonTf32Enabled() { return e.tritonTf32Enabled(); }
     @Override public void setTritonTf32Enabled(boolean v) { e.setTritonTf32Enabled(v); }
-    @Override public boolean cublasCaptureWorkspace() { return false; }
-    @Override public void setCublasCaptureWorkspace(boolean v) { throw cudaUnsupported(); }
+    // cublasCaptureWorkspace is a misnomer: the field itself is a shared
+    // sd::config::DspConfig/sd::Environment knob (Environment.h, no CUDA
+    // ifdef guard) compiled into every backend. Only its READS are
+    // CUDA-specific (NativeDynamicShapePlan_cublas.cu,
+    // NativeDynamicShapePlan_gpubackend.cu gate cuBLAS graph-capture
+    // workspace reuse on it) -- nothing on the Vulkan execution path reads
+    // it, so setting it is a harmless no-op here, exactly like on CPU
+    // (CpuEnvironment delegates to the same real native accessor, and CPU
+    // doesn't read this flag either). It must not throw: generic DSP test
+    // code (e.g. TestDspViewCaptureCorrectness) calls this unconditionally
+    // across all backends.
+    @Override public boolean cublasCaptureWorkspace() { return e.cublasCaptureWorkspace(); }
+    @Override public void setCublasCaptureWorkspace(boolean v) { e.setCublasCaptureWorkspace(v); }
     @Override public int dspCublasWorkspaceMb() { return 0; }
     @Override public void setDspCublasWorkspaceMb(int mb) { throw cudaUnsupported(); }
     @Override public boolean dspCastSinkMatmul() { return e.dspCastSinkMatmul(); }
@@ -926,6 +953,48 @@ public class VulkanEnvironment implements Environment {
     @Override public void setDspFreezeMergeSegments(boolean v) { e.setDspFreezeMergeSegments(v); }
     @Override public boolean dspFreezeRecompile() { return e.dspFreezeRecompile(); }
     @Override public void setDspFreezeRecompile(boolean v) { e.setDspFreezeRecompile(v); }
+    @Override public boolean mtpMultiRowCommit() { return e.dsp().mtpMultiRowCommit(); }
+    @Override public void setMtpMultiRowCommit(boolean v) { e.dsp().setMtpMultiRowCommit(v); }
+    // Shared sd::config::DspConfig knobs (no CUDA guard natively); delegate to the real
+    // native accessors so get/set stay coherent, as for cublasCaptureWorkspace above.
+    @Override public int dspGraphMetadataSafetyMb() { return e.dspGraphMetadataSafetyMb(); }
+    @Override public void setDspGraphMetadataSafetyMb(int mb) { e.setDspGraphMetadataSafetyMb(mb); }
+    @Override public boolean dspGapCaptureBlockExternalWorkspace() { return e.dspGapCaptureBlockExternalWorkspace(); }
+    @Override public void setDspGapCaptureBlockExternalWorkspace(boolean v) { e.setDspGapCaptureBlockExternalWorkspace(v); }
+    @Override public boolean dspSymbolicShapes() { return e.dspSymbolicShapes(); }
+    @Override public void setDspSymbolicShapes(boolean v) { e.setDspSymbolicShapes(v); }
+    @Override public boolean dspCapturePoolEnabled() { return e.dspCapturePoolEnabled(); }
+    @Override public void setDspCapturePoolEnabled(boolean v) { e.setDspCapturePoolEnabled(v); }
+    @Override public long dspCapturePoolMaxBytes() { return e.dspCapturePoolMaxBytes(); }
+    @Override public void setDspCapturePoolMaxBytes(long bytes) { e.setDspCapturePoolMaxBytes(bytes); }
+    @Override public int dspCaptureOomMaxRetries() { return e.dspCaptureOomMaxRetries(); }
+    @Override public void setDspCaptureOomMaxRetries(int retries) { e.setDspCaptureOomMaxRetries(retries); }
+    @Override public int dspCaptureOomRetryInterval() { return e.dspCaptureOomRetryInterval(); }
+    @Override public void setDspCaptureOomRetryInterval(int interval) { e.setDspCaptureOomRetryInterval(interval); }
+    @Override public boolean dspProactiveEvictBeforeCapture() { return e.dspProactiveEvictBeforeCapture(); }
+    @Override public void setDspProactiveEvictBeforeCapture(boolean v) { e.setDspProactiveEvictBeforeCapture(v); }
+    @Override public boolean dspLruEviction() { return e.dspLruEviction(); }
+    @Override public void setDspLruEviction(boolean v) { e.setDspLruEviction(v); }
+    @Override public int dspCaptureHostWorkspaceMb() { return e.dsp().captureHostWorkspaceMb(); }
+    @Override public void setDspCaptureHostWorkspaceMb(int mb) { e.dsp().setCaptureHostWorkspaceMb(mb); }
+    @Override public int dspCaptureWorkspaceMb() { return e.dsp().captureWorkspaceMb(); }
+    @Override public void setDspCaptureWorkspaceMb(int mb) { e.dsp().setCaptureWorkspaceMb(mb); }
+    @Override public String dspReplayCacheDir() { BytePointer p = e.dsp().replayCacheDir(); return p == null ? "" : p.getString(); }
+    @Override public void setDspReplayCacheDir(String dir) { e.dsp().setReplayCacheDir(dir == null ? "" : dir); }
+    @Override public boolean dspReplayCacheEnabled() { return e.dsp().replayCacheEnabled(); }
+    @Override public void setDspReplayCacheEnabled(boolean v) { e.dsp().setReplayCacheEnabled(v); }
+    @Override public int dspTraceSlot() { return e.dsp().traceSlot(); }
+    @Override public void setDspTraceSlot(int slot) { e.dsp().setTraceSlot(slot); }
+
+    // NDArray print options (sd::config::PrintConfig)
+    @Override public int printEdgeItems() { return e.printEdgeItems(); }
+    @Override public void setPrintEdgeItems(int v) { e.setPrintEdgeItems(v); }
+    @Override public int printThreshold() { return e.printThreshold(); }
+    @Override public void setPrintThreshold(int v) { e.setPrintThreshold(v); }
+    @Override public int printLineWidth() { return e.printLineWidth(); }
+    @Override public void setPrintLineWidth(int v) { e.setPrintLineWidth(v); }
+    @Override public int printPrecision() { return e.printPrecision(); }
+    @Override public void setPrintPrecision(int v) { e.setPrintPrecision(v); }
 
     // Vulkan disk caches (ADR 0115) — delegate to the native VulkanConfig subsystem
     @Override public boolean vulkanSpirvCacheEnabled() { return vulkanConfig.spirvCacheEnabled(); }
@@ -950,4 +1019,31 @@ public class VulkanEnvironment implements Environment {
     @Override public long vulkanPipelineBlobLoads() { return vulkanConfig.pipelineBlobLoads(); }
     @Override public long vulkanPipelineBlobSaves() { return vulkanConfig.pipelineBlobSaves(); }
     @Override public void clearVulkanCacheCounters() { vulkanConfig.clearCacheCounters(); }
+
+    // Module residency knobs are backend-neutral natively (ModuleResidencyWarnLatch):
+    // the warn threshold and fire counter cover the SPIR-V pipelines that
+    // VulkanPipelineCache keeps resident per device, exactly as CudaEnvironment
+    // exposes them for Triton CUmodules.
+    @Override public long tritonModuleResidencyBudgetBytes() { return e.triton().moduleResidencyBudgetBytes(); }
+    @Override public void setTritonModuleResidencyBudgetBytes(long bytes) { e.triton().setModuleResidencyBudgetBytes(bytes); }
+    @Override public long tritonModuleResidencyWarnBytes() { return e.triton().moduleResidencyWarnBytes(); }
+    @Override public void setTritonModuleResidencyWarnBytes(long bytes) { e.triton().setModuleResidencyWarnBytes(bytes); }
+    @Override public long tritonModuleResidencyWarnFireCount() { return e.triton().moduleResidencyWarnFireCount(); }
+    @Override public void clearTritonModuleResidencyWarnFireCount() { e.triton().clearModuleResidencyWarnFireCount(); }
+    // The budget above is enforced per device by VulkanPipelineCache's LRU, which
+    // shares these counters with the Triton CUmodule LRU.
+    @Override public long moduleResidencyEvictionCount() { return e.triton().moduleEvictionCount(); }
+    @Override public long moduleResidencyEvictedBytes() { return e.triton().moduleEvictedBytes(); }
+    @Override public long moduleResidencyReloadCount() { return e.triton().moduleReloadCount(); }
+    @Override public long moduleResidencyPinnedOverBudgetCount() { return e.triton().modulePinnedOverBudgetCount(); }
+    // Module sources, recorded by VulkanPipelineCache::acquire into the same native
+    // counters the Triton module cache uses: compiles = MLIR->SPIR-V lowerings,
+    // disk loads = SPIR-V read from a bundle artifact or the Tier-1 disk cache,
+    // shared hits = resident pipelines reused by content key on the same device.
+    @Override public long moduleResidencyCompileCount() { return e.triton().moduleCompileCount(); }
+    @Override public long moduleResidencyDiskLoadCount() { return e.triton().moduleDiskLoadCount(); }
+    @Override public long moduleResidencySharedHitCount() { return e.triton().moduleSharedHitCount(); }
+    @Override public void clearModuleResidencyEvictionCounters() { e.triton().clearModuleEvictionCounters(); }
+    @Override public boolean tritonBatchPreloadModules() { return e.triton().batchPreloadModules(); }
+    @Override public void setTritonBatchPreloadModules(boolean v) { e.triton().setBatchPreloadModules(v); }
 }

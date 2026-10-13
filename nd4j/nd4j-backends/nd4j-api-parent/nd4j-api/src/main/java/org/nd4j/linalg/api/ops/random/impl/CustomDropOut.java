@@ -22,15 +22,20 @@ package org.nd4j.linalg.api.ops.random.impl;
 
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
-import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
-import org.nd4j.linalg.api.ops.OpContext;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
+/**
+ * Native {@code dropout}: inputs {@code (input[, noiseShape])}, outputs {@code (out, mask)}.
+ * {@code probabilityValue} is the KEEP probability ({@code inverted == true}: keep = 1 - probabilityValue);
+ * the output is unscaled ({@code out = x} where kept, {@code 0} where dropped) and the mask is binary.
+ * The noise shape is right-aligned against the input shape; a 1 entry broadcasts one draw along that axis.
+ */
 public class CustomDropOut extends DynamicCustomOp {
 
     private boolean inverted;
@@ -97,23 +102,32 @@ public class CustomDropOut extends DynamicCustomOp {
         }
     }
 
-    @Override
-    public List<DataBuffer> calculateOutputShape(OpContext oc) {
-        INDArray input = oc.getInputArray(0);
-        // Return 2 shapes: one for dropout output, one for mask (both same shape as input)
-        // Create separate buffer copies to avoid sharing issues
-        DataBuffer shape1 = input.shapeInfoDataBuffer().dup();
-        DataBuffer shape2 = input.shapeInfoDataBuffer().dup();
-        return Arrays.asList(shape1, shape2);
-    }
+    // Output shapes come from the native "dropout" shape function: output 0 (result) and output 1 (binary
+    // mask) both get the INPUT shape with fresh strides. Copying input.shapeInfoDataBuffer() here would hand
+    // a view's offset/strides to freshly allocated outputs.
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> dataTypes) {
         return Arrays.asList(dataTypes.get(0),dataTypes.get(0));
     }
 
+    /**
+     * Forward: {@code out = mask * x} (unscaled), so {@code dL/dx = dL/dout * mask}. The mask (output 1) is
+     * fed to dropout_bp; the optional noise-shape input (arg 1) only selects the mask layout and receives a
+     * zero gradient.
+     */
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        return Arrays.asList(new DropOutBp(sameDiff, new SDVariable[]{arg(0),outputVariables()[1], f1.get(0)}, inverted, seed, probabilityValue).outputVariables());
+        SDVariable[] in = args();
+        SDVariable mask = outputVariables()[1];
+        SDVariable[] bpArgs = in.length > 1
+                ? new SDVariable[]{in[0], mask, f1.get(0), in[1]}
+                : new SDVariable[]{in[0], mask, f1.get(0)};
+        List<SDVariable> grads = new ArrayList<>(in.length);
+        grads.add(new DropOutBp(sameDiff, bpArgs, inverted, seed, probabilityValue).outputVariable());
+        for (int i = 1; i < in.length; i++) {
+            grads.add(sameDiff.zerosLike(in[i]));
+        }
+        return grads;
     }
 }

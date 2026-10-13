@@ -197,6 +197,36 @@ public interface MemoryManager {
     void releaseCurrentContext();
 
     /**
+     * Acquires the current thread's device execution context exactly as the backend does
+     * before launching an op: native stream pointers and the BLAS library handle (cuBLAS on
+     * CUDA) are re-fetched from the native launch context for the thread's current device.
+     *
+     * @throws UnsupportedOperationException on backends without per-thread device execution
+     *         contexts (only available on the CUDA backend)
+     */
+    default void acquireCurrentDeviceContext() {
+        throw new UnsupportedOperationException(
+                "acquireCurrentDeviceContext is only available on the CUDA backend (" + getClass().getName() + ")");
+    }
+
+    /**
+     * Number of Java wrapper objects the backend has created for the native BLAS library
+     * handle (cuBLAS on CUDA) of the given device. The backend re-fetches the native handle
+     * on every context acquisition for cross-device safety but must reuse its wrapper while
+     * the native handle is unchanged, so this count only grows when the native handle really
+     * changes (first use, device/context switch, or cached-context reset).
+     *
+     * @param deviceId device to query
+     * @return cumulative wrapper creations for {@code deviceId}; 0 if none were created yet
+     * @throws UnsupportedOperationException on backends without a BLAS handle per device
+     *         (only available on the CUDA backend)
+     */
+    default long getBlasHandleWrapperCreations(int deviceId) {
+        throw new UnsupportedOperationException(
+                "getBlasHandleWrapperCreations is only available on the CUDA backend (" + getClass().getName() + ")");
+    }
+
+    /**
      * Get the deallocator service.
      * @return deallocator service
      */

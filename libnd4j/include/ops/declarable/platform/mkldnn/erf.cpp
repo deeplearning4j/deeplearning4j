@@ -19,219 +19,95 @@
  */
 
 //
-// MKL VML accelerated error function (erf)
-// Uses Intel MKL VML's vsErf/vdErf when available, otherwise falls back to scalar
+// MKL VML implementations of the legacy transforms
+//   TRANSFORM_STRICT Erf (45)  = p_erf  = erff / erf
+//   TRANSFORM_STRICT Erfc (50) = p_erfc = erfcf / erfc
+// on the ONEDNN engine (the oneDNN helper set is where the MKL VML link lives).
+//
+// Registered only when MKL VML is linked (HAVE_MKL_VML): without it sd::vml::erf is a
+// single-threaded std::erf loop, which cannot beat the native parallel transform, so there is
+// nothing to register.
+//
+// vsErf/vdErf and vsErfc/vdErfc (default VML_HA mode) are within ~1 ulp of erff/erfcf, so they
+// agree with the native functors to vendor-ulp accuracy. The native functor recomputes NaN, +-inf
+// and subnormal inputs (and, for Erfc, x >= 9, where erfc(x) is subnormal or 0 and VML may flush).
+// Erfc used to be computed as 1 - erf(x): that cancels catastrophically for x > ~1
+// (erfc(4) = 1.5e-8 came out as 0 in float) and did not match the native erfcf; it now uses
+// vsErfc.
+//
+// The helpers take packed arrays only (tryInvokeHelperLegacy admission: packed, same shape and
+// order, no overlap), so the former view/coordinate paths are gone.
 //
 
 #include <ops/declarable/OpRegistrator.h>
 #include <ops/declarable/PlatformHelper.h>
 #include <ops/declarable/platform/mkldnn/mkldnnUtils.h>
 #include <system/platform_boilerplate.h>
-#include <system/op_enums.h>
+
+#ifdef HAVE_MKL_VML
+
 #include <helpers/MklVmlHelper.h>
-#include <helpers/shape.h>
-#include <math/templatemath.h>
+#include <ops/declarable/platform/legacy_transform_edges.h>
 
 namespace sd {
 namespace ops {
 namespace platforms {
 
 //////////////////////////////////////////////////////////////////////
-// Helper to check if array is truly contiguous in memory (no gaps, unit stride)
-static bool isContiguous(const sd::LongType* shapeInfo) {
-    if (shapeInfo == nullptr) return false;
-
-    const int rank = shape::rank(shapeInfo);
-    if (rank == 0) return true;  // Scalar is contiguous
-
-    const sd::LongType* strides = shape::stride(shapeInfo);
-    const sd::LongType* shapeOf = shape::shapeOf(shapeInfo);
-
-    // Check if array is contiguous by verifying strides match expected contiguous strides
-    sd::LongType expectedStride = 1;
-    for (int i = rank - 1; i >= 0; --i) {
-        if (strides[i] != expectedStride) {
-            return false;
-        }
-        expectedStride *= shapeOf[i];
-    }
-    return true;
+static bool vmlUnaryCheck(const char* name, NDArray* x, NDArray* z) {
+  Requirements req(name);
+  req.expectFalse(makeInfoVariable(x->isEmpty(), IS_EMPTY_MSG_INPUT), EXPECTED_FALSE) &&
+      req.expectGreater(makeInfoVariable(x->rankOf(), RANK_MSG_INPUT), 0) &&
+      req.expectTrue(makeInfoVariable(x->dataType() == DataType::FLOAT32 || x->dataType() == DataType::DOUBLE,
+                                      TYPE_MSG_INPUT),
+                     "Must be FLOAT32 or DOUBLE") &&
+      req.expectEq(makeInfoVariable(z->dataType(), TYPE_MSG_OUTPUT), makeInfoVariable(x->dataType(), TYPE_MSG_INPUT));
+  req.logTheSuccess();
+  return req;
 }
 
 //////////////////////////////////////////////////////////////////////
-// Erf implementation using coordinate-based indexing for proper view support
-template <typename T>
-static void erfImpl(NDArray* x, NDArray* z) {
-    const auto length = x->lengthOf();
-    const auto xShapeInfo = x->shapeInfo();
-    const auto zShapeInfo = z->shapeInfo();
-    const int rank = shape::rank(xShapeInfo);
+PLATFORM_TRANSFORM_STRICT_IMPL(Erf, ENGINE_ONEDNN) {
+  auto input = INPUT_VARIABLE(0);
+  auto output = OUTPUT_VARIABLE(0);
+  const auto n = input->lengthOf();
 
-    const T* xBuffer = x->bufferAsT<T>();
-    T* zBuffer = z->bufferAsT<T>();
+  if (input->dataType() == DataType::DOUBLE)
+    sd::vml::erf(n, input->bufferAsT<double>(), output->bufferAsT<double>());
+  else
+    sd::vml::erf(n, input->bufferAsT<float>(), output->bufferAsT<float>());
 
-    // For contiguous arrays, we can use MKL VML directly
-    if (isContiguous(xShapeInfo) && isContiguous(zShapeInfo)) {
-        sd::vml::erf(length, xBuffer, zBuffer);
-        return;
-    }
+  legacyedges::fixupUnary<simdOps::Erf>(*input, *output,
+                                        [](auto v) { return legacyedges::zeroOrNormalFinite(v); });
+  return sd::Status::OK;
+}
 
-    const sd::LongType* xShape = shape::shapeOf(xShapeInfo);
-    const sd::LongType* xStrides = shape::stride(xShapeInfo);
-    const sd::LongType* zStrides = shape::stride(zShapeInfo);
-
-    // For non-contiguous arrays (views), use coordinate-based indexing
-    if (rank == 1) {
-        // Optimized 1D case
-        PRAGMA_OMP_PARALLEL_FOR_SIMD
-        for (sd::LongType i = 0; i < length; ++i) {
-            zBuffer[i * zStrides[0]] = sd::math::sd_erf<T, T>(xBuffer[i * xStrides[0]]);
-        }
-    } else {
-        // General case using coords
-        PRAGMA_OMP_PARALLEL_FOR
-        for (sd::LongType i = 0; i < length; ++i) {
-            sd::LongType coords[SD_MAX_RANK];
-            sd::LongType xOffset, zOffset;
-
-            INDEX2COORDS(i, rank, xShape, coords);
-            COORDS2INDEX(rank, xStrides, coords, xOffset);
-            COORDS2INDEX(rank, zStrides, coords, zOffset);
-
-            zBuffer[zOffset] = sd::math::sd_erf<T, T>(xBuffer[xOffset]);
-        }
-    }
+PLATFORM_TRANSFORM_STRICT_CHECK(Erf, ENGINE_ONEDNN) {
+  return vmlUnaryCheck("ONEDNN ERF OP (MKL VML)", INPUT_VARIABLE(0), OUTPUT_VARIABLE(0));
 }
 
 //////////////////////////////////////////////////////////////////////
-PLATFORM_IMPL(Erf, ENGINE_ONEDNN) {
-    auto input = INPUT_VARIABLE(0);
-    auto output = OUTPUT_VARIABLE(0);
+PLATFORM_TRANSFORM_STRICT_IMPL(Erfc, ENGINE_ONEDNN) {
+  auto input = INPUT_VARIABLE(0);
+  auto output = OUTPUT_VARIABLE(0);
+  const auto n = static_cast<MKL_INT>(input->lengthOf());
 
-    if (input->dataType() == DataType::FLOAT32) {
-        erfImpl<float>(input, output);
-    } else if (input->dataType() == DataType::DOUBLE) {
-        erfImpl<double>(input, output);
-    } else {
-        // Fallback for other types
-        output->assign(input);
-        output->applyTransform(sd::transform::Erf, output);
-    }
+  if (input->dataType() == DataType::DOUBLE)
+    vdErfc(n, input->bufferAsT<double>(), output->bufferAsT<double>());
+  else
+    vsErfc(n, input->bufferAsT<float>(), output->bufferAsT<float>());
 
-    return sd::Status::OK;
+  legacyedges::fixupUnary<simdOps::Erfc>(
+      *input, *output, [](auto v) { return v < decltype(v)(9) && legacyedges::zeroOrNormalFinite(v); });
+  return sd::Status::OK;
 }
 
-//////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(Erf, ENGINE_ONEDNN) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    Requirements req("ONEDNN ERF OP (MKL VML)");
-    
-        req.expectFalse(makeInfoVariable(x->isEmpty(), IS_EMPTY_MSG_INPUT), EXPECTED_FALSE) &&
-        req.expectGreater(makeInfoVariable(x->rankOf(), RANK_MSG_INPUT), 0) &&
-        // MKL VML only supports float32 and double
-        req.expectTrue(makeInfoVariable(x->dataType() == DataType::FLOAT32 || x->dataType() == DataType::DOUBLE, TYPE_MSG_INPUT),
-                       "Must be FLOAT32 or DOUBLE") &&
-        req.expectTrue(makeInfoVariable(z->dataType() == DataType::FLOAT32 || z->dataType() == DataType::DOUBLE, TYPE_MSG_OUTPUT),
-                       "Must be FLOAT32 or DOUBLE") &&
-        req.expectEq(makeInfoVariable(x->dataType(), TYPE_MSG_INPUT),
-                     makeInfoVariable(z->dataType(), TYPE_MSG_OUTPUT));
-    req.logTheSuccess();
-    return req;
-}
-
-//////////////////////////////////////////////////////////////////////
-// Erfc (complementary error function) - 1 - erf(x)
-//////////////////////////////////////////////////////////////////////
-template <typename T>
-static void erfcImpl(NDArray* x, NDArray* z) {
-    const auto length = x->lengthOf();
-    const auto xShapeInfo = x->shapeInfo();
-    const auto zShapeInfo = z->shapeInfo();
-    const int rank = shape::rank(xShapeInfo);
-
-    const T* xBuffer = x->bufferAsT<T>();
-    T* zBuffer = z->bufferAsT<T>();
-
-    // For contiguous arrays, we can use MKL VML directly
-    if (isContiguous(xShapeInfo) && isContiguous(zShapeInfo)) {
-        // Compute erf first
-        sd::vml::erf(length, xBuffer, zBuffer);
-
-        // Then compute 1 - erf(x)
-        PRAGMA_OMP_PARALLEL_FOR_SIMD
-        for (sd::LongType i = 0; i < length; ++i) {
-            zBuffer[i] = static_cast<T>(1) - zBuffer[i];
-        }
-        return;
-    }
-
-    const sd::LongType* xShape = shape::shapeOf(xShapeInfo);
-    const sd::LongType* xStrides = shape::stride(xShapeInfo);
-    const sd::LongType* zStrides = shape::stride(zShapeInfo);
-
-    // For non-contiguous arrays (views), use coordinate-based indexing
-    if (rank == 1) {
-        // Optimized 1D case
-        PRAGMA_OMP_PARALLEL_FOR_SIMD
-        for (sd::LongType i = 0; i < length; ++i) {
-            zBuffer[i * zStrides[0]] = static_cast<T>(1) - sd::math::sd_erf<T, T>(xBuffer[i * xStrides[0]]);
-        }
-    } else {
-        // General case using coords
-        PRAGMA_OMP_PARALLEL_FOR
-        for (sd::LongType i = 0; i < length; ++i) {
-            sd::LongType coords[SD_MAX_RANK];
-            sd::LongType xOffset, zOffset;
-
-            INDEX2COORDS(i, rank, xShape, coords);
-            COORDS2INDEX(rank, xStrides, coords, xOffset);
-            COORDS2INDEX(rank, zStrides, coords, zOffset);
-
-            zBuffer[zOffset] = static_cast<T>(1) - sd::math::sd_erf<T, T>(xBuffer[xOffset]);
-        }
-    }
-}
-
-//////////////////////////////////////////////////////////////////////
-PLATFORM_IMPL(Erfc, ENGINE_ONEDNN) {
-    auto input = INPUT_VARIABLE(0);
-    auto output = OUTPUT_VARIABLE(0);
-
-    if (input->dataType() == DataType::FLOAT32) {
-        erfcImpl<float>(input, output);
-    } else if (input->dataType() == DataType::DOUBLE) {
-        erfcImpl<double>(input, output);
-    } else {
-        // Fallback for other types
-        output->assign(input);
-        output->applyTransform(sd::transform::Erfc, output);
-    }
-
-    return sd::Status::OK;
-}
-
-//////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(Erfc, ENGINE_ONEDNN) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    Requirements req("ONEDNN ERFC OP (MKL VML)");
-    
-        req.expectFalse(makeInfoVariable(x->isEmpty(), IS_EMPTY_MSG_INPUT), EXPECTED_FALSE) &&
-        req.expectGreater(makeInfoVariable(x->rankOf(), RANK_MSG_INPUT), 0) &&
-        // MKL VML only supports float32 and double
-        req.expectTrue(makeInfoVariable(x->dataType() == DataType::FLOAT32 || x->dataType() == DataType::DOUBLE, TYPE_MSG_INPUT),
-                       "Must be FLOAT32 or DOUBLE") &&
-        req.expectTrue(makeInfoVariable(z->dataType() == DataType::FLOAT32 || z->dataType() == DataType::DOUBLE, TYPE_MSG_OUTPUT),
-                       "Must be FLOAT32 or DOUBLE") &&
-        req.expectEq(makeInfoVariable(x->dataType(), TYPE_MSG_INPUT),
-                     makeInfoVariable(z->dataType(), TYPE_MSG_OUTPUT));
-    req.logTheSuccess();
-    return req;
+PLATFORM_TRANSFORM_STRICT_CHECK(Erfc, ENGINE_ONEDNN) {
+  return vmlUnaryCheck("ONEDNN ERFC OP (MKL VML)", INPUT_VARIABLE(0), OUTPUT_VARIABLE(0));
 }
 
 }  // namespace platforms
 }  // namespace ops
 }  // namespace sd
+
+#endif  // HAVE_MKL_VML

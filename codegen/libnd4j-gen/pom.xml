@@ -98,6 +98,14 @@
       <artifactId>nd4j-native</artifactId>
       <version>${nd4j.version}</version>
     </dependency>
+    <!-- JavaSourceArgDescriptorSource instantiates op classes, which boots Nd4j: the platform jar
+         carries the natives and the shared-runtime-manifest the CPU presets require. -->
+    <dependency>
+      <groupId>org.eclipse.deeplearning4j</groupId>
+      <artifactId>nd4j-native</artifactId>
+      <version>${nd4j.version}</version>
+      <classifier>${javacpp.platform}</classifier>
+    </dependency>
 
 
     <dependency>

@@ -23,6 +23,7 @@
 #include <helpers/ConstantTadHelper.h>
 #include <helpers/PointersManager.h>
 #include <helpers/ShapeUtils.h>
+#include <memory/cuda/CudaMemoryPool.h>
 
 #include <ops/declarable/helpers/reverse.h>
 
@@ -245,7 +246,8 @@ template <typename T>
 static void reverseSequence_(LaunchContext* context, NDArray* input, NDArray* seqLengths,
                              NDArray* output, int seqDim, const int batchDim) {
   int posOfNonUnityDim = -1;
-  seqLengths->syncToHost();
+  // seqLengths->e<>() below reads through preparePrimaryUse (DataBuffer::syncToPrimary), which
+  // performs the stream-scoped D2H itself; no separate syncToHost is needed.
   auto stream = context->getCudaStream();
   dim3 launchDims = getLaunchDims("reverse");
   if (input->isVector() || shape::isLikeVector(input->shapeInfo(), posOfNonUnityDim) || seqLengths->lengthOf() == 1) {
@@ -300,9 +302,8 @@ static void reverseSequence_(LaunchContext* context, NDArray* input, NDArray* se
       }
     }
 
-    // During CUDA graph capture, stream sync is illegal. Stream ordering guarantees correctness.
-    if (!tl_graphExecutionActive && !tl_dspReplayActive) { cudaStreamSynchronize(*stream); }
-
+    // No sync: the sub-array views share the parent DataBuffers, whose frees are ordered after
+    // every use stream, and the TAD shape infos are cached constants.
     delete dimensions;
   }
 }
@@ -311,13 +312,19 @@ void reverseSequence(LaunchContext* context, NDArray* input, NDArray* seqLengths
                      int seqDim, const int batchDim) {
   NDArray::prepareSpecialUse({output}, {input, seqLengths});
 
-  // Copy original data into output array using device-to-device copy
-  // This must happen after prepareSpecialUse to ensure device buffers are valid
-  if (output->specialBuffer() != input->specialBuffer()) {
-    cudaMemcpyAsync(output->specialBuffer(), input->specialBuffer(),
-                    input->lengthOf() * input->sizeOfT(),
-                    cudaMemcpyDeviceToDevice, *context->getCudaStream());
-  }
+  // Pre-populate output with input's logical values before the per-batch/per-TAD reversal
+  // kernels run below: reverseArrayKernel/reverseTadKernel only overwrite the reversed prefix
+  // of each sequence (indices [0, numOfElemsToReverse)) and rely on this copy to have already
+  // placed the correct passthrough tail. A flat device-to-device memcpy of
+  // input->lengthOf()*sizeOfT() bytes assumes input and output are contiguous with IDENTICAL
+  // physical layout, which is false whenever either operand is a strided/offset view (stepped
+  // intervals, permuted axes, or differing C/F order between input and output): it reads and
+  // writes raw contiguous byte ranges instead of mapping each logical element through its own
+  // operand's shape/strides, corrupting elements outside the logical view (including bytes that
+  // must remain untouched). Use the shape/stride-aware assign() instead, matching the same
+  // mechanism already used for the vector fast path above.
+  if (output->specialBuffer() != input->specialBuffer())
+    output->assign(input);
 
   BUILD_SINGLE_SELECTOR(input->dataType(), reverseSequence_, (context, input, seqLengths, output, seqDim, batchDim),
                         SD_COMMON_TYPES);

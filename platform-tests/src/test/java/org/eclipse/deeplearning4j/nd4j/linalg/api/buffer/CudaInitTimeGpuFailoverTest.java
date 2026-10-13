@@ -26,15 +26,14 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.nd4j.linalg.BaseNd4jTestWithBackends;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.concurrency.AffinityManager;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.factory.Nd4jBackend;
 import org.nd4j.nativeblas.NativeOps;
 import org.nd4j.nativeblas.NativeOpsHolder;
 
-import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.Method;
-import java.util.Collection;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -69,9 +68,9 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  *     0 free memory
  *   - Device selection is device-agnostic (no hardcoded device IDs)
  *
- * NOTE: All CUDA-specific tests are guarded by {@code assumeTrue(isCudaBackend())} and
- * CUDA-internal classes (org.nd4j.jita.*) are accessed via reflection so that this file
- * compiles against both the nd4j-native and nd4j-cuda backends.
+ * NOTE: All CUDA-specific tests are guarded by {@code assumeTrue(isCudaBackend())}. Device
+ * banning and per-thread device refresh go through the generic {@link AffinityManager} API
+ * (implemented by the CUDA affinity manager), so this file compiles against every backend.
  */
 @Slf4j
 @DisplayName("CUDA Init-Time GPU Failover Tests")
@@ -83,10 +82,7 @@ public class CudaInitTimeGpuFailoverTest extends BaseNd4jTestWithBackends {
     }
 
     private boolean isCudaBackend() {
-        // The CUDA backend class is JCublasBackend (contains "jcublas", not "cuda"), so also
-        // accept that; fall back to the environment's GPU flag for robustness.
-        String name = Nd4j.getBackend().getClass().getSimpleName().toLowerCase();
-        return name.contains("cuda") || name.contains("jcublas") || !Nd4j.getEnvironment().isCPU();
+        return Nd4j.getExecutioner().type() == OpExecutioner.ExecutionerType.CUDA;
     }
 
     private int getNumDevices() {
@@ -94,89 +90,6 @@ public class CudaInitTimeGpuFailoverTest extends BaseNd4jTestWithBackends {
             return Nd4j.getAffinityManager().getNumberOfDevices();
         } catch (Exception e) {
             return 0;
-        }
-    }
-
-    // =========================================================================
-    // Reflection helpers — keep all org.nd4j.jita.* references out of the
-    // compile-time type graph so this file compiles against nd4j-native too.
-    // These are only called after assumeTrue(isCudaBackend()), so they are
-    // always invoked in a CUDA environment where the classes exist at runtime.
-    // =========================================================================
-
-    /**
-     * Returns the {@code org.nd4j.jita.conf.Configuration} object via reflection
-     * (equivalent to {@code CudaEnvironment.getInstance().getConfiguration()}).
-     */
-    private Object getCudaConfiguration() {
-        try {
-            Class<?> envClass = Class.forName("org.nd4j.jita.conf.CudaEnvironment");
-            Object instance = envClass.getMethod("getInstance").invoke(null);
-            return envClass.getMethod("getConfiguration").invoke(instance);
-        } catch (Exception e) {
-            throw new RuntimeException("Cannot obtain CudaEnvironment.getConfiguration()", e);
-        }
-    }
-
-    /**
-     * Calls {@code config.banDevice(device)} via reflection.
-     */
-    private void banDeviceReflect(Object config, int device) {
-        try {
-            Method m = config.getClass().getMethod("banDevice", int.class);
-            m.invoke(config, device);
-        } catch (InvocationTargetException e) {
-            Throwable cause = e.getCause();
-            throw (cause instanceof RuntimeException) ? (RuntimeException) cause
-                    : new RuntimeException(cause);
-        } catch (Exception e) {
-            throw new RuntimeException("Cannot call banDevice(" + device + ")", e);
-        }
-    }
-
-    /**
-     * Returns {@code config.getAvailableDevices()} via reflection (a mutable Collection).
-     */
-    @SuppressWarnings("unchecked")
-    private Collection<Integer> getAvailableDevicesReflect(Object config) {
-        try {
-            return (Collection<Integer>) config.getClass().getMethod("getAvailableDevices").invoke(config);
-        } catch (Exception e) {
-            throw new RuntimeException("Cannot call getAvailableDevices()", e);
-        }
-    }
-
-    /**
-     * Returns {@code config.getBannedDevices()} via reflection (a mutable Collection).
-     */
-    @SuppressWarnings("unchecked")
-    private Collection<Integer> getBannedDevicesReflect(Object config) {
-        try {
-            return (Collection<Integer>) config.getClass().getMethod("getBannedDevices").invoke(config);
-        } catch (Exception e) {
-            throw new RuntimeException("Cannot call getBannedDevices()", e);
-        }
-    }
-
-    /**
-     * Calls {@code ((CudaAffinityManager) Nd4j.getAffinityManager()).refreshDeviceForCurrentThread()}
-     * via reflection and returns the selected device index.
-     *
-     * If the underlying method throws a RuntimeException (e.g. no remaining device available),
-     * that exception is re-thrown unwrapped so callers can catch RuntimeException directly.
-     */
-    private int refreshDeviceForCurrentThreadReflect() {
-        try {
-            Object affinityManager = Nd4j.getAffinityManager();
-            Method m = affinityManager.getClass().getMethod("refreshDeviceForCurrentThread");
-            Object result = m.invoke(affinityManager);
-            return (Integer) result;
-        } catch (InvocationTargetException e) {
-            Throwable cause = e.getCause();
-            throw (cause instanceof RuntimeException) ? (RuntimeException) cause
-                    : new RuntimeException(cause);
-        } catch (Exception e) {
-            throw new RuntimeException("Cannot call refreshDeviceForCurrentThread()", e);
         }
     }
 
@@ -404,10 +317,9 @@ public class CudaInitTimeGpuFailoverTest extends BaseNd4jTestWithBackends {
      *   3. Calls refreshDeviceForCurrentThread() to select the next viable device
      *   4. Does NOT throw — the framework survives with GPU1 available
      *
-     * CUDA-internal classes (org.nd4j.jita.conf.CudaEnvironment,
-     * org.nd4j.jita.concurrency.CudaAffinityManager) are accessed via reflection so
-     * that this test compiles against nd4j-native.  The test is skipped on CPU via
-     * {@code assumeTrue(isCudaBackend())}.
+     * Banning and refresh go through {@link AffinityManager#banDevice(int)} and
+     * {@link AffinityManager#refreshDeviceForCurrentThread()}. The test is skipped on
+     * non-CUDA backends via {@code assumeTrue(isCudaBackend())}.
      */
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
@@ -429,9 +341,10 @@ public class CudaInitTimeGpuFailoverTest extends BaseNd4jTestWithBackends {
         int physicalDevices = nativeOps.getAvailableDevices();
         assumeTrue(physicalDevices >= 1, "Requires at least 1 CUDA device");
 
+        AffinityManager affinityManager = Nd4j.getAffinityManager();
         // Record the real available devices before we tamper with anything
-        List<Integer> originalAvailable = Nd4j.getAffinityManager().getAvailableDeviceIds();
-        int realDevice = Nd4j.getAffinityManager().getDeviceForCurrentThread();
+        List<Integer> originalAvailable = List.copyOf(affinityManager.getAvailableDeviceIds());
+        int realDevice = affinityManager.getDeviceForCurrentThread();
         log.info("Starting state: physical={}, available={}, currentThread={}",
                 physicalDevices, originalAvailable, realDevice);
 
@@ -446,20 +359,17 @@ public class CudaInitTimeGpuFailoverTest extends BaseNd4jTestWithBackends {
         int simulatedFailDevice = realDevice;
 
         // Step 2: ban it (as createBlas() retry loop would after catching RuntimeException).
-        // Accessed via reflection — no compile-time dependency on org.nd4j.jita.conf.
-        Object config = getCudaConfiguration();
-        banDeviceReflect(config, simulatedFailDevice);
+        affinityManager.banDevice(simulatedFailDevice);
         log.info("Simulated ban of device {}", simulatedFailDevice);
 
         boolean failoverSucceeded = false;
         int failoverDevice = -1;
         try {
             // Step 3: refreshDeviceForCurrentThread() — what createBlas() calls after ban.
-            // Accessed via reflection — no compile-time dependency on org.nd4j.jita.concurrency.
             // If another GPU is available this returns it; if not, throws.
             if (physicalDevices >= 2) {
                 // Multi-GPU path: refresh should pick the other device.
-                failoverDevice = refreshDeviceForCurrentThreadReflect();
+                failoverDevice = affinityManager.refreshDeviceForCurrentThread();
                 failoverSucceeded = true;
                 log.info("refreshDeviceForCurrentThread() selected device {} after banning {}",
                         failoverDevice, simulatedFailDevice);
@@ -480,7 +390,7 @@ public class CudaInitTimeGpuFailoverTest extends BaseNd4jTestWithBackends {
                 // createBlas() would surface the original exception in this case, which is
                 // correct — there's genuinely no fallback.
                 try {
-                    refreshDeviceForCurrentThreadReflect();
+                    affinityManager.refreshDeviceForCurrentThread();
                     fail("With only 1 GPU, refreshDeviceForCurrentThread() must throw after banning the only device");
                 } catch (RuntimeException ex) {
                     log.info("Expected: refreshDeviceForCurrentThread() threw with 1 GPU banned: {}",
@@ -491,12 +401,12 @@ public class CudaInitTimeGpuFailoverTest extends BaseNd4jTestWithBackends {
         } finally {
             // Always restore the real device so subsequent tests are not broken.
             // Re-add the banned device back to the available list.
-            getAvailableDevicesReflect(config).add(simulatedFailDevice);
-            getBannedDevicesReflect(config).remove(Integer.valueOf(simulatedFailDevice));
-            // Re-select the real device for this thread.
-            refreshDeviceForCurrentThreadReflect();
-            log.info("Restored: current device = {}",
-                    Nd4j.getAffinityManager().getDeviceForCurrentThread());
+            affinityManager.unbanDevice(simulatedFailDevice);
+            // Re-select a device for this thread from the restored set.
+            affinityManager.refreshDeviceForCurrentThread();
+            log.info("Restored: current device = {}, available = {} (originally {})",
+                    affinityManager.getDeviceForCurrentThread(),
+                    affinityManager.getAvailableDeviceIds(), originalAvailable);
         }
 
         assertTrue(failoverSucceeded,
@@ -512,10 +422,9 @@ public class CudaInitTimeGpuFailoverTest extends BaseNd4jTestWithBackends {
      * Configuration.banDevice() actually removes the device from availableDevices
      * so that the subsequent refreshDeviceForCurrentThread() will NOT select it again.
      *
-     * CUDA-internal classes (org.nd4j.jita.conf.CudaEnvironment,
-     * org.nd4j.jita.concurrency.CudaAffinityManager) are accessed via reflection so
-     * that this test compiles against nd4j-native.  The test is skipped on CPU via
-     * {@code assumeTrue(isCudaBackend())}.
+     * The ban state is observed through {@link AffinityManager#getAvailableDeviceIds()} and
+     * {@link AffinityManager#getBannedDeviceIds()}. The test is skipped on non-CUDA
+     * backends via {@code assumeTrue(isCudaBackend())}.
      */
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
@@ -527,24 +436,23 @@ public class CudaInitTimeGpuFailoverTest extends BaseNd4jTestWithBackends {
         int physicalDevices = nativeOps.getAvailableDevices();
         assumeTrue(physicalDevices >= 1, "Requires at least 1 CUDA device");
 
-        int currentDevice = Nd4j.getAffinityManager().getDeviceForCurrentThread();
+        AffinityManager affinityManager = Nd4j.getAffinityManager();
+        int currentDevice = affinityManager.getDeviceForCurrentThread();
 
-        // Accessed via reflection — no compile-time dependency on org.nd4j.jita.conf.
-        Object config = getCudaConfiguration();
         log.info("currentDevice={}, available before ban={}",
-                currentDevice, getAvailableDevicesReflect(config));
+                currentDevice, affinityManager.getAvailableDeviceIds());
 
         try {
             // Ban the current device — this is what createBlas() does when it catches error 2.
-            banDeviceReflect(config, currentDevice);
+            affinityManager.banDevice(currentDevice);
 
             // The device must no longer appear in availableDevices.
-            assertFalse(getAvailableDevicesReflect(config).contains(currentDevice),
+            assertFalse(affinityManager.getAvailableDeviceIds().contains(currentDevice),
                     "banDevice(" + currentDevice + ") must remove the device from availableDevices; "
                     + "createBlas() retry relies on this to avoid re-selecting the OOM device");
 
             // The device must appear in bannedDevices.
-            assertTrue(getBannedDevicesReflect(config).contains(currentDevice),
+            assertTrue(affinityManager.getBannedDeviceIds().contains(currentDevice),
                     "banDevice(" + currentDevice + ") must add the device to bannedDevices");
 
             log.info("banDevice({}) correctly removed from available and added to banned (createBlas contract verified)",
@@ -552,11 +460,9 @@ public class CudaInitTimeGpuFailoverTest extends BaseNd4jTestWithBackends {
 
         } finally {
             // Restore state: undo the ban so subsequent tests work.
-            getAvailableDevicesReflect(config).add(currentDevice);
-            getBannedDevicesReflect(config).remove(Integer.valueOf(currentDevice));
-            // Accessed via reflection — no compile-time dependency on org.nd4j.jita.concurrency.
-            refreshDeviceForCurrentThreadReflect();
-            log.info("Restored: available={}", getAvailableDevicesReflect(config));
+            affinityManager.unbanDevice(currentDevice);
+            affinityManager.refreshDeviceForCurrentThread();
+            log.info("Restored: available={}", affinityManager.getAvailableDeviceIds());
         }
     }
 }

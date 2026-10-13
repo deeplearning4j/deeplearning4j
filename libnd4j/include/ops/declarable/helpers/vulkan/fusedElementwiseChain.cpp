@@ -126,7 +126,8 @@ void fusedElementwiseChain(NDArray* input, NDArray* output,
   sd::ops::fused_elementwise_chain descriptor;
   std::string error;
   const Status status = graph::VulkanEagerExecutor::execute(
-      descriptor.getOpHash(), opContext, *stream, &error);
+      descriptor.getOpHash(), opContext, *stream,
+      graph::GraphCompilationPolicy::standaloneEagerOp(), &error);
   if (status != Status::OK) {
     if (error.empty()) {
       error = "Vulkan fused element-wise descriptor execution failed";

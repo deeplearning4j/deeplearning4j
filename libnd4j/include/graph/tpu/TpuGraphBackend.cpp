@@ -19,6 +19,7 @@
 #ifdef SD_TPU
 
 #include <graph/tpu/TpuGraphBackend.h>
+#include <system/common.h>
 
 #include <graph/DspDiagnostics.h>
 #include <graph/NativeDynamicShapePlan.h>

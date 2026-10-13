@@ -129,8 +129,6 @@ BUILD_SINGLE_TEMPLATE(void adaGradUpdaterCudaLauncher, (const int blocksPerGrid,
 ///////////////////////////////////////////////////////////////////
 void updaterAdaGrad(LaunchContext* context, NDArray& gradient, NDArray& initState, NDArray& update,
                     NDArray& stateH, const double dLr, const double dEpsilon) {
-  PointersManager manager(context, "adaGradUpdater");
-
   dim3 launchDims = updaterDims(gradient.lengthOf());
   NDArray::prepareSpecialUse({&update, &stateH}, {&gradient, &initState});
   BUILD_SINGLE_SELECTOR(
@@ -140,8 +138,6 @@ void updaterAdaGrad(LaunchContext* context, NDArray& gradient, NDArray& initStat
           stateH.specialBuffer(), stateH.specialShapeInfo(), dLr, dEpsilon),
       SD_FLOAT_TYPES);
   NDArray::registerSpecialUse({&update, &stateH}, {&gradient, &initState});
-
-  manager.synchronize();
 }
 
 }  // namespace helpers

@@ -28,15 +28,13 @@ import org.nd4j.linalg.BaseNd4jTestWithBackends;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.device.DeviceMemoryManager;
+import org.nd4j.linalg.api.memory.MemoryManager;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.factory.Nd4jBackend;
 import org.nd4j.nativeblas.NativeOps;
 import org.nd4j.nativeblas.NativeOpsHolder;
-
-import java.lang.reflect.Field;
-import java.lang.reflect.Method;
-import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -60,8 +58,7 @@ public class CrossDeviceTransferTest extends BaseNd4jTestWithBackends {
     private NativeOps nativeOps;
 
     private boolean isCudaBackend() {
-        String backendName = Nd4j.getBackend().getClass().getSimpleName().toLowerCase();
-        return backendName.contains("cuda") || backendName.contains("jcublas");
+        return Nd4j.getExecutioner().type() == OpExecutioner.ExecutionerType.CUDA;
     }
 
     private int getNumDevices() {
@@ -1093,29 +1090,21 @@ public class CrossDeviceTransferTest extends BaseNd4jTestWithBackends {
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     @DisplayName("Same-device cuBLAS handle re-fetch reuses the Java wrapper")
-    void testSameDeviceCublasHandleWrapperReuse(Nd4jBackend backend) throws Exception {
+    void testSameDeviceCublasHandleWrapperReuse(Nd4jBackend backend) {
         assumeTrue(isCudaBackend(), "Test requires CUDA backend");
 
-        Class<?> allocatorClass = Class.forName("org.nd4j.jita.allocator.impl.AtomicAllocator");
-        Object allocator = allocatorClass.getMethod("getInstance").invoke(null);
-        Object memoryHandler = allocatorClass.getMethod("getMemoryHandler").invoke(allocator);
-        Method getDeviceContext = memoryHandler.getClass().getMethod("getDeviceContext");
-
-        Field handlesField = memoryHandler.getClass().getDeclaredField("cublasHandles");
-        handlesField.setAccessible(true);
-        @SuppressWarnings("unchecked")
-        List<Object> handles = (List<Object>) handlesField.get(memoryHandler);
+        MemoryManager backendMemoryManager = Nd4j.getMemoryManager();
         int deviceId = Nd4j.getAffinityManager().getDeviceForCurrentThread();
 
-        getDeviceContext.invoke(memoryHandler);
-        Object firstWrapper = handles.get(deviceId);
-        assertNotNull(firstWrapper, "cuBLAS wrapper was not initialized");
+        backendMemoryManager.acquireCurrentDeviceContext();
+        long wrappersAfterFirstAcquire = backendMemoryManager.getBlasHandleWrapperCreations(deviceId);
+        assertTrue(wrappersAfterFirstAcquire > 0, "cuBLAS wrapper was not initialized");
 
         for (int i = 0; i < 512; i++) {
-            getDeviceContext.invoke(memoryHandler);
+            backendMemoryManager.acquireCurrentDeviceContext();
         }
 
-        assertSame(firstWrapper, handles.get(deviceId),
+        assertEquals(wrappersAfterFirstAcquire, backendMemoryManager.getBlasHandleWrapperCreations(deviceId),
                 "A stable native cuBLAS handle must not allocate a new Java wrapper per operation");
     }
 }

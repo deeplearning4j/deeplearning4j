@@ -331,21 +331,12 @@ public class OpValidation {
                 }
             }
             Map<String,INDArray> outOrig = original.outputAll(tc.placeholderValues());
-            Map<String,INDArray> outDeRaw = deserialized.outputAll(tc.placeholderValues());
-            Preconditions.checkState(outOrig.keySet().equals(outDeRaw.keySet()), "Keysets for execution after deserialization does not match key set for original model");
+            // outputAll() returns copies that belong to this method, so these values stay valid
+            // after deserialized.close() below.
+            Map<String,INDArray> outDe = deserialized.outputAll(tc.placeholderValues());
+            Preconditions.checkState(outOrig.keySet().equals(outDe.keySet()), "Keysets for execution after deserialization does not match key set for original model");
 
-            // Duplicate deserialized outputs into independent arrays before closing deserialized.
-            // deserialized.close() calls closeLatestRequestedOutputBuffers() which frees the DataBuffers
-            // backing outDeRaw. If the DSP plan cache cleanup then reads from those NDArrays (e.g. in
-            // freeNativePlanCache / clearNativePlanCacheHandle), it will hit the freed+canary-poisoned
-            // buffer and SIGSEGV. dup() gives each value its own DataBuffer, independent of the session.
-            Map<String,INDArray> outDe = new java.util.LinkedHashMap<>(outDeRaw.size());
-            for (Map.Entry<String,INDArray> entry : outDeRaw.entrySet()) {
-                INDArray raw = entry.getValue();
-                outDe.put(entry.getKey(), raw != null ? raw.dup() : null);
-            }
-
-            // Close deserialized SameDiff now that we have independent copies of its outputs.
+            // Close deserialized SameDiff now that its outputs have been computed.
             // On CPU backends, do NOT close — deserialized.close() frees DataBuffers whose
             // heap memory allocatePrimary() may reuse, writing 65536-byte HOST_ALLOC_PADDING
             // canary zones (0xDEADBEEFCAFEBABEULL) that can corrupt live DataBuffer objects'
@@ -1089,8 +1080,10 @@ public class OpValidation {
                 Choice.class,
                 DropOut.class,
                 DropOutInverted.class,
+                GammaDistribution.class,
                 GaussianDistribution.class,
                 LogNormalDistribution.class,
+                PoissonDistribution.class,
                 ProbablisticMerge.class,
                 Range.class,
                 TruncatedNormalDistribution.class,

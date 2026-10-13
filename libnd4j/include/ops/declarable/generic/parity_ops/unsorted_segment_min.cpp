@@ -81,7 +81,9 @@ DECLARE_SHAPE_FN(unsorted_segment_min) {
 }
 
 DECLARE_TYPES(unsorted_segment_min) {
-  getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_DATA_DEPENDENT);
+  // HOST_READBACK: CUDA unsortedSegmentIndicesValidate reads the max segment index on the host.
+  getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_DATA_DEPENDENT |
+                               OP_TRAIT_HOST_READBACK);
   getOpDescriptor()
       ->setAllowedOutputTypes({ALL_FLOATS, ALL_INTS})
       ->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS})

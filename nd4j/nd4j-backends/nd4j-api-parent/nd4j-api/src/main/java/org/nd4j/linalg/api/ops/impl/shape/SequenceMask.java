@@ -110,6 +110,14 @@ public class SequenceMask extends DynamicCustomOp {
     }
 
     @Override
+    public void configureFromArguments() {
+        // calculateOutputDataTypes needs dataType back after deserialization: dArguments[0]
+        if (dArguments != null && !dArguments.isEmpty()) {
+            this.dataType = dArguments.get(0);
+        }
+    }
+
+    @Override
     public List<SDVariable> doDiff(List<SDVariable> grad){
         //Input is integer indices
         return Collections.singletonList(sameDiff.zerosLike(arg()));

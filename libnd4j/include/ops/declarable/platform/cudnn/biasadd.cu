@@ -19,18 +19,51 @@
 //
 // @author Adam Gibson
 //
-// cuDNN-based biasadd operation
+// cuDNN-based biasadd operation: output = input + bias broadcast along the channel axis (native: channel axis 1 when
+// B_ARG(0) is true, else the last axis), as one cuDNN call on the real input/output strides.
+//
+// No biasadd_bp helper: the former IMPL was gradI.assign(gradO) plus reduceAlongDimension(Sum), i.e. the native
+// biasadd_bp body itself with no cuDNN call, so it could never be faster than native.
 //
 
-#include <helpers/PointersManager.h>
-
 #include "cudnnUtils.h"
+
+#include <system/BackendNamespace.h>
+
+#include <algorithm>
+#include <limits>
+#include <vector>
 
 namespace sd {
 namespace ops {
 namespace platforms {
+SD_BACKEND_PLATFORMS_INLINE_NAMESPACE_BEGIN
 
 //////////////////////////////////////////////////////////////////////////
+// Descriptor axis order: [axis 0, channel axis, remaining axes in order]; for a rank-1 input the only axis is the
+// channel. The bias descriptor puts its C elements on the channel position and 1 everywhere else, so cuDNN broadcasts
+// it exactly as native addBias does.
+static std::vector<int> biasaddAxes(int rank, int channelDim) {
+  std::vector<int> axes;
+  axes.push_back(0);
+  if (channelDim != 0) axes.push_back(channelDim);
+  for (int i = 1; i < rank; ++i)
+    if (i != channelDim) axes.push_back(i);
+  return axes;
+}
+
+static void setBiasDescriptor(CudnnTensor& desc, cudnnDataType_t dataType, NDArray* bias, int channelPos,
+                              int nbDims) {
+  const int numChannels = static_cast<int>(bias->lengthOf());
+  const int biasStride = numChannels == 1 ? 1 : static_cast<int>(bias->strideAt(0));
+  std::vector<int> dims(static_cast<size_t>(nbDims), 1);
+  // unit positions take the extent of the whole bias view as their stride: positive and never aliasing an element
+  std::vector<int> strides(static_cast<size_t>(nbDims), numChannels * biasStride);
+  dims[channelPos] = numChannels;
+  strides[channelPos] = biasStride;
+  desc.set(dataType, nbDims, dims.data(), strides.data());
+}
+
 static void biasaddCUDNN(const LaunchContext* context, NDArray* input, NDArray* bias, NDArray* output, bool isNCHW) {
   auto handle = reinterpret_cast<cudnnHandle_t*>(context->getCuDnnHandle());
   auto stream = cudnnCaptureAwareStream(context->getCudaStream());
@@ -38,83 +71,45 @@ static void biasaddCUDNN(const LaunchContext* context, NDArray* input, NDArray* 
 
   const cudnnDataType_t dataType = cudnnDataType(input->dataType());
   const int rank = input->rankOf();
-
-  // For NCHW: channel is dim 1, for NHWC: channel is last dim
   const int channelDim = isNCHW ? 1 : rank - 1;
-  const LongType numChannels = input->sizeAt(channelDim);
+  const std::vector<int> axes = biasaddAxes(rank, channelDim);
+  const int channelPos = channelDim == 0 ? 0 : 1;
+  const int nbDims = std::max(static_cast<int>(axes.size()), 4);
 
-  PointersManager manager(context, __func__);
+  CudnnTensor xDesc, zDesc, bDesc;
+  setCudnnTensorFromArray(xDesc, dataType, *input, axes);
+  setCudnnTensorFromArray(zDesc, dataType, *output, axes);
+  setBiasDescriptor(bDesc, dataType, bias, channelPos, nbDims);
 
-  // Create input/output tensor descriptor
-  CudnnTensor xDesc;
+  // float scaling factors for HALF/FLOAT data, double for DOUBLE data
+  static const float one32 = 1.0f, zero32 = 0.0f;
+  static const double one64 = 1.0, zero64 = 0.0;
+  const bool useDouble = dataType == CUDNN_DATA_DOUBLE;
+  const void* one = useDouble ? reinterpret_cast<const void*>(&one64) : reinterpret_cast<const void*>(&one32);
+  const void* zero = useDouble ? reinterpret_cast<const void*>(&zero64) : reinterpret_cast<const void*>(&zero32);
 
-  if (rank == 4) {
-    // Standard 4D case (images)
-    const LongType bS = input->sizeAt(0);
-    const LongType C = isNCHW ? input->sizeAt(1) : input->sizeAt(3);
-    const LongType H = isNCHW ? input->sizeAt(2) : input->sizeAt(1);
-    const LongType W = isNCHW ? input->sizeAt(3) : input->sizeAt(2);
+  NDArray::prepareSpecialUse({output}, {input, bias});
 
-    cudnnTensorFormat_t format = isNCHW ? CUDNN_TENSOR_NCHW : CUDNN_TENSOR_NHWC;
-    xDesc.set4D(format, dataType, bS, C, H, W);
-  } else if (rank == 5) {
-    // 5D case (3D convolutions)
-    std::vector<int> dims(rank);
-    std::vector<int> strides(rank);
-    for (int i = 0; i < rank; i++) {
-      dims[i] = static_cast<int>(input->sizeAt(i));
-      strides[i] = static_cast<int>(input->strideAt(i));
-    }
-    xDesc.set(dataType, rank, dims.data(), strides.data());
-  } else if (rank == 3) {
-    // 3D case (sequences) - reshape to 4D
-    const LongType bS = input->sizeAt(0);
-    const LongType C = isNCHW ? input->sizeAt(1) : input->sizeAt(2);
-    const LongType W = isNCHW ? input->sizeAt(2) : input->sizeAt(1);
-
-    cudnnTensorFormat_t format = isNCHW ? CUDNN_TENSOR_NCHW : CUDNN_TENSOR_NHWC;
-    xDesc.set4D(format, dataType, bS, C, 1, W);
-  } else if (rank == 2) {
-    // 2D case (fully connected) - [batch, features]
-    const LongType bS = input->sizeAt(0);
-    const LongType C = input->sizeAt(1);
-    xDesc.set4D(CUDNN_TENSOR_NCHW, dataType, bS, C, 1, 1);
+  if (output->specialBuffer() == input->specialBuffer()) {
+    // in place (the CHECK admits aliasing only with identical layouts): output += bias
+    CHECK_CUDNN_FAILURE_MSG(STRINGIZE(cudnnAddTensor),
+                            cudnnAddTensor(*handle, one, bDesc, bias->specialBuffer(), one, zDesc,
+                                           output->specialBuffer()));
   } else {
-    THROW_EXCEPTION("biasaddCUDNN: unsupported input rank");
+    // output = input + bias in one pass: B broadcasts over every non-channel axis, C is written, never read (beta 0)
+    OpTensorDesc opDesc;
+    opDesc.set(CUDNN_OP_TENSOR_ADD, useDouble ? CUDNN_DATA_DOUBLE : CUDNN_DATA_FLOAT, CUDNN_PROPAGATE_NAN);
+    CHECK_CUDNN_FAILURE_MSG(STRINGIZE(cudnnOpTensor),
+                            cudnnOpTensor(*handle, opDesc, one, xDesc, input->specialBuffer(), one, bDesc,
+                                          bias->specialBuffer(), zero, zDesc, output->specialBuffer()));
   }
 
-  // Create bias tensor descriptor [1, C, 1, 1]
-  CudnnTensor bDesc;
-  bDesc.set4D(CUDNN_TENSOR_NCHW, dataType, 1, numChannels, 1, 1);
-
-  // Scaling parameters
-  static const float alpha32 = 1.0f;
-  static const double alpha64 = 1.0;
-  const void* alpha = input->sizeOfT() <= 4 ? reinterpret_cast<const void*>(&alpha32) : reinterpret_cast<const void*>(&alpha64);
-
-  // First copy input to output if they're different
-  if (input != output && input->specialBuffer() != output->specialBuffer()) {
-    NDArray::prepareSpecialUse({output}, {input});
-    cudaMemcpyAsync(output->specialBuffer(), input->specialBuffer(),
-                    input->lengthOf() * input->sizeOfT(), cudaMemcpyDeviceToDevice,
-                    stream);
-    NDArray::registerSpecialUse({output}, {input});
-  }
-
-  NDArray::prepareSpecialUse({output}, {bias});
-
-  // Add bias using cudnnAddTensor: C = alpha * A + C
-  CHECK_CUDNN_FAILURE_MSG(
-      STRINGIZE(cudnnAddTensor),
-      cudnnAddTensor(*handle, alpha, bDesc, bias->specialBuffer(), alpha, xDesc, output->specialBuffer()));
-
-  if (!tl_graphExecutionActive && !tl_dspReplayActive) {
-    auto cudaErr = cudaStreamSynchronize(stream);
-    if (cudaErr != 0) { std::string msg = "biasaddCUDNN: cudaStreamSynchronize failed!; Error code: [" + std::to_string(cudaErr) + "]"; THROW_EXCEPTION(msg.c_str()); }
-  }
-
-  NDArray::registerSpecialUse({output}, {bias});
+  NDArray::registerSpecialUse({output}, {input, bias});
 }
+
+// Op macros below open SD_NS themselves (platform_boilerplate.h) — the
+// file-level wrap must end before them or SD_NS nests inside itself.
+SD_BACKEND_PLATFORMS_INLINE_NAMESPACE_END
 
 //////////////////////////////////////////////////////////////////////////
 PLATFORM_IMPL(biasadd, ENGINE_CUDA) {
@@ -130,69 +125,38 @@ PLATFORM_IMPL(biasadd, ENGINE_CUDA) {
 }
 
 //////////////////////////////////////////////////////////////////////////
+// cudnnOpTensor / cudnnAddTensor: one dtype for every operand, at most 5 descriptor dimensions, B dims equal to C's or
+// 1, real strides. Aliasing input and output is admitted only as an exact in-place call (same strides and offset).
 PLATFORM_CHECK(biasadd, ENGINE_CUDA) {
   auto input = INPUT_VARIABLE(0);
   auto bias = INPUT_VARIABLE(1);
   auto output = OUTPUT_VARIABLE(0);
 
   const bool isNCHW = !block.getBArguments()->empty() ? B_ARG(0) : false;
-  const int channelDim = isNCHW ? 1 : input->rankOf() - 1;
+  const int rank = input->rankOf();
+  const int channelDim = isNCHW ? 1 : rank - 1;
+  const bool aliased = !input->isEmpty() && !output->isEmpty() && input->specialBuffer() == output->specialBuffer();
+  const bool exactAlias = !aliased || (input->offset() == output->offset() && input->isSameShapeStrict(*output));
 
   Requirements req("CUDNN BIASADD OP");
   req.expectIn(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0), {HALF, FLOAT32, DOUBLE}) &&
       req.expectEq(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0),
                    makeInfoVariable(bias->dataType(), TYPE_MSG_INPUT1)) &&
+      req.expectEq(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0),
+                   makeInfoVariable(output->dataType(), TYPE_MSG_OUTPUT0)) &&
+      req.expectIn(makeInfoVariable(rank, RANK_MSG_INPUT0), {1, 2, 3, 4, 5}) &&
+      req.expectLess(makeInfoVariable(channelDim, "channel axis"), makeInfoVariable(rank, RANK_MSG_INPUT0)) &&
       req.expectEq(makeInfoVariable(bias->rankOf(), RANK_MSG_INPUT1), 1) &&
       req.expectEq(makeInfoVariable(bias->sizeAt(0), "bias size"),
                    makeInfoVariable(input->sizeAt(channelDim), "input channel size")) &&
-      req.expectIn(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT0), {2, 3, 4, 5}) &&
-      req.expectEq(makeInfoVariable(input->ordering(), ORDERING_MSG_INPUT0), 'c');
-
-  req.logTheSuccess();
-  return req;
-}
-
-//////////////////////////////////////////////////////////////////////////
-// Backward pass for biasadd - gradients for input and bias
-PLATFORM_IMPL(biasadd_bp, ENGINE_CUDA) {
-  auto input = INPUT_VARIABLE(0);
-  auto bias = INPUT_VARIABLE(1);
-  auto gradO = INPUT_VARIABLE(2);
-
-  auto gradI = OUTPUT_VARIABLE(0);
-  auto gradB = OUTPUT_VARIABLE(1);
-
-  const bool isNCHW = !block.getBArguments()->empty() ? B_ARG(0) : false;
-  const int channelDim = isNCHW ? 1 : input->rankOf() - 1;
-
-  // Gradient w.r.t. input is just gradO (identity)
-  if (gradI != gradO) {
-    gradI->assign(gradO);
-  }
-
-  // Gradient w.r.t. bias is sum of gradO along all dimensions except channel
-  std::vector<LongType> reduceDims;
-  for (int i = 0; i < input->rankOf(); i++) {
-    if (i != channelDim) {
-      reduceDims.push_back(i);
-    }
-  }
-
-  gradO->reduceAlongDimension(reduce::Sum, gradB, &reduceDims, false);
-
-  return Status::OK;
-}
-
-//////////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(biasadd_bp, ENGINE_CUDA) {
-  auto input = INPUT_VARIABLE(0);
-  auto gradO = INPUT_VARIABLE(2);
-
-  Requirements req("CUDNN BIASADD_BP OP");
-  req.expectIn(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0), {HALF, FLOAT32, DOUBLE}) &&
-      req.expectEq(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0),
-                   makeInfoVariable(gradO->dataType(), TYPE_MSG_INPUT2)) &&
-      req.expectIn(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT0), {2, 3, 4, 5});
+      req.expectTrue(makeInfoVariable(input->isSameShape(output), "SAME_SHAPE_OUTPUT")) &&
+      req.expectTrue(makeInfoVariable(cudnnStridesRepresentable(input), "STRIDES_INPUT0")) &&
+      req.expectTrue(makeInfoVariable(cudnnStridesRepresentable(bias), "STRIDES_INPUT1")) &&
+      req.expectTrue(makeInfoVariable(cudnnStridesRepresentable(output), "STRIDES_OUTPUT0")) &&
+      req.expectLessEq(makeInfoVariable(bias->lengthOf() * std::max<LongType>(bias->strideAt(0), 1), "bias extent"),
+                       makeInfoVariable(static_cast<LongType>(std::numeric_limits<int>::max()), "INT_MAX")) &&
+      req.expectTrue(makeInfoVariable(exactAlias, "EXACT_IN_PLACE"),
+                     "an output sharing the input buffer must have the input's offset and strides");
 
   req.logTheSuccess();
   return req;

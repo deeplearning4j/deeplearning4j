@@ -43,15 +43,35 @@ public class TriangularSolve extends DynamicCustomOp {
         addBArgument(lower, adjoint);
     }
 
-    public TriangularSolve(SameDiff sameDiff, SDVariable matrix, SDVariable rhs,
-                           SDVariable lower, SDVariable adjoint) {
-        super(sameDiff, new SDVariable[] {matrix, rhs, lower, adjoint});
-    }
-
+    /**
+     * triangular_solve takes the matrix and the right hand side as inputs; lower and adjoint are B_ARG(0) and
+     * B_ARG(1).
+     */
     public TriangularSolve(SameDiff sameDiff, SDVariable matrix, SDVariable rhs,
                            boolean lower, boolean adjoint) {
         super(sameDiff, new SDVariable[] {matrix, rhs});
         addBArgument(lower, adjoint);
+    }
+
+    /**
+     * @deprecated lower and adjoint are boolean arguments of triangular_solve, not inputs: the op never reads
+     * inputs 2 and 3, so passing the flags as variables silently fell back to the defaults. The flags must be
+     * constant scalars here and are passed on as B_ARG(0)/B_ARG(1). Use
+     * {@link #TriangularSolve(SameDiff, SDVariable, SDVariable, boolean, boolean)}.
+     */
+    @Deprecated
+    public TriangularSolve(SameDiff sameDiff, SDVariable matrix, SDVariable rhs,
+                           SDVariable lower, SDVariable adjoint) {
+        this(sameDiff, matrix, rhs, constantFlag(lower, "lower"), constantFlag(adjoint, "adjoint"));
+    }
+
+    private static boolean constantFlag(SDVariable flag, String name) {
+        Preconditions.checkArgument(flag != null, "triangular_solve: %s must not be null", name);
+        INDArray value = flag.getArr();
+        Preconditions.checkArgument(value != null && value.length() == 1,
+                "triangular_solve: %s is a boolean argument of the op and must be a constant scalar, got variable %s",
+                name, flag.name());
+        return value.getDouble(0) != 0.0;
     }
 
     @Override

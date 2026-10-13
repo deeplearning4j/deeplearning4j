@@ -20,6 +20,7 @@
 package org.eclipse.deeplearning4j.nd4j.backends;
 
 import lombok.extern.slf4j.Slf4j;
+import org.bytedeco.javacpp.LongPointer;
 import org.bytedeco.javacpp.Pointer;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
@@ -42,6 +43,7 @@ import org.nd4j.linalg.api.ops.impl.transforms.pairwise.arithmetic.AddOp;
 import org.nd4j.linalg.api.rng.Random;
 import org.nd4j.linalg.api.shape.TadPack;
 import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.nativeblas.MultiBackendNativeOpsHolder;
 import org.nd4j.nativeblas.NativeOps;
 
 import java.util.ArrayList;
@@ -69,15 +71,19 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  *
  * <h2>Failure injection tests (ADR-0112 T2 §2)</h2>
  * <ul>
- *   <li>The device-memory budget is a hard limit: an allocation beyond it must fail
- *       immediately instead of spilling into host-visible memory.</li>
+ *   <li>The device-memory budget follows CudaMemoryPool's contract: an allocation that
+ *       would push the device's pool-used bytes past it is routed through the shared
+ *       out-of-memory failover policy, its placement is recorded and reported, and only
+ *       failover Step 3's host/pinned-host limits are hard failures.</li>
  *   <li>Fence-deferred frees permit safe allocation reuse without dereferencing opaque
  *       device addresses from the host.</li>
  * </ul>
  *
  * <p>The native probes expose pool identity, exact Vulkan memory-property flags for an
- * allocation, and pending retire-list depth. The device legs below assert those contracts
- * directly; no allocator tier or host-memory fallback is accepted.</p>
+ * allocation, its failover placement, the calling thread's allocation report, and pending
+ * retire-list depth. The device legs below assert those contracts directly: ordinary
+ * allocations are DEVICE_LOCAL, and host memory appears only as a recorded failover
+ * placement.</p>
  *
  * <p>Run with:
  * <pre>
@@ -91,8 +97,12 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 @DisplayName("VulkanMultiDevice contract (ADR-0111 §6, ADR-0112 T2)")
 public class VulkanMultiDeviceTest {
 
-    private static final String VULKAN_BINDINGS_CLASS = "org.nd4j.linalg.vulkan.bindings.Nd4jVulkan";
     private static final int VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT = 0x00000001;
+    private static final int VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT = 0x00000002;
+    private static final int VK_MEMORY_PROPERTY_HOST_COHERENT_BIT = 0x00000004;
+    /** vulkanGetAllocationFailoverPlacement values (VulkanFailoverPlacement). */
+    private static final int PLACEMENT_DEVICE = 0;
+    private static final int PLACEMENT_PINNED_HOST = 2;
     private static final WorkspaceConfiguration TWO_DEVICE_WORKSPACE =
             WorkspaceConfiguration.builder()
                     .initialSize(1024L * 1024L)
@@ -104,10 +114,14 @@ public class VulkanMultiDeviceTest {
                     .policySpill(SpillPolicy.FAIL)
                     .build();
 
-    private static Object nativeOps;
+    private static NativeOps nativeOps;
     private static boolean vulkanClassAvailable = false;
-    private static boolean vulkanDevicePresent = false;
+    private static VulkanTestDevices.Selection selection;
     private static int deviceCount = 0;
+    /** The selected Vulkan device under test (see {@link VulkanTestDevices}). */
+    private static int callerDevice = -1;
+    /** The first enumerated Vulkan device other than {@link #callerDevice}; -1 when none. */
+    private static int peerDevice = -1;
 
     private static float canonicalUniform(long seed, int index) {
         int s0 = (int) seed;
@@ -122,86 +136,109 @@ public class VulkanMultiDeviceTest {
     @BeforeAll
     static void initNativeOps() {
         try {
-            Class<?> cls = Class.forName(VULKAN_BINDINGS_CLASS);
-            nativeOps = cls.getDeclaredConstructor().newInstance();
-            deviceCount = (int) cls.getMethod("getAvailableDevices").invoke(nativeOps);
-            vulkanClassAvailable = true;
-            vulkanDevicePresent = (deviceCount > 0);
-            log.info("VulkanMultiDeviceTest: deviceCount={}", deviceCount);
-        } catch (Exception e) {
+            nativeOps = VulkanTestDevices.vulkanOps();
+            if (nativeOps != null) {
+                deviceCount = nativeOps.getAvailableDevices();
+                vulkanClassAvailable = true;
+            }
+        } catch (RuntimeException e) {
             log.warn("VulkanMultiDeviceTest: bindings unavailable: {} {}",
                     e.getClass().getSimpleName(), e.getMessage());
             nativeOps = null;
             vulkanClassAvailable = false;
-            vulkanDevicePresent = false;
+            return;
         }
+        if (nativeOps == null) {
+            log.info("VulkanMultiDeviceTest: Vulkan backend not loaded; available backends={}",
+                    MultiBackendNativeOpsHolder.getInstance().getAvailableBackendTypes());
+            return;
+        }
+        selection = VulkanTestDevices.select(nativeOps);
+        if (selection != null) {
+            callerDevice = selection.deviceId();
+            for (int candidate : VulkanTestDevices.deviceIds(nativeOps)) {
+                if (candidate != callerDevice) {
+                    peerDevice = candidate;
+                    break;
+                }
+            }
+        }
+        log.info("VulkanMultiDeviceTest: deviceCount={} selected={} peerDevice={}",
+                deviceCount, selection, peerDevice);
     }
 
     // ── skip helpers ─────────────────────────────────────────────────────────
 
     private static void requireVulkanClass() {
         assumeTrue(vulkanClassAvailable,
-                "Vulkan NativeOps class not available — run with -Ptest-vulkan.");
+                "Vulkan NativeOps binding not available — run with -Ptest-vulkan.");
     }
 
-    private static void requireAtLeastOneDevice() {
+    /** Skips without an enumerated device; returns the selected device under test. */
+    private static int requireAtLeastOneDevice() {
         requireVulkanClass();
-        assumeTrue(vulkanDevicePresent, "No Vulkan devices enumerated — skipping device leg.");
+        assumeTrue(selection != null, "No Vulkan devices enumerated — skipping device leg.");
+        return callerDevice;
     }
 
     private static void requireAtLeastTwoDevices() {
-        requireVulkanClass();
+        requireAtLeastOneDevice();
         assumeTrue(deviceCount >= 2,
                 "Only " + deviceCount + " Vulkan device(s) enumerated; multi-device "
                 + "isolation tests require >= 2 (lavapipe + discrete counts as 2).");
+        assertTrue(peerDevice >= 0 && peerDevice != callerDevice,
+                "With " + deviceCount + " Vulkan devices a peer distinct from the selected device "
+                        + callerDevice + " must exist, got " + peerDevice);
     }
 
-    // ── reflection helpers ────────────────────────────────────────────────────
+    // ── binding helpers ───────────────────────────────────────────────────────
 
-    private int invokeInt(String method) throws Exception {
-        return (int) nativeOps.getClass().getMethod(method).invoke(nativeOps);
-    }
-
-    private int invokeIntArg(String method, int arg) throws Exception {
-        return (int) nativeOps.getClass().getMethod(method, int.class).invoke(nativeOps, arg);
-    }
-
-    private long invokeLongArg(String method, int arg) throws Exception {
-        return (long) nativeOps.getClass().getMethod(method, int.class).invoke(nativeOps, arg);
-    }
-
-    private long invokeLong(String method) throws Exception {
-        return (long) nativeOps.getClass().getMethod(method).invoke(nativeOps);
-    }
-
-    private String invokeStringArg(String method, int arg) throws Exception {
-        return (String) nativeOps.getClass().getMethod(method, int.class).invoke(nativeOps, arg);
-    }
-
-    private Pointer mallocDevice(long size, int deviceId) throws Exception {
-        return (Pointer) nativeOps.getClass()
-                .getMethod("mallocDevice", long.class, int.class, int.class)
-                .invoke(nativeOps, size, deviceId, 0);
-    }
-
-    private int freeDevice(Pointer ptr, int deviceId) throws Exception {
-        return (int) nativeOps.getClass()
-                .getMethod("freeDevice", Pointer.class, int.class)
-                .invoke(nativeOps, ptr, deviceId);
-    }
-
-    private int invokeIntPtrInt(String method, Pointer ptr, int deviceId) throws Exception {
-        return (int) nativeOps.getClass()
-                .getMethod(method, Pointer.class, int.class)
-                .invoke(nativeOps, ptr, deviceId);
+    private Pointer mallocDevice(long size, int deviceId) {
+        return nativeOps.mallocDevice(size, deviceId, 0);
     }
 
     private static boolean isNull(Pointer pointer) {
         return pointer == null || pointer.isNull();
     }
 
-    private int invokeIntIntArg(String method, int deviceId) throws Exception {
-        return (int) nativeOps.getClass().getMethod(method, int.class).invoke(nativeOps, deviceId);
+    /** This process's live pool-used bytes on a device (CUDA's poolUsed). */
+    private long poolUsedBytes(int deviceId) {
+        try (LongPointer used = new LongPointer(1);
+             LongPointer reserved = new LongPointer(1)) {
+            nativeOps.getMemoryPoolStats(deviceId, used, reserved);
+            return used.get(0);
+        }
+    }
+
+    /** The calling thread's last Vulkan allocation report (empty for an ordinary allocation). */
+    private String lastAllocationReport() {
+        String report = nativeOps.vulkanGetLastAllocationError();
+        return report == null ? "" : report;
+    }
+
+    private String lastErrorMessage() {
+        String message = nativeOps.lastErrorMessage();
+        return message == null ? "" : message;
+    }
+
+    /**
+     * Drains the device's default execution stream (where freeDevice retires an allocation)
+     * and waits for the pinned-host failover count to reach the expected value: a retired
+     * failover allocation releases its pinned bytes when its reclaim runs.
+     */
+    private void awaitPinnedHostBytes(int deviceId, long expected, String context)
+            throws InterruptedException {
+        selectDevice(deviceId);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        long observed;
+        do {
+            assertEquals(1, nativeOps.streamSynchronize(null),
+                    "streamSynchronize on device " + deviceId + " failed: " + lastErrorMessage());
+            observed = nativeOps.getPinnedHostBytesUsed();
+            if (observed == expected) return;
+            Thread.sleep(5);
+        } while (System.nanoTime() < deadline);
+        assertEquals(expected, observed, context);
     }
 
     private static void requireVulkanFactory() {
@@ -210,11 +247,11 @@ public class VulkanMultiDeviceTest {
                         + Nd4j.getNDArrayFactory().getClass().getName());
     }
 
-    private void selectDevice(int deviceId) throws Exception {
-        assertEquals(1, invokeIntArg("setDevice", deviceId),
+    private void selectDevice(int deviceId) {
+        assertEquals(1, nativeOps.setDevice(deviceId),
                 "setDevice(" + deviceId + ") must succeed");
         Nd4j.getAffinityManager().setDeviceForCurrentThread(deviceId);
-        assertEquals(deviceId, invokeInt("getDevice"),
+        assertEquals(deviceId, nativeOps.getDevice(),
                 "Native Vulkan device selection did not persist");
         assertEquals(deviceId, Nd4j.getAffinityManager().getDeviceForCurrentThread(),
                 "ND4J affinity did not select Vulkan device " + deviceId);
@@ -230,11 +267,9 @@ public class VulkanMultiDeviceTest {
         return pointer;
     }
 
-    private void assertOwnedByDevice(Pointer pointer, int ownerDevice, String role)
-            throws Exception {
+    private void assertOwnedByDevice(Pointer pointer, int ownerDevice, String role) {
         for (int candidate = 0; candidate < deviceCount; candidate++) {
-            int flags = invokeIntPtrInt(
-                    "vulkanGetAllocationMemoryPropertyFlags", pointer, candidate);
+            int flags = nativeOps.vulkanGetAllocationMemoryPropertyFlags(pointer, candidate);
             if (candidate == ownerDevice) {
                 assertTrue(flags >= 0,
                         role + " is not owned by Vulkan device " + ownerDevice);
@@ -260,10 +295,10 @@ public class VulkanMultiDeviceTest {
      */
     @Test
     @DisplayName("(contract) getAvailableDevices() is stable across two consecutive calls")
-    void testEnumerationCountStable() throws Exception {
+    void testEnumerationCountStable() {
         requireVulkanClass();
-        int count1 = invokeInt("getAvailableDevices");
-        int count2 = invokeInt("getAvailableDevices");
+        int count1 = nativeOps.getAvailableDevices();
+        int count2 = nativeOps.getAvailableDevices();
         assertEquals(count1, count2,
                 "getAvailableDevices() returned different counts on consecutive calls: "
                 + count1 + " vs " + count2 + " — enumeration is not stable");
@@ -277,15 +312,15 @@ public class VulkanMultiDeviceTest {
      */
     @Test
     @DisplayName("(device) device names are stable across two consecutive enumerations")
-    void testDeviceNamesStable() throws Exception {
+    void testDeviceNamesStable() {
         requireAtLeastOneDevice();
         List<String> names1 = new ArrayList<>();
         List<String> names2 = new ArrayList<>();
         for (int i = 0; i < deviceCount; i++) {
-            names1.add(invokeStringArg("getDeviceName", i));
+            names1.add(nativeOps.getDeviceName(i));
         }
         for (int i = 0; i < deviceCount; i++) {
-            names2.add(invokeStringArg("getDeviceName", i));
+            names2.add(nativeOps.getDeviceName(i));
         }
         assertEquals(names1, names2,
                 "Device name list changed between two consecutive enumerations — "
@@ -298,69 +333,81 @@ public class VulkanMultiDeviceTest {
     // =========================================================================
 
     /**
-     * When exactly one Vulkan device is enumerated, setDevice(0)/getDevice() must work
-     * from two concurrent threads without race conditions. ADR-0111 §2: per-thread
-     * binding must be thread-local, not shared.
+     * setDevice/getDevice on the selected Vulkan device must work from two concurrent
+     * threads without race conditions. ADR-0111 §2: per-thread binding must be
+     * thread-local, not shared.
      */
     @Test
     @DisplayName("(device-single) two-thread device binding is thread-local (single-device subset)")
-    void testTwoThreadDeviceBindingSingleDevice() throws Exception {
-        requireAtLeastOneDevice();
+    void testTwoThreadDeviceBindingSingleDevice() {
+        final int device = requireAtLeastOneDevice();
         // This test exercises single-device multi-threaded binding.
-        // For multi-device isolation see testPerDeviceIsolationAllocsDisjoint().
+        // For multi-device isolation see testPerDeviceAllocationOwnership().
         AtomicInteger t1Dev = new AtomicInteger(-1);
         AtomicInteger t2Dev = new AtomicInteger(-1);
         AtomicReference<Throwable> err = new AtomicReference<>();
         CountDownLatch latch = new CountDownLatch(1);
 
-        Runnable bindTo0 = () -> {
+        Runnable bindToSelected = () -> {
+            int previous = -1;
             try {
                 latch.await();
-                nativeOps.getClass().getMethod("setDevice", int.class).invoke(nativeOps, 0);
-                int dev = invokeInt("getDevice");
+                previous = nativeOps.getDevice();
+                assertEquals(1, nativeOps.setDevice(device),
+                        "setDevice(" + device + ") failed: " + lastErrorMessage());
+                int dev = nativeOps.getDevice();
                 if (t1Dev.compareAndSet(-1, dev)) {
                     log.info("Thread {}: bound to device {}", Thread.currentThread().getId(), dev);
                 } else {
                     t2Dev.set(dev);
                     log.info("Thread {}: bound to device {}", Thread.currentThread().getId(), dev);
                 }
-            } catch (Throwable t) { err.set(t); }
+            } catch (Throwable t) {
+                err.compareAndSet(null, t);
+            } finally {
+                if (previous >= 0) {
+                    nativeOps.setDevice(previous);
+                }
+            }
         };
 
-        CompletableFuture<Void> first = CompletableFuture.runAsync(bindTo0);
-        CompletableFuture<Void> second = CompletableFuture.runAsync(bindTo0);
+        CompletableFuture<Void> first = CompletableFuture.runAsync(bindToSelected);
+        CompletableFuture<Void> second = CompletableFuture.runAsync(bindToSelected);
         latch.countDown();
         CompletableFuture.allOf(first, second).join();
 
         assertNull(err.get(), "Exception in binding thread: " + err.get());
-        assertEquals(0, t1Dev.get(), "Thread 1 must see device 0 after setDevice(0)");
-        assertEquals(0, t2Dev.get(), "Thread 2 must see device 0 after setDevice(0)");
+        assertEquals(device, t1Dev.get(),
+                "Thread 1 must see device " + device + " after setDevice(" + device + ")");
+        assertEquals(device, t2Dev.get(),
+                "Thread 2 must see device " + device + " after setDevice(" + device + ")");
         log.info("Two-thread binding (single device): t1={} t2={}", t1Dev.get(), t2Dev.get());
     }
 
     /**
-     * Allocate 256 small buffers on device 0 and free them. Must not crash or return null.
-     * Single-device pool stress test that also exercises the retire-list reclaim path (Gap M4).
+     * Allocate 256 small buffers on the selected device and free them. Must not crash or
+     * return null. Single-device pool stress test that also exercises the retire-list
+     * reclaim path (Gap M4).
      */
     @Test
-    @DisplayName("(device-single) 256 allocate/free cycles on device 0 without crash")
-    void testManyAllocFreeOnDevice0() throws Exception {
-        requireAtLeastOneDevice();
+    @DisplayName("(device-single) 256 allocate/free cycles on the selected device without crash")
+    void testManyAllocFreeOnSelectedDevice() {
+        final int device = requireAtLeastOneDevice();
         final int N = 256;
         final long SIZE = 512L;
         List<Pointer> ptrs = new ArrayList<>(N);
         try {
             for (int i = 0; i < N; i++) {
-                Pointer ptr = mallocDevice(SIZE, 0);
+                Pointer ptr = mallocDevice(SIZE, device);
                 assertFalse(isNull(ptr), "mallocDevice returned null at iteration " + i);
                 ptrs.add(ptr);
             }
-            log.info("Allocated {} x {} bytes on device 0", N, SIZE);
+            log.info("Allocated {} x {} bytes on device {}", N, SIZE, device);
         } finally {
             for (Pointer ptr : ptrs) {
-                freeDevice(ptr, 0);
+                nativeOps.freeDevice(ptr, device);
             }
-            log.info("Freed {} buffers on device 0", ptrs.size());
+            log.info("Freed {} buffers on device {}", ptrs.size(), device);
         }
     }
 
@@ -374,28 +421,30 @@ public class VulkanMultiDeviceTest {
      */
     @Test
     @DisplayName("(device-multi>=2) allocation ownership is isolated by device")
-    void testPerDeviceAllocationOwnership() throws Exception {
+    void testPerDeviceAllocationOwnership() {
         requireAtLeastTwoDevices();
         final long SIZE = 4096L;
-        Pointer ptr0 = null;
-        Pointer ptr1 = null;
+        Pointer callerPtr = null;
+        Pointer peerPtr = null;
         try {
-            ptr0 = mallocDevice(SIZE, 0);
-            ptr1 = mallocDevice(SIZE, 1);
-            assertFalse(isNull(ptr0), "mallocDevice on device 0 returned null");
-            assertFalse(isNull(ptr1), "mallocDevice on device 1 returned null");
+            callerPtr = mallocDevice(SIZE, callerDevice);
+            peerPtr = mallocDevice(SIZE, peerDevice);
+            assertFalse(isNull(callerPtr), "mallocDevice on device " + callerDevice + " returned null");
+            assertFalse(isNull(peerPtr), "mallocDevice on device " + peerDevice + " returned null");
 
-            assertTrue(invokeIntPtrInt("vulkanGetAllocationMemoryPropertyFlags", ptr0, 0) >= 0,
-                    "Device 0 did not recognize its own allocation");
-            assertEquals(-1, invokeIntPtrInt("vulkanGetAllocationMemoryPropertyFlags", ptr0, 1),
-                    "Device 1 incorrectly claimed device 0's allocation");
-            assertTrue(invokeIntPtrInt("vulkanGetAllocationMemoryPropertyFlags", ptr1, 1) >= 0,
-                    "Device 1 did not recognize its own allocation");
-            assertEquals(-1, invokeIntPtrInt("vulkanGetAllocationMemoryPropertyFlags", ptr1, 0),
-                    "Device 0 incorrectly claimed device 1's allocation");
+            assertTrue(nativeOps.vulkanGetAllocationMemoryPropertyFlags(callerPtr, callerDevice) >= 0,
+                    "Device " + callerDevice + " did not recognize its own allocation");
+            assertEquals(-1, nativeOps.vulkanGetAllocationMemoryPropertyFlags(callerPtr, peerDevice),
+                    "Device " + peerDevice + " incorrectly claimed device " + callerDevice
+                            + "'s allocation");
+            assertTrue(nativeOps.vulkanGetAllocationMemoryPropertyFlags(peerPtr, peerDevice) >= 0,
+                    "Device " + peerDevice + " did not recognize its own allocation");
+            assertEquals(-1, nativeOps.vulkanGetAllocationMemoryPropertyFlags(peerPtr, callerDevice),
+                    "Device " + callerDevice + " incorrectly claimed device " + peerDevice
+                            + "'s allocation");
         } finally {
-            if (!isNull(ptr0)) freeDevice(ptr0, 0);
-            if (!isNull(ptr1)) freeDevice(ptr1, 1);
+            if (!isNull(callerPtr)) nativeOps.freeDevice(callerPtr, callerDevice);
+            if (!isNull(peerPtr)) nativeOps.freeDevice(peerPtr, peerDevice);
         }
     }
 
@@ -406,13 +455,13 @@ public class VulkanMultiDeviceTest {
      */
     @Test
     @DisplayName("(device-multi>=2) each device reports independent positive total memory")
-    void testPerDeviceMemoryTotals() throws Exception {
+    void testPerDeviceMemoryTotals() {
         requireAtLeastTwoDevices();
         for (int i = 0; i < deviceCount; i++) {
-            long total = invokeLongArg("getDeviceTotalMemory", i);
-            long free  = invokeLongArg("getDeviceFreeMemory", i);
+            long total = nativeOps.getDeviceTotalMemory(i);
+            long free  = nativeOps.getDeviceFreeMemory(i);
             log.info("device {}: name='{}' totalMem={} MB freeMem={} MB",
-                    i, invokeStringArg("getDeviceName", i), total >> 20, free >> 20);
+                    i, nativeOps.getDeviceName(i), total >> 20, free >> 20);
             assertTrue(total > 0, "device " + i + " totalMemory must be > 0, got " + total);
             assertTrue(free >= 0, "device " + i + " freeMemory must be >= 0, got " + free);
             assertTrue(free <= total,
@@ -429,7 +478,7 @@ public class VulkanMultiDeviceTest {
      */
     @Test
     @DisplayName("(device-all) constant, shape, and TAD caches are device-keyed")
-    void testConstantShapeAndTadCachesAreDeviceKeyed() throws Exception {
+    void testConstantShapeAndTadCachesAreDeviceKeyed() {
         requireAtLeastOneDevice();
         requireVulkanFactory();
 
@@ -441,7 +490,7 @@ public class VulkanMultiDeviceTest {
         try {
             for (int deviceId = 0; deviceId < deviceCount; deviceId++) {
                 selectDevice(deviceId);
-                String deviceName = invokeStringArg("getDeviceName", deviceId);
+                String deviceName = nativeOps.getDeviceName(deviceId);
 
                 DataBuffer constantFirst = Nd4j.getExecutioner().createConstantBuffer(
                         constantValues, DataType.INT64);
@@ -456,7 +505,7 @@ public class VulkanMultiDeviceTest {
                 assertOwnedByDevice(constantFirstSpecial, deviceId,
                         "constant buffer on " + deviceName);
                 long deviceConstantBytes =
-                        invokeLongArg("getConstantCacheBytes", deviceId);
+                        nativeOps.getConstantCacheBytes(deviceId);
                 assertTrue(deviceConstantBytes > 0,
                         "Vulkan device " + deviceId + " reported an empty constant cache");
                 assertTrue(Nd4j.getConstantHandler().getCachedBytes()
@@ -478,13 +527,13 @@ public class VulkanMultiDeviceTest {
                     assertOwnedByDevice(firstShapeSpecial, deviceId,
                             "constant shape buffer on " + deviceName);
 
-                    long tadEntriesBefore = invokeLong("getTadCacheEntries");
+                    long tadEntriesBefore = nativeOps.getTadCacheEntries();
                     TadPack firstTad = Nd4j.getExecutioner().tadShapeInfoAndOffsets(
                             firstArray, tadDimensions);
-                    long tadEntriesAfterFirst = invokeLong("getTadCacheEntries");
+                    long tadEntriesAfterFirst = nativeOps.getTadCacheEntries();
                     TadPack secondTad = Nd4j.getExecutioner().tadShapeInfoAndOffsets(
                             firstArray, tadDimensions);
-                    long tadEntriesAfterSecond = invokeLong("getTadCacheEntries");
+                    long tadEntriesAfterSecond = nativeOps.getTadCacheEntries();
 
                     assertTrue(tadEntriesAfterFirst > tadEntriesBefore,
                             "The first TAD request on Vulkan device " + deviceId
@@ -528,26 +577,27 @@ public class VulkanMultiDeviceTest {
 
     @Test
     @DisplayName("(device-multi>=2) generic device release follows allocation ownership")
-    void testDeviceReleaseUsesAllocationOwner() throws Exception {
+    void testDeviceReleaseUsesAllocationOwner() {
         requireAtLeastTwoDevices();
         requireVulkanFactory();
 
         final int originalDevice = Nd4j.getAffinityManager().getDeviceForCurrentThread();
         Pointer allocation = null;
         try {
-            selectDevice(0);
+            selectDevice(callerDevice);
             allocation = Nd4j.getMemoryManager().allocate(
                     4096, MemoryKind.DEVICE, true);
-            assertFalse(isNull(allocation), "Device 0 allocation returned a null pointer");
-            assertOwnedByDevice(allocation, 0, "generic device allocation");
+            assertFalse(isNull(allocation),
+                    "Device " + callerDevice + " allocation returned a null pointer");
+            assertOwnedByDevice(allocation, callerDevice, "generic device allocation");
 
-            selectDevice(1);
+            selectDevice(peerDevice);
             Nd4j.getMemoryManager().release(allocation, MemoryKind.DEVICE);
             assertTrue(isNull(allocation),
                     "Cross-device release did not clear the caller's pointer");
         } finally {
             if (!isNull(allocation)) {
-                selectDevice(0);
+                selectDevice(callerDevice);
                 Nd4j.getMemoryManager().release(allocation, MemoryKind.DEVICE);
             }
             selectDevice(originalDevice);
@@ -561,7 +611,7 @@ public class VulkanMultiDeviceTest {
      */
     @Test
     @DisplayName("(device-all) real pairwise kernel executes on every Vulkan device")
-    void testRealKernelExecutesOnEveryDevice() throws Exception {
+    void testRealKernelExecutesOnEveryDevice() {
         requireAtLeastOneDevice();
         requireVulkanFactory();
         final int originalDevice = Nd4j.getAffinityManager().getDeviceForCurrentThread();
@@ -569,7 +619,7 @@ public class VulkanMultiDeviceTest {
         try {
             for (int deviceId = 0; deviceId < deviceCount; deviceId++) {
                 selectDevice(deviceId);
-                String deviceName = invokeStringArg("getDeviceName", deviceId);
+                String deviceName = nativeOps.getDeviceName(deviceId);
 
                 try (INDArray left = Nd4j.createFromArray(new float[]{1, 2, 3, 4});
                      INDArray right = Nd4j.createFromArray(new float[]{10, 20, 30, 40})) {
@@ -581,7 +631,7 @@ public class VulkanMultiDeviceTest {
                             "Left input shape was allocated on the wrong Vulkan device");
                     assertEquals(deviceId, right.shapeInfoDataBuffer().opaqueBuffer().deviceId(),
                             "Right input shape was allocated on the wrong Vulkan device");
-                    assertEquals(deviceId, invokeInt("getDevice"),
+                    assertEquals(deviceId, nativeOps.getDevice(),
                             "Array construction changed the current native Vulkan device");
                     assertEquals(deviceId, Nd4j.getAffinityManager().getDeviceForCurrentThread(),
                             "Array construction changed the Java Vulkan affinity");
@@ -609,7 +659,7 @@ public class VulkanMultiDeviceTest {
                     }
                 }
 
-                assertEquals(deviceId, invokeInt("getDevice"),
+                assertEquals(deviceId, nativeOps.getDevice(),
                         "Kernel execution changed the current Vulkan device");
                 log.info("Executed and verified real pairwise kernel on device {} ('{}')",
                         deviceId, deviceName);
@@ -626,12 +676,11 @@ public class VulkanMultiDeviceTest {
      */
     @Test
     @DisplayName("(device-multi>=2) custom op follows array device and restores caller device")
-    void testCustomOpFollowsArrayDeviceAndRestoresCallerDevice() throws Exception {
+    void testCustomOpFollowsArrayDeviceAndRestoresCallerDevice() {
         requireAtLeastTwoDevices();
         requireVulkanFactory();
         final int originalDevice = Nd4j.getAffinityManager().getDeviceForCurrentThread();
-        final int arrayDevice = 1;
-        final int callerDevice = 0;
+        final int arrayDevice = peerDevice;
 
         try {
             selectDevice(arrayDevice);
@@ -645,7 +694,7 @@ public class VulkanMultiDeviceTest {
                 selectDevice(callerDevice);
                 INDArray[] outputs = Nd4j.getExecutioner().exec(new AddOp(left, right));
                 assertEquals(1, outputs.length, "AddOp must produce exactly one output");
-                assertEquals(callerDevice, invokeInt("getDevice"),
+                assertEquals(callerDevice, nativeOps.getDevice(),
                         "Custom-op execution did not restore the caller's native Vulkan device");
                 assertEquals(callerDevice,
                         Nd4j.getAffinityManager().getDeviceForCurrentThread(),
@@ -676,12 +725,11 @@ public class VulkanMultiDeviceTest {
      */
     @Test
     @DisplayName("(device-multi>=2) shape inference follows array device and restores caller device")
-    void testShapeInferenceFollowsArrayDeviceAndRestoresCallerDevice() throws Exception {
+    void testShapeInferenceFollowsArrayDeviceAndRestoresCallerDevice() {
         requireAtLeastTwoDevices();
         requireVulkanFactory();
         final int originalDevice = Nd4j.getAffinityManager().getDeviceForCurrentThread();
-        final int arrayDevice = 1;
-        final int callerDevice = 0;
+        final int arrayDevice = peerDevice;
 
         try {
             selectDevice(arrayDevice);
@@ -691,7 +739,7 @@ public class VulkanMultiDeviceTest {
                 List<DataBuffer> outputShapes =
                         Nd4j.getExecutioner().calculateOutputShape(new AddOp(left, right));
 
-                assertEquals(callerDevice, invokeInt("getDevice"),
+                assertEquals(callerDevice, nativeOps.getDevice(),
                         "Shape inference did not restore the caller's native Vulkan device");
                 assertEquals(callerDevice,
                         Nd4j.getAffinityManager().getDeviceForCurrentThread(),
@@ -733,7 +781,7 @@ public class VulkanMultiDeviceTest {
         assertEquals(deviceCount, deviceMemoryManager.getContextProvider().getDeviceCount(),
                 "The shared device provider returned the wrong Vulkan device count");
 
-        NativeOps ops = (NativeOps) nativeOps;
+        NativeOps ops = nativeOps;
         CountDownLatch ready = new CountDownLatch(2);
         CountDownLatch start = new CountDownLatch(1);
         CountDownLatch submitted = new CountDownLatch(2);
@@ -747,8 +795,12 @@ public class VulkanMultiDeviceTest {
         AtomicLongArray timelineAfter = new AtomicLongArray(2);
 
         List<CompletableFuture<Void>> workers = new ArrayList<>(2);
-        for (int assignedDevice = 0; assignedDevice < 2; assignedDevice++) {
-            final int deviceId = assignedDevice;
+        // Worker slot 0 drives the selected device, slot 1 its peer; the per-slot arrays
+        // below are indexed by slot, never by device id.
+        final int[] pair = {callerDevice, peerDevice};
+        for (int workerSlot = 0; workerSlot < pair.length; workerSlot++) {
+            final int slot = workerSlot;
+            final int deviceId = pair[workerSlot];
             workers.add(CompletableFuture.runAsync(() -> {
                 Pointer event = null;
                 MemoryWorkspace workspace = null;
@@ -773,18 +825,18 @@ public class VulkanMultiDeviceTest {
                             "Device " + deviceId + " has no copy stream");
                     assertNotEquals(executionStream.address(), copyStream.address(),
                             "Device " + deviceId + " reused one stream for execution and copy");
-                    executionStreams.set(deviceId, executionStream.address());
-                    copyStreams.set(deviceId, copyStream.address());
+                    executionStreams.set(slot, executionStream.address());
+                    copyStreams.set(slot, copyStream.address());
 
                     event = ops.createEvent();
                     assertFalse(isNull(event), "Device " + deviceId + " failed to create an event");
-                    events.set(deviceId, event.address());
-                    commandPools.set(deviceId,
-                            invokeLongArg("vulkanGetThreadCommandPoolHandle", deviceId));
-                    assertNotEquals(0L, commandPools.get(deviceId),
+                    events.set(slot, event.address());
+                    commandPools.set(slot,
+                            nativeOps.vulkanGetThreadCommandPoolHandle(deviceId));
+                    assertNotEquals(0L, commandPools.get(slot),
                             "Device " + deviceId + " has no thread-local command pool");
-                    timelineBefore.set(deviceId,
-                            invokeLongArg("vulkanGetTimelineValue", deviceId));
+                    timelineBefore.set(slot,
+                            nativeOps.vulkanGetTimelineValue(deviceId));
 
                     String workspaceId = "vulkan-two-device-" + deviceId;
                     workspace = Nd4j.getWorkspaceManager()
@@ -837,7 +889,7 @@ public class VulkanMultiDeviceTest {
 
                         float[] randomValues = random.toFloatVector();
                         float[] resultValues = result.toFloatVector();
-                        randomSnapshots.set(deviceId, randomValues);
+                        randomSnapshots.set(slot, randomValues);
                         assertEquals(randomValues.length, resultValues.length);
                         boolean varied = false;
                         for (int index = 0; index < randomValues.length; index++) {
@@ -867,16 +919,16 @@ public class VulkanMultiDeviceTest {
                                         + " RNG kernel produced one repeated value");
                     }
 
-                    timelineAfter.set(deviceId,
-                            invokeLongArg("vulkanGetTimelineValue", deviceId));
-                    assertTrue(timelineAfter.get(deviceId) >= timelineBefore.get(deviceId),
+                    timelineAfter.set(slot,
+                            nativeOps.vulkanGetTimelineValue(deviceId));
+                    assertTrue(timelineAfter.get(slot) >= timelineBefore.get(slot),
                             "Device " + deviceId + " timeline moved backwards");
                     assertEquals(deviceId, ops.getDevice());
                     assertEquals(deviceId,
                             Nd4j.getAffinityManager().getDeviceForCurrentThread());
                     assertEquals(deviceId, Nd4j.getDeviceIdProvider().getDeviceId());
                 } catch (Throwable failure) {
-                    errors.set(deviceId, failure);
+                    errors.set(slot, failure);
                 } finally {
                     if (!readySignalled) {
                         ready.countDown();
@@ -886,13 +938,13 @@ public class VulkanMultiDeviceTest {
                     }
                     if (!isNull(event)) {
                         try {
-                            if (ops.destroyEvent(event) != 1 && errors.get(deviceId) == null) {
-                                errors.set(deviceId, new IllegalStateException(
+                            if (ops.destroyEvent(event) != 1 && errors.get(slot) == null) {
+                                errors.set(slot, new IllegalStateException(
                                         "Failed to destroy event for device " + deviceId));
                             }
                         } catch (Throwable cleanupFailure) {
-                            if (errors.get(deviceId) == null) {
-                                errors.set(deviceId, cleanupFailure);
+                            if (errors.get(slot) == null) {
+                                errors.set(slot, cleanupFailure);
                             }
                         }
                     }
@@ -900,8 +952,8 @@ public class VulkanMultiDeviceTest {
                         try {
                             Nd4j.getWorkspaceManager().destroyWorkspace(workspace);
                         } catch (Throwable cleanupFailure) {
-                            if (errors.get(deviceId) == null) {
-                                errors.set(deviceId, cleanupFailure);
+                            if (errors.get(slot) == null) {
+                                errors.set(slot, cleanupFailure);
                             }
                         }
                     }
@@ -909,8 +961,8 @@ public class VulkanMultiDeviceTest {
                         try {
                             rng.close();
                         } catch (Throwable cleanupFailure) {
-                            if (errors.get(deviceId) == null) {
-                                errors.set(deviceId, cleanupFailure);
+                            if (errors.get(slot) == null) {
+                                errors.set(slot, cleanupFailure);
                             }
                         }
                     }
@@ -924,19 +976,20 @@ public class VulkanMultiDeviceTest {
         CompletableFuture.allOf(workers.toArray(new CompletableFuture[0]))
                 .get(90, TimeUnit.SECONDS);
 
-        for (int deviceId = 0; deviceId < 2; deviceId++) {
-            assertNull(errors.get(deviceId),
-                    "Concurrent Vulkan worker " + deviceId + " failed: "
-                            + errors.get(deviceId));
+        for (int workerSlot = 0; workerSlot < pair.length; workerSlot++) {
+            assertNull(errors.get(workerSlot),
+                    "Concurrent Vulkan worker for device " + pair[workerSlot] + " failed: "
+                            + errors.get(workerSlot));
         }
-        float[] deviceZeroRandom = randomSnapshots.get(0);
-        float[] deviceOneRandom = randomSnapshots.get(1);
-        assertNotNull(deviceZeroRandom);
-        assertNotNull(deviceOneRandom);
-        assertEquals(deviceZeroRandom.length, deviceOneRandom.length);
+        String pairLabel = "Devices " + callerDevice + " and " + peerDevice;
+        float[] callerRandom = randomSnapshots.get(0);
+        float[] peerRandom = randomSnapshots.get(1);
+        assertNotNull(callerRandom);
+        assertNotNull(peerRandom);
+        assertEquals(callerRandom.length, peerRandom.length);
         boolean sameSequence = true;
-        for (int index = 0; index < deviceZeroRandom.length; index++) {
-            if (deviceZeroRandom[index] != deviceOneRandom[index]) {
+        for (int index = 0; index < callerRandom.length; index++) {
+            if (callerRandom[index] != peerRandom[index]) {
                 sameSequence = false;
                 break;
             }
@@ -944,67 +997,227 @@ public class VulkanMultiDeviceTest {
         assertFalse(sameSequence,
                 "Independent per-device RNG seeds produced the same sequence");
         assertNotEquals(executionStreams.get(0), executionStreams.get(1),
-                "Devices 0 and 1 shared one execution stream");
+                pairLabel + " shared one execution stream");
         assertNotEquals(copyStreams.get(0), copyStreams.get(1),
-                "Devices 0 and 1 shared one copy stream");
+                pairLabel + " shared one copy stream");
         assertNotEquals(events.get(0), events.get(1),
-                "Devices 0 and 1 shared one event");
+                pairLabel + " shared one event");
         assertNotEquals(commandPools.get(0), commandPools.get(1),
-                "Devices 0 and 1 shared one command pool");
+                pairLabel + " shared one command pool");
     }
 
     // =========================================================================
-    // FAILURE INJECTION: strict device-memory budget (ADR-0112 T2 §2a)
+    // FAILURE INJECTION: device-memory budget spills through failover (ADR-0112 T2 §2a)
     // =========================================================================
 
     /**
-     * Sets Environment.maxDeviceMemory to a deliberately tiny value and allocates past
-     * it. Vulkan device allocations must fail loudly at the budget boundary; spilling to
-     * host-visible memory would violate the backend contract.
+     * Environment.maxDeviceMemory follows CudaMemoryPool's budget contract on every
+     * enumerated device:
+     * <ol>
+     *   <li>a request that keeps this process's pool-used bytes within the budget is
+     *       served, unrouted, from the device's own DEVICE_LOCAL memory;</li>
+     *   <li>a request past the budget is routed through the shared failover policy
+     *       (DEVICE_BUDGET_EXCEEDED, same-device retry skipped). With every other device
+     *       excluded from Step 2 it lands in pinned host memory (Step 3): the placement is
+     *       recorded, the allocation is host-visible and not device-local, the pinned-host
+     *       count grows by exactly the request, and the report names the trigger and the
+     *       CHOSEN placement. A UMA device without a separate host-memory type has no
+     *       Step 3 home; its request falls through to its own memory and the report says
+     *       so;</li>
+     *   <li>the pinned-host limit is a hard limit (CUDA throws): a routed request past it
+     *       fails with the limit named, without falling through to device memory and
+     *       without charging pinned bytes;</li>
+     *   <li>freeing the failover allocations returns the pinned-host count to its
+     *       baseline.</li>
+     * </ol>
      */
     @Test
-    @DisplayName("(device, failure-injection) allocation past device budget fails without spill")
-    void testDeviceBudgetHardFailure() throws Exception {
+    @DisplayName("(device, failure-injection) allocation past the device budget spills through the CUDA failover policy")
+    void testDeviceBudgetSpillsToFailover() throws InterruptedException {
         requireAtLeastOneDevice();
+        requireVulkanFactory();
 
-        final long tinyBudget = 64L * 1024L;
         final long allocationSize = 32L * 1024L;
-        List<Pointer> allocations = new ArrayList<>();
-        boolean failedLoudly = false;
+        // mallocDevice reserves an 8-byte tail: the pool sees, and charges, size + 8.
+        final long poolBytes = allocationSize + 8L;
+        final int originalDevice = Nd4j.getAffinityManager().getDeviceForCurrentThread();
+        final long originalPinnedLimit = nativeOps.getPinnedHostBytesLimit();
+        final int originalSoftLimit = nativeOps.getMemoryPoolSoftLimitPercent();
+        int devicesWithHostTier = 0;
         try {
-            Nd4j.getEnvironment().setMaxDeviceMemory(tinyBudget);
-            for (int i = 0; i < 20; i++) {
-                Pointer pointer;
-                try {
-                    pointer = mallocDevice(allocationSize, 0);
-                } catch (Exception e) {
-                    log.info("Device allocation failed at #{} as required: {}", i, e.getMessage());
-                    failedLoudly = true;
-                    break;
+            // Only the budget route may divert these requests.
+            nativeOps.setMemoryPoolSoftLimitPercent(0);
+            for (int device = 0; device < deviceCount; device++) {
+                if (exerciseDeviceBudget(device, allocationSize, poolBytes, originalPinnedLimit)) {
+                    devicesWithHostTier++;
                 }
-                if (isNull(pointer)) {
-                    log.info("Device allocation returned null at #{} as required", i);
-                    failedLoudly = true;
-                    break;
-                }
-
-                int flags = invokeIntPtrInt(
-                        "vulkanGetAllocationMemoryPropertyFlags", pointer, 0);
-                assertTrue((flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0,
-                        "Allocation #" + i + " was not backed by DEVICE_LOCAL memory: flags=0x"
-                                + Integer.toHexString(flags));
-                allocations.add(pointer);
             }
-
-            assertTrue(failedLoudly,
-                    "Device-memory budget was not enforced: 20 allocations of 32KB all succeeded "
-                            + "with maxDeviceMemory=64KB. Vulkan must fail instead of spilling to "
-                            + "host-visible memory (ADR-0111 §3).");
         } finally {
-            for (Pointer pointer : allocations) {
-                freeDevice(pointer, 0);
-            }
             Nd4j.getEnvironment().setMaxDeviceMemory(-1L);
+            nativeOps.setPinnedHostBytesLimit(originalPinnedLimit);
+            nativeOps.setMemoryPoolSoftLimitPercent(originalSoftLimit);
+            selectDevice(originalDevice);
+        }
+        log.info("Device budget spilled to pinned host memory on {} of {} device(s)",
+                devicesWithHostTier, deviceCount);
+    }
+
+    /**
+     * Runs the budget legs of {@link #testDeviceBudgetSpillsToFailover()} on one device.
+     *
+     * @return whether the device's budget overflow landed in pinned host memory
+     */
+    private boolean exerciseDeviceBudget(int device, long allocationSize, long poolBytes,
+                                         long pinnedLimit) throws InterruptedException {
+        final String name = nativeOps.getDeviceName(device);
+        final boolean uma = nativeOps.vulkanIsUnifiedMemoryDevice(device);
+        final String where = "device " + device + " ('" + name + "', " + (uma ? "UMA" : "discrete") + ")";
+        final long pinnedBaseline = nativeOps.getPinnedHostBytesUsed();
+        final List<Pointer> allocations = new ArrayList<>();
+        final List<Integer> exclusionsAdded = new ArrayList<>();
+        boolean hostTier = false;
+        int failedFrees = 0;
+        try {
+            selectDevice(device);
+
+            // (a) Within the budget: served unrouted from the device's own memory.
+            Nd4j.getEnvironment().setMaxDeviceMemory(poolUsedBytes(device) + 64L * 1024L * 1024L);
+            Pointer local = mallocDevice(allocationSize, device);
+            assertFalse(isNull(local), "Allocation within the budget failed on " + where + ": "
+                    + lastErrorMessage());
+            allocations.add(local);
+            assertEquals(PLACEMENT_DEVICE, failoverPlacement(local, device),
+                    "Allocation within the budget was diverted on " + where);
+            assertOwnedByDevice(local, device, "within-budget allocation on " + where);
+            assertEquals("", lastAllocationReport(),
+                    "Allocation within the budget must not be routed on " + where);
+            assertEquals(pinnedBaseline, nativeOps.getPinnedHostBytesUsed(),
+                    "Allocation within the budget charged pinned host bytes on " + where);
+
+            // (b) Past the budget: routed through failover. Excluding every other device
+            // empties Step 2, so Step 3 (pinned host) is the only failover home.
+            for (int other = 0; other < deviceCount; other++) {
+                if (other != device && !nativeOps.isDeviceExcludedFromFailover(other)) {
+                    nativeOps.addExcludedFailoverDevice(other);
+                    exclusionsAdded.add(other);
+                }
+            }
+            Nd4j.getEnvironment().setMaxDeviceMemory(1L);
+            final String trigger = "VulkanMemoryPool::allocate: DEVICE_BUDGET_EXCEEDED device=" + device
+                    + " poolUsed=";
+            final String requestAndBudget = " requested=" + poolBytes + " budget=1";
+            for (int i = 0; i < 3; i++) {
+                final String role = "budget-routed allocation #" + i + " on " + where;
+                final long pinnedBefore = nativeOps.getPinnedHostBytesUsed();
+                Pointer routed = mallocDevice(allocationSize, device);
+                assertFalse(isNull(routed), role + " failed: " + lastErrorMessage());
+                allocations.add(routed);
+
+                final String report = lastAllocationReport();
+                assertTrue(report.startsWith(trigger) && report.contains(requestAndBudget),
+                        role + " report did not name the budget trigger: " + report);
+                final int placement = failoverPlacement(routed, device);
+                final int flags = nativeOps.vulkanGetAllocationMemoryPropertyFlags(routed, device);
+                assertOwnedOnlyBy(routed, device, role);
+                if (i == 0) {
+                    hostTier = placement == PLACEMENT_PINNED_HOST;
+                } else {
+                    assertEquals(hostTier, placement == PLACEMENT_PINNED_HOST,
+                            role + " placement differs from identical earlier requests: " + placement);
+                }
+
+                if (placement == PLACEMENT_PINNED_HOST) {
+                    assertEquals(0, flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                            role + " is pinned host memory but its type is DEVICE_LOCAL: flags=0x"
+                                    + Integer.toHexString(flags));
+                    assertEquals(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                            flags & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT),
+                            role + " is not HOST_VISIBLE|HOST_COHERENT: flags=0x" + Integer.toHexString(flags));
+                    assertTrue(report.contains("VulkanMemoryPool::allocateFailover: CHOSEN kind=pinned-host requestedDevice="
+                                    + device + " actualDeviceId=" + device + " bytes=" + poolBytes + " pinnedUsed="),
+                            role + " report did not name the pinned-host placement: " + report);
+                    assertEquals(pinnedBefore + poolBytes, nativeOps.getPinnedHostBytesUsed(),
+                            role + " did not charge exactly its bytes to the pinned-host count");
+                } else {
+                    assertTrue(uma, "Discrete " + where + " has host memory types, so its budget overflow "
+                            + "must land in pinned host memory (Step 3); placement=" + placement
+                            + " report=" + report);
+                    assertEquals(PLACEMENT_DEVICE, placement,
+                            role + " has an unexpected failover placement");
+                    assertTrue((flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0,
+                            role + " fell through to the device but is not DEVICE_LOCAL: flags=0x"
+                                    + Integer.toHexString(flags));
+                    assertTrue(report.contains("no host-resident"),
+                            role + " report did not say why Step 3 had no home: " + report);
+                    assertTrue(report.contains("VulkanMemoryPool::allocate: CHOSEN kind=device-local requestedDevice="
+                                    + device + " actualDeviceId=" + device + " bytes=" + poolBytes),
+                            role + " report did not name the device-local fallthrough: " + report);
+                    assertEquals(pinnedBefore, nativeOps.getPinnedHostBytesUsed(),
+                            role + " left pinned host bytes charged after Step 3 found no home");
+                }
+            }
+
+            // (c) The pinned-host limit is hard: no fallthrough to device memory.
+            if (hostTier) {
+                final long pinnedNow = nativeOps.getPinnedHostBytesUsed();
+                nativeOps.setPinnedHostBytesLimit(pinnedNow + 1L);
+                nativeOps.clearLastError();
+                Pointer refused = mallocDevice(allocationSize, device);
+                final String report = lastAllocationReport();
+                if (!isNull(refused)) {
+                    allocations.add(refused);
+                    fail("A budget-routed request past the pinned-host limit succeeded on " + where
+                            + " (placement=" + failoverPlacement(refused, device) + "): " + report);
+                }
+                assertTrue(report.startsWith(trigger),
+                        "Pinned-limit failure report did not name the budget trigger on " + where + ": " + report);
+                assertTrue(report.contains("VulkanMemoryPool::allocateFailover: all devices exhausted and the pinned "
+                                + "host memory limit is exceeded. Set SD_CUDA_PINNED_HOST_LIMIT (in MB) to increase the limit."),
+                        "Pinned-limit failure report did not name the limit on " + where + ": " + report);
+                assertFalse(report.contains("CHOSEN"),
+                        "Pinned-limit failure reported a placement on " + where + ": " + report);
+                assertNotEquals(0, nativeOps.lastErrorCode(),
+                        "Pinned-limit failure did not set the native error on " + where);
+                final String nativeError = lastErrorMessage();
+                assertTrue(nativeError.contains("Vulkan device allocation failed")
+                                && nativeError.contains("pinned host memory limit is exceeded"),
+                        "Native error did not carry the allocation report on " + where + ": " + nativeError);
+                assertEquals(pinnedNow, nativeOps.getPinnedHostBytesUsed(),
+                        "A refused request charged pinned host bytes on " + where);
+                nativeOps.clearLastError();
+            }
+        } finally {
+            Nd4j.getEnvironment().setMaxDeviceMemory(-1L);
+            nativeOps.setPinnedHostBytesLimit(pinnedLimit);
+            for (int other : exclusionsAdded) {
+                nativeOps.removeExcludedFailoverDevice(other);
+            }
+            for (Pointer pointer : allocations) {
+                if (nativeOps.freeDevice(pointer, device) != 1) failedFrees++;
+            }
+        }
+        assertEquals(0, failedFrees, "freeDevice failed for " + failedFrees + " allocation(s) on " + where);
+        awaitPinnedHostBytes(device, pinnedBaseline,
+                "Freeing the failover allocations did not return the pinned-host count to its baseline on " + where);
+        return hostTier;
+    }
+
+    private int failoverPlacement(Pointer pointer, int deviceId) {
+        return nativeOps.vulkanGetAllocationFailoverPlacement(pointer, deviceId);
+    }
+
+    /** The allocation is owned by exactly one device, whatever its memory type. */
+    private void assertOwnedOnlyBy(Pointer pointer, int ownerDevice, String role) {
+        for (int candidate = 0; candidate < deviceCount; candidate++) {
+            int flags = nativeOps.vulkanGetAllocationMemoryPropertyFlags(pointer, candidate);
+            int placement = failoverPlacement(pointer, candidate);
+            if (candidate == ownerDevice) {
+                assertTrue(flags >= 0 && placement >= 0,
+                        role + " is not owned by Vulkan device " + ownerDevice);
+            } else {
+                assertEquals(-1, flags, role + " was also claimed by device " + candidate);
+                assertEquals(-1, placement, role + " has a placement on device " + candidate);
+            }
         }
     }
 
@@ -1019,30 +1232,28 @@ public class VulkanMultiDeviceTest {
      */
     @Test
     @DisplayName("(device, failure-injection) free then re-allocate remains device-local")
-    void testRetireListSafeReuse() throws Exception {
-        requireAtLeastOneDevice();
+    void testRetireListSafeReuse() {
+        final int device = requireAtLeastOneDevice();
 
         final long size = 4096L;
-        Pointer first = mallocDevice(size, 0);
+        Pointer first = mallocDevice(size, device);
         assertFalse(isNull(first), "Initial mallocDevice returned null");
-        int firstFlags = invokeIntPtrInt(
-                "vulkanGetAllocationMemoryPropertyFlags", first, 0);
+        int firstFlags = nativeOps.vulkanGetAllocationMemoryPropertyFlags(first, device);
         assertTrue((firstFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0,
                 "Initial allocation was not DEVICE_LOCAL: flags=0x"
                         + Integer.toHexString(firstFlags));
-        assertEquals(1, freeDevice(first, 0), "freeDevice must return success");
+        assertEquals(1, nativeOps.freeDevice(first, device), "freeDevice must return success");
 
-        Pointer replacement = mallocDevice(size, 0);
+        Pointer replacement = mallocDevice(size, device);
         try {
             assertFalse(isNull(replacement), "Reallocation after free returned null");
-            int replacementFlags = invokeIntPtrInt(
-                    "vulkanGetAllocationMemoryPropertyFlags", replacement, 0);
+            int replacementFlags = nativeOps.vulkanGetAllocationMemoryPropertyFlags(replacement, device);
             assertTrue((replacementFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0,
                     "Replacement allocation was not DEVICE_LOCAL: flags=0x"
                             + Integer.toHexString(replacementFlags));
         } finally {
             if (!isNull(replacement)) {
-                freeDevice(replacement, 0);
+                nativeOps.freeDevice(replacement, device);
             }
         }
     }
@@ -1059,24 +1270,24 @@ public class VulkanMultiDeviceTest {
      */
     @Test
     @DisplayName("(device, M1-closed) vulkanGetPoolBlockId returns valid block id for suballoc")
-    void testM1PoolBlockId() throws Exception {
-        requireAtLeastOneDevice();
+    void testM1PoolBlockId() {
+        final int device = requireAtLeastOneDevice();
         final long size = 4096L;
-        Pointer ptr1 = mallocDevice(size, 0);
-        Pointer ptr2 = mallocDevice(size, 0);
+        Pointer ptr1 = mallocDevice(size, device);
+        Pointer ptr2 = mallocDevice(size, device);
         try {
             assertFalse(isNull(ptr1), "mallocDevice(1) returned null");
             assertFalse(isNull(ptr2), "mallocDevice(2) returned null");
 
-            int blockId1 = invokeIntPtrInt("vulkanGetPoolBlockId", ptr1, 0);
-            int blockId2 = invokeIntPtrInt("vulkanGetPoolBlockId", ptr2, 0);
+            int blockId1 = nativeOps.vulkanGetPoolBlockId(ptr1, device);
+            int blockId2 = nativeOps.vulkanGetPoolBlockId(ptr2, device);
             assertTrue(blockId1 >= 0,
                     "vulkanGetPoolBlockId for ptr1 returned " + blockId1);
             assertTrue(blockId2 >= 0,
                     "vulkanGetPoolBlockId for ptr2 returned " + blockId2);
         } finally {
-            if (!isNull(ptr1)) freeDevice(ptr1, 0);
-            if (!isNull(ptr2)) freeDevice(ptr2, 0);
+            if (!isNull(ptr1)) nativeOps.freeDevice(ptr1, device);
+            if (!isNull(ptr2)) nativeOps.freeDevice(ptr2, device);
         }
     }
 
@@ -1086,18 +1297,17 @@ public class VulkanMultiDeviceTest {
      */
     @Test
     @DisplayName("(device, M3-closed) allocations use DEVICE_LOCAL Vulkan memory")
-    void testM3DeviceLocalMemory() throws Exception {
-        requireAtLeastOneDevice();
-        Pointer ptr = mallocDevice(4096L, 0);
+    void testM3DeviceLocalMemory() {
+        final int device = requireAtLeastOneDevice();
+        Pointer ptr = mallocDevice(4096L, device);
         try {
             assertFalse(isNull(ptr), "mallocDevice returned null");
-            int flags = invokeIntPtrInt(
-                    "vulkanGetAllocationMemoryPropertyFlags", ptr, 0);
+            int flags = nativeOps.vulkanGetAllocationMemoryPropertyFlags(ptr, device);
             assertTrue((flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0,
                     "Allocation memory flags did not contain DEVICE_LOCAL: 0x"
                             + Integer.toHexString(flags));
         } finally {
-            if (!isNull(ptr)) freeDevice(ptr, 0);
+            if (!isNull(ptr)) nativeOps.freeDevice(ptr, device);
         }
     }
 
@@ -1111,17 +1321,17 @@ public class VulkanMultiDeviceTest {
      */
     @Test
     @DisplayName("(device, M4-closed) vulkanGetRetireListPendingCount is readable and non-negative")
-    void testM4RetireListPendingCount() throws Exception {
-        requireAtLeastOneDevice();
-        int before = invokeIntIntArg("vulkanGetRetireListPendingCount", 0);
+    void testM4RetireListPendingCount() {
+        final int device = requireAtLeastOneDevice();
+        int before = nativeOps.vulkanGetRetireListPendingCount(device);
         assertTrue(before >= 0,
                 "vulkanGetRetireListPendingCount before alloc returned negative: " + before);
 
-        Pointer ptr = mallocDevice(4096L, 0);
+        Pointer ptr = mallocDevice(4096L, device);
         assertFalse(isNull(ptr), "mallocDevice returned null");
-        freeDevice(ptr, 0);
+        nativeOps.freeDevice(ptr, device);
 
-        int after = invokeIntIntArg("vulkanGetRetireListPendingCount", 0);
+        int after = nativeOps.vulkanGetRetireListPendingCount(device);
         assertTrue(after >= 0,
                 "vulkanGetRetireListPendingCount after free returned negative: " + after);
     }

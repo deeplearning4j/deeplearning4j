@@ -98,8 +98,8 @@ NDArray NDArray::repeat(const int axis, const std::vector<LongType>& repeats) {
       SD_COMMON_TYPES);
   registerSpecialUse({&output}, {this});
 
-  manager.synchronize();
-
+  // No host wait: `reps` is a PointersManager temporary freed stream-ordered at scope exit, and the
+  // output is consumed in stream order / through DataBuffer use tracking.
   return output;
 }
 
@@ -128,8 +128,7 @@ void NDArray::repeat(const int axis, const std::vector<LongType>& repeats, NDArr
           target.specialBuffer(), target.specialShapeInfo(), reps, repeats.size(), axis),
       SD_COMMON_TYPES, SD_COMMON_TYPES);
   registerSpecialUse({&target}, {this});
-
-  manager.synchronize();
+  // No host wait: `reps` is a PointersManager temporary freed stream-ordered at scope exit.
 }
 
 }  // namespace sd

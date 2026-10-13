@@ -88,6 +88,9 @@ class SD_LIB_EXPORT ShapeTrieNode {
       _children.push_back(newNode);
       return newNode;
     } catch (const std::exception& e) {
+#ifndef __JAVACPP_HACK__
+      safeSetErrorContext(1, e.what());
+#endif
       return nullptr;
     }
   }

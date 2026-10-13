@@ -23,10 +23,15 @@ package org.eclipse.deeplearning4j.nd4j.autodiff.samediff;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.nd4j.autodiff.listeners.At;
+import org.nd4j.autodiff.listeners.BaseListener;
+import org.nd4j.autodiff.listeners.Listener;
+import org.nd4j.autodiff.listeners.Operation;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.InferenceFactory;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.internal.InferenceSession;
+import org.nd4j.autodiff.samediff.internal.SameDiffOp;
 import org.nd4j.autodiff.samediff.internal.memory.ArrayCacheMemoryMgr;
 import org.nd4j.common.config.ND4JSystemProperties;
 import org.nd4j.common.tests.tags.NativeTag;
@@ -34,15 +39,24 @@ import org.nd4j.common.tests.tags.TagNames;
 import org.nd4j.linalg.BaseNd4jTestWithBackends;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.OpContext;
 import org.nd4j.linalg.api.shape.LongShapeDescriptor;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.factory.Nd4jBackend;
 
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -59,6 +73,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @NativeTag
 @Tag(TagNames.SAMEDIFF)
 public class InferenceSessionLifecycleTest extends BaseNd4jTestWithBackends {
+
+    private static final long LATCH_TIMEOUT_SECONDS = 60L;
 
     /**
      * Verify that intermediate arrays are released mid-execution in the standard
@@ -136,8 +152,8 @@ public class InferenceSessionLifecycleTest extends BaseNd4jTestWithBackends {
      * The autoGcWindow should be set to Integer.MAX_VALUE during execution
      * and restored afterward.
      *
-     * This prevents the DeallocatorService from calling System.gc() every 100ms
-     * during graph execution, which causes Full GC pauses.
+     * This keeps the DeallocatorService's heap-pressure check from forcing a
+     * System.gc() (a Full GC pause) in the middle of graph execution.
      */
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
@@ -271,7 +287,167 @@ public class InferenceSessionLifecycleTest extends BaseNd4jTestWithBackends {
         }
     }
 
+    /**
+     * A full-length reshape of a placeholder shares the caller's DataBuffer, so releasing
+     * it after its last consumer ran closed the caller's input (cache off) or handed that
+     * buffer to a later allocation in the same pass (cache on).
+     *
+     * Graph: x (placeholder) -> flat = reshape(x) -> y = flat * 2 -> z = y + 1 (output)
+     */
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testPlaceholderViewNotReleasedMidExecution(Nd4jBackend backend) {
+        boolean prevDynamicEnabled = InferenceSession.isDynamicShapePlanEnabled();
+        boolean prevCache = ArrayCacheMemoryMgr.isCacheEnabled();
+
+        try {
+            InferenceSession.setDynamicShapePlanEnabled(false);
+            for (boolean cacheEnabled : new boolean[] {false, true}) {
+                ArrayCacheMemoryMgr.setEnableCache(cacheEnabled);
+                try (SameDiff sd = SameDiff.create()) {
+                    SDVariable x = sd.placeHolder("x", DataType.FLOAT, 2, 8);
+                    SDVariable flat = sd.reshape("flat", x, 4, 4);
+                    SDVariable y = flat.mul("y", 2.0);
+                    y.add("z", 1.0);
+
+                    INDArray input = Nd4j.linspace(1, 16, 16, DataType.FLOAT).reshape(2, 8).dup();
+                    INDArray expectedInput = input.dup();
+                    INDArray expected = expectedInput.reshape(4, 4).mul(2.0).add(1.0);
+                    Map<String, INDArray> placeholders = new LinkedHashMap<>();
+                    placeholders.put("x", input);
+
+                    for (int call = 0; call < 2; call++) {
+                        Map<String, INDArray> outputs = sd.output(placeholders, "z");
+                        String where = "cache=" + cacheEnabled + " call=" + call;
+                        assertEquals(expected, outputs.get("z"), "Wrong output, " + where);
+                        assertFalse(input.data().wasClosed(),
+                                "Releasing the reshape view closed the caller's input buffer, " + where);
+                        assertEquals(expectedInput, input,
+                                "A later allocation reused the caller's input buffer, " + where);
+                    }
+                }
+            }
+        } finally {
+            InferenceSession.setDynamicShapePlanEnabled(prevDynamicEnabled);
+            ArrayCacheMemoryMgr.setEnableCache(prevCache);
+        }
+    }
+
+    /**
+     * Verify that overlapping executions keep auto-GC suppressed until the last one
+     * finishes, then restore the window that was set before the first one started.
+     *
+     * The window is process-wide. When each execution saved and restored it on its own,
+     * the first execution to finish re-enabled auto-GC under the one still running, and
+     * the one that finished last restored the Integer.MAX_VALUE it had saved, which left
+     * auto-GC disabled for the rest of the process.
+     *
+     * Latches fix the interleaving: the first execution blocks in its first op until the
+     * second is inside its own, and the second blocks in its first op until the first
+     * has returned.
+     */
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testAutoGcWindowRestoredAfterOverlappingExecutions(Nd4jBackend backend) throws Exception {
+        boolean prevDynamicEnabled = InferenceSession.isDynamicShapePlanEnabled();
+        boolean prevCache = ArrayCacheMemoryMgr.isCacheEnabled();
+        int initialGcWindow = Nd4j.getMemoryManager().getAutoGcWindow();
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+
+        try {
+            InferenceSession.setDynamicShapePlanEnabled(false);
+            ArrayCacheMemoryMgr.setEnableCache(false);
+
+            CountDownLatch firstInside = new CountDownLatch(1);
+            CountDownLatch secondInside = new CountDownLatch(1);
+            CountDownLatch firstDone = new CountDownLatch(1);
+            AtomicInteger firstWindow = new AtomicInteger();
+            AtomicInteger secondWindow = new AtomicInteger();
+
+            Future<?> first = executor.submit(() -> {
+                try {
+                    executeAddGraph(new BlockingListener(firstInside, secondInside, firstWindow));
+                } finally {
+                    firstDone.countDown();
+                }
+                return null;
+            });
+            Future<?> second = executor.submit(() -> {
+                assertTrue(firstInside.await(LATCH_TIMEOUT_SECONDS, TimeUnit.SECONDS),
+                        "The first execution never reached its first op");
+                executeAddGraph(new BlockingListener(secondInside, firstDone, secondWindow));
+                return null;
+            });
+            first.get(2 * LATCH_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            second.get(2 * LATCH_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+
+            assertEquals(Integer.MAX_VALUE, firstWindow.get(),
+                    "Auto-GC was not suppressed while both executions were running");
+            assertEquals(Integer.MAX_VALUE, secondWindow.get(),
+                    "The first execution to finish re-enabled auto-GC under the one still running");
+            assertEquals(initialGcWindow, Nd4j.getMemoryManager().getAutoGcWindow(),
+                    "AutoGcWindow should be restored after overlapping InferenceSession executions");
+        } finally {
+            executor.shutdownNow();
+            InferenceSession.setDynamicShapePlanEnabled(prevDynamicEnabled);
+            ArrayCacheMemoryMgr.setEnableCache(prevCache);
+            Nd4j.getMemoryManager().setAutoGcWindow(initialGcWindow);
+        }
+    }
+
+    private static void executeAddGraph(Listener listener) {
+        try (SameDiff sd = SameDiff.create()) {
+            SDVariable x = sd.placeHolder("x", DataType.FLOAT, 1, 4);
+            x.add("y", 1.0);
+
+            Map<String, INDArray> placeholders = new LinkedHashMap<>();
+            placeholders.put("x", Nd4j.ones(DataType.FLOAT, 1, 4));
+
+            Map<String, INDArray> outputs = sd.output(placeholders, Collections.singletonList(listener), "y");
+            assertNotNull(outputs.get("y"));
+        }
+    }
+
     // ---- Helper classes ----
+
+    /**
+     * Holds an execution in its first op: counts {@code inside} down, waits for
+     * {@code proceed}, then records the auto-GC window it sees.
+     */
+    private static final class BlockingListener extends BaseListener {
+        private final CountDownLatch inside;
+        private final CountDownLatch proceed;
+        private final AtomicInteger observedWindow;
+        private final AtomicBoolean blocked = new AtomicBoolean();
+
+        BlockingListener(CountDownLatch inside, CountDownLatch proceed, AtomicInteger observedWindow) {
+            this.inside = inside;
+            this.proceed = proceed;
+            this.observedWindow = observedWindow;
+        }
+
+        @Override
+        public boolean isActive(Operation operation) {
+            return true;
+        }
+
+        @Override
+        public void preOpExecution(SameDiff sd, At at, SameDiffOp op, OpContext opContext) {
+            if (!blocked.compareAndSet(false, true)) {
+                return;
+            }
+            inside.countDown();
+            try {
+                if (!proceed.await(LATCH_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                    throw new IllegalStateException("Timed out waiting for the other execution");
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("Interrupted while waiting for the other execution", e);
+            }
+            observedWindow.set(Nd4j.getMemoryManager().getAutoGcWindow());
+        }
+    }
 
     private static final class ReleaseTrackingFactory implements InferenceFactory {
         private ReleaseTrackingMemMgr lastMemMgr;

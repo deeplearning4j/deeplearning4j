@@ -14731,7 +14731,6 @@ public static final long
   LAYER_NORM = 1L << 25,
   RMS_NORM = 1L << 26,
   GROUP_NORM = 1L << 27,
-  INSTANCE_NORM = 1L << 28,
 
   // Activation variants
   GELU = 1L << 29,

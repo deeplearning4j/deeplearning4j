@@ -51,25 +51,47 @@ static dnnl::memory::data_type getOneDNNDataType(DataType dt) {
   }
 }
 
+//////////////////////////////////////////////////////////////////////
+// Native xw_plus_b flattens a rank>2 x / z to [prod(leading dims), last dim] (row-major fold of
+// the leading dims). Returns the element stride between consecutive rows of that fold, or -1 when
+// the leading dims do not fold into one strided dimension.
+static sd::LongType foldedRowStride(NDArray& a) {
+  const int r = a.rankOf();
+  sd::LongType rowStride = -1;  // stride of the innermost non-unit leading dim
+  sd::LongType expected = -1;   // stride the next outer non-unit leading dim must have
+  for (int i = r - 2; i >= 0; --i) {
+    if (a.sizeAt(i) == 1) continue;
+    if (expected >= 0 && a.strideAt(i) != expected) return -1;
+    if (rowStride < 0) rowStride = a.strideAt(i);
+    expected = a.strideAt(i) * a.sizeAt(i);
+  }
+  // Every leading dim is 1: a single row, so its stride never addresses memory.
+  return rowStride < 0 ? a.sizeAt(-1) * a.strideAt(-1) : rowStride;
+}
+
+// [rows, cols] user memory desc over a's buffer, rows = folded leading dims, cols = last dim.
+static dnnl::memory::desc foldedUserMd(NDArray& a, sd::LongType rows, sd::LongType cols,
+                                       dnnl::memory::data_type type) {
+  return dnnl::memory::desc(dnnl::memory::dims({rows, cols}), type,
+                            dnnl::memory::dims({foldedRowStride(a), a.strideAt(-1)}));
+}
+
 static void xwPlusBiasMKLDNN(NDArray* x, NDArray* weights, NDArray* bias, NDArray* z,
                              const bool bShouldTransp) {
   // mkl works with following
   // [M,K]     x [N,K]^T  + [N]   = [M,N]
-  const auto xRank = x->rankOf();
-
-  // [M,K] x [K,N] = [M,N]
-  const sd::LongType M = x->sizeAt(0);
-  const sd::LongType K = x->sizeAt(1);  // K == wK
-  const sd::LongType N = z->sizeAt(1);
+  // x and z of rank > 2 are folded to [M,K] / [M,N] with M = product of the leading dims, as the
+  // native op does; the CHECK admitted only layouts where that fold is a strided view.
+  const sd::LongType K = x->sizeAt(-1);  // K == wK
+  const sd::LongType N = z->sizeAt(-1);
+  const sd::LongType M = K > 0 ? x->lengthOf() / K : 0;
 
   dnnl::memory::dims xShape = dnnl::memory::dims({M, K});
   dnnl::memory::dims wShape = dnnl::memory::dims({N, K});
   dnnl::memory::dims zShape = dnnl::memory::dims({M, N});
   dnnl::memory::dims bShape = dnnl::memory::dims({N});
 
-  dnnl::memory::format_tag format = dnnl::memory::format_tag::ab;
-
-  // Get data types from arrays - supports F32, BF16, F16, INT8, UINT8
+  // Data types: the CHECK admits F32, BF16 and F16 with all four arrays of one type.
   dnnl::memory::data_type xType = getOneDNNDataType(x->dataType());
   dnnl::memory::data_type wType = getOneDNNDataType(weights->dataType());
   dnnl::memory::data_type bType = getOneDNNDataType(bias->dataType());
@@ -78,8 +100,7 @@ static void xwPlusBiasMKLDNN(NDArray* x, NDArray* weights, NDArray* bias, NDArra
   // memory descriptors for arrays
   // x
   dnnl::memory::desc x_mkl_md = dnnl::memory::desc(xShape, xType, dnnl::memory::format_tag::any);
-  dnnl::memory::desc x_user_md = dnnl::memory::desc(xShape, xType, onednnUtils::getFormat(*x));
-  onednnUtils::setBlockStrides(*x, x_user_md);
+  dnnl::memory::desc x_user_md = foldedUserMd(*x, M, K, xType);
 
   // weights
   dnnl::memory::desc weights_mkl_md = dnnl::memory::desc(wShape, wType, dnnl::memory::format_tag::any);
@@ -94,8 +115,7 @@ static void xwPlusBiasMKLDNN(NDArray* x, NDArray* weights, NDArray* bias, NDArra
 
   // z
   dnnl::memory::desc z_mkl_md = dnnl::memory::desc(zShape, zType, dnnl::memory::format_tag::any);
-  dnnl::memory::desc z_user_md = dnnl::memory::desc(zShape, zType, onednnUtils::getFormat(*z));
-  onednnUtils::setBlockStrides(*z, z_user_md);
+  dnnl::memory::desc z_user_md = foldedUserMd(*z, M, N, zType);
 
   auto engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
 
@@ -275,17 +295,19 @@ PLATFORM_IMPL(xw_plus_b, ENGINE_ONEDNN) {
   const int wRank = w->rankOf();
   const int zRank = z->rankOf();
 
-  // INT_ARG(1) is bTranspose (weight transpose). OneDNN inner_product expects
-  // weights in [N,K] format. When bTranspose=0, user weights are [K,N] and need
-  // transposing to MKL format. When bTranspose=1, user weights are already [N,K].
+  // INT_ARG(1) is bTranspose (weight transpose); native treats only the value 1 as "transposed".
+  // OneDNN inner_product expects weights as [N,K]. Without bTranspose the user weights are [K,N]
+  // and are described to oneDNN through permuted strides; with bTranspose they already are [N,K].
   const bool bShouldTransp = block.getIArguments()->size() > 1
-                                 ? (0 == INT_ARG(1))
+                                 ? (INT_ARG(1) != 1)
                                  : true;  // [M,K] * [K,N] -> [M, N], mkl -> [M,K] * [N, K]^T -> [M, N]
 
-  REQUIRE_TRUE(xRank == 2, 0, "xw_plus_b MKL: Input x array should have rank equal 2, but got instead %i!", xRank);
+  // Native folds a rank > 2 x / z to 2-D over the leading dims; the CHECK admitted only layouts
+  // where that fold is a strided view.
+  REQUIRE_TRUE(xRank >= 2, 0, "xw_plus_b MKL: Input x array should have rank >= 2, but got instead %i!", xRank);
   REQUIRE_TRUE(wRank == 2, 0, "xw_plus_b MKL: Input weights array should have rank equal 2, but got instead %i!",
                wRank);
-  REQUIRE_TRUE(zRank == 2, 0, "xw_plus_b MKL: Output array should have rank equal 2, but got instead %i!", zRank);
+  REQUIRE_TRUE(zRank == xRank, 0, "xw_plus_b MKL: Output rank %i should equal input x rank %i!", zRank, xRank);
 
   REQUIRE_TRUE(1 == b->rankOf() && b->lengthOf() == z->sizeAt(-1), 0,
                "xw_plus_b MKL: Input bias vector should be 1D and have proper dimension 1x%i."
@@ -304,12 +326,38 @@ PLATFORM_CHECK(xw_plus_b, ENGINE_ONEDNN) {
   auto b = INPUT_VARIABLE(2);
   auto z = OUTPUT_VARIABLE(0);
 
+  const auto numI = block.getIArguments()->size();
+  // Native flags (generic/nn/xw_plus_b.cpp): only the value 1 enables a transpose.
+  const bool aTranspose = numI > 0 && INT_ARG(0) == 1;
+  const bool bTranspose = numI > 1 && INT_ARG(1) == 1;
+  const bool cTranspose = numI > 2 && INT_ARG(2) == 1;
+
+  // z keeps x's leading dims (the rows of the 2-D fold)
+  bool leadingDimsMatch = z->rankOf() == x->rankOf();
+  for (int i = 0; leadingDimsMatch && i < x->rankOf() - 1; ++i) leadingDimsMatch = z->sizeAt(i) == x->sizeAt(i);
+
   Requirements req("ONEDNN XW_PLUS_B OP");
-  
-      // OneDNN inner_product only supports rank-2 inputs (batch x features)
-      req.expectEq(makeInfoVariable(x->rankOf(), RANK_MSG_INPUT0), 2) &&
+
+      // The IMPL computes z = x * w + b only: transposed x or transposed z stay native.
+      req.expectFalse(makeInfoVariable(aTranspose, "aTranspose (INT_ARG 0)"), EXPECTED_FALSE) &&
+      req.expectFalse(makeInfoVariable(cTranspose, "cTranspose (INT_ARG 2)"), EXPECTED_FALSE) &&
+      // x [.., K] (rank >= 2), w 2-D, z [.., N] with the rank of x
+      req.expectGreaterEq(makeInfoVariable(x->rankOf(), RANK_MSG_INPUT0), 2) &&
       req.expectEq(makeInfoVariable(w->rankOf(), RANK_MSG_INPUT1), 2) &&
-      req.expectEq(makeInfoVariable(z->rankOf(), RANK_MSG_OUTPUT), 2) &&
+      req.expectEq(makeInfoVariable(z->rankOf(), RANK_MSG_OUTPUT), x->rankOf()) &&
+      req.expectTrue(makeInfoVariable(leadingDimsMatch, "z leading dims == x leading dims"), EXPECTED_TRUE) &&
+      // K and N agree across x, w and z
+      req.expectEq(makeInfoVariable(x->sizeAt(-1), "x K"), bTranspose ? w->sizeAt(1) : w->sizeAt(0)) &&
+      req.expectEq(makeInfoVariable(z->sizeAt(-1), "z N"), bTranspose ? w->sizeAt(0) : w->sizeAt(1)) &&
+      // native also takes a 2-D bias (plain broadcast add); oneDNN's bias is the 1-D [N] vector
+      req.expectEq(makeInfoVariable(b->rankOf(), RANK_MSG_INPUT2), 1) &&
+      req.expectEq(makeInfoVariable(b->lengthOf(), "bias length"), z->sizeAt(-1)) &&
+      // the 2-D fold of the leading dims of x and z must be a strided view (native writes z
+      // through such a view)
+      req.expectTrue(makeInfoVariable(x->lengthOf() == 0 || foldedRowStride(*x) >= 0, "x leading dims fold"),
+                     EXPECTED_TRUE) &&
+      req.expectTrue(makeInfoVariable(z->lengthOf() == 0 || foldedRowStride(*z) >= 0, "z leading dims fold"),
+                     EXPECTED_TRUE) &&
       req.expectTrue(makeInfoVariable(
                          [x, w, b, z] {
                            const DataType xType = x->dataType();
@@ -341,20 +389,10 @@ PLATFORM_CHECK(xw_plus_b, ENGINE_ONEDNN) {
 #endif
                            }
 
-                           // INT8 quantized
-                           bool isQuantized = (
-                               // x
-                               (xType == DataType::UINT8 || xType == DataType::INT8) &&
-                               // w
-                               (wType == DataType::UINT8 || wType == DataType::INT8) &&
-                               // b
-                               (bType == DataType::UINT8 || bType == DataType::INT8 ||
-                                bType == DataType::INT32 || bType == DataType::FLOAT32) &&
-                               // z
-                               (zType == DataType::UINT8 || zType == DataType::INT8 ||
-                                zType == DataType::INT32 || zType == DataType::FLOAT32));
-
-                           return isFloat32 || isBFloat16 || isFloat16 || isQuantized;
+                           // No integer (s8/u8) admission: native outputs are float-only, the
+                           // bias is cast to x's type, and oneDNN's saturating int8 inner product
+                           // does not compute what native computes.
+                           return isFloat32 || isBFloat16 || isFloat16;
                          },
                          TYPECHECK_MSG),
                      NO_MSG);
@@ -380,7 +418,7 @@ PLATFORM_IMPL(xw_plus_b_bp, ENGINE_ONEDNN) {
 
   // INT_ARG(1) is bTranspose (weight transpose) — see forward pass comment.
   const bool bShouldTransp = block.getIArguments()->size() > 1
-                                 ? (0 == INT_ARG(1))
+                                 ? (INT_ARG(1) != 1)
                                  : true;  // [M,K] * [K,N] -> [M, N], mkl -> [M,K] * [N, K]^T -> [M, N]
 
   REQUIRE_TRUE(x->rankOf() == 2, 0, "xw_plus_b BP MKL: Input x array should have rank equal 2, but got instead %i!",
@@ -409,12 +447,19 @@ PLATFORM_CHECK(xw_plus_b_bp, ENGINE_ONEDNN) {
   auto dLdw = OUTPUT_VARIABLE(1);
   auto dLdb = OUTPUT_VARIABLE(2);
 
+  // Native bp transposes x (and dLdx) when INT_ARG(0) == 1; the IMPL has no such path.
+  const bool aTranspose = block.getIArguments()->size() > 0 && INT_ARG(0) == 1;
+
   Requirements req("ONEDNN XW_PLUS_B_BP OP");
-  
+
+      req.expectFalse(makeInfoVariable(aTranspose, "aTranspose (INT_ARG 0)"), EXPECTED_FALSE) &&
       // OneDNN inner_product only supports rank-2 inputs (batch x features)
       req.expectEq(makeInfoVariable(x->rankOf(), RANK_MSG_INPUT0), 2) &&
       req.expectEq(makeInfoVariable(w->rankOf(), RANK_MSG_INPUT1), 2) &&
       req.expectEq(makeInfoVariable(dLdz->rankOf(), RANK_MSG_INPUT), 2) &&
+      // oneDNN's bias gradient is the 1-D [N] vector
+      req.expectEq(makeInfoVariable(b->rankOf(), RANK_MSG_INPUT2), 1) &&
+      req.expectEq(makeInfoVariable(b->lengthOf(), "bias length"), dLdz->sizeAt(1)) &&
       req.expectTrue(makeInfoVariable(
                          [x, w, b, dLdz, dLdx, dLdw, dLdb] {
                            const DataType xType = x->dataType();

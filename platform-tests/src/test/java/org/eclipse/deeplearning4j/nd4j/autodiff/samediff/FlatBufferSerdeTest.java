@@ -80,8 +80,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -621,6 +624,58 @@ public class FlatBufferSerdeTest extends BaseNd4jTestWithBackends {
             assertFalse(arr.data().wasClosed(),
                     "const_" + i + " DataBuffer should NOT be closed when const_0 is closed" +
                     " — constants must not share DataBuffers");
+        }
+    }
+
+    /**
+     * An empty constant marks an absent optional input, such as the attention bias the ONNX
+     * importer gives GroupQueryAttention. It must reload as an empty array: a 0.0 scalar is a real
+     * input to anything that checks for one. The optimized model cache saves a graph that was
+     * itself loaded from SDZ, so reload twice.
+     */
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    @Tag(TagNames.SAMEDIFF)
+    public void testEmptyConstantsSurviveSdzRoundTrips(Nd4jBackend backend) throws Exception {
+        Map<String, INDArray> empties = new LinkedHashMap<>();
+        empties.put("empty_float", Nd4j.empty(DataType.FLOAT));
+        empties.put("empty_float_again", Nd4j.empty(DataType.FLOAT));
+        empties.put("empty_half", Nd4j.empty(DataType.HALF));
+        empties.put("empty_long", Nd4j.empty(DataType.LONG));
+        empties.put("empty_vector", Nd4j.create(DataType.FLOAT, 0));
+        empties.put("empty_matrix", Nd4j.create(DataType.FLOAT, 2, 0));
+
+        File saved = testDir.resolve("empty_constants.sdz").toFile();
+        File resaved = testDir.resolve("empty_constants_again.sdz").toFile();
+        try (SameDiff sd = SameDiff.create()) {
+            for (Map.Entry<String, INDArray> empty : empties.entrySet()) {
+                sd.constant(empty.getKey(), empty.getValue());
+            }
+            sd.placeHolder("input", DataType.FLOAT, 2).add("output", sd.constant("one", Nd4j.scalar(1.0f)));
+            SDZSerializer.save(sd, saved, false, null);
+        }
+        try (SameDiff loaded = SDZSerializer.load(saved, false)) {
+            assertEmptyConstants(loaded, empties, "after an SDZ reload");
+            SDZSerializer.save(loaded, resaved, false, null);
+        }
+        try (SameDiff loadedTwice = SDZSerializer.load(resaved, false)) {
+            assertEmptyConstants(loadedTwice, empties, "after two SDZ reloads");
+        }
+    }
+
+    private static void assertEmptyConstants(SameDiff sd, Map<String, INDArray> expected, String where) {
+        Set<INDArray> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (Map.Entry<String, INDArray> empty : expected.entrySet()) {
+            String name = empty.getKey();
+            SDVariable var = sd.getVariable(name);
+            assertNotNull(var, where + ": " + name + " is missing");
+            assertEquals(VariableType.CONSTANT, var.getVariableType(), where + ": variable type of " + name);
+            INDArray arr = var.getArr();
+            assertNotNull(arr, where + ": array of " + name);
+            assertTrue(arr.isEmpty(), where + ": " + name + " loaded as " + arr.shapeInfoToString() + ", not as an empty array");
+            assertArrayEquals(empty.getValue().shape(), arr.shape(), where + ": shape of " + name);
+            assertEquals(empty.getValue().dataType(), arr.dataType(), where + ": data type of " + name);
+            assertTrue(seen.add(arr), where + ": " + name + " shares its array with another constant");
         }
     }
 }

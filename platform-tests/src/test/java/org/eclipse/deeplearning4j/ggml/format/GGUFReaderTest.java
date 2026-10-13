@@ -35,9 +35,12 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.nio.MappedByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -111,10 +114,51 @@ class GGUFReaderTest {
 
     @Test
     @DisplayName("Reader does not retain a whole-file memory mapping")
-    void testReaderDoesNotRetainWholeFileMapping() {
-        assertFalse(Arrays.stream(GGUFReader.class.getDeclaredFields())
-                        .anyMatch(field -> MappedByteBuffer.class.isAssignableFrom(field.getType())),
-                "GGUF conversion must not retain a model-sized MappedByteBuffer");
+    void testReaderDoesNotRetainWholeFileMapping() throws IOException, GGMLImportException {
+        // A single MappedByteBuffer cannot exceed Integer.MAX_VALUE bytes, so a reader that maps
+        // the whole model fails on a > 2 GiB file. Bounded metadata buffering plus positional
+        // tensor reads must handle it. The fixture is sparse: only the header and the 16-byte
+        // payload occupy disk blocks.
+        long tensorOffset = 3L * 1024 * 1024 * 1024;
+        File ggufFile = createSparseGGUFWithTensorAt(tensorOffset);
+        assertTrue(ggufFile.length() > Integer.MAX_VALUE,
+                "Fixture must be larger than one mappable region");
+
+        try (GGUFReader reader = new GGUFReader(ggufFile)) {
+            GGUFHeader header = reader.readHeader();
+            assertEquals(1, header.getTensorCount());
+            GGMLTensorInfo tensor = reader.readTensorInfos().get(0);
+            assertEquals("far.weight", tensor.getName());
+            assertEquals(tensorOffset, tensor.getDataOffset());
+            assertTrue(reader.getDataOffset() + tensor.getDataOffset() > Integer.MAX_VALUE,
+                    "Tensor payload must sit beyond the 2 GiB boundary");
+
+            ByteBuffer heapData = ByteBuffer.wrap(reader.readTensorData(tensor))
+                    .order(ByteOrder.LITTLE_ENDIAN);
+            ByteBuffer directData = reader.readTensorDataDirect(tensor)
+                    .order(ByteOrder.LITTLE_ENDIAN);
+            for (int i = 0; i < 4; i++) {
+                float expected = i + 0.5f;
+                assertEquals(expected, heapData.getFloat(), 0.0f);
+                assertEquals(expected, directData.getFloat(), 0.0f);
+            }
+
+            // Where the OS exposes the process mappings (Linux), additionally prove that the open
+            // reader holds no mapping of the GGUF file at all after reading metadata and tensors.
+            assertFileNotMappedIntoProcess(ggufFile);
+        }
+    }
+
+    private static void assertFileNotMappedIntoProcess(File file) throws IOException {
+        Path maps = Paths.get("/proc/self/maps");
+        if (!Files.isReadable(maps)) {
+            return; // the > 2 GiB positional read above is the portable guard
+        }
+        String realPath = file.toPath().toRealPath().toString();
+        for (String mapping : Files.readAllLines(maps, StandardCharsets.ISO_8859_1)) {
+            assertFalse(mapping.contains(realPath),
+                    "GGUF conversion must not retain a memory mapping of the model file: " + mapping);
+        }
     }
 
     @Test
@@ -351,5 +395,52 @@ class GGUFReaderTest {
             fos.write(buffer.array());
         }
         return file;
+    }
+
+    /**
+     * One F32 tensor of 4 elements whose payload starts {@code tensorOffset} bytes into the data
+     * section. Written as a sparse file so the gap costs no disk space.
+     */
+    private File createSparseGGUFWithTensorAt(long tensorOffset) throws IOException {
+        File file = tempDir.resolve("sparse-beyond-2gib.gguf").toFile();
+        byte[] tensorName = "far.weight".getBytes(StandardCharsets.UTF_8);
+
+        int headerBytes = 24
+                + Long.BYTES + tensorName.length + Integer.BYTES + Long.BYTES
+                + Integer.BYTES + Long.BYTES;
+        long dataOffset = ((headerBytes + 31L) / 32) * 32;
+
+        ByteBuffer header = ByteBuffer.allocate(headerBytes).order(ByteOrder.LITTLE_ENDIAN);
+        header.putInt(0x46554747);
+        header.putInt(3);
+        header.putLong(1); // tensor count
+        header.putLong(0); // metadata KV count
+        header.putLong(tensorName.length);
+        header.put(tensorName);
+        header.putInt(1);
+        header.putLong(4);
+        header.putInt(GGMLDataType.GGML_TYPE_F32.getTypeId());
+        header.putLong(tensorOffset);
+        header.flip();
+
+        ByteBuffer payload = ByteBuffer.allocate(4 * Float.BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        for (int i = 0; i < 4; i++) {
+            payload.putFloat(i + 0.5f);
+        }
+        payload.flip();
+
+        try (FileChannel channel = FileChannel.open(file.toPath(), StandardOpenOption.CREATE_NEW,
+                StandardOpenOption.WRITE, StandardOpenOption.SPARSE)) {
+            writeFully(channel, header, 0);
+            writeFully(channel, payload, dataOffset + tensorOffset);
+        }
+        return file;
+    }
+
+    private static void writeFully(FileChannel channel, ByteBuffer source, long position) throws IOException {
+        long filePosition = position;
+        while (source.hasRemaining()) {
+            filePosition += channel.write(source, filePosition);
+        }
     }
 }

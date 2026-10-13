@@ -282,15 +282,15 @@ static void sqrtmQuasiTrianOffDiag(NDArray& matrixT, NDArray& sqrtT) {
         delete assignPtr;
         delete rhsT;
       } else if (!iBlockIs2x2 && !jBlockIs2x2) {
-        NDArray *leftPtr = sqrtT({i, i + 1, i + 1, j});
-        NDArray *rightPtr = sqrtT({i + 1, j, j, j + 1});
-        auto mul = mmul(*leftPtr, *rightPtr);
-        T temp = mul->t<T>(0);  // dot
-        delete leftPtr;
-        delete rightPtr;
-        delete mul;
-        
-        sqrtT.r<T>(i, j) = (matrixT.t<T>(i, j) - temp) / (sqrtT.t<T>(i, i) + sqrtT.t<T>(j, j));
+        // sqrtT(i, i+1:j) . sqrtT(i+1:j, j); the range is empty when j == i + 1
+        T temp = (T)0;
+        for (int k = i + 1; k < j; k++) temp += sqrtT.t<T>(i, k) * sqrtT.t<T>(k, j);
+
+        // (r_ii + r_jj) * r_ij = t_ij - temp. When both sides vanish (the zero matrix) the
+        // equation holds for r_ij = 0, which is what scipy returns, rather than 0/0.
+        const T numerator = matrixT.t<T>(i, j) - temp;
+        const T denominator = sqrtT.t<T>(i, i) + sqrtT.t<T>(j, j);
+        sqrtT.r<T>(i, j) = (numerator == (T)0 && denominator == (T)0) ? (T)0 : numerator / denominator;
       }
     }
   }

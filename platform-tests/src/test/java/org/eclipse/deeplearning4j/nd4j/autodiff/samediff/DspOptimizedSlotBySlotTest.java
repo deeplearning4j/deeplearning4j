@@ -21,6 +21,7 @@
 package org.eclipse.deeplearning4j.nd4j.autodiff.samediff;
 
 import lombok.extern.slf4j.Slf4j;
+import org.bytedeco.javacpp.Pointer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -35,6 +36,7 @@ import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.TrainingConfig;
 import org.nd4j.autodiff.samediff.execution.DynamicShapePlan;
 import org.nd4j.autodiff.samediff.execution.DynamicShapePlanCompiler;
+import org.nd4j.autodiff.samediff.execution.DynamicShapePlanExecutor;
 import org.nd4j.autodiff.samediff.execution.DynamicShapeSlot;
 import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
 import org.nd4j.autodiff.samediff.internal.InferenceSession;
@@ -118,6 +120,15 @@ public class DspOptimizedSlotBySlotTest {
 
     private static void forceSlotBySlot(SameDiff sd) {
         sd.setGraphExecutionMode(GraphExecutionMode.SLOT_BY_SLOT);
+    }
+
+    // A value read on the host from a stale copy and replayed showed up as a loss of 0 (2026-10-04).
+    private static void assertLossCurveFiniteAndPositive(String label, INDArray lossCurve) {
+        for (int i = 0; i < lossCurve.length(); i++) {
+            double loss = lossCurve.getDouble(i);
+            assertTrue(Double.isFinite(loss) && loss > 0.0,
+                    label + ": loss at epoch " + i + " is " + loss + " (curve " + lossCurve + ")");
+        }
     }
 
     // ═══════════════════════════════════════════════════════════════════════
@@ -661,6 +672,7 @@ public class DspOptimizedSlotBySlotTest {
 
         log.info("MLP SLOT_BY_SLOT training: first={}, last={}, reduction={}%",
                 firstLoss, lastLoss, reduction * 100);
+        assertLossCurveFiniteAndPositive("MLP", lossCurve);
 
         assertTrue(reduction > 0.3,
                 "MLP loss should reduce by > 30%, got " + (reduction * 100) + "%");
@@ -693,6 +705,7 @@ public class DspOptimizedSlotBySlotTest {
         double lastLoss = lossCurve.getDouble((int) lossCurve.length() - 1);
 
         log.info("Softmax SLOT_BY_SLOT training: first={}, last={}", firstLoss, lastLoss);
+        assertLossCurveFiniteAndPositive("Softmax", lossCurve);
 
         assertTrue(lastLoss < firstLoss,
                 "Softmax loss should decrease: first=" + firstLoss + ", last=" + lastLoss);
@@ -777,9 +790,9 @@ public class DspOptimizedSlotBySlotTest {
     }
 
     /**
-     * Both SLOT_BY_SLOT and legacy (non-DSP) training produce converging loss.
-     * We verify both paths train successfully rather than requiring exact numerical
-     * parity, since the execution paths differ (DSP pre-wired plans vs HashMap walk).
+     * SLOT_BY_SLOT and legacy (non-DSP) training give the same loss curve: same model, data,
+     * weights and updater, so only kernel rounding may differ. The old check (both converge,
+     * first losses within 20x) passed while the DSP gradient graph replayed stale host values.
      */
     @ParameterizedTest(name = "parityTraining[{0}]")
     @MethodSource("updaterConfigs")
@@ -841,15 +854,17 @@ public class DspOptimizedSlotBySlotTest {
                 updaterName + ": SLOT_BY_SLOT loss should decrease (first=" + slotFirstLoss +
                         ", last=" + slotFinalLoss + ")");
 
-        // Initial losses should be in the same ballpark (same model, same data, same weights).
-        // The ratio can be large (up to ~15x) because DSP slot-by-slot execution may
-        // order ops differently than legacy, and with TF32 matmul on Ampere+ GPUs,
-        // different reduction orderings produce numerically different results.
-        double initRatio = Math.max(legacyFirstLoss, slotFirstLoss) /
-                Math.max(Math.min(legacyFirstLoss, slotFirstLoss), 1e-10);
-        assertTrue(initRatio < 20.0,
-                updaterName + ": initial loss ratio " + initRatio +
-                        " exceeds 20x (legacy=" + legacyFirstLoss + ", slot=" + slotFirstLoss + ")");
+        assertLossCurveFiniteAndPositive(updaterName + " legacy", legacyLossCurve);
+        assertLossCurveFiniteAndPositive(updaterName + " SLOT_BY_SLOT", slotLossCurve);
+        assertEquals(legacyLossCurve.length(), slotLossCurve.length(), updaterName + ": loss curve lengths differ");
+        for (int i = 0; i < legacyLossCurve.length(); i++) {
+            double legacyLoss = legacyLossCurve.getDouble(i);
+            double slotLoss = slotLossCurve.getDouble(i);
+            double relDiff = Math.abs(slotLoss - legacyLoss) / Math.abs(legacyLoss);
+            assertTrue(relDiff <= 1e-4,
+                    updaterName + ": epoch " + i + " legacy=" + legacyLoss + " SLOT_BY_SLOT=" + slotLoss
+                            + " relDiff=" + relDiff + " > 1e-4");
+        }
     }
 
     /**
@@ -912,6 +927,57 @@ public class DspOptimizedSlotBySlotTest {
 
         assertEquals(GraphExecutionMode.SLOT_BY_SLOT, sd.getGraphExecutionMode(),
                 "Mode should still be SLOT_BY_SLOT after execution");
+    }
+
+    /**
+     * fit() runs the gradient function, a separate SameDiff with its own session. It kept the
+     * default AUTO mode, so training "under SLOT_BY_SLOT" captured the backward pass into CUDA
+     * graphs (2026-10-04). The mode must reach it both when it is created and when set later.
+     */
+    @Test
+    @Tag(TagNames.TRAINING)
+    @DisplayName("Mode enforcement: the gradient function runs SLOT_BY_SLOT too")
+    public void testGradientFunctionInheritsSlotBySlot() {
+        DataSet ds = generateRegressionData(142, 16, 8, 2);
+        InferenceSession.setDynamicShapePlanEnabled(true);
+        TrainingConfig config = new TrainingConfig.Builder()
+                .updater(new Sgd(1e-2))
+                .dataSetFeatureMapping("input")
+                .dataSetLabelMapping("labels")
+                .build();
+
+        SameDiff createdUnderMode = buildLinearTrainingModel(42, 8, 2);
+        SameDiff setAfterwards = buildLinearTrainingModel(42, 8, 2);
+        try {
+            forceSlotBySlot(createdUnderMode);
+            createdUnderMode.setTrainingConfig(config);
+            createdUnderMode.fit(new SingletonDataSetIterator(ds), 2);
+            assertGradientFunctionSlotBySlot("mode set before fit", createdUnderMode);
+
+            setAfterwards.setTrainingConfig(config);
+            setAfterwards.fit(new SingletonDataSetIterator(ds), 1);
+            forceSlotBySlot(setAfterwards);
+            setAfterwards.fit(new SingletonDataSetIterator(ds), 2);
+            assertGradientFunctionSlotBySlot("mode set after the gradient function existed", setAfterwards);
+        } finally {
+            createdUnderMode.close();
+            setAfterwards.close();
+        }
+    }
+
+    private static void assertGradientFunctionSlotBySlot(String label, SameDiff sd) {
+        SameDiff grad = sd.getFunction("grad");
+        assertNotNull(grad, label + ": fit did not create the gradient function");
+        assertEquals(GraphExecutionMode.SLOT_BY_SLOT, grad.getGraphExecutionMode(), label);
+        if (!Nd4j.getEnvironment().isCPU()) {
+            // Without a native plan, "nothing captured" would hold trivially.
+            DynamicShapePlanExecutor executor = sd.getLastTrainingSession().getDynamicShapePlanExecutor();
+            assertNotNull(executor, label + ": training did not run through a DSP plan");
+            Pointer plan = executor.getNativePlanHandle();
+            assertNotNull(plan, label + ": the training session has no native DSP plan");
+            int captured = Nd4j.getNativeOps().getPlanNumCapturedGraphSegments(plan);
+            assertEquals(0, captured, label + ": SLOT_BY_SLOT training captured " + captured + " graph segment(s)");
+        }
     }
 
     /**

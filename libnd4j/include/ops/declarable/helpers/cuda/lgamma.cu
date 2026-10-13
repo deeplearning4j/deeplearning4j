@@ -24,6 +24,7 @@
 #include <ops/declarable/helpers/lgamma.h>
 #include <math/templatemath.h>
 #include <execution/cuda/LaunchDims.h>
+#include <helpers/DebugHelper.h>
 #include <helpers/PointersManager.h>
 #include <system/common.h>
 
@@ -67,9 +68,8 @@ static void lgamma_(LaunchContext *context, NDArray *x, NDArray *z) {
       z->specialBuffer(), z->specialShapeInfo(),
       length);
 
-  auto err = cudaStreamSynchronize(*stream);
-  if (err != cudaSuccess)
-    THROW_EXCEPTION("lgamma CUDA kernel failed");
+  // Non-blocking: z is registered as written on this stream by the caller, so readers order on it.
+  DebugHelper::checkErrorCode(stream, "lgamma CUDA kernel failed");
 }
 
 void lgamma(LaunchContext *context, NDArray *x, NDArray *z) {

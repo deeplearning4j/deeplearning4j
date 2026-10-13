@@ -93,7 +93,8 @@ void executeDataMovement(Op& op, LaunchContext* launchContext,
 
   std::string error;
   const Status status = graph::VulkanEagerExecutor::execute(
-      op.getOpHash(), opContext, *stream, &error);
+      op.getOpHash(), opContext, *stream,
+      graph::GraphCompilationPolicy::standaloneEagerOp(), &error);
   if (status != Status::OK) {
     if (error.empty()) error = "Vulkan data-movement execution failed";
     THROW_EXCEPTION(error.c_str());

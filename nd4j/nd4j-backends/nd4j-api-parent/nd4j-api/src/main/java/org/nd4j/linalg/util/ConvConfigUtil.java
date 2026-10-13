@@ -91,6 +91,16 @@ public class ConvConfigUtil {
      * Validate a LocalResponseNormalizationConfig
      */
     public static void validateLRN(double alpha, double beta, double bias, int depth) {
-        Preconditions.checkArgument(depth > 0, "Depth can not be 0 or negative, got: %s", depth);
+        validateLRN(alpha, beta, bias, depth, null);
+    }
+
+    /**
+     * Validate a LocalResponseNormalizationConfig. {@code depth} is the half window before the centre (and after
+     * it when {@code depthAfter} is null); 0 is the single-element window, which native lrn accepts.
+     */
+    public static void validateLRN(double alpha, double beta, double bias, int depth, Integer depthAfter) {
+        Preconditions.checkArgument(depth >= 0, "Depth can not be negative, got: %s", depth);
+        Preconditions.checkArgument(depthAfter == null || depthAfter >= 0,
+                "Depth after the centre can not be negative, got: %s", depthAfter);
     }
 }

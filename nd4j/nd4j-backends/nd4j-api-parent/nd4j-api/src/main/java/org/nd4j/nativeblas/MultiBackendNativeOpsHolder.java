@@ -108,7 +108,7 @@ public class MultiBackendNativeOpsHolder {
                 110
         ));
         BACKEND_REGISTRY.put(DeviceType.METAL_GPU, new BackendInfo(
-                "org.nd4j.linalg.jmetal.bindings.Nd4jMetal",
+                "org.nd4j.linalg.metal.bindings.Nd4jMetal",
                 "Metal (nd4j-metal)",
                 85
         ));
@@ -674,7 +674,7 @@ public class MultiBackendNativeOpsHolder {
             long count = getOpCount(type);
             if (count > 0) {
                 double percent = total > 0 ? 100.0 * count / total : 0;
-                log.info("  {} ops: {} ({:.1f}%)", type, count, percent);
+                log.info("  {} ops: {} ({}%)", type, count, String.format("%.1f", percent));
             }
         }
     }

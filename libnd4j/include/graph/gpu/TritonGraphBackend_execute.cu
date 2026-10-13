@@ -28,6 +28,7 @@
 #include <graph/DspSegmentOutputUtils.h>
 #include <graph/LegacyOpTypeCodes.h>
 #include <system/Environment.h>
+#include <system/common.h>
 #include <helpers/logger.h>
 #include <helpers/ShapeUtils.h>
 #include <array/DataTypeUtils.h>
@@ -46,6 +47,9 @@ namespace sd {
 namespace graph {
 
 using namespace triton_internal;
+
+// NativeDynamicShapePlan_cuda.cu: counts a host wait against the executing plan.
+void noteActivePlanHostWait();
 
 // ─── Diagnostic helpers ─────────────────────────────────────────────────────
 
@@ -908,6 +912,7 @@ Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
             }
           }
           if (pendingInput >= 0 && actualStream != nullptr) {
+            noteActivePlanHostWait();
             auto syncErr = cudaStreamSynchronize(reinterpret_cast<cudaStream_t>(actualStream));
             if (syncErr != cudaSuccess) {
               DSP_DIAG(STREAM_SYNC, "POST_GAP_VALUE_SHAPE_SYNC_FAILED: slot %d (%s) input %d: %s",
@@ -950,11 +955,13 @@ Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
         try {
           inferredShapes = slot.ident.op->calculateOutputShape(&inputShapes, inferCtx);
         } catch (const std::exception& e) {
+          safeSetErrorContext(1, e.what());
           DSP_DIAG(SHAPE, "POST_GAP_RESHAPE: slot %d (%s) shape inference threw, outputs keep their "
                    "pre-allocated shapes: %s",
                    si, slot.ident.opName.c_str(), e.what());
           continue;
         } catch (...) {
+          safeSetErrorContext(1, "TritonGraphBackend: post-gap output shape inference failed");
           DSP_DIAG(SHAPE, "POST_GAP_RESHAPE: slot %d (%s) shape inference threw a non-std exception, "
                    "outputs keep their pre-allocated shapes",
                    si, slot.ident.opName.c_str());
@@ -1151,6 +1158,7 @@ Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
                 // leaks the dup() result — take the pointer directly.
                 savedOutputs[outIdx] = outputSlots[outIdx]->dup();
               } catch (...) {
+                safeSetErrorContext(1, "TritonGraphBackend: failed to duplicate verification output");
                 DSP_DIAG(VERIFY, "TRITON VERIFY: dup() failed for slot %d — skipping", outIdx);
               }
             }
@@ -1596,98 +1604,9 @@ Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
     }
   }
 
-  // Compose attention present_key / present_value outputs
-  int attnCount = 0;
-  for (int si = seg.def.startSlot; si <= seg.def.endSlot; si++) {
-    if (islandFilterActive && (si < tl_islandSlotMin || si > tl_islandSlotMax)) {
-      continue;
-    }
-    if (slots[si].ident.opName.empty()) continue;
-    bool isAttn = slots[si].ident.op != nullptr &&
-                  slots[si].ident.op->getOpDescriptor() != nullptr &&
-                  slots[si].ident.op->getOpDescriptor()->hasAnyTrait(sd::ops::OP_TRAIT_ATTENTION);
-    if (!isAttn) continue;
-    if (slots[si].wiring.numInputs <= 4 || slots[si].wiring.numOutputs < 2) continue;
-
-    int currentKeySrc = slots[si].wiring.inputSourceIndices[1];
-    int currentValueSrc = (slots[si].wiring.numInputs > 2) ? slots[si].wiring.inputSourceIndices[2] : -1;
-    int presentKeyOut = slots[si].wiring.outputSlotIndices[1];
-    int presentValueOut = (slots[si].wiring.numOutputs >= 3) ? slots[si].wiring.outputSlotIndices[2] : -1;
-
-    DSP_DIAG(EXECUTE, "composePresentKv: attn slot=%d currentKeySrc=%d currentValueSrc=%d "
-             "presentKeyOut=%d presentValueOut=%d",
-             si, currentKeySrc, currentValueSrc, presentKeyOut, presentValueOut);
-
-    auto scatterCurrentToPresent = [&](int currentSlot, int presentSlot, const char* label) {
-      NDArray* currentArr = nullptr;
-      if (currentSlot < 0) {
-        int extIdx = -(currentSlot + 1);
-        if (extIdx >= 0 && extIdx < numExternalInputs && externalInputs[extIdx])
-          currentArr = externalInputs[extIdx];
-      } else if (currentSlot >= 0 && currentSlot < totalOutputSlots && outputSlots[currentSlot]) {
-        currentArr = outputSlots[currentSlot];
-      }
-      if (!currentArr) return;
-
-      if (presentSlot < 0 || presentSlot >= totalOutputSlots || !outputSlots[presentSlot]) return;
-      auto* presentArr = outputSlots[presentSlot];
-
-      auto currentBuf = currentArr->dataBuffer();
-      auto presentBuf = presentArr->dataBuffer();
-      if (!currentBuf || !presentBuf || !currentBuf->special() || !presentBuf->special()) return;
-
-      // present is [B, H, S, D] (BHSD layout, rank-4 required)
-      if (presentArr->rankOf() != 4) return;
-      int numHeads = static_cast<int>(presentArr->sizeAt(1));
-      int seqLen   = static_cast<int>(presentArr->sizeAt(2));
-      int headDim  = static_cast<int>(presentArr->sizeAt(3));
-
-      // current is [B, W, H, D] (BWHD layout) where W is the decode window width.
-      // W=1 for standard single-token decode; W>1 for speculative / multi-token decode.
-      // Derive curSeq from the current tensor's shape so W>1 scatters all live rows.
-      int curSeq = 1;
-      if (currentArr->rankOf() == 4) {
-        // Verify numHeads and headDim are consistent before using current's seq dim.
-        int curNumHeads = static_cast<int>(currentArr->sizeAt(2));
-        int curHeadDim  = static_cast<int>(currentArr->sizeAt(3));
-        if (curNumHeads != numHeads || curHeadDim != headDim) {
-          // Shape mismatch — skip scatter to avoid silent corruption.
-          DSP_DIAG(EXECUTE, "composePresentKv %s: SKIP — shape mismatch "
-                   "cur[H=%d,D=%d] vs present[H=%d,D=%d]",
-                   label, curNumHeads, curHeadDim, numHeads, headDim);
-          return;
-        }
-        curSeq = static_cast<int>(currentArr->sizeAt(1));
-      }
-      // Guard: curSeq must not exceed the present cache capacity.
-      if (curSeq <= 0 || curSeq > seqLen) return;
-
-      size_t elemSize = presentArr->sizeOfT();
-      char* dstBase   = static_cast<char*>(presentBuf->special());
-      char* srcBase   = static_cast<char*>(currentBuf->special());
-
-      // Copy each (token, head) row of current into the tail of present.
-      // dst layout [B,H,S,D]: row (h, p) starts at (h*seqLen + p) * headDim
-      // src layout [B,W,H,D]: row (s, h) starts at (s*numHeads + h) * headDim
-      // Destination positions: seqLen-curSeq .. seqLen-1 (preserve "current at tail" convention)
-      for (int s = 0; s < curSeq; s++) {
-        int dstPos = seqLen - curSeq + s;
-        for (int h = 0; h < numHeads; h++) {
-          size_t dstOffset = static_cast<size_t>(h * seqLen + dstPos) * headDim * elemSize;
-          size_t srcOffset = static_cast<size_t>(s * numHeads + h)    * headDim * elemSize;
-          cudaMemcpyAsync(dstBase + dstOffset, srcBase + srcOffset, headDim * elemSize,
-                          cudaMemcpyDeviceToDevice, reinterpret_cast<cudaStream_t>(actualStream));
-        }
-      }
-      DSP_DIAG(EXECUTE, "composePresentKv %s: scatter curSeq=%d heads=%d headDim=%d "
-               "dstPos=[%d..%d]",
-               label, curSeq, numHeads, headDim, seqLen - curSeq, seqLen - 1);
-    };
-
-    scatterCurrentToPresent(currentKeySrc, presentKeyOut, "KEY");
-    scatterCurrentToPresent(currentValueSrc, presentValueOut, "VAL");
-    attnCount++;
-  }
+  // Attention outputs other than 0 (ONNX present K/V, DPA v2 scores/logits) are never patched
+  // here: TritonIRBuilder::describeAttentionContract rejects an attention op whose auxiliary
+  // outputs are read, so such an op runs natively and writes them itself.
 
   if (!streamCaptureActive) {
     auto launchErr = cudaPeekAtLastError();
@@ -1701,9 +1620,9 @@ Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
 
   if (!streamCaptureActive && DSP_DIAG_ENABLED(VERIFY)) {
     DSP_DIAG_SEG(VERIFY, seg.def.startSlot,
-        "seg[%d-%d] exec=%d skip=%d attn=%d",
+        "seg[%d-%d] exec=%d skip=%d",
         seg.def.startSlot, seg.def.endSlot, seg.exec.executionCount,
-        tritonSkipKernels ? 1 : 0, attnCount);
+        tritonSkipKernels ? 1 : 0);
   }
 
 
@@ -1875,6 +1794,29 @@ std::unordered_set<int> TritonGraphBackend::getGapSlots(
   return gapSlots;
 }
 
+TritonGraphBackend::KernelParameterAudit TritonGraphBackend::getKernelParameterAudit(
+    const void* function, int deviceId) const {
+  KernelParameterAudit result;
+  std::lock_guard<std::mutex> lock(cacheMtx_);
+  for (const auto& entry : cache_) {
+    if (entry.first.deviceId != deviceId) continue;
+    for (const auto& kernel : entry.second.subKernels) {
+      if (kernel.kernelFunction() != function || kernel.parameterAudit.count < 0) continue;
+      const auto& candidate = kernel.parameterAudit;
+      if (result.count >= 0) {
+        if (result.count != candidate.count) return KernelParameterAudit{};
+        for (int i = 0; i < 4; i++) {
+          if (result.widths[i] != candidate.widths[i] || result.pointers[i] != candidate.pointers[i]) {
+            return KernelParameterAudit{};
+          }
+        }
+      }
+      result = candidate;
+    }
+  }
+  return result;
+}
+
 void TritonGraphBackend::clearFailedSegmentCache() {
   std::lock_guard<std::mutex> lock(cacheMtx_);
   if (!failedCache_.empty()) {
@@ -1884,24 +1826,38 @@ void TritonGraphBackend::clearFailedSegmentCache() {
   }
 }
 
+#ifdef SD_CUDA
+// A compiled entry can be retired before any launch consumes its allocations.
+// Destroying the ready event does not complete cudaMallocAsync; cudaFree on that
+// allocation would race its creation. This is a teardown-only event boundary,
+// separate from the kernel-consumption retirement in releaseAliasBindings().
+static void retirePreallocationReadyEvent(void*& opaqueEvent) {
+  if (opaqueEvent == nullptr) return;
+  const auto event = reinterpret_cast<cudaEvent_t>(opaqueEvent);
+  noteActivePlanHostWait();
+  auto status = cudaEventSynchronize(event);
+  if (status != cudaSuccess) {
+    DSP_THROW(MEMORY, "Triton allocation retirement wait failed: %s", cudaGetErrorString(status));
+  }
+  status = cudaEventDestroy(event);
+  if (status != cudaSuccess) {
+    DSP_THROW(MEMORY, "Triton allocation retirement event release failed: %s", cudaGetErrorString(status));
+  }
+  opaqueEvent = nullptr;
+}
+#endif
+
 void TritonGraphBackend::invalidateCache() {
   std::lock_guard<std::mutex> lock(cacheMtx_);
-  // Pull all sub-kernels out of the residency tracking list before we tear
-  // down their modules.  unregisterLoadedKernel acquires loadedKernelsMtx_
-  // briefly; lock order (cacheMtx_ -> loadedKernelsMtx_) is consistent with
-  // every other call site (evictIfOverBudget never takes cacheMtx_).
-  for (auto& entry : cache_) {
-    for (auto& kernel : entry.second.subKernels) {
-      unregisterLoadedKernel(&kernel);
-    }
-  }
+  // Sub-kernel modules are shared (per device and content) and owned by the
+  // shared module table: clearing cache_ drops the segment references, and
+  // releaseOrphanSharedModules (loadedKernelsMtx_ under cacheMtx_, the
+  // documented lock order) then unloads every module no segment and no live
+  // capture holds.
 	  for (auto& entry : cache_) {
 	    auto& seg = entry.second;
 #ifdef SD_CUDA
-    if (seg.preallocReadyEvent != nullptr) {
-      cudaEventDestroy(reinterpret_cast<cudaEvent_t>(seg.preallocReadyEvent));
-      seg.preallocReadyEvent = nullptr;
-    }
+    retirePreallocationReadyEvent(seg.preallocReadyEvent);
 #endif
 	    // Determine device for memory tracking
 	    int segDeviceId = 0;
@@ -1986,20 +1942,14 @@ void TritonGraphBackend::invalidateCache() {
         kernel.cachedGlobalScratchBytes = 0;
         kernel.cachedGlobalScratchDeviceId = -1;
       }
-      if (kernel.gpuModule) {
-        const int moduleDevId = kernel.loadedDeviceId >= 0 ? kernel.loadedDeviceId : segDeviceId;
-        recordModuleFree(moduleDevId, kernel.estimatedModuleBytes);
-        if (sd::graph::modreg::releaseFromOwner(kernel.gpuModule)) {
-          TritonTargetDispatch::unloadModule(kernel.gpuModule);
-        }
-        kernel.moduleCaptureOwned = false;
-      }
+      kernel.module.reset();
     }
   }
   cache_.clear();
   failedCache_.clear();
   dtypeIndex_.clear();
   lastCompilationAudit_.clear();
+  releaseOrphanSharedModules();
 }
 
 bool TritonGraphBackend::rollbackCaptureOwnershipForSegments(
@@ -2009,7 +1959,10 @@ bool TritonGraphBackend::rollbackCaptureOwnershipForSegments(
                                                        segmentInstances.end());
   auto& memPool = sd::memory::CudaMemoryPool::getInstance();
   int restoredHostTables = 0;
-  int rolledBackModules = 0;
+  // Module ownership needs no rollback here: the failed capture's retains
+  // live in tl_capturedModules and the abort path's TLS cleanup releases
+  // them. Modules still pinned after that belong to other live handles.
+  int handlePinnedModules = 0;
   bool restored = true;
 
   for (auto& entry : cache_) {
@@ -2050,17 +2003,14 @@ bool TritonGraphBackend::rollbackCaptureOwnershipForSegments(
           restored = false;
         }
       }
-      if (kernel.moduleCaptureOwned) {
-        kernel.moduleCaptureOwned = false;
-        rolledBackModules++;
-      }
+      if (sd::graph::modreg::handleRefCount(kernel.gpuModule()) > 0) handlePinnedModules++;
     }
   }
 
   DSP_DIAG(MEMORY,
            "TritonGraphBackend: rolled back failed capture ownership for %zu segments "
-           "(hostTables=%d modules=%d restored=%d); compiled cache %s",
-           segmentInstances.size(), restoredHostTables, rolledBackModules,
+           "(hostTables=%d handlePinnedModules=%d restored=%d); compiled cache %s",
+           segmentInstances.size(), restoredHostTables, handlePinnedModules,
            restored ? 1 : 0, restored ? "retained" : "must be invalidated");
   return restored;
 }
@@ -2082,22 +2032,12 @@ void TritonGraphBackend::invalidateCacheForSegments(
 
 	    auto& seg = it->second;
 #ifdef SD_CUDA
-    if (seg.preallocReadyEvent != nullptr) {
-      cudaEventDestroy(reinterpret_cast<cudaEvent_t>(seg.preallocReadyEvent));
-      seg.preallocReadyEvent = nullptr;
-    }
+    retirePreallocationReadyEvent(seg.preallocReadyEvent);
 #endif
 	    // Determine device for memory tracking (use first kernel's cached device, or 0)
 	    int segDeviceId = 0;
     if (!seg.subKernels.empty() && seg.subKernels[0].cachedArgTableDeviceId >= 0)
       segDeviceId = seg.subKernels[0].cachedArgTableDeviceId;
-
-    // Drop residency tracking for these kernels before unloading their
-    // modules, otherwise a concurrent eviction sweep could chase the stale
-    // pointers we are about to delete.
-    for (auto& kernel : seg.subKernels) {
-      unregisterLoadedKernel(&kernel);
-    }
 
     for (auto& kernel : seg.subKernels) releaseAliasBindings(kernel);
     releaseAliasArena(seg);
@@ -2155,13 +2095,12 @@ void TritonGraphBackend::invalidateCacheForSegments(
           cudaFree(kernel.cachedGlobalScratchDevice);
         }
       }
-      if (kernel.gpuModule) {
-        const int moduleDevId = kernel.loadedDeviceId >= 0 ? kernel.loadedDeviceId : segDeviceId;
-        recordModuleFree(moduleDevId, kernel.estimatedModuleBytes);
-        if (sd::graph::modreg::releaseFromOwner(kernel.gpuModule)) {
-          TritonTargetDispatch::unloadModule(kernel.gpuModule);
-        }
-        kernel.moduleCaptureOwned = false;
+      // Drop the segment reference on the shared module. The module stays
+      // resident for the next equivalent kernel (same content, same device)
+      // until the residency LRU evicts it; a live capture handle keeps it
+      // pinned until that handle is destroyed.
+      if (kernel.module) {
+        kernel.module.reset();
         freedModules++;
       }
     }
@@ -2186,9 +2125,12 @@ void TritonGraphBackend::invalidateCacheForSegments(
   }
 
   if (freedEntries > 0) {
-    DSP_DIAG(MEMORY, "TritonGraphBackend::invalidateCacheForSegments: freed %d cache entries (%d GPU modules) "
-             "for %d segment instances",
+    DSP_DIAG(MEMORY, "TritonGraphBackend::invalidateCacheForSegments: freed %d cache entries (released %d "
+             "shared-module references) for %d segment instances",
              freedEntries, freedModules, static_cast<int>(segmentInstances.size()));
+    // Released references may have left unpinned orphans on a device that is
+    // over budget: let the LRU trim now rather than at the next module load.
+    evictAllDevicesIfOverBudget();
   }
 }
 

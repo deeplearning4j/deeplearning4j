@@ -223,11 +223,14 @@ public class BenchmarkConfigApplier {
         // and later pipelines in a JVM (the first pipeline survived only because
         // the lazy Java-side initialize() re-applied the env level after the first
         // applier pass). Convenience defaults apply ONLY when the user set nothing.
+        // An empty value is not a setting: surefire forwards every undefined
+        // ${nd4j.dsp.diagnostics*} as "", and DspDiagnostics and the native config
+        // both read "" as unset.
         boolean userConfiguredDiagnostics =
-                System.getProperty(ND4JSystemProperties.DSP_DIAGNOSTICS) != null
-                || System.getenv("ND4J_DSP_DIAGNOSTICS") != null
-                || System.getProperty(ND4JSystemProperties.DSP_DIAGNOSTICS_LEVEL) != null
-                || System.getenv("ND4J_DSP_DIAGNOSTICS_LEVEL") != null;
+                isSet(System.getProperty(ND4JSystemProperties.DSP_DIAGNOSTICS))
+                || isSet(System.getenv("ND4J_DSP_DIAGNOSTICS"))
+                || isSet(System.getProperty(ND4JSystemProperties.DSP_DIAGNOSTICS_LEVEL))
+                || isSet(System.getenv("ND4J_DSP_DIAGNOSTICS_LEVEL"));
         if (userConfiguredDiagnostics) {
             // Benchmark configurations are applied before the plan executes, so this is
             // the reliable point to bridge forked JVM properties into native diagnostics.
@@ -459,6 +462,10 @@ public class BenchmarkConfigApplier {
         if (!condition) {
             throw new IllegalStateException(message);
         }
+    }
+
+    private static boolean isSet(String value) {
+        return value != null && !value.isEmpty();
     }
 
     private static GraphExecutionMode compileTritonModel(SameDiff model, String label, List<String> outputs) {

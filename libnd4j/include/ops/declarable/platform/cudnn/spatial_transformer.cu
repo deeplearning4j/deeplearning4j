@@ -25,6 +25,8 @@
 
 #include <helpers/PointersManager.h>
 
+#include <limits>
+
 #include "cudnnUtils.h"
 
 #include <system/BackendNamespace.h>
@@ -73,10 +75,6 @@ static void gridGeneratorCUDNN(const LaunchContext* context, NDArray* theta, NDA
       STRINGIZE(cudnnSpatialTfGridGeneratorForward),
       cudnnSpatialTfGridGeneratorForward(*handle, stDesc, theta->specialBuffer(), grid->specialBuffer()));
 
-  if (!tl_graphExecutionActive && !tl_dspReplayActive) {
-    auto cudaErr = cudaStreamSynchronize(stream);
-    if (cudaErr != 0) { std::string msg = "gridGeneratorCUDNN: cudaStreamSynchronize failed!; Error code: [" + std::to_string(cudaErr) + "]"; THROW_EXCEPTION(msg.c_str()); }
-  }
 
   NDArray::registerSpecialUse({grid}, {theta});
 }
@@ -107,10 +105,6 @@ static void gridGeneratorBpCUDNN(const LaunchContext* context, NDArray* gradGrid
       STRINGIZE(cudnnSpatialTfGridGeneratorBackward),
       cudnnSpatialTfGridGeneratorBackward(*handle, stDesc, gradGrid->specialBuffer(), gradTheta->specialBuffer()));
 
-  if (!tl_graphExecutionActive && !tl_dspReplayActive) {
-    auto cudaErr = cudaStreamSynchronize(stream);
-    if (cudaErr != 0) { std::string msg = "gridGeneratorBpCUDNN: cudaStreamSynchronize failed!; Error code: [" + std::to_string(cudaErr) + "]"; THROW_EXCEPTION(msg.c_str()); }
-  }
 
   NDArray::registerSpecialUse({gradTheta}, {gradGrid});
 }
@@ -164,10 +158,6 @@ static void gridSamplerCUDNN(const LaunchContext* context, NDArray* input, NDArr
                                     grid->specialBuffer(),
                                     beta, yDesc, output->specialBuffer()));
 
-  if (!tl_graphExecutionActive && !tl_dspReplayActive) {
-    auto cudaErr = cudaStreamSynchronize(stream);
-    if (cudaErr != 0) { std::string msg = "gridSamplerCUDNN: cudaStreamSynchronize failed!; Error code: [" + std::to_string(cudaErr) + "]"; THROW_EXCEPTION(msg.c_str()); }
-  }
 
   NDArray::registerSpecialUse({output}, {input, grid});
 }
@@ -220,10 +210,6 @@ static void gridSamplerBpCUDNN(const LaunchContext* context,
                                      grid->specialBuffer(),
                                      beta, gradGrid->specialBuffer()));
 
-  if (!tl_graphExecutionActive && !tl_dspReplayActive) {
-    auto cudaErr = cudaStreamSynchronize(stream);
-    if (cudaErr != 0) { std::string msg = "gridSamplerBpCUDNN: cudaStreamSynchronize failed!; Error code: [" + std::to_string(cudaErr) + "]"; THROW_EXCEPTION(msg.c_str()); }
-  }
 
   NDArray::registerSpecialUse({gradI, gradGrid}, {input, grid, gradO});
 }
@@ -236,51 +222,42 @@ SD_BACKEND_PLATFORMS_INLINE_NAMESPACE_END
 // Affine Grid Generator - generates sampling grid from affine matrix
 PLATFORM_IMPL(affine_grid, ENGINE_CUDA) {
   auto theta = INPUT_VARIABLE(0);  // [N, 2, 3] affine transformation matrix
-  auto output = OUTPUT_VARIABLE(0);  // [N, H, W, 2] sampling grid
-
-  // Output size from integer arguments or input
-  int H = I_ARG(0);
-  int W = I_ARG(1);
+  auto output = OUTPUT_VARIABLE(0);  // [N, H, W, 2] sampling grid (its extents are the requested size)
 
   gridGeneratorCUDNN(block.launchContext(), theta, output);
 
   return Status::OK;
 }
 
+// cudnnSpatialTfGridGeneratorForward builds the base grid with -1 and 1 at the corner pixel centres
+// (x_w = 2w / (W - 1) - 1), i.e. native affine_grid with align_corners = 1 (IArg 0); align_corners = 0 (the native
+// default) uses half-pixel centres and stays native. Extents of 1 stay native too (native emits 0 there, the cuDNN
+// formula divides by W - 1 = 0). theta and the grid are raw pointers with no descriptor, so both must be packed
+// row-major; cuDNN writes the grid in theta's dtype, so the output must share it. 2-D only ([N, 2, 3]).
 PLATFORM_CHECK(affine_grid, ENGINE_CUDA) {
   auto theta = INPUT_VARIABLE(0);
+  auto output = OUTPUT_VARIABLE(0);
+  const bool alignCorners = block.numI() > 0 && INT_ARG(0) != 0;
+  const LongType intMax = static_cast<LongType>(std::numeric_limits<int>::max());
 
   Requirements req("CUDNN AFFINE_GRID OP");
-  req.expectIn(makeInfoVariable(theta->dataType(), TYPE_MSG_INPUT0), {HALF, FLOAT32, DOUBLE}) &&
+  req.expectTrue(makeInfoVariable(alignCorners, "ALIGN_CORNERS"), "cuDNN grids are align_corners=1 grids") &&
+      req.expectIn(makeInfoVariable(theta->dataType(), TYPE_MSG_INPUT0), {HALF, FLOAT32, DOUBLE}) &&
       req.expectEq(makeInfoVariable(theta->rankOf(), RANK_MSG_INPUT0), 3) &&
       req.expectEq(makeInfoVariable(theta->sizeAt(1), "theta dim 1"), 2) &&
       req.expectEq(makeInfoVariable(theta->sizeAt(2), "theta dim 2"), 3) &&
-      req.expectEq(makeInfoVariable(theta->ordering(), ORDERING_MSG_INPUT0), 'c');
-
-  req.logTheSuccess();
-  return req;
-}
-
-//////////////////////////////////////////////////////////////////////////
-// Affine Grid Generator Backward
-PLATFORM_IMPL(affine_grid_bp, ENGINE_CUDA) {
-  auto theta = INPUT_VARIABLE(0);
-  auto gradGrid = INPUT_VARIABLE(1);
-
-  auto gradTheta = OUTPUT_VARIABLE(0);
-
-  gridGeneratorBpCUDNN(block.launchContext(), gradGrid, gradTheta);
-
-  return Status::OK;
-}
-
-PLATFORM_CHECK(affine_grid_bp, ENGINE_CUDA) {
-  auto theta = INPUT_VARIABLE(0);
-  auto gradGrid = INPUT_VARIABLE(1);
-
-  Requirements req("CUDNN AFFINE_GRID_BP OP");
-  req.expectIn(makeInfoVariable(theta->dataType(), TYPE_MSG_INPUT0), {HALF, FLOAT32, DOUBLE}) &&
-      req.expectEq(makeInfoVariable(gradGrid->rankOf(), RANK_MSG_INPUT1), 4);
+      req.expectTrue(makeInfoVariable(output != nullptr && output->rankOf() == 4, RANK_MSG_OUTPUT0)) &&
+      req.expectEq(makeInfoVariable(output->dataType(), TYPE_MSG_OUTPUT0),
+                   makeInfoVariable(theta->dataType(), TYPE_MSG_INPUT0)) &&
+      req.expectEq(makeInfoVariable(output->sizeAt(0), SHAPE_MSG_OUTPUT_ "#0"),
+                   makeInfoVariable(theta->sizeAt(0), SHAPE_MSG_INPUT0)) &&
+      req.expectEq(makeInfoVariable(output->sizeAt(3), "grid last dim"), 2) &&
+      req.expectTrue(makeInfoVariable(output->sizeAt(1) > 1 && output->sizeAt(2) > 1, "GRID_EXTENTS_ABOVE_1")) &&
+      req.expectTrue(makeInfoVariable(output->sizeAt(0) <= intMax && output->sizeAt(1) <= intMax &&
+                                          output->sizeAt(2) <= intMax,
+                                      "DIMS_FIT_INT")) &&
+      req.expectTrue(makeInfoVariable(cudnnIsDenseC(theta), "DENSE_C_INPUT0")) &&
+      req.expectTrue(makeInfoVariable(cudnnIsDenseC(output), "DENSE_C_OUTPUT0"));
 
   req.logTheSuccess();
   return req;
@@ -299,45 +276,43 @@ PLATFORM_IMPL(grid_sample, ENGINE_CUDA) {
   return Status::OK;
 }
 
+// cudnnSpatialTfSamplerForward is bilinear sampling with zero padding and the align_corners = 1 mapping
+// (ix = (gx + 1) * (W_in - 1) / 2); native grid_sample matches it only for mode 0 (bilinear), padding_mode 0 (zeros)
+// and align_corners 1 (IArgs 0..2; the native defaults 0, 0, 0 stay native). The grid is a raw pointer with no
+// descriptor, so it must be packed; x and y are described packed NCHW (set4D), so they must be packed too. One dtype
+// for input, grid and output; 2-D only.
 PLATFORM_CHECK(grid_sample, ENGINE_CUDA) {
   auto input = INPUT_VARIABLE(0);
   auto grid = INPUT_VARIABLE(1);
+  auto output = OUTPUT_VARIABLE(0);
+  const int mode = block.numI() > 0 ? INT_ARG(0) : 0;
+  const int paddingMode = block.numI() > 1 ? INT_ARG(1) : 0;
+  const bool alignCorners = block.numI() > 2 && INT_ARG(2) != 0;
+  const LongType intMax = static_cast<LongType>(std::numeric_limits<int>::max());
 
   Requirements req("CUDNN GRID_SAMPLE OP");
-  req.expectIn(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0), {HALF, FLOAT32, DOUBLE}) &&
+  req.expectEq(makeInfoVariable(mode, "INTERPOLATION_MODE"), makeInfoVariable(0, "bilinear")) &&
+      req.expectEq(makeInfoVariable(paddingMode, "PADDING_MODE"), makeInfoVariable(0, "zeros")) &&
+      req.expectTrue(makeInfoVariable(alignCorners, "ALIGN_CORNERS"), "cuDNN samples with align_corners=1") &&
+      req.expectIn(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0), {HALF, FLOAT32, DOUBLE}) &&
+      req.expectEq(makeInfoVariable(grid->dataType(), TYPE_MSG_INPUT1),
+                   makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0)) &&
+      req.expectTrue(makeInfoVariable(output != nullptr && output->dataType() == input->dataType(),
+                                      TYPE_MSG_OUTPUT0)) &&
       req.expectEq(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT0), 4) &&
       req.expectEq(makeInfoVariable(grid->rankOf(), RANK_MSG_INPUT1), 4) &&
       req.expectEq(makeInfoVariable(grid->sizeAt(3), "grid last dim"), 2) &&
-      req.expectEq(makeInfoVariable(input->ordering(), ORDERING_MSG_INPUT0), 'c') &&
-      req.expectEq(makeInfoVariable(grid->ordering(), ORDERING_MSG_INPUT1), 'c');
-
-  req.logTheSuccess();
-  return req;
-}
-
-//////////////////////////////////////////////////////////////////////////
-// Grid Sampler Backward
-PLATFORM_IMPL(grid_sample_bp, ENGINE_CUDA) {
-  auto input = INPUT_VARIABLE(0);
-  auto grid = INPUT_VARIABLE(1);
-  auto gradO = INPUT_VARIABLE(2);
-
-  auto gradI = OUTPUT_VARIABLE(0);
-  auto gradGrid = OUTPUT_VARIABLE(1);
-
-  gridSamplerBpCUDNN(block.launchContext(), input, grid, gradO, gradI, gradGrid);
-
-  return Status::OK;
-}
-
-PLATFORM_CHECK(grid_sample_bp, ENGINE_CUDA) {
-  auto input = INPUT_VARIABLE(0);
-  auto grid = INPUT_VARIABLE(1);
-
-  Requirements req("CUDNN GRID_SAMPLE_BP OP");
-  req.expectIn(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0), {HALF, FLOAT32, DOUBLE}) &&
-      req.expectEq(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT0), 4) &&
-      req.expectEq(makeInfoVariable(grid->rankOf(), RANK_MSG_INPUT1), 4);
+      req.expectEq(makeInfoVariable(grid->sizeAt(0), SHAPE_MSG_INPUT1), makeInfoVariable(input->sizeAt(0), SHAPE_MSG_INPUT0)) &&
+      req.expectTrue(makeInfoVariable(output->isSameShape({input->sizeAt(0), input->sizeAt(1), grid->sizeAt(1),
+                                                           grid->sizeAt(2)}),
+                                      SHAPE_MSG_OUTPUT_ "#0")) &&
+      req.expectTrue(makeInfoVariable(input->sizeAt(0) <= intMax && input->sizeAt(1) <= intMax &&
+                                          input->sizeAt(2) <= intMax && input->sizeAt(3) <= intMax &&
+                                          grid->sizeAt(1) <= intMax && grid->sizeAt(2) <= intMax,
+                                      "DIMS_FIT_INT")) &&
+      req.expectTrue(makeInfoVariable(cudnnIsDenseC(input), "DENSE_C_INPUT0")) &&
+      req.expectTrue(makeInfoVariable(cudnnIsDenseC(grid), "DENSE_C_INPUT1")) &&
+      req.expectTrue(makeInfoVariable(cudnnIsDenseC(output), "DENSE_C_OUTPUT0"));
 
   req.logTheSuccess();
   return req;

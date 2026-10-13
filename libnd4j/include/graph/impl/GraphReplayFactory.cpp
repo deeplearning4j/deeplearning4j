@@ -29,10 +29,6 @@
 #include <graph/cuda/CudaGraphReplayHandle.h>
 #endif
 
-#if defined(SD_HIP)
-#include <graph/hip/HipGraphReplayHandle.h>
-#endif
-
 #if defined(HAVE_LEVELZERO)
 #include <graph/levelzero/LevelZeroReplayHandle.h>
 #endif
@@ -165,12 +161,6 @@ ReplayCapabilityMatrix GraphReplayFactory::capabilities() {
 #endif
 #endif
 
-#if defined(SD_HIP)
-  matrix.hip.handleAvailable = true;
-  // HipGraphReplayHandle is complete, but NativeDynamicShapePlan does not yet
-  // inject slot execution into a HIP capture stream.
-#endif
-
 #if defined(HAVE_LEVELZERO)
   matrix.levelZero.handleAvailable = true;
   // LevelZeroReplayHandle requires explicit native kernel recording; the plan
@@ -226,14 +216,10 @@ std::unique_ptr<GraphReplayHandle> GraphReplayFactory::create(
       break;
 #endif
 
+    // The HIP lane was removed (AMD GPUs run through the ZLUDA CUDA build);
+    // the enumerator stays reserved and never has a handle.
     case ReplayBackend::HIP:
-#if defined(SD_HIP)
-      DSP_DIAG_DEV(GRAPH_REPLAY, deviceId,
-                   "GraphReplayFactory: creating HipGraphReplayHandle");
-      return std::make_unique<HipGraphReplayHandle>(deviceId);
-#else
       break;
-#endif
 
     case ReplayBackend::LEVEL_ZERO:
 #if defined(HAVE_LEVELZERO)

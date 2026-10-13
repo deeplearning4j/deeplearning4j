@@ -80,6 +80,11 @@ int FrozenPlan::execute(Context* context, void* stream) {
     // Output arrays may be null (plan allocates them)
   }
 
+  // Random slots draw from (and advance) the caller context's generator: the framework
+  // generator when the executioner bound it, else the context's own. execute() publishes the
+  // advanced stream back into it and clears the binding on exit.
+  plan_->bindRandomGenerator(&context->randomGenerator());
+
   // Delegate to NativeDynamicShapePlan::execute()
   auto status = plan_->execute(
       inputPtrs.data(), numInputs,

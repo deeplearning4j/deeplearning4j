@@ -25,17 +25,22 @@ namespace ops {
 namespace helpers {
 
 /**
- * Fused layer normalization kernel.
- * CUDA: single fused kernel for optimal GPU performance.
- * CPU: stub (callers gate this behind dspIsCudaBuild()).
+ * Layer normalization over the trailing axis, shared by layer_norm's fused path
+ * and fused_layer_norm:
+ *   output = (input - mean) / sqrt(var + epsilon) * gain [+ bias]
+ * with a two-pass mean and centered variance per row.
  *
- * @param input Input tensor
- * @param gain Scale parameter (gamma)
- * @param bias Shift parameter (beta), can be nullptr
- * @param output Output tensor
- * @param axis Dimensions to normalize over (must be last dimension for CUDA path)
- * @param epsilon Small constant for numerical stability
- * @param context Launch context
+ * Rows are the logical leading coordinates; every operand may be an arbitrary
+ * view (each is addressed through its own shape and strides). output has the
+ * input's shape and dtype and may alias input. gain and bias are rank-1 of the
+ * trailing length in any floating dtype; bias may be nullptr.
+ *
+ * CUDA accumulates in float (double for double input); its arithmetic is the
+ * contract the Triton layer_norm emitter replays bit-exactly. CPU accumulates
+ * in double.
+ *
+ * @param axis    Must be exactly {rank - 1}
+ * @param epsilon Added to the variance, carried in the accumulator type
  */
 SD_LIB_HIDDEN void layerNorm(
     NDArray* input,
@@ -43,7 +48,28 @@ SD_LIB_HIDDEN void layerNorm(
     NDArray* bias,
     NDArray* output,
     const std::vector<LongType>& axis,
-    float epsilon,
+    double epsilon,
+    LaunchContext* context);
+
+/**
+ * Backward pass of layerNorm over the trailing axis. With
+ *   xhat = (x - mean) * invStd and a = gradOut * gain,
+ *   gradInput = invStd * (a - mean(a) - xhat * mean(a * xhat))
+ *   gradGain  = sum over rows of gradOut * xhat
+ *   gradBias  = sum over rows of gradOut      (skipped when gradBias is nullptr)
+ * The parameter gradients are summed in a fixed order, so results are
+ * deterministic run to run. gradInput has the input's shape and dtype;
+ * gradGain/gradBias have the gain's length in any floating dtype. Operands may
+ * be arbitrary views.
+ */
+SD_LIB_HIDDEN void layerNormBackward(
+    NDArray* input,
+    NDArray* gain,
+    NDArray* gradOut,
+    NDArray* gradInput,
+    NDArray* gradGain,
+    NDArray* gradBias,
+    double epsilon,
     LaunchContext* context);
 
 }  // namespace helpers

@@ -11,6 +11,7 @@
 
 package org.eclipse.deeplearning4j.nd4j.linalg.api;
 
+import org.eclipse.deeplearning4j.nd4j.backends.RegisteredBackends;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.nd4j.autodiff.samediff.SDVariable;
@@ -24,6 +25,7 @@ import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
 import org.nd4j.linalg.api.ops.CustomOp;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.linalg.factory.Nd4jBackend;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -133,11 +135,10 @@ public class TpuGraphBackendTest {
                         + message);
     }
 
-    private void assumeTpuBackend() throws Exception {
-        Class<?> backendClass = Class.forName("org.nd4j.linalg.jtpu.JTpuBackend");
-        Object backend = backendClass.getDeclaredConstructor().newInstance();
-        assumeTrue((Boolean) backendClass.getMethod("canRun").invoke(backend),
-                "No addressable TPU PJRT device is available");
+    private void assumeTpuBackend() {
+        Nd4jBackend backend = RegisteredBackends.require("org.nd4j.linalg.jtpu.JTpuBackend",
+                "nd4j-tpu is not on the classpath; run from platform-tests with -Ptest-tpu");
+        assumeTrue(backend.canRun(), "No addressable TPU PJRT device is available");
     }
 
     private String fullMessage(Throwable failure) {

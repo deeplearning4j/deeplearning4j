@@ -29,7 +29,7 @@ namespace ops {
 namespace platforms {
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_IMPL(layer_norm, ENGINE_CPU) {
+PLATFORM_IMPL(layer_norm, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto gain = INPUT_VARIABLE(1);
   auto output = OUTPUT_VARIABLE(0);
@@ -219,7 +219,7 @@ PLATFORM_IMPL(layer_norm, ENGINE_CPU) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(layer_norm, ENGINE_CPU) {
+PLATFORM_CHECK(layer_norm, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 

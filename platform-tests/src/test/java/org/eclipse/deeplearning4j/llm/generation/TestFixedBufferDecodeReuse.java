@@ -38,6 +38,8 @@ import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.serde.SameDiffSerializer;
 import org.nd4j.autodiff.samediff.execution.DspPlanAssertions;
+import org.nd4j.autodiff.samediff.execution.DynamicShapePlan;
+import org.nd4j.autodiff.samediff.execution.DynamicShapeSlot;
 import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
 import org.nd4j.common.config.ND4JSystemProperties;
 import org.nd4j.ggml.GGMLModelImport;
@@ -64,6 +66,7 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * Regression coverage for the fixed-buffer decode REUSE forward-fix (ADR 0105 follow-up): a
@@ -240,6 +243,36 @@ public class TestFixedBufferDecodeReuse {
             }
         }
         return 0;
+    }
+
+    /**
+     * Compiles the plan for {@code outputNames} without executing it and places it again with
+     * {@code budgets}, so the next output() call executes that placement. The split must fall
+     * between an L2 norm's reduce_sum and its add_scalar.
+     */
+    private static void placeAcrossL2Norm(List<String> outputNames, Map<Integer, Long> budgets) {
+        DynamicShapePlan plan = model.compileDynamicShapePlan(outputNames);
+        plan.assignDevices(budgets);
+        DynamicShapeSlot[] slots = plan.getSlots();
+        int boundary = -1;
+        for (int slot = 1; slot < slots.length; slot++) {
+            if (slots[slot].getTargetDeviceId() != slots[0].getTargetDeviceId()) {
+                boundary = slot;
+                break;
+            }
+        }
+        assertTrue(boundary > 0, "Budgets " + budgets + " did not split the plan: "
+                + plan.getDeviceAssignmentSummary());
+        DynamicShapeSlot producer = slots[boundary - 1];
+        DynamicShapeSlot consumer = slots[boundary];
+        log.info("PREFILL_PINNED_SPLIT {} slots={} boundary={} {}({})@{} -> {}({})@{}",
+                plan.getDeviceAssignmentSummary(), slots.length, boundary,
+                producer.getOp().opName(), producer.getOpName(), producer.getTargetDeviceId(),
+                consumer.getOp().opName(), consumer.getOpName(), consumer.getTargetDeviceId());
+        assertEquals("reduce_sum", producer.getOp().opName(),
+                "The last slot before the device split must be the L2 norm's reduce_sum");
+        assertEquals("add_scalar", consumer.getOp().opName(),
+                "The first slot after the device split must be the L2 norm's add_scalar");
     }
 
     private static INDArray buildPaddedPrefillCausalMask(
@@ -700,17 +733,53 @@ public class TestFixedBufferDecodeReuse {
         }
     }
 
+    @Test
+    @DisplayName("padded prefill requested outputs remain exact at the Triton compile transition")
+    public void paddedPrefillOutputsRemainExactAtCompileTransition() throws Exception {
+        runPaddedPrefillCompileTransition(null);
+    }
+
+    /**
+     * The 2026-10-03 class run placed this plan's first 1530 of 2551 slots on device 0, from
+     * the budgets the class's earlier pipelines had left (10777MB and 7197MB). That split cuts
+     * layer 12's k L2 norm between its reduce_sum and add_scalar; replaying those budgets pins
+     * it regardless of test order and free memory. Under it the outputs from layer 12's output
+     * projection (gdn_proj_12) onward changed across the compile transition. The split was not
+     * the cause: warmup buffer coloring shares storage by sequential liveness, but a fused
+     * Triton kernel runs the ops of one phase concurrently, so an op could overwrite storage
+     * another op of the same kernel was still reading or writing. Triton compilation now
+     * splits a section at such a storage hazard.
+     */
+    @Test
+    @DisplayName("padded prefill outputs remain exact when the device split cuts an L2 norm")
+    public void paddedPrefillOutputsRemainExactWhenDeviceSplitCutsL2Norm() throws Exception {
+        assumeTrue(Nd4j.getAffinityManager().getNumberOfDevices() >= 2,
+                "The device split needs two CUDA devices");
+        Map<Integer, Long> budgets = new LinkedHashMap<>();
+        budgets.put(0, 10777L * 1024 * 1024);
+        budgets.put(1, 7197L * 1024 * 1024);
+        runPaddedPrefillCompileTransition(budgets);
+    }
+
     /**
      * Execute the exact padded prefill graph repeatedly and compare every output the
      * pipeline already requests. This keeps the plan shape and requested-output set
      * unchanged while locating the first layer boundary that diverges when Triton
      * sections become available.
+     *
+     * @param placementBudgets device memory budgets the plan is placed with before its first
+     *                         execution, or null to keep the placement made when it compiles
      */
-    @Test
-    @DisplayName("padded prefill requested outputs remain exact at the Triton compile transition")
-    public void paddedPrefillOutputsRemainExactAtCompileTransition() throws Exception {
+    private void runPaddedPrefillCompileTransition(Map<Integer, Long> placementBudgets)
+            throws Exception {
         final int prefillLength = 64;
         final int maxKvLength = 128;
+        if (placementBudgets != null) {
+            // A plan is placed once, when it compiles. Drop any plan an earlier method compiled
+            // for this output set; this closes the model's sessions, so do it before the
+            // pipeline exists.
+            model.clearDynamicShapePlanCache();
+        }
         GenerationPipeline pipe = fixedBufferPipeline();
         Map<String, INDArray> prefillInputs = new HashMap<>();
         Set<INDArray> ownedInputs = Collections.newSetFromMap(new IdentityHashMap<>());
@@ -857,8 +926,35 @@ public class TestFixedBufferDecodeReuse {
                         "Qwen graph is missing compile-transition checkpoint " + checkpoint);
                 outputNames.add(checkpoint);
             }
+            if (placementBudgets != null) {
+                // The pinned split cuts layer 12's k L2 norm; layer 13 is the first layer wholly
+                // on device 1. Request the boundary, layer 13's recurrence inputs, layer 14's
+                // conv input, and the final norm so the first diverging value can be named.
+                for (String checkpoint : Arrays.asList(
+                        "layer_out_11", "model.layers.12.input_layernorm",
+                        "gdn_k_normsq_12", "gdn_k_l2norm_12", "gdn_out_12",
+                        "model.layers.12.gdn.ssm_norm_12", "gdn_gate_proj_12",
+                        "gdn_gate_act_12", "gdn_gated_12", "gdn_output_cast_12", "gdn_flat_12",
+                        "gdn_proj_12", "post_attn_12", "model.layers.12.post_attention_layernorm",
+                        "gate_12", "up_12", "swiglu_12", "down_12", "layer_out_12",
+                        "model.layers.13.input_layernorm", "gdn_qkv_13", "gdn_conv_13",
+                        "gdn_q_scaled_13", "gdn_k_compute_13", "gdn_v_compute_13",
+                        "gdn_beta_compute_13", "gdn_gate_decay_13", "gdn_out_13",
+                        "layer_out_13", "model.layers.14.input_layernorm", "gdn_qkv_14",
+                        "gdn_conv_14", "gdn_out_14", "layer_out_14", "model.norm")) {
+                    if (model.hasVariable(checkpoint)) {
+                        outputNames.add(checkpoint);
+                    } else {
+                        log.info("PREFILL_SPLIT_CHECKPOINT_MISSING {}", checkpoint);
+                    }
+                }
+            }
 
             ownedInputs.addAll(prefillInputs.values());
+
+            if (placementBudgets != null) {
+                placeAcrossL2Norm(outputNames, placementBudgets);
+            }
 
             Map<String, float[]> baseline = new LinkedHashMap<>();
             StringBuilder differences = new StringBuilder();
@@ -936,13 +1032,22 @@ public class TestFixedBufferDecodeReuse {
                     assertEquals(expected.length, values.length,
                             "Output length changed for " + outputName + " at step " + step);
 
+                    // Rows before the actual prompt length are real tokens; the rest is padding.
+                    long realElements = comparable == output && output.rank() >= 2
+                            && output.size(1) == prefillLength
+                            ? (long) (expected.length / prefillLength) * actualPrefillLength : 0;
+                    int rowElements = realElements > 0 ? expected.length / prefillLength : 0;
+                    int[] rowMismatches = new int[rowElements > 0 ? prefillLength : 0];
                     long mismatchCount = 0;
+                    long realMismatchCount = 0;
                     double maxAbsDiff = 0.0;
                     int firstMismatch = -1;
                     for (int i = 0; i < expected.length; i++) {
                         if (Float.floatToRawIntBits(expected[i])
                                 != Float.floatToRawIntBits(values[i])) {
                             mismatchCount++;
+                            if (i < realElements) realMismatchCount++;
+                            if (rowElements > 0) rowMismatches[i / rowElements]++;
                             if (firstMismatch < 0) firstMismatch = i;
                         }
                         maxAbsDiff = Math.max(
@@ -961,10 +1066,23 @@ public class TestFixedBufferDecodeReuse {
                                 .append(" native=").append(expected[firstMismatch])
                                 .append(" compiled=").append(values[firstMismatch]);
                         log.info("PREFILL_OUTPUT_DIFF step={} output={} mismatches={}/{} "
-                                        + "maxAbsDiff={} firstIndex={} native={} compiled={}",
+                                        + "maxAbsDiff={} firstIndex={} native={} compiled={} "
+                                        + "realRowMismatches={}/{} shape={}",
                                 step, outputName, mismatchCount, expected.length,
                                 maxAbsDiff, firstMismatch,
-                                expected[firstMismatch], values[firstMismatch]);
+                                expected[firstMismatch], values[firstMismatch],
+                                realMismatchCount, realElements,
+                                Arrays.toString(output.shape()));
+                        if (rowElements > 0) {
+                            StringBuilder rows = new StringBuilder();
+                            for (int row = 0; row < rowMismatches.length; row++) {
+                                if (rowMismatches[row] == 0) continue;
+                                if (rows.length() > 0) rows.append(',');
+                                rows.append(row).append(':').append(rowMismatches[row]);
+                            }
+                            log.info("PREFILL_OUTPUT_ROWS step={} output={} rowElements={} rows={}",
+                                    step, outputName, rowElements, rows);
+                        }
                     }
                 }
 

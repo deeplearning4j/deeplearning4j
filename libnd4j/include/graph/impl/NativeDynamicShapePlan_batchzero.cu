@@ -30,6 +30,10 @@
 #include <memory/cuda/CudaMemoryPool.h>
 #include <helpers/DebugHelper.h>
 
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+
 namespace sd {
 namespace graph {
 
@@ -184,26 +188,45 @@ SD_KERNEL void batchD2DKernel(void** srcPtrs, void** dstPtrs,
 // Replaces N individual cudaMemsetAsync calls (prezero) with a single kernel.
 // Each thread block zeroes one buffer using vectorized int4 stores.
 // Same grid geometry as batchD2DKernel.
+//
+// The target table travels BY VALUE in the kernel parameters, so a launch reads
+// no device memory besides its targets and needs no state tied to one device.
+// A plan's segments can sit on different GPUs; the former plan-wide device-side
+// table lived on whichever device first allocated it, so a segment on the other
+// device copied into memory its stream cannot reach ("invalid argument") and its
+// kernel then read an unmapped table (CUDA 700 in dev0/dev1-split training plans,
+// DspOptimizedSlotBySlotTest, 2026-10-04).
 
-SD_KERNEL void batchMemsetKernel(void** dstPtrs, size_t* sizes, int numBuffers) {
+constexpr int kBatchMemsetMaxTargets = 128;  // 2 KB of parameters, inside the portable 4 KB limit
+
+struct BatchMemsetTable {
+  void* dst[kBatchMemsetMaxTargets];
+  size_t bytes[kBatchMemsetMaxTargets];
+};
+
+SD_KERNEL void batchMemsetKernel(BatchMemsetTable table, int numBuffers) {
   const int bid = blockIdx.x;
   if (bid >= numBuffers) return;
 
-  char* dst = static_cast<char*>(dstPtrs[bid]);
-  const size_t sz = sizes[bid];
+  char* dst = static_cast<char*>(table.dst[bid]);
+  const size_t sz = table.bytes[bid];
   if (dst == nullptr || sz == 0) return;
 
-  // Vectorized bulk zero — int4 = 16 bytes per store
-  int4* d4 = reinterpret_cast<int4*>(dst);
+  // Bytes up to the first 16-byte boundary, then int4 stores, then the tail.
+  const size_t misalign = static_cast<size_t>(reinterpret_cast<uintptr_t>(dst) & 15);
+  const size_t head = misalign == 0 ? 0 : (sz < 16 - misalign ? sz : 16 - misalign);
+  for (size_t i = threadIdx.x; i < head; i += blockDim.x) {
+    dst[i] = 0;
+  }
+
+  int4* d4 = reinterpret_cast<int4*>(dst + head);
   const int4 zero4 = make_int4(0, 0, 0, 0);
-  const int n4 = static_cast<int>(sz / 16);
-  for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+  const size_t n4 = (sz - head) / 16;
+  for (size_t i = threadIdx.x; i < n4; i += blockDim.x) {
     d4[i] = zero4;
   }
 
-  // Remainder bytes (0-15)
-  const int base = n4 * 16;
-  for (int i = base + threadIdx.x; i < static_cast<int>(sz); i += blockDim.x) {
+  for (size_t i = head + n4 * 16 + threadIdx.x; i < sz; i += blockDim.x) {
     dst[i] = 0;
   }
 }
@@ -259,8 +282,10 @@ void NativeDynamicShapePlan::launchBatchD2D(cudaStream_t stream) {
 }
 
 // ── Launch: batched memset (prezero) ────────────────────────────────────
-// Accepts raw arrays of destination pointers and sizes (host memory).
-// Uploads to device pinned arrays, then launches batchMemsetKernel.
+// Accepts raw arrays of destination pointers and sizes (host memory) and hands
+// them to batchMemsetKernel by value, kBatchMemsetMaxTargets per launch. Nothing
+// is staged: there is no H2D upload, no pinned snapshot a later call could
+// overwrite before an earlier upload ran, and no table bound to one device.
 // Caller can pass batchZeroEntries_ data or prezero-collected data.
 
 void NativeDynamicShapePlan::launchBatchMemset(cudaStream_t stream,
@@ -269,45 +294,28 @@ void NativeDynamicShapePlan::launchBatchMemset(cudaStream_t stream,
                                                 int count) {
   if (count <= 0) return;
 
-  // Ensure device-side arrays are large enough. Track (re)allocation: freshly
-  // allocated device arrays hold no valid data and must be uploaded regardless
-  // of whether the caller's dst/sizes match the previous pinned snapshot.
-  const int allocBefore = batchD2DAllocated_;
-  prepareBatchD2DDevice(count, stream);
-  const bool reallocated = (batchD2DAllocated_ != allocBefore);
-
-  auto** pinnedDst = static_cast<void**>(batchD2DHostDstPtrs_);
-  auto* pinnedSizes = static_cast<size_t*>(batchD2DHostSizes_);
-
-  // Static-upload optimization (mirrors launchBatchD2D, which only uploads its
-  // per-step-varying srcPtrs). For gap prezero during frozen replay the target
-  // buffers and their sizes are pointer-stable across decode steps, so the
-  // device dst/sizes arrays only need re-uploading when they actually change
-  // (or when the device arrays were just (re)allocated). The pinned host arrays
-  // hold the last-uploaded snapshot; compare against the incoming arrays and
-  // skip the memcpy + 2x H2D when unchanged. launchBatchMemset is the sole
-  // consumer of these device arrays (launchBatchD2D is unused), so no other
-  // path can clobber them between calls — the skip is safe.
-  const bool changed = reallocated
-      || (memcmp(pinnedDst, dstPtrsHost, count * sizeof(void*)) != 0)
-      || (memcmp(pinnedSizes, sizesHost, count * sizeof(size_t)) != 0);
-
-  if (changed) {
-    memcpy(pinnedDst, dstPtrsHost, count * sizeof(void*));
-    memcpy(pinnedSizes, sizesHost, count * sizeof(size_t));
-    cudaMemcpyAsync(batchD2DDeviceDstPtrs_, pinnedDst,
-                    count * sizeof(void*), cudaMemcpyHostToDevice, stream);
-    cudaMemcpyAsync(batchD2DDeviceSizes_, pinnedSizes,
-                    count * sizeof(size_t), cudaMemcpyHostToDevice, stream);
-    DSP_DIAG(MEMORY, "launchBatchMemset: uploaded dst/sizes for %d buffers (changed)", count);
-  }
-
   constexpr int kThreadsPerBlock = 256;
-  batchMemsetKernel<<<count, kThreadsPerBlock, 0, stream>>>(
-      static_cast<void**>(batchD2DDeviceDstPtrs_),
-      static_cast<size_t*>(batchD2DDeviceSizes_),
-      count);
-  DSP_DIAG(MEMORY, "launchBatchMemset: %d buffers zeroed in 1 kernel launch", count);
+  BatchMemsetTable table{};
+  for (int first = 0; first < count; first += kBatchMemsetMaxTargets) {
+    int numBuffers = std::min(kBatchMemsetMaxTargets, count - first);
+    memcpy(table.dst, dstPtrsHost + first, numBuffers * sizeof(void*));
+    memcpy(table.bytes, sizesHost + first, numBuffers * sizeof(size_t));
+    void* args[] = {&table, &numBuffers};
+    // cudaLaunchKernel returns THIS launch's status. cudaGetLastError would also
+    // return errors an unrelated earlier call left behind, and a stream sync
+    // would stall the replay (and is illegal while capturing).
+    const cudaError_t launchErr = cudaLaunchKernel(reinterpret_cast<const void*>(&batchMemsetKernel),
+                                                   dim3(numBuffers), dim3(kThreadsPerBlock), args, 0, stream);
+    if (launchErr != cudaSuccess) {
+      int device = -1;
+      cudaGetDevice(&device);
+      DSP_THROW_CUDA(MEMORY, launchErr,
+                     "launchBatchMemset: launch for targets [%d-%d) of %d failed (device=%d stream=%p)",
+                     first, first + numBuffers, count, device, (void*)stream);
+    }
+  }
+  DSP_DIAG(MEMORY, "launchBatchMemset: %d buffers zeroed in %d kernel launch(es)", count,
+           (count + kBatchMemsetMaxTargets - 1) / kBatchMemsetMaxTargets);
 }
 
 void NativeDynamicShapePlan::freeBatchD2DResources() {

@@ -36,6 +36,15 @@
     using namespace simdOps;
 
 ////////////////////////////////////////////////////////////////////////
+// Stores an empty reduction's starting value, passed BY VALUE, on the launch stream. Replaces a
+// host-to-device copy from a stack variable: during CUDA graph capture that copy recorded the
+// (dead) stack address into the graph, and a pageable H2D adds a host staging step per call.
+template <typename T>
+SD_KERNEL static void reduceLongStoreStartingValue(T* dst, T value) {
+  *dst = value;
+}
+
+////////////////////////////////////////////////////////////////////////
 template <typename X, typename Z, typename OpType>
 SD_KERNEL SD_INLINE void simpleReduce(
     const void* x,
@@ -363,21 +372,18 @@ SD_HOST  SD_INLINE void ReduceLongFunction<X, Z>::intermediate(
 
     const auto startingVal = static_cast<Z>(
         OpType::startingValue(reinterpret_cast<const X*>(x)));
-    auto res = cudaMemcpyAsync(
-        sd::LaunchContext::defaultContext()->getScalarPointer(),
-        &startingVal,
-        sizeof(Z),
-        cudaMemcpyHostToDevice,
-        *stream);
+    auto ptr = sd::LaunchContext::defaultContext()->getScalarPointer();
+    reduceLongStoreStartingValue<Z><<<1, 1, 0, *stream>>>(reinterpret_cast<Z*>(ptr), startingVal);
+    auto res = cudaGetLastError();
     if (res != 0) {
       std::string msg = "ReduceLongFunction<X,Z>::intermediate: failed to copy temporary scalar; Error code: [" + std::to_string(res) + "]";
       THROW_EXCEPTION(msg.c_str());
     }
 
-    auto ptr = sd::LaunchContext::defaultContext()->getScalarPointer();
-    // scalar assign
+    // scalar assign: z is both operand and result, so both host shapes are z's (as in the bool and
+    // float variants); the EMPTY input's hXShapeInfo described the wrong array.
     scalar::ScalarTransform<Z,Z,Z>::executeCudaShaped(
-        launchDims, stream, 14, z, dZShapeInfo, hXShapeInfo,
+        launchDims, stream, 14, z, dZShapeInfo, hZShapeInfo,
         z, dZShapeInfo, hZShapeInfo,
         ptr, nullptr);
   } else {
@@ -425,8 +431,8 @@ SD_HOST  SD_INLINE void ReduceLongFunction<X, Z>::intermediateScalar(
 
     const auto startingVal =
         static_cast<Z>(OpType::startingValue(reinterpret_cast<const X*>(x)));
-    auto res = cudaMemcpyAsync(z, &startingVal, sizeof(Z),
-                               cudaMemcpyHostToDevice, *stream);
+    reduceLongStoreStartingValue<Z><<<1, 1, 0, *stream>>>(reinterpret_cast<Z*>(z), startingVal);
+    auto res = cudaGetLastError();
     if (res != 0) {
       std::string msg = "ReduceLongFunction<X,Z>::intermediateScalar: failed to copy resulting scalar; Error code: [" + std::to_string(res) + "]";
       THROW_EXCEPTION(msg.c_str());

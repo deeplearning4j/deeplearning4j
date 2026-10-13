@@ -433,6 +433,99 @@ void TritonIRBuilder::emitMatmulKernel(mlir::OpBuilder& builder, mlir::Location 
             M, N, K, blockM, blockN, blockK);
 }
 
+namespace {
+// Output-tile walk shared by the tiled GEMM kernels. The program id is
+// linearized over all three launch axes and the loop strides by the program
+// count, so one kernel covers every [blockM, blockN] output tile whether it is
+// launched on its own 2D tile grid or inside a sectioned module's 1D grid.
+struct OutputTileLoop {
+  mlir::scf::ForOp loop;
+  mlir::Value pidM;
+  mlir::Value pidN;
+};
+
+OutputTileLoop beginOutputTileLoop(mlir::OpBuilder& builder, mlir::Location loc,
+                                   int M, int N, int blockM, int blockN) {
+  auto i32Type = builder.getI32Type();
+  auto programId = [&](mlir::triton::ProgramIDDim axis) -> mlir::Value {
+    return builder.create<mlir::triton::GetProgramIdOp>(loc, i32Type, axis);
+  };
+  auto programCount = [&](mlir::triton::ProgramIDDim axis) -> mlir::Value {
+    return builder.create<mlir::triton::GetNumProgramsOp>(loc, i32Type, axis);
+  };
+  auto countX = programCount(mlir::triton::ProgramIDDim::X);
+  auto countXY = builder.create<mlir::arith::MulIOp>(loc, countX, programCount(mlir::triton::ProgramIDDim::Y));
+  auto programs = builder.create<mlir::arith::MulIOp>(loc, countXY, programCount(mlir::triton::ProgramIDDim::Z));
+  auto yOffset = builder.create<mlir::arith::MulIOp>(loc, programId(mlir::triton::ProgramIDDim::Y), countX);
+  auto zOffset = builder.create<mlir::arith::MulIOp>(loc, programId(mlir::triton::ProgramIDDim::Z), countXY);
+  auto pid = builder.create<mlir::arith::AddIOp>(loc,
+      builder.create<mlir::arith::AddIOp>(loc, programId(mlir::triton::ProgramIDDim::X), yOffset), zOffset);
+
+  const int tilesM = (M + blockM - 1) / blockM;
+  const int tilesN = (N + blockN - 1) / blockN;
+  auto tileCount = builder.create<mlir::arith::ConstantIntOp>(loc, tilesM * tilesN, 32);
+  auto loop = builder.create<mlir::scf::ForOp>(loc, pid, tileCount, programs);
+  builder.setInsertionPointToStart(loop.getBody());
+
+  // M-major tile order: consecutive programs share a W column tile.
+  auto tilesMConst = builder.create<mlir::arith::ConstantIntOp>(loc, tilesM, 32);
+  auto tile = loop.getInductionVar();
+  return {loop,
+          builder.create<mlir::arith::RemSIOp>(loc, tile, tilesMConst),
+          builder.create<mlir::arith::DivSIOp>(loc, tile, tilesMConst)};
+}
+
+// indices[i] < bound for a 1D i32 index tensor.
+mlir::Value makeBoundMask(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value indices, int bound) {
+  auto boundConst = builder.create<mlir::arith::ConstantIntOp>(loc, bound, 32);
+  auto boundSplat = builder.create<mlir::triton::SplatOp>(loc, indices.getType(), boundConst);
+  return builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::slt, indices, boundSplat);
+}
+
+// rowMask[r] && colMask[c] over a [rows, cols] tile.
+mlir::Value outerMask(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value rowMask, mlir::Value colMask) {
+  const auto rows = mlir::cast<mlir::RankedTensorType>(rowMask.getType()).getShape()[0];
+  const auto cols = mlir::cast<mlir::RankedTensorType>(colMask.getType()).getShape()[0];
+  auto tileType = mlir::RankedTensorType::get({rows, cols}, builder.getI1Type());
+  auto rowTile = builder.create<mlir::triton::BroadcastOp>(loc, tileType,
+      builder.create<mlir::triton::ExpandDimsOp>(loc, rowMask, 1));
+  auto colTile = builder.create<mlir::triton::BroadcastOp>(loc, tileType,
+      builder.create<mlir::triton::ExpandDimsOp>(loc, colMask, 0));
+  return builder.create<mlir::arith::AndIOp>(loc, rowTile, colTile);
+}
+
+// Load a float tile; masked-off lanes read 0, which is the identity for both
+// the dot accumulator and Σx².
+mlir::Value maskedLoadZero(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value ptrs,
+                           mlir::Type elemType, mlir::Value mask) {
+  auto tileType = mlir::RankedTensorType::get(
+      mlir::cast<mlir::RankedTensorType>(ptrs.getType()).getShape(), elemType);
+  auto zero = builder.create<mlir::arith::ConstantOp>(loc, builder.getFloatAttr(elemType, 0.0));
+  auto zeroTile = builder.create<mlir::triton::SplatOp>(loc, tileType, zero);
+  return builder.create<mlir::triton::LoadOp>(loc, ptrs, mask, zeroTile,
+      mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
+}
+
+// Widen a float tile to f32 (identity for f32).
+mlir::Value widenToF32(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value tile) {
+  auto tileType = mlir::cast<mlir::RankedTensorType>(tile.getType());
+  if (mlir::isa<mlir::Float32Type>(tileType.getElementType())) return tile;
+  return builder.create<mlir::arith::ExtFOp>(loc,
+      mlir::RankedTensorType::get(tileType.getShape(), builder.getF32Type()), tile);
+}
+
+// tt.dot needs one operand dtype. f32 weights take an f32 dot. 16-bit weights
+// narrow the activation tile to the weight dtype.
+mlir::Value dotOperandFor(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value activation,
+                          mlir::Type weightElemType) {
+  auto tileType = mlir::cast<mlir::RankedTensorType>(activation.getType());
+  if (tileType.getElementType() == weightElemType) return activation;
+  if (mlir::isa<mlir::Float32Type>(weightElemType)) return widenToF32(builder, loc, activation);
+  auto narrowType = mlir::RankedTensorType::get(tileType.getShape(), weightElemType);
+  return builder.create<mlir::arith::TruncFOp>(loc, narrowType, widenToF32(builder, loc, activation));
+}
+}  // namespace
+
 // ─── Fused RMSNorm + Linear (Mirage-style single-pass) ──────────────────────
 //
 // Mirage's key insight: RMSNorm(x) @ W can be computed in a single tiled loop.
@@ -444,7 +537,7 @@ void TritonIRBuilder::emitMatmulKernel(mlir::OpBuilder& builder, mlir::Location 
 //   rms_norm(x) @ W = (x * gamma / rms(x)) @ W = (x * gamma @ W) / rms(x)
 // The division by rms(x) commutes out of the matmul since it's a per-row scalar.
 //
-// Grid: 2D, (ceil(M/blockM), ceil(N/blockN))
+// Grid: any; programs stride over the ceil(M/blockM) * ceil(N/blockN) output tiles.
 // Per tile: K-loop loads x[blockM, blockK], gamma[blockK], W[blockK, blockN]
 //   acc_matmul[blockM, blockN] += (x_tile * gamma_tile) @ W_tile   (via tt.dot)
 //   acc_sq[blockM] += sum_k(x_tile * x_tile)                       (per-row reduction)
@@ -460,7 +553,6 @@ void TritonIRBuilder::emitRmsNormLinearKernel(
            M, N, K, epsilon, blockM, blockN, blockK);
   auto f32Type = builder.getF32Type();
   auto i32Type = builder.getI32Type();
-  auto i1Type = builder.getI1Type();
 
   auto xPtrType = mlir::cast<mlir::triton::PointerType>(xPtr.getType());
   auto xElemType = xPtrType.getPointeeType();
@@ -471,21 +563,17 @@ void TritonIRBuilder::emitRmsNormLinearKernel(
   auto gammaPtrType = mlir::cast<mlir::triton::PointerType>(gammaPtr.getType());
   auto gammaElemType = gammaPtrType.getPointeeType();
 
-  bool useTf32 = mlir::isa<mlir::Float32Type>(xElemType) &&
+  bool useTf32 = mlir::isa<mlir::Float32Type>(wElemType) &&
                  sd::Environment::getInstance().tritonTf32Enabled();
   auto dotPrecision = useTf32 ? mlir::triton::InputPrecision::TF32
                                : mlir::triton::InputPrecision::IEEE;
 
-  // Program IDs for 2D grid
-  auto pidM = builder.create<mlir::triton::GetProgramIdOp>(
-      loc, i32Type, mlir::triton::ProgramIDDim::X);
-  auto pidN = builder.create<mlir::triton::GetProgramIdOp>(
-      loc, i32Type, mlir::triton::ProgramIDDim::Y);
+  auto tiles = beginOutputTileLoop(builder, loc, M, N, blockM, blockN);
 
   auto blockMConst = builder.create<mlir::arith::ConstantIntOp>(loc, blockM, 32);
   auto blockNConst = builder.create<mlir::arith::ConstantIntOp>(loc, blockN, 32);
-  auto mOffset = builder.create<mlir::arith::MulIOp>(loc, pidM, blockMConst);
-  auto nOffset = builder.create<mlir::arith::MulIOp>(loc, pidN, blockNConst);
+  auto mOffset = builder.create<mlir::arith::MulIOp>(loc, tiles.pidM, blockMConst);
+  auto nOffset = builder.create<mlir::arith::MulIOp>(loc, tiles.pidN, blockNConst);
 
   auto i32BmType = mlir::RankedTensorType::get({blockM}, i32Type);
   auto i32BnType = mlir::RankedTensorType::get({blockN}, i32Type);
@@ -500,18 +588,11 @@ void TritonIRBuilder::emitRmsNormLinearKernel(
   auto splatNOffset = builder.create<mlir::triton::SplatOp>(loc, i32BnType, nOffset);
   auto nIndices = builder.create<mlir::arith::AddIOp>(loc, splatNOffset, rangeN);
 
-  // ── Row boundary mask: prevent OOB reads/writes when M < blockM ──
-  // When M=1 (decode) with blockM=128, rows 1..127 are out-of-bounds.
-  // Without masking, the kernel reads arbitrary GPU memory for those rows
-  // which can contain NaN (e.g. from a prior seqLen=16 plan's buffers),
-  // causing rsqrt(sqAcc+eps) = rsqrt(NaN+eps) = NaN in the output.
-  // The mask zeros OOB contributions to sqAcc and the matmul accumulator.
-  auto mBoundConst = builder.create<mlir::arith::ConstantIntOp>(loc, M, 32);
-  auto mBoundSplat = builder.create<mlir::triton::SplatOp>(loc, i32BmType, mBoundConst);
-  auto i1BmType = mlir::RankedTensorType::get({blockM}, i1Type);
-  // mRowMask[i] = (mIndices[i] < M) — true for in-bounds rows
-  auto mRowMask = builder.create<mlir::arith::CmpIOp>(
-      loc, mlir::arith::CmpIPredicate::slt, mIndices.getResult(), mBoundSplat.getResult());
+  // Every lane outside [0,M) x [0,K) x [0,N) loads zero and stores nothing: a
+  // ragged row, K or N tile otherwise reads past x, gamma and W, and those values
+  // reach both Σx² and the dot accumulator.
+  auto mRowMask = makeBoundMask(builder, loc, mIndices, M);
+  auto nColMask = makeBoundMask(builder, loc, nIndices, N);
 
   // Two accumulators:
   // 1. matmulAcc[blockM, blockN] — accumulates (x*gamma) @ W
@@ -556,45 +637,26 @@ void TritonIRBuilder::emitRmsNormLinearKernel(
       mlir::triton::PointerType::get(xElemType, 1));
   auto xSplat = builder.create<mlir::triton::SplatOp>(loc, xPtrTensorType, xPtr);
   auto xPtrs = builder.create<mlir::triton::AddPtrOp>(loc, xPtrTensorType, xSplat, xOffsets);
-  // Expand row mask [blockM] → [blockM, 1] → [blockM, blockK] for masked x load.
-  // OOB rows (mIndices >= M) load zeros so they don't corrupt sqAcc or matmulAcc.
-  auto i1BmBkType = mlir::RankedTensorType::get({blockM, blockK}, i1Type);
-  auto mRowMaskExpX = builder.create<mlir::triton::ExpandDimsOp>(loc, mRowMask, 1);
-  auto mRowMask2DX = builder.create<mlir::triton::BroadcastOp>(loc, i1BmBkType, mRowMaskExpX);
-  auto xZeroScalar = builder.create<mlir::arith::ConstantOp>(loc, builder.getFloatAttr(xElemType, 0.0));
-  auto xZeroTile = builder.create<mlir::triton::SplatOp>(
-      loc, mlir::RankedTensorType::get({blockM, blockK}, xElemType), xZeroScalar);
-  auto xLoaded = builder.create<mlir::triton::LoadOp>(loc,
-      xPtrs.getResult(), mRowMask2DX.getResult(), xZeroTile.getResult(),
-      mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
+  auto kMask = makeBoundMask(builder, loc, kIndices, K);
+  auto xLoaded = maskedLoadZero(builder, loc, xPtrs, xElemType, outerMask(builder, loc, mRowMask, kMask));
 
   // ── Load gamma tile [blockK] and broadcast to [blockM, blockK] ──
   auto gammaPtrTensorType = mlir::RankedTensorType::get({blockK},
       mlir::triton::PointerType::get(gammaElemType, 1));
   auto gammaSplat = builder.create<mlir::triton::SplatOp>(loc, gammaPtrTensorType, gammaPtr);
   auto gammaPtrs = builder.create<mlir::triton::AddPtrOp>(loc, gammaPtrTensorType, gammaSplat, kIndices);
-  auto gammaLoaded = builder.create<mlir::triton::LoadOp>(loc,
-      gammaPtrs.getResult(), /*mask=*/mlir::Value(), /*other=*/mlir::Value(),
-      mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
+  auto gammaLoaded = maskedLoadZero(builder, loc, gammaPtrs, gammaElemType, kMask);
   // Broadcast gamma [blockK] → [blockM, blockK]
   auto gammaExpanded = builder.create<mlir::triton::ExpandDimsOp>(loc, gammaLoaded, 0);
   auto gammaTileType = mlir::RankedTensorType::get({blockM, blockK}, gammaElemType);
   auto gammaBroadcast = builder.create<mlir::triton::BroadcastOp>(loc, gammaTileType, gammaExpanded);
 
-  // ── Compute x_scaled = x * gamma [blockM, blockK] ──
-  // MulFOp requires both operands to have the same type.
-  // If gamma is f16 (FP16 weight quantization), extend to f32 to preserve precision.
-  mlir::Value gammaForMul = gammaBroadcast.getResult();
-  if (gammaElemType != xElemType) {
-    if (mlir::isa<mlir::Float32Type>(xElemType) && !mlir::isa<mlir::Float32Type>(gammaElemType)) {
-      auto gammaCastType = mlir::RankedTensorType::get({blockM, blockK}, xElemType);
-      gammaForMul = builder.create<mlir::arith::ExtFOp>(loc, gammaCastType, gammaForMul);
-    } else if (!mlir::isa<mlir::Float32Type>(xElemType) && mlir::isa<mlir::Float32Type>(gammaElemType)) {
-      auto gammaCastType = mlir::RankedTensorType::get({blockM, blockK}, xElemType);
-      gammaForMul = builder.create<mlir::arith::TruncFOp>(loc, gammaCastType, gammaForMul);
-    }
-  }
-  auto xScaled = builder.create<mlir::arith::MulFOp>(loc, xLoaded, gammaForMul);
+  // ── Compute x_scaled = x * gamma [blockM, blockK] in f32 ──
+  // Native rms_norm_linear scales in AccT and reads gamma in its own dtype, so
+  // neither operand is rounded to the other's width first.
+  mlir::Value xF32 = widenToF32(builder, loc, xLoaded);
+  mlir::Value xScaled = builder.create<mlir::arith::MulFOp>(loc, xF32,
+      widenToF32(builder, loc, gammaBroadcast.getResult()));
 
   // ── Load W tile [blockK, blockN] ──
   auto nConst = builder.create<mlir::arith::ConstantIntOp>(loc, N, 32);
@@ -612,34 +674,17 @@ void TritonIRBuilder::emitRmsNormLinearKernel(
       mlir::triton::PointerType::get(wElemType, 1));
   auto wSplat = builder.create<mlir::triton::SplatOp>(loc, wPtrTensorType, wPtr);
   auto wPtrs = builder.create<mlir::triton::AddPtrOp>(loc, wPtrTensorType, wSplat, wOffsets);
-  auto wLoaded = builder.create<mlir::triton::LoadOp>(loc,
-      wPtrs.getResult(), /*mask=*/mlir::Value(), /*other=*/mlir::Value(),
-      mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
+  auto wLoaded = maskedLoadZero(builder, loc, wPtrs, wElemType, outerMask(builder, loc, kMask, nColMask));
 
   // ── Accumulate matmul: acc += (x * gamma) @ W ──
-  // tt.dot requires both inputs to have same element type.
-  // xScaled is xElemType (f32), wLoaded is wElemType (f16 if quantized).
-  // Truncate to the narrower type for tensor core compatibility.
-  mlir::Value xForDot = xScaled.getResult();
-  if (xElemType != wElemType) {
-    if (mlir::isa<mlir::Float32Type>(xElemType) && !mlir::isa<mlir::Float32Type>(wElemType)) {
-      auto xCastType = mlir::RankedTensorType::get({blockM, blockK}, wElemType);
-      xForDot = builder.create<mlir::arith::TruncFOp>(loc, xCastType, xForDot);
-    }
-  }
   auto dotResult = builder.create<mlir::triton::DotOp>(
-      loc, accType, xForDot, wLoaded, matmulAccIter,
+      loc, accType, dotOperandFor(builder, loc, xScaled, wElemType), wLoaded, matmulAccIter,
       dotPrecision, /*maxNumImpreciseAcc=*/0);
 
   // ── Accumulate Σx² per row: sqAcc += sum_k(x * x) ──
-  // x*x element-wise [blockM, blockK], then reduce over K dimension
-  auto xSquared = builder.create<mlir::arith::MulFOp>(loc, xLoaded, xLoaded);
-  // Cast to f32 if needed for accumulation
-  mlir::Value xSqF32 = xSquared.getResult();
-  if (!mlir::isa<mlir::Float32Type>(xElemType)) {
-    auto f32BmBkType = mlir::RankedTensorType::get({blockM, blockK}, f32Type);
-    xSqF32 = builder.create<mlir::arith::ExtFOp>(loc, f32BmBkType, xSqF32);
-  }
+  // Square in f32, as native rms_norm squares in AccT: a 16-bit square
+  // overflows for activations near 256 and rounds every product to 16 bits.
+  mlir::Value xSqF32 = builder.create<mlir::arith::MulFOp>(loc, xF32, xF32).getResult();
   // Reduce over K: sum each row → [blockM]
   // Use tt.reduce with add combiner
   auto reduceOp = builder.create<mlir::triton::ReduceOp>(
@@ -669,13 +714,18 @@ void TritonIRBuilder::emitRmsNormLinearKernel(
   // mean_sq = sqAcc / K
   auto kF32 = builder.create<mlir::arith::ConstantOp>(loc, builder.getFloatAttr(f32Type, static_cast<float>(K)));
   auto kF32Splat = builder.create<mlir::triton::SplatOp>(loc, sqAccType, kF32);
-  auto meanSq = builder.create<mlir::arith::DivFOp>(loc, finalSqAcc, kF32Splat);
+  auto meanSq = emitNativeCudaDiv(builder, loc, finalSqAcc, kF32Splat);
 
-  // rsqrt(mean_sq + eps)
+  // 1 / sqrt(mean_sq + eps), as native rms_norm.cu computes it: a precise sqrt
+  // then an IEEE divide. math.rsqrt lowers to the approximate rsqrt.approx.f32,
+  // which emitNormalizationOp's standalone rms_norm already avoids.
   auto epsConst = builder.create<mlir::arith::ConstantOp>(loc, builder.getFloatAttr(f32Type, epsilon));
   auto epsSplat = builder.create<mlir::triton::SplatOp>(loc, sqAccType, epsConst);
   auto meanSqEps = builder.create<mlir::arith::AddFOp>(loc, meanSq, epsSplat);
-  auto rsqrtVal = builder.create<mlir::math::RsqrtOp>(loc, meanSqEps);  // [blockM]
+  auto rms = builder.create<mlir::triton::PreciseSqrtOp>(loc, meanSqEps);  // [blockM]
+  auto oneConst = builder.create<mlir::arith::ConstantOp>(loc, builder.getFloatAttr(f32Type, 1.0));
+  auto oneSplat = builder.create<mlir::triton::SplatOp>(loc, sqAccType, oneConst);
+  auto rsqrtVal = emitNativeCudaDiv(builder, loc, oneSplat, rms);  // [blockM]
 
   // Broadcast rsqrt [blockM] → [blockM, blockN] and multiply with matmul accumulator
   auto rsqrtExpanded = builder.create<mlir::triton::ExpandDimsOp>(loc, rsqrtVal, 1);  // [blockM, 1]
@@ -695,8 +745,10 @@ void TritonIRBuilder::emitRmsNormLinearKernel(
   auto mExpandedOut = builder.create<mlir::triton::ExpandDimsOp>(loc, mIndices, 1);
   auto nExpandedOut = builder.create<mlir::triton::ExpandDimsOp>(loc, nIndices, 0);
   auto i32BmBnType = mlir::RankedTensorType::get({blockM, blockN}, i32Type);
+  // The K-loop's N constant lives in the loop body and does not dominate here.
+  auto nConstOut = builder.create<mlir::arith::ConstantIntOp>(loc, N, 32);
   auto nSplatOut = builder.create<mlir::triton::SplatOp>(loc,
-      mlir::RankedTensorType::get({blockM, 1}, i32Type), nConst);
+      mlir::RankedTensorType::get({blockM, 1}, i32Type), nConstOut);
   auto mTimesN = builder.create<mlir::arith::MulIOp>(loc, mExpandedOut, nSplatOut);
   auto mTimesNBroadcast = builder.create<mlir::triton::BroadcastOp>(loc, i32BmBnType, mTimesN);
   auto nBroadcastOut = builder.create<mlir::triton::BroadcastOp>(loc, i32BmBnType, nExpandedOut);
@@ -707,15 +759,11 @@ void TritonIRBuilder::emitRmsNormLinearKernel(
   auto outSplat = builder.create<mlir::triton::SplatOp>(loc, outPtrTensorType, outPtr);
   auto outPtrs = builder.create<mlir::triton::AddPtrOp>(loc, outPtrTensorType, outSplat, outOffsets);
 
-  // Masked output store: only write rows where mIndices[i] < M.
-  // Without the mask, rows blockM-1..M+1 write beyond the output allocation,
-  // corrupting adjacent GPU allocations and causing NaN on subsequent executes.
-  auto i1BmBnType = mlir::RankedTensorType::get({blockM, blockN}, i1Type);
-  auto mRowMaskExpOut = builder.create<mlir::triton::ExpandDimsOp>(loc, mRowMask, 1);
-  auto mRowMask2DOut = builder.create<mlir::triton::BroadcastOp>(loc, i1BmBnType, mRowMaskExpOut);
-  builder.create<mlir::triton::StoreOp>(loc, outPtrs, storeVal, mRowMask2DOut.getResult(),
+  // Rows past M and columns past N belong to neighbouring allocations.
+  builder.create<mlir::triton::StoreOp>(loc, outPtrs, storeVal, outerMask(builder, loc, mRowMask, nColMask),
                                          mlir::triton::CacheModifier::NONE,
                                          mlir::triton::EvictionPolicy::NORMAL);
+  builder.setInsertionPointAfter(tiles.loop);
 
   DSP_DIAG(JIT, "TritonIRBuilder: emitted RmsNormLinear single-pass kernel M=%d N=%d K=%d eps=%f",
             M, N, K, epsilon);
@@ -730,7 +778,7 @@ void TritonIRBuilder::emitRmsNormLinearKernel(
 // Apply: out = silu(gate) * up
 //
 // One read of x (instead of two), one wider tt.dot, split+activation in epilogue.
-// Grid: 2D, (ceil(M/blockM), ceil(N/blockN)) — each block computes both gate[j] and up[j].
+// Grid: any; programs stride over the output tiles, each computing both gate[j] and up[j].
 
 void TritonIRBuilder::emitGatedMLPKernel(
     mlir::OpBuilder& builder, mlir::Location loc,
@@ -749,21 +797,17 @@ void TritonIRBuilder::emitGatedMLPKernel(
   auto outPtrTypeVal = mlir::cast<mlir::triton::PointerType>(outPtr.getType());
   auto outElemType = outPtrTypeVal.getPointeeType();
 
-  bool useTf32 = mlir::isa<mlir::Float32Type>(xElemType) &&
+  bool useTf32 = mlir::isa<mlir::Float32Type>(wElemType) &&
                  sd::Environment::getInstance().tritonTf32Enabled();
   auto dotPrecision = useTf32 ? mlir::triton::InputPrecision::TF32
                                : mlir::triton::InputPrecision::IEEE;
 
-  // Program IDs
-  auto pidM = builder.create<mlir::triton::GetProgramIdOp>(
-      loc, i32Type, mlir::triton::ProgramIDDim::X);
-  auto pidN = builder.create<mlir::triton::GetProgramIdOp>(
-      loc, i32Type, mlir::triton::ProgramIDDim::Y);
+  auto tiles = beginOutputTileLoop(builder, loc, M, N, blockM, blockN);
 
   auto blockMConst = builder.create<mlir::arith::ConstantIntOp>(loc, blockM, 32);
   auto blockNConst = builder.create<mlir::arith::ConstantIntOp>(loc, blockN, 32);
-  auto mOffset = builder.create<mlir::arith::MulIOp>(loc, pidM, blockMConst);
-  auto nOffset = builder.create<mlir::arith::MulIOp>(loc, pidN, blockNConst);
+  auto mOffset = builder.create<mlir::arith::MulIOp>(loc, tiles.pidM, blockMConst);
+  auto nOffset = builder.create<mlir::arith::MulIOp>(loc, tiles.pidN, blockNConst);
 
   auto i32BmType = mlir::RankedTensorType::get({blockM}, i32Type);
   auto i32BnType = mlir::RankedTensorType::get({blockN}, i32Type);
@@ -777,6 +821,11 @@ void TritonIRBuilder::emitGatedMLPKernel(
   auto mIndices = builder.create<mlir::arith::AddIOp>(loc, splatMOffset, rangeM);
   auto splatNOffset = builder.create<mlir::triton::SplatOp>(loc, i32BnType, nOffset);
   auto nIndices = builder.create<mlir::arith::AddIOp>(loc, splatNOffset, rangeN);
+
+  // Lanes outside [0,M) x [0,K) x [0,N) load zero and store nothing, so ragged
+  // tiles neither read past x, W_gate and W_up nor feed garbage into the dots.
+  auto mRowMask = makeBoundMask(builder, loc, mIndices, M);
+  auto nColMask = makeBoundMask(builder, loc, nIndices, N);
 
   // TWO accumulators: gate [blockM, blockN] and up [blockM, blockN]
   auto accType = mlir::RankedTensorType::get({blockM, blockN}, f32Type);
@@ -817,27 +866,8 @@ void TritonIRBuilder::emitGatedMLPKernel(
       mlir::triton::PointerType::get(xElemType, 1));
   auto xSplat = builder.create<mlir::triton::SplatOp>(loc, xPtrTensorType, xPtr);
   auto xPtrs = builder.create<mlir::triton::AddPtrOp>(loc, xPtrTensorType, xSplat, xOffsets);
-  // Boundary mask for x tile [blockM, blockK]: mIndices < M && kIndices < K.
-  // Without this, decode (M=1 < blockM) reads OOB rows of x -> illegal memory access.
-  // Mirrors emitMatmulKernel's A-tile masking. Garbage in masked rows is discarded
-  // by the masked output store below, so `other` is left default (matches matmul).
-  auto i1TypeXm = builder.getI1Type();
-  auto mConstXm = builder.create<mlir::arith::ConstantIntOp>(loc, M, 32);
-  auto mConstSplatXm = builder.create<mlir::triton::SplatOp>(loc, i32BmType, mConstXm);
-  auto mMask1Dxm = builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::slt,
-      mIndices, mConstSplatXm);
-  auto kConstSplatXm = builder.create<mlir::triton::SplatOp>(loc, i32BkType, kConst);
-  auto kMask1Dxm = builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::slt,
-      kIndices, kConstSplatXm);
-  auto i1BmBkTypeXm = mlir::RankedTensorType::get({blockM, blockK}, i1TypeXm);
-  auto mMaskExpXm = builder.create<mlir::triton::ExpandDimsOp>(loc, mMask1Dxm, 1);
-  auto kMaskExpXm = builder.create<mlir::triton::ExpandDimsOp>(loc, kMask1Dxm, 0);
-  auto mMask2Dxm = builder.create<mlir::triton::BroadcastOp>(loc, i1BmBkTypeXm, mMaskExpXm);
-  auto kMask2Dxm = builder.create<mlir::triton::BroadcastOp>(loc, i1BmBkTypeXm, kMaskExpXm);
-  auto xMask = builder.create<mlir::arith::AndIOp>(loc, mMask2Dxm, kMask2Dxm);
-  auto xLoaded = builder.create<mlir::triton::LoadOp>(loc,
-      xPtrs.getResult(), /*mask=*/xMask.getResult(), /*other=*/mlir::Value(),
-      mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
+  auto kMask = makeBoundMask(builder, loc, kIndices, K);
+  auto xLoaded = maskedLoadZero(builder, loc, xPtrs, xElemType, outerMask(builder, loc, mRowMask, kMask));
 
   // Load W_gate tile [blockK, blockN]
   auto nConst = builder.create<mlir::arith::ConstantIntOp>(loc, N, 32);
@@ -855,27 +885,16 @@ void TritonIRBuilder::emitGatedMLPKernel(
       mlir::triton::PointerType::get(wElemType, 1));
   auto wGateSplat = builder.create<mlir::triton::SplatOp>(loc, wPtrTensorType, wGatePtr);
   auto wGatePtrs = builder.create<mlir::triton::AddPtrOp>(loc, wPtrTensorType, wGateSplat, wGateOffsets);
-  auto wGateLoaded = builder.create<mlir::triton::LoadOp>(loc,
-      wGatePtrs.getResult(), /*mask=*/mlir::Value(), /*other=*/mlir::Value(),
-      mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
+  auto wMask = outerMask(builder, loc, kMask, nColMask);
+  auto wGateLoaded = maskedLoadZero(builder, loc, wGatePtrs, wElemType, wMask);
 
   // Load W_up tile [blockK, blockN] — SAME offsets, different base pointer
   auto wUpSplat = builder.create<mlir::triton::SplatOp>(loc, wPtrTensorType, wUpPtr);
   auto wUpPtrs = builder.create<mlir::triton::AddPtrOp>(loc, wPtrTensorType, wUpSplat, wGateOffsets);
-  auto wUpLoaded = builder.create<mlir::triton::LoadOp>(loc,
-      wUpPtrs.getResult(), /*mask=*/mlir::Value(), /*other=*/mlir::Value(),
-      mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
+  auto wUpLoaded = maskedLoadZero(builder, loc, wUpPtrs, wElemType, wMask);
 
   // gate_acc += x @ W_gate (reuses same x tile)
-  // tt.dot requires both inputs to have same element type.
-  // If x is f32 and weights are f16 (FP16 quantization), truncate x to match.
-  mlir::Value xForDot = xLoaded.getResult();
-  if (xElemType != wElemType) {
-    if (mlir::isa<mlir::Float32Type>(xElemType) && !mlir::isa<mlir::Float32Type>(wElemType)) {
-      auto xCastType = mlir::RankedTensorType::get({blockM, blockK}, wElemType);
-      xForDot = builder.create<mlir::arith::TruncFOp>(loc, xCastType, xForDot);
-    }
-  }
+  mlir::Value xForDot = dotOperandFor(builder, loc, xLoaded, wElemType);
   auto gateResult = builder.create<mlir::triton::DotOp>(
       loc, accType, xForDot, wGateLoaded, gateAccIter,
       dotPrecision, /*maxNumImpreciseAcc=*/0);
@@ -892,13 +911,14 @@ void TritonIRBuilder::emitGatedMLPKernel(
   auto finalGate = forOp.getResult(0);  // [blockM, blockN] f32
   auto finalUp = forOp.getResult(1);    // [blockM, blockN] f32
 
-  // SiLU(gate) = gate * sigmoid(gate) = gate / (1 + exp(-gate))
+  // SiLU(gate) = gate * sigmoid(gate) = gate / (1 + exp(-gate)), with sd_sigmoid's
+  // clamped sd_exp and IEEE division, same as the GEMM epilogue and elementwise silu.
   auto negGate = builder.create<mlir::arith::NegFOp>(loc, finalGate);
-  auto expNegGate = builder.create<mlir::math::ExpOp>(loc, negGate);
+  auto expNegGate = emitNativeCudaExp(builder, loc, negGate);
   auto oneT = builder.create<mlir::triton::SplatOp>(loc, accType,
       builder.create<mlir::arith::ConstantOp>(loc, builder.getFloatAttr(f32Type, 1.0)));
   auto denom = builder.create<mlir::arith::AddFOp>(loc, oneT, expNegGate);
-  auto sigmoid = builder.create<mlir::arith::DivFOp>(loc, oneT, denom);
+  auto sigmoid = emitNativeCudaDiv(builder, loc, oneT, denom);
   auto siluGate = builder.create<mlir::arith::MulFOp>(loc, finalGate, sigmoid);
 
   // output = silu(gate) * up — still in registers
@@ -917,8 +937,10 @@ void TritonIRBuilder::emitGatedMLPKernel(
   auto mExpandedOut = builder.create<mlir::triton::ExpandDimsOp>(loc, mIndices, 1);
   auto nExpandedOut = builder.create<mlir::triton::ExpandDimsOp>(loc, nIndices, 0);
   auto i32BmBnType = mlir::RankedTensorType::get({blockM, blockN}, i32Type);
+  // The K-loop's N constant lives in the loop body and does not dominate here.
+  auto nConstOut = builder.create<mlir::arith::ConstantIntOp>(loc, N, 32);
   auto nSplatOut = builder.create<mlir::triton::SplatOp>(loc,
-      mlir::RankedTensorType::get({blockM, 1}, i32Type), nConst);
+      mlir::RankedTensorType::get({blockM, 1}, i32Type), nConstOut);
   auto mTimesNOut = builder.create<mlir::arith::MulIOp>(loc, mExpandedOut, nSplatOut);
   auto mTimesNBcast = builder.create<mlir::triton::BroadcastOp>(loc, i32BmBnType, mTimesNOut);
   auto nBcastOut = builder.create<mlir::triton::BroadcastOp>(loc, i32BmBnType, nExpandedOut);
@@ -929,370 +951,14 @@ void TritonIRBuilder::emitGatedMLPKernel(
   auto outSplat = builder.create<mlir::triton::SplatOp>(loc, outPtrTensorType, outPtr);
   auto outPtrs = builder.create<mlir::triton::AddPtrOp>(loc, outPtrTensorType, outSplat, outOffsets);
 
-  // Boundary mask for output tile [blockM, blockN]: mIndices < M && nIndices < N.
-  // Prevents OOB WRITES (memory corruption) when M < blockM (decode) or N not
-  // tile-aligned, and discards the garbage rows produced from masked-off x rows.
-  // mIndices/nIndices/i32Bm/BnType are defined pre-K-loop so they dominate here;
-  // fresh M/N constants are created (the in-loop ones do not dominate after the loop).
-  auto i1TypeOm = builder.getI1Type();
-  auto mConstOm = builder.create<mlir::arith::ConstantIntOp>(loc, M, 32);
-  auto nConstOm = builder.create<mlir::arith::ConstantIntOp>(loc, N, 32);
-  auto mConstSplatOm = builder.create<mlir::triton::SplatOp>(loc, i32BmType, mConstOm);
-  auto nConstSplatOm = builder.create<mlir::triton::SplatOp>(loc, i32BnType, nConstOm);
-  auto mMask1Dom = builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::slt,
-      mIndices, mConstSplatOm);
-  auto nMask1Dom = builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::slt,
-      nIndices, nConstSplatOm);
-  auto i1BmBnTypeOm = mlir::RankedTensorType::get({blockM, blockN}, i1TypeOm);
-  auto mMaskExpOm = builder.create<mlir::triton::ExpandDimsOp>(loc, mMask1Dom, 1);
-  auto nMaskExpOm = builder.create<mlir::triton::ExpandDimsOp>(loc, nMask1Dom, 0);
-  auto mMask2Dom = builder.create<mlir::triton::BroadcastOp>(loc, i1BmBnTypeOm, mMaskExpOm);
-  auto nMask2Dom = builder.create<mlir::triton::BroadcastOp>(loc, i1BmBnTypeOm, nMaskExpOm);
-  auto outMask = builder.create<mlir::arith::AndIOp>(loc, mMask2Dom, nMask2Dom);
-  builder.create<mlir::triton::StoreOp>(loc, outPtrs, storeVal, /*mask=*/outMask.getResult(),
+  // Rows past M and columns past N belong to neighbouring allocations.
+  builder.create<mlir::triton::StoreOp>(loc, outPtrs, storeVal, outerMask(builder, loc, mRowMask, nColMask),
                                          mlir::triton::CacheModifier::NONE,
                                          mlir::triton::EvictionPolicy::NORMAL);
+  builder.setInsertionPointAfter(tiles.loop);
 
   DSP_DIAG(JIT, "TritonIRBuilder: emitted GatedMLP kernel M=%d N=%d K=%d (x loaded once, 2x tt.dot)",
             M, N, K);
-}
-
-// ─── Fused Two-Layer MLP emission (FastVLA pattern) ─────────────────────────
-//
-// Computes: out = tanh(ReLU(x @ W1 + b1) @ W2 + b2)
-//
-// Key insight (from FastVLA _action_fwd_kernel): tile over H (hidden dimension)
-// so the intermediate activation h1 = ReLU(x @ W1 + b1) stays in registers.
-// For each H-tile:
-//   1. Inner K-loop: accumulate x @ W1_tile (D tiles, blockK at a time)
-//   2. Add b1 tile, apply ReLU — still in registers
-//   3. Multiply h1_tile @ W2_tile, accumulate into output
-// After all H-tiles: add b2, apply tanh.
-//
-// Memory traffic: reads x once per H-tile, W1 once total, W2 once total.
-// The intermediate [M, H] activation never touches global memory.
-//
-// Grid: (ceil(M/blockM), ceil(A/blockA)) — 2D
-// Inputs:  x [M, D], W1 [D, H], b1 [H], W2 [H, A], b2 [A]
-// Output:  out [M, A]
-
-void TritonIRBuilder::emitFusedTwoLayerMLPKernel(
-    mlir::OpBuilder& builder, mlir::Location loc,
-    mlir::Value xPtr, mlir::Value w1Ptr, mlir::Value b1Ptr,
-    mlir::Value w2Ptr, mlir::Value b2Ptr, mlir::Value outPtr,
-    int M, int D, int H, int A,
-    int blockM, int blockH, int blockK, int blockA) {
-
-  DSP_DIAG(JIT, "emitFusedTwoLayerMLPKernel: M=%d D=%d H=%d A=%d block=(%d,%d,%d,%d)",
-           M, D, H, A, blockM, blockH, blockK, blockA);
-
-  auto f32Type = builder.getF32Type();
-  auto i32Type = builder.getI32Type();
-
-  auto xPtrType = mlir::cast<mlir::triton::PointerType>(xPtr.getType());
-  auto xElemType = xPtrType.getPointeeType();
-  auto w1PtrType = mlir::cast<mlir::triton::PointerType>(w1Ptr.getType());
-  auto w1ElemType = w1PtrType.getPointeeType();
-  auto w2PtrType = mlir::cast<mlir::triton::PointerType>(w2Ptr.getType());
-  auto w2ElemType = w2PtrType.getPointeeType();
-  auto outPtrTypeVal = mlir::cast<mlir::triton::PointerType>(outPtr.getType());
-  auto outElemType = outPtrTypeVal.getPointeeType();
-
-  bool useTf32 = mlir::isa<mlir::Float32Type>(xElemType) &&
-                 sd::Environment::getInstance().tritonTf32Enabled();
-  auto dotPrecision = useTf32 ? mlir::triton::InputPrecision::TF32
-                               : mlir::triton::InputPrecision::IEEE;
-
-  // Program IDs: 2D grid (M tiles, A tiles)
-  auto pidM = builder.create<mlir::triton::GetProgramIdOp>(
-      loc, i32Type, mlir::triton::ProgramIDDim::X);
-  auto pidA = builder.create<mlir::triton::GetProgramIdOp>(
-      loc, i32Type, mlir::triton::ProgramIDDim::Y);
-
-  auto blockMConst = builder.create<mlir::arith::ConstantIntOp>(loc, blockM, 32);
-  auto blockAConst = builder.create<mlir::arith::ConstantIntOp>(loc, blockA, 32);
-  auto mOffset = builder.create<mlir::arith::MulIOp>(loc, pidM, blockMConst);
-  auto aOffset = builder.create<mlir::arith::MulIOp>(loc, pidA, blockAConst);
-
-  auto i32BmType = mlir::RankedTensorType::get({blockM}, i32Type);
-  auto i32BaType = mlir::RankedTensorType::get({blockA}, i32Type);
-  auto i32BhType = mlir::RankedTensorType::get({blockH}, i32Type);
-  auto i32BkType = mlir::RankedTensorType::get({blockK}, i32Type);
-
-  auto rangeM = builder.create<mlir::triton::MakeRangeOp>(loc, i32BmType, 0, blockM);
-  auto rangeA = builder.create<mlir::triton::MakeRangeOp>(loc, i32BaType, 0, blockA);
-
-  auto splatMOffset = builder.create<mlir::triton::SplatOp>(loc, i32BmType, mOffset);
-  auto mIndices = builder.create<mlir::arith::AddIOp>(loc, splatMOffset, rangeM);
-  auto splatAOffset = builder.create<mlir::triton::SplatOp>(loc, i32BaType, aOffset);
-  auto aIndices = builder.create<mlir::arith::AddIOp>(loc, splatAOffset, rangeA);
-
-  // Output accumulator: [blockM, blockA] in f32
-  auto accType = mlir::RankedTensorType::get({blockM, blockA}, f32Type);
-  auto zeroF = builder.create<mlir::arith::ConstantOp>(loc, builder.getFloatAttr(f32Type, 0.0));
-  auto outAccInit = builder.create<mlir::triton::SplatOp>(loc, accType, zeroF);
-
-  // ── Outer loop over H tiles ──
-  // For each H-tile, we compute h1_tile = ReLU(x @ W1_tile + b1_tile),
-  // then accumulate out_acc += h1_tile @ W2_tile. The intermediate h1_tile
-  // stays in registers across both matmuls — zero global memory traffic.
-  auto hStart = builder.create<mlir::arith::ConstantIntOp>(loc, 0, 32);
-  auto hEnd = builder.create<mlir::arith::ConstantIntOp>(loc, H, 32);
-  auto hStep = builder.create<mlir::arith::ConstantIntOp>(loc, blockH, 32);
-
-  auto hLoop = builder.create<mlir::scf::ForOp>(
-      loc, hStart, hEnd, hStep,
-      mlir::ValueRange{outAccInit.getResult()});
-
-  builder.setInsertionPointToStart(hLoop.getBody());
-  auto hIdx = hLoop.getInductionVar();
-  auto outAccIter = hLoop.getBody()->getArgument(1);
-
-  // H-tile indices
-  auto splatHOffset = builder.create<mlir::triton::SplatOp>(loc, i32BhType, hIdx);
-  auto rangeH = builder.create<mlir::triton::MakeRangeOp>(loc, i32BhType, 0, blockH);
-  auto hIndices = builder.create<mlir::arith::AddIOp>(loc, splatHOffset, rangeH);
-
-  // ── Inner K-loop: accumulate h1_tile = x @ W1_tile ──
-  // x is [M, D], W1 is [D, H]. For this H-tile, we compute the
-  // [blockM, blockH] matmul by tiling over D in blockK chunks.
-  auto h1Type = mlir::RankedTensorType::get({blockM, blockH}, f32Type);
-  auto h1Init = builder.create<mlir::triton::SplatOp>(loc, h1Type, zeroF);
-
-  auto kStart = builder.create<mlir::arith::ConstantIntOp>(loc, 0, 32);
-  auto kEnd = builder.create<mlir::arith::ConstantIntOp>(loc, D, 32);
-  auto kStep = builder.create<mlir::arith::ConstantIntOp>(loc, blockK, 32);
-
-  auto kLoop = builder.create<mlir::scf::ForOp>(
-      loc, kStart, kEnd, kStep,
-      mlir::ValueRange{h1Init.getResult()});
-
-  builder.setInsertionPointToStart(kLoop.getBody());
-  auto kIdx = kLoop.getInductionVar();
-  auto h1AccIter = kLoop.getBody()->getArgument(1);
-
-  // K-tile indices
-  auto splatKOffset = builder.create<mlir::triton::SplatOp>(loc, i32BkType, kIdx);
-  auto rangeK = builder.create<mlir::triton::MakeRangeOp>(loc, i32BkType, 0, blockK);
-  auto kIndices = builder.create<mlir::arith::AddIOp>(loc, splatKOffset, rangeK);
-
-  // Load x tile [blockM, blockK]: x[m, k] at offset m*D + k
-  auto dConst = builder.create<mlir::arith::ConstantIntOp>(loc, D, 32);
-  auto mExpanded = builder.create<mlir::triton::ExpandDimsOp>(loc, mIndices, 1);
-  auto kExpanded = builder.create<mlir::triton::ExpandDimsOp>(loc, kIndices, 0);
-  auto i32BmBkType = mlir::RankedTensorType::get({blockM, blockK}, i32Type);
-  auto dSplat = builder.create<mlir::triton::SplatOp>(loc,
-      mlir::RankedTensorType::get({blockM, 1}, i32Type), dConst);
-  auto mTimesD = builder.create<mlir::arith::MulIOp>(loc, mExpanded, dSplat);
-  auto mTimesDBC = builder.create<mlir::triton::BroadcastOp>(loc, i32BmBkType, mTimesD);
-  auto kBC = builder.create<mlir::triton::BroadcastOp>(loc, i32BmBkType, kExpanded);
-  auto xOffsets = builder.create<mlir::arith::AddIOp>(loc, mTimesDBC, kBC);
-
-  auto xPtrTensorType = mlir::RankedTensorType::get({blockM, blockK},
-      mlir::triton::PointerType::get(xElemType, 1));
-  auto xSplat = builder.create<mlir::triton::SplatOp>(loc, xPtrTensorType, xPtr);
-  auto xPtrs = builder.create<mlir::triton::AddPtrOp>(loc, xPtrTensorType, xSplat, xOffsets);
-  // Boundary mask for x tile [blockM, blockK]: mIndices < M && kIndices < D.
-  // Without this, decode (M=1 < blockM) reads OOB rows of x -> illegal memory access.
-  // Garbage in masked rows is discarded by the masked output store below.
-  auto i1TypeXm2 = builder.getI1Type();
-  auto mConstXm2 = builder.create<mlir::arith::ConstantIntOp>(loc, M, 32);
-  auto mConstSplatXm2 = builder.create<mlir::triton::SplatOp>(loc, i32BmType, mConstXm2);
-  auto mMask1Dxm2 = builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::slt,
-      mIndices, mConstSplatXm2);
-  auto dConstSplatXm2 = builder.create<mlir::triton::SplatOp>(loc, i32BkType, dConst);
-  auto kMask1Dxm2 = builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::slt,
-      kIndices, dConstSplatXm2);
-  auto i1BmBkTypeXm2 = mlir::RankedTensorType::get({blockM, blockK}, i1TypeXm2);
-  auto mMaskExpXm2 = builder.create<mlir::triton::ExpandDimsOp>(loc, mMask1Dxm2, 1);
-  auto kMaskExpXm2 = builder.create<mlir::triton::ExpandDimsOp>(loc, kMask1Dxm2, 0);
-  auto mMask2Dxm2 = builder.create<mlir::triton::BroadcastOp>(loc, i1BmBkTypeXm2, mMaskExpXm2);
-  auto kMask2Dxm2 = builder.create<mlir::triton::BroadcastOp>(loc, i1BmBkTypeXm2, kMaskExpXm2);
-  auto xMask2 = builder.create<mlir::arith::AndIOp>(loc, mMask2Dxm2, kMask2Dxm2);
-  auto xLoaded = builder.create<mlir::triton::LoadOp>(loc,
-      xPtrs.getResult(), /*mask=*/xMask2.getResult(), /*other=*/mlir::Value(),
-      mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
-
-  // Load W1 tile [blockK, blockH]: W1[k, h] at offset k*H + h
-  auto hConst = builder.create<mlir::arith::ConstantIntOp>(loc, H, 32);
-  auto kExpandedW1 = builder.create<mlir::triton::ExpandDimsOp>(loc, kIndices, 1);
-  auto hExpandedW1 = builder.create<mlir::triton::ExpandDimsOp>(loc, hIndices, 0);
-  auto i32BkBhType = mlir::RankedTensorType::get({blockK, blockH}, i32Type);
-  auto hSplatW1 = builder.create<mlir::triton::SplatOp>(loc,
-      mlir::RankedTensorType::get({blockK, 1}, i32Type), hConst);
-  auto kTimesH = builder.create<mlir::arith::MulIOp>(loc, kExpandedW1, hSplatW1);
-  auto kTimesHBC = builder.create<mlir::triton::BroadcastOp>(loc, i32BkBhType, kTimesH);
-  auto hBCW1 = builder.create<mlir::triton::BroadcastOp>(loc, i32BkBhType, hExpandedW1);
-  auto w1Offsets = builder.create<mlir::arith::AddIOp>(loc, kTimesHBC, hBCW1);
-
-  auto w1PtrTensorType = mlir::RankedTensorType::get({blockK, blockH},
-      mlir::triton::PointerType::get(w1ElemType, 1));
-  auto w1Splat = builder.create<mlir::triton::SplatOp>(loc, w1PtrTensorType, w1Ptr);
-  auto w1Ptrs = builder.create<mlir::triton::AddPtrOp>(loc, w1PtrTensorType, w1Splat, w1Offsets);
-  auto w1Loaded = builder.create<mlir::triton::LoadOp>(loc,
-      w1Ptrs.getResult(), /*mask=*/mlir::Value(), /*other=*/mlir::Value(),
-      mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
-
-  // h1_acc += x @ W1_tile
-  auto h1Result = builder.create<mlir::triton::DotOp>(
-      loc, h1Type, xLoaded, w1Loaded, h1AccIter,
-      dotPrecision, /*maxNumImpreciseAcc=*/0);
-
-  builder.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{h1Result});
-
-  // ── After K-loop: add b1 and apply ReLU ──
-  builder.setInsertionPointAfter(kLoop);
-  auto h1Final = kLoop.getResult(0);  // [blockM, blockH] f32
-
-  // Load b1 tile [blockH] and broadcast to [blockM, blockH]
-  auto b1PtrType = mlir::cast<mlir::triton::PointerType>(b1Ptr.getType());
-  auto b1ElemType = b1PtrType.getPointeeType();
-  auto b1PtrTensorType = mlir::RankedTensorType::get({blockH},
-      mlir::triton::PointerType::get(b1ElemType, 1));
-  auto b1Splat = builder.create<mlir::triton::SplatOp>(loc, b1PtrTensorType, b1Ptr);
-  auto b1Ptrs = builder.create<mlir::triton::AddPtrOp>(loc, b1PtrTensorType, b1Splat, hIndices);
-  auto b1Loaded = builder.create<mlir::triton::LoadOp>(loc,
-      b1Ptrs.getResult(), /*mask=*/mlir::Value(), /*other=*/mlir::Value(),
-      mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
-
-  // Cast b1 to f32 if needed, then broadcast [blockH] -> [blockM, blockH]
-  mlir::Value b1F32 = b1Loaded.getResult();
-  if (b1ElemType != f32Type) {
-    auto b1F32VType = mlir::RankedTensorType::get({blockH}, f32Type);
-    b1F32 = builder.create<mlir::arith::ExtFOp>(loc, b1F32VType, b1F32);
-  }
-  auto b1Expanded = builder.create<mlir::triton::ExpandDimsOp>(loc, b1F32, 0);
-  auto b1Broadcast = builder.create<mlir::triton::BroadcastOp>(loc, h1Type, b1Expanded);
-
-  auto h1WithBias = builder.create<mlir::arith::AddFOp>(loc, h1Final, b1Broadcast);
-
-  // ReLU: max(h1 + b1, 0)
-  auto zeroSplat = builder.create<mlir::triton::SplatOp>(loc, h1Type, zeroF);
-  auto h1Relu = builder.create<mlir::arith::MaximumFOp>(loc, h1WithBias, zeroSplat);
-
-  // ── Multiply h1_relu @ W2_tile and accumulate ──
-  // W2 is [H, A]. Load W2 tile [blockH, blockA]: W2[h, a] at offset h*A + a
-  auto aConst = builder.create<mlir::arith::ConstantIntOp>(loc, A, 32);
-  auto hExpandedW2 = builder.create<mlir::triton::ExpandDimsOp>(loc, hIndices, 1);
-  auto aExpandedW2 = builder.create<mlir::triton::ExpandDimsOp>(loc, aIndices, 0);
-  auto i32BhBaType = mlir::RankedTensorType::get({blockH, blockA}, i32Type);
-  auto aSplatW2 = builder.create<mlir::triton::SplatOp>(loc,
-      mlir::RankedTensorType::get({blockH, 1}, i32Type), aConst);
-  auto hTimesA = builder.create<mlir::arith::MulIOp>(loc, hExpandedW2, aSplatW2);
-  auto hTimesABC = builder.create<mlir::triton::BroadcastOp>(loc, i32BhBaType, hTimesA);
-  auto aBCW2 = builder.create<mlir::triton::BroadcastOp>(loc, i32BhBaType, aExpandedW2);
-  auto w2Offsets = builder.create<mlir::arith::AddIOp>(loc, hTimesABC, aBCW2);
-
-  auto w2PtrTensorType = mlir::RankedTensorType::get({blockH, blockA},
-      mlir::triton::PointerType::get(w2ElemType, 1));
-  auto w2Splat = builder.create<mlir::triton::SplatOp>(loc, w2PtrTensorType, w2Ptr);
-  auto w2Ptrs = builder.create<mlir::triton::AddPtrOp>(loc, w2PtrTensorType, w2Splat, w2Offsets);
-  auto w2Loaded = builder.create<mlir::triton::LoadOp>(loc,
-      w2Ptrs.getResult(), /*mask=*/mlir::Value(), /*other=*/mlir::Value(),
-      mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
-
-  // Cast h1_relu to match w2 dtype for tt.dot (both inputs must match)
-  mlir::Value h1ForDot = h1Relu;
-  if (w2ElemType != f32Type) {
-    auto h1CastType = mlir::RankedTensorType::get({blockM, blockH}, w2ElemType);
-    h1ForDot = builder.create<mlir::arith::TruncFOp>(loc, h1CastType, h1Relu);
-  }
-
-  // out_acc += h1_relu @ W2_tile
-  auto outAccResult = builder.create<mlir::triton::DotOp>(
-      loc, accType, h1ForDot, w2Loaded, outAccIter,
-      dotPrecision, /*maxNumImpreciseAcc=*/0);
-
-  builder.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{outAccResult});
-
-  // ── After H-loop: add b2 and apply tanh ──
-  builder.setInsertionPointAfter(hLoop);
-  auto outFinal = hLoop.getResult(0);  // [blockM, blockA] f32
-
-  // Load b2 tile [blockA] and broadcast to [blockM, blockA]
-  auto b2PtrType = mlir::cast<mlir::triton::PointerType>(b2Ptr.getType());
-  auto b2ElemType = b2PtrType.getPointeeType();
-  auto b2PtrTensorType = mlir::RankedTensorType::get({blockA},
-      mlir::triton::PointerType::get(b2ElemType, 1));
-  auto b2Splat = builder.create<mlir::triton::SplatOp>(loc, b2PtrTensorType, b2Ptr);
-  auto b2Ptrs = builder.create<mlir::triton::AddPtrOp>(loc, b2PtrTensorType, b2Splat, aIndices);
-  auto b2Loaded = builder.create<mlir::triton::LoadOp>(loc,
-      b2Ptrs.getResult(), /*mask=*/mlir::Value(), /*other=*/mlir::Value(),
-      mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
-
-  mlir::Value b2F32 = b2Loaded.getResult();
-  if (b2ElemType != f32Type) {
-    auto b2F32VType = mlir::RankedTensorType::get({blockA}, f32Type);
-    b2F32 = builder.create<mlir::arith::ExtFOp>(loc, b2F32VType, b2F32);
-  }
-  auto b2Expanded = builder.create<mlir::triton::ExpandDimsOp>(loc, b2F32, 0);
-  auto b2Broadcast = builder.create<mlir::triton::BroadcastOp>(loc, accType, b2Expanded);
-
-  auto outWithBias = builder.create<mlir::arith::AddFOp>(loc, outFinal, b2Broadcast);
-
-  // Tanh via numerically stable sigmoid: tanh(x) = 2 * sigmoid(2x) - 1
-  // This matches FastVLA's approach and avoids precision issues with direct tanh.
-  auto twoConst = builder.create<mlir::arith::ConstantOp>(loc, builder.getFloatAttr(f32Type, 2.0));
-  auto twoSplat = builder.create<mlir::triton::SplatOp>(loc, accType, twoConst);
-  auto twoX = builder.create<mlir::arith::MulFOp>(loc, twoSplat, outWithBias);
-  auto negTwoX = builder.create<mlir::arith::NegFOp>(loc, twoX);
-  auto expNegTwoX = builder.create<mlir::math::ExpOp>(loc, negTwoX);
-  auto oneConst = builder.create<mlir::arith::ConstantOp>(loc, builder.getFloatAttr(f32Type, 1.0));
-  auto oneSplat = builder.create<mlir::triton::SplatOp>(loc, accType, oneConst);
-  auto denom = builder.create<mlir::arith::AddFOp>(loc, oneSplat, expNegTwoX);
-  auto sigmoid2x = builder.create<mlir::arith::DivFOp>(loc, oneSplat, denom);
-  auto twoSigmoid = builder.create<mlir::arith::MulFOp>(loc, twoSplat, sigmoid2x);
-  auto tanhResult = builder.create<mlir::arith::SubFOp>(loc, twoSigmoid, oneSplat);
-
-  // Cast and store output
-  mlir::Value storeVal = tanhResult;
-  if (outElemType != f32Type) {
-    auto outTileType = mlir::RankedTensorType::get({blockM, blockA}, outElemType);
-    if (mlir::isa<mlir::FloatType>(outElemType)) {
-      storeVal = builder.create<mlir::arith::TruncFOp>(loc, outTileType, tanhResult);
-    }
-  }
-
-  // Store: out[m, a] at offset m*A + a
-  auto mExpandedOut = builder.create<mlir::triton::ExpandDimsOp>(loc, mIndices, 1);
-  auto aExpandedOut = builder.create<mlir::triton::ExpandDimsOp>(loc, aIndices, 0);
-  auto i32BmBaType = mlir::RankedTensorType::get({blockM, blockA}, i32Type);
-  auto aSplatOut = builder.create<mlir::triton::SplatOp>(loc,
-      mlir::RankedTensorType::get({blockM, 1}, i32Type), aConst);
-  auto mTimesAOut = builder.create<mlir::arith::MulIOp>(loc, mExpandedOut, aSplatOut);
-  auto mTimesABCOut = builder.create<mlir::triton::BroadcastOp>(loc, i32BmBaType, mTimesAOut);
-  auto aBCOut = builder.create<mlir::triton::BroadcastOp>(loc, i32BmBaType, aExpandedOut);
-  auto outOffsets = builder.create<mlir::arith::AddIOp>(loc, mTimesABCOut, aBCOut);
-
-  auto outPtrTensorType = mlir::RankedTensorType::get({blockM, blockA},
-      mlir::triton::PointerType::get(outElemType, 1));
-  auto outSplat = builder.create<mlir::triton::SplatOp>(loc, outPtrTensorType, outPtr);
-  auto outPtrs = builder.create<mlir::triton::AddPtrOp>(loc, outPtrTensorType, outSplat, outOffsets);
-
-  // Boundary mask for output tile [blockM, blockA]: mIndices < M && aIndices < A.
-  // Prevents OOB WRITES (memory corruption) when M < blockM (decode) or A not
-  // tile-aligned, and discards garbage rows produced from masked-off x rows.
-  auto i1TypeOm2 = builder.getI1Type();
-  auto mConstOm2 = builder.create<mlir::arith::ConstantIntOp>(loc, M, 32);
-  auto aConstOm2 = builder.create<mlir::arith::ConstantIntOp>(loc, A, 32);
-  auto mConstSplatOm2 = builder.create<mlir::triton::SplatOp>(loc, i32BmType, mConstOm2);
-  auto aConstSplatOm2 = builder.create<mlir::triton::SplatOp>(loc, i32BaType, aConstOm2);
-  auto mMask1Dom2 = builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::slt,
-      mIndices, mConstSplatOm2);
-  auto aMask1Dom2 = builder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::slt,
-      aIndices, aConstSplatOm2);
-  auto i1BmBaTypeOm2 = mlir::RankedTensorType::get({blockM, blockA}, i1TypeOm2);
-  auto mMaskExpOm2 = builder.create<mlir::triton::ExpandDimsOp>(loc, mMask1Dom2, 1);
-  auto aMaskExpOm2 = builder.create<mlir::triton::ExpandDimsOp>(loc, aMask1Dom2, 0);
-  auto mMask2Dom2 = builder.create<mlir::triton::BroadcastOp>(loc, i1BmBaTypeOm2, mMaskExpOm2);
-  auto aMask2Dom2 = builder.create<mlir::triton::BroadcastOp>(loc, i1BmBaTypeOm2, aMaskExpOm2);
-  auto outMask2 = builder.create<mlir::arith::AndIOp>(loc, mMask2Dom2, aMask2Dom2);
-  builder.create<mlir::triton::StoreOp>(loc, outPtrs, storeVal, /*mask=*/outMask2.getResult(),
-                                         mlir::triton::CacheModifier::NONE,
-                                         mlir::triton::EvictionPolicy::NORMAL);
-
-  DSP_DIAG(JIT, "TritonIRBuilder: emitted FusedTwoLayerMLP kernel M=%d D=%d H=%d A=%d "
-            "(h1 stays in registers, zero intermediate HBM traffic)", M, D, H, A);
 }
 
 // ─── Fused attention (Flash Attention) emission ─────────────────────────────

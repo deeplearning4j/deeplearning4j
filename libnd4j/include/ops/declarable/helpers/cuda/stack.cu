@@ -93,7 +93,7 @@ SD_HOST static void stackScalarsCudaLauncher(const int blocksPerGrid, const int 
                                              const cudaStream_t* stream, void* pVx, void* vz,
                                              const LongType* zShapeInfo) {
   stackScalarsCuda<T><<<blocksPerGrid, threadsPerBlock, sharedMem, *stream>>>(pVx, vz, zShapeInfo);
-  DebugHelper::checkGlobalErrorCode("stackScalar failed(...) failed");
+  DebugHelper::checkErrorCode(const_cast<cudaStream_t*>(stream), "stackScalarsCuda failed");
 }
 
 ///////////////////////////////////////////////////////////////////
@@ -125,8 +125,7 @@ static void stack_(LaunchContext* context, const std::vector<NDArray*>& inArrs, 
     dim3 stackDims2 = stackDims(output.lengthOf());
     stackScalarsCudaLauncher<T>(stackDims2.x, stackDims2.y, stackDims2.z, context->getCudaStream(), dInBuffers,
                                 output.specialBuffer(), output.specialShapeInfo());
-
-    manager.synchronize();
+    // The replicated pointer table is freed stream-ordered by the manager at scope exit.
   } else if (!inArrs[0]->isEmpty()) {
     std::vector<LongType> dims = {dim};
     auto zTadPack = ConstantTadHelper::getInstance().tadForDimensions(
@@ -225,8 +224,8 @@ static void unstack_(LaunchContext* context, NDArray& input, const std::vector<N
                      const int dim) {
   const int numOfSubArrs = outArrs.size();
 
-  input.syncToDevice();
-  for (const auto a : outArrs) a->getDataBuffer()->allocateSpecial();
+  // Upload the input if its host copy is newer and allocate the outputs' device buffers.
+  NDArray::prepareSpecialUse(outArrs, {&input});
 
   if (outArrs[0]->rankOf() == 0) {
     std::vector<void*> hOutBuffers(numOfSubArrs);
@@ -242,8 +241,7 @@ static void unstack_(LaunchContext* context, NDArray& input, const std::vector<N
 
     unstackScalarsCudaLauncher<T>(blocksPerGrid, threadsPerBlock, context->getCudaStream(), input.specialBuffer(),
                                   input.specialShapeInfo(), dOutBuffers);
-
-    manager.synchronize();
+    // The replicated pointer table is freed stream-ordered by the manager at scope exit.
   } else {
     std::vector<LongType> dims = {dim};
     auto xTadPack = ConstantTadHelper::getInstance().tadForDimensions(
@@ -260,9 +258,7 @@ static void unstack_(LaunchContext* context, NDArray& input, const std::vector<N
     }
   }
 
-   NDArray::registerSpecialUse(outArrs, {&input});
-  input.tickReadDevice();
-  for (const auto p : outArrs) p->tickWriteDevice();
+  NDArray::registerSpecialUse(outArrs, {&input});
 }
 
 ////////////////////////////////////////////////////////////////////////

@@ -33,6 +33,7 @@
 
 #include <cuda_runtime.h>
 #include <helpers/DebugHelper.h>
+#include <memory/cuda/CudaMemoryPool.h>
 #include <array/NDArray.h>
 #include <system/common.h>
 #include <ops/declarable/helpers/checkpoint_offload.h>
@@ -72,7 +73,20 @@ void checkpointOffloadD2H(LaunchContext* context,
 
     cudaStream_t stream = *(context->getCudaStream());
 
-    auto cudaErr = cudaMemcpyAsync(
+    // Device-backend outputs may carry no host buffer yet (CUDA allocates the primary lazily);
+    // this op's whole purpose is the host copy, so give it one before taking its address.
+    if (dst->buffer() == nullptr) dst->dataBuffer()->allocatePrimary();
+    if (dst->buffer() == nullptr) {
+        THROW_EXCEPTION("checkpointOffloadD2H: the output has no host buffer to offload into");
+    }
+
+    // An earlier offload into the same host bytes may still be landing: order this copy after it
+    // on the GPU (no host wait) so the two DMAs can never interleave.
+    dst->dataBuffer()->orderStreamAfterPrimaryPending(reinterpret_cast<void*>(stream));
+
+    // src->specialBuffer() is pool memory: copy through the readiness-aware pool path on the
+    // launch stream.
+    auto cudaErr = sd::memory::CudaMemoryPool::memcpyAsync(
             dst->buffer(),            // host destination
             src->specialBuffer(),     // device source
             static_cast<size_t>(nbytes),
@@ -80,13 +94,17 @@ void checkpointOffloadD2H(LaunchContext* context,
             stream);
 
     if (cudaErr != cudaSuccess) {
-        THROW_EXCEPTION(("checkpointOffloadD2H: cudaMemcpyAsync D2H failed: "
+        THROW_EXCEPTION(("checkpointOffloadD2H: memcpyAsync D2H failed: "
                          + std::string(cudaGetErrorString(cudaErr))).c_str());
     }
 
-    // Mark the host buffer of dst as the authoritative copy.
-    // The copy is in-flight on the stream; the caller must ensure the stream
-    // completes before reading dst->buffer().
+    // The copy is still in flight on `stream`. Record the primary-pending event right behind it,
+    // then mark the host buffer of dst as the authoritative copy: every host read goes through
+    // DataBuffer::syncToPrimary, which waits on that one event (only when the host actually reads),
+    // and frees/reallocations of the primary retire it first. GPU consumers of the host bytes
+    // (checkpointPrefetchH2D, H2D syncs) order their stream after it instead of blocking. On a
+    // capturing stream no event is recorded: the copy runs at replay, not now.
+    dst->dataBuffer()->recordPrimaryPendingEvent(reinterpret_cast<void*>(stream));
     dst->tickWriteHost();
     dst->tickReadHost();
 }
@@ -115,7 +133,15 @@ void checkpointPrefetchH2D(LaunchContext* context,
 
     cudaStream_t stream = *(context->getCudaStream());
 
-    auto cudaErr = cudaMemcpyAsync(
+    // The host bytes may still be landing from the offload (checkpointOffloadD2H ticks the host
+    // current as soon as it enqueues the copy, and records a primary-pending event behind it).
+    // Order this H2D after that copy on the GPU: no host wait, the prefetch stays asynchronous.
+    // syncToHost above returns at once for a host-actual offload, so it does not cover this.
+    src->dataBuffer()->orderStreamAfterPrimaryPending(reinterpret_cast<void*>(stream));
+
+    // dst->specialBuffer() is pool memory: copy through the readiness-aware pool path on the
+    // launch stream.
+    auto cudaErr = sd::memory::CudaMemoryPool::memcpyAsync(
             dst->specialBuffer(),     // device destination
             src->buffer(),            // host source
             static_cast<size_t>(nbytes),
@@ -123,7 +149,7 @@ void checkpointPrefetchH2D(LaunchContext* context,
             stream);
 
     if (cudaErr != cudaSuccess) {
-        THROW_EXCEPTION(("checkpointPrefetchH2D: cudaMemcpyAsync H2D failed: "
+        THROW_EXCEPTION(("checkpointPrefetchH2D: memcpyAsync H2D failed: "
                          + std::string(cudaGetErrorString(cudaErr))).c_str());
     }
 

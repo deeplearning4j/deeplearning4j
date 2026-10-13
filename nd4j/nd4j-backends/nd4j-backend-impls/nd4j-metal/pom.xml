@@ -42,6 +42,11 @@ See ADR 0XXX (Apple Metal Backend) for design rationale.</description>
     <properties>
         <skipPublishing>false</skipPublishing>
         <module.name>nd4j.metal</module.name>
+        <!-- MPS/MLX uses the CPU-derived NativeOps ABI; native builds still require macOS. -->
+        <libnd4jhome>${project.basedir}/../../../../libnd4j</libnd4jhome>
+        <libnd4j.outputPath>${libnd4jhome}/blasbuild/cpu</libnd4j.outputPath>
+        <!-- Override only for parser-only Java packaging, never native library selection. -->
+        <libnd4j.parserOutputPath>${libnd4j.outputPath}</libnd4j.parserOutputPath>
     </properties>
 
     <dependencies>
@@ -148,7 +153,7 @@ See ADR 0XXX (Apple Metal Backend) for design rationale.</description>
                                 <classPath>${project.build.outputDirectory}</classPath>
                             </classPaths>
                             <includePaths>
-                                <includePath>${libnd4j.outputPath}/include</includePath>
+                                <includePath>${libnd4j.parserOutputPath}/include</includePath>
                                 <includePath>${project.basedir}/../../../../libnd4j/include</includePath>
                             </includePaths>
                         </configuration>

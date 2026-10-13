@@ -138,6 +138,39 @@ public class SDRandom extends SDOps {
   }
 
   /**
+   * Generate a new random INDArray, where values are randomly sampled according to a Gamma distribution
+   * with shape alpha and rate beta (mean alpha / beta, variance alpha / beta^2)
+   *
+   * @param alpha Shape parameter alpha (alpha <= 0 or NaN gives 0)
+   * @param beta Rate parameter beta (beta <= 0 or NaN gives NaN)
+   * @param datatype Data type of the output variable
+   * @param shape Shape of the new random INDArray, as a 1D array (Size: AtLeast(min=0))
+   * @return output Tensor with the given shape where values are randomly sampled according to a %OP_NAME% distribution (NUMERIC type)
+   */
+  public SDVariable gamma(double alpha, double beta, DataType datatype, long... shape) {
+    Preconditions.checkArgument(shape.length >= 0, "shape has incorrect size/length. Expected: shape.length >= 0, got %s", shape.length);
+    return new org.nd4j.linalg.api.ops.random.impl.GammaDistribution(sd,alpha, beta, datatype, shape).outputVariable();
+  }
+
+  /**
+   * Generate a new random INDArray, where values are randomly sampled according to a Gamma distribution
+   * with shape alpha and rate beta (mean alpha / beta, variance alpha / beta^2)
+   *
+   * @param name name May be null. Name for the output variable
+   * @param alpha Shape parameter alpha (alpha <= 0 or NaN gives 0)
+   * @param beta Rate parameter beta (beta <= 0 or NaN gives NaN)
+   * @param datatype Data type of the output variable
+   * @param shape Shape of the new random INDArray, as a 1D array (Size: AtLeast(min=0))
+   * @return output Tensor with the given shape where values are randomly sampled according to a %OP_NAME% distribution (NUMERIC type)
+   */
+  public SDVariable gamma(String name, double alpha, double beta, DataType datatype,
+      long... shape) {
+    Preconditions.checkArgument(shape.length >= 0, "shape has incorrect size/length. Expected: shape.length >= 0, got %s", shape.length);
+    SDVariable out =  new org.nd4j.linalg.api.ops.random.impl.GammaDistribution(sd,alpha, beta, datatype, shape).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
    * Generate a new random INDArray, where values are randomly sampled according to a Log Normal distribution,
    * i.e., {@code log(x) ~ N(mean, stdev)}
    *
@@ -233,6 +266,36 @@ public class SDRandom extends SDOps {
       long... shape) {
     Preconditions.checkArgument(shape.length >= 0, "shape has incorrect size/length. Expected: shape.length >= 0, got %s", shape.length);
     SDVariable out =  new org.nd4j.linalg.api.ops.random.impl.TruncatedNormalDistribution(sd,mean, stddev, datatype, shape).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * Generate a new random INDArray, where values are randomly sampled according to a Poisson distribution
+   * with rate lambda. Values are whole numbers stored in the requested data type.
+   *
+   * @param lambda Rate (mean) parameter lambda (lambda <= 0 or NaN gives 0)
+   * @param datatype Data type of the output variable
+   * @param shape Shape of the new random INDArray, as a 1D array (Size: AtLeast(min=0))
+   * @return output Tensor with the given shape where values are randomly sampled according to a %OP_NAME% distribution (NUMERIC type)
+   */
+  public SDVariable poisson(double lambda, DataType datatype, long... shape) {
+    Preconditions.checkArgument(shape.length >= 0, "shape has incorrect size/length. Expected: shape.length >= 0, got %s", shape.length);
+    return new org.nd4j.linalg.api.ops.random.impl.PoissonDistribution(sd,lambda, datatype, shape).outputVariable();
+  }
+
+  /**
+   * Generate a new random INDArray, where values are randomly sampled according to a Poisson distribution
+   * with rate lambda. Values are whole numbers stored in the requested data type.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param lambda Rate (mean) parameter lambda (lambda <= 0 or NaN gives 0)
+   * @param datatype Data type of the output variable
+   * @param shape Shape of the new random INDArray, as a 1D array (Size: AtLeast(min=0))
+   * @return output Tensor with the given shape where values are randomly sampled according to a %OP_NAME% distribution (NUMERIC type)
+   */
+  public SDVariable poisson(String name, double lambda, DataType datatype, long... shape) {
+    Preconditions.checkArgument(shape.length >= 0, "shape has incorrect size/length. Expected: shape.length >= 0, got %s", shape.length);
+    SDVariable out =  new org.nd4j.linalg.api.ops.random.impl.PoissonDistribution(sd,lambda, datatype, shape).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
   }
 

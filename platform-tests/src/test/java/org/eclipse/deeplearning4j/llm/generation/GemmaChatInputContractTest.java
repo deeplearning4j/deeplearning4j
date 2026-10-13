@@ -5,11 +5,16 @@ import org.eclipse.deeplearning4j.llm.generation.constraint.GemmaToolCallConstra
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
 import org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate;
 import org.eclipse.deeplearning4j.llm.tokenizer.HuggingFaceTokenizer;
+import org.eclipse.deeplearning4j.llm.tokenizer.TokenizerException;
 import org.nd4j.ggml.format.GGUFReader;
 import org.nd4j.ggml.format.GGMLMetadata;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.io.File;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -23,32 +28,32 @@ class GemmaChatInputContractTest {
                     "properties", Map.of("name", Map.of("type", "string")), "required", List.of("name")));
 
     @Test
-    void generationConfigPreservesScalarAndListTerminals(@org.junit.jupiter.api.io.TempDir java.nio.file.Path root)
+    void generationConfigPreservesScalarAndListTerminals(@TempDir Path root)
             throws Exception {
         java.nio.file.Path tokenizerFile = root.resolve("tokenizer.json");
-        java.nio.file.Files.writeString(tokenizerFile,
+        Files.writeString(tokenizerFile,
                 "{\"version\":\"1.0\",\"model\":{\"type\":\"WordLevel\",\"vocab\":{\"[UNK]\":0,\"end\":1,\"turn\":2},\"unk_token\":\"[UNK]\"}}");
         try (var tokenizer = HuggingFaceTokenizer.fromFile(tokenizerFile.toFile())) {
             assertTrue(tokenizer.getGenerationStopTokenIds().isEmpty());
         }
         for (String eos : List.of("1", "[1,2,1]")) {
-            java.nio.file.Files.writeString(root.resolve("generation_config.json"), "{\"eos_token_id\":" + eos + "}");
+            Files.writeString(root.resolve("generation_config.json"), "{\"eos_token_id\":" + eos + "}");
             try (var tokenizer = HuggingFaceTokenizer.fromFile(tokenizerFile.toFile())) {
                 assertEquals(eos.equals("1") ? Set.of(1) : Set.of(1, 2), tokenizer.getGenerationStopTokenIds());
             }
         }
         for (String eos : List.of("-1", "1.5", "\"1\"", "2147483648")) {
-            java.nio.file.Files.writeString(root.resolve("generation_config.json"), "{\"eos_token_id\":" + eos + "}");
-            assertThrows(org.eclipse.deeplearning4j.llm.tokenizer.TokenizerException.class,
+            Files.writeString(root.resolve("generation_config.json"), "{\"eos_token_id\":" + eos + "}");
+            assertThrows(TokenizerException.class,
                     () -> HuggingFaceTokenizer.fromFile(tokenizerFile.toFile()), eos);
         }
     }
 
     @Test
     void generationRolesFillMissingConfigWithoutInventingBosPolicy(
-            @org.junit.jupiter.api.io.TempDir java.nio.file.Path root) throws Exception {
+            @TempDir Path root) throws Exception {
         var file = root.resolve("tokenizer.json");
-        java.nio.file.Files.writeString(file, "{\"version\":\"1.0\",\"model\":{\"type\":\"WordLevel\","
+        Files.writeString(file, "{\"version\":\"1.0\",\"model\":{\"type\":\"WordLevel\","
                 + "\"vocab\":{\"[UNK]\":0,\"start\":1,\"explicit\":2,\"pad\":3},\"unk_token\":\"[UNK]\"}}");
         var generation = root.resolve("generation_config.json");
         String template = "{{ bos_token }}";
@@ -57,9 +62,9 @@ class GemmaChatInputContractTest {
             var encoding = tokenizer.encode("start", false);
             assertSame(encoding, tokenizer.ensureLeadingBos(encoding), "No model-owned BOS, no insertion");
         }
-        java.nio.file.Files.writeString(generation, "{\"bos_token_id\":1,\"pad_token_id\":3}");
+        Files.writeString(generation, "{\"bos_token_id\":1,\"pad_token_id\":3}");
         for (boolean explicit : List.of(false, true)) {
-            if (explicit) java.nio.file.Files.writeString(root.resolve("tokenizer_config.json"),
+            if (explicit) Files.writeString(root.resolve("tokenizer_config.json"),
                     "{\"bos_token\":\"explicit\",\"pad_token\":\"explicit\"}");
             try (var tokenizer = HuggingFaceTokenizer.fromFile(file.toFile())) {
                 int expected = explicit ? 2 : 1;
@@ -77,13 +82,13 @@ class GemmaChatInputContractTest {
                 assertSame(plain, tokenizer.ensureLeadingBos(plain));
             }
         }
-        java.nio.file.Files.delete(root.resolve("tokenizer_config.json"));
+        Files.delete(root.resolve("tokenizer_config.json"));
         for (String invalid : List.of("-1", "1.5", "\"1\"", "2147483648", "99", "[1]")) {
-            java.nio.file.Files.writeString(generation, "{\"bos_token_id\":" + invalid + "}");
-            assertThrows(org.eclipse.deeplearning4j.llm.tokenizer.TokenizerException.class,
+            Files.writeString(generation, "{\"bos_token_id\":" + invalid + "}");
+            assertThrows(TokenizerException.class,
                     () -> HuggingFaceTokenizer.fromFile(file.toFile()), invalid);
         }
-        java.nio.file.Files.writeString(generation, "{\"bos_token_id\":null}");
+        Files.writeString(generation, "{\"bos_token_id\":null}");
         try (var tokenizer = HuggingFaceTokenizer.fromFile(file.toFile())) {
             assertEquals(-1, tokenizer.getBosTokenId());
         }
@@ -106,9 +111,12 @@ class GemmaChatInputContractTest {
 
     @Test
     void deployedExternalTemplateBosMetadataDiscrimination() throws Exception {
-        File root = new File(java.util.Objects.requireNonNull(System.getProperty("gemma.assets")));
-        String template = java.nio.file.Files.readString(java.nio.file.Path.of(
-                java.util.Objects.requireNonNull(System.getProperty("gemma.externalTemplate"))));
+        String directory = System.getProperty("gemma.assets");
+        assertNotNull(directory, "Supply -Dgemma.assets for the deployed-template BOS diagnostic");
+        String templateFile = System.getProperty("gemma.externalTemplate");
+        assertNotNull(templateFile, "Supply -Dgemma.externalTemplate for the deployed-template BOS diagnostic");
+        File root = new File(directory);
+        String template = Files.readString(Path.of(templateFile));
         GGMLMetadata.TokenizerInfo info;
         try (GGUFReader reader = new GGUFReader(new File(root, "gemma-4-E2B-it-Q4_K_M.gguf"))) {
             info = GGMLMetadata.TokenizerInfo.fromGGUFHeader(reader.getHeader());
@@ -136,7 +144,7 @@ class GemmaChatInputContractTest {
                     assertTrue(rendered.startsWith(bos));
                     assertEquals(info.getBosTokenId(), ids[0]);
                     assertEquals(1L,
-                            java.util.Arrays.stream(ids).filter(id -> id == info.getBosTokenId()).count());
+                            Arrays.stream(ids).filter(id -> id == info.getBosTokenId()).count());
                     System.out.println("DEPLOYED_BOS tools=" + withTools + " metadata=" + withMetadata
                             + " tokenizerBos=" + tokenizer.getBosTokenId() + " ggufBos=" + info.getBosTokenId()
                             + " firstId=" + ids[0] + " decoded=" + tokenizer.decode(ids, false));
@@ -157,14 +165,14 @@ class GemmaChatInputContractTest {
             reader.getHeader().getMetadata().forEach((key, value) -> {
                 if (key.startsWith("gemma") || key.equals("general.architecture")
                         || (key.startsWith("tokenizer.") && (value instanceof Number || value instanceof Boolean))) {
-                    System.out.println("GEMMA_METADATA " + key + "=" + java.util.Arrays.deepToString(new Object[]{value}));
+                    System.out.println("GEMMA_METADATA " + key + "=" + Arrays.deepToString(new Object[]{value}));
                 }
             });
             for (var tensor : reader.getTensorInfos()) {
                 if (!tensor.getName().startsWith("blk.") || tensor.getName().startsWith("blk.0.")
                         || tensor.getName().startsWith("blk.5.") || tensor.getName().startsWith("blk.34.")) {
                     System.out.println("GEMMA_TENSOR " + tensor.getName() + "="
-                            + java.util.Arrays.toString(tensor.getShape()) + " type=" + tensor.getDataType());
+                            + Arrays.toString(tensor.getShape()) + " type=" + tensor.getDataType());
                 }
             }
         }
@@ -197,7 +205,7 @@ class GemmaChatInputContractTest {
             assertTrue(rendered.endsWith("<|turn>model\n"), rendered);
             assertFalse(rendered.contains("Available tools:"));
             int[] ids = tokenizer.ensureLeadingBos(tokenizer.encode(rendered, false)).getIds();
-            System.out.println("GEMMA_PROMPT_IDS=" + java.util.Arrays.toString(ids));
+            System.out.println("GEMMA_PROMPT_IDS=" + Arrays.toString(ids));
             assertEquals(info.getBosTokenId(), ids[0]);
             assertNotEquals(info.getBosTokenId(), ids[1], "duplicate BOS");
             assertEquals(rendered, tokenizer.decode(ids, false));

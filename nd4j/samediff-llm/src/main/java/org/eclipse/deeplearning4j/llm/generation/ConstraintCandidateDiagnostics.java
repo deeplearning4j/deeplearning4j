@@ -29,9 +29,12 @@ import java.util.function.IntFunction;
 /**
  * Opt-in observation of raw and post-constraint token rankings.
  *
- * <p>This diagnostic consumes the CPU-side arrays already created by constrained decoding. It
- * never mutates logits, the constraint automaton, sampling state, or generated tokens. Enable it
- * with {@value #ENABLED_PROPERTY}. Optional properties narrow the emitted-text context and bound
+ * <p>This diagnostic consumes candidate LISTS - the top {@code topK} ids and values of the raw
+ * row and of the masked row, read back from a device {@code top_k} - plus the mask's allowed
+ * count; it never needs a full logits row on the host. It never mutates logits, the constraint
+ * automaton, sampling state, or generated tokens. Callers test {@link #wouldCapture} first so a
+ * disabled or filtered diagnostic costs no device work at all. Enable it with
+ * {@value #ENABLED_PROPERTY}. Optional properties narrow the emitted-text context and bound
  * output volume:</p>
  *
  * <ul>
@@ -90,36 +93,117 @@ final class ConstraintCandidateDiagnostics {
                 enabled, topK, emittedContains, maxEvents, contextChars);
     }
 
+    /** Candidates per ranking: the {@code limit} of the caller's raw / masked top-K. */
+    int topK() {
+        return topK;
+    }
+
+    /**
+     * Whether a capture at {@code emittedText} would record an event: enabled, under the event
+     * limit and matching the emitted-text filter. Callers skip the ranking work otherwise.
+     */
+    boolean wouldCapture(String emittedText) {
+        if (!enabled || capturedEvents >= maxEvents) {
+            return false;
+        }
+        String emitted = emittedText == null ? "" : emittedText;
+        return emittedContains.isEmpty() || emitted.contains(emittedContains);
+    }
+
+    /**
+     * Capture and log one step from candidate lists.
+     *
+     * @param rawIds         raw-row ids by rank (value desc, ties to the lower id; NaN / -inf excluded)
+     * @param rawValues      their values
+     * @param allowedIds     masked-row ids by rank, allowed tokens only
+     * @param allowedValues  their values
+     * @param allowedCount   number of tokens the mask allows
+     * @param vocabularySize row width
+     */
+    Snapshot captureAndLog(
+            String emittedText,
+            int[] rawIds,
+            float[] rawValues,
+            int[] allowedIds,
+            float[] allowedValues,
+            int allowedCount,
+            int vocabularySize,
+            boolean greedy,
+            IntFunction<String> tokenRenderer) {
+        return log(capture(emittedText, rawIds, rawValues, allowedIds, allowedValues, allowedCount,
+                vocabularySize, greedy, tokenRenderer));
+    }
+
+    /** Host-row form of the candidate-list {@code captureAndLog} (tests and host-only callers). */
     Snapshot captureAndLog(
             String emittedText,
             float[] rawLogits,
             float[] maskedLogits,
             boolean greedy,
             IntFunction<String> tokenRenderer) {
-        Snapshot snapshot = capture(
-                emittedText, rawLogits, maskedLogits, greedy, tokenRenderer);
+        return log(capture(emittedText, rawLogits, maskedLogits, greedy, tokenRenderer));
+    }
+
+    private static Snapshot log(Snapshot snapshot) {
         if (snapshot != null) {
             log.info("[ConstraintCandidates] event={} greedy={} emitted=\"{}\" "
-                            + "rawTop={} allowedTop={} allowedFinite={}/{}",
+                            + "rawTop={} allowedTop={} allowed={}/{}",
                     snapshot.event(), snapshot.greedy(), snapshot.emittedTail(),
                     formatCandidates(snapshot.rawTop()),
                     formatCandidates(snapshot.allowedTop()),
-                    snapshot.allowedFinite(), snapshot.vocabularySize());
+                    snapshot.allowedCount(), snapshot.vocabularySize());
         }
         return snapshot;
     }
 
+    /**
+     * Snapshot from candidate lists (the device path). The first {@link #topK()} entries of each
+     * list are recorded.
+     */
+    Snapshot capture(
+            String emittedText,
+            int[] rawIds,
+            float[] rawValues,
+            int[] allowedIds,
+            float[] allowedValues,
+            int allowedCount,
+            int vocabularySize,
+            boolean greedy,
+            IntFunction<String> tokenRenderer) {
+        if (!wouldCapture(emittedText)) {
+            return null;
+        }
+        if (rawIds == null || rawValues == null || rawIds.length != rawValues.length
+                || allowedIds == null || allowedValues == null || allowedIds.length != allowedValues.length) {
+            throw new IllegalArgumentException(
+                    "Raw and allowed candidate ids and values must be non-null and of equal length");
+        }
+        if (tokenRenderer == null) {
+            throw new IllegalArgumentException("tokenRenderer must not be null");
+        }
+        int event = ++capturedEvents;
+        String emitted = emittedText == null ? "" : emittedText;
+        return new Snapshot(
+                event,
+                greedy,
+                escapeTail(emitted, contextChars),
+                candidates(rawIds, rawValues, topK, tokenRenderer),
+                candidates(allowedIds, allowedValues, topK, tokenRenderer),
+                allowedCount,
+                vocabularySize);
+    }
+
+    /**
+     * Host reference over full rows (tests): ranks both rows (value desc, ties to the lower id,
+     * NaN and -inf excluded) and counts the masked row's non-NaN, non -inf columns as allowed.
+     */
     Snapshot capture(
             String emittedText,
             float[] rawLogits,
             float[] maskedLogits,
             boolean greedy,
             IntFunction<String> tokenRenderer) {
-        if (!enabled || capturedEvents >= maxEvents) {
-            return null;
-        }
-        String emitted = emittedText == null ? "" : emittedText;
-        if (!emittedContains.isEmpty() && !emitted.contains(emittedContains)) {
+        if (!wouldCapture(emittedText)) {
             return null;
         }
         if (rawLogits == null || maskedLogits == null
@@ -127,31 +211,37 @@ final class ConstraintCandidateDiagnostics {
             throw new IllegalArgumentException(
                     "Raw and masked logits must be non-null and have equal vocabulary length");
         }
-        if (tokenRenderer == null) {
-            throw new IllegalArgumentException("tokenRenderer must not be null");
-        }
-
-        int event = ++capturedEvents;
-        List<Candidate> rawTop = topCandidates(rawLogits, topK, tokenRenderer);
-        List<Candidate> allowedTop = topCandidates(maskedLogits, topK, tokenRenderer);
-        int allowedFinite = 0;
+        int[] rawIds = topIds(rawLogits, topK);
+        int[] allowedIds = topIds(maskedLogits, topK);
+        int allowed = 0;
         for (float value : maskedLogits) {
             if (!Float.isNaN(value) && value > Float.NEGATIVE_INFINITY) {
-                allowedFinite++;
+                allowed++;
             }
         }
-        return new Snapshot(
-                event,
-                greedy,
-                escapeTail(emitted, contextChars),
-                rawTop,
-                allowedTop,
-                allowedFinite,
-                rawLogits.length);
+        return capture(emittedText, rawIds, valuesOf(rawLogits, rawIds), allowedIds,
+                valuesOf(maskedLogits, allowedIds), allowed, rawLogits.length, greedy, tokenRenderer);
     }
 
-    private static List<Candidate> topCandidates(
-            float[] logits, int limit, IntFunction<String> tokenRenderer) {
+    private static List<Candidate> candidates(
+            int[] ids, float[] values, int limit, IntFunction<String> tokenRenderer) {
+        int size = Math.min(limit, ids.length);
+        List<Candidate> result = new ArrayList<>(size);
+        for (int index = 0; index < size; index++) {
+            result.add(new Candidate(ids[index], values[index], tokenRenderer.apply(ids[index])));
+        }
+        return List.copyOf(result);
+    }
+
+    private static float[] valuesOf(float[] logits, int[] ids) {
+        float[] values = new float[ids.length];
+        for (int index = 0; index < ids.length; index++) {
+            values[index] = logits[ids[index]];
+        }
+        return values;
+    }
+
+    private static int[] topIds(float[] logits, int limit) {
         int size = Math.min(limit, logits.length);
         int[] ids = new int[size];
         float[] scores = new float[size];
@@ -181,13 +271,11 @@ final class ConstraintCandidateDiagnostics {
             ids[insertion] = tokenId;
             scores[insertion] = score;
         }
-
-        List<Candidate> result = new ArrayList<>(size);
-        for (int index = 0; index < size && ids[index] >= 0; index++) {
-            result.add(new Candidate(
-                    ids[index], scores[index], tokenRenderer.apply(ids[index])));
+        int filled = 0;
+        while (filled < size && ids[filled] >= 0) {
+            filled++;
         }
-        return List.copyOf(result);
+        return Arrays.copyOf(ids, filled);
     }
 
     private static String formatCandidates(List<Candidate> candidates) {
@@ -250,7 +338,7 @@ final class ConstraintCandidateDiagnostics {
         private final String emittedTail;
         private final List<Candidate> rawTop;
         private final List<Candidate> allowedTop;
-        private final int allowedFinite;
+        private final int allowedCount;
         private final int vocabularySize;
 
         Snapshot(
@@ -259,14 +347,14 @@ final class ConstraintCandidateDiagnostics {
                 String emittedTail,
                 List<Candidate> rawTop,
                 List<Candidate> allowedTop,
-                int allowedFinite,
+                int allowedCount,
                 int vocabularySize) {
             this.event = event;
             this.greedy = greedy;
             this.emittedTail = emittedTail;
             this.rawTop = rawTop;
             this.allowedTop = allowedTop;
-            this.allowedFinite = allowedFinite;
+            this.allowedCount = allowedCount;
             this.vocabularySize = vocabularySize;
         }
 
@@ -290,8 +378,9 @@ final class ConstraintCandidateDiagnostics {
             return allowedTop;
         }
 
-        int allowedFinite() {
-            return allowedFinite;
+        /** Number of tokens the step's mask allows. */
+        int allowedCount() {
+            return allowedCount;
         }
 
         int vocabularySize() {

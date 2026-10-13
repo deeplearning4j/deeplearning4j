@@ -44,6 +44,8 @@
 #include <helpers/MmulHelper.h>
 #include <helpers/helper_hash.h>
 #include <ops/declarable/OpRegistrator.h>
+#include <ops/declarable/OwnedOutputShapes.h>
+#include <ops/declarable/LegacyTransformAnyOp.h>
 #include <ops/declarable/LegacyTransformSameOp.h>
 #include <ops/declarable/LegacyTransformStrictOp.h>
 #include <ops/declarable/LegacyTransformFloatOp.h>
@@ -65,6 +67,7 @@
 #include <ops/declarable/helpers/kv_scatter.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
@@ -78,6 +81,7 @@
 #include <unordered_set>
 #include <utility>
 #include <system/Environment.h>
+#include <system/common.h>
 #include <memory/MemoryCounter.h>
 
 
@@ -104,7 +108,14 @@ void probePhaseCompileOutputs(NDArray** outputs, const int* slots, int count,
 // lookups (hs_err_pid1286526 / hs_err_pid927393, SEGV in _M_find_before_node).
 // This registry records every pinned buffer; ~DataBuffer erases itself, so the
 // release paths can tell live pins from dead pointers WITHOUT dereferencing.
-// The map counts pins per buffer (a buffer may be pinned by multiple plans).
+// The map counts pins per buffer AND per plan. The allocator readily hands a
+// destroyed buffer's address to its successor (a cross-device constant replica
+// freed and re-created between pages comes back at the same DataBuffer*,
+// NDArray* and device address), so "some plan pins this address" cannot tell
+// whether the buffer THIS plan pinned still lives there. Keyed per plan,
+// untrack answers only for the caller's own pins: a plan never takes its dead
+// pin for a live one, and its teardown never releases a pin that another plan
+// placed on the successor.
 namespace {
 // Staging tables own these exact wrappers; publishing them as slot aliases
 // must not introduce a second owner. Distinct views over their buffers are
@@ -126,22 +137,143 @@ bool isStagingOwnedWrapper(
 }
 
 std::mutex g_frozenPinMtx;
-std::unordered_map<DataBuffer*, int> g_frozenPinCounts;
+std::unordered_map<DataBuffer*, std::unordered_map<const void*, int>> g_frozenPinCounts;
+// Advances whenever a destroyed buffer leaves the registry. A plan looks for
+// its own dead pins only when this moved since it last looked, so an execute
+// that follows no destruction pays one atomic load.
+std::atomic<uint64_t> g_frozenPinDestructions{0};
+// Buffers whose OWNER released them (DataBuffer::releaseForOwner() deferred
+// the real free because a frozen plan still pinned them — see DataBuffer.h/
+// DataBuffer.cpp) while still tracked here. Unlike a destroyed buffer, the
+// DataBuffer object stays alive (frozenRefCount keeps the eventual
+// performRelease()+`delete this` pending inside removeFrozenRef()), so it
+// cannot be erased from g_frozenPinCounts the way
+// notifyFrozenPinTrackerOfDestruction() erases a truly destroyed one — some
+// plan may still legitimately drop its own pin first. But no plan may trust
+// this buffer's identity/content for replay again, so every consumer of
+// g_frozenPinDestructions (executeSteadyState's gate, refreshProtectedWeight-
+// Buffers) must treat an owner-released buffer exactly like a destroyed one.
+// Entries are removed the moment g_frozenPinCounts' entry for the buffer is
+// fully untracked (every pinning plan has dropped it) or the buffer is
+// actually destroyed, so a reused address never inherits a stale flag.
+std::unordered_set<DataBuffer*> g_frozenPinOwnerReleased;
 
-void trackFrozenPin(DataBuffer* db) {
+void trackFrozenPin(const void* plan, DataBuffer* db) {
   std::lock_guard<std::mutex> lk(g_frozenPinMtx);
-  g_frozenPinCounts[db]++;
+  g_frozenPinCounts[db][plan]++;
 }
 
-// Returns true when the buffer object is still alive (pin found) — only then
-// may the caller touch it. Dead/never-tracked pointers return false.
-bool untrackFrozenPin(DataBuffer* db) {
+// Returns true when the buffer object is still alive and pinned by this plan —
+// only then may the caller touch it. Dead/never-tracked pointers, and a
+// successor at a recycled address that only another plan pinned, return false.
+bool untrackFrozenPin(const void* plan, DataBuffer* db) {
   std::lock_guard<std::mutex> lk(g_frozenPinMtx);
   auto it = g_frozenPinCounts.find(db);
   if (it == g_frozenPinCounts.end()) return false;
-  if (--it->second <= 0) g_frozenPinCounts.erase(it);
+  auto pin = it->second.find(plan);
+  if (pin == it->second.end()) return false;
+  if (--pin->second <= 0) it->second.erase(pin);
+  if (it->second.empty()) {
+    g_frozenPinCounts.erase(it);
+    // Last pinning plan dropped it: the released flag (if any) no longer
+    // refers to a live, still-tracked pin and must not leak onto whatever
+    // DataBuffer the allocator hands this address to next.
+    g_frozenPinOwnerReleased.erase(db);
+  }
   return true;
 }
+
+// Removes this plan's pins on buffers destroyed OR owner-released while
+// pinned from both the pin list and the protected set, and returns how many
+// it removed. Whatever lives at such an address now (or will be freshly
+// bound by the caller) is a successor, which the caller must treat as a
+// rebind: pin it, and discard captures and snapshots taken over the dead one.
+//
+// Two distinct cases are both treated as "destroyed" here:
+//  1. The buffer was actually destroyed (~DataBuffer ran): it is no longer in
+//     g_frozenPinCounts at all (erased wholesale by
+//     notifyFrozenPinTrackerOfDestruction). Nothing to untrack or release —
+//     touching it would be use-after-free.
+//  2. The buffer's owner released it but releaseForOwner() deferred the real
+//     free because this (or another) plan still pins it
+//     (g_frozenPinOwnerReleased contains it). The object is still alive, so
+//     this plan's own pin must be dropped explicitly and removeFrozenRef()
+//     must run — but NEVER while holding g_frozenPinMtx: draining the count
+//     to zero runs performRelease() + `delete this`, and ~DataBuffer() (via
+//     notifyFrozenPinTrackerOfDestruction) takes this same non-recursive
+//     mutex, so calling removeFrozenRef() under the lock would deadlock.
+//     Collect such buffers into needRemoveFrozenRef and let the caller call
+//     removeFrozenRef() on each AFTER this function returns (lock released).
+//     The caller must not touch any such buffer again afterward: the
+//     drain-to-zero may delete it.
+int dropDestroyedFrozenPins(const void* plan, std::vector<DataBuffer*>& pinned,
+                            std::unordered_set<DataBuffer*>& protectedWeightBuffers,
+                            std::vector<DataBuffer*>* needRemoveFrozenRef = nullptr) {
+  std::lock_guard<std::mutex> lk(g_frozenPinMtx);
+  int dropped = 0;
+  auto destroyed = [&](DataBuffer* db) {
+    if (db == nullptr) return false;
+    auto it = g_frozenPinCounts.find(db);
+    const bool trackedHereByThisPlan = it != g_frozenPinCounts.end() && it->second.count(plan) > 0;
+    if (!trackedHereByThisPlan) {
+      // Genuinely destroyed (or never tracked for this plan to begin with).
+      protectedWeightBuffers.erase(db);
+      dropped++;
+      return true;
+    }
+    if (g_frozenPinOwnerReleased.count(db) > 0) {
+      // Still alive, but its owner released it: drop this plan's pin inline
+      // (cannot call untrackFrozenPin() here — it would re-lock g_frozenPinMtx)
+      // and queue removeFrozenRef() for after the lock is released.
+      auto& perPlan = it->second;
+      auto pinIt = perPlan.find(plan);
+      if (--(pinIt->second) <= 0) perPlan.erase(pinIt);
+      if (perPlan.empty()) {
+        g_frozenPinCounts.erase(it);
+        g_frozenPinOwnerReleased.erase(db);
+      }
+      protectedWeightBuffers.erase(db);
+      if (needRemoveFrozenRef != nullptr) needRemoveFrozenRef->push_back(db);
+      dropped++;
+      return true;
+    }
+    return false;
+  };
+  pinned.erase(std::remove_if(pinned.begin(), pinned.end(), destroyed), pinned.end());
+  return dropped;
+}
+
+// Teardown releases address pins before replacing weight storage. Retain object
+// lifetime across that handoff so an owner closing concurrently cannot delete
+// a buffer still being inspected or migrated. No normal execution uses this.
+class ProtectedBufferLifetime {
+ public:
+  ProtectedBufferLifetime(const void* plan, const std::vector<DataBuffer*>& pinned,
+                          std::unordered_set<DataBuffer*>& protectedBuffers)
+      : protectedBuffers_(protectedBuffers) {
+    buffers_.reserve(pinned.size());
+    std::lock_guard<std::mutex> lock(g_frozenPinMtx);
+    for (auto* buffer : pinned) {
+      const auto entry = g_frozenPinCounts.find(buffer);
+      if (entry == g_frozenPinCounts.end() || entry->second.count(plan) == 0 ||
+          std::find(buffers_.begin(), buffers_.end(), buffer) != buffers_.end()) continue;
+      // A tracked pin still owns this object, including pending owner release.
+      buffer->addLifetimeRef();
+      buffers_.push_back(buffer);
+    }
+  }
+  ~ProtectedBufferLifetime() {
+    for (auto* buffer : buffers_) {
+      protectedBuffers_.erase(buffer);
+      buffer->removeLifetimeRef();  // May delete it; never touch it again.
+    }
+  }
+  ProtectedBufferLifetime(const ProtectedBufferLifetime&) = delete;
+  ProtectedBufferLifetime& operator=(const ProtectedBufferLifetime&) = delete;
+ private:
+  std::unordered_set<DataBuffer*>& protectedBuffers_;
+  std::vector<DataBuffer*> buffers_;
+};
 }  // namespace
 
 }  // namespace graph
@@ -152,7 +284,60 @@ bool untrackFrozenPin(DataBuffer* db) {
 // sd::graph::) so the DataBuffer.cpp seam declaration stays one line.
 SD_LIB_EXPORT void notifyFrozenPinTrackerOfDestruction(DataBuffer* db) {
   std::lock_guard<std::mutex> lk(sd::graph::g_frozenPinMtx);
-  sd::graph::g_frozenPinCounts.erase(db);
+  // A buffer can reach actual destruction after an owner-release defer (the
+  // deferred performRelease()+`delete this` inside removeFrozenRef()) or
+  // through an entirely separate path; either way the released flag must not
+  // survive the object (and must not leak onto whatever reuses its address).
+  sd::graph::g_frozenPinOwnerReleased.erase(db);
+  if (sd::graph::g_frozenPinCounts.erase(db) > 0) {
+    sd::graph::g_frozenPinDestructions.fetch_add(1, std::memory_order_release);
+  }
+}
+
+// Called from DataBuffer::releaseForOwner() (array/DataBuffer.h) exactly when
+// it defers the real free because a frozen plan still pins the buffer. The
+// buffer stays alive — only notes, under g_frozenPinMtx, that no plan may
+// trust it again, and bumps g_frozenPinDestructions so both
+// executeSteadyState()'s gate and refreshProtectedWeightBuffers() (which
+// already poll that counter for actual destructions) also catch this case.
+// Must never dereference `db`: by the time this runs, a racing
+// removeFrozenRef() on another thread may already be draining the count to
+// zero and deleting it. Lives in sd:: (not sd::graph::) so DataBuffer.h's
+// forward declaration stays a single line, mirroring
+// notifyFrozenPinTrackerOfDestruction.
+SD_LIB_EXPORT void notifyFrozenPinTrackerOfOwnerRelease(DataBuffer* db) {
+  std::lock_guard<std::mutex> lk(sd::graph::g_frozenPinMtx);
+  // A racing drain may already have deleted db, and its destructor erased the
+  // pin entry. Flagging it now would leave a stale entry that forces a rebind
+  // on whichever buffer next lands at this address.
+  if (sd::graph::g_frozenPinCounts.count(db) == 0) return;
+  if (sd::graph::g_frozenPinOwnerReleased.insert(db).second) {
+    sd::graph::g_frozenPinDestructions.fetch_add(1, std::memory_order_release);
+  }
+}
+
+// Names the plans pinning `db` ("NativeDynamicShapePlan@0x... (N pin(s))",
+// comma separated), or "" when no plan in the registry pins it. Used by the
+// Vulkan suspend sweep (array/vulkan/DataBuffer.cpp) so a suspend that a
+// still-pinned buffer aborts reports WHICH plan holds it. Never dereferences
+// `db` or a plan: it only reads the registry's keys under g_frozenPinMtx.
+// Callers may hold the Vulkan special-holder mutex: nothing under
+// g_frozenPinMtx takes that mutex, so the nesting cannot invert.
+SD_LIB_EXPORT std::string describeFrozenPinOwners(DataBuffer* db) {
+  std::lock_guard<std::mutex> lk(sd::graph::g_frozenPinMtx);
+  auto it = sd::graph::g_frozenPinCounts.find(db);
+  if (it == sd::graph::g_frozenPinCounts.end() || it->second.empty()) return std::string();
+  std::ostringstream out;
+  bool first = true;
+  for (const auto& pin : it->second) {
+    if (!first) out << ", ";
+    first = false;
+    out << "NativeDynamicShapePlan@" << pin.first << " (" << pin.second << " pin(s))";
+  }
+  if (sd::graph::g_frozenPinOwnerReleased.count(db) > 0) {
+    out << "; the buffer's owner already released it";
+  }
+  return out.str();
 }
 
 namespace graph {
@@ -168,6 +353,7 @@ void NativeDynamicShapePlan::recordPlanFailureIfMissing(
 }
 
 static void releasePlanFrozenRefsForTeardown(
+    const void* plan,
     const char* owner,
     bool shouldRelease,
     std::vector<DataBuffer*>& frozenProtectedRefBuffers,
@@ -177,9 +363,21 @@ static void releasePlanFrozenRefsForTeardown(
 
   int protectedRemoved = 0;
   int protectedDead = 0;
+  if (protectedWeightBuffers != nullptr) {
+    // Owner release can make the final removeFrozenRef() delete the object.
+    // Retire that identity from the migration index while its pin is still
+    // tracked; the existing helper releases the registry mutex before draining.
+    std::vector<DataBuffer*> pendingOwnerReleases;
+    protectedDead = dropDestroyedFrozenPins(
+        plan, frozenProtectedRefBuffers, *protectedWeightBuffers, &pendingOwnerReleases);
+    for (auto* db : pendingOwnerReleases) {
+      db->removeFrozenRef();
+      protectedRemoved++;
+    }
+  }
   for (auto* db : frozenProtectedRefBuffers) {
     if (db != nullptr) {
-      if (untrackFrozenPin(db)) {
+      if (untrackFrozenPin(plan, db)) {
         db->removeFrozenRef();
         protectedRemoved++;
       } else {
@@ -198,7 +396,7 @@ static void releasePlanFrozenRefsForTeardown(
   int outputDead = 0;
   for (auto* db : frozenOutputRefBuffers) {
     if (db != nullptr) {
-      if (untrackFrozenPin(db)) {
+      if (untrackFrozenPin(plan, db)) {
         db->removeFrozenRef();
         outputRemoved++;
       } else {
@@ -209,8 +407,8 @@ static void releasePlanFrozenRefsForTeardown(
   frozenOutputRefBuffers.clear();
   if (protectedDead > 0 || outputDead > 0) {
     DSP_DIAG(MEMORY,
-             "%s: skipped frozen-ref release for %d protected + %d output buffers "
-             "destroyed externally while pinned (Java freed model arrays before close)",
+             "%s: retired %d protected + %d output buffer identities "
+             "released externally while pinned (Java freed model arrays before close)",
              owner, protectedDead, outputDead);
   }
 
@@ -291,6 +489,7 @@ static int disableFusedChainsAcrossSegmentBoundaries(
 }
 
 static void replacePlanFrozenRefsForCurrentState(
+    const void* plan,
     const char* owner,
     const std::unordered_set<DataBuffer*>& protectedWeightBuffers,
     NDArray** outputSlots,
@@ -298,14 +497,14 @@ static void replacePlanFrozenRefsForCurrentState(
     std::vector<DataBuffer*>& frozenProtectedRefBuffers,
     std::vector<DataBuffer*>& frozenOutputRefBuffers) {
   releasePlanFrozenRefsForTeardown(
-      owner, hasTrackedPlanFrozenRefs(frozenProtectedRefBuffers, frozenOutputRefBuffers),
+      plan, owner, hasTrackedPlanFrozenRefs(frozenProtectedRefBuffers, frozenOutputRefBuffers),
       frozenProtectedRefBuffers, frozenOutputRefBuffers);
 
   int protectedAdded = 0;
   for (auto* db : protectedWeightBuffers) {
     if (db != nullptr) {
       db->addFrozenRef();
-      trackFrozenPin(db);
+      trackFrozenPin(plan, db);
       frozenProtectedRefBuffers.push_back(db);
       protectedAdded++;
     }
@@ -317,7 +516,7 @@ static void replacePlanFrozenRefsForCurrentState(
       if (outputSlots[i] != nullptr && outputSlots[i]->dataBuffer() != nullptr) {
         DataBuffer* db = outputSlots[i]->dataBuffer();
         db->addFrozenRef();
-        trackFrozenPin(db);
+        trackFrozenPin(plan, db);
         frozenOutputRefBuffers.push_back(db);
         outputAdded++;
       }
@@ -328,6 +527,22 @@ static void replacePlanFrozenRefsForCurrentState(
            "%s: added tracked frozen refs for current state — protectedRefs=%d "
            "outputSlotRefs=%d totalOutputSlots=%d",
            owner, protectedAdded, outputAdded, totalOutputSlots);
+}
+
+// Execution continues past a shape pre-pass that failed, or that tolerated a
+// slot it could not resolve, so that failure is handled and its recorded cause
+// must not outlive it: plan failure recording keeps an existing message, and a
+// secondary device's failure reaches the primary only while the primary has no
+// error code. A stale cause would replace the cause of any later failure.
+static void clearHandledShapePrePassError(const char* site) {
+  auto* errors = sd::LaunchContext::defaultContext()->errorReference();
+  const int code = errors->errorCode();
+  const char* message = errors->errorMessage();
+  if (code == 0 && (message == nullptr || message[0] == '\0')) return;
+  DSP_DIAG(SHAPE, "%s: clearing handled shape prepass error (code=%d): %s",
+           site, code, message != nullptr ? message : "");
+  errors->setErrorCode(0);
+  errors->setErrorMessage("");
 }
 
 // ── Per-device warmup serialization ──────────────────────────────────────
@@ -654,8 +869,18 @@ bool NativeDynamicShapePlan::allFrozenDispatchUnitsReady() const {
 
 namespace {
 
+// A graph-backend segment is in compiled steady state once its backend artifact
+// has been produced (any post-compile phase: CAPTURING for backends whose
+// artifact never seals, or SEALED once a capture/handle was committed) and it
+// has executed past the compile call. Gating this on needsCapture() alone made a
+// SEALED segment whose replay handle was not (yet) ready report "not compiled",
+// so its pointer stability was decided by its lifecycle phase instead of by the
+// address comparison the plan records — the plan then never confirmed
+// pointersStable for a segment whose bound addresses had not moved.
 bool segmentIsCompiledSteadyState(const GraphSegment& seg, int minExecutionCountExclusive) {
-  if (!seg.exec.segPhase.needsCapture()) return false;
+  const auto& phase = seg.exec.segPhase;
+  if (phase.isFailed()) return false;
+  if (!phase.needsCapture() && !phase.isSealed()) return false;
   if (seg.exec.executionCount <= minExecutionCountExclusive) return false;
 
   switch (seg.def.selectedBackend) {
@@ -680,15 +905,7 @@ bool segmentHasInternalValueShapeInputs(const GraphSegment& seg, NativeSlot* slo
 }
 
 bool segmentHasReadyDirectArtifact(const GraphSegment& seg) {
-  return seg.exec.outcome == SegmentExecOutcome::DIRECT_COMPILED &&
-         seg.exec.segPhase.isSealed() &&
-         seg.resolvedGraphBackend != nullptr &&
-         seg.resolvedGraphBackendPolicy.artifactKind ==
-             GraphBackendArtifactKind::DIRECT_COMPILED &&
-         seg.compiledGraphBackendArtifactOwner == seg.resolvedGraphBackend &&
-         seg.compiledGraphBackendArtifact &&
-         seg.compiledGraphBackendArtifactShapeKey ==
-             seg.def.shapeKeyState.compiledShapeKey;
+  return dsp::segmentHasReadyDirectArtifact(seg);
 }
 
 bool isSmallIntegralControlArray(NDArray* arr) {
@@ -719,6 +936,13 @@ bool segmentHasStablePointersForPlanPhase(const GraphSegment& seg, NativeSlot* s
         stable = !seg.exec.needsArgRefresh();  why = "emulated";
         break;
       case SelectedBackend::GRAPH_BACKEND: {
+        // Address verdict: the arg-generation counter is the plan's recorded
+        // comparison of the bound addresses against the captured ones. Platform
+        // replay paths keep it in sync for value-shape / dynamic-boundary
+        // segments (gpubackend recordReplayStability); the remaining graph
+        // backends either bind the current arrays on every call (direct and
+        // backend-managed artifacts) or replay against plan-owned staging
+        // buffers, so their bound addresses cannot drift.
         const bool argStable =
             !segmentHasInternalValueShapeInputs(seg, slots) || !seg.exec.needsArgRefresh();
         const bool hasReadyReplay =
@@ -728,19 +952,16 @@ bool segmentHasStablePointersForPlanPhase(const GraphSegment& seg, NativeSlot* s
             GraphBackendArtifactKind::DIRECT_COMPILED) {
           stable = segmentHasReadyDirectArtifact(seg);
           why = "direct_graph_backend";
-        } else if (seg.resolvedGraphBackendPolicy.artifactKind ==
-                   GraphBackendArtifactKind::UNSPECIFIED) {
-          stable = segmentIsCompiledSteadyState(seg, 1) && argStable;
-          why = "legacy_backend_managed";
-        } else if (seg.exec.segPhase.isSealed()) {
-          stable = hasReadyReplay && argStable;
-          why = "backend_replay_sealed";
-        } else if (hasReadyReplay) {
-          stable = argStable;
-          why = "backend_replay_ready";
         } else {
-          stable = segmentIsCompiledSteadyState(seg, 1) && argStable;
-          why = "backend_compiled";
+          // Artifact readiness (a ready replay graph, or a compiled backend
+          // artifact in any post-compile phase) says WHAT is bound; the address
+          // verdict says WHETHER it moved. Neither is derived from the
+          // CAPTURING sub-phase.
+          const bool artifactReady = hasReadyReplay || segmentIsCompiledSteadyState(seg, 1);
+          stable = artifactReady && argStable;
+          why = seg.resolvedGraphBackendPolicy.artifactKind == GraphBackendArtifactKind::UNSPECIFIED
+                    ? "legacy_backend_managed"
+                    : (hasReadyReplay ? "backend_replay_ready" : "backend_compiled");
         }
         break;
       }
@@ -1361,8 +1582,18 @@ void NativeDynamicShapePlan::writeOutputSlot(int slotIdx, NDArray* value, const 
   // Short-circuit when trace_ is null (the common case in production) to avoid
   // computing newAddr and the two DSP_BUF_SAFE() calls on every write.
   if (trace_ != nullptr) {
-    uint64_t newAddr = (value != nullptr && value->dataBuffer() != nullptr)
-        ? reinterpret_cast<uint64_t>(sd::graph::dspBufferSafe(value)) : 0;
+    // Same raw, isValid()-gated special() peek as oldBufAddr: the trace must
+    // compare like with like, and must never route through
+    // NDArray::specialBuffer(), whose device sync would migrate (or, for a
+    // frozen buffer, reject migrating) a slot that lives on another device's
+    // segment while the caller's device is current.
+    uint64_t newAddr = 0;
+    if (value != nullptr) {
+      auto* newDbPeek = value->dataBuffer();
+      if (newDbPeek != nullptr && newDbPeek->isValid()) {
+        newAddr = reinterpret_cast<uint64_t>(newDbPeek->special());
+      }
+    }
     if (oldBufAddr != 0 && oldBufAddr != newAddr) {
       // Buffer REPLACED — record both old and new addresses.
       trace_->recordBufferReplaced(-1, slotIdx,
@@ -1499,98 +1730,6 @@ void NativeDynamicShapePlan::demoteViewProducer(
   }
 }
 
-// ═══════════════════════════════════════════════════════════════════════════════
-// materializeViewSlot — replace a view with an independent deep copy
-//
-// Self-contained: inspects the slot, verifies it holds a valid view, creates
-// an independent copy, and swaps ownership. No external conditions needed.
-// ═══════════════════════════════════════════════════════════════════════════════
-void NativeDynamicShapePlan::materializeViewSlot(int slotIdx, const char* tag) {
-  if (slotIdx < 0 || slotIdx >= totalOutputSlots_) return;
-
-  NDArray* viewArr = outputSlots_[slotIdx];
-  if (viewArr == nullptr) return;
-
-  DataBuffer* viewDb = viewArr->dataBuffer();
-  if (viewDb == nullptr) {
-    DSP_DIAG(LIFECYCLE, "MATERIALIZE_VIEW: slot=%d tag=%s SKIP — null DataBuffer",
-             slotIdx, tag);
-    return;
-  }
-  if (!viewDb->isValid() || viewDb->isClosed()) {
-    DSP_DIAG(LIFECYCLE, "MATERIALIZE_VIEW: slot=%d tag=%s SKIP — DataBuffer invalid/closed "
-             "(valid=%d closed=%d)",
-             slotIdx, tag, (int)viewDb->isValid(), (int)viewDb->isClosed());
-    return;
-  }
-
-  // Multi-GPU: a view output produced on a secondary device MUST be materialized ON that
-  // device. dup() allocates the copy on the current device and reads the view's (device-N)
-  // buffer; running it on the primary device (the current device at output extraction) would
-  // copy across the non-peer boundary and silently produce garbage. Use the PRODUCING slot's
-  // targetDeviceId — the DataBuffer's deviceId() metadata can be stale (0) when a device-0
-  // pre-pass array had its data migrated to a secondary device. Single-GPU: producer <= 0.
-  int viewDev = -1;
-  int producerStep = -1;
-  for (int s = 0; s < numSlots_ && producerStep < 0; s++) {
-    for (int o = 0; o < slots_[s].wiring.numOutputs; o++) {
-      if (slots_[s].wiring.outputSlotIndices[o] == slotIdx) {
-        viewDev = slots_[s].targetDeviceId;
-        producerStep = s;
-        break;
-      }
-    }
-  }
-  // Re-enter the producer's existing device/stream scope for output copying.
-  // Clearing stream TLS here would enqueue dup on an unrelated context stream
-  // and race the producer's asynchronous capture/replay writes.
-  NDArray* dup = nullptr;
-  if (viewDev > 0) {
-    auto producer = std::find_if(segments_.begin(), segments_.end(), [&](const GraphSegment& seg) {
-      return producerStep >= seg.def.startSlot && producerStep <= seg.def.endSlot;
-    });
-    if (producer == segments_.end() || !platformBindSegmentDevice(*producer))
-      THROW_EXCEPTION("requested view materialization cannot bind its producer segment");
-    struct RestoreProducerScope {
-      NativeDynamicShapePlan* plan;
-      ~RestoreProducerScope() { plan->platformRestoreSegmentDevice(); }
-    } restoreProducerScope{this};
-    dup = viewArr->dup(viewArr->ordering());
-  } else {
-    dup = viewArr->dup(viewArr->ordering());
-  }
-
-  DSP_DIAG(LIFECYCLE, "MATERIALIZE_VIEW: slot=%d tag=%s "
-           "oldArr=%p oldDb=%p newArr=%p newDb=%p shape=%s "
-           "oldOrder=%c newOrder=%c phase=%s exec=%d",
-           slotIdx, tag,
-           (void*)viewArr, (void*)viewDb,
-           (void*)dup, (void*)dup->dataBuffer(),
-           ShapeUtils::shapeAsString(dup).c_str(),
-           viewArr->ordering(), dup->ordering(),
-           planLifecycle_.displayName(), executeCount_);
-
-  // Swap: remove old, install new
-  planOwnedArrays_.erase(viewArr);
-  planOwnedArrays_.insert(dup);
-  if (slotOwnership_ != nullptr) {
-    slotOwnership_[slotIdx].dataBuffer = dup->dataBuffer();
-  }
-  outputSlots_[slotIdx] = dup;
-
-  // Retire only plan-created wrappers. A requested output may be the caller's
-  // exact external view wrapper; materializing it must not transfer ownership
-  // or delete the caller's array during teardown.
-  const bool borrowedExternal =
-      std::find(lastExternalInputsCopy_.begin(), lastExternalInputsCopy_.end(), viewArr) !=
-          lastExternalInputsCopy_.end() ||
-      isStagingOwnedWrapper(viewArr, placeholderStagingBuffers_, numExternalInputs_,
-                            deviceStagingBuffers_);
-  if (!borrowedExternal) {
-    deferredSlotDeletes_.push_back(viewArr);
-  }
-}
-
 void NativeDynamicShapePlan::setGraphExecutionMode(GraphExecutionMode mode) {
   if (graphExecutionMode_ == mode) return;  // idempotent: no-op if unchanged
   // Mode is set once at plan creation (part of cache key). Phase guard ensures
@@ -1659,7 +1798,7 @@ NativeDynamicShapePlan::~NativeDynamicShapePlan() {
   // Remove frozen reference counts before deleting or nulling slot arrays.
   // Frozen sealing adds one output-slot ref per non-null slot, so release exactly
   // the recorded list; do not dedupe shared DataBuffers.
-  releasePlanFrozenRefsForTeardown("~NativeDynamicShapePlan", hadFrozenRefsOnEntry,
+  releasePlanFrozenRefsForTeardown(this, "~NativeDynamicShapePlan", hadFrozenRefsOnEntry,
                                    frozenProtectedRefBuffers_, frozenOutputRefBuffers_);
 
   // Free symbolic shape range profiles from all segments
@@ -1895,6 +2034,14 @@ NativeDynamicShapePlan::~NativeDynamicShapePlan() {
   }
   DSP_DIAG(MEMORY, "~NativeDynamicShapePlan: contextPool done");
   DSP_DTOR_PHASE("PHASE-CTX-POOL-DONE");
+
+  // The plan generator's device copies: freed in stream order after their last use, or kept
+  // (orphaned) until the last graph exec that baked them is destroyed.
+  try {
+    randomStateRelease(&planRandomState_);
+  } catch (const std::exception& e) {
+    sd_printf("~NativeDynamicShapePlan: random state release failed plan=%p: %s\n", (void*)this, e.what());
+  }
 
   // Free owned legacy ops (created during deserialization for ops
   // not registered in OpRegistrator, like exp, log, abs, etc.)
@@ -2218,28 +2365,21 @@ NativeDynamicShapePlan* NativeDynamicShapePlan::fromSerializedPlan(
       }
     }
 
-    // Resolve op: First try name lookup in OpRegistrator. If found, use it — unless
-    // it's a synonym clash (e.g., DECLARE_SYN(dot, matmul) shadows legacy reduce3 "dot").
-    // Detect synonym clashes by comparing the returned op's actual name against slot name.
-    slot.ident.op = sd::ops::OpRegistrator::getInstance().getOperation(slot.ident.opName);
-    if (slot.ident.op && slot.legacy.legacyOpType > 0 && slot.legacy.legacyOpNum >= 0) {
-      // Check for synonym clash: if the registered op's actual name differs from
-      // our requested name, C++ has mapped our name to a different op via DECLARE_SYN.
-      // In that case, discard the synonym match and use the legacy wrapper instead.
-      auto* registeredName = slot.ident.op->getOpName();
-      if (registeredName && slot.ident.opName != std::string(registeredName->c_str())) {
-        sd_debug("NativeDynamicShapePlan: synonym clash for '%s' -> registered as '%s', using legacy wrapper\n",
-                 slot.ident.opName.c_str(), registeredName->c_str());
-        slot.ident.op = nullptr;  // clear synonym match, will fall through to legacy
-      }
-    }
-    if (!slot.ident.op && slot.legacy.legacyOpType > 0 && slot.legacy.legacyOpNum >= 0) {
-      // Create a legacy op wrapper for ops not in the OpRegistrator
-      // (e.g., exp, log, abs, neg, sqrt, sin, cos, etc.)
+    // Resolve op. A slot the Java compiler classified as legacy (family + opNum) is the
+    // legacy op, so build its wrapper, as NativePlanCompiler does. Its name can also name a
+    // registered declarable op with a different contract: reduce_sum reduces everything for
+    // an empty runtime axes input where legacy Sum returns its input, and DECLARE_SYN(dot,
+    // matmul) shadows legacy reduce3 "dot". Only non-legacy slots resolve by name.
+    const bool legacySlot = slot.legacy.legacyOpType > 0 && slot.legacy.legacyOpNum >= 0;
+    slot.ident.op = legacySlot ? nullptr : sd::ops::OpRegistrator::getInstance().getOperation(slot.ident.opName);
+    if (legacySlot) {
       sd::ops::DeclarableOp* legacyOp = nullptr;
       switch (slot.legacy.legacyOpType) {
         case LEGACY_TRANSFORM_SAME:
           legacyOp = new sd::ops::LegacyTransformSameOp(slot.legacy.legacyOpNum);
+          break;
+        case LEGACY_TRANSFORM_ANY:
+          legacyOp = new sd::ops::LegacyTransformAnyOp(slot.legacy.legacyOpNum);
           break;
         case LEGACY_TRANSFORM_STRICT:
           legacyOp = new sd::ops::LegacyTransformStrictOp(slot.legacy.legacyOpNum);
@@ -2299,6 +2439,8 @@ NativeDynamicShapePlan* NativeDynamicShapePlan::fromSerializedPlan(
       }
       if (legacyOp) {
         plan->ownedLegacyOps_.push_back(legacyOp);
+        legacyOp->getOpDescriptor()->setHash(
+            legacyOpIdentityHash(slot.legacy.legacyOpType, slot.legacy.legacyOpNum));
         slot.ident.op = legacyOp;
         sd_debug("NativeDynamicShapePlan: created legacy op type=%d num=%d for '%s'\n",
                  slot.legacy.legacyOpType, slot.legacy.legacyOpNum, slot.ident.opName.c_str());
@@ -2343,6 +2485,9 @@ NativeDynamicShapePlan* NativeDynamicShapePlan::fromSerializedPlan(
       slot.clearOpTrait(sd::ops::OP_TRAIT_DATA_DEPENDENT);
       slot.clearOpTrait(sd::ops::OP_TRAIT_DYNAMIC_OUTPUT_SIZE);
     }
+    // The T/B arguments were read above: an argument-gated random op keeps
+    // OP_TRAIT_STATEFUL only when they draw from the context generator.
+    slot.resolveArgumentGatedRandomState();
     // Serialized flags are an optimization hint, not semantic authority. Re-derive
     // runtime-sized output behavior from the resolved descriptor so older cache
     // entries and non-Java producers cannot freeze a stale output extent.
@@ -2374,6 +2519,56 @@ NativeDynamicShapePlan* NativeDynamicShapePlan::fromSerializedPlan(
       DSP_DIAG(COMPILE,
                "ARGUMENT_SHAPED_TILE: slot %d (%s) width=1 with %d frozen iArgs — "
                "outputShapeDependsOnInputValues=false (argument-driven form)",
+               s, slot.ident.opName.c_str(), slot.args.numIArgs);
+    }
+
+    // Mirror the compiler's argument-shaped-slice resolution. slice carries
+    // OP_TRAIT_VALUE_DEPENDENT_SHAPE for its begin/size-tensor form; with one
+    // tensor input its begin/size are frozen iArgs, so the output shape is a
+    // function of the input shape and arguments only. Guarded identically:
+    // SLICE trait, one tensor input, frozen iArgs, no runtime-sized output.
+    if (slot.flags.outputShapeDependsOnInputValues &&
+        slot.hasOpTrait(sd::ops::OP_TRAIT_SLICE) &&
+        !slot.hasDynamicOutputSize() &&
+        slot.wiring.numInputs == 1 &&
+        slot.args.numIArgs > 0) {
+      slot.flags.outputShapeDependsOnInputValues = false;
+      DSP_DIAG(COMPILE,
+               "ARGUMENT_SHAPED_SLICE: slot %d (%s) width=1 with %d frozen iArgs — "
+               "outputShapeDependsOnInputValues=false (argument-driven form)",
+               s, slot.ident.opName.c_str(), slot.args.numIArgs);
+    }
+
+    // Mirror the compiler's argument-shaped-onehot resolution. onehot carries
+    // OP_TRAIT_VALUE_DEPENDENT_SHAPE because depth MAY come from a tensor at
+    // INPUT_VARIABLE(1); but depth is read from iArgs[1] instead whenever
+    // block.numI() > 1, and that form never wires a depth tensor (width==1).
+    // Guarded identically: ONEHOT trait, one tensor input, more than one
+    // frozen iArg (axis + depth).
+    if (slot.flags.outputShapeDependsOnInputValues &&
+        slot.hasOpTrait(sd::ops::OP_TRAIT_ONEHOT) &&
+        slot.wiring.numInputs == 1 &&
+        slot.args.numIArgs > 1) {
+      slot.flags.outputShapeDependsOnInputValues = false;
+      DSP_DIAG(COMPILE,
+               "ARGUMENT_SHAPED_ONEHOT: slot %d (%s) width=1 with %d frozen iArgs — "
+               "outputShapeDependsOnInputValues=false (argument-driven form)",
+               s, slot.ident.opName.c_str(), slot.args.numIArgs);
+    }
+
+    // Mirror the compiler's optional-shape-tensor resolution (resize_*): the
+    // size is EITHER the optional INPUT_VARIABLE(1) OR frozen iArgs. Width==1
+    // with iArgs is argument-shaped, so the shape-only prepass resolves it from
+    // the image shape + iArgs instead of demanding a materialized control.
+    if (slot.flags.outputShapeDependsOnInputValues &&
+        slot.hasOpTrait(sd::ops::OP_TRAIT_OPTIONAL_SHAPE_TENSOR) &&
+        !slot.hasDynamicOutputSize() &&
+        slot.wiring.numInputs == 1 &&
+        slot.args.numIArgs > 0) {
+      slot.flags.outputShapeDependsOnInputValues = false;
+      DSP_DIAG(COMPILE,
+               "ARGUMENT_SHAPED_OPTIONAL_TENSOR: slot %d (%s) width=1 with %d frozen "
+               "iArgs — outputShapeDependsOnInputValues=false (argument-driven form)",
                s, slot.ident.opName.c_str(), slot.args.numIArgs);
     }
 
@@ -2465,6 +2660,31 @@ NativeDynamicShapePlan* NativeDynamicShapePlan::fromSerializedPlan(
       DSP_DIAG(COMPILE,
                "NativeDynamicShapePlan: %d forward reference(s) in non-CF ops — "
                "execution ordering may cause NULL inputs", forwardRefCount);
+    }
+  }
+
+  // ── Seed isDynamicShape for every slot transitively downstream of a
+  // hasDynamicOutputSize() producer — mirrors NativePlanCompiler::compile()'s
+  // seeding above the per-slot loop that just closed. Wiring is fully
+  // populated for every slot by this point (validated just above via the
+  // self-ref/forward-ref checks), so the closure can run safely here. See
+  // NativePlanCompiler.cpp's matching block for the full rationale: this is
+  // the single other construction path (fromSerializedPlan) that must apply
+  // the same seed, since isDynamicShape otherwise only reaches the direct
+  // producer and whichever downstream slots the runtime drift detector
+  // happens to promote during warmup — silent for a consumer whose own shape
+  // is stable across warmup and only changes later. One-way only: this
+  // closure seeds isDynamicShape; isDynamicShape never feeds the closure.
+  {
+    const std::vector<bool> dynOutputSizeTainted =
+        dsp::computeDynamicOutputSizeTaintedSlots(plan->slots_, plan->numSlots_,
+                                                    plan->totalOutputSlots_);
+    for (int s = 0; s < plan->numSlots_; s++) {
+      if (dynOutputSizeTainted[s] && plan->slots_[s].markDynamicShape()) {
+        DSP_DIAG(SHAPE,
+                 "DYN_OUTPUT_SIZE_CLOSURE: slot %d (%s) marked isDynamicShape (static closure)",
+                 s, plan->slots_[s].ident.opName.c_str());
+      }
     }
   }
 
@@ -2839,6 +3059,12 @@ Status NativeDynamicShapePlan::execute(
            numSlots_, numExternalInputs, numExternalInputs_,
            executeCount_, planLifecycle_.isShapesFrozen() ? 1 : 0);
 
+  // Every exit (status return or exception) from the outermost execute() publishes the plan
+  // generator's stream to the framework generator and clears the binding.
+  RandomBindingScope randomBindingScope(this);
+  requireRandomBindingForExecution();
+  noteExecutionEntryRandomState(Environment::getInstance().tritonVerifyKernels());
+
   // Clear any sticky CUDA error that accumulated from a previous plan execution
   // (e.g., Triton compilation capture errors, ContextBuffers init errors, or
   // cross-plan errors from a shared thread). Without this, error 906/901 from
@@ -2912,6 +3138,13 @@ Status NativeDynamicShapePlan::execute(
                          hasDynamicSegmentBoundaries_;
   WarmupSerializationGuard warmupGuard(needsWarmupLock ? &g_warmupSerializationMtx[warmupDeviceIdx] : nullptr);
 
+#if defined(SD_CUDA) || (defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN)
+  // Writable state lives on the device that writes it: home it there before
+  // this call records input addresses, captures bake them or the freeze pins
+  // them. Steady state is a per-external device comparison (no copy, no wait).
+  homeWritableStateOnConsumerDevices(externalInputs, numExternalInputs);
+#endif
+
   // Clear dirty bitmap.
   std::fill(dirtySlotGenerations_.begin(), dirtySlotGenerations_.end(), 0);
 
@@ -2921,22 +3154,7 @@ Status NativeDynamicShapePlan::execute(
   lastExternalInputsCopy_.assign(externalInputs, externalInputs + numExternalInputs);
   lastExternalInputs_ = lastExternalInputsCopy_.data();
   lastNumExternalInputs_ = numExternalInputs;
-  // Record the ext-input buffer addresses NOW, while the Java-owned NDArrays are guaranteed
-  // live (the duration of this JNI call). The JNI address query (getLastExternalInputAddress)
-  // reads these recorded values — it must NOT dereference the stored NDArray* later, because
-  // callers pass fresh inputs each step and free the old ones (query-time deref = UAF:
-  // garbage magic number → DataBuffer integrity-check throw). Raw db pointers only — no
-  // specialBuffer() self-heal side effects at record time.
-  lastExternalInputAddrs_.resize(numExternalInputs);
-  for (int _e = 0; _e < numExternalInputs; _e++) {
-    NDArray* _a = externalInputs[_e];
-    void* _p = nullptr;
-    if (_a != nullptr && _a->dataBuffer() != nullptr) {
-      _p = _a->dataBuffer()->special();
-      if (_p == nullptr) _p = _a->dataBuffer()->primary();
-    }
-    lastExternalInputAddrs_[_e] = reinterpret_cast<long long>(_p);
-  }
+  recordLastExternalInputAddresses(externalInputs, numExternalInputs);
 
   // Capture external input ranks on first call — used by FusionPass pass 5
   // to distinguish 1D bias vectors from N-D residual operands.
@@ -3093,9 +3311,30 @@ Status NativeDynamicShapePlan::execute(
   };
 
   auto refreshProtectedWeightBuffers = [&]() {
+    // A pinned external destroyed since the last execute is a rebind even when
+    // its successor came back at the same DataBuffer*, which the pointer diff
+    // below cannot see. Drop the dead pin first: the successor then reads as
+    // added and gets pinned, and the captures and snapshot taken over the dead
+    // buffer are discarded instead of replayed.
+    int destroyed = 0;
+    const uint64_t pinDestructions =
+        g_frozenPinDestructions.load(std::memory_order_acquire);
+    if (pinDestructions != frozenPinDestructionsSeen_) {
+      std::vector<DataBuffer*> needRemoveFrozenRef;
+      destroyed = dropDestroyedFrozenPins(this, frozenProtectedRefBuffers_,
+                                          protectedWeightBuffers_, &needRemoveFrozenRef);
+      frozenPinDestructionsSeen_ = pinDestructions;
+      // Outside g_frozenPinMtx (dropDestroyedFrozenPins already released it):
+      // draining to zero here may run performRelease()+`delete this`, which
+      // must never happen while that mutex is held (see dropDestroyedFrozenPins).
+      for (auto* db : needRemoveFrozenRef) {
+        db->removeFrozenRef();  // may delete db -- never touch it again after this
+      }
+    }
+
     std::unordered_set<DataBuffer*> current = buildCurrentProtectedWeightBuffers();
 
-    bool changed = current.size() != protectedWeightBuffers_.size();
+    bool changed = destroyed > 0 || current.size() != protectedWeightBuffers_.size();
     if (!changed) {
       for (auto* db : current) {
         if (protectedWeightBuffers_.count(db) == 0) {
@@ -3108,7 +3347,7 @@ Status NativeDynamicShapePlan::execute(
     if (!changed) return;
 
     int added = 0;
-    int removed = 0;
+    int removed = destroyed;
     int changedExternalIndices = 0;
     for (auto* db : current) {
       if (protectedWeightBuffers_.count(db) == 0) added++;
@@ -3140,7 +3379,7 @@ Status NativeDynamicShapePlan::execute(
           if (it != frozenProtectedRefBuffers_.end()) {
             // Liveness-gated: a replaced external may already have been
             // destroyed by Java (weight close between replays).
-            if (untrackFrozenPin(db)) {
+            if (untrackFrozenPin(this, db)) {
               db->removeFrozenRef();
             }
             frozenProtectedRefBuffers_.erase(it);
@@ -3155,7 +3394,7 @@ Status NativeDynamicShapePlan::execute(
       for (auto* db : current) {
         if (db != nullptr && protectedWeightBuffers_.count(db) == 0) {
           db->addFrozenRef();
-          trackFrozenPin(db);
+          trackFrozenPin(this, db);
           frozenProtectedRefBuffers_.push_back(db);
         }
       }
@@ -3164,9 +3403,9 @@ Status NativeDynamicShapePlan::execute(
     protectedWeightBuffers_.swap(current);
 
     DSP_DIAG(MEMORY,
-             "PROTECTED_EXT_REFRESH: protected=%d added=%d removed=%d "
+             "PROTECTED_EXT_REFRESH: protected=%d added=%d removed=%d destroyed=%d "
              "changedExtIdx=%d establishedFrozen=%d phase=%s execCount=%d",
-             static_cast<int>(protectedWeightBuffers_.size()), added, removed,
+             static_cast<int>(protectedWeightBuffers_.size()), added, removed, destroyed,
              changedExternalIndices, establishedFrozenState ? 1 : 0,
              planLifecycle_.displayName(), executeCount_);
 
@@ -3181,7 +3420,9 @@ Status NativeDynamicShapePlan::execute(
     }
     frozenSnapshot_.clear();
     frozenConstantDetectionDone_ = false;
-    planLifecycle_.compilationDone = false;
+    planLifecycle_.invalidateCompilation(
+        "protected external buffers rebound (added=" + std::to_string(added) +
+        " removed=" + std::to_string(removed) + ")");
     // Weight DataBuffers were rebound (new executor borrowed this cached plan):
     // the next ext-input H2D prepare must cover ALL inputs — the executeCount_>0
     // fast path would otherwise skip the new weight buffers (batch-only wrong
@@ -3319,6 +3560,10 @@ Status NativeDynamicShapePlan::execute(
   };
 
   ExternalInputSpecialUseGuard externalInputUseGuard(buildExternalReadList());
+  // JNI device writes owed to the caller's ext arrays (writeDeviceBuffer*):
+  // applied now, while this call's inputs are live and after the prepare,
+  // which skipped those inputs, so the write is the device-authoritative copy.
+  applyPendingExternalDeviceWrites(externalInputs, numExternalInputs);
   // On CPU there are no CUDA streams, so cross-stream sync is trivially done.
   // Mark it here so the phase machine reaches CROSS_STREAM_DONE before we
   // advance to EXT_INPUTS_DONE.
@@ -3370,6 +3615,11 @@ Status NativeDynamicShapePlan::execute(
   auto fastPathResult = platformTryFrozenFastPath(
       externalInputs, numExternalInputs, requestedOutputs, numRequestedOutputs, stream);
   if (fastPathResult != Status::MAYBE) {
+    // A successful frozen replay owns the same post-exec KV step as the
+    // ordinary phase path; do not skip it when taking this early return.
+    if (fastPathResult == Status::OK && kvScatterConfigured_) {
+      fastPathResult = executeKvScatterPostExec(stream);
+    }
     if (fastPathResult == Status::OK && planLifecycle_.isInFrozenOrReplayState()) {
       // Keep phase accounting in sync with the normal execute() path. Without this,
       // a successful frozen fast-path return can bypass advancePlanPhase(), leaving
@@ -3477,6 +3727,7 @@ Status NativeDynamicShapePlan::execute(
       try {
         colorMap_.validate(outputSlots_, slotOwnership_, totalOutputSlots_);
       } catch (const std::exception& e) {
+        safeSetErrorContext(1, e.what());
         DSP_DIAG(MEMORY, "COLORING_EJECTED reason=RUNTIME_DRIFT: %s", e.what());
         auto& pool = DspBufferPool::forCurrentDevice();
         colorMap_.eject(outputSlots_, slotOwnership_, planOwnedArrays_, pool,
@@ -3704,6 +3955,7 @@ Status NativeDynamicShapePlan::execute(
                "AUTO_SHAPE_PREPASS: completed (complete=%d)",
                shapePrePassComplete_ ? 1 : 0);
     }
+    clearHandledShapePrePassError("AUTO_SHAPE_PREPASS");
   }
 
   // A backend may require compilation before the first value-producing
@@ -3832,6 +4084,11 @@ Status NativeDynamicShapePlan::execute(
   }
   DSP_DIAG(EXECUTE, "PHASE_DISPATCH: phase returned status=%s (%d)",
            dsp::dspStatusName(phaseStatus), static_cast<int>(phaseStatus));
+  // Scatter is part of this execution: publish a setup/status failure through
+  // the same cleanup path as a failed segment, never report a successful step.
+  if (phaseStatus == Status::OK && kvScatterConfigured_) {
+    phaseStatus = executeKvScatterPostExec(stream);
+  }
   if (phaseStatus != Status::OK) {
     recordPlanFailureIfMissing(
         phaseStatus,
@@ -3889,15 +4146,6 @@ Status NativeDynamicShapePlan::execute(
     return phaseStatus;
   }
 
-  // ── Native KV scatter post-execution ─────────────────────────────────────
-  // When the plan manages KV cache updates natively (configureKvScatter was called),
-  // run the batched scatter here — after all segment execution, before outputs are
-  // collected. This eliminates the Java-side scatterNewEntries() round-trip and
-  // makes the scatter part of the same CUDA stream as the main graph execution.
-  if (kvScatterConfigured_) {
-    executeKvScatterPostExec(stream);
-  }
-
   execCtx->tSegsDone = execCtx->now();
 
   platformPostSegmentPoolManagement(execCtx->frozen, execCtx->execCount);
@@ -3929,23 +4177,9 @@ Status NativeDynamicShapePlan::execute(
              phaseStats.graphReplaySegs, phaseStats.slotBySlotSegs);
   }
 
-  // CPU/CUDA delivery must not replace internal views: capture may already own
-  // their producer addresses. platformGetOutputForDevice0 detaches requested
-  // views into plan-owned delivery storage, leaving outputSlots_ replay-stable.
-#if defined(SD_VULKAN)
-  // Vulkan's separate delivery implementation still requires materialized slots.
-  // Preserve its existing boundary contract; it is not part of CPU/CUDA delivery.
-  std::vector<int> materializedRequestedViewSlots;
-  for (int i = 0; i < numRequestedOutputs_; i++) {
-    int slotIdx = requestedOutputSlotIndices_[i];
-    if (slotIdx >= 0 && slotIdx < totalOutputSlots_ &&
-        outputSlots_[slotIdx] != nullptr && outputSlots_[slotIdx]->isView()) {
-      materializedRequestedViewSlots.push_back(slotIdx);
-      materializeViewSlot(slotIdx, "plan-output-view-boundary");
-    }
-  }
-#endif
-
+  // Delivery must not replace internal views: capture may already own their
+  // producer addresses. platformGetOutputForDevice0 detaches requested views
+  // into plan-owned delivery storage, leaving outputSlots_ replay-stable.
   for (int i = 0; i < numRequestedOutputs_; i++) {
     int slotIdx = requestedOutputSlotIndices_[i];
     if (slotIdx < 0 || slotIdx >= totalOutputSlots_) {
@@ -4151,6 +4385,35 @@ Status NativeDynamicShapePlan::execute(
         }
       }
 
+      // A view aliases its source's storage, so a view over a dynamic slot is
+      // as mutable as that slot. When the upstream count changes, the source
+      // buffer is replaced, or on a cross-device consumer its migrated copy is
+      // (migrationBuffers_ allocates a new copy for each new length), and the
+      // view is re-minted over the new storage. Treat such views as dynamic
+      // too, so validation does not report the re-mint as ownership drift.
+      // Slots are in execution order, so one forward pass covers view chains.
+      int viewOfDynamicSlots = 0;
+      for (int s = 0; s < numSlots_; s++) {
+        const auto& slot = slots_[s];
+        if (!slot.slotPhase.isViewProducer || slot.frozenConstantSlot()) continue;
+        if (slot.wiring.numInputs < 1 || slot.wiring.inputSourceIndices == nullptr) continue;
+        const int src = slot.wiring.inputSourceIndices[0];
+        if (src < 0 || src >= totalOutputSlots_ || !dynOutputSlot[src]) continue;
+        for (int o = 0; o < slot.wiring.numOutputs; o++) {
+          const int oi = slot.wiring.outputSlotIndices[o];
+          if (oi >= 0 && oi < totalOutputSlots_ && !dynOutputSlot[oi]) {
+            dynOutputSlot[oi] = true;
+            viewOfDynamicSlots++;
+          }
+        }
+      }
+
+      if (viewOfDynamicSlots > 0) {
+        DSP_DIAG(MEMORY,
+            "LIFECYCLE: %d view output slot(s) over dynamic sources treated as dynamic",
+            viewOfDynamicSlots);
+      }
+
       // A fused elementwise chain writes only the LAST chain slot's output.
       // Earlier members keep private buffers the fused kernel never writes
       // (see fused-chain-member in slotexec), and the fused path replaces one
@@ -4220,14 +4483,8 @@ Status NativeDynamicShapePlan::execute(
             prunedFusedAliasSlots);
       }
 
-      // CPU/CUDA delivery copies are separate from outputSlots_. Keep their
-      // actual internal producer/view bindings under snapshot validation.
-#if defined(SD_VULKAN)
-      // Retain the existing exclusion only for Vulkan's slot materialization.
-      for (int slotIdx : materializedRequestedViewSlots) {
-        clearSnapshotSlot(slotIdx);
-      }
-#endif
+      // Delivery copies are separate from outputSlots_. Keep their actual
+      // internal producer/view bindings under snapshot validation.
     }
 
     DSP_DIAG(EXECUTE, "LIFECYCLE: captured buffer pointer snapshot (%d slots, %d extInputs)",
@@ -4322,7 +4579,7 @@ Status NativeDynamicShapePlan::execute(
     }
 
     replacePlanFrozenRefsForCurrentState(
-        "AUTO_SEAL", protectedWeightBuffers_, outputSlots_, totalOutputSlots_,
+        this, "AUTO_SEAL", protectedWeightBuffers_, outputSlots_, totalOutputSlots_,
         frozenProtectedRefBuffers_, frozenOutputRefBuffers_);
     execCtx->recordFlow(PlanExecutionContext::FlowEventType::AUTO_SEAL_FIRED,
                          oldExecCount, executeCount_);
@@ -4519,6 +4776,12 @@ Status NativeDynamicShapePlan::executeSteadyState(
     NDArray** requestedOutputs, int numRequestedOutputs,
     void* stream) {
 
+  // Outermost exit publishes and clears the random generator binding; the delegated
+  // execute() below nests inside this scope.
+  RandomBindingScope randomBindingScope(this);
+  requireRandomBindingForExecution();
+  noteExecutionEntryRandomState(Environment::getInstance().tritonVerifyKernels());
+
   // One-shot consolidated state for the native-decode hot path. Tagged with plan=%p
   // so it correlates with the Java-side redispatchForCurrentShapes multi-plan switch
   // (which identifies plans by handle). Without this the native decode is invisible in
@@ -4553,11 +4816,17 @@ Status NativeDynamicShapePlan::executeSteadyState(
   const bool opSanityActive =
       Environment::getInstance().dsp().diagnosticsNativeDump() &&
       DspDiagnostics::getInstance().isEnabled(DSP_DIAG_VERIFY);
+  // A pinned buffer destroyed since this plan last checked its pins voids the
+  // trust this path places in the plan: if the pin was ours, the captures
+  // replayed below read freed memory, or an unpinned successor at the same
+  // address. execute() finds out and rebinds.
+  const bool pinDestroyed =
+      g_frozenPinDestructions.load(std::memory_order_acquire) != frozenPinDestructionsSeen_;
   if (!planLifecycle_.isReplaying() || executeCount_ < 4 ||
-      backendExecutionPolicy.verifyCompiledExecution || opSanityActive) {
-    DSP_DIAG(EXECUTE, "[DSP_GATE] FALLBACK execute() — shapesFrozen=%d executeCount=%d planPhase=%s verifyCompiled=%d",
+      backendExecutionPolicy.verifyCompiledExecution || opSanityActive || pinDestroyed) {
+    DSP_DIAG(EXECUTE, "[DSP_GATE] FALLBACK execute() — shapesFrozen=%d executeCount=%d planPhase=%s verifyCompiled=%d pinDestroyed=%d",
              (int)planLifecycle_.isShapesFrozen(), (int)executeCount_, planLifecycle_.displayName(),
-             (int)backendExecutionPolicy.verifyCompiledExecution);
+             (int)backendExecutionPolicy.verifyCompiledExecution, pinDestroyed ? 1 : 0);
     return execute(externalInputs, numExternalInputs,
                    requestedOutputs, numRequestedOutputs, stream);
   }
@@ -4581,22 +4850,7 @@ Status NativeDynamicShapePlan::executeSteadyState(
   lastExternalInputsCopy_.assign(externalInputs, externalInputs + numExternalInputs);
   lastExternalInputs_ = lastExternalInputsCopy_.data();
   lastNumExternalInputs_ = numExternalInputs;
-  // Record the ext-input buffer addresses NOW, while the Java-owned NDArrays are guaranteed
-  // live (the duration of this JNI call). The JNI address query (getLastExternalInputAddress)
-  // reads these recorded values — it must NOT dereference the stored NDArray* later, because
-  // callers pass fresh inputs each step and free the old ones (query-time deref = UAF:
-  // garbage magic number → DataBuffer integrity-check throw). Raw db pointers only — no
-  // specialBuffer() self-heal side effects at record time.
-  lastExternalInputAddrs_.resize(numExternalInputs);
-  for (int _e = 0; _e < numExternalInputs; _e++) {
-    NDArray* _a = externalInputs[_e];
-    void* _p = nullptr;
-    if (_a != nullptr && _a->dataBuffer() != nullptr) {
-      _p = _a->dataBuffer()->special();
-      if (_p == nullptr) _p = _a->dataBuffer()->primary();
-    }
-    lastExternalInputAddrs_[_e] = reinterpret_cast<long long>(_p);
-  }
+  recordLastExternalInputAddresses(externalInputs, numExternalInputs);
 
   // Reuse cached PlanExecutionContext — avoid heap alloc/free per step.
   // On first call, create the context and a reusable cross-stream event.
@@ -4733,11 +4987,6 @@ Status NativeDynamicShapePlan::executeSteadyState(
                    i, slotIdx);
           return Status::BAD_OUTPUT;
         }
-#if defined(SD_VULKAN)
-        if (outputSlots_[slotIdx]->isView()) {
-          materializeViewSlot(slotIdx, "plan-output-view-boundary-steady-fallback");
-        }
-#endif
         requestedOutputs[i] = platformGetOutputForDevice0(
             outputSlots_[slotIdx], slotIdx, i);
         if (requestedOutputs[i] == nullptr) {
@@ -4774,6 +5023,9 @@ Status NativeDynamicShapePlan::executeSteadyState(
     usedFrozenFastPath = true;
   }
 
+  if (result == Status::OK && kvScatterConfigured_) {
+    result = executeKvScatterPostExec(stream);
+  }
   if (result != Status::OK) {
     recordPlanFailureIfMissing(
         result,
@@ -4798,11 +5050,6 @@ Status NativeDynamicShapePlan::executeSteadyState(
       platformSetDeterministicCublas(false);
     }
     return result;
-  }
-
-  // Native KV scatter (if configured on the plan)
-  if (kvScatterConfigured_) {
-    executeKvScatterPostExec(stream);
   }
 
   // platformTryFrozenFastPath increments executeCount_ internally when OK.
@@ -4967,7 +5214,8 @@ void NativeDynamicShapePlan::markExternalInputVariable(int extIdx) {
     }
     frozenSnapshot_.clear();
     frozenConstantDetectionDone_ = false;
-    planLifecycle_.compilationDone = false;
+    planLifecycle_.invalidateCompilation(
+        "external input " + std::to_string(extIdx) + " marked variable");
     for (auto& seg : segments_) {
       SegmentLifecycle::invalidateSegmentCaptures(this, seg, "mark_external_input_variable");
     }
@@ -4995,33 +5243,25 @@ void NativeDynamicShapePlan::markExternalInputVariable(int extIdx) {
   // Pre-allocate staging buffer for the marked input so getStagingBufferAddress()
   // returns non-zero immediately after markVariable (before the plan re-enters
   // composite replay where ensureAndSyncStagingBuffers normally allocates).
-  NDArray* lastExt = getLastExternalInput(extIdx);
-  // The record may point at an array its owner already closed (borrower switch
-  // clears these, but a same-borrower close can also stale it). Probe with the
-  // non-throwing check; with no valid last input, staging is allocated later by
-  // ensureAndSyncStagingBuffers from the current execute's array (normal path).
-  if (lastExt != nullptr && lastExt->hasValidShapeInfo() && !lastExt->isEmpty()) {
+  // Built from the execute-time record, never the borrowed NDArray*: the caller may
+  // have freed that array since the last execute (a decode session closing its
+  // position/embedding inputs, then starting the next session on the same plan).
+  // With no record, staging is allocated later by ensureAndSyncStagingBuffers from
+  // the current execute's array (normal path).
+  // A device-managed input is never staged: ensureAndSyncStagingBuffers passes its
+  // live buffer through, so a staging copy would only duplicate its storage (a whole
+  // KV cache per KV input) and report an address the graph never reads.
+  const ExternalInputRecord* record = lastExternalInputRecord(extIdx);
+  if (record != nullptr && isDeviceManagedExternalAddress(extIdx, record->residentDeviceAddress)) {
+    DSP_DIAG(EXECUTE, "markExternalInputVariable: ext[%d] is device-managed; no staging "
+             "pre-allocation (its live buffer is passed through)", extIdx);
+  } else if (record != nullptr) {
     if (placeholderStagingBuffers_ == nullptr) {
       placeholderStagingBuffers_ = new NDArray*[numExternalInputs_]();
       effectiveExternals_ = new NDArray*[numExternalInputs_]();
     }
     if (placeholderStagingBuffers_[extIdx] == nullptr) {
-      // Writable state is checked against the complete source storage contract,
-      // including singleton strides, padding and offset, on the next execution.
-      auto* storage = new DataBuffer(lastExt->dataBuffer()->getLenInBytes(),
-                                     lastExt->dataType(), nullptr, false);
-      NDArray* staging = nullptr;
-      try {
-        staging = new NDArray(storage, lastExt->ordering(), *lastExt->getShapeAsVector(),
-                              lastExt->dataType(), LaunchContext::defaultContext(),
-                              true, false, lastExt->offset());
-        staging->setShapeInfo(lastExt->shapeInfo());
-      } catch (...) {
-        if (staging != nullptr) delete staging;
-        else delete storage;
-        throw;
-      }
-      placeholderStagingBuffers_[extIdx] = staging;
+      placeholderStagingBuffers_[extIdx] = createStagingFromRecord(*record);
     }
   }
 
@@ -5491,7 +5731,7 @@ Status NativeDynamicShapePlan::phaseFreeze() {
   MmulHelper::resetCastCacheIndices();
 
   resetExecuteCount("phase_freeze");
-  planLifecycle_.compilationDone = false;
+  planLifecycle_.invalidateCompilation("shapes frozen; compilation reruns after the frozen warmup");
   // Preserve a completed shape prepass only when the selected mode contract
   // or resolved backend policy requires it across freeze/warmup. The plan does
   // not identify the backend that supplied the requirement.
@@ -5674,7 +5914,11 @@ Status NativeDynamicShapePlan::phaseWarmup(NDArray** externalInputs, int numExte
              segIdx, segment.def.startSlot, segment.def.endSlot,
              dsp::dspStatusName(status), static_cast<int>(status));
     segIdx++;
-    if (status != Status::OK) return status;
+    if (status != Status::OK) {
+      platformCleanupMigratedInputs();
+      platformRestoreSegmentDevice();
+      return status;
+    }
 
     // Increment executionCount so that executeSegmentWithGraph sees exec >= 1
     // and proceeds to graph capture instead of repeating warmup.
@@ -6069,6 +6313,7 @@ Status NativeDynamicShapePlan::phaseWarmup(NDArray** externalInputs, int numExte
                  colorMap_.estimatedBytesSaved() / (1024 * 1024));
       }
     } catch (const std::exception& e) {
+      safeSetErrorContext(1, e.what());
       DSP_DIAG(MEMORY, "phaseWarmup: buffer coloring failed: %s — ejecting", e.what());
       if (colorMap_.isApplied()) {
         auto& pool = DspBufferPool::forCurrentDevice();
@@ -6083,7 +6328,7 @@ Status NativeDynamicShapePlan::phaseWarmup(NDArray** externalInputs, int numExte
   // fully allocated them. Track exactly the refs owned by this plan so teardown
   // and rebind never guess from state that predates coloring.
   replacePlanFrozenRefsForCurrentState(
-      "phaseWarmup", protectedWeightBuffers_, outputSlots_, totalOutputSlots_,
+      this, "phaseWarmup", protectedWeightBuffers_, outputSlots_, totalOutputSlots_,
       frozenProtectedRefBuffers_, frozenOutputRefBuffers_);
 
   return Status::OK;
@@ -6099,6 +6344,17 @@ void NativeDynamicShapePlan::phaseCompile(NDArray** externalInputs, int numExter
     return;
   }
   DSP_DIAG(COMPILE, "phaseCompile: BEGIN segments=%d extInputs=%d", (int)segments_.size(), numExternalInputs);
+  // A failed compile leaves compilationDone=false. Record why, so a later dispatch
+  // that requires compilation reports this failure instead of "never run".
+  try {
+    compileAndSealSegments(externalInputs, numExternalInputs);
+  } catch (const std::exception& e) {
+    planLifecycle_.invalidateCompilation(std::string("compile phase failed: ") + e.what());
+    throw;
+  }
+}
+
+void NativeDynamicShapePlan::compileAndSealSegments(NDArray** externalInputs, int numExternalInputs) {
   platformPrecompileSegments(externalInputs, numExternalInputs);
 
   // Compilation is an atomic lifecycle transition.  A compiler-required mode
@@ -6240,7 +6496,7 @@ void NativeDynamicShapePlan::phaseCompile(NDArray** externalInputs, int numExter
     }
   }
 
-  planLifecycle_.compilationDone = true;
+  planLifecycle_.sealCompilation();
   DSP_DIAG(COMPILE, "phaseCompile: END (compilationDone=true sealed=1)");
 }
 
@@ -6266,6 +6522,7 @@ Status NativeDynamicShapePlan::precompilePlan(NDArray** externalInputs, int numE
   lastExternalInputs_ = lastExternalInputsCopy_.empty()
                             ? nullptr : lastExternalInputsCopy_.data();
   lastNumExternalInputs_ = numExternalInputs;
+  recordLastExternalInputAddresses(externalInputs, numExternalInputs);
 
   DSP_DIAG(COMPILE,
            "precompilePlan: BEGIN segments=%d extInputs=%d frozen=%d executeCount=%d sealed=%d",
@@ -6329,6 +6586,7 @@ Status NativeDynamicShapePlan::precompilePlan(NDArray** externalInputs, int numE
         return shapeStatus;
       }
     }
+    clearHandledShapePrePassError("precompilePlan");
   }
 
   if (planLifecycle_.isSlotBySlot()) {
@@ -6378,7 +6636,11 @@ Status NativeDynamicShapePlan::precompilePlan(NDArray** externalInputs, int numE
 }
 
 void NativeDynamicShapePlan::prepareFirstExecutionColoring() {
-#ifdef SD_CUDA
+  // Device backends with an ordered execution stream (a CUDA stream, or the
+  // Vulkan per-device queue whose capture barriers order earlier reads before
+  // later writes) color the first slot-by-slot pass. CPU has no execution
+  // stream, so reuseWarmup/recordWarmup would decline every slot there.
+#if defined(SD_CUDA) || defined(SD_VULKAN)
   if (executeCount_ != 0 ||
       (!planLifecycle_.isSlotBySlot() && !planLifecycle_.isShapesFrozen()) ||
       tl_graphExecutionActive || dspGetReplayActive() || hasControlFlow_ ||
@@ -6464,20 +6726,70 @@ void NativeDynamicShapePlan::prepareFirstExecutionColoring() {
   DSP_DIAG(MEMORY, "WARMUP_COLOR_WRITERS: eligible=%d preallocated=%d maxSized=%d",
            eligibleWriters, alreadyAllocated, maxSized);
   const auto eligibleBeforeAliases = std::count(eligible.begin(), eligible.end(), true);
-  // Exclude both sides of every potential alias, including views that only
-  // become zero-copy after freeze. Shape-control values also remain dedicated.
-  // Narrowing: a view-capable op's dedicated OUTPUT storage stays colorable —
-  // warmup has already taken its alias/copy branch or its frozen shape matches
-  // the warmup producer. On a frozen republish the dedicated array is abandoned
-  // (the view points at the still-protected input storage) and the later
-  // compute() refcount checks re-exclude the slot as soon as a view wrapper is
-  // actually observed. Identity and in-place-fused reuse keep the output-side
-  // exclusion because they keep publishing the source wrapper itself.
+  // Storage readers: every step that may read a slot's storage, directly or
+  // through a view, identity or in-place result that aliases it. reuseWarmup
+  // lets a writer take the storage only when all of them are its graph
+  // ancestors, so sibling readers (a norm feeding q/k/v) need no mutual order
+  // and a view's source stays colorable. Storage that escapes the plan through
+  // any alias (requested outputs, lifetimes past the last step) never does.
+  std::vector<std::vector<int>> storageReaders(totalOutputSlots_);
+  std::vector<int> aliasSource(totalOutputSlots_, -1);
+  std::vector<bool> escapes(totalOutputSlots_, false);
+  for (int step = 0; step < numSlots_; ++step) {
+    for (int i = 0; i < slots_[step].wiring.numInputs; ++i) {
+      int si = slots_[step].wiring.inputSourceIndices[i];
+      if (si >= 0 && si < totalOutputSlots_) storageReaders[si].push_back(step);
+    }
+  }
+  for (int si = 0; si < totalOutputSlots_; ++si) {
+    const int last = slotLiveness_->lastConsumerStep[si];
+    if (last >= numSlots_) escapes[si] = true;
+    else if (last >= 0) storageReaders[si].push_back(last);
+  }
+  for (int i = 0; i < numRequestedOutputs_; ++i) {
+    int si = requestedOutputSlotIndices_[i];
+    if (si >= 0 && si < totalOutputSlots_) escapes[si] = true;
+  }
+  auto sortUnique = [](std::vector<int>& steps) {
+    std::sort(steps.begin(), steps.end());
+    steps.erase(std::unique(steps.begin(), steps.end()), steps.end());
+  };
+  // Consumers follow producers in step order, so the reverse pass completes an
+  // alias's reader list before charging it to the storage it aliases.
+  for (int step = numSlots_ - 1; step >= 0; --step) {
+    const auto& slot = slots_[step];
+    if (!slot.aliasesInput() && !slot.isInPlaceFused()) continue;
+    const auto& wiring = slot.wiring;
+    for (int o = 0; o < wiring.numOutputs; ++o) {
+      const int out = wiring.outputSlotIndices[o];
+      if (out < 0 || out >= totalOutputSlots_) continue;
+      sortUnique(storageReaders[out]);
+      for (int i = 0; i < wiring.numInputs; ++i) {
+        const int src = wiring.inputSourceIndices[i];
+        if (src < 0 || src >= totalOutputSlots_ || src == out) continue;
+        storageReaders[src].insert(storageReaders[src].end(), storageReaders[out].begin(),
+                                   storageReaders[out].end());
+        if (escapes[out]) escapes[src] = true;
+      }
+      int source = -1;
+      if (slot.isInPlaceFused()) source = slot.inPlaceSourceSlot();
+      else if (slot.isIdentityOp() && wiring.numInputs == wiring.numOutputs) source = wiring.inputSourceIndices[o];
+      else if (wiring.numInputs > 0) source = wiring.inputSourceIndices[0];
+      if (source >= 0 && source < totalOutputSlots_ && source != out) aliasSource[out] = source;
+    }
+  }
+  for (auto& steps : storageReaders) sortUnique(steps);
+  // Every zero-copy view is cut from input 0; a view's later inputs are
+  // shape-control values read on the host and stay dedicated. Identity and
+  // in-place results keep publishing their source wrapper, so both sides of
+  // those aliases stay dedicated. A view's dedicated OUTPUT storage stays
+  // colorable: a frozen republish abandons it for a view of the source, whose
+  // readers were charged above.
   for (int step = 0; step < numSlots_; ++step) {
     const auto& slot = slots_[step];
-    if (!slot.aliasesInput() && !slot.isViewCapableOp() && !slot.isInPlaceFused() &&
-        !slot.hasValueDependentShape()) continue;
-    for (int i = 0; i < slot.wiring.numInputs; ++i) {
+    if (!slot.aliasesInput() && !slot.isInPlaceFused() && !slot.hasValueDependentShape()) continue;
+    const bool viewOnly = slot.isViewCapableOp() && !slot.isIdentityOp() && !slot.isInPlaceFused();
+    for (int i = viewOnly ? 1 : 0; i < slot.wiring.numInputs; ++i) {
       int si = slot.wiring.inputSourceIndices[i];
       if (si >= 0 && si < totalOutputSlots_) eligible[si] = false;
     }
@@ -6488,44 +6800,29 @@ void NativeDynamicShapePlan::prepareFirstExecutionColoring() {
       }
     }
   }
-  for (int i = 0; i < numRequestedOutputs_; ++i) {
-    int si = requestedOutputSlotIndices_[i];
-    if (si >= 0 && si < totalOutputSlots_) eligible[si] = false;
-  }
   const auto eligibleBeforeReaders = std::count(eligible.begin(), eligible.end(), true);
-  // A numerically last consumer is not necessarily ordered after sibling
-  // readers. Require all readers to lead to that final consumer in the DAG;
-  // reuseWarmup then requires the new writer to depend on the final consumer.
-  std::vector<std::vector<int>> readers(totalOutputSlots_);
-  for (int step = 0; step < numSlots_; ++step) {
-    for (int i = 0; i < slots_[step].wiring.numInputs; ++i) {
-      int si = slots_[step].wiring.inputSourceIndices[i];
-      if (si >= 0 && si < totalOutputSlots_) readers[si].push_back(step);
-    }
-  }
+  int aliasCovered = 0;
   for (int si = 0; si < totalOutputSlots_; ++si) {
     if (!eligible[si]) continue;
+    const int producer = slotLiveness_->producerStep[si];
     const int last = slotLiveness_->lastConsumerStep[si];
-    if (last < 0 || last >= numSlots_ || readers[si].empty()) {
-      DSP_DIAG(MEMORY, "WARMUP_COLOR_READER_REJECT: slot=%d last=%d readers=%zu",
-               si, last, readers[si].size());
+    const auto& readers = storageReaders[si];
+    if (escapes[si] || producer < 0 || producer >= numSlots_ || last < 0 || last >= numSlots_ ||
+        readers.empty()) {
+      DSP_DIAG(MEMORY, "WARMUP_COLOR_READER_REJECT: slot=%d producer=%d last=%d readers=%zu escapes=%d",
+               si, producer, last, readers.size(), escapes[si] ? 1 : 0);
       eligible[si] = false; continue;
     }
-    const int producer = slotLiveness_->producerStep[si];
-    for (int reader : readers[si]) {
+    for (int reader : readers) {
       if (slots_[reader].targetDeviceId != slots_[producer].targetDeviceId) { eligible[si] = false; break; }
     }
-    if (!eligible[si] || (readers[si].size() == 1 && readers[si][0] == last)) continue;
-    const auto orderedBeforeLast = warmupAncestors(last);
-    for (int reader : readers[si]) {
-      if (reader != last && !orderedBeforeLast[reader]) { eligible[si] = false; break; }
-    }
+    if (eligible[si] && readers.back() > last) ++aliasCovered;
   }
-  DSP_DIAG(MEMORY, "WARMUP_COLOR_ELIGIBILITY: slots=%d beforeAliases=%lld beforeReaders=%lld final=%lld",
-           totalOutputSlots_, static_cast<long long>(eligibleBeforeAliases),
+  DSP_DIAG(MEMORY, "WARMUP_COLOR_ELIGIBILITY: slots=%d beforeAliases=%lld beforeReaders=%lld final=%lld "
+           "aliasCovered=%d", totalOutputSlots_, static_cast<long long>(eligibleBeforeAliases),
            static_cast<long long>(eligibleBeforeReaders),
-           static_cast<long long>(std::count(eligible.begin(), eligible.end(), true)));
-  colorMap_.beginWarmup(*slotLiveness_, eligible);
+           static_cast<long long>(std::count(eligible.begin(), eligible.end(), true)), aliasCovered);
+  colorMap_.beginWarmup(*slotLiveness_, eligible, std::move(storageReaders), std::move(aliasSource));
 #endif
 }
 
@@ -6872,9 +7169,10 @@ Status NativeDynamicShapePlan::phaseShapeInferenceOnly(
       auto* shapeToCache = const_cast<LongType*>(rawShape);
       // The trait, not an op-name list, defines which primary output aliases
       // storage and therefore requires ARRAY_IS_VIEW in the cached shape.
+      // Every other output owns its buffer and must not inherit an input view's strides.
       auto cached = i == 0 && slot.isViewCapableOp()
                         ? shapeHelper.bufferForShapeInfoWithView(shapeToCache)->primary()
-                        : shapeHelper.createFromExisting(shapeToCache);
+                        : sd::ops::ownedOutputShapeInfo(shapeToCache);
       siOutputShapes[i] = cached;
       slot.shapeCache.cachedOutputShapes[i] = cached;
     }
@@ -6915,8 +7213,23 @@ Status NativeDynamicShapePlan::phaseShapeInferenceOnly(
         const bool aliasHasPayload =
             aliasBuffer != nullptr &&
             (aliasBuffer->primary() != nullptr || aliasBuffer->special() != nullptr);
-        if (stableOwnedSource && compatible &&
-            (!metadataOnlyOutputs || aliasHasPayload)) {
+        // Device-memory backends admit a non-empty slot array only with its
+        // device payload (writeOutputSlot rejects a null special buffer), and
+        // their reusable-slot validators replace a metadata-only wrapper rather
+        // than materialize it in place. There the alias is published by the
+        // first functional execution ("in-place-fused") and confirmed at freeze
+        // ("freeze-in-place-alias"), both before pointer identities freeze.
+        const bool awaitingDevicePayload =
+            compatible && sd::graph::dspHasDeviceMemory() &&
+            aliasBuffer != nullptr && aliasBuffer->special() == nullptr &&
+            !alias->isEmpty();
+        // Alias identity is a shape/ownership contract, not a payload property.
+        // On host-memory backends the source's valid metadata-only DataBuffer
+        // is materialized in place by its producer. Publish the shared wrapper
+        // before any backend freezes the plan; deferring this until execution
+        // replaces a frozen pointer.
+        if (stableOwnedSource && compatible && !awaitingDevicePayload &&
+            aliasBuffer != nullptr && aliasBuffer->isValid()) {
           writeOutputSlot(slotIdx, alias, "shape-prepass-in-place-alias");
           DSP_DIAG(SHAPE,
                    "SHAPE_PRE_PASS_IN_PLACE_ALIAS: slot %d (%s) outSlotIdx=%d "
@@ -6926,19 +7239,16 @@ Status NativeDynamicShapePlan::phaseShapeInferenceOnly(
           continue;
         }
 
-        // Automatic CUDA preparation intentionally carries no payload for large
-        // tensors. Preserve the in-place contract, but defer publishing the alias
-        // until functional execution has materialized the source buffer.
-        if (metadataOnlyOutputs && stableOwnedSource && compatible &&
-            !aliasHasPayload) {
+        if (stableOwnedSource && awaitingDevicePayload && aliasBuffer->isValid()) {
           DSP_DIAG(SHAPE,
-                   "SHAPE_PRE_PASS_IN_PLACE_DEFERRED: slot %d (%s) "
-                   "sourceSlotIdx=%d metadata-only source",
-                   stepIdx, slot.ident.opName.c_str(), sourceSlotIdx);
+                   "SHAPE_PRE_PASS_IN_PLACE_DEFERRED: slot %d (%s) outSlotIdx=%d "
+                   "sourceSlotIdx=%d device payload pending",
+                   stepIdx, slot.ident.opName.c_str(), slotIdx, sourceSlotIdx);
         } else {
           // In-place execution is an optimization, but stable ownership is a
-          // correctness requirement. Keep the ordinary independently-owned output
-          // when the source is borrowed/view-producing, missing, or incompatible.
+          // correctness requirement. Keep the ordinary independently-owned
+          // output when the source is borrowed/view-producing, missing, or
+          // incompatible.
           slot.disableInPlaceFusion();
           DSP_DIAG(FUSION,
                    "SHAPE_PRE_PASS_IN_PLACE_DISABLED: slot %d (%s) sourceSlotIdx=%d "
@@ -7051,6 +7361,49 @@ Status NativeDynamicShapePlan::phaseShapeInferenceOnly(
                ShapeUtils::shapeAsString(outArr).c_str());
     }
 
+    // ── Fused-chain tail aliasing ────────────────────────────────────────
+    // A fused elementwise chain's real kernel writes only the LAST chain
+    // slot's output (see the "canonical tail output slot" comment near
+    // fusedChainAliasOutputSlot in phaseFreeze); every other member,
+    // including the head processed above, keeps whatever private buffer it
+    // had before fusion and is never written again. The loop at the top of
+    // this function skips every pure tail ("isFusedChainTail &&
+    // !isFusedChainHead") so it is never visited here, which left its own
+    // outputSlots_ entry permanently null for backends (Vulkan) that depend
+    // on this shape-only prepass instead of a real slot-by-slot warmup to
+    // populate every live slot — any consumer wired to the tail's own slot
+    // index (e.g. a view op reading the chain's activation output) then saw
+    // a null input and failed with "all wired inputs are null"
+    // (status 50) even though the chain head completed its own shape
+    // inference above with no error. Elementwise fusion requires every
+    // member to share the chain's shape/dtype, so the head's own newly
+    // published output array/placeholder (outputSlots_[slotIdx0] above) is
+    // exactly what the tail's slot must also publish. Alias it directly
+    // instead of re-running shape inference for the tail op.
+    if (slot.fusedChain.isFusedChainHead && slot.fusedChain.fusedChainLength > 1 &&
+        slot.wiring.numOutputs > 0) {
+      const int headOutputSlotIdx = slot.wiring.outputSlotIndices[0];
+      const int lastChainIdx = slot.fusedChain.fusedChainLength - 1;
+      const int lastSlotIdx = slot.fusedChain.fusedChainSlots[lastChainIdx];
+      if (headOutputSlotIdx >= 0 && headOutputSlotIdx < totalOutputSlots_ &&
+          lastSlotIdx >= 0 && lastSlotIdx < numSlots_ && lastSlotIdx != stepIdx) {
+        const NativeSlot& tailSlot = slots_[lastSlotIdx];
+        if (tailSlot.wiring.numOutputs > 0) {
+          const int tailOutputSlotIdx = tailSlot.wiring.outputSlotIndices[0];
+          if (tailOutputSlotIdx >= 0 && tailOutputSlotIdx < totalOutputSlots_ &&
+              tailOutputSlotIdx != headOutputSlotIdx &&
+              outputSlots_[headOutputSlotIdx] != nullptr) {
+            outputSlots_[tailOutputSlotIdx] = outputSlots_[headOutputSlotIdx];
+            DSP_DIAG(SHAPE,
+                     "SHAPE_PRE_PASS_FUSED_TAIL_ALIAS: head slot %d (%s) "
+                     "outSlotIdx=%d -> tail slot %d outSlotIdx=%d",
+                     stepIdx, slot.ident.opName.c_str(), headOutputSlotIdx,
+                     lastSlotIdx, tailOutputSlotIdx);
+          }
+        }
+      }
+    }
+
     // Materialize only a closed, bounded shape-control subgraph. This is not a
     // numeric model warmup: every output must be a tiny integral tensor, the op
     // must be deterministic and fully writing, and every value-bearing internal
@@ -7097,12 +7450,106 @@ Status NativeDynamicShapePlan::phaseShapeInferenceOnly(
       }
       ctx.setShapeFunctionOverride(true);
 
+      // The outputs were allocated on the slot's device above. Their kernels and
+      // host read must run there too: on another device the op migrates them, and
+      // functional execution then stages copies around the misplaced originals.
+      GraphSegment materializeSegment;
+      materializeSegment.def.startSlot = stepIdx;
+      materializeSegment.def.endSlot = stepIdx;
+      if (!platformBindSegmentDevice(materializeSegment))
+        THROW_EXCEPTION("shape prepass cannot bind control materialization device");
+      struct RestoreMaterializeScope {
+        NativeDynamicShapePlan* plan;
+        ~RestoreMaterializeScope() { plan->platformRestoreSegmentDevice(); }
+      } restoreMaterializeScope{this};
+
+      // Inputs on another device are staged exactly as functional execution stages
+      // a segment's inputs: without peer access a kernel here cannot read them (CUDA
+      // error 700), and access-time migration never moves a constant buffer.
+      // Shape-only producers read metadata only, so they stage nothing. Without an
+      // execution stream (a direct precompile outside execution) the staged copies
+      // cannot be ordered and restored, so inputs are read in place as before.
+      const bool hasExecutionStream = dspGetExecutionStream() != nullptr;
+      const bool stageInputs = !metadataOnlyProducer && hasExecutionStream;
+      if (!metadataOnlyProducer && !hasExecutionStream) {
+        DSP_DIAG(SHAPE,
+                 "SHAPE_CONTROL_MATERIALIZE_UNSTAGED: slot=%d op=%s has no execution "
+                 "stream; inputs are read on their current devices",
+                 stepIdx, slot.ident.opName.c_str());
+      }
       Status materializeStatus = Status::KERNEL_FAILURE;
+      const char* materializeStep = "input staging";
       try {
-        materializeStatus = platformExecuteSlot(slot, ctx);
+        materializeStatus = stageInputs
+            ? platformMigrateSegmentInputs(materializeSegment, externalInputs, numExternalInputs)
+            : Status::OK;
+        if (materializeStatus != Status::OK) {
+          const char* stagingError =
+              LaunchContext::defaultContext()->errorReference()->errorMessage();
+          incompleteReasons[stepIdx] =
+              std::string("bounded control input staging failed: ") +
+              (stagingError != nullptr ? stagingError : "");
+        } else {
+          // Staging republishes each moved input in the output-slot or external table.
+          for (int i = 0; stageInputs && i < slot.wiring.numInputs; i++) {
+            NDArray* staged = dsp::resolveInputSourceArray(
+                slot.wiring.inputSourceIndices[i], outputSlots_, totalOutputSlots_,
+                externalInputs, numExternalInputs);
+            if (staged != nullptr) ctx.setInputArray(i, staged);
+          }
+          materializeStep = "materialization";
+          materializeStatus = platformExecuteSlot(slot, ctx);
+          if (materializeStatus != Status::OK) {
+            // platformExecuteSlot (e.g. Vulkan's eager-execution admission/
+            // binding rejection) publishes its detailed cause to the bound
+            // device's error reference rather than returning it directly.
+            // Capture it here instead of falling through to the generic
+            // "materialization failed with <status>" below, which otherwise
+            // discards the real reject reason.
+            const char* materializeError =
+                LaunchContext::defaultContext()->errorReference()->errorMessage();
+            if (materializeError != nullptr && materializeError[0] != '\0') {
+              incompleteReasons[stepIdx] =
+                  std::string("bounded control materialization failed: ") +
+                  materializeError;
+            }
+          }
+        }
       } catch (const std::exception& e) {
+        safeSetErrorContext(1, e.what());
+        materializeStatus = Status::KERNEL_FAILURE;
         incompleteReasons[stepIdx] =
-            "bounded control materialization threw: " + std::string(e.what());
+            std::string("bounded control ") + materializeStep + " threw: " + e.what();
+      }
+
+      if (materializeStatus == Status::OK) {
+        // The producer ran on the plan's non-blocking execution stream, or on the
+        // segment stream bound above. syncToHost copies on the legacy stream, which
+        // does not order either, and DSP records no per-buffer write events. Complete
+        // the producer before the host read, as functional execution does for
+        // value-dependent shape producers (VALUE_SHAPE_PRODUCER_SYNC).
+        void* materializeStream = dspGetExecutionStream();
+        if (materializeStream != nullptr) noteHostWait();
+        if (materializeStream != nullptr && !dspSynchronizeStream(materializeStream)) {
+          materializeStatus = Status::KERNEL_FAILURE;
+          incompleteReasons[stepIdx] =
+              std::string("bounded control producer stream synchronization failed: ") +
+              dspCudaErrorString(dspPeekLastCudaError());
+        }
+      }
+      // Every staging is paired with a cleanup, as in functional execution, while
+      // this slot's device is still bound: it restores the original publications.
+      if (stageInputs) {
+        try {
+          platformCleanupMigratedInputs();
+        } catch (const std::exception& e) {
+          if (materializeStatus == Status::OK) {
+            safeSetErrorContext(1, e.what());
+            incompleteReasons[stepIdx] =
+                "bounded control input staging cleanup threw: " + std::string(e.what());
+          }
+          materializeStatus = Status::KERNEL_FAILURE;
+        }
       }
       if (materializeStatus != Status::OK) {
         if (incompleteReasons[stepIdx].empty()) {
@@ -7117,6 +7564,9 @@ Status NativeDynamicShapePlan::phaseShapeInferenceOnly(
                  dsp::dspStatusName(materializeStatus),
                  static_cast<int>(materializeStatus),
                  incompleteReasons[stepIdx].c_str());
+        // The failure is handled: execution resolves this control. ErrorReference is
+        // per device, so clear the bound device's before the scope restores the primary.
+        clearHandledShapePrePassError("phaseShapeInferenceOnly: bounded control materialization");
         continue;
       }
 
@@ -7137,6 +7587,7 @@ Status NativeDynamicShapePlan::phaseShapeInferenceOnly(
         try {
           materialized->syncToHost();
         } catch (const std::exception& e) {
+          safeSetErrorContext(1, e.what());
           stableOutputs = false;
           incompleteReasons[stepIdx] =
               "bounded control output host sync threw: " + std::string(e.what());
@@ -7333,10 +7784,15 @@ Status NativeDynamicShapePlan::dispatchSegment(
     bool dispatchedAsSlotBySlot = execCtx && (execCtx->forcedSlotBySlot || !execCtx->isReplay);
     if (!planLifecycle_.compilationDone && !modeContract.isSlotBySlot &&
         !dispatchedAsSlotBySlot && modeContract.requiresCompilation) {
+      const std::string& dropped = planLifecycle_.compilationInvalidReason;
+      const std::string cause = dropped.empty()
+          ? std::string("The compile phase was never run.")
+          : "Compilation was dropped or failed during this plan's lifetime: " + dropped;
       REQUIRE_TRUE(false, 0,
-                   "DSP MODE VIOLATION: dispatchSegment entered with compilationDone=false "
-                   "and mode=%d which requires compilation. The compile phase was never run.",
-                   static_cast<int>(graphExecutionMode_));
+                   "DSP MODE VIOLATION: seg[%d-%d] dispatchSegment entered with compilationDone=false "
+                   "and mode=%d which requires compilation. %s",
+                   seg.def.startSlot, seg.def.endSlot,
+                   static_cast<int>(graphExecutionMode_), cause.c_str());
     }
   }
 
@@ -7394,7 +7850,9 @@ Status NativeDynamicShapePlan::dispatchSegment(
     }
     DspStagingSyncResult syncResult =
         performPreReplaySync(externalArrays, numExt, stream, "terminal_sbs");
-    if (!syncResult.ok() || syncResult.effectiveExternals == nullptr) {
+    // Zero external inputs: NOT_REQUIRED hands back the caller's null array.
+    if (!syncResult.ok() ||
+        (numExt > 0 && syncResult.effectiveExternals == nullptr)) {
       DSP_DIAG(EXECUTE,
                "dispatchSegment: terminal SBS input preparation failed status=%d cudaError=%d",
                static_cast<int>(syncResult.status), syncResult.cudaError);
@@ -7436,7 +7894,10 @@ Status NativeDynamicShapePlan::dispatchSegment(
 
   DspStagingSyncResult syncResult =
       performPreReplaySync(externalArrays, numExt, stream, "dispatchSegment");
-  if (!syncResult.ok() || syncResult.effectiveExternals == nullptr) {
+  // A segment fed only by constants or in-plan producers (eye, zeros, ...) has
+  // no external inputs; NOT_REQUIRED then hands back the caller's null array.
+  if (!syncResult.ok() ||
+      (numExt > 0 && syncResult.effectiveExternals == nullptr)) {
     DSP_DIAG(EXECUTE,
              "dispatchSegment: input staging failed status=%d cudaError=%d — aborting",
              static_cast<int>(syncResult.status), syncResult.cudaError);
@@ -7646,10 +8107,12 @@ Status NativeDynamicShapePlan::phaseReplay(NDArray** externalInputs, int numExte
           if (segment.exec.replayHandle != nullptr)
             platformCleanupSegmentForRebuild(segment);
         } catch (const std::exception& error) {
+          safeSetErrorContext(1, error.what());
           DSP_DIAG(MEMORY,
                    "CAPTURE_DEVICE_REHOME_ROLLBACK: cleanup failed for seg[%d-%d]: %s",
                    segment.def.startSlot, segment.def.endSlot, error.what());
         } catch (...) {
+          safeSetErrorContext(1, "DSP capture device rehome: rollback cleanup failed");
           DSP_DIAG(MEMORY,
                    "CAPTURE_DEVICE_REHOME_ROLLBACK: cleanup failed for seg[%d-%d]",
                    segment.def.startSlot, segment.def.endSlot);
@@ -7764,7 +8227,7 @@ Status NativeDynamicShapePlan::phaseReplay(NDArray** externalInputs, int numExte
       if (planLifecycle_.isInFrozenOrReplayState() ||
           hasTrackedPlanFrozenRefs(frozenProtectedRefBuffers_, frozenOutputRefBuffers_)) {
         replacePlanFrozenRefsForCurrentState(
-            "phaseReplayCaptureRehome", protectedWeightBuffers_, outputSlots_,
+            this, "phaseReplayCaptureRehome", protectedWeightBuffers_, outputSlots_,
             totalOutputSlots_, frozenProtectedRefBuffers_, frozenOutputRefBuffers_);
       }
       if (frozenSnapshot_.valid) frozenSnapshot_.clear();
@@ -8003,10 +8466,10 @@ void NativeDynamicShapePlan::invalidateExternalViewSlotsOnReacquire() {
   externalViewReacquirePending_ = true;
   // NOTE: the retained lastExternalInputs_ records are intentionally KEPT across
   // borrower switches — live records feed staging pre-allocation for legitimate
-  // reacquires (wholesale clearing here regressed mixed-gaps capture). Consumers
-  // that dereference the records (markExternalInputVariable pre-alloc, JNI
-  // staging writes) validate with hasValidShapeInfo() before any member call,
-  // which is what actually protects against a previous borrower's dead arrays.
+  // reacquires (wholesale clearing here regressed mixed-gaps capture). Staging
+  // pre-allocation after execute() (markExternalInputVariable, JNI device writes)
+  // reads lastExternalInputRecords_, copied while the arrays were live; probing a
+  // dead NDArray, hasValidShapeInfo() included, is itself a use-after-free.
   DSP_DIAG(EXECUTE,
            "NEW_BORROWER: queued external-fed view validation plan=%p phase=%s execCount=%d",
            (void*)this, planLifecycle_.displayName(), executeCount_);
@@ -8289,11 +8752,12 @@ int NativeDynamicShapePlan::releaseGpuIntermediates() {
   // (classified as VIEW_OF_WEIGHT from capture), leaking ~1.7 GB per page cycle.
   int freedCount = 0;
   std::unordered_set<NDArray*> deleted;
+  ProtectedBufferLifetime weightLifetimes(this, frozenProtectedRefBuffers_, protectedWeightBuffers_);
   bool frozenRefsReleasedForTeardown = false;
   auto releaseFrozenRefsForTeardown = [&]() {
     if (frozenRefsReleasedForTeardown) return;
     frozenRefsReleasedForTeardown = true;
-    releasePlanFrozenRefsForTeardown("releaseGpuIntermediates", hadFrozenRefsOnEntry,
+    releasePlanFrozenRefsForTeardown(this, "releaseGpuIntermediates", hadFrozenRefsOnEntry,
                                      frozenProtectedRefBuffers_, frozenOutputRefBuffers_,
                                      &protectedWeightBuffers_);
   };
@@ -8333,10 +8797,11 @@ int NativeDynamicShapePlan::releaseGpuIntermediates() {
     }
 
     // Re-classify ownership for ALL slots based on the CURRENT outputSlots_[] arrays.
-    // protectedWeightBuffers_ contains DataBuffers from ALL external inputs (built
-    // during execute()). Any slot whose DataBuffer matches an external input is
-    // BORROWED (model-owned, never freed by the plan). Everything else is an
-    // intermediate (plan-owned, freed here).
+    // protectedWeightBuffers_ contains DataBuffers from the NON-placeholder external
+    // inputs (built during execute()). Any slot whose DataBuffer matches one is
+    // BORROWED (model-owned, never freed by the plan). Everything else is classified
+    // an intermediate, including a minted view of a placeholder; the free passes
+    // below release only storage the plan allocated (planAllocatedBuffers).
     if (slotOwnership_) {
       for (int i = 0; i < totalOutputSlots_; i++) {
         slotOwnership_[i].reset();
@@ -8442,6 +8907,39 @@ int NativeDynamicShapePlan::releaseGpuIntermediates() {
     DSP_DIAG(MEMORY, "WARMUP_RETIRE: DEL-OWNERS DONE");
     colorMap_.clearWarmupTracking();
 
+    // Storage the plan allocated: DataBuffers owned by plan-created wrappers,
+    // including owners no longer published in outputSlots_ and owners still
+    // queued for deferred deletion. A retiring wrapper frees only this storage.
+    // A minted view (reshape of a placeholder) borrows the caller's DataBuffer:
+    // the caller may still use it, or may already have closed it, in which case
+    // the same address can hold the NEXT call's live input. Freeing it there
+    // closes that input (executePlanContext status 5, "stale buffer").
+    // Staging and untracked outputs are freed by their own owners below.
+    // Reads wrapper fields only; a borrowed DataBuffer may already be destroyed.
+    std::unordered_set<DataBuffer*> planAllocatedBuffers;
+    auto notePlanAllocated = [&](NDArray* arr) {
+      if (arr != nullptr && arr->ownsDataBuffer() && arr->dataBuffer() != nullptr)
+        planAllocatedBuffers.insert(arr->dataBuffer());
+    };
+    for (auto* arr : planOwnedArrays_) notePlanAllocated(arr);
+    for (auto* arr : deferredSlotDeletes_) notePlanAllocated(arr);
+    // Pre-clean (mirror the destructor guard at ~1226-1233) so a GC-freed buffer
+    // (MAGIC_DESTROYED) doesn't reach deleteBuffers() → Workspace::allocateBytes
+    // SIGSEGV (this=0xDEADBEEFCAFEBABE). The caller deletes the wrapper next; an
+    // owner's DataBuffer goes with it, so later borrowers must not touch it.
+    auto freePlanAllocatedStorage = [&](int slot, NDArray* arr) {
+      auto* db = arr->dataBuffer();
+      if (db == nullptr) return;
+      if (planAllocatedBuffers.count(db) == 0) {
+        DSP_DIAG(MEMORY, "releaseGpuIntermediates: slot %d borrows storage the plan did not "
+                 "allocate (db=%p ownsBuffer=%d) — retiring the wrapper only",
+                 slot, (void*)db, arr->ownsDataBuffer() ? 1 : 0);
+        return;
+      }
+      if (db->isValid() && !db->isClosed()) db->deleteBuffers();
+      if (arr->ownsDataBuffer()) planAllocatedBuffers.erase(db);
+    };
+
     if (slotOwnership_) {
       // First pass: null out all VIEW_OF_SLOT entries (they'll be invalidated
       // when their parent SLOT_OWNED buffer is freed).
@@ -8489,13 +8987,7 @@ int NativeDynamicShapePlan::releaseGpuIntermediates() {
           if (planOwnedArrays_.count(outputSlots_[i]) > 0 &&
               deleted.insert(outputSlots_[i]).second) {
             planOwnedArrays_.erase(outputSlots_[i]);
-            // Pre-clean the DataBuffer (mirror the destructor guard at ~1226-1233)
-            // so a GC-freed buffer (MAGIC_DESTROYED) doesn't reach deleteBuffers()
-            // → Workspace::allocateBytes SIGSEGV (this=0xDEADBEEFCAFEBABE).
-            auto* db = outputSlots_[i]->dataBuffer();
-            if (db != nullptr && db->isValid() && !db->isClosed()) {
-              db->deleteBuffers();
-            }
+            freePlanAllocatedStorage(i, outputSlots_[i]);
             outputSlots_[i]->setShapeInfo((sd::LongType*)nullptr);
             delete outputSlots_[i];
             freedCount++;
@@ -8521,13 +9013,7 @@ int NativeDynamicShapePlan::releaseGpuIntermediates() {
           }
           if (deleted.insert(outputSlots_[i]).second) {
             planOwnedArrays_.erase(outputSlots_[i]);
-            // Pre-clean the DataBuffer (mirror the destructor guard at ~1226-1233)
-            // so a GC-freed buffer (MAGIC_DESTROYED) doesn't reach deleteBuffers()
-            // → Workspace::allocateBytes SIGSEGV (this=0xDEADBEEFCAFEBABE).
-            auto* db = outputSlots_[i]->dataBuffer();
-            if (db != nullptr && db->isValid() && !db->isClosed()) {
-              db->deleteBuffers();
-            }
+            freePlanAllocatedStorage(i, outputSlots_[i]);
             outputSlots_[i]->setShapeInfo((sd::LongType*)nullptr);
             delete outputSlots_[i];
             freedCount++;
@@ -8625,13 +9111,32 @@ int NativeDynamicShapePlan::releaseGpuIntermediates() {
 
   // Graphs and pooled context references are gone. Retire each retained
   // migration wrapper once; ordinary NDArray deletion preserves live aliases.
+  // An identity on the target device publishes the migration copy itself
+  // (writeOutputSlot "identity-alias" makes it plan-owned), so a requested
+  // output can BE this wrapper (already queued by the adoption above) or borrow
+  // its storage. Transfer such owners to the requested-output retirement queue,
+  // as Step 4d does for staging: deleting one here leaves the queue (drain or
+  // destructor) to delete the same wrapper again.
+  int transferredMigration = 0;
   for (const auto& entry : migrationBuffers_) {
+    NDArray* copy = entry.second;
     deferredSlotDeletes_.erase(std::remove(deferredSlotDeletes_.begin(), deferredSlotDeletes_.end(),
-                                          entry.second), deferredSlotDeletes_.end());
-    if (entry.second != nullptr && deleted.insert(entry.second).second) {
-      delete entry.second;
-      freedCount++;
+                                          copy), deferredSlotDeletes_.end());
+    if (copy == nullptr || deleted.count(copy) != 0) continue;
+    if (retiredRequestedOutputOwnersSet_.count(copy) != 0 ||
+        (copy->dataBuffer() != nullptr &&
+         requestedOutputDataBuffers.count(copy->dataBuffer()) != 0)) {
+      retireRequestedOutput(copy);
+      transferredMigration++;
+      continue;
     }
+    deleted.insert(copy);
+    delete copy;
+    freedCount++;
+  }
+  if (transferredMigration > 0) {
+    DSP_DIAG(MEMORY, "releaseGpuIntermediates: transferred %d migration wrapper(s) backing "
+             "requested outputs to the retirement queue", transferredMigration);
   }
   migrationBuffers_.clear();
   frozenMigrationSources_.clear();
@@ -8643,6 +9148,8 @@ int NativeDynamicShapePlan::releaseGpuIntermediates() {
   lastExternalInputs_ = nullptr;
   lastNumExternalInputs_ = 0;
   lastExternalInputAddrs_.clear();
+  lastExternalInputDeviceAddrs_.clear();
+  lastExternalInputRecords_.clear();
   externalInputRanks_.clear();
 
   // ── Step 4d: Free placeholder staging buffers ──────────────────────────
@@ -8773,7 +9280,7 @@ int NativeDynamicShapePlan::releaseGpuIntermediates() {
   viewProducerDetectionDone_ = false;
   frozenConstantDetectionDone_ = false;
   resetExecuteCount("release_gpu_intermediates");
-  planLifecycle_.compilationDone = false;
+  planLifecycle_.invalidateCompilation("GPU intermediates released");
   shapePrePassDone_ = false;
   shapePrePassComplete_ = false;
   // Frozen refs were released before identity-mutating teardown. Keep this call
@@ -8949,6 +9456,62 @@ void* NativeDynamicShapePlan::residentDeviceAddress(NDArray* array) {
       : nullptr;
 }
 
+// Records the ext-input addresses while the caller's arrays are guaranteed live (the
+// duration of the JNI call). Address queries read these records later and must NOT
+// dereference the stored NDArray*: callers pass fresh inputs each step and free the old
+// ones (query-time deref = UAF: garbage magic number → DataBuffer integrity-check throw).
+// Raw db pointers only — no specialBuffer() self-heal side effects at record time.
+void NativeDynamicShapePlan::recordLastExternalInputAddresses(NDArray** externalInputs,
+                                                              int numExternalInputs) {
+  const int count = externalInputs != nullptr && numExternalInputs > 0 ? numExternalInputs : 0;
+  lastExternalInputAddrs_.resize(count);
+  lastExternalInputDeviceAddrs_.resize(count);
+  lastExternalInputRecords_.assign(count, ExternalInputRecord{});
+  for (int e = 0; e < count; e++) {
+    NDArray* array = externalInputs[e];
+    void* address = nullptr;
+    if (array != nullptr && array->dataBuffer() != nullptr) {
+      address = array->dataBuffer()->special();
+      if (address == nullptr) address = array->dataBuffer()->primary();
+    }
+    lastExternalInputAddrs_[e] = reinterpret_cast<long long>(address);
+    lastExternalInputDeviceAddrs_[e] = deviceAddressWithoutMigration(array);
+
+    if (array == nullptr || array->dataBuffer() == nullptr || !array->hasValidShapeInfo() ||
+        array->isEmpty()) {
+      continue;
+    }
+    auto& record = lastExternalInputRecords_[e];
+    const sd::LongType* shapeInfo = array->shapeInfo();
+    const int rank = shape::rank(shapeInfo);
+    record.lengthInBytes = array->dataBuffer()->getLenInBytes();
+    record.dataType = array->dataType();
+    record.order = array->ordering();
+    record.offset = array->offset();
+    record.shape.assign(shape::shapeOf(shapeInfo), shape::shapeOf(shapeInfo) + rank);
+    record.shapeInfo.assign(shapeInfo, shapeInfo + shape::shapeInfoLength(shapeInfo));
+    record.residentDeviceAddress = residentDeviceAddress(array);
+    record.valid = true;
+  }
+}
+
+NDArray* NativeDynamicShapePlan::createStagingFromRecord(const ExternalInputRecord& record) const {
+  // Writable state is checked against the complete source storage contract,
+  // including singleton strides, padding and offset, on the next execution.
+  auto* storage = new DataBuffer(record.lengthInBytes, record.dataType, nullptr, false);
+  NDArray* staging = nullptr;
+  try {
+    staging = new NDArray(storage, record.order, record.shape, record.dataType,
+                          LaunchContext::defaultContext(), true, false, record.offset);
+    staging->setShapeInfo(const_cast<sd::LongType*>(record.shapeInfo.data()));
+  } catch (...) {
+    if (staging != nullptr) delete staging;
+    else delete storage;
+    throw;
+  }
+  return staging;
+}
+
 bool NativeDynamicShapePlan::isDeviceManagedExternalInput(int extIdx, NDArray* input) const {
   if (extIdx >= 0 && extIdx < static_cast<int>(externalInputIsVariable_.size()) &&
       extIdx < static_cast<int>(externalInputIsPlaceholder_.size()) &&
@@ -8958,7 +9521,15 @@ bool NativeDynamicShapePlan::isDeviceManagedExternalInput(int extIdx, NDArray* i
   if (input == nullptr || input->isEmpty() || input->dataBuffer() == nullptr) return false;
   // Classification must inspect resident addresses without synchronizing or
   // migrating inputs belonging to another segment's device.
-  void* devAddr = residentDeviceAddress(input);
+  return isDeviceManagedExternalAddress(-1, residentDeviceAddress(input));
+}
+
+bool NativeDynamicShapePlan::isDeviceManagedExternalAddress(int extIdx, void* devAddr) const {
+  if (extIdx >= 0 && extIdx < static_cast<int>(externalInputIsVariable_.size()) &&
+      extIdx < static_cast<int>(externalInputIsPlaceholder_.size()) &&
+      externalInputIsVariable_[extIdx] && !externalInputIsPlaceholder_[extIdx]) {
+    return true;
+  }
   if (devAddr == nullptr) return false;
   for (void* existing : deviceManagedExternalInputAddrs_) {
     if (existing == devAddr) return true;
@@ -8995,6 +9566,7 @@ void NativeDynamicShapePlan::recordManagedExtBakedAddrsForCapture(
   const int device = AffinityManager::currentDeviceId();
   auto& deviceBaked = managedExtBakedAddrs_[device];
   int recorded = 0, updated = 0, cleared = 0;
+  std::vector<int> rebakedExternals;
   for (int s = seg.def.startSlot; s <= seg.def.endSlot && s < numSlots_; s++) {
     const SlotWiring& w = slots_[s].wiring;
     if (w.inputSourceTypes == nullptr || w.inputSourceIndices == nullptr) continue;
@@ -9027,17 +9599,66 @@ void NativeDynamicShapePlan::recordManagedExtBakedAddrsForCapture(
       } else if (it->second != devAddr) {
         // Re-capture against a NEW address — the new address becomes the baked
         // baseline for identity checks (recapture is the repair, not drift).
+        // Captured-copy writes still pending against the old address would
+        // become unidentifiable; publishDirtyReboundWritebacksBeforeCapture
+        // runs before every capture, so one here is a broken invariant.
+        for (const PendingReboundWriteback& pending : pendingReboundWritebacks_) {
+          if (!pending.dirty || pending.device != device || pending.extIdx != extIdx) continue;
+          const std::string detail =
+              "DSP managed external " + std::to_string(extIdx) + " re-baked on device " +
+              std::to_string(device) + " by seg[" + std::to_string(seg.def.startSlot) + "-" +
+              std::to_string(seg.def.endSlot) + "] while its captured-copy writes were unpublished";
+          DSP_DIAG(MEMORY, "MANAGED_EXT_BAKED: %s", detail.c_str());
+          recordPlanFailureIfMissing(Status::KERNEL_FAILURE, detail);
+          break;
+        }
         it->second = devAddr;
         updated++;
+        if (std::find(rebakedExternals.begin(), rebakedExternals.end(), extIdx) == rebakedExternals.end()) {
+          rebakedExternals.push_back(extIdx);
+        }
       }
+    }
+  }
+  // The baseline is per device, not per segment: another sealed segment on
+  // this device still bakes the OLD address of a re-baked external, and the
+  // identity check (now comparing against the new address) would no longer
+  // refresh or write back its captured copy. Re-capture those segments.
+  int invalidatedPeers = 0;
+  if (!rebakedExternals.empty()) {
+    for (auto& other : segments_) {
+      if (&other == &seg) continue;
+      if (!other.exec.replayHandle && !other.exec.segPhase.isSealed()) continue;
+      const int otherStart = other.def.startSlot;
+      if (otherStart < 0 || otherStart >= numSlots_) continue;
+      int otherDevice = slotLaunchDevice(otherStart);
+      if (otherDevice < 0) otherDevice = slots_[otherStart].targetDeviceId;
+      if (otherDevice >= 0 && otherDevice != device) continue;
+      bool readsRebaked = false;
+      for (int s = otherStart; s <= other.def.endSlot && s < numSlots_ && !readsRebaked; s++) {
+        const SlotWiring& w = slots_[s].wiring;
+        if (w.inputSourceIndices == nullptr) continue;
+        for (int i = 0; i < w.numInputs; i++) {
+          const int sourceIndex = w.inputSourceIndices[i];
+          if (sourceIndex >= 0) continue;
+          const int extIdx = -(sourceIndex + 1);
+          if (std::find(rebakedExternals.begin(), rebakedExternals.end(), extIdx) != rebakedExternals.end()) {
+            readsRebaked = true;
+            break;
+          }
+        }
+      }
+      if (!readsRebaked) continue;
+      SegmentLifecycle::invalidateSegmentCaptures(this, other, "managed_ext_rebaked");
+      invalidatedPeers++;
     }
   }
   if (recorded > 0 || updated > 0 || cleared > 0) {
     DSP_DIAG(MEMORY,
              "MANAGED_EXT_BAKED: seg[%d-%d] device=%d recorded=%d updated=%d "
-             "cleared=%d bakedBaselineEntries=%d",
+             "cleared=%d bakedBaselineEntries=%d invalidatedPeers=%d",
              seg.def.startSlot, seg.def.endSlot, device, recorded, updated, cleared,
-             static_cast<int>(deviceBaked.size()));
+             static_cast<int>(deviceBaked.size()), invalidatedPeers);
   }
 }
 
@@ -9105,25 +9726,31 @@ void NativeDynamicShapePlan::configureKvScatter(const int* presentSlotIndices,
                                                  LongType dim,
                                                  LongType* kvPositionDevice) {
   if (presentSlotIndices == nullptr || staticKvBuffers == nullptr ||
-      numPairs <= 0 || kvPositionDevice == nullptr) {
-    DSP_DIAG(KV_CACHE, "NativeDynamicShapePlan::configureKvScatter: invalid arguments");
-    return;
+      numPairs <= 0 || kvPositionDevice == nullptr || heads <= 0 ||
+      srcSeqLen <= 0 || dstSeqLen <= 0 || dim <= 0 || !DataTypeUtils::isR(dtype)) {
+    THROW_EXCEPTION("configureKvScatter: missing KV buffers/position or invalid shape/dtype");
   }
 
-  kvScatterEntries_.clear();
-  kvScatterEntries_.reserve(numPairs);
+  // Validate the complete set before replacing an existing configuration.
+  std::vector<NativeKvScatterEntry> entries;
+  entries.reserve(numPairs);
 
   for (int i = 0; i < numPairs; i++) {
     int slotIdx = presentSlotIndices[i];
     if (slotIdx < 0 || slotIdx >= totalOutputSlots_) {
-      DSP_DIAG(KV_CACHE,
-               "NativeDynamicShapePlan::configureKvScatter: slot index %d out of range [0, %d)",
-               slotIdx, totalOutputSlots_);
-      continue;
+      THROW_EXCEPTION("configureKvScatter: present output slot is out of range");
     }
-    if (staticKvBuffers[i] == nullptr) {
-      DSP_DIAG(KV_CACHE, "NativeDynamicShapePlan::configureKvScatter: staticKvBuffers[%d] is null", i);
-      continue;
+    NDArray* destination = staticKvBuffers[i];
+    if (destination == nullptr || destination->dataBuffer() == nullptr ||
+        destination->rankOf() != 4 || destination->dataType() != dtype ||
+        destination->sizeAt(0) <= 0 || destination->sizeAt(1) != heads ||
+        destination->sizeAt(2) != dstSeqLen || destination->sizeAt(3) != dim) {
+      THROW_EXCEPTION("configureKvScatter: missing or incompatible static KV buffer");
+    }
+    for (const auto& prior : entries) {
+      if (prior.presentSlotIdx == slotIdx || prior.staticBuf == destination) {
+        THROW_EXCEPTION("configureKvScatter: duplicate present slot or static KV buffer");
+      }
     }
 
     NativeKvScatterEntry entry;
@@ -9133,12 +9760,32 @@ void NativeDynamicShapePlan::configureKvScatter(const int* presentSlotIndices,
     entry.srcSeqLen = srcSeqLen;
     entry.dstSeqLen = dstSeqLen;
     entry.dim = dim;
-    kvScatterEntries_.push_back(entry);
+    entries.push_back(entry);
   }
 
+  std::string error;
+  auto* runtime = sd::ops::helpers::kvScatterRuntimeCreate(
+      kvPositionDevice, LaunchContext::defaultContext(), error, makeGraphBackendRequest().compilationPolicy());
+  if (runtime == nullptr) {
+    THROW_EXCEPTION(("configureKvScatter: " + error).c_str());
+  }
+  sd::ops::helpers::KvScatterStatusReport report;
+  try {
+    const LongType position = sd::ops::helpers::kvScatterRuntimeRead(
+        runtime, LaunchContext::defaultContext(), report);
+    if (position < 0 || position >= dstSeqLen) {
+      THROW_EXCEPTION("configureKvScatter: position is outside the static KV capacity");
+    }
+  } catch (...) {
+    sd::ops::helpers::kvScatterRuntimeDestroy(runtime);
+    throw;
+  }
+  sd::ops::helpers::kvScatterRuntimeDestroy(kvScatterRuntime_);
+  kvScatterRuntime_ = runtime;
+  kvScatterEntries_.swap(entries);
   kvScatterDtype_ = dtype;
   kvPositionDevice_ = kvPositionDevice;
-  kvScatterConfigured_ = !kvScatterEntries_.empty();
+  kvScatterConfigured_ = true;
 
   DSP_DIAG(EXECUTE, "configureKvScatter: %d entries configured dtype=%d heads=%lld srcSeq=%lld dstSeq=%lld dim=%lld",
            (int)kvScatterEntries_.size(), (int)dtype,
@@ -9146,86 +9793,139 @@ void NativeDynamicShapePlan::configureKvScatter(const int* presentSlotIndices,
 }
 
 void NativeDynamicShapePlan::resetKvCachePosition(LongType position) {
-  if (!kvScatterConfigured_ || kvPositionDevice_ == nullptr) return;
-  *kvPositionDevice_ = position;
+  if (!kvScatterConfigured_ || kvScatterRuntime_ == nullptr) {
+    THROW_EXCEPTION("resetKvCachePosition: plan KV scatter is not configured");
+  }
+  for (const auto& entry : kvScatterEntries_) {
+    if (position < 0 || position >= entry.dstSeqLen) {
+      THROW_EXCEPTION("resetKvCachePosition: position is outside the static KV capacity");
+    }
+  }
+  sd::ops::helpers::kvScatterRuntimeReset(kvScatterRuntime_, position, LaunchContext::defaultContext());
 }
 
 LongType NativeDynamicShapePlan::getKvCachePosition() const {
-  if (!kvScatterConfigured_ || kvPositionDevice_ == nullptr) return -1LL;
-  return *kvPositionDevice_;
+  if (!kvScatterConfigured_ || kvScatterRuntime_ == nullptr) return -1LL;
+  sd::ops::helpers::KvScatterStatusReport report;
+  const LongType position = sd::ops::helpers::kvScatterRuntimeRead(
+      kvScatterRuntime_, LaunchContext::defaultContext(), report);
+  if (report.code != sd::ops::helpers::KV_SCATTER_STATUS_OK) {
+    const std::string detail = "plan KV scatter position " + std::to_string(report.position) +
+        " is outside [0, " + std::to_string(report.limit) + ")";
+    THROW_EXCEPTION(detail.c_str());
+  }
+  return position;
 }
 
-void NativeDynamicShapePlan::executeKvScatterPostExec(void* stream) {
-  if (!kvScatterConfigured_ || kvScatterEntries_.empty() || kvPositionDevice_ == nullptr) return;
+Status NativeDynamicShapePlan::checkKvScatterStatus() const {
+  if (!kvScatterConfigured_ || kvScatterRuntime_ == nullptr) return Status::OK;
+  try {
+    sd::ops::helpers::KvScatterStatusReport report;
+    if (!sd::ops::helpers::kvScatterRuntimePoll(kvScatterRuntime_, report)) return Status::OK;
+    const std::string detail = "plan KV scatter position " + std::to_string(report.position) +
+        " is outside [0, " + std::to_string(report.limit) + ")";
+    recordPlanFailureIfMissing(Status::KERNEL_FAILURE, detail);
+  } catch (const std::exception& error) {
+    recordPlanFailureIfMissing(Status::KERNEL_FAILURE, error.what());
+  }
+  return Status::KERNEL_FAILURE;
+}
+
+Status NativeDynamicShapePlan::executeKvScatterPostExec(void* stream) {
+  try {
+  if (!kvScatterConfigured_ || kvScatterEntries_.empty() || kvScatterRuntime_ == nullptr) {
+    THROW_EXCEPTION("executeKvScatterPostExec: missing plan KV scatter configuration");
+  }
+#ifdef SD_CUDA
+  // Both NDArray preparation and launches resolve this stream. Preserve the
+  // caller's active stream, including the native decode loop's explicit stream.
+  cudaStream_t scatterStream = stream != nullptr ? *static_cast<cudaStream_t*>(stream)
+                                                 : *LaunchContext::defaultContext()->getCudaStream();
+  DspThreadState scatterState(scatterStream, scatterStream, tl_graphExecutionActive, tl_dspReplayActive);
+#endif
+  sd::ops::helpers::KvScatterStatusReport report;
+  if (sd::ops::helpers::kvScatterRuntimePoll(kvScatterRuntime_, report)) {
+    const std::string detail = "plan KV scatter position " + std::to_string(report.position) +
+        " is outside [0, " + std::to_string(report.limit) + ")";
+    THROW_EXCEPTION(detail.c_str());
+  }
 
   // Build dynamic scatter metadata and retain the NDArray owners so normal
   // prepare/registerSpecialUse bookkeeping surrounds the raw-pointer kernel.
-  std::vector<sd::ops::helpers::KvScatterDynEntry> dynEntries;
   std::vector<NDArray*> scatterInputs;
   std::vector<NDArray*> scatterOutputs;
-  dynEntries.reserve(kvScatterEntries_.size());
   scatterInputs.reserve(kvScatterEntries_.size());
   scatterOutputs.reserve(kvScatterEntries_.size());
 
-  LongType currentPos = *kvPositionDevice_;
-
   for (auto& entry : kvScatterEntries_) {
     NDArray* present = outputSlots_[entry.presentSlotIdx];
-    if (present == nullptr || entry.staticBuf == nullptr) {
-      DSP_DIAG(EXECUTE,
-               "executeKvScatterPostExec: present slot %d or static destination is null — skipping",
-               entry.presentSlotIdx);
-      continue;
+    NDArray* destination = entry.staticBuf;
+    if (present == nullptr || destination == nullptr || present->dataBuffer() == nullptr ||
+        destination->dataBuffer() == nullptr || present->rankOf() != 4 || destination->rankOf() != 4 ||
+        present->dataType() != kvScatterDtype_ || destination->dataType() != kvScatterDtype_ ||
+        present->sizeAt(0) != destination->sizeAt(0) || present->sizeAt(0) <= 0 ||
+        present->sizeAt(1) != entry.heads || destination->sizeAt(1) != entry.heads ||
+        present->sizeAt(2) <= 0 || destination->sizeAt(2) != entry.dstSeqLen ||
+        present->sizeAt(3) != entry.dim || destination->sizeAt(3) != entry.dim) {
+      THROW_EXCEPTION("executeKvScatterPostExec: missing or incompatible present/static KV buffer");
     }
-
-    sd::ops::helpers::KvScatterDynEntry dynEntry;
-    dynEntry.srcPtr = nullptr;
-    dynEntry.dstPtr = nullptr;
-    dynEntry.kvPosPtr = kvPositionDevice_;
-    dynEntry.heads = entry.heads;
-    // Use actual present tensor's seqLen (may differ from configured srcSeqLen in edge cases)
-    dynEntry.srcSeqLen = present->rankOf() >= 3 ? present->sizeAt(2) : entry.srcSeqLen;
-    dynEntry.dstSeqLen = entry.dstSeqLen;
-    dynEntry.dim = entry.dim;
-    dynEntry.lastPos = dynEntry.srcSeqLen - 1;
-
-    dynEntries.push_back(dynEntry);
     scatterInputs.push_back(present);
     scatterOutputs.push_back(entry.staticBuf);
   }
 
-  if (dynEntries.empty()) return;
-
-  // Validate position is in range
-  LongType maxPos = kvScatterEntries_[0].dstSeqLen;
-  if (currentPos < 0 || currentPos >= maxPos) {
-    DSP_DIAG(EXECUTE, "executeKvScatterPostExec: cachePos=%lld out of range [0, %lld) — skipping",
-             (long long)currentPos, (long long)maxPos);
-    return;
-  }
-
-  NDArray::prepareSpecialUse(scatterOutputs, scatterInputs);
-  for (size_t i = 0; i < dynEntries.size(); i++) {
-    dynEntries[i].srcPtr = sd::graph::dspBuffer(scatterInputs[i]);
-    dynEntries[i].dstPtr = sd::graph::dspBuffer(scatterOutputs[i]);
-  }
-
-  DSP_DIAG(EXECUTE, "executeKvScatterPostExec: scatter %d pairs at cachePos=%lld",
-           (int)dynEntries.size(), (long long)currentPos);
-
   auto* ctx = sd::LaunchContext::defaultContext();
-  sd::ops::helpers::kvScatterDynBatched(dynEntries.data(), static_cast<int>(dynEntries.size()),
-                                         kvScatterDtype_, ctx);
-  NDArray::registerSpecialUse(scatterOutputs, scatterInputs);
+#ifdef SD_CUDA
+  // The scatter writes the live KV buffers eagerly, outside every replayed
+  // graph. A drifted in-place external whose replayed writes still sit only
+  // in a captured copy would otherwise be written back AFTER the scatter
+  // (the exit flush) and overwrite the new entries, or be read stale. Publish
+  // the write-backs of exactly the buffers the scatter touches first, ordered
+  // into the scatter's stream by event - no host wait.
+  if (!pendingReboundWritebacks_.empty()) {
+    std::vector<const DataBuffer*> touched;
+    touched.reserve(scatterOutputs.size() + scatterInputs.size());
+    for (NDArray* array : scatterOutputs) {
+      if (array != nullptr && array->dataBuffer() != nullptr) touched.push_back(array->dataBuffer());
+    }
+    for (NDArray* array : scatterInputs) {
+      if (array != nullptr && array->dataBuffer() != nullptr) touched.push_back(array->dataBuffer());
+    }
+    cudaStream_t* scatterStream = ctx->getCudaStream();
+    const std::string writebackError = flushDirtyReboundWritebacksForBuffers(
+        touched, scatterStream != nullptr ? *scatterStream : nullptr);
+    if (!writebackError.empty()) {
+      const std::string detail = "executeKvScatterPostExec: REBOUND write-back before scatter failed: " +
+                                 writebackError;
+      DSP_DIAG(EXECUTE, "%s", detail.c_str());
+      recordPlanFailureIfMissing(Status::KERNEL_FAILURE, detail);
+      return Status::KERNEL_FAILURE;
+    }
+  }
+#endif
 
-  // Advance the position counter by 1
-  (*kvPositionDevice_)++;
+  DSP_DIAG(EXECUTE, "executeKvScatterPostExec: checked scatter %d pairs, device-owned position",
+           static_cast<int>(scatterInputs.size()));
+  sd::ops::helpers::kvScatterRuntimeScatter(kvScatterRuntime_, scatterOutputs.data(),
+      scatterInputs.data(), static_cast<int>(scatterInputs.size()), ctx);
+  if (sd::ops::helpers::kvScatterRuntimePoll(kvScatterRuntime_, report)) {
+    const std::string detail = "plan KV scatter position " + std::to_string(report.position) +
+        " is outside [0, " + std::to_string(report.limit) + ")";
+    THROW_EXCEPTION(detail.c_str());
+  }
+  return Status::OK;
+  } catch (const std::exception& error) {
+    const std::string detail = std::string("executeKvScatterPostExec: ") + error.what();
+    recordPlanFailureIfMissing(Status::KERNEL_FAILURE, detail);
+    return Status::KERNEL_FAILURE;
+  }
 }
 
 void NativeDynamicShapePlan::releaseKvScatterResources() {
   // Note: kvPositionDevice_ is owned by the caller (Java side), not by the plan.
   // The plan does NOT free it — it's managed by the Java UnifiedKvCacheManager
   // or whoever called configureKvScatter. We just clear the pointer.
+  sd::ops::helpers::kvScatterRuntimeDestroy(kvScatterRuntime_);
+  kvScatterRuntime_ = nullptr;
   kvScatterEntries_.clear();
   deviceManagedExternalInputAddrs_.clear();
   kvPositionDevice_ = nullptr;
@@ -9326,6 +10026,34 @@ void NativeDynamicShapePlan::buildSegments(bool captureMemoryBudgetReady) {
     DSP_DIAG(SEGMENT, "buildSegments: skipped (numSlots=0)");
     return;
   }
+
+  // Segmentation-level shape-variance classification (ADR-0123 S1/S2 data
+  // point): a slot transitively downstream of a dynamic-output-size producer
+  // (NonMaxSuppression, single-arg Where, Unique, NonZero) has a
+  // runtime-varying shape even when the slot's own op carries no such trait
+  // (gather/reduce_sum/size reading a kept-box count). Such a slot can never
+  // be a member of a monolithic replaying range that bakes shapes at
+  // capture/compile time — a later execution with a different upstream count
+  // would replay a kernel compiled for the wrong shape and silently produce
+  // wrong values. Computed once here via computeDynamicOutputSizeTaintedSlots
+  // (DspAnalysisUtils.h, backend-generic, no CUDA-specific code involved) and
+  // shared with detectFrozenConstants()'s freeze-eligibility check so the
+  // propagation is not duplicated. Deliberately independent of the
+  // persistent flags.isDynamicShape field, which also gets promoted by
+  // runtime shape drift (e.g. KV-cache slices) that today's working capture
+  // paths rely on — folding that broader, monotonic flag into capturability
+  // would wrongly exclude already-correct capture ranges. A frozen-constant
+  // slot is exempt: once sealed it is a one-time-baked, zero-compute value
+  // (the INTERLEAVED_HOST_ONLY audit already treats frozenConstantSlot() as
+  // transparent — see slotIsTransparentHostOnlyForGraphCoverage in
+  // NativeDynamicShapePlan_cudagraph.cu), so excluding it here would only
+  // cost a needless live gap, not fix a bug.
+  const std::vector<bool> dynOutputSizeTainted =
+      dsp::computeDynamicOutputSizeTaintedSlots(slots_, numSlots_, totalOutputSlots_);
+  auto isDynOutputSizeExcluded = [&](int idx) {
+    return dynOutputSizeTainted[idx] && !slots_[idx].frozenConstantSlot();
+  };
+
   // Segmentation policy:
   //
   // Merge as many consecutive slots as possible into each capturable segment.
@@ -9451,6 +10179,7 @@ void NativeDynamicShapePlan::buildSegments(bool captureMemoryBudgetReady) {
         ? slot.isCompilerBackendEligible()
         : slot.isCapturable();
     return genericEligible &&
+           (!segmentBackendPolicy.requiresCaptureSafeNativeRanges || slot.isCapturable()) &&
            (!capabilityPartitioning || !candidates.empty());
   };
 
@@ -9458,13 +10187,15 @@ void NativeDynamicShapePlan::buildSegments(bool captureMemoryBudgetReady) {
   GraphSegment current;
   current.def.startSlot = 0;
   current.def.isCapturable =
-      isSlotBackendEligible(slots_[0], currentSlotCandidates);
+      isSlotBackendEligible(slots_[0], currentSlotCandidates) &&
+      !isDynOutputSizeExcluded(0);
   currentSegmentBytes = estimateSlotOutputBytes(0);
 
   for (int i = 1; i < numSlots_; i++) {
     auto thisSlotCandidates = resolveSlotCandidates(i);
     bool thisCapturable =
-        isSlotBackendEligible(slots_[i], thisSlotCandidates);
+        isSlotBackendEligible(slots_[i], thisSlotCandidates) &&
+        !isDynOutputSizeExcluded(i);
     const bool capabilityBoundary =
         capabilityPartitioning && thisSlotCandidates != currentSlotCandidates;
     bool deviceChange = (slots_[i].targetDeviceId != slots_[i - 1].targetDeviceId);
@@ -9629,7 +10360,11 @@ void NativeDynamicShapePlan::buildSegments(bool captureMemoryBudgetReady) {
     for (int slotIndex = seg.def.startSlot;
          slotIndex <= seg.def.endSlot && seg.def.isFunctionalReplayEligible;
          ++slotIndex) {
-      seg.def.isFunctionalReplayEligible = slots_[slotIndex].isCapturable();
+      // Functional replay re-executes every slot live, so host-readback slots
+      // (requiresLiveHostExecution) stay eligible here even though they are
+      // never device-capturable.
+      seg.def.isFunctionalReplayEligible =
+          slots_[slotIndex].isFunctionalReplayable();
     }
     const bool graphBackendAdmitted =
         seg.def.isCapturable &&
@@ -9736,10 +10471,18 @@ void NativeDynamicShapePlan::buildSegments(bool captureMemoryBudgetReady) {
           !GraphBackendResolver::resolveSegment(
                segmentBackendRequest, segmentBackendCandidates, slots_,
                prev.def.startSlot, seg.def.endSlot).empty();
+      // A segment executes on its start slot's device, which is why the build
+      // loop above splits on every device change. Absorbing a small segment
+      // placed on another device would run its slots on the wrong device and
+      // make their preallocated buffers look like cross-device migration
+      // sources that were never written.
+      const bool mergeSameDevice =
+          slots_[prev.def.endSlot].targetDeviceId ==
+          slots_[seg.def.startSlot].targetDeviceId;
 
       if (isSmallTransparent && !merged.empty() &&
           backendMergeWithinBound && backendMergeWithinCapability &&
-          backendMergeRangeAdmitted) {
+          backendMergeRangeAdmitted && mergeSameDevice) {
         // Absorb into preceding segment
         DSP_DIAG(FUSION,
                  "segmentMerge VERDICT=merged segA=[%d-%d] segB=[%d-%d] size=%d reason=small-transparent",
@@ -9753,6 +10496,7 @@ void NativeDynamicShapePlan::buildSegments(bool captureMemoryBudgetReady) {
                  prev.def.startSlot, prev.def.endSlot);
       } else {
         const char* rejectReason =
+            (isSmallTransparent && !mergeSameDevice) ? "device-boundary" :
             (isSmallTransparent && backendSegmentBound &&
              !backendMergeWithinBound) ? "backend-size-bound" :
             (isSmallTransparent && capabilityPartitioning &&
@@ -9842,39 +10586,78 @@ void NativeDynamicShapePlan::snapshotExecStats(void* execCtxPtr) {
   lastExecStats_.valid = true;
 }
 
+void NativeDynamicShapePlan::queuePendingExternalDeviceWrite(int extIdx, const void* srcHost,
+                                                             long long numBytes) {
+  if (extIdx < 0 || extIdx >= numExternalInputs_ || srcHost == nullptr || numBytes <= 0) return;
+  if (static_cast<int>(pendingExtDeviceWrites_.size()) <= extIdx)
+    pendingExtDeviceWrites_.resize(numExternalInputs_);
+  const auto* bytes = static_cast<const uint8_t*>(srcHost);
+  pendingExtDeviceWrites_[extIdx].assign(bytes, bytes + numBytes);
+}
+
+// Runs inside execute(), after the ext-input prepare: the caller's arrays are
+// live for the whole call, so this is the only place the JNI device write may
+// reach them. The upload is stream-ordered on the DSP execution stream ahead
+// of every segment (the host bytes are snapshotted at enqueue), and the array
+// is marked device-authoritative so no later host sync overwrites it.
+void NativeDynamicShapePlan::applyPendingExternalDeviceWrites(NDArray** externalInputs,
+                                                              int numExternalInputs) {
+  if (pendingExtDeviceWrites_.empty() || externalInputs == nullptr) return;
+  void* execStream = sd::graph::dspGetExecutionStream();
+  const int count = std::min(numExternalInputs, static_cast<int>(pendingExtDeviceWrites_.size()));
+  for (int i = 0; i < count; i++) {
+    std::vector<uint8_t>& bytes = pendingExtDeviceWrites_[i];
+    if (bytes.empty()) continue;
+    NDArray* ext = externalInputs[i];
+    void* dst = ext != nullptr ? sd::graph::dspBuffer(ext) : nullptr;
+    const size_t capacity = ext != nullptr
+        ? static_cast<size_t>(ext->lengthOf()) * static_cast<size_t>(ext->sizeOfT())
+        : 0;
+    if (dst != nullptr && bytes.size() <= capacity) {
+      if (sd::graph::dspMemcpyH2DAsync(dst, bytes.data(), bytes.size(), execStream) == 0) {
+        ext->dataBuffer()->writeSpecial();
+      } else {
+        DSP_DIAG(STREAM_SYNC, "EXT_DEVICE_WRITE_APPLY_FAILED: extIdx=%d bytes=%zu", i,
+                 bytes.size());
+      }
+    } else {
+      DSP_DIAG(STREAM_SYNC,
+               "EXT_DEVICE_WRITE_SKIPPED: extIdx=%d bytes=%zu capacity=%zu device=%p", i,
+               bytes.size(), capacity, dst);
+    }
+    bytes.clear();
+  }
+}
+
 int NativeDynamicShapePlan::writeDeviceBufferOnDefaultStream(int extIdx, void* srcHost, long long numBytes) {
   if (extIdx < 0 || extIdx >= numExternalInputs_) return -1;
   // Lazily allocate staging buffers if ensureAndSyncStagingBuffers hasn't run yet
   // (plan may still be in warmup when JNI write is called after initial output())
   if (placeholderStagingBuffers_ == nullptr) {
-    NDArray* lastExt = getLastExternalInput(extIdx);
-    if (lastExt == nullptr || !lastExt->hasValidShapeInfo() || lastExt->isEmpty()) return -1;
+    if (lastExternalInputRecord(extIdx) == nullptr) return -1;
     placeholderStagingBuffers_ = new NDArray*[numExternalInputs_]();
     effectiveExternals_ = new NDArray*[numExternalInputs_]();
   }
   if (placeholderStagingBuffers_[extIdx] == nullptr) {
-    NDArray* lastExt = getLastExternalInput(extIdx);
-    if (lastExt == nullptr || !lastExt->hasValidShapeInfo() || lastExt->isEmpty()) return -2;
+    // From the execute-time record: the borrowed NDArray* may be freed by now.
+    const ExternalInputRecord* record = lastExternalInputRecord(extIdx);
+    if (record == nullptr) return -2;
+    std::vector<sd::LongType> stagingShape = record->shape;
     placeholderStagingBuffers_[extIdx] = new NDArray(
-        lastExt->ordering(), *lastExt->getShapeAsVector(),
-        lastExt->dataType(), LaunchContext::defaultContext());
+        record->order, stagingShape, record->dataType, LaunchContext::defaultContext());
   }
   NDArray* staging = placeholderStagingBuffers_[extIdx];
   if (staging == nullptr || sd::graph::dspBuffer(staging) == nullptr) return -2;
   int err = sd::graph::dspMemcpyH2DAsync(sd::graph::dspBuffer(staging), srcHost,
                                          static_cast<size_t>(numBytes), nullptr);
   if (err != 0) return -3;
-  // Also write to the external array's device buffer so warmup execution
-  // (which reads from externalArrays directly, not staging) sees the data.
-  NDArray* ext = getLastExternalInput(extIdx);
-  if (ext != nullptr && sd::graph::dspBuffer(ext) != nullptr) {
-    sd::graph::dspMemcpyH2DAsync(sd::graph::dspBuffer(ext), srcHost,
-                                 static_cast<size_t>(numBytes), nullptr);
-    // Mark device as authoritative so performPreReplaySync H2D doesn't
-    // overwrite our write with stale host data.
-    ext->dataBuffer()->writeSpecial();
-  }
+  // Warmup execution reads the caller's ext array directly, not staging, so
+  // it must see these bytes too. The array recorded by the previous execute()
+  // is borrowed and may be freed by now: owe the bytes to the next execute(),
+  // which writes them while its inputs are live.
+  queuePendingExternalDeviceWrite(extIdx, srcHost, numBytes);
   // Mark staging as JNI-written so ensureAndSyncStagingBuffers skips D2D overwrite
+  // and the ext-input prepare skips the host upload that would overwrite it.
   if (static_cast<int>(deviceWritePending_.size()) <= extIdx)
     deviceWritePending_.resize(numExternalInputs_, false);
   deviceWritePending_[extIdx] = true;
@@ -9885,30 +10668,26 @@ int NativeDynamicShapePlan::writeDeviceBufferOnExplicitStream(int extIdx, void* 
   if (extIdx < 0 || extIdx >= numExternalInputs_) return -1;
   // Lazily allocate staging buffers if ensureAndSyncStagingBuffers hasn't run yet
   if (placeholderStagingBuffers_ == nullptr) {
-    NDArray* lastExt = getLastExternalInput(extIdx);
-    if (lastExt == nullptr || !lastExt->hasValidShapeInfo() || lastExt->isEmpty()) return -1;
+    if (lastExternalInputRecord(extIdx) == nullptr) return -1;
     placeholderStagingBuffers_ = new NDArray*[numExternalInputs_]();
     effectiveExternals_ = new NDArray*[numExternalInputs_]();
   }
   if (placeholderStagingBuffers_[extIdx] == nullptr) {
-    NDArray* lastExt = getLastExternalInput(extIdx);
-    if (lastExt == nullptr || !lastExt->hasValidShapeInfo() || lastExt->isEmpty()) return -2;
+    // From the execute-time record: the borrowed NDArray* may be freed by now.
+    const ExternalInputRecord* record = lastExternalInputRecord(extIdx);
+    if (record == nullptr) return -2;
+    std::vector<sd::LongType> stagingShape = record->shape;
     placeholderStagingBuffers_[extIdx] = new NDArray(
-        lastExt->ordering(), *lastExt->getShapeAsVector(),
-        lastExt->dataType(), LaunchContext::defaultContext());
+        record->order, stagingShape, record->dataType, LaunchContext::defaultContext());
   }
   NDArray* staging = placeholderStagingBuffers_[extIdx];
   if (staging == nullptr || sd::graph::dspBuffer(staging) == nullptr) return -2;
   int err = sd::graph::dspMemcpyH2DAsync(sd::graph::dspBuffer(staging), srcHost,
                                          static_cast<size_t>(numBytes), stream);
   if (err != 0) return -3;
-  // Also write to external array so warmup execution sees the data.
-  NDArray* ext = getLastExternalInput(extIdx);
-  if (ext != nullptr && sd::graph::dspBuffer(ext) != nullptr) {
-    sd::graph::dspMemcpyH2DAsync(sd::graph::dspBuffer(ext), srcHost,
-                                 static_cast<size_t>(numBytes), stream);
-    ext->dataBuffer()->writeSpecial();
-  }
+  // Warmup reads the caller's ext array: applied by the next execute() (see
+  // writeDeviceBufferOnDefaultStream; the recorded array is borrowed).
+  queuePendingExternalDeviceWrite(extIdx, srcHost, numBytes);
   if (static_cast<int>(deviceWritePending_.size()) <= extIdx)
     deviceWritePending_.resize(numExternalInputs_, false);
   deviceWritePending_[extIdx] = true;

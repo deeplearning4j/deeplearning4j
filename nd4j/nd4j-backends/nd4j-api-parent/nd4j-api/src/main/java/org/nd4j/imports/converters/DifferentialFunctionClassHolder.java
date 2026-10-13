@@ -235,6 +235,7 @@ public class DifferentialFunctionClassHolder {
                 org.nd4j.linalg.api.ops.impl.layers.recurrent.LSTMLayerBp.class,
                 org.nd4j.linalg.api.ops.impl.layers.recurrent.LSTMBlock.class,
                 org.nd4j.linalg.api.ops.impl.layers.recurrent.SRU.class,
+                org.nd4j.linalg.api.ops.impl.layers.recurrent.SRUBp.class,
                 org.nd4j.linalg.api.ops.impl.layers.recurrent.SRUCell.class,
                 org.nd4j.linalg.api.ops.impl.loss.AbsoluteDifferenceLoss.class,
                 org.nd4j.linalg.api.ops.impl.loss.ContrastiveLoss.class,
@@ -713,6 +714,10 @@ public class DifferentialFunctionClassHolder {
                 org.nd4j.linalg.api.ops.random.custom.RandomPoisson.class,
                 org.nd4j.linalg.api.ops.random.custom.RandomShuffle.class,
                 org.nd4j.linalg.api.ops.random.impl.AlphaDropOut.class,
+                // AlphaDropOut (BaseRandomOp) must precede CustomAlphaDropOut (DynamicCustomOp):
+                // both return "alpha_dropout" from opName() and the last one registered wins.
+                org.nd4j.linalg.api.ops.random.impl.CustomAlphaDropOut.class,
+                org.nd4j.linalg.api.ops.random.impl.AlphaDropOutBp.class,
                 // DropOut (BaseRandomOp) must be registered BEFORE CustomDropOut (DynamicCustomOp)
                 // so that CustomDropOut wins in OP_NAME_MAP for the "dropout" opName.
                 // Both return "dropout" from opName(); the last one registered wins.
@@ -725,9 +730,11 @@ public class DifferentialFunctionClassHolder {
                 org.nd4j.linalg.api.ops.random.impl.BinomialDistributionEx.class,
                 org.nd4j.linalg.api.ops.random.impl.Choice.class,
                 org.nd4j.linalg.api.ops.random.impl.DropOutInverted.class,
+                org.nd4j.linalg.api.ops.random.impl.GammaDistribution.class,
                 org.nd4j.linalg.api.ops.random.impl.GaussianDistribution.class,
                 org.nd4j.linalg.api.ops.random.impl.Linspace.class,
                 org.nd4j.linalg.api.ops.random.impl.LogNormalDistribution.class,
+                org.nd4j.linalg.api.ops.random.impl.PoissonDistribution.class,
                 org.nd4j.linalg.api.ops.random.impl.ProbablisticMerge.class,
                 org.nd4j.linalg.api.ops.random.impl.Range.class,
                 org.nd4j.linalg.api.ops.random.impl.TruncatedNormalDistribution.class,
@@ -910,9 +917,8 @@ public class DifferentialFunctionClassHolder {
                 org.nd4j.linalg.api.ops.impl.transforms.custom.CTCGreedyDecoder.class,
                 org.nd4j.linalg.api.ops.custom.Eig.class,
                 org.nd4j.linalg.api.ops.impl.transforms.floating.SqrtM.class,
-                org.nd4j.linalg.api.ops.impl.transforms.custom.BooleanAnd.class,
-                org.nd4j.linalg.api.ops.impl.transforms.custom.BooleanOr.class,
-                org.nd4j.linalg.api.ops.impl.transforms.custom.BooleanXor.class,
+                // BooleanAnd/BooleanOr/BooleanXor are not registered: they report the same op names as
+                // LogicalAnd/LogicalOr/LogicalXor, and the last registration would win the name lookup.
                 org.nd4j.linalg.api.ops.impl.shape.tensorops.TensorArrayRemove.class,
                 org.nd4j.linalg.api.ops.impl.transforms.custom.XwPlusBBp.class,
                 // Transformer input padding ops

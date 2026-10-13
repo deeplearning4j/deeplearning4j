@@ -19,25 +19,29 @@
 //
 //  @author raver119@gmail.com
 //
+#include <array/ExtraArguments.h>
 #include <graph/RandomGenerator.h>
 #include <helpers/RandomLauncher.h>
 #include <types/float16.h>
-#include <helpers/PointersManager.h>
 #include <legacy/NativeOpExecutioner.h>
 namespace sd {
+// Stream ordering: every launcher below is fire-and-forget on context->getCudaStream(). No host
+// barrier is needed — the outputs are registered via registerSpecialUse (write events), the RNG
+// state upload in execRandom is a stream-ordered pool temp, and the ExtraArguments device buffer
+// is freed through the pool on the thread exec stream, which is the same stream every
+// LaunchContext launches on (getCudaStream() returns the thread-local exec / DSP gap stream).
+// Host reads of the results go through DataBuffer::syncToPrimary.
 void RandomLauncher::applyDropOut(LaunchContext* context, graph::RandomGenerator& rng, NDArray* array,
                                   double retainProb, NDArray* z) {
   if (z == nullptr) z = array;
 
   ExtraArguments arguments({retainProb});
-  PointersManager pm(context, "applyDropOut");
 
   NDArray::prepareSpecialUse({z}, {array});
 
   NativeOpExecutioner::execRandom(context, random::DropOut, &rng, array->buffer(), array->shapeInfo(),
                                   array->specialBuffer(), array->specialShapeInfo(), z->buffer(), z->shapeInfo(),
                                   z->specialBuffer(), z->specialShapeInfo(), arguments.argumentsAsT(z->dataType()));
-  pm.synchronize();
 
   NDArray::registerSpecialUse({z}, {array});
 }
@@ -47,14 +51,12 @@ void RandomLauncher::applyInvertedDropOut(LaunchContext* context, graph::RandomG
   if (z == nullptr) z = array;
 
   ExtraArguments arguments({retainProb});
-  PointersManager pm(context, "applyInvertedDropOut");
 
   NDArray::prepareSpecialUse({z}, {array});
 
   NativeOpExecutioner::execRandom(context, random::DropOutInverted, &rng, array->buffer(), array->shapeInfo(),
                                   array->specialBuffer(), array->specialShapeInfo(), z->buffer(), z->shapeInfo(),
                                   z->specialBuffer(), z->specialShapeInfo(), arguments.argumentsAsT(z->dataType()));
-  pm.synchronize();
 
   NDArray::registerSpecialUse({z}, {array});
 }
@@ -64,14 +66,12 @@ void RandomLauncher::applyAlphaDropOut(LaunchContext* context, graph::RandomGene
   if (z == nullptr) z = array;
 
   ExtraArguments arguments({retainProb, alpha, beta, alphaPrime});
-  PointersManager pm(context, "applyAlphaDropOut");
 
   NDArray::prepareSpecialUse({z}, {array});
 
   NativeOpExecutioner::execRandom(context, random::AlphaDropOut, &rng, array->buffer(), array->shapeInfo(),
                                   array->specialBuffer(), array->specialShapeInfo(), z->buffer(), z->shapeInfo(),
                                   z->specialBuffer(), z->specialShapeInfo(), arguments.argumentsAsT(z->dataType()));
-  pm.synchronize();
 
   NDArray::registerSpecialUse({z}, {array});
 }
@@ -79,14 +79,12 @@ void RandomLauncher::applyAlphaDropOut(LaunchContext* context, graph::RandomGene
 void RandomLauncher::fillBernoulli(LaunchContext* context, graph::RandomGenerator& rng, NDArray* array,
                                    double prob) {
   ExtraArguments arguments({prob});
-  PointersManager pm(context, "fillBernoulli");
 
   NDArray::prepareSpecialUse({array}, {});
 
   NativeOpExecutioner::execRandom(context, random::BernoulliDistribution, &rng, array->buffer(), array->shapeInfo(),
                                   array->specialBuffer(), array->specialShapeInfo(),
                                   arguments.argumentsAsT(array->dataType()));
-  pm.synchronize();
 
   NDArray::registerSpecialUse({array}, {});
 }
@@ -94,14 +92,12 @@ void RandomLauncher::fillBernoulli(LaunchContext* context, graph::RandomGenerato
 void RandomLauncher::fillUniform(LaunchContext* context, graph::RandomGenerator& rng, NDArray* array,
                                  double from, double to) {
   ExtraArguments arguments({from, to});
-  PointersManager pm(context, "fillUniform");
 
   NDArray::prepareSpecialUse({array}, {});
 
   NativeOpExecutioner::execRandom(context, random::UniformDistribution, &rng, array->buffer(), array->shapeInfo(),
                                   array->specialBuffer(), array->specialShapeInfo(),
                                   arguments.argumentsAsT(array->dataType()));
-  pm.synchronize();
 
   NDArray::registerSpecialUse({array}, {});
 }
@@ -109,7 +105,6 @@ void RandomLauncher::fillUniform(LaunchContext* context, graph::RandomGenerator&
 void RandomLauncher::fillGaussian(LaunchContext* context, graph::RandomGenerator& rng, NDArray* array,
                                   double mean, double stdev) {
   ExtraArguments arguments({mean, stdev});
-  PointersManager pm(context, "fillGaussian");
 
   NDArray::prepareSpecialUse({array}, {});
 
@@ -118,7 +113,6 @@ void RandomLauncher::fillGaussian(LaunchContext* context, graph::RandomGenerator
                                   array->shapeInfo(), array->specialBuffer(), array->specialShapeInfo(),
                                   array->buffer(), array->shapeInfo(), array->specialBuffer(),
                                   array->specialShapeInfo(), arguments.argumentsAsT(array->dataType()));
-  pm.synchronize();
 
   NDArray::registerSpecialUse({array}, {});
 }
@@ -126,14 +120,12 @@ void RandomLauncher::fillGaussian(LaunchContext* context, graph::RandomGenerator
 void RandomLauncher::fillExponential(LaunchContext* context, graph::RandomGenerator& rng, NDArray* array,
                                      double lambda) {
   ExtraArguments arguments({lambda});
-  PointersManager pm(context, "fillExponential");
 
   NDArray::prepareSpecialUse({array}, {});
 
   NativeOpExecutioner::execRandom(context, random::ExponentialDistribution, &rng, array->buffer(), array->shapeInfo(),
                                   array->specialBuffer(), array->specialShapeInfo(),
                                   arguments.argumentsAsT(array->dataType()));
-  pm.synchronize();
 
   NDArray::registerSpecialUse({array}, {});
 }
@@ -141,16 +133,17 @@ void RandomLauncher::fillExponential(LaunchContext* context, graph::RandomGenera
 void RandomLauncher::fillLogNormal(LaunchContext* context, graph::RandomGenerator& rng, NDArray* array,
                                    double mean, double stdev) {
   ExtraArguments arguments({mean, stdev});
-  PointersManager pm(context, "fillLogNormal");
 
   NDArray::prepareSpecialUse({array}, {});
 
-  NativeOpExecutioner::execRandom(context, random::GaussianDistribution, &rng, array->buffer(), array->shapeInfo(),
+  // Log-normal is exp(N(mean, stdev)); dispatching GaussianDistribution here made every
+  // LegacyRandomOp(LogNormalDistribution) (graph Node / NativeDynamicShapePlan legacy slots)
+  // return plain Gaussian samples on every backend.
+  NativeOpExecutioner::execRandom(context, random::LogNormalDistribution, &rng, array->buffer(), array->shapeInfo(),
                                   array->specialBuffer(), array->specialShapeInfo(), array->buffer(),
                                   array->shapeInfo(), array->specialBuffer(), array->specialShapeInfo(),
                                   array->buffer(), array->shapeInfo(), array->specialBuffer(),
                                   array->specialShapeInfo(), arguments.argumentsAsT(array->dataType()));
-  pm.synchronize();
 
   NDArray::registerSpecialUse({array}, {});
 }
@@ -158,7 +151,6 @@ void RandomLauncher::fillLogNormal(LaunchContext* context, graph::RandomGenerato
 void RandomLauncher::fillTruncatedNormal(LaunchContext* context, graph::RandomGenerator& rng, NDArray* array,
                                          double mean, double stdev) {
   ExtraArguments arguments({mean, stdev});
-  PointersManager pm(context, "fillTruncatedNormal");
 
   NDArray::prepareSpecialUse({array}, {});
 
@@ -167,7 +159,6 @@ void RandomLauncher::fillTruncatedNormal(LaunchContext* context, graph::RandomGe
       array->specialShapeInfo(), array->buffer(), array->shapeInfo(), array->specialBuffer(), array->specialShapeInfo(),
       array->buffer(), array->shapeInfo(), array->specialBuffer(), array->specialShapeInfo(),
       arguments.argumentsAsT(array->dataType()));
-  pm.synchronize();
 
   NDArray::registerSpecialUse({array}, {});
 }
@@ -175,7 +166,6 @@ void RandomLauncher::fillTruncatedNormal(LaunchContext* context, graph::RandomGe
 void RandomLauncher::fillBinomial(LaunchContext* context, graph::RandomGenerator& rng, NDArray* array,
                                   int trials, double prob) {
   ExtraArguments arguments({(double)trials, prob});
-  PointersManager pm(context, "fillBinomial");
 
   NDArray::prepareSpecialUse({array}, {});
 
@@ -184,7 +174,6 @@ void RandomLauncher::fillBinomial(LaunchContext* context, graph::RandomGenerator
                                   array->shapeInfo(), array->specialBuffer(), array->specialShapeInfo(),
                                   array->buffer(), array->shapeInfo(), array->specialBuffer(),
                                   array->specialShapeInfo(), arguments.argumentsAsT(array->dataType()));
-  pm.synchronize();
 
   NDArray::registerSpecialUse({array}, {});
 }

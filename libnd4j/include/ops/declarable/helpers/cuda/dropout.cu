@@ -19,385 +19,220 @@
 //
 //  @author raver119@gmail.com
 //
-#include <legacy/NativeOps.h>
-#include <memory/cuda/CudaMemoryPool.h>
-#include <ops/declarable/helpers/dropout.h>
+// CUDA implementation of the dropout family - the reference for the contract documented in
+// helpers/dropout.h and mirrored by helpers/cpu/dropout.cpp (same RNG indexing, same noise-shape
+// mapping, binary mask, unscaled output, alpha affine map, exact gradients).
+//
+// The RandomGenerator (16-byte POD) and the noise shape are passed to the kernels BY VALUE: no
+// per-call device allocation, no host->device copy and no device query. Every operand is addressed
+// through its own device shape/strides from specialBuffer() (already shifted to the view base); the
+// linear shortcut (offset == logical index) is used only when the host PROVED every operand a gap-free
+// c-run (shape::strideDescendingCAscendingF + c order) and no noise shape needs the coordinates.
+#include <array/NDArray.h>
 #include <helpers/DebugHelper.h>
-#include <memory>
-#include <vector>
+#include <graph/RandomGeneratorDeviceState.h>
+#include <helpers/shape.h>
+#include <ops/declarable/helpers/dropout.h>
+#include <ops/op_types.h>
+
+#include <algorithm>
+#include <string>
 
 #include "execution/cuda/LaunchDims.h"
 
-
+#if NOT_EXCLUDED(OP_dropout)
 namespace sd {
 namespace ops {
 namespace helpers {
 
-template <typename T>
-static SD_KERNEL void dropoutSimpleKernel(void const* inputBuf, LongType const* inputShape, void* outputBuf,
-                                          LongType const* outputShape, void* maskBuf, LongType const* maskShape,
-                                          double probVal, int inLen, RandomGenerator* nodeRng) {
-  auto tid = blockIdx.x * blockDim.x + threadIdx.x;
-  auto step = blockDim.x * gridDim.x;
-  T const* input = reinterpret_cast<T const*>(inputBuf);
-  T* output = reinterpret_cast<T*>(outputBuf);
-  T* mask = (maskBuf != nullptr) ? reinterpret_cast<T*>(maskBuf) : nullptr;
+// offset == logical C-order linear index for every element of this array.
+static bool dropoutCLinear(NDArray* array) {
+  if (array == nullptr) return true;
+  LongType* shapeInfo = array->shapeInfo();
+  if (!shape::strideDescendingCAscendingF(shapeInfo)) return false;
+  return shape::rank(shapeInfo) <= 1 || shape::order(shapeInfo) == 'c';
+}
 
-  __shared__ LongType inputRank, outputRank, maskRank;
-  __shared__ const LongType *inputShapePtr, *inputStridePtr;
-  __shared__ const LongType *outputShapePtr, *outputStridePtr;
-  __shared__ const LongType *maskShapePtr, *maskStridePtr;
+// Device shape/stride pointers: specialShapeInfo() is device-resident, so only pointer arithmetic with
+// the HOST rank is done here (never dereference the device shape info on the host).
+static const LongType* dropoutDeviceShape(NDArray* array) {
+  return array == nullptr ? nullptr : array->specialShapeInfo() + 1;
+}
+static const LongType* dropoutDeviceStrides(NDArray* array) {
+  return array == nullptr ? nullptr : array->specialShapeInfo() + 1 + array->rankOf();
+}
 
-  if (threadIdx.x == 0) {
-    inputRank = shape::rank(inputShape);
-    inputShapePtr = shape::shapeOf(inputShape);
-    inputStridePtr = shape::stride(inputShape);
-
-    outputRank = shape::rank(outputShape);
-    outputShapePtr = shape::shapeOf(outputShape);
-    outputStridePtr = shape::stride(outputShape);
-
-    if (maskShape != nullptr) {
-      maskRank = shape::rank(maskShape);
-      maskShapePtr = shape::shapeOf(maskShape);
-      maskStridePtr = shape::stride(maskShape);
-    }
+// Grid-stride launch from the named "dropout" launch dims: dims.y = threads per block, dims.x = grid cap.
+// The kernels use no shared memory.
+static dim3 dropoutLaunchDims(LaunchContext* context, LongType length) {
+  const dim3 dims = getLaunchDims("dropout");
+  int maxThreads = 0;
+  const auto attrErr = cudaDeviceGetAttribute(&maxThreads, cudaDevAttrMaxThreadsPerBlock, context->getDeviceID());
+  if (attrErr != cudaSuccess) {
+    std::string msg = "dropout: cannot query the thread limit of device " + std::to_string(context->getDeviceID()) +
+                      ": " + cudaGetErrorString(attrErr);
+    THROW_EXCEPTION(msg.c_str());
   }
-  __syncthreads();
+  if (dims.x == 0 || dims.y == 0 || static_cast<int>(dims.y) > maxThreads) {
+    std::string msg = "dropout: invalid launch dims (GRID_SIZE_DROPOUT=" + std::to_string(dims.x) +
+                      ", BLOCK_SIZE_DROPOUT=" + std::to_string(dims.y) + "); the block size must be in [1, " +
+                      std::to_string(maxThreads) + "] and the grid size positive";
+    THROW_EXCEPTION(msg.c_str());
+  }
+  const LongType threads = dims.y;
+  const LongType blocks = std::min<LongType>((length + threads - 1) / threads, static_cast<LongType>(dims.x));
+  return dim3(static_cast<unsigned int>(blocks), static_cast<unsigned int>(threads), 0);
+}
 
-  LongType inputCoords[SD_MAX_RANK];
-  LongType outputCoords[SD_MAX_RANK];
-  LongType maskCoords[SD_MAX_RANK];
-  LongType inputOffset;
-  LongType outputOffset;
-  LongType maskOffset;
+template <typename T>
+static SD_KERNEL void dropoutForwardKernel(const T* x, const LongType* xStrides, T* z, const LongType* zStrides, T* m,
+                                           const LongType* mStrides, const LongType* shapeOf, const int rank,
+                                           const LongType length, const DropoutNoiseShape noise,
+                                           graph::RandomGenerator rng, const double keepProb, const bool alphaMode,
+                                           const double alpha, const double beta, const double alphaPrime,
+                                           const bool dense, graph::RandomGenerator* activeState) {
+  // Attention uses precisely the ordinary dropout stream, but its seed must be read on
+  // the device for every replay rather than baked into a host kernel argument.
+  if (activeState != nullptr) rng.setNodeSeed(activeState->nodeState());
+  using AccT = typename simdOps::AggregateType<T>::type;
+  const AccT a = static_cast<AccT>(alpha);
+  const AccT b = static_cast<AccT>(beta);
+  const T dropped = alphaMode ? static_cast<T>(a * static_cast<AccT>(alphaPrime) + b) : static_cast<T>(0);
+  const bool needCoords = !dense || noise.rank != 0;
+  LongType coords[SD_MAX_RANK];
 
-  for (LongType e = tid; e < inLen; e += step) {
-    T val = nodeRng->relativeT(e, T(0.f), T(1.f));
-    bool keep = double(val) < probVal;
-
-    INDEX2COORDS(e, outputRank, outputShapePtr, outputCoords);
-    COORDS2INDEX(outputRank, outputStridePtr, outputCoords, outputOffset);
-
-    if (mask != nullptr) {
-      INDEX2COORDS(e, maskRank, maskShapePtr, maskCoords);
-      COORDS2INDEX(maskRank, maskStridePtr, maskCoords, maskOffset);
-      mask[maskOffset] = keep ? T(1) : T(0);
+  for (LongType linear = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; linear < length;
+       linear += static_cast<LongType>(gridDim.x) * blockDim.x) {
+    LongType xOffset = linear, zOffset = linear, mOffset = linear;
+    if (needCoords) INDEX2COORDS(linear, rank, shapeOf, coords);
+    if (!dense) {
+      COORDS2INDEX(rank, xStrides, coords, xOffset);
+      COORDS2INDEX(rank, zStrides, coords, zOffset);
+      if (m != nullptr) COORDS2INDEX(rank, mStrides, coords, mOffset);
     }
-
-    if (keep) {
-      INDEX2COORDS(e, inputRank, inputShapePtr, inputCoords);
-      COORDS2INDEX(inputRank, inputStridePtr, inputCoords, inputOffset);
-      output[outputOffset] = input[inputOffset];
-    }
+    const bool keep = dropoutKeep(rng, dropoutNoiseIndex(noise, rank, coords, linear), keepProb);
+    // read before write: input and output may alias (in-place dropout)
+    const T xValue = x[xOffset];
+    if (keep)
+      z[zOffset] = alphaMode ? static_cast<T>(a * static_cast<AccT>(xValue) + b) : xValue;
+    else
+      z[zOffset] = dropped;
+    if (m != nullptr) m[mOffset] = keep ? static_cast<T>(1) : static_cast<T>(0);
   }
 }
 
+// gradIn = scale * gradOut * mask (mask == nullptr: scale * gradOut). scale == 1 is exact.
+template <typename T>
+static SD_KERNEL void dropoutGradKernel(const T* g, const LongType* gStrides, const T* m, const LongType* mStrides,
+                                        T* z, const LongType* zStrides, const LongType* shapeOf, const int rank,
+                                        const LongType length, const double scale, const bool dense) {
+  using AccT = typename simdOps::AggregateType<T>::type;
+  const AccT s = static_cast<AccT>(scale);
+  LongType coords[SD_MAX_RANK];
+
+  for (LongType linear = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; linear < length;
+       linear += static_cast<LongType>(gridDim.x) * blockDim.x) {
+    LongType gOffset = linear, mOffset = linear, zOffset = linear;
+    if (!dense) {
+      INDEX2COORDS(linear, rank, shapeOf, coords);
+      COORDS2INDEX(rank, gStrides, coords, gOffset);
+      COORDS2INDEX(rank, zStrides, coords, zOffset);
+      if (m != nullptr) COORDS2INDEX(rank, mStrides, coords, mOffset);
+    }
+    AccT value = s * static_cast<AccT>(g[gOffset]);
+    if (m != nullptr) value *= static_cast<AccT>(m[mOffset]);
+    z[zOffset] = static_cast<T>(value);
+  }
+}
 
 template <typename T>
-static void dropoutSimple(LaunchContext* context, NDArray * input, NDArray* output, double probValue,
-                          int seed, NDArray* mask) {
-  RandomGenerator nodeRng(3019L, seed);
-  int inLen = input->lengthOf();
-  RandomGenerator* dRandom;
+static void dropoutForward_(LaunchContext* context, NDArray* input, NDArray* output, NDArray* mask,
+                            const DropoutNoiseShape& noise, LongType seed, double keepProb, bool alphaMode,
+                            double alpha, double beta, double alphaPrime,
+                            graph::RandomGenerator* activeState = nullptr) {
+  const LongType length = input->lengthOf();
+  const dim3 launch = dropoutLaunchDims(context, length);
+  const bool dense = dropoutCLinear(input) && dropoutCLinear(output) && dropoutCLinear(mask);
   auto stream = context->getCudaStream();
+
+  dropoutForwardKernel<T><<<launch.x, launch.y, 0, *stream>>>(
+      reinterpret_cast<const T*>(input->specialBuffer()), dropoutDeviceStrides(input),
+      reinterpret_cast<T*>(output->specialBuffer()), dropoutDeviceStrides(output),
+      mask != nullptr ? reinterpret_cast<T*>(mask->specialBuffer()) : nullptr, dropoutDeviceStrides(mask),
+      dropoutDeviceShape(input), input->rankOf(), length, noise, graph::RandomGenerator(DROPOUT_ROOT_SEED, seed),
+      keepProb, alphaMode, alpha, beta, alphaPrime, dense, activeState);
+  if (!DebugHelper::inGraphCapture(stream))
+    DebugHelper::checkGlobalErrorCode(alphaMode ? "alphaDropoutForwardKernel failed" : "dropoutForwardKernel failed");
+}
+
+template <typename T>
+static void dropoutGrad_(LaunchContext* context, NDArray* gradOut, NDArray* mask, NDArray* gradIn, double scale) {
+  const LongType length = gradIn->lengthOf();
+  const dim3 launch = dropoutLaunchDims(context, length);
+  const bool dense = dropoutCLinear(gradOut) && dropoutCLinear(mask) && dropoutCLinear(gradIn);
+  auto stream = context->getCudaStream();
+
+  dropoutGradKernel<T><<<launch.x, launch.y, 0, *stream>>>(
+      reinterpret_cast<const T*>(gradOut->specialBuffer()), dropoutDeviceStrides(gradOut),
+      mask != nullptr ? reinterpret_cast<const T*>(mask->specialBuffer()) : nullptr, dropoutDeviceStrides(mask),
+      reinterpret_cast<T*>(gradIn->specialBuffer()), dropoutDeviceStrides(gradIn), dropoutDeviceShape(gradIn),
+      gradIn->rankOf(), length, scale, dense);
+  if (!DebugHelper::inGraphCapture(stream)) DebugHelper::checkGlobalErrorCode("dropoutGradKernel failed");
+}
+
+void dropOutFunctor(LaunchContext* context, NDArray* input, NDArray* output, NDArray* mask,
+                    const DropoutNoiseShape& noise, LongType seed, double keepProb) {
+  if (input->lengthOf() == 0) return;
   NDArray::prepareSpecialUse({output, mask}, {input});
-
-  int deviceId = 0;
-  cudaGetDevice(&deviceId);
-  dRandom = reinterpret_cast<RandomGenerator*>(memory::CudaMemoryPool::getInstance().allocate(sizeof(RandomGenerator), deviceId, *stream));
-  if (dRandom == nullptr) {
-    THROW_EXCEPTION("helpers::dropoutSimple: Cannot allocate device memory for random generator.");
-  }
-  auto err = cudaMemcpyAsync(dRandom, &nodeRng, sizeof(RandomGenerator), cudaMemcpyHostToDevice, *stream);
-  if (err) {
-    { std::string msg = "helpers::dropoutSimple: Cannot set up device memory for random generator.; Error code: [" + std::to_string(err) + "]"; THROW_EXCEPTION(msg.c_str()); }
-  }
-
-  void* maskBuf = (mask != nullptr) ? mask->specialBuffer() : nullptr;
-  LongType const* maskShape = (mask != nullptr) ? mask->specialShapeInfo() : nullptr;
-
-  dim3 getDims = getLaunchDims("dropout");
-  dropoutSimpleKernel<T><<<getDims.x, getDims.y, getDims.z, *stream>>>(input->specialBuffer(), input->specialShapeInfo(),
-                                                                       output->specialBuffer(), output->specialShapeInfo(),
-                                                                       maskBuf, maskShape, probValue,
-                                                                       inLen, dRandom);
-  memory::CudaMemoryPool::getInstance().free(dRandom, deviceId, *stream);
+  BUILD_SINGLE_SELECTOR(input->dataType(), dropoutForward_,
+                        (context, input, output, mask, noise, seed, keepProb, false, 1.0, 0.0, 0.0), SD_FLOAT_TYPES);
   NDArray::registerSpecialUse({output, mask}, {input});
 }
 
-template <typename T>
-Status _dropOutFunctor(sd::graph::Context& context, NDArray* input, NDArray* output, NDArray* reduceShape, int seed,
-                       double probValue, NDArray* mask) {
-  if (reduceShape == nullptr) {
-    dropoutSimple<T>(context.launchContext(), input, output, probValue, seed, mask);
-  } else {
-    REQUIRE_TRUE(reduceShape->lengthOf() <= input->rankOf(), 0, "dropout: Noise shape should be fittable to input");
-
-    std::vector<LongType> dims(reduceShape->lengthOf());
-    reduceShape->syncToHost();  // to ensure that follows are actual
-    bool fit = true;
-
-    for (int i = 0; i < dims.size(); i++) {
-      if (fit) {
-        dims[i] = reduceShape->e<LongType>(i);
-        for (int e = 0; e < input->rankOf(); ++e)
-          if (fit)
-            if (input->sizeAt(e) % dims[i]) {
-              fit = false;
-            }
-      }
-    }
-
-    // check dims to fit input
-    REQUIRE_TRUE(fit, 0, "dropout: Noise shape should fit to input rank.");
-    std::unique_ptr<NDArray> chunk(new NDArray('c', dims, output->dataType(), context.launchContext()));
-    float one = 1.f;
-    chunk->assign(one);
-
-    dropoutSimple<T>(context.launchContext(), chunk.get(), chunk.get(), probValue, seed, nullptr);
-    // broadcast chunk to full matrix
-    std::unique_ptr<NDArray> dropOutMultiplier(new NDArray(*input));
-    dropOutMultiplier->assign(one);
-
-    *dropOutMultiplier += *chunk;
-
-    NDArray* ret = (*input) * (*dropOutMultiplier);
-    output->assign(ret);
-    delete ret;
-  }
-
-  return Status::OK;
-}
-
-Status dropOutFunctor(sd::graph::Context& context, NDArray* input, NDArray* output, NDArray* reduceShape, int seed, double probValue, NDArray* mask) {
-  auto xType = input->dataType();
-
-  BUILD_SINGLE_SELECTOR(xType, return _dropOutFunctor, (context, input, output, reduceShape, seed, probValue, mask),
-                        SD_FLOAT_TYPES);
-}
-
-/////////////////////////////////// backpropagations ///////////////////////////////////////////////
-template <typename T>
-static SD_KERNEL void dropoutBPKernel(void* outputBuf, LongType const* outputShape, void* gradOutBuf,
-                                      LongType const* gradOutShape, double probValue) {
-  __shared__ T* output;
-  __shared__ T* input;
-  __shared__ LongType len;
-  __shared__ LongType outputRank, gradOutRank;
-  __shared__ const LongType *outputShapePtr, *outputStridePtr;
-  __shared__ const LongType *gradOutShapePtr, *gradOutStridePtr;
-
-  if (threadIdx.x == 0) {
-    len = shape::length(outputShape);
-
-    output = reinterpret_cast<T*>(outputBuf);
-    input = reinterpret_cast<T*>(gradOutBuf);
-
-    outputRank = shape::rank(outputShape);
-    outputShapePtr = shape::shapeOf(outputShape);
-    outputStridePtr = shape::stride(outputShape);
-
-    gradOutRank = shape::rank(gradOutShape);
-    gradOutShapePtr = shape::shapeOf(gradOutShape);
-    gradOutStridePtr = shape::stride(gradOutShape);
-  }
-  __syncthreads();
-
-  auto tid = blockIdx.x * blockDim.x + threadIdx.x;
-  auto step = blockDim.x * gridDim.x;
-
-  LongType outputCoords[SD_MAX_RANK];
-  LongType gradOutCoords[SD_MAX_RANK];
-  LongType zOffset;
-  LongType gradOutOffset;
-
-  for (LongType e = tid; e < len; e += step) {
-    INDEX2COORDS(e, outputRank, outputShapePtr, outputCoords);
-    COORDS2INDEX(outputRank, outputStridePtr, outputCoords, zOffset);
-
-    INDEX2COORDS(e, gradOutRank, gradOutShapePtr, gradOutCoords);
-    COORDS2INDEX(gradOutRank, gradOutStridePtr, gradOutCoords, gradOutOffset);
-
-    // Scale gradients back if the output wasn't zero
-    if (output[zOffset] != T(0.)) {
-      output[zOffset] = T(input[gradOutOffset] / probValue);
-    }
-  }
-}
-
-template <typename T>
-static Status dropOutFunctorBP_(sd::graph::Context& context, NDArray* input, NDArray* gradOut, NDArray* output,
-                                NDArray* reduceShape, int seed, double probValue, NDArray* mask) {
-  // we're making additional FF run to see how probabilities played out with given seeds
-  auto res = dropOutFunctor(context, input, output, reduceShape, seed, probValue,mask);
-  auto stream = context.launchContext()->getCudaStream();
-
-  NDArray::prepareSpecialUse({output}, {input, gradOut});
-
-
-  if (Status::OK == res) {
-    dim3 launchDims = getLaunchDims("dropout");
-    dropoutBPKernel<T><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
-        output->specialBuffer(), output->specialShapeInfo(), gradOut->specialBuffer(), gradOut->specialShapeInfo(),
-        probValue);
-
-    DebugHelper::checkGlobalErrorCode( "dropout_bp(...) failed");
-
-  }
-  NDArray::registerSpecialUse({output}, {input, gradOut});
-
-  return res;
-}
-
-template <typename T>
-static SD_KERNEL void alphaDropoutSimpleKernel(void const* inputBuf, LongType const* inputShape, void* outputBuf,
-                                               LongType const* outputShape, double probValue, double alpha,
-                                               double alpha1, double beta, int inLen, RandomGenerator* nodeRng) {
-  auto tid = blockIdx.x * blockDim.x + threadIdx.x;
-  auto step = blockDim.x * gridDim.x;
-  T const* input = reinterpret_cast<T const*>(inputBuf);
-  T* output = reinterpret_cast<T*>(outputBuf);
-
-  __shared__ LongType inputRank, outputRank;
-  __shared__ const LongType *inputShapePtr, *inputStridePtr;
-  __shared__ const LongType *outputShapePtr, *outputStridePtr;
-
-  if (threadIdx.x == 0) {
-    inputRank = shape::rank(inputShape);
-    inputShapePtr = shape::shapeOf(inputShape);
-    inputStridePtr = shape::stride(inputShape);
-
-    outputRank = shape::rank(outputShape);
-    outputShapePtr = shape::shapeOf(outputShape);
-    outputStridePtr = shape::stride(outputShape);
-  }
-  __syncthreads();
-
-  LongType inputCoords[SD_MAX_RANK];
-  LongType outputCoords[SD_MAX_RANK];
-  LongType inputOffset;
-  LongType outputOffset;
-
-  for (auto e = tid; e < inLen; e += step) {
-    T val = nodeRng->relativeT(e, T(0.f), T(1.f));
-
-    INDEX2COORDS(e, inputRank, inputShapePtr, inputCoords);
-    COORDS2INDEX(inputRank, inputStridePtr, inputCoords, inputOffset);
-
-    INDEX2COORDS(e, outputRank, outputShapePtr, outputCoords);
-    COORDS2INDEX(outputRank, outputStridePtr, outputCoords, outputOffset);
-
-    output[outputOffset] = (val >= T(probValue)
-                                ? T(alpha * beta + alpha1)
-                                : T(alpha * static_cast<double>(input[inputOffset]) + alpha1));
-  }
-}
-
-template <typename T>
-static void alphaDropoutSimple(LaunchContext* context, NDArray * input, NDArray* output, int seed,
-                               double probValue, double alpha, double alpha1, double beta) {
-  RandomGenerator nodeRng(3019L, seed), *dRandom;
+void dropOutFunctorFromRng(LaunchContext* context, NDArray* input, NDArray* output, NDArray* mask,
+                           graph::RandomGenerator& rng, double keepProb) {
+  if (input->lengthOf() == 0) return;
+  NDArray::prepareSpecialUse({output, mask}, {input});
   auto stream = context->getCudaStream();
-  int deviceId = 0;
-  cudaGetDevice(&deviceId);
-  dRandom = reinterpret_cast<RandomGenerator*>(memory::CudaMemoryPool::getInstance().allocate(sizeof(RandomGenerator), deviceId, *stream));
-  NDArray::prepareSpecialUse({output}, {input});
-  if (dRandom == nullptr) {
-    THROW_EXCEPTION("helpers::alphaDropoutSimple: Cannot allocate device memory for random generator.");
-  }
-  auto err = cudaMemcpyAsync(dRandom, &nodeRng, sizeof(RandomGenerator), cudaMemcpyHostToDevice, *stream);
-  if (err) {
-    { std::string msg = "helpers::alphaDropoutSimple: Cannot set up device memory for random generator.; Error code: [" + std::to_string(err) + "]"; THROW_EXCEPTION(msg.c_str()); }
-  }
-
-  dim3 launchDims = getLaunchDims("dropout");
-  alphaDropoutSimpleKernel<T><<<launchDims.y, launchDims.x, launchDims.z, *stream>>>(
-      input->specialBuffer(), input->specialShapeInfo(), output->specialBuffer(), output->specialShapeInfo(), probValue,
-      alpha, alpha1, beta, output->lengthOf(), dRandom);
-
-  DebugHelper::checkGlobalErrorCode( "alphaDropoutSimpleKernel(...) failed");
-
-  memory::CudaMemoryPool::getInstance().free(dRandom, deviceId, *stream);
-  NDArray::registerSpecialUse({output}, {input});
+  const auto lease = graph::randomStateAcquire(&rng, *stream);
+  const DropoutNoiseShape noise = {};
+  BUILD_SINGLE_SELECTOR(input->dataType(), dropoutForward_,
+                        (context, input, output, mask, noise, LongType(0), keepProb, false,
+                         1.0, 0.0, 0.0, lease.device), SD_FLOAT_TYPES);
+  graph::randomStateAdvance(&rng, lease, *stream, static_cast<uint64_t>(input->lengthOf()));
+  NDArray::registerSpecialUse({output, mask}, {input});
 }
 
-template <typename T>
-static Status alphaDropOutFunctor_(sd::graph::Context& context, NDArray* input, NDArray* output, NDArray* reduceShape, int seed, double probValue, double alpha,
-                                       double alpha1, double beta, NDArray* mask) {
-  if (reduceShape == nullptr) {
-    alphaDropoutSimple<T>(context.launchContext(), input, output, seed, probValue, alpha, alpha1, beta);
-  } else {
-    REQUIRE_TRUE(reduceShape->lengthOf() <= input->rankOf(), 0, "dropout: Noise shape should be fittable to input");
-
-    std::vector<LongType> dims(reduceShape->lengthOf());
-    reduceShape->syncToHost();  // to ensure that follows are actual
-    bool fit = true;
-
-    for (int i = 0; i < dims.size(); i++) {
-      if (fit) {
-        dims[i] = reduceShape->e<LongType>(i);
-        for (int e = 0; e < input->rankOf(); ++e)
-          if (fit)
-            if (input->sizeAt(e) % dims[i]) {
-              fit = false;
-            }
-      }
-    }
-
-    // check dims to fit input
-    REQUIRE_TRUE(fit, 0, "alpha_dropout: Noise shape should fit to input rank.");
-    std::unique_ptr<NDArray> chunk(new NDArray('c', dims, output->dataType(), context.launchContext()));
-    float one = 1.f;
-
-    chunk->assign(one);
-
-    alphaDropoutSimple<T>(context.launchContext(), chunk.get(), chunk.get(), seed, probValue, alpha, alpha1, beta);
-
-    // broadcast chunk to full matrix
-    std::unique_ptr<NDArray> dropOutMultiplier(new NDArray(*input));
-    dropOutMultiplier->assign(one);
-
-    *dropOutMultiplier += *chunk;
-    NDArray* ret = (*input) * (*dropOutMultiplier);
-    output->assign(ret);
-    delete ret;
-  }
-
-  return Status::OK;
-}
-
-template <typename T>
-Status alphaDropOutFunctorBP_(sd::graph::Context& context, NDArray* input, NDArray* gradOut, NDArray* output, NDArray* reduceShape,
-                              int seed, double probValue, double alpha, double alpha1, double beta, NDArray* mask) {
-  auto res = alphaDropOutFunctor(context, input, output, reduceShape, seed, probValue, alpha, alpha1, beta, mask);
-  if (res == Status::OK) {
-    (*output) *= alpha;
-    (*output) *= (*gradOut);
-  }
-  return res;
-}
-
-Status dropOutFunctorBP(sd::graph::Context& context, NDArray* input, NDArray* gradOut, NDArray* output, NDArray* reduceShape,
-                        int seed, double probValue, NDArray* mask) {
-  BUILD_SINGLE_SELECTOR(context.dataType(), return dropOutFunctorBP_,
-                        (context, input, gradOut, output, reduceShape, seed, probValue, mask), SD_FLOAT_TYPES);
-}
-
-Status alphaDropOutFunctor(sd::graph::Context& context, NDArray* input, NDArray* output, NDArray* reduceShape, int seed,
-                           double probValue, double alpha, double alpha1, double beta, NDArray* mask) {
-  BUILD_SINGLE_SELECTOR(context.dataType(), return alphaDropOutFunctor_,
-                        (context, input, output, reduceShape, seed, probValue, alpha, alpha1, beta, mask),
+void alphaDropOutFunctor(LaunchContext* context, NDArray* input, NDArray* output, NDArray* mask,
+                         const DropoutNoiseShape& noise, LongType seed, double keepProb, double alpha, double beta,
+                         double alphaPrime) {
+  if (input->lengthOf() == 0) return;
+  NDArray::prepareSpecialUse({output, mask}, {input});
+  BUILD_SINGLE_SELECTOR(input->dataType(), dropoutForward_,
+                        (context, input, output, mask, noise, seed, keepProb, true, alpha, beta, alphaPrime),
                         SD_FLOAT_TYPES);
+  NDArray::registerSpecialUse({output, mask}, {input});
 }
 
-Status alphaDropOutFunctorBP(sd::graph::Context& context, NDArray* input, NDArray* gradOut, NDArray* output, NDArray* reduceShape, int seed, double probValue,
-                                 double alpha, double alpha1, double beta, NDArray* mask) {
-  BUILD_SINGLE_SELECTOR(context.dataType(), return alphaDropOutFunctorBP_,
-                        (context, input, gradOut, output, reduceShape, seed, probValue, alpha, alpha1, beta,mask),
-                        SD_FLOAT_TYPES);
+// dropout_bp: dL/dx = dL/dy * mask, the exact derivative of the forward y = x * mask. The forward's
+// mask is REUSED as given - re-running the forward here would overwrite it, drop the gradient wherever
+// x == 0 and apply a scale the forward never applied.
+void dropOutFunctorBP(LaunchContext* context, NDArray* gradOut, NDArray* mask, NDArray* gradIn) {
+  if (gradIn->lengthOf() == 0) return;
+  NDArray::prepareSpecialUse({gradIn}, {gradOut, mask});
+  BUILD_SINGLE_SELECTOR(gradIn->dataType(), dropoutGrad_, (context, gradOut, mask, gradIn, 1.0), SD_FLOAT_TYPES);
+  NDArray::registerSpecialUse({gradIn}, {gradOut, mask});
+}
+
+// alpha_dropout_bp: dL/dx = a * dL/dy * mask (dropped elements are the constant a*alphaPrime + b).
+void alphaDropOutFunctorBP(LaunchContext* context, NDArray* gradOut, NDArray* mask, NDArray* gradIn, double alpha) {
+  if (gradIn->lengthOf() == 0) return;
+  NDArray::prepareSpecialUse({gradIn}, {gradOut, mask});
+  BUILD_SINGLE_SELECTOR(gradIn->dataType(), dropoutGrad_, (context, gradOut, mask, gradIn, alpha), SD_FLOAT_TYPES);
+  NDArray::registerSpecialUse({gradIn}, {gradOut, mask});
 }
 
 }  // namespace helpers
 }  // namespace ops
 }  // namespace sd
+#endif

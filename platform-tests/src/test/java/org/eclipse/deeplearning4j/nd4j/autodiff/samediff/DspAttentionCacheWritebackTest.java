@@ -3,10 +3,12 @@
  */
 package org.eclipse.deeplearning4j.nd4j.autodiff.samediff;
 
+import org.bytedeco.javacpp.Pointer;
 import org.eclipse.deeplearning4j.llm.generation.ModelIOConfig;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.UnifiedKvCacheManager;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.execution.DspPlanAssertions;
@@ -14,10 +16,12 @@ import org.nd4j.common.tests.BaseND4JTest;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.nativeblas.NativeOps;
 import org.nd4j.nativeblas.NativeOpsHolder;
 
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -39,8 +43,7 @@ public class DspAttentionCacheWritebackTest extends BaseND4JTest {
     @CsvSource({"0,1,FLOAT", "1,0,FLOAT", "0,1,HALF", "1,0,HALF",
             "1,-1,FLOAT", "1,-1,HALF"})
     void managerCachesAreWrittenAcrossDevices(int callerDevice, int attentionDevice, DataType dtype) {
-        assumeTrue(Nd4j.backends().isCudaAvailable(), "requires CUDA");
-        assumeTrue(Nd4j.getAffinityManager().getNumberOfDevices() >= 2, "requires two CUDA devices");
+        assumeTrue(Nd4j.getAffinityManager().getNumberOfDevices() >= 2, "requires two accelerator devices");
         int savedDevice = Nd4j.getAffinityManager().getDeviceForCurrentThread();
         Nd4j.getAffinityManager().setDeviceForCurrentThread(callerDevice);
         final int capacity = 17;
@@ -117,6 +120,102 @@ public class DspAttentionCacheWritebackTest extends BaseND4JTest {
         }
     }
 
+    /**
+     * Replacing the caller's attention caches after replay is a protected rebind: every
+     * capture is invalidated before staging, so the address baked for the old caches no
+     * longer belongs to a live graph. The re-warm must use the new caches directly and
+     * recapture against them; a REBOUND refresh into the abandoned captured address would
+     * copy each whole cache per call until the segments recapture.
+     */
+    @ParameterizedTest
+    @EnumSource(value = DataType.class, names = {"FLOAT", "HALF"})
+    void replacedCachesRewarmWithoutReboundTraffic(DataType dtype) {
+        try (INDArray firstKeys = Nd4j.zeros(dtype, 1, 4, 1, 2);
+             INDArray firstValues = Nd4j.zeros(dtype, 1, 4, 1, 2);
+             SameDiff sd = SameDiff.create()) {
+            SDVariable q = sd.placeHolder("q", dtype, 1, 1, 1, 2);
+            SDVariable k = sd.placeHolder("k", dtype, 1, 1, 1, 2);
+            SDVariable v = sd.placeHolder("v", dtype, 1, 1, 1, 2);
+            SDVariable keys = sd.placeHolder("keys", dtype, 1, 4, 1, 2);
+            SDVariable values = sd.placeHolder("values", dtype, 1, 4, 1, 2);
+            SDVariable position = sd.placeHolder("position", DataType.LONG);
+            SDVariable bias = sd.placeHolder("bias", dtype, 1, 1, 1, 4);
+            sd.nn.dotProductAttentionV2("out", q, v, k, null, null,
+                    keys, values, position, bias, 1.0, 0.0, false, false);
+            double[] expectedK = new double[8];
+            double[] expectedV = new double[8];
+            for (int iteration = 0; iteration < 12; iteration++) {
+                decodeStep(sd, dtype, firstKeys, firstValues, iteration, expectedK, expectedV);
+            }
+            DspPlanAssertions.assertTotalGraphReplaysAtLeast(sd, 1,
+                    "decode must replay before the caches are replaced");
+            var executor = sd.getOrCreateSession().getDynamicShapePlanExecutor();
+            NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
+            Pointer planHandle = executor.getNativePlanHandle();
+            long planAddress = planHandle.address();
+            Map<String, Long> beforeReplacement = planCounters(nativeOps, planHandle);
+            double[] firstKeysSnapshot = firstKeys.data().asDouble();
+            double[] firstValuesSnapshot = firstValues.data().asDouble();
+
+            try (INDArray secondKeys = firstKeys.dup();
+                 INDArray secondValues = firstValues.dup()) {
+                for (int iteration = 12; iteration < 24; iteration++) {
+                    decodeStep(sd, dtype, secondKeys, secondValues, iteration, expectedK, expectedV);
+                    assertEquals(planAddress, executor.getNativePlanHandle().address(),
+                            "same-shape cache replacement must reuse the native plan");
+                }
+                Map<String, Long> afterReplacement = planCounters(nativeOps, planHandle);
+                String stats = nativeOps.getPlanCaptureStats(planHandle);
+                for (String transfer : STEADY_ZERO_TRANSFERS) {
+                    assertEquals(0L, delta(beforeReplacement, afterReplacement, transfer),
+                            "re-warm after cache replacement must add no " + transfer
+                                    + "; before=" + beforeReplacement + " stats=[" + stats + "]");
+                }
+                assertArrayEquals(firstKeysSnapshot, firstKeys.data().asDouble(), 0.0,
+                        "replaced key cache must not receive later writes");
+                assertArrayEquals(firstValuesSnapshot, firstValues.data().asDouble(), 0.0,
+                        "replaced value cache must not receive later writes");
+            }
+            DspPlanAssertions.assertFullyReplaying(sd, "decode must return to replay after cache replacement");
+            DspPlanAssertions.assertNoCaptureFailures(sd, "attention cache replacement");
+        }
+    }
+
+    /** One cached-attention decode step writing position {@code iteration % 4}. */
+    private static void decodeStep(SameDiff sd, DataType dtype, INDArray keyCache, INDArray valueCache,
+                                   int iteration, double[] expectedK, double[] expectedV) {
+        int pos = iteration % 4;
+        expectedK[2 * pos] = iteration + 1;
+        expectedK[2 * pos + 1] = iteration + 2;
+        expectedV[2 * pos] = 2 * iteration + 1;
+        expectedV[2 * pos + 1] = 2 * iteration + 2;
+        try (INDArray query = Nd4j.zeros(dtype, 1, 1, 1, 2);
+             INDArray key = Nd4j.createFromArray((float) iteration + 1, (float) iteration + 2)
+                     .castTo(dtype).reshape(1, 1, 1, 2);
+             INDArray value = Nd4j.createFromArray((float) (2 * iteration + 1), (float) (2 * iteration + 2))
+                     .castTo(dtype).reshape(1, 1, 1, 2);
+             INDArray cachePosition = Nd4j.scalar(DataType.LONG, pos);
+             INDArray mask = Nd4j.zeros(dtype, 1, 1, 1, 4)) {
+            for (int i = pos + 1; i < 4; i++) mask.putScalar(i, -10000);
+            Map<String, INDArray> feeds = new HashMap<>(Map.of("q", query, "k", key, "v", value,
+                    "keys", keyCache, "values", valueCache, "position", cachePosition, "bias", mask));
+            Map<String, INDArray> result = sd.output(feeds, "out");
+            try {
+                assertArrayEquals(expectedK, keyCache.data().asDouble(), 0.0, "keys step " + iteration);
+                assertArrayEquals(expectedV, valueCache.data().asDouble(), 0.0, "values step " + iteration);
+                double[] expectedOut = new double[2];
+                for (int i = 0; i <= pos; i++) {
+                    expectedOut[0] += expectedV[2 * i] / (pos + 1);
+                    expectedOut[1] += expectedV[2 * i + 1] / (pos + 1);
+                }
+                assertArrayEquals(expectedOut, result.get("out").data().asDouble(),
+                        dtype == DataType.HALF ? 0.1 : 1e-4, "attention output step " + iteration);
+            } finally {
+                result.values().forEach(INDArray::close);
+            }
+        }
+    }
+
     private static UnifiedKvCacheManager initializedManager(DataType dtype, int capacity) {
         UnifiedKvCacheManager manager = new UnifiedKvCacheManager();
         try (INDArray key = Nd4j.zeros(dtype, 1, 1, 1, 2);
@@ -132,8 +231,7 @@ public class DspAttentionCacheWritebackTest extends BaseND4JTest {
     }
 
     private void checkRetainedCaches(int callerDevice, int attentionDevice, DataType dtype) {
-        assumeTrue(Nd4j.backends().isCudaAvailable(), "requires CUDA");
-        assumeTrue(Nd4j.getAffinityManager().getNumberOfDevices() >= 2, "requires two CUDA devices");
+        assumeTrue(Nd4j.getAffinityManager().getNumberOfDevices() >= 2, "requires two accelerator devices");
         int savedDevice = Nd4j.getAffinityManager().getDeviceForCurrentThread();
         // Assigned cases exercise both segment directions. Automatic cases
         // use a larger device-0 feed to keep execution away from the caller cache.
@@ -171,6 +269,15 @@ public class DspAttentionCacheWritebackTest extends BaseND4JTest {
             {
                 double[] expectedK = new double[8];
                 double[] expectedV = new double[8];
+                // Steady-state transfer accounting: once a step has replayed, a
+                // following replayed step of the same plan with the same captured
+                // segments must add no REBOUND copy, no REBOUND write-back and no
+                // state copy-in of the retained caches.
+                Map<String, Long> previousCounters = null;
+                long previousPlanAddress = 0L;
+                int previousReplays = 0;
+                int previousSegments = -1;
+                int steadyIterations = 0;
                 for (int iteration = 0; iteration < 16; iteration++) {
                     int pos = iteration % 4;
                     expectedK[2 * pos] = iteration + 1;
@@ -217,20 +324,97 @@ public class DspAttentionCacheWritebackTest extends BaseND4JTest {
                                 INDArray caller = name.equals("keys") ? keyCache : valueCache;
                                 assertSame(caller, executor.getExternalInputsSnapshot()[index],
                                         "Java must preserve caller state");
-                                assertEquals(callerDevice, nativeOps.dbDeviceId(caller.data().opaqueBuffer()),
-                                        "native execution must preserve caller state device");
+                                // Writable state lives on the device that writes it in place:
+                                // the attention device when assigned, else the device the
+                                // unassigned plan executes on (the thread's device).
+                                int stateHome = attentionDevice >= 0 ? attentionDevice
+                                        : Nd4j.getAffinityManager().getDeviceForCurrentThread();
+                                assertEquals(stateHome, nativeOps.dbDeviceId(caller.data().opaqueBuffer()),
+                                        name + " state must be homed on its consumer device (caller device "
+                                                + callerDevice + ")");
                             }
+                            Pointer planHandle = executor.getNativePlanHandle();
+                            Map<String, Long> counters = planCounters(nativeOps, planHandle);
+                            int replays = DspPlanAssertions.getTotalGraphReplays(sd);
+                            int segments = DspPlanAssertions.getCapturedGraphSegmentCount(sd);
+                            if (previousCounters != null && previousReplays > 0 && replays > previousReplays
+                                    && segments == previousSegments
+                                    && planHandle.address() == previousPlanAddress) {
+                                steadyIterations++;
+                                String stats = nativeOps.getPlanCaptureStats(planHandle);
+                                for (String transfer : STEADY_ZERO_TRANSFERS) {
+                                    assertEquals(0L, delta(previousCounters, counters, transfer),
+                                            "steady replayed step " + iteration + " must add no " + transfer
+                                                    + " (no avoidable per-step KV copy); previous="
+                                                    + previousCounters + " stats=[" + stats + "]");
+                                }
+                                // The state is homed on its writer, so the only state transfer
+                                // left is the probe's cross-device READ of the key cache: one
+                                // copy-in of the freshly written keys per step when the probe
+                                // runs on the other device, none when everything is co-located.
+                                // The read-only replica is never written back.
+                                long expectedStateCopies = attentionDevice >= 0 ? 1L : 0L;
+                                long keyCacheBytes = keyCache.data().length() * keyCache.data().getElementSize();
+                                assertEquals(expectedStateCopies, delta(previousCounters, counters, "stateCopies"),
+                                        "steady replayed step " + iteration + " state copy-ins; previous="
+                                                + previousCounters + " stats=[" + stats + "]");
+                                assertEquals(expectedStateCopies * keyCacheBytes,
+                                        delta(previousCounters, counters, "stateCopyBytes"),
+                                        "steady replayed step " + iteration + " state copy-in bytes; previous="
+                                                + previousCounters + " stats=[" + stats + "]");
+                            }
+                            previousCounters = counters;
+                            previousPlanAddress = planHandle.address();
+                            previousReplays = replays;
+                            previousSegments = segments;
                         } finally {
                             result.values().forEach(INDArray::close);
                         }
                     }
                 }
                 assertTrue(DspPlanAssertions.getTotalGraphReplays(sd) > 0, "stable state replicas must permit replay");
+                assertTrue(steadyIterations > 0, "the retained-cache loop must reach steady-state replay "
+                        + "(consecutive replayed steps on one plan and capture set) to prove zero per-step "
+                        + "KV transfers");
                 DspPlanAssertions.assertNoCaptureFailures(sd, "attention state writeback");
                 DspPlanAssertions.assertNoMidExecutionRecompiles(sd, "fixed-shape attention writeback");
             }
         } finally {
             Nd4j.getAffinityManager().setDeviceForCurrentThread(savedDevice);
         }
+    }
+
+    /**
+     * Transfers a steady replayed step must not add: writable state lives on its consumer
+     * device, so neither REBOUND traffic nor a state write-back may recur per step.
+     */
+    private static final String[] STEADY_ZERO_TRANSFERS = {"reboundCopies", "reboundCopyBytes",
+            "reboundWritebacks", "reboundWritebackBytes", "stateWritebacks", "stateWritebackBytes"};
+
+    /** Every counter the steady assertions read; getPlanCaptureStats must expose each. */
+    private static final String[] REQUIRED_COUNTERS = {"reboundCopies", "reboundCopyBytes",
+            "reboundWritebacks", "reboundWritebackBytes", "stateWritebacks", "stateWritebackBytes",
+            "stateCopies", "stateCopyBytes"};
+
+    /** Integer {@code key=value} counters of getPlanCaptureStats ('|' or space separated). */
+    private static Map<String, Long> planCounters(NativeOps nativeOps, Pointer planHandle) {
+        String stats = nativeOps.getPlanCaptureStats(planHandle);
+        assertNotNull(stats, "getPlanCaptureStats returned null");
+        Map<String, Long> counters = new LinkedHashMap<>();
+        for (String token : stats.trim().split("[|\\s]+")) {
+            int separator = token.indexOf('=');
+            if (separator <= 0) continue;
+            String value = token.substring(separator + 1);
+            if (value.matches("[0-9]+")) counters.put(token.substring(0, separator), Long.parseLong(value));
+        }
+        for (String required : REQUIRED_COUNTERS) {
+            assertTrue(counters.containsKey(required),
+                    "getPlanCaptureStats does not expose " + required + "=: " + stats);
+        }
+        return counters;
+    }
+
+    private static long delta(Map<String, Long> before, Map<String, Long> after, String counter) {
+        return after.get(counter) - before.get(counter);
     }
 }

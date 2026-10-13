@@ -55,6 +55,8 @@ CUSTOM_OP_IMPL(normalize_moments, 3, 2, false, 1, 0) {
     resMeans->applyScalarArr(scalar::Add, shift, resMeans);
   }
 
+  delete squareMeans;
+  delete tempVariances;
   delete shift;
   return Status::OK;
 }

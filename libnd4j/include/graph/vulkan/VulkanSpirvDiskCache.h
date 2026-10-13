@@ -46,6 +46,13 @@ namespace graph {
  * Android runtime. Driver-specific state lives in the Tier-2 VkPipelineCache
  * blob.
  *
+ * Because the key hashes PRE-lowering MLIR, every .meta also records
+ * loweringAbi = LIBND4J_VULKAN_LOWERING_ABI (a build-generated content hash of
+ * the MLIR -> SPIR-V lowering sources, cmake/GenerateVulkanLoweringAbi.cmake).
+ * Every load -- bundle, override and global cache -- requires it to equal this
+ * runtime's value, so SPIR-V produced by a different lowering is a miss. The
+ * writable global cache additionally requires the exact native build.
+ *
  * Directories (each resolved: configured value → ~/.kompile/cache/vulkan/<leaf>
  * → relative fallback when $HOME is empty):
  *   cache:    read/write,  leaf "spirv_cache"
@@ -70,6 +77,7 @@ class SD_LIB_EXPORT VulkanSpirvDiskCache {
     bool fp64 = false;
     bool int64 = false;
     bool int8 = false;
+    bool int16 = false;
   };
 
   /** Tier-1 enabled AND not bypassed by alwaysCompile. */
@@ -127,6 +135,14 @@ class SD_LIB_EXPORT VulkanSpirvDiskCache {
                     uint32_t pushConstantBytes, const DeviceCapsKey& caps,
                     const std::string& mlirModuleStr);
 
+  /** Same atomic v4 writer, with an explicit bundle-generation destination. */
+  static bool storeToDirectory(
+      const std::string& directory, const std::string& key, const std::string& opName,
+      const std::vector<uint32_t>& bytecode,
+      const std::vector<uint32_t>& descriptorBindings,
+      uint32_t pushConstantBytes, const DeviceCapsKey& caps,
+      const std::string& mlirModuleStr);
+
   /** Resolved Tier-1 directories. */
   static std::string cacheDir();
   static std::string overrideDir();
@@ -148,7 +164,8 @@ class SD_LIB_EXPORT VulkanSpirvDiskCache {
   static bool loadFromDir(const std::string& dir, const std::string& key,
                           const std::string& opName,
                           std::vector<uint32_t>& bytecode,
-                          std::vector<uint32_t>& descriptorBindings);
+                          std::vector<uint32_t>& descriptorBindings,
+                          bool requireCurrentNativeBuild = false);
 };
 
 }  // namespace graph

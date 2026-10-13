@@ -201,7 +201,6 @@ void ConvolutionUtils::pooling3dBP(graph::Context& block, NDArray& input, NDArra
                                   NDArray& gradI, const LongType kD, const LongType kH, const LongType kW, const LongType sD, const LongType sH,
                                   const LongType sW, const LongType pD, const LongType pH, const LongType pW, const LongType dD, const LongType dH,
                                   const LongType dW, const int poolingMode, const int extraParam0) {
- PointersManager manager(block.launchContext(), "pooling3dBP");
  dim3 poolingDims = getPoolingDims(gradO.lengthOf(),gradO.rankOf());
  // Allocate gradI device buffer before zeroing (same bug as pooling2dBP):
  // nullify() is a no-op when special()==nullptr; prepareSpecialUse must run first.
@@ -215,8 +214,6 @@ void ConvolutionUtils::pooling3dBP(graph::Context& block, NDArray& input, NDArra
       gradI.specialShapeInfo(), kD, kH, kW, sD, sH, sW, pD, pH, pW, dD, dH, dW, poolingMode, extraParam0),
      SD_FLOAT_TYPES);
  NDArray::registerSpecialUse({&gradI}, {&input, &gradO});
-
- manager.synchronize();
 }
 
 }  // namespace ops

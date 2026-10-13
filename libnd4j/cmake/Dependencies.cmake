@@ -1601,10 +1601,11 @@ function(setup_mps)
     # Check for Metal framework availability
     find_library(METAL_FRAMEWORK Metal)
     find_library(MPS_FRAMEWORK MetalPerformanceShaders)
+    find_library(MPS_GRAPH_FRAMEWORK MetalPerformanceShadersGraph)
     find_library(FOUNDATION_FRAMEWORK Foundation)
 
-    if(NOT METAL_FRAMEWORK OR NOT MPS_FRAMEWORK)
-        message(WARNING "Metal or MetalPerformanceShaders framework not found")
+    if(NOT METAL_FRAMEWORK OR NOT MPS_FRAMEWORK OR NOT MPS_GRAPH_FRAMEWORK)
+        message(WARNING "Metal, MetalPerformanceShaders or MetalPerformanceShadersGraph framework not found")
         return()
     endif()
 
@@ -1613,7 +1614,7 @@ function(setup_mps)
     message(STATUS "   MPS Framework: ${MPS_FRAMEWORK}")
 
     set(HAVE_MPS TRUE PARENT_SCOPE)
-    set(MPS_LIBRARIES ${METAL_FRAMEWORK} ${MPS_FRAMEWORK} ${FOUNDATION_FRAMEWORK} PARENT_SCOPE)
+    set(MPS_LIBRARIES ${METAL_FRAMEWORK} ${MPS_FRAMEWORK} ${MPS_GRAPH_FRAMEWORK} ${FOUNDATION_FRAMEWORK} PARENT_SCOPE)
 
     add_compile_definitions(HAVE_MPS=1)
 
@@ -1719,7 +1720,7 @@ function(setup_triton)
     if(SD_VULKAN)
         set(_TRITON_CONSUMER_KIND "VULKAN_SPIRV")
         set(_TRITON_BUILDS_COMPILER FALSE)
-    elseif(SD_CUDA OR SD_HIP OR SD_LEVEL_ZERO)
+    elseif(SD_CUDA OR SD_LEVEL_ZERO)
         set(_TRITON_CONSUMER_KIND "GPU_EMITTER")
         set(_TRITON_BUILDS_COMPILER TRUE)
     elseif(SD_CPU)
@@ -1728,7 +1729,7 @@ function(setup_triton)
     else()
         message(FATAL_ERROR
             "SD_TRITON=ON has no compiler-package routing for the selected backend. "
-            "Expected SD_CPU, SD_CUDA/SD_HIP/SD_LEVEL_ZERO, or SD_VULKAN.")
+            "Expected SD_CPU, SD_CUDA/SD_LEVEL_ZERO, or SD_VULKAN.")
     endif()
     # Both restored and freshly produced packages satisfy MLIR discovery
     # without building or linking a Triton compiler that was not requested.
@@ -1754,6 +1755,11 @@ function(setup_triton)
         MLIRGPUTransforms
         MLIRGPUToSPIRV
         MLIRMathToSPIRV
+        # BF16 legalization (VulkanPipelineCache VulkanBf16StoragePass):
+        # arith-emulate-unsupported-floats, bf16 expansion patterns and
+        # math-extend-to-supported-types.
+        MLIRArithTransforms
+        MLIRMathTransforms
         MLIRSPIRVTransforms
         MLIRSPIRVSerialization)
     set(SD_TRITON_VULKAN_STATIC_MLIR_TARGETS
@@ -1869,6 +1875,8 @@ function(setup_triton)
         "${TRITON_LLVM_INSTALL_DIR}/lib/libMLIRGPUTransforms.a"
         "${TRITON_LLVM_INSTALL_DIR}/lib/libMLIRGPUToSPIRV.a"
         "${TRITON_LLVM_INSTALL_DIR}/lib/libMLIRMathToSPIRV.a"
+        "${TRITON_LLVM_INSTALL_DIR}/lib/libMLIRArithTransforms.a"
+        "${TRITON_LLVM_INSTALL_DIR}/lib/libMLIRMathTransforms.a"
         "${TRITON_LLVM_INSTALL_DIR}/lib/libMLIRSPIRVTransforms.a"
         "${TRITON_LLVM_INSTALL_DIR}/lib/libMLIRSPIRVSerialization.a"
         "${TRITON_LLVM_INSTALL_DIR}/lib/libLLVMSupport.a")
@@ -2183,8 +2191,8 @@ function(setup_triton)
         if(SD_CUDA)
             list(APPEND TRITON_CODEGEN_BACKENDS "nvidia")
         endif()
-        # AMD backend: only when ZLUDA targets AMD, or native HIP build
-        if(SD_HIP OR (SD_ZLUDA AND ZLUDA_TARGET_BACKEND STREQUAL "AMD"))
+        # AMD backend: AMD GPUs run through the ZLUDA CUDA build.
+        if(SD_ZLUDA AND ZLUDA_TARGET_BACKEND STREQUAL "AMD")
             list(APPEND TRITON_CODEGEN_BACKENDS "amd")
         endif()
         # Intel codegen belongs only to the native Level Zero backend.

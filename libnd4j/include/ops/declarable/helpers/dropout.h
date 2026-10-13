@@ -22,23 +22,69 @@
 #ifndef __DROP_OUT_HELPERS__
 #define __DROP_OUT_HELPERS__
 #include <array/NDArray.h>
-#include <graph/Context.h>
+#include <execution/LaunchContext.h>
+#include <graph/RandomGenerator.h>
 #include <system/op_boilerplate.h>
 
 namespace sd {
 namespace ops {
 namespace helpers {
 
-SD_LIB_HIDDEN Status dropOutFunctor(Context& context, NDArray* input, NDArray* output, NDArray* reduceShape,
-                                        int seed, double probValue, NDArray* mask);
-SD_LIB_HIDDEN Status dropOutFunctorBP(Context& context, NDArray* input, NDArray* gradOut, NDArray* output,
-                                          NDArray* reduceShape, int seed, double probValue, NDArray* mask);
-SD_LIB_HIDDEN Status alphaDropOutFunctor(Context& context, NDArray* input, NDArray* output,
-                                             NDArray* reduceShape, int seed, double probValue, double alpha,
-                                             double alpha1, double beta, NDArray* mask);
-SD_LIB_HIDDEN Status alphaDropOutFunctorBP(Context& context, NDArray* input, NDArray* gradOut,
-                                               NDArray* output, NDArray* reduceShape, int seed, double probValue,
-                                               double alpha, double alpha1, double beta, NDArray* mask);
+// Dropout family contract, shared by the CPU and CUDA helpers so both backends draw the SAME mask:
+//   * rng            = RandomGenerator(DROPOUT_ROOT_SEED, seed) (node seed 0 maps to the generator's default)
+//   * noise index n  = the logical C-order linear index of the element when there is no noise shape,
+//                      otherwise the C-order linear index of the element's coordinates projected onto the
+//                      right-aligned noise shape (coordinate 0 on every noise dim of size 1)
+//   * keep(n)        = keepProb >= 1 || rng.relativeT<float>(n) < keepProb   (float draw for every dtype)
+//   * mask           = keep ? 1 : 0 (binary), broadcast over the noise-shape dims of size 1
+//   * dropout        : out = keep ? x : 0                                     (unscaled)
+//   * alpha_dropout  : out = keep ? a * x + b : a * alphaPrime + b
+//   * dropout_bp     : gradIn = gradOut * mask   (gradOut exactly when keepProb == 1)
+//   * alpha_dropout_bp: gradIn = a * gradOut * mask (a * gradOut when keepProb == 1)
+// Every operand is addressed through its own shape/strides, so views of any layout are valid.
+static constexpr LongType DROPOUT_ROOT_SEED = 3019L;
+
+// Right-aligned noise shape, passed BY VALUE to the kernels (no device allocation). rank == 0 means
+// "no noise shape": the mask is drawn per element.
+struct DropoutNoiseShape {
+  int rank;
+  LongType dims[SD_MAX_RANK];
+};
+
+SD_INLINE SD_HOST_DEVICE LongType dropoutNoiseIndex(const DropoutNoiseShape& noise, const int rank,
+                                                     const LongType* coords, const LongType linear) {
+  if (noise.rank == 0) return linear;
+  LongType n = 0;
+  for (int d = 0; d < noise.rank; d++) {
+    const int axis = rank - noise.rank + d;
+    n = n * noise.dims[d] + (noise.dims[d] == 1 ? 0 : coords[axis]);
+  }
+  return n;
+}
+
+SD_INLINE SD_HOST_DEVICE bool dropoutKeep(graph::RandomGenerator& rng, const LongType n, const double keepProb) {
+  return keepProb >= 1.0 || static_cast<double>(rng.relativeT<float>(n)) < keepProb;
+}
+
+// out = keep ? x : 0; mask (optional) = keep ? 1 : 0.
+SD_LIB_HIDDEN void dropOutFunctor(LaunchContext* context, NDArray* input, NDArray* output, NDArray* mask,
+                                  const DropoutNoiseShape& noise, LongType seed, double keepProb);
+#if defined(SD_CUDA)
+// Stateful attention dropout: the device reads the active generator's node seed, using the
+// SAME fixed-root dropout stream as dropOutFunctor, then advances the active generator once.
+// No host seed read (or host wait) is permitted here, including under graph capture.
+SD_LIB_HIDDEN void dropOutFunctorFromRng(LaunchContext* context, NDArray* input, NDArray* output, NDArray* mask,
+                                        graph::RandomGenerator& rng, double keepProb);
+#endif
+// out = keep ? a * x + b : a * alphaPrime + b; mask (optional) = keep ? 1 : 0.
+SD_LIB_HIDDEN void alphaDropOutFunctor(LaunchContext* context, NDArray* input, NDArray* output, NDArray* mask,
+                                       const DropoutNoiseShape& noise, LongType seed, double keepProb, double alpha,
+                                       double beta, double alphaPrime);
+// gradIn = gradOut * mask (mask == nullptr: gradIn = gradOut).
+SD_LIB_HIDDEN void dropOutFunctorBP(LaunchContext* context, NDArray* gradOut, NDArray* mask, NDArray* gradIn);
+// gradIn = alpha * gradOut * mask (mask == nullptr: gradIn = alpha * gradOut).
+SD_LIB_HIDDEN void alphaDropOutFunctorBP(LaunchContext* context, NDArray* gradOut, NDArray* mask, NDArray* gradIn,
+                                         double alpha);
 
 }  // namespace helpers
 }  // namespace ops

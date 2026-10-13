@@ -76,6 +76,13 @@ public class VulkanWorkspace extends Nd4jWorkspace {
     private int deviceSlotCursor;
     private VulkanWorkspaceManager workspaceManager;
 
+    /**
+     * Drawn once: the deallocator service keys its reference map by this id and
+     * removes the entry by it after deallocation, so it must not change between calls.
+     */
+    private final long uniqueId = BASE_VULKAN_WORKSPACE_ID
+            + VulkanRuntime.getInstance().deallocatorService().nextValue();
+
     public VulkanWorkspace(@NonNull WorkspaceConfiguration configuration) {
         this(configuration, DEFAULT_ID, VulkanRuntime.getInstance().currentDevice());
     }
@@ -466,8 +473,7 @@ public class VulkanWorkspace extends Nd4jWorkspace {
 
     @Override
     public long getUniqueId() {
-        return BASE_VULKAN_WORKSPACE_ID
-                + VulkanRuntime.getInstance().deallocatorService().nextValue();
+        return uniqueId;
     }
 
     @Override

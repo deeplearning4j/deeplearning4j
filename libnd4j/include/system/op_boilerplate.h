@@ -2350,6 +2350,7 @@
   sd::Status hostValidateAndExecute(sd::graph::Context& block);
 #define SD_DECLARABLE_OP_EXECUTION_IMPL(NAME)                                  \
   sd::Status SD_BACKEND_OPS_CLASS(NAME)::validateAndExecute(sd::graph::Context&) {          \
+    THROW_EXCEPTION("op '" #NAME "' has no Vulkan-native validateAndExecute (host body not compiled into the Vulkan artifact)"); \
     return sd::Status::KERNEL_FAILURE;                                          \
   }                                                                             \
   template <typename HostImplementation>                                       \
@@ -2361,12 +2362,67 @@
   sd::Status SD_BACKEND_OPS_CLASS(NAME)::validateAndExecute(sd::graph::Context& block)
 #endif
 
+// Ops carrying OP_TRAIT_NATIVE_HOST_LOOP (e.g. autoregressive_decode) run a
+// host-orchestrated control loop around backend-owned plan execution rather
+// than a bounded Vulkan catalog/SPIR-V kernel; VulkanEagerExecutor bypasses
+// the per-op catalog for them and calls validateAndExecute() directly on
+// every backend (see DeclarableOp.h's VulkanEagerExecutor friend grant).
+// SD_DECLARABLE_OP_EXECUTION_IMPL's SD_VULKAN branch above exists to stop an
+// *ordinary* op's real body - which may reference CPU/CUDA-only helper code
+// never compiled into the Vulkan shared library - from ever being
+// instantiated/linked there; it does this by making validateAndExecute() a
+// constant KERNEL_FAILURE stub and parking the real body in an uninstantiated
+// template (hostValidateAndExecute) the compiler never emits. A
+// NATIVE_HOST_LOOP op is the opposite case: its body (and the specific
+// helper translation units it calls) is *required* to already be compiled
+// and linked into the Vulkan artifact - see MainBuildFlow.cmake's
+// _vulkan_host_generation_helpers allowlist for autoregressive_decode's own
+// helper - so parking it behind the same never-instantiated template makes
+// VulkanEagerExecutor's direct validateAndExecute() call always return the
+// stub's hardcoded KERNEL_FAILURE before any of that body ever runs, with no
+// exception and no published diagnostic (exactly the "op 'autoregressive_decode'
+// returned status 50" symptom this was traced back to). DECLARE_CUSTOM_OP_NATIVE_HOST_LOOP
+// and NATIVE_HOST_LOOP_OP_IMPL below opt such ops out of the stub/template
+// split and declare/define validateAndExecute() directly, identically to the
+// non-Vulkan branch above, on every backend. The declaration/definition is
+// written inline in each of those two macros rather than factored into its
+// own parameterless macro: JavaCPP's header parser binds any parameterless
+// object-like macro as a Java constant accessor, which does not compile when
+// the macro body is a statement rather than a value expression (every
+// preset that parses this header - CPU, CUDA, TPU, Vulkan, minimal - hits
+// this the same way). Macros with parameters, like
+// SD_DECLARABLE_OP_EXECUTION_IMPL(NAME) above, aren't affected.
+
 #define DECLARE_OP(NAME, NIN, NOUT, INPLACEABLE)                                               \
   SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN                                  \
   class SD_LIB_EXPORT NAME : public sd::ops::DeclarableOp {                                    \
    public:                                                                                     \
     NAME();                                                                                    \
     sd::ShapeList* calculateOutputShape(sd::ShapeList* inputShape, sd::graph::Context& block); \
+                                                                                               \
+   protected:                                                                                  \
+    void registerTypes();                                                                      \
+    SD_DECLARABLE_OP_EXECUTION_METHODS                                  \
+  };                                                                                           \
+  SD_BACKEND_OPS_INLINE_NAMESPACE_END \
+  REGISTER_H(NAME)
+
+// The *_EMPTY_EXECUTE declaration variants below are identical to their base
+// macro except that the op overrides emptyHandling() -> EMPTY_EXECUTE. The
+// default EMPTY_SKIP makes DeclarableOp::execute return Status::OK without
+// running the op whenever ANY input is empty, leaving a caller-provided output
+// unwritten. Ops whose result is defined (and non-empty) for an empty input --
+// e.g. the scatter family, where empty indices mean z = the input (or zeros for
+// scatter_nd) -- must use these so their own body handles the empty input. Such
+// a body must itself return early for an empty output (nothing to write), the
+// same no-op every Vulkan/CUDA zero-length launch takes.
+#define DECLARE_OP_EMPTY_EXECUTE(NAME, NIN, NOUT, INPLACEABLE)                                 \
+  SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN                                  \
+  class SD_LIB_EXPORT NAME : public sd::ops::DeclarableOp {                                    \
+   public:                                                                                     \
+    NAME();                                                                                    \
+    sd::ShapeList* calculateOutputShape(sd::ShapeList* inputShape, sd::graph::Context& block); \
+    samediff::EmptyHandling emptyHandling() override { return samediff::EmptyHandling::EMPTY_EXECUTE; } \
                                                                                                \
    protected:                                                                                  \
     void registerTypes();                                                                      \
@@ -2505,6 +2561,22 @@
   SD_BACKEND_OPS_INLINE_NAMESPACE_END \
   REGISTER_H(NAME)
 
+// DECLARE_CONFIGURABLE_OP with emptyHandling() -> EMPTY_EXECUTE (see DECLARE_OP_EMPTY_EXECUTE).
+#define DECLARE_CONFIGURABLE_OP_EMPTY_EXECUTE(NAME, NIN, NOUT, INPLACEABLE, TARGS, IARGS)      \
+  SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN                                  \
+  class SD_LIB_EXPORT NAME : public sd::ops::DeclarableOp {                                    \
+   public:                                                                                     \
+    NAME();                                                                                    \
+    sd::ShapeList* calculateOutputShape(sd::ShapeList* inputShape, sd::graph::Context& block); \
+    samediff::EmptyHandling emptyHandling() override { return samediff::EmptyHandling::EMPTY_EXECUTE; } \
+                                                                                               \
+   protected:                                                                                  \
+    void registerTypes();                                                                      \
+    SD_DECLARABLE_OP_EXECUTION_METHODS                                  \
+  };                                                                                           \
+  SD_BACKEND_OPS_INLINE_NAMESPACE_END \
+  REGISTER_H(NAME)
+
 #define CONFIGURABLE_OP_IMPL(NAME, NIN, NOUT, INPLACEABLE, TARGS, IARGS)                                              \
   SD_BACKEND_OPS_CLASS(NAME)::NAME() : sd::ops::DeclarableOp(NIN, NOUT, #NAME, INPLACEABLE, TARGS, IARGS){};                                \
   REGISTER_C(NAME)                                                                                                    \
@@ -2573,10 +2645,53 @@
   SD_BACKEND_OPS_INLINE_NAMESPACE_END \
   REGISTER_H(NAME)
 
+// DECLARE_CUSTOM_OP with emptyHandling() -> EMPTY_EXECUTE (see DECLARE_OP_EMPTY_EXECUTE).
+#define DECLARE_CUSTOM_OP_EMPTY_EXECUTE(NAME, NIN, NOUT, INPLACEABLE, TARGS, IARGS)            \
+  SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN                                  \
+  class SD_LIB_EXPORT NAME : public sd::ops::DeclarableCustomOp {                              \
+   protected:                                                                                  \
+    void registerTypes();                                                                      \
+    SD_DECLARABLE_OP_EXECUTION_METHODS                                             \
+                                                                                               \
+   public:                                                                                     \
+    NAME();                                                                                    \
+    sd::ShapeList* calculateOutputShape(sd::ShapeList* inputShape, sd::graph::Context& block); \
+    samediff::EmptyHandling emptyHandling() override { return samediff::EmptyHandling::EMPTY_EXECUTE; } \
+  };                                                                                           \
+  SD_BACKEND_OPS_INLINE_NAMESPACE_END \
+  REGISTER_H(NAME)
+
 #define CUSTOM_OP_IMPL(NAME, NIN, NOUT, INPLACEABLE, TARGS, IARGS)                           \
   SD_BACKEND_OPS_CLASS(NAME)::NAME() : sd::ops::DeclarableCustomOp(NIN, NOUT, #NAME, INPLACEABLE, TARGS, IARGS){}; \
   REGISTER_C(NAME)                                                                           \
   SD_DECLARABLE_OP_EXECUTION_IMPL(NAME)
+
+// Identical to DECLARE_CUSTOM_OP/CUSTOM_OP_IMPL except validateAndExecute()
+// is always the directly-defined, real body on every backend, never the
+// Vulkan stub/uninstantiated-template split. Use this pair only for ops
+// that declare OP_TRAIT_NATIVE_HOST_LOOP and whose own translation unit(s)
+// are already admitted into the Vulkan build (e.g. via MainBuildFlow.cmake's
+// _vulkan_host_generation_helpers allowlist). The validateAndExecute()
+// declaration/definition is written inline here rather than via its own
+// parameterless macro - see the comment above DECLARE_OP for why.
+#define DECLARE_CUSTOM_OP_NATIVE_HOST_LOOP(NAME, NIN, NOUT, INPLACEABLE, TARGS, IARGS)         \
+  SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN                                  \
+  class SD_LIB_EXPORT NAME : public sd::ops::DeclarableCustomOp {                              \
+   protected:                                                                                  \
+    void registerTypes();                                                                      \
+    sd::Status validateAndExecute(sd::graph::Context& block);                                  \
+                                                                                               \
+   public:                                                                                     \
+    NAME();                                                                                    \
+    sd::ShapeList* calculateOutputShape(sd::ShapeList* inputShape, sd::graph::Context& block); \
+  };                                                                                           \
+  SD_BACKEND_OPS_INLINE_NAMESPACE_END \
+  REGISTER_H(NAME)
+
+#define NATIVE_HOST_LOOP_OP_IMPL(NAME, NIN, NOUT, INPLACEABLE, TARGS, IARGS)                 \
+  SD_BACKEND_OPS_CLASS(NAME)::NAME() : sd::ops::DeclarableCustomOp(NIN, NOUT, #NAME, INPLACEABLE, TARGS, IARGS){}; \
+  REGISTER_C(NAME)                                                                           \
+  sd::Status SD_BACKEND_OPS_CLASS(NAME)::validateAndExecute(sd::graph::Context& block)
 
 // this declaration MUST follow DECLARE_CUSTOM_OP
 #define DECLARE_SHAPE_FN(NAME) \

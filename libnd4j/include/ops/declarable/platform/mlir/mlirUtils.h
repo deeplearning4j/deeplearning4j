@@ -22,7 +22,7 @@
 #include <graph/Context.h>
 #include <system/RequirementsHelper.h>
 
-#ifdef HAVE_MLIR
+#if defined(HAVE_MLIR) && HAVE_MLIR
 #include <mlir/runtime/MLIREngine.h>
 #endif
 
@@ -38,7 +38,7 @@ SD_BACKEND_PLATFORMS_INLINE_NAMESPACE_BEGIN
 
 /// Check if MLIR JIT is available and enabled for this build
 inline bool mlirEnabled() {
-#ifdef HAVE_MLIR
+#if defined(HAVE_MLIR) && HAVE_MLIR
     return true;
 #else
     return false;
@@ -47,7 +47,7 @@ inline bool mlirEnabled() {
 
 /// Check if MLIR JIT engine is initialized
 inline bool mlirInitialized() {
-#ifdef HAVE_MLIR
+#if defined(HAVE_MLIR) && HAVE_MLIR
     return mlir_runtime::MLIREngine::getInstance().isInitialized();
 #else
     return false;
@@ -56,7 +56,7 @@ inline bool mlirInitialized() {
 
 /// Initialize MLIR JIT engine if not already done
 inline bool initializeMlir() {
-#ifdef HAVE_MLIR
+#if defined(HAVE_MLIR) && HAVE_MLIR
     return mlir_runtime::MLIREngine::getInstance().initialize();
 #else
     return false;
@@ -153,7 +153,46 @@ inline bool allInputsSupportedMlirType(graph::Context& context) {
     return true;
 }
 
-#ifdef HAVE_MLIR
+/// The simple MLIR kernels bind every operand as a FLAT unit-stride view of buffer(). Elementwise
+/// lowerings are therefore exact only when every operand is dense and laid out exactly like the
+/// output (same shape AND strides, no broadcast), so flat index i is the same logical element in
+/// every operand. `ref` is the output.
+inline bool mlirDenseSameLayout(NDArray* ref, NDArray* other) {
+    return ref != nullptr && other != nullptr &&
+           shape::strideDescendingCAscendingF(const_cast<LongType*>(ref->shapeInfo())) &&
+           shape::haveSameShapeAndStrides(ref->shapeInfo(), other->shapeInfo());
+}
+
+#if defined(HAVE_MLIR) && HAVE_MLIR
+
+/// Establish compilation before admitting a helper (never after-start fallback): compile (or hit the
+/// cache, which also memoizes failures) for exactly the operands IMPL will pass to executeMlir.
+inline bool mlirKernelCompiles(const std::string& opName, const std::vector<NDArray*>& inputs) {
+    auto& engine = mlir_runtime::MLIREngine::getInstance();
+    if (!engine.isInitialized() && !engine.initialize()) return false;
+    std::vector<std::vector<int64_t>> shapes;
+    std::vector<int> types;
+    for (auto* input : inputs) {
+        if (input == nullptr) return false;
+        shapes.push_back(getShape(input));
+        types.push_back(static_cast<int>(input->dataType()));
+    }
+    auto kernel = engine.getOrCompile(opName, shapes, types);
+    return kernel != nullptr && kernel->isValid();
+}
+
+/// Admission for a float unary elementwise/activation kernel: FLOAT32/DOUBLE only (HALF/BFLOAT16
+/// native activations compute in float and round once; the JIT would round per arithmetic op),
+/// output of the input's dtype with the identical dense layout, above the JIT size threshold, and
+/// the kernel compiled for exactly these operands.
+inline bool mlirUnaryFloatUsable(const std::string& kernel, NDArray* input, NDArray* output) {
+    if (input == nullptr || output == nullptr) return false;
+    if (input->dataType() != FLOAT32 && input->dataType() != DOUBLE) return false;
+    if (output->dataType() != input->dataType()) return false;
+    if (input->lengthOf() < MLIR_MIN_TENSOR_SIZE) return false;
+    if (!mlirDenseSameLayout(output, input)) return false;
+    return mlirKernelCompiles(kernel, {input});
+}
 
 /// Execute operation via MLIR JIT (simple version for ops that don't need extra params)
 /// @param opName Name of the operation
@@ -195,75 +234,25 @@ inline Status executeMlir(
     return Status::OK;
 }
 
-/// Execute operation via MLIR JIT with extended params extracted from context.
-/// Use this for ops that need iArgs/tArgs/bArgs/outputShapes (convolution, shape, data movement, etc.)
-/// @param opName Name of the operation
-/// @param context Operation context (iArgs, tArgs, bArgs extracted automatically)
-/// @param inputs Input NDArrays
-/// @param outputs Output NDArrays
-/// @return Status::OK on success
-inline Status executeMlirEx(
-    const std::string& opName,
-    graph::Context& context,
-    const std::vector<NDArray*>& inputs,
-    const std::vector<NDArray*>& outputs) {
-
-    auto& engine = mlir_runtime::MLIREngine::getInstance();
-
-    if (!engine.isInitialized() && !engine.initialize()) {
-        return Status::BAD_ARGUMENTS; // mlir error: "Failed to initialize MLIR engine");
-    }
-
-    // Get input shapes and types
-    std::vector<std::vector<int64_t>> inputShapes;
-    std::vector<int> inputTypes;
-    for (auto* input : inputs) {
-        inputShapes.push_back(getShape(input));
-        inputTypes.push_back(static_cast<int>(input->dataType()));
-    }
-
-    // Build extended params from context
-    mlir_runtime::MlirOpParams params;
-    params.numOutputs = static_cast<int>(outputs.size());
-
-    // Extract output shapes
-    for (auto* output : outputs) {
-        if (output != nullptr) {
-            params.outputShapes.push_back(getShape(output));
-        }
-    }
-
-    // Extract integer args
-    if (context.getIArguments() != nullptr) {
-        auto* iArgs = context.getIArguments();
-        params.iArgs.assign(iArgs->begin(), iArgs->end());
-    }
-
-    // Extract float args
-    if (context.getTArguments() != nullptr) {
-        auto* tArgs = context.getTArguments();
-        params.tArgs.assign(tArgs->begin(), tArgs->end());
-    }
-
-    // Extract boolean args
-    if (context.getBArguments() != nullptr) {
-        auto* bArgs = context.getBArguments();
-        params.bArgs.assign(bArgs->begin(), bArgs->end());
-    }
-
-    // Get or compile kernel with extended params
-    auto kernel = engine.getOrCompile(opName, inputShapes, inputTypes, params);
-    if (!kernel || !kernel->isValid()) {
-        return Status::BAD_ARGUMENTS; // mlir error: "Failed to compile MLIR kernel for " + opName);
-    }
-
-    // Execute kernel
-    if (!kernel->execute(inputs, outputs)) {
-        return Status::BAD_ARGUMENTS; // mlir error: "Failed to execute MLIR kernel for " + opName);
-    }
-
-    return Status::OK;
-}
+/// No MLIR declarable helper forwards a declarable op's iArgs/tArgs/bArgs to the engine's params
+/// overload. The former reduce/, nn/, blas/, loss/, image/, embedding/, shape/ and rnn/ helpers did,
+/// and none of them was both exact and faster than native (a usable helper always preempts native;
+/// a CHECK-admitted op whose kernel fails to compile fails the op):
+///   reduce_sum/mean/prod/max/min: dims and keepDims ignored -- a partial reduction wrote only out[0]
+///     -- single-threaded scalar loops vs the threaded native reductions; integer max/min admitted
+///     and never compiled. reduce_variance/stdev/norm2/logsumexp: no lowering at all.
+///   conv2d/depthwise_conv2d/deconv2d: declarable iArgs (kH,kW,sH,sW,...) read as sH,sW,pH,pW,dH,dW,
+///     no bias, no SAME/format handling; conv1d/deconv3d/maxpool2d/avgpool2d built an empty kernel
+///     (output unwritten, status OK); conv3dnew/sconv2d/maxpool3dnew/avgpool3dnew never compiled.
+///   batchnorm: no lowering. layer_norm: gain/bias and axes ignored. *_bp: CHECK hard-wired false.
+///   matmul: transposes/alpha/beta ignored, naive loop vs BLAS. xw_plus_b: bias dropped.
+///   losses, rgb_to_grs, segment_*, RNN cells: never compiled; resize/colour ops and unique: generic
+///     copy of input 0; onehot: zero fill.
+///   reshape/transpose/concat/slice/strided_slice/tile/split/stack/unstack: flat-copy lowerings that
+///     are exact only for axis 0 / identity permutations (concat dropped its last input), where the
+///     native op is a view or a threaded memcpy.
+///   gather/embedding_lookup: exact, but a per-element single-threaded loop vs the native
+///     parallel row memcpy.
 
 #endif // HAVE_MLIR
 

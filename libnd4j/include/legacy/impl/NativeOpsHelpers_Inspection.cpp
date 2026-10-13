@@ -9,6 +9,7 @@
 
 #include <helpers/DebugHelper.h>
 #include <legacy/NativeOps.h>
+#include <system/common.h>
 
 #if defined(SD_VULKAN)
 #error "Vulkan inspectArray must be provided by the Vulkan device ABI"

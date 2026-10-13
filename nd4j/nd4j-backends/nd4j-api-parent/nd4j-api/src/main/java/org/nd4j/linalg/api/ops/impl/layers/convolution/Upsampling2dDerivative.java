@@ -38,21 +38,24 @@ import java.util.List;
 public class Upsampling2dDerivative extends DynamicCustomOp {
 
     protected boolean nchw;
-    protected int scaleH;
-    protected int scaleW;
 
     public Upsampling2dDerivative() {}
 
-    public Upsampling2dDerivative(SameDiff sameDiff, SDVariable input, SDVariable gradient, boolean nchw, int scaleH, int scaleW) {
+    /**
+     * The native op reads a single integer argument, INT_ARG(0) isNCHW (1 = NCHW, 0 = NHWC), and takes the scale
+     * factors from the shapes of the input and the gradient. Handing it the scale factors first made it read
+     * scaleH as the layout flag.
+     */
+    public Upsampling2dDerivative(SameDiff sameDiff, SDVariable input, SDVariable gradient, boolean nchw) {
         super(null, sameDiff, new SDVariable[]{input, gradient});
-
         this.nchw = nchw;
-        this.scaleH = scaleH;
-        this.scaleW = scaleW;
-
-        addIArgument(scaleH);
-        addIArgument(scaleW);
         addIArgument(nchw ? 1 : 0);
+    }
+
+    @Override
+    public void configureFromArguments() {
+        if(iArguments.size() > 0)
+            nchw = iArguments.get(0) != 0;
     }
 
     @Override

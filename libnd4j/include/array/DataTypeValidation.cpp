@@ -222,7 +222,7 @@ namespace sd {
         }
 
         // Add build configuration info with better diagnosis
-#if defined(SD_SELECTIVE_TYPES)
+#if defined(SD_SELECTIVE_TYPES) && SD_SELECTIVE_TYPES
         oss << "\nBuild configuration: Selective types enabled";
 
         // List the define flags that would enable missing types
@@ -285,7 +285,7 @@ namespace sd {
 #if defined(HAS_LONG)
             oss << " HAS_LONG";
 #endif
-#if defined(SD_SELECTIVE_TYPES)
+#if defined(SD_SELECTIVE_TYPES) && SD_SELECTIVE_TYPES
             oss << " SD_SELECTIVE_TYPES";
 #endif
 
@@ -319,10 +319,10 @@ namespace sd {
 
         oss << "=== DATA TYPE VALIDATION BUILD INFO ===\n";
 
-#if defined(SD_SELECTIVE_TYPES)
-        oss << "Build type: Selective types (SD_SELECTIVE_TYPES defined)\n";
+#if defined(SD_SELECTIVE_TYPES) && SD_SELECTIVE_TYPES
+        oss << "Build type: Selective types (SD_SELECTIVE_TYPES=1)\n";
 #else
-        oss << "Build type: All types (SD_SELECTIVE_TYPES not defined)\n";
+        oss << "Build type: All types (SD_SELECTIVE_TYPES=0)\n";
 #endif
 
         oss << "Total possible types: " << typeNames_.size() << "\n";

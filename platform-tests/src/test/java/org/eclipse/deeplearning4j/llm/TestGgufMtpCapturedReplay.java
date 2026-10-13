@@ -25,6 +25,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
@@ -57,6 +58,10 @@ public class TestGgufMtpCapturedReplay {
                 var w = graph.constant("w", weights);
                 x.castTo(DataType.FLOAT).mmul(w.castTo(DataType.FLOAT)).rename("out");
                 graph.setOutputs("out");
+                // A compiled range never spans a device boundary, and default placement splits
+                // even this 3-slot plan across GPUs by the free memory each has left.
+                graph.compileDynamicShapePlan("out").assignDevices(Collections.singletonMap(
+                        Nd4j.getAffinityManager().getDeviceForCurrentThread(), 1L));
                 for (int step = 1; step <= 8; step++) {
                     for (int col = 0; col < 3; col++) input.putScalar(new long[]{0, col}, step * (col + 1));
                     INDArray out = graph.output(Map.of("x", input), "out").get("out");

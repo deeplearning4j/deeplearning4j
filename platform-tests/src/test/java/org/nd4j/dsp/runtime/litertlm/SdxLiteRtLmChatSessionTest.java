@@ -7,11 +7,10 @@ package org.nd4j.dsp.runtime.litertlm;
 import org.junit.jupiter.api.Test;
 
 import java.nio.file.Paths;
-import java.util.Arrays;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class SdxLiteRtLmChatSessionTest {
 
@@ -37,9 +36,25 @@ class SdxLiteRtLmChatSessionTest {
     @Test
     void exposesNoConfigurableCpuOrGpuBackend() {
         assertEquals("npu", SdxLiteRtLmChatSession.BACKEND);
-        assertFalse(Arrays.stream(SdxLiteRtLmChatSession.Builder.class
-                        .getDeclaredMethods())
-                .anyMatch(method -> method.getName().equals("backend")));
+
+        // Every knob the builder offers, fully configured: none of them can steer the session
+        // off the NPU. On a host that is not a Google Tensor G5 the session must fail closed
+        // before any native loading instead of falling back to a CPU or GPU backend.
+        SdxLiteRtLmChatSession.Builder builder =
+                SdxLiteRtLmChatSession.builder(
+                                Paths.get("model.litertlm"),
+                                Paths.get("dispatch"))
+                        .cacheDirectory(Paths.get("cache"))
+                        .systemMessage("system")
+                        .contextTokens(512)
+                        .maxOutputTokens(64)
+                        .sampler(40, 0.9f, 0.8f, 1)
+                        .enableBenchmark(false);
+
+        UnsupportedOperationException refused =
+                assertThrows(UnsupportedOperationException.class, builder::build);
+        assertTrue(refused.getMessage().contains("Tensor G5"),
+                "Refusal must name the only supported NPU target: " + refused.getMessage());
     }
 
     @Test

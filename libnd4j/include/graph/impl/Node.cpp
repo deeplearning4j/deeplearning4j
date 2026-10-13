@@ -22,6 +22,7 @@
 #include <array/NDArrayFactory.h>
 #include <graph/FlatUtils.h>
 #include <graph/Node.h>
+#include <system/common.h>
 #include <ops/declarable/LegacyBroadcastBoolOp.h>
 #include <ops/declarable/LegacyBroadcastOp.h>
 #include <ops/declarable/LegacyIndexReduceOp.h>
@@ -572,12 +573,14 @@ sd::graph::Node::~Node() {
   try {
     if (_extraParams != nullptr) delete[] _extraParams;
   } catch (...) {
+    safeSetErrorContext(1, "Node destructor: failed to delete extra parameters");
     sd_debug("Node::~Node: Exception deleting _extraParams\n", "");
   }
 
   try {
     if (_dim != nullptr) delete[] _dim;
   } catch (...) {
+    safeSetErrorContext(1, "Node destructor: failed to delete dimensions");
     sd_debug("Node::~Node: Exception deleting _dim\n", "");
   }
 
@@ -586,6 +589,7 @@ sd::graph::Node::~Node() {
       Node::deleteOpByType(_opType, _customOp);
     }
   } catch (...) {
+    safeSetErrorContext(1, "Node destructor: failed to delete custom operation");
     sd_debug("Node::~Node: Exception deleting custom op\n", "");
   }
 }
@@ -680,6 +684,7 @@ void sd::graph::Node::deleteOpByType(::graph::OpType opType, void* op) {
         THROW_EXCEPTION("Bad opType passed in");
     }
   } catch (...) {
+    safeSetErrorContext(1, "Node::deleteOpByType: failed to delete operation");
     sd_debug("Node::deleteOpByType: Exception deleting op of type %d - possible heap corruption\n", opType);
   }
 }

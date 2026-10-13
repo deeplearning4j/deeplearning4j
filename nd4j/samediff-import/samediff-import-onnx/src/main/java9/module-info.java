@@ -23,4 +23,5 @@ open module samediff.modelimport.onnx {
     exports org.nd4j.samediff.frameworkimport.onnx.rule.tensor;
     provides org.nd4j.samediff.frameworkimport.ImportGraphHolder with org.nd4j.samediff.frameworkimport.onnx.OnnxImportGraph;
     provides org.nd4j.samediff.frameworkimport.opdefs.OpDescriptorLoader with org.nd4j.samediff.frameworkimport.onnx.opdefs.OnnxOpDescriptorLoader;
+    provides org.nd4j.autodiff.samediff.serde.OnnxExportProvider with org.nd4j.samediff.frameworkimport.onnx.export.OnnxExportProviderImpl;
 }

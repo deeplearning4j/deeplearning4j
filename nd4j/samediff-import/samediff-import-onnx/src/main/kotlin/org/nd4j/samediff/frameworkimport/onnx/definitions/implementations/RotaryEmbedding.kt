@@ -21,6 +21,7 @@ package org.nd4j.samediff.frameworkimport.onnx.definitions.implementations
 
 import org.nd4j.autodiff.samediff.SDVariable
 import org.nd4j.autodiff.samediff.SameDiff
+import org.nd4j.autodiff.samediff.VariableType
 import org.nd4j.autodiff.samediff.internal.SameDiffOp
 import org.nd4j.linalg.api.buffer.DataType
 import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedRoPE
@@ -28,36 +29,36 @@ import org.nd4j.linalg.factory.Nd4j
 import org.nd4j.samediff.frameworkimport.ImportGraph
 import org.nd4j.samediff.frameworkimport.hooks.PreImportHook
 import org.nd4j.samediff.frameworkimport.hooks.annotations.PreHookRule
+import org.nd4j.samediff.frameworkimport.onnx.importer.OnnxDeclaredShapes
 import org.nd4j.samediff.frameworkimport.registry.OpMappingRegistry
 import org.nd4j.shade.protobuf.GeneratedMessageV3
 import org.nd4j.shade.protobuf.ProtocolMessageEnum
 
 /**
- * Implementation of Microsoft ONNX RotaryEmbedding operation.
+ * Imports RotaryEmbedding, both the com.microsoft contrib op and ai.onnx RotaryEmbedding-23, onto
+ * fused_rope with cos/sin rows gathered by position.
  *
- * RotaryEmbedding applies rotary position embedding (RoPE) to the input tensor.
- * This is commonly used in modern LLMs like LLaMA, Mistral, etc.
+ * com.microsoft (https://github.com/microsoft/onnxruntime/blob/main/docs/ContribOperators.md#RotaryEmbedding):
+ * - inputs: input [B,S,hidden] or [B,N,S,H]; position_ids, either one start position p0 (scalar
+ *   or 1 element, giving positions p0..p0+S-1) or [B,S]; cos_cache and sin_cache [maxPos, w].
+ * - the head size is 2w unless rotary_embedding_dim is set. Then it is hidden/num_heads, and the
+ *   caches must be rotary_embedding_dim/2 wide, because onnxruntime reads position p at the flat
+ *   offset p*rotary_embedding_dim/2.
+ * - scale is accepted and unused, as in onnxruntime.
  *
- * Reference: https://github.com/microsoft/onnxruntime/blob/main/docs/ContribOperators.md#RotaryEmbedding
+ * ai.onnx RotaryEmbedding-23 (https://onnx.ai/onnx/operators/onnx__RotaryEmbedding.html):
+ * - inputs: X [B,N,S,H] or [B,S,hidden] (num_heads required); cos_cache and sin_cache, which are
+ *   [maxPos, w] when position_ids [B,S] is given and [B,S,w] when it is not. Only their first
+ *   rotary_embedding_dim/2 columns are used.
  *
- * The operation computes (for non-interleaved, split-based formulation):
- * x1, x2 = split(input, 2, axis=-1)  // split head_dim into two halves
- * y1 = x1 * cos - x2 * sin
- * y2 = x1 * sin + x2 * cos
- * output = concat(y1, y2, axis=-1)
+ * Both rotate the first rotary_embedding_dim channels of every head (the whole head when it is
+ * 0), as halves or, with interleaved=1, as adjacent pairs, and pass the other channels through.
+ * fused_rope takes [B,S,heads,H]: 3D input is split into heads, and 4D input is viewed as
+ * [B*N,S,1,H] for a start position, or as [B,N*S,1,H] with the cos/sin rows repeated per head.
  *
- * Inputs:
- * - input: Input tensor [batch, seq_len, num_heads, head_dim] or [batch, num_heads, seq_len, head_dim]
- * - position_ids: Position indices [batch, seq_len]
- * - cos_cache: Cached cosine values
- * - sin_cache: Cached sine values
- *
- * Attributes:
- * - interleaved: Whether head_dim is interleaved (default: 0)
- * - is_packed_batching: Whether batch is packed (default: 0)
- * - num_heads: Number of attention heads (default: 0 - infer from input)
- * - rotary_embedding_dim: Dimension for rotary embedding (default: 0 - use head_dim)
- * - scale: Scaling factor (default: 1.0)
+ * Ranks come from the variable itself or, for an intermediate, from the shape the graph declares
+ * for it ([OnnxDeclaredShapes]). A contract the lowering cannot honour is rejected at import; a
+ * rank the import has to assume is checked when the graph runs.
  *
  * @author Adam Gibson
  */
@@ -73,130 +74,184 @@ class RotaryEmbedding : PreImportHook {
         importGraph: ImportGraph<GeneratedMessageV3, GeneratedMessageV3, GeneratedMessageV3, GeneratedMessageV3, GeneratedMessageV3, GeneratedMessageV3, ProtocolMessageEnum>,
         dynamicVariables: Map<String, GeneratedMessageV3>
     ): Map<String, List<SDVariable>> {
+        val inputs = op.inputsToOp
+        val input = sd.getVariable(inputs[0])
+        // Position ids are integers and caches are not, which tells the two input orders apart.
+        val microsoft = sd.getVariable(inputs[1]).dataType().isIntType
+        fun unsupported(reason: String): Nothing = throw IllegalArgumentException(
+                "RotaryEmbedding ${op.name} (${if (microsoft) "com.microsoft" else "ai.onnx"}): $reason")
 
-        val input = sd.getVariable(op.inputsToOp[0])
-        val positionIds = sd.getVariable(op.inputsToOp[1])
-        val cosCache = sd.getVariable(op.inputsToOp[2])
-        val sinCache = sd.getVariable(op.inputsToOp[3])
-
-        // Get attributes
-        val interleaved = (attributes.getOrDefault("interleaved", 0) as Number).toInt() != 0
-        val scale = (attributes.getOrDefault("scale", 1.0) as Number).toDouble()
-        val rotaryDim = (attributes.getOrDefault("rotary_embedding_dim", 0) as Number).toInt()
-        var numHeads = (attributes.getOrDefault("num_heads", 0) as Number).toInt()
-
-        // Gather cos and sin values based on position_ids
-        // cos_cache/sin_cache shape is [max_seq, head_dim/2] per ONNX RotaryEmbedding spec
-        var cos = sd.gather(cosCache, positionIds, 0)
-        var sin = sd.gather(sinCache, positionIds, 0)
-        // After gather: [batch, seq, half_head_dim] e.g. [1, 283, 32]
-
-        // Determine the actual head dimension from cos_cache
-        val cosArr = sd.getArrForVarName(cosCache.name())
-        val actualHeadDimVar: SDVariable
-        if (cosArr != null) {
-            val halfHeadDim = cosArr.shape()[cosArr.rank() - 1]
-            actualHeadDimVar = sd.constant(Nd4j.scalar(halfHeadDim * 2))
+        val positionIds: SDVariable?
+        val cosCache: SDVariable
+        val sinCache: SDVariable
+        if (microsoft) {
+            positionIds = sd.getVariable(inputs[1])
+            cosCache = sd.getVariable(inputs[2])
+            sinCache = sd.getVariable(inputs[3])
         } else {
-            val cosShapeVar = sd.shape(cosCache)
-            val cosRankVar = sd.rank(cosCache)
-            val halfHeadDimVar = sd.gatherNd(cosShapeVar, sd.expandDims(sd.math.sub(cosRankVar, sd.constant(1)), 0))
-            actualHeadDimVar = sd.math.mul(halfHeadDimVar, sd.constant(Nd4j.scalar(2L)))
+            cosCache = sd.getVariable(inputs[1])
+            sinCache = sd.getVariable(inputs[2])
+            positionIds = inputs.getOrNull(3)?.takeIf { it.isNotEmpty() }?.let { sd.getVariable(it) }
         }
 
-        // Get input shape dynamically
-        val inputShapeVar = sd.shape(input)
-        val originalInputShapeVar = inputShapeVar
+        fun attr(name: String) = (attributes[name] as? Number)?.toLong() ?: 0L
+        val interleaved = attr("interleaved") == 1L
+        val numHeads = attr("num_heads")
+        val rotaryDim = attr("rotary_embedding_dim")
+        if (attr("is_packed_batching") == 1L) unsupported("is_packed_batching=1 is not supported")
+        if (rotaryDim < 0 || rotaryDim % 2 != 0L) unsupported("rotary_embedding_dim=$rotaryDim must be even")
+        if (microsoft && rotaryDim > 0 && numHeads <= 0) unsupported("rotary_embedding_dim=$rotaryDim needs num_heads")
 
-        val idx0 = sd.constant(Nd4j.scalar(0L))
-        val idx1 = sd.constant(Nd4j.scalar(1L))
-        val batchSize = sd.gather(inputShapeVar, idx0, 0)
-        val seqLen = sd.gather(inputShapeVar, idx1, 0)
+        val inputShape = knownShape(input)
+        val cosShape = knownShape(cosCache)
+        val sinShape = knownShape(sinCache)
+        val pidShape = positionIds?.let { knownShape(it) }
+        // Undeclared, com.microsoft input is taken as [B,S,hidden], and ai.onnx input as [B,N,S,H]
+        // unless it carries num_heads, which only 3D input needs.
+        val rank = inputShape?.size ?: if (microsoft || numHeads > 0) 3 else 4
+        if (rank != 3 && rank != 4) unsupported("input must be 3D or 4D, got shape ${inputShape.contentToString()}")
+        if (!microsoft && rank == 3 && numHeads <= 0) unsupported("3D input needs num_heads")
 
-        // Reshape input to 4D: [batch, seq, num_heads, actual_head_dim]
-        val negOne = sd.constant(Nd4j.scalar(-1L))
-        val targetShape = sd.stack(0, batchSize, seqLen, negOne, actualHeadDimVar)
-        val workingInput = sd.reshape(input, targetShape)
+        val cacheRank = if (microsoft || positionIds != null) 2 else 3
+        for ((name, shape) in listOf("cos_cache" to cosShape, "sin_cache" to sinShape)) {
+            if (shape != null && shape.size != cacheRank) {
+                unsupported("$name must be ${cacheRank}D here, got shape ${shape.contentToString()}")
+            }
+        }
+        val width = known(cosShape, cacheRank - 1)
+        val sinWidth = known(sinShape, cacheRank - 1)
+        if (width != null && sinWidth != null && width != sinWidth) {
+            unsupported("cos_cache is $width wide but sin_cache is $sinWidth wide")
+        }
+        // com.microsoft takes one start position (scalar or 1 element) or [B,S]; ai.onnx takes [B,S].
+        val startPosition = microsoft && pidShape != null && pidShape.size < 2
+        if (pidShape != null && pidShape.size != 2 && !(startPosition && (known(pidShape, 0) ?: 1L) == 1L)) {
+            unsupported("position_ids must be ${if (microsoft) "one start position or " else ""}[batch, sequence], " +
+                    "got shape ${pidShape.contentToString()}")
+        }
 
-        // Determine ropeType: 0=standard (non-interleaved), 1=NeoX (interleaved)
+        val hidden = if (rank == 3) known(inputShape, 2) else null
+        // Channels per head, where the import can tell. Without rotary_embedding_dim, com.microsoft
+        // defines the head by the cache: twice its width.
+        val head: Long? = when {
+            microsoft && rotaryDim == 0L -> width?.times(2)
+            rank == 4 -> known(inputShape, 3)
+            else -> hidden?.let {
+                if (it % numHeads != 0L) unsupported("hidden size $it is not a multiple of num_heads=$numHeads")
+                it / numHeads
+            }
+        }
+        if (rotaryDim > 0 && head != null && rotaryDim > head) {
+            unsupported("rotary_embedding_dim=$rotaryDim exceeds the head size $head")
+        }
+        val rotated = if (rotaryDim > 0) rotaryDim else head
+        if (rotated != null && rotated % 2 != 0L) unsupported("cannot rotate an odd number ($rotated) of channels")
+        if (microsoft) {
+            // onnxruntime walks the input in heads of exactly `head` channels.
+            if (rank == 3 && rotaryDim == 0L && hidden != null && head != null &&
+                    (hidden % head != 0L || (numHeads > 0 && numHeads * head != hidden))) {
+                unsupported("hidden size $hidden is not ${if (numHeads > 0) "num_heads=$numHeads" else "a whole number of"} " +
+                        "heads of $head channels (twice the cache width)")
+            }
+            val n = if (rank == 4) known(inputShape, 1) else null
+            val h = if (rank == 4) known(inputShape, 3) else null
+            if (rotaryDim == 0L && h != null && head != null && h != head) {
+                unsupported("[B,N,S,H] input has H=$h but heads of $head channels (twice the cache width)")
+            }
+            if (numHeads > 0 && n != null && numHeads != n) unsupported("[B,N,S,H] input has N=$n but num_heads=$numHeads")
+            if (rotaryDim > 0 && width != rotaryDim / 2) {
+                unsupported("the cache is ${width?.let { "$it wide" } ?: "of unknown width"} but rotary_embedding_dim=$rotaryDim; " +
+                        "onnxruntime reads position p at the flat offset p*${rotaryDim / 2}, which is row p only " +
+                        "for a ${rotaryDim / 2}-wide cache")
+            }
+        } else if (rotated != null && width != null && width < rotated / 2) {
+            unsupported("the cache is $width wide, narrower than the ${rotated / 2} columns that rotate $rotated channels")
+        }
+
+        fun scalar(value: Long) = sd.constant(Nd4j.scalar(value))
+        // The value in the shape given by dims. When the graph runs it insists that the value has exactly
+        // as many elements, which a reshape alone would not: it spreads a single element over any shape.
+        // Two copies of the value fill twice the shape only when the value has exactly its elements.
+        fun insist(guard: String, value: SDVariable, vararg dims: SDVariable): SDVariable {
+            val copies = sd.reshape(sd.generateNewVarName("${op.name}/$guard", 0), sd.concat(0, value, value),
+                    sd.stack(0, scalar(2), *dims))
+            return sd.gather(copies, scalar(0), 0)
+        }
+        // Without a declared rank, the graph insists on the assumed one.
+        val inputShapeVar = if (inputShape != null) sd.shape(input) else
+            insist("expects_rank_$rank", sd.shape(input), scalar(rank.toLong()))
+        fun sizeOf(axis: Int) = sd.gather(inputShapeVar, scalar(axis.toLong()), 0)
+        val seqAxis = if (rank == 4) 2 else 1
+
+        var cos = cosCache
+        var sin = sinCache
+        if (positionIds != null) {
+            val ids = when {
+                startPosition -> {
+                    // Positions p0 .. p0+S-1, shared by every batch row. Nothing declares how many
+                    // elements a 1D start position has, so the graph insists on one.
+                    val start = if (pidShape!!.size == 1 && known(pidShape, 0) == null)
+                        insist("expects_one_start_position", positionIds, scalar(1))
+                    else positionIds
+                    sd.math.add(sd.range(scalar(0), sizeOf(seqAxis), scalar(1), DataType.INT64), start)
+                }
+                // Nothing declares their rank, so the graph insists on one per token, read as [B,S].
+                pidShape == null -> insist("expects_one_position_per_token", positionIds, sizeOf(0), sizeOf(seqAxis))
+                else -> positionIds
+            }
+            cos = sd.gather(cosCache, ids, 0)
+            sin = sd.gather(sinCache, ids, 0)
+        }
+        if (!microsoft && rotated != null && width != rotated / 2) {
+            // Only the first rotated/2 columns take part; slicing to them also fails a narrower cache at run time.
+            val half = (rotated / 2).toInt()
+            cos = sd.slice(cos, intArrayOf(0, 0, 0), -1, -1, half)
+            sin = sd.slice(sin, intArrayOf(0, 0, 0), -1, -1, half)
+        }
+        if (rank == 4 && !startPosition) {
+            // [B,N,S,H] is viewed as [B,N*S,1,H], so every head needs its own copy of the [B,S] rows.
+            val reps = sd.stack(0, scalar(1), sizeOf(1), scalar(1))
+            cos = sd.tile(cos, reps)
+            sin = sd.tile(sin, reps)
+        }
+
+        fun headVar() = when {
+            head != null -> scalar(head)
+            rank == 4 -> sizeOf(3)
+            else -> sd.math.mul(sd.sizeAt(cosCache, -1), scalar(2))
+        }
+        val target = when {
+            rank == 3 && microsoft && rotaryDim == 0L -> sd.stack(0, sizeOf(0), sizeOf(1), scalar(-1), headVar())
+            rank == 3 -> sd.stack(0, sizeOf(0), sizeOf(1), scalar(numHeads), scalar(-1))
+            startPosition -> sd.stack(0, scalar(-1), sizeOf(2), scalar(1), headVar())
+            else -> sd.stack(0, sizeOf(0), scalar(-1), scalar(1), headVar())
+        }
+        val heads = sd.reshape(input, target)
+
+        // Whatever the constant names suggest, fused_rope type 1 rotates adjacent pairs and type 0 the two halves.
         val ropeType = if (interleaved) FusedRoPE.ROPE_TYPE_NEOX else FusedRoPE.ROPE_TYPE_STANDARD
-
-        // Use fused_rope op with pre-computed cos/sin — single CUDA kernel
-        // replaces split + 4*mul + sub + add + concat (10 ops → 1 op)
-        var result = FusedRoPE(sd, workingInput, cos, sin, ropeType).outputVariable()
-
-        // Apply scaling
-        if (scale != 1.0) {
-            result = sd.math.mul(result, scale)
+        // fused_rope rotates every channel it is given, so channels past rotary_embedding_dim bypass it.
+        val roped = if (rotaryDim == 0L || rotaryDim == head) {
+            FusedRoPE(sd, heads, cos, sin, ropeType).outputVariable()
+        } else {
+            val split = rotaryDim.toInt()
+            val rotatedPart = FusedRoPE(sd, sd.slice(heads, intArrayOf(0, 0, 0, 0), -1, -1, -1, split),
+                    cos, sin, ropeType).outputVariable()
+            sd.concat(3, rotatedPart, sd.slice(heads, intArrayOf(0, 0, 0, split), -1, -1, -1, -1))
         }
 
-        // Reshape back to original shape (3D or 4D)
-        result = sd.reshape(result, originalInputShapeVar)
-
+        val result = sd.reshape(roped, inputShapeVar)
         result.rename(outputNames[0])
         return mapOf(outputNames[0] to listOf(result))
     }
 
-    /**
-     * Rotate half for non-interleaved format.
-     * Split into first and second half, negate second half, and swap.
-     * This version uses dynamic shape operations for compatibility with symbolic shapes.
-     */
-    private fun rotateHalf(sd: SameDiff, x: SDVariable): SDVariable {
-        // For dynamic shapes, we use a different approach:
-        // Split the tensor along the last axis into two equal parts
-        // Then concatenate [-second_half, first_half]
-
-        // Use split with num_split=2 to split into two halves along the last axis
-        val splitOutputs = sd.split(x, 2, -1)
-        val x1 = splitOutputs[0]  // First half
-        val x2 = splitOutputs[1]  // Second half
-
-        // Return [-x2, x1]
-        val negX2 = sd.math.neg(x2)
-        return sd.concat(-1, negX2, x1)
+    /** The variable's own shape, or the shape the graph declares for it; -1 marks an unknown dimension. */
+    private fun knownShape(variable: SDVariable): LongArray? {
+        OnnxDeclaredShapes.of(variable.name())?.let { return it }
+        val shape = variable.shape ?: return null
+        // A placeholder declared without a shape reports an empty one, which says nothing about its rank.
+        return if (shape.isEmpty() && variable.variableType == VariableType.PLACEHOLDER) null else shape
     }
 
-    /**
-     * Rotate half for interleaved format.
-     * Pairs (x0, x1) become (-x1, x0).
-     * This version handles dynamic shapes by using reshape with -1 dimension.
-     */
-    private fun rotateHalfInterleaved(sd: SameDiff, x: SDVariable): SDVariable {
-        // Get the shape dynamically
-        val xShape = sd.shape(x)
-        val rank = sd.size(xShape)
-
-        // Get all dimensions except the last one, and the last dimension
-        // Reshape to [..., lastDim/2, 2]
-        // Use gather to get lastDim, then divide by 2
-        val lastDimIdx = sd.math.sub(rank, sd.constant(1))
-        val lastDim = sd.gatherNd(xShape, sd.expandDims(lastDimIdx, 0))
-        val halfDim = sd.math.div(lastDim, sd.constant(2L))
-
-        // Build new shape: [..., halfDim, 2]
-        // Take all dims except last, append halfDim and 2
-        // Use SDVariable-based stridedSlice for dynamic slicing
-        val zero = sd.constant(Nd4j.createFromArray(0L))
-        val negOne = sd.constant(Nd4j.createFromArray(-1L))
-        val one = sd.constant(Nd4j.createFromArray(1L))
-        val allButLast = sd.stridedSlice(xShape, zero, negOne, one)
-        val two = sd.constant(Nd4j.createFromArray(2L))
-        val halfDimExpanded = sd.expandDims(halfDim, 0)
-        val newShape = sd.concat(0, allButLast, halfDimExpanded, two)
-
-        val reshaped = sd.reshape(x, newShape)
-
-        // Split along last axis into even and odd (2 equal parts)
-        val splitParts = sd.split(reshaped, 2, -1)
-        val even = splitParts[0]
-        val odd = splitParts[1]
-
-        // Stack [-odd, even]
-        val negOdd = sd.math.neg(odd)
-        val stacked = sd.concat(-1, negOdd, even)
-
-        // Reshape back to original shape
-        return sd.reshape(stacked, xShape)
-    }
+    private fun known(shape: LongArray?, axis: Int): Long? = shape?.getOrNull(axis)?.takeIf { it > 0 }
 }

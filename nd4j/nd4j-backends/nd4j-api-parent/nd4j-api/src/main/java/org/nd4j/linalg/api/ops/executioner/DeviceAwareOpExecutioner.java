@@ -116,6 +116,15 @@ public class DeviceAwareOpExecutioner implements OpExecutioner {
     }
 
     /**
+     * The explicit caller marker alone, without the native ownership probe. A caller that
+     * suppresses around a nested region saves this and restores it, so the nested region
+     * never clears an enclosing caller's suppression.
+     */
+    public static boolean isDspRoutingSuppressionMarked() {
+        return DSP_ROUTING_SUPPRESSED.get();
+    }
+
+    /**
      * True when ops executed on the current thread must NOT be re-routed:
      * either an explicit suppression marker is set, or the native DSP layer
      * reports that this thread is inside a plan execution (capture or replay).
@@ -153,11 +162,33 @@ public class DeviceAwareOpExecutioner implements OpExecutioner {
     }
 
     /**
-     * Detect the device type for an executioner based on its class name.
+     * Detect the device type for an executioner.
+     *
+     * <p>Asks the canonical device model (AffinityManager.getDeviceType(), the same
+     * single source of truth BackendManager.autoInstallDeviceAwareExecutioner() uses)
+     * instead of guessing from the executioner's class name. A class-name substring
+     * check for "cuda"/"gpu" silently misclassified every other accelerator backend
+     * (e.g. VulkanExecutioner, whose package/class name contains neither substring)
+     * as DeviceType.CPU, which in turn made installWithMultiBackend() below believe
+     * Vulkan's primary backend was CPU-based and skip multi-backend registration.</p>
      */
     private DeviceType detectExecutionerDeviceType(OpExecutioner executioner) {
         if (executioner == null) {
             return DeviceType.CPU;
+        }
+        try {
+            AffinityManager affinityManager = Nd4j.getAffinityManager();
+            int numDevices = affinityManager.getNumberOfDevices();
+            if (numDevices > 0) {
+                List<Integer> deviceIds = affinityManager.getAvailableDeviceIds();
+                int deviceId = !deviceIds.isEmpty()
+                        ? deviceIds.get(0)
+                        : affinityManager.getDeviceForCurrentThread();
+                return affinityManager.getDeviceType(deviceId);
+            }
+        } catch (Exception e) {
+            // AffinityManager may not be ready yet (e.g. this is invoked while the
+            // backend is still being installed); fall back to the class-name heuristic.
         }
         String className = executioner.getClass().getName().toLowerCase();
         if (className.contains("cuda") || className.contains("gpu")) {
@@ -244,6 +275,32 @@ public class DeviceAwareOpExecutioner implements OpExecutioner {
                 field.setAccessible(true);
 
                 originalExecutioner = (OpExecutioner) field.get(null);
+
+                // Nd4j.initializeMultiBackendIfAvailable() can already have assigned a
+                // DeviceAwareOpExecutioner directly onto OP_EXECUTIONER_INSTANCE, bypassing
+                // this class's own INSTANCE bookkeeping entirely. If we wrapped it again
+                // here, every op would route through two nested DeviceAwareOpExecutioners,
+                // each independently calling prepareOpForExecution()/selectExecutionerForDevice()
+                // and potentially disagreeing on the target device between the two layers
+                // before the real backend executioner ever runs (exec(CustomOp) would show
+                // DeviceAwareOpExecutioner.exec appearing twice in the stack, which is exactly
+                // the double-reentrant routing that produced spurious cross-device rejections).
+                // Adopt the existing wrapper instead of nesting a second one around it.
+                if (originalExecutioner instanceof DeviceAwareOpExecutioner) {
+                    DeviceAwareOpExecutioner existing = (DeviceAwareOpExecutioner) originalExecutioner;
+                    INSTANCE = existing;
+                    // Keep originalExecutioner pointing at the REAL backend executioner
+                    // underneath the adopted wrapper (same field access as the private
+                    // constructor uses within this class), not the wrapper itself -
+                    // otherwise uninstall()'s "originalExecutioner == null" guard would
+                    // never trigger here, silently turning uninstall() into a no-op that
+                    // leaves this wrapper installed and INSTANCE never cleared.
+                    originalExecutioner = existing.delegate;
+                    log.debug("DeviceAwareOpExecutioner already installed via an earlier "
+                            + "initialization path; adopting the existing wrapper instead of nesting a new one");
+                    return;
+                }
+
                 INSTANCE = new DeviceAwareOpExecutioner(originalExecutioner);
                 field.set(null, INSTANCE);
 
@@ -279,9 +336,12 @@ public class DeviceAwareOpExecutioner implements OpExecutioner {
                 return false;
             }
 
-            // Check if primary is GPU-based (CUDA/ROCm)
+            // Check if primary is GPU-based. Route through DeviceType.isGpu() (the single
+            // place that enumerates GPU-class types) rather than listing CUDA_GPU/ROCM_GPU
+            // explicitly, so any accelerator backend (CUDA, ROCm, Vulkan, ...) is recognized
+            // consistently with BackendManager.autoInstallDeviceAwareExecutioner()'s own check.
             DeviceType primaryType = INSTANCE.detectExecutionerDeviceType(INSTANCE.delegate);
-            if (primaryType != DeviceType.CUDA_GPU && primaryType != DeviceType.ROCM_GPU) {
+            if (!primaryType.isGpu()) {
                 log.debug("Primary backend is not GPU-based, multi-backend mode not needed");
                 return false;
             }
@@ -529,9 +589,11 @@ public class DeviceAwareOpExecutioner implements OpExecutioner {
             return -1;
         }
 
-        // Only relevant for GPU devices
-        if (targetDevice.getDeviceType() != DeviceType.CUDA_GPU &&
-            targetDevice.getDeviceType() != DeviceType.ROCM_GPU) {
+        // Only relevant for GPU devices. Route through DeviceType.isGpu() (the single
+        // place that enumerates GPU-class types) rather than listing CUDA_GPU/ROCM_GPU
+        // here directly, so any accelerator backend that registers a DeviceContextProvider
+        // (CUDA, ROCm, Vulkan, ...) gets the same device-context switch on its own terms.
+        if (!targetDevice.getDeviceType().isGpu()) {
             return -1;
         }
 
@@ -542,8 +604,8 @@ public class DeviceAwareOpExecutioner implements OpExecutioner {
 
             if (currentDevice != targetDeviceIndex) {
                 if (log.isDebugEnabled()) {
-                    log.debug("Switching CUDA device from {} to {} for op execution",
-                              currentDevice, targetDeviceIndex);
+                    log.debug("Switching {} device from {} to {} for op execution",
+                              targetDevice.getDeviceType(), currentDevice, targetDeviceIndex);
                 }
                 DeviceMemoryManager.getInstance().switchDevice(targetDeviceIndex, "DeviceAwareOpExecutioner.exec", "target-device");
                 return currentDevice;
@@ -920,6 +982,11 @@ public class DeviceAwareOpExecutioner implements OpExecutioner {
     @Override
     public void setProfilingConfig(ProfilerConfig config) {
         delegate.setProfilingConfig(config);
+    }
+
+    @Override
+    public ProfilerConfig getProfilingConfig() {
+        return delegate.getProfilingConfig();
     }
 
     @Override

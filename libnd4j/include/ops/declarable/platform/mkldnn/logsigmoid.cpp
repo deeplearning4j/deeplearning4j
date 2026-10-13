@@ -19,99 +19,56 @@
  */
 
 //
-// OneDNN implementation of log sigmoid: log(sigmoid(x)) = -softplus(-x) = x - softplus(x)
-// Using the identity: log(sigmoid(x)) = x - log(1 + exp(x))
+// OneDNN implementation of legacy TRANSFORM_STRICT LogSigmoid (49).
+// The native functor is -sd_log1p(sd_exp(-x)) = -log1pf(expf(clamp(-x, -88, 88))): accurate to a
+// few ulp RELATIVE at every x (including the tiny results of large positive x). Composing
+// eltwise_logistic and eltwise_log (log of a sigmoid rounded to float) no longer matches it: the
+// rounding of s = sigmoid(x) near 1 is a relative error of ulp(s) / (2 s |log s|) in the log,
+// 1.5e-7 / (s |log s|) for one oneDNN ulp -- above 1e-6 from x ~ 1.5 on, and meaningless once s
+// rounds to 1 (x >= 17: vendor 0, native -e^-x).
+//
+// One eltwise_soft_relu with alpha = -1 computes (1 / alpha) ln(1 + e^(alpha x)) = -softplus(-x),
+// which is log(sigmoid(x)) without forming the sigmoid (the 1/alpha scaling is an exact sign
+// flip); one primitive pass instead of the former two. Its kernel evaluates softplus(y), y = -x,
+// as n ln2 + ln(2^-n + e^r) with y = n ln2 + r, |r| <= ln2/2:
+//   n >= 0 (y >= -0.3466, x <= 0.3466): every term is non-negative, no cancellation; the result
+//          is within a few oneDNN ulp of the true softplus, i.e. < 1e-6 relative to native.
+//   n <= -1 (x > 0.3466): n ln2 and ln(2^-n + e^r) cancel; at y = -2 an ulp of the 2.2-sized
+//          terms is already 3.8e-6 relative to the 0.127 result, and by y ~ -17 the result is
+//          noise. These elements are recomputed natively.
+//   y > 88.72 (x < -88.72): the kernel returns y = -x; native clamps sd_exp at 88 and returns
+//          -(88 + log1p(e^-88)) = -88. Trusted stops at x > -87, inside both regimes' agreement.
+// Trusted: -87 < x <= 0.34. Zeros and subnormals give -ln2 in both (the vendor flushing a
+// subnormal changes nothing at that precision); NaN fails both comparisons and +-inf fall
+// outside, all recomputed by simdOps::LogSigmoid.
 //
 
-#include <helpers/MKLDNNStream.h>
-#include <ops/declarable/OpRegistrator.h>
-#include <ops/declarable/PlatformHelper.h>
-#include <system/platform_boilerplate.h>
+#include <ops/declarable/platform/legacy_transform_edges.h>
 
-#include "mkldnnUtils.h"
-
-using namespace dnnl;
+#include "mkldnnEltwise.h"
 
 namespace sd {
 namespace ops {
 namespace platforms {
 
 //////////////////////////////////////////////////////////////////////
-static void logSigmoidMKLDNN(NDArray* x, NDArray* z) {
-  dnnl::memory::dims shape = *x->getShapeAsFlatVector();
-
-  dnnl::memory::desc x_mkl_md, x_user_md, z_mkl_md, z_user_md;
-
-  x_user_md = x_mkl_md = dnnl::memory::desc(shape, dnnl::memory::data_type::f32, onednnUtils::getFormat(*x));
-  onednnUtils::setBlockStrides(*x, x_user_md);
-
-  z_user_md = z_mkl_md = dnnl::memory::desc(shape, dnnl::memory::data_type::f32, onednnUtils::getFormat(*z));
-  onednnUtils::setBlockStrides(*z, z_user_md);
-
-  auto engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
-
-  dnnl::primitive_attr attr;
-  dnnl::stream stream(engine);
-
-  // Step 1: Compute -x using eltwise_linear with alpha=-1, beta=0
-  // OneDNN 3.x API: primitive_desc(engine, prop_kind, algorithm, src_md, dst_md, alpha, beta)
-  dnnl::eltwise_forward::primitive_desc neg_prim_desc(engine, dnnl::prop_kind::forward_inference,
-                                                       algorithm::eltwise_linear, x_mkl_md, x_mkl_md, -1.0f, 0.0f);
-
-  dnnl::memory neg_x_mem(neg_prim_desc.dst_desc(), engine);
-
-  std::unordered_map<int, dnnl::memory> neg_args;
-  onednnUtils::loadDataToMklStream(*x, engine, stream, x_user_md, neg_prim_desc.src_desc(), neg_args[DNNL_ARG_SRC]);
-  neg_args[DNNL_ARG_DST] = neg_x_mem;
-
-  dnnl::eltwise_forward(neg_prim_desc).execute(stream, neg_args);
-
-  // Step 2: Compute softplus(-x) = log(1 + exp(-x))
-  // OneDNN 3.x API: primitive_desc(engine, prop_kind, algorithm, src_md, dst_md, alpha, beta)
-  dnnl::eltwise_forward::primitive_desc softplus_prim_desc(engine, dnnl::prop_kind::forward_inference,
-                                                            algorithm::eltwise_soft_relu, neg_prim_desc.dst_desc(), neg_prim_desc.dst_desc(), 0.f, 0.f);
-
-  dnnl::memory softplus_mem(softplus_prim_desc.dst_desc(), engine);
-
-  std::unordered_map<int, dnnl::memory> softplus_args;
-  softplus_args[DNNL_ARG_SRC] = neg_x_mem;
-  softplus_args[DNNL_ARG_DST] = softplus_mem;
-
-  dnnl::eltwise_forward(softplus_prim_desc).execute(stream, softplus_args);
-
-  // Step 3: Compute -softplus(-x) to get log(sigmoid(x))
-  // OneDNN 3.x API: primitive_desc(engine, prop_kind, algorithm, src_md, dst_md, alpha, beta)
-  dnnl::eltwise_forward::primitive_desc neg2_prim_desc(engine, dnnl::prop_kind::forward_inference,
-                                                        algorithm::eltwise_linear, softplus_prim_desc.dst_desc(), z_mkl_md, -1.0f, 0.0f);
-
-  std::unordered_map<int, dnnl::memory> neg2_args;
-  neg2_args[DNNL_ARG_SRC] = softplus_mem;
-
-  auto z_user_mem =
-      onednnUtils::loadDataToMklStream(*z, engine, stream, z_user_md, neg2_prim_desc.dst_desc(), neg2_args[DNNL_ARG_DST]);
-
-  dnnl::eltwise_forward(neg2_prim_desc).execute(stream, neg2_args);
-
-  if (neg2_prim_desc.dst_desc() != z_user_mem.get_desc())
-    dnnl::reorder(neg2_args[DNNL_ARG_DST], z_user_mem).execute(stream, neg2_args[DNNL_ARG_DST], z_user_mem);
-
-  stream.wait();
-}
-
-PLATFORM_IMPL(logsigmoid, ENGINE_ONEDNN) {
+PLATFORM_TRANSFORM_STRICT_IMPL(LogSigmoid, ENGINE_ONEDNN) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 
-  const sd::LongType rank = input->rankOf();
-  REQUIRE_TRUE(rank <= 6, 0, "LOGSIGMOID_MKLDNN OP: the rank of input must be less or equal 6, but got rank = %i instead !",
-               rank);
+  REQUIRE_TRUE(input->rankOf() <= 6, 0, "LOGSIGMOID_MKLDNN OP: the rank of input must be <= 6, but got %i",
+               input->rankOf());
 
-  logSigmoidMKLDNN(input, output);
+  // log(sigmoid(x)) = -softplus(-x) = (1 / alpha) ln(1 + e^(alpha x)) with alpha = -1.
+  sd::onednnUtils::eltwiseFwdMKLDNN(input, output, dnnl::algorithm::eltwise_soft_relu, -1.f, 0.f);
 
+  legacyedges::fixupEdges<float>(*input, *output, [](float v) { return v > -87.0f && v <= 0.34f; },
+                                 [](float v) { return simdOps::LogSigmoid<float>::op(v, nullptr); });
   return sd::Status::OK;
 }
 
-PLATFORM_CHECK(logsigmoid, ENGINE_ONEDNN) {
+//////////////////////////////////////////////////////////////////////
+PLATFORM_TRANSFORM_STRICT_CHECK(LogSigmoid, ENGINE_ONEDNN) {
   auto x = INPUT_VARIABLE(0);
   auto z = OUTPUT_VARIABLE(0);
 

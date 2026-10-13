@@ -570,7 +570,9 @@ public abstract class DspRegressionHarness {
                 env.setTritonAllowFallbackCapture(tritonAllowFallbackCapture);
                 env.setTritonIncludeTypes(tritonIncludeTypes == null ? "" : tritonIncludeTypes);
                 env.setTritonExcludeOps(tritonExcludeOps == null ? "" : tritonExcludeOps);
-                env.setCublasTf32Enabled(cublasTf32);
+                if (env.isCublasTf32Supported()) {
+                    env.setCublasTf32Enabled(cublasTf32);
+                }
                 env.setTritonTf32Enabled(tritonTf32);
             } catch (Throwable t) {
                 log.warn("EnvSnapshot.restore: partial restore due to {}", t.toString());

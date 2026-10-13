@@ -19,13 +19,15 @@
  */
 
 #include <ops/declarable/helpers/sampling_penalties.h>
+#include <ops/declarable/helpers/token_sample_semantics.h>
 #include <array/NDArray.h>
 #include <array/DataTypeUtils.h>
 #include <math/templatemath.h>
 #include <helpers/DebugHelper.h>
+#include <helpers/PointersManager.h>
 #include <cuda_runtime.h>
-#include <curand_kernel.h>
 #include <cfloat>
+#include <string>
 
 #include "execution/cuda/LaunchDims.h"
 
@@ -40,122 +42,99 @@ struct AccType { using type = float; };
 template <>
 struct AccType<double> { using type = double; };
 
+// "token_sample" launch geometry, validated: the block reductions in this file
+// halve blockDim.x, so a non-power-of-two (or > 256) block from an override
+// would silently drop partials.
+static dim3 tokenSampleLaunchDims(const char* kernelName) {
+    dim3 launchDims = getLaunchDims("token_sample");
+    if (!tokenSampleBlockIsValid(static_cast<LongType>(launchDims.y))) {
+        std::string msg = std::string(kernelName) + ": token_sample block size " +
+                          std::to_string(launchDims.y) + " must be a power of two in [1, 256]";
+        THROW_EXCEPTION(msg.c_str());
+    }
+    return launchDims;
+}
+
+// History token id at `offset`, widened from the ids buffer's own integer type
+// (the op accepts INT32 and INT64 ids).
+static SD_DEVICE inline LongType penaltyTokenAt(const void* ids, const bool idsAreInt64, const LongType offset) {
+    return idsAreInt64 ? reinterpret_cast<const LongType*>(ids)[offset]
+                       : static_cast<LongType>(reinterpret_cast<const int*>(ids)[offset]);
+}
+
 // ────────────────────────────────────────────────────────────────────────────
 // Repetition / frequency / presence penalty kernel
 //
-// Strategy: For each batch element, one thread-block iterates over inputIds
-// to build per-token counts in shared memory (hash table), then applies
-// penalties to the logits for those tokens.
+// Exact per-row counts for ANY number of distinct history tokens — the same
+// semantics as CPU (unordered_map per row) and Vulkan lowerPenalties (column-
+// ownership histogram). The previous 4096-slot shared hash dropped every
+// distinct token past its capacity without an error.
 //
-// For large vocabularies and short sequences (typical decode), it's more
-// efficient to iterate over input tokens (short) and scatter-update logits
-// rather than iterate over the full vocabulary.
+// Same ownership design as Vulkan: one block per row, and column c is OWNED by
+// thread (c mod blockDim.x). Only the owner reads or writes counts[row, c] and
+// logits[row, c]. Every thread walks the whole history in order (all threads
+// load the same id, a broadcast) and acts only on the ids it owns:
+//   pass 1: counts[tok] = 0
+//   pass 2: counts[tok] += 1
+//   pass 3: the first occurrence that still holds a count applies the penalty
+//           once with the full count and clears it, so duplicates skip.
+// A column has a single owner that runs the passes in program order, so there
+// are no atomics, no barriers, and the result does not depend on the launch
+// geometry. Unlike Vulkan's dense zero/apply over all vocab columns, the passes
+// touch only history columns: O(seqLen) per thread instead of O(vocab/block),
+// so a decode step never streams the whole vocab through the counts scratch.
+// `counts` is a [rows, vocab] int scratch whose initial contents are irrelevant.
 // ────────────────────────────────────────────────────────────────────────────
 
-// Hash table size — must be power of 2. Handles up to ~3K unique tokens
-// per batch element without excessive collisions.
-#define PENALTY_HASH_SIZE 4096
-#define PENALTY_HASH_MASK (PENALTY_HASH_SIZE - 1)
-
-/**
- * Kernel: count token occurrences from inputIds and apply penalties to logits.
- *
- * One block per batch element. Thread 0 scans inputIds to build a hash table
- * of (tokenId, count), then all threads cooperate to apply penalties.
- *
- * Hash table layout in shared memory:
- *   LongType keys[PENALTY_HASH_SIZE]   — token IDs (-1 = empty)
- *   int     counts[PENALTY_HASH_SIZE]  — occurrence counts
- */
 template <typename T>
 static SD_KERNEL __launch_bounds__(256, 2) void applyPenaltiesKernel(void* vLogits,
                                             const LongType logitsRowStride,
                                             const LongType logitsElemStride,
                                             const LongType logitsRowOffset,
                                             const void* vInputIds,
+                                            const bool idsAreInt64,
                                             const LongType idsRowStride,
                                             const LongType idsElemStride,
                                             const LongType seqLen,
                                             const LongType vocabSize,
+                                            int* counts,
                                             const float repPenalty,
                                             const float freqPenalty,
                                             const float presPenalty) {
-    using AccT = typename AccType<T>::type;
-
-    extern __shared__ char sharedMem[];
-    auto sKeys = reinterpret_cast<LongType*>(sharedMem);
-    auto sCounts = reinterpret_cast<int*>(sKeys + PENALTY_HASH_SIZE);
-
     auto logits = reinterpret_cast<T*>(vLogits);
-    auto inputIds = reinterpret_cast<const LongType*>(vInputIds);
-    LongType b = blockIdx.x;
+    const LongType b = blockIdx.x;
+    const LongType owner = threadIdx.x;
+    const LongType owners = blockDim.x;
+    const LongType idsBase = b * idsRowStride;
+    // logitsRowOffset selects the last sequence position for rank-3 logits.
+    const LongType logitsBase = b * logitsRowStride + logitsRowOffset;
+    int* rowCounts = counts + b * vocabSize;
 
-    // Initialize hash table
-    for (int i = threadIdx.x; i < PENALTY_HASH_SIZE; i += blockDim.x) {
-        sKeys[i] = -1;
-        sCounts[i] = 0;
+    for (LongType s = 0; s < seqLen; s++) {
+        const LongType tok = penaltyTokenAt(vInputIds, idsAreInt64, idsBase + s * idsElemStride);
+        if (tok >= 0 && tok < vocabSize && tok % owners == owner) rowCounts[tok] = 0;
     }
-    __syncthreads();
-
-    // Thread 0 builds the hash table by iterating over input tokens.
-    // For typical decode sequences (< 4K tokens), this is fast enough single-threaded
-    // and avoids atomic collisions.
-    if (threadIdx.x == 0) {
-        for (LongType s = 0; s < seqLen; s++) {
-            LongType tokenId = inputIds[b * idsRowStride + s * idsElemStride];
-            if (tokenId < 0 || tokenId >= vocabSize) continue;
-
-            // Open addressing with linear probing
-            int slot = static_cast<int>(tokenId & PENALTY_HASH_MASK);
-            for (int probe = 0; probe < PENALTY_HASH_SIZE; probe++) {
-                int idx = (slot + probe) & PENALTY_HASH_MASK;
-                if (sKeys[idx] == tokenId) {
-                    sCounts[idx]++;
-                    break;
-                }
-                if (sKeys[idx] == -1) {
-                    sKeys[idx] = tokenId;
-                    sCounts[idx] = 1;
-                    break;
-                }
-            }
-        }
+    for (LongType s = 0; s < seqLen; s++) {
+        const LongType tok = penaltyTokenAt(vInputIds, idsAreInt64, idsBase + s * idsElemStride);
+        if (tok >= 0 && tok < vocabSize && tok % owners == owner) rowCounts[tok] += 1;
     }
-    __syncthreads();
-
-    // Widen scalar penalty params once to AccT
-    AccT repP  = static_cast<AccT>(repPenalty);
-    AccT freqP = static_cast<AccT>(freqPenalty);
-    AccT presP = static_cast<AccT>(presPenalty);
-
-    // All threads cooperate to apply penalties from the hash table.
-    // logitsRowOffset offsets into the last sequence position for rank-3 logits.
-    LongType logitsBase = b * logitsRowStride + logitsRowOffset;
-    for (int i = threadIdx.x; i < PENALTY_HASH_SIZE; i += blockDim.x) {
-        if (sKeys[i] == -1) continue;
-
-        LongType tokenId = sKeys[i];
-        int count = sCounts[i];
-        LongType offset = logitsBase + tokenId * logitsElemStride;
-
-        AccT logit = static_cast<AccT>(logits[offset]);
-
-        // Repetition penalty: multiplicative, direction-aware
-        if (repP != static_cast<AccT>(1.0)) {
-            logit = logit > static_cast<AccT>(0.0) ? logit / repP : logit * repP;
-        }
-
-        // Frequency penalty: proportional to count
-        if (freqP != static_cast<AccT>(0.0)) {
-            logit -= static_cast<AccT>(count) * freqP;
-        }
-
-        // Presence penalty: flat penalty if token appeared at all
-        if (presP != static_cast<AccT>(0.0)) {
-            logit -= presP;
-        }
-
-        logits[offset] = static_cast<T>(logit);
+    for (LongType s = 0; s < seqLen; s++) {
+        const LongType tok = penaltyTokenAt(vInputIds, idsAreInt64, idsBase + s * idsElemStride);
+        if (tok < 0 || tok >= vocabSize || tok % owners != owner) continue;
+        const int count = rowCounts[tok];
+        if (count == 0) continue;
+        rowCounts[tok] = 0;
+        const LongType offset = logitsBase + tok * logitsElemStride;
+        // A masked column (stop-suppressed or filtered: tokenSampleIsMasked) is
+        // left untouched so it stays masked; a rewarding penalty (rep < 1,
+        // freq/pres < 0) would otherwise lift a half/bf16 sentinel off the mask.
+        if (tokenSampleIsMasked<T>(static_cast<typename AccType<T>::type>(logits[offset]))) continue;
+        // Shared penalty formula (token_sample_semantics.h) — identical to
+        // CPU and Vulkan for the same inputs: saturating f32 steps, then a
+        // store clamped to T's finite unmasked range (tokenSampleStorePenalized),
+        // so a finite unmasked logit never becomes +-inf, NaN or the sentinel.
+        logits[offset] = tokenSampleStorePenalized<T>(tokenSamplePenalize(static_cast<float>(logits[offset]), count,
+                                                                          repPenalty, freqPenalty, presPenalty));
     }
 }
 
@@ -221,15 +200,32 @@ static void applyPenaltiesLauncher(NDArray* logits, NDArray* inputIds,
         idsElemStride = idsStrides[1];
     }
 
-    size_t sharedSize = PENALTY_HASH_SIZE * (sizeof(LongType) + sizeof(int));
-    int blockSize = 256;
+    if (batch <= 0 || vocabSize <= 0 || seqLen <= 0) return;
 
-    applyPenaltiesKernel<T><<<batch, blockSize, sharedSize, *stream>>>(
+    const DataType idsType = inputIds->dataType();
+    if (idsType != INT64 && idsType != INT32) {
+        THROW_EXCEPTION("applyLogitPenalties: inputIds must be INT32 or INT64");
+    }
+
+    dim3 launchDims = tokenSampleLaunchDims("applyPenaltiesKernel");
+
+    // [rows, vocab] count scratch: one stream-ordered pool allocation per call
+    // (the capture workspace while a CUDA graph is recording), released by
+    // ~PointersManager without a host sync. allocateDevMem declares the request
+    // during the DSP warmup (tl_dspWarmupScratchBytes), and the capture sizing in
+    // NativeDynamicShapePlan_cudagraph.cu reserves it up front, so the recording
+    // call always finds these bytes in the capture workspace.
+    PointersManager manager(context, "applyLogitPenalties");
+    auto counts = reinterpret_cast<int*>(
+        manager.allocateDevMem(static_cast<size_t>(batch) * static_cast<size_t>(vocabSize) * sizeof(int)));
+
+    applyPenaltiesKernel<T><<<batch, launchDims.y, 0, *stream>>>(
         logits->specialBuffer(),
         logitsRowStride, logitsElemStride, logitsRowOffset,
-        inputIds->specialBuffer(),
+        inputIds->specialBuffer(), idsType == INT64,
         idsRowStride, idsElemStride,
         seqLen, vocabSize,
+        counts,
         static_cast<float>(repPenalty),
         static_cast<float>(freqPenalty),
         static_cast<float>(presPenalty));
@@ -262,7 +258,7 @@ static SD_KERNEL __launch_bounds__(256, 2) void minPFilterKernel(void* vLogits,
                                         const LongType vocabSize,
                                         const LongType rowStride,
                                         const LongType elemStride,
-                                        const float minP) {
+                                        const float logMinP) {
     using AccT = typename AccType<T>::type;
 
     extern __shared__ char sharedMem[];
@@ -272,9 +268,7 @@ static SD_KERNEL __launch_bounds__(256, 2) void minPFilterKernel(void* vLogits,
     LongType b = blockIdx.x;
     LongType base = b * rowStride;
 
-    AccT minPAcc = static_cast<AccT>(minP);
-
-    // Pass 1a: find max logit (parallel reduction)
+    // Pass 1: find max logit (parallel reduction)
     AccT localMax = -sd::DataTypeUtils::max<AccT>();
     for (LongType v = threadIdx.x; v < vocabSize; v += blockDim.x) {
         AccT val = static_cast<AccT>(logits[base + v * elemStride]);
@@ -291,37 +285,14 @@ static SD_KERNEL __launch_bounds__(256, 2) void minPFilterKernel(void* vLogits,
     AccT rowMax = sdata[0];
     __syncthreads();
 
-    // Pass 1b: compute sum of exp (parallel reduction)
-    AccT localSum = static_cast<AccT>(0.0);
-    for (LongType v = threadIdx.x; v < vocabSize; v += blockDim.x) {
-        AccT val = static_cast<AccT>(logits[base + v * elemStride]);
-        localSum += sd::math::sd_exp<AccT, AccT>(val - rowMax);
-    }
-    sdata[threadIdx.x] = localSum;
-    __syncthreads();
-
-    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride)
-            sdata[threadIdx.x] += sdata[threadIdx.x + stride];
-        __syncthreads();
-    }
-    AccT sumExp = sdata[0];
-    __syncthreads();
-
-    // Pass 1c: find max probability (parallel reduction)
-    // maxProb = exp(rowMax - rowMax) / sumExp = 1.0 / sumExp
-    // Actually we need the max softmax probability which is the token with highest logit:
-    // max_prob = exp(maxLogit - rowMax) / sumExp = 1.0 / sumExp
-    // since rowMax IS the max logit. So threshold = minP / sumExp in exp space.
-    AccT threshold = minPAcc / sumExp;
-
-    // Pass 2: mask logits where exp(logit - rowMax) / sumExp < threshold
-    // i.e. exp(logit - rowMax) < minP
+    // Pass 2 (log-space, exact on every backend — token_sample_semantics.h):
+    // keep iff (logit - rowMax) >= log(minP). No exp()/sum needed: maxProb =
+    // 1/sumExp makes the exp-space threshold minP*maxProb*sumExp collapse to
+    // minP itself, so the log-space form skips the sum-of-exp pass entirely.
     for (LongType v = threadIdx.x; v < vocabSize; v += blockDim.x) {
         LongType offset = base + v * elemStride;
         AccT val = static_cast<AccT>(logits[offset]);
-        AccT expVal = sd::math::sd_exp<AccT, AccT>(val - rowMax);
-        if (expVal < threshold * sumExp) {
+        if (!tokenSampleMinPKeeps(static_cast<float>(val), static_cast<float>(rowMax), logMinP)) {
             logits[offset] = static_cast<T>(-sd::DataTypeUtils::infOrMax<T>());
         }
     }
@@ -371,13 +342,14 @@ static void minPFilterLauncher(NDArray* logits, double minP, LaunchContext* cont
                     (logitsSeqLen - 1) * strides[1] * logits->sizeOfT();
     }
 
-    dim3 launchDims = getLaunchDims("token_sample");
+    dim3 launchDims = tokenSampleLaunchDims("minPFilterKernel");
     size_t sharedSize = launchDims.y * sizeof(typename AccType<T>::type);
 
+    const float logMinP = tokenSampleMinPLogThreshold(minP);
     minPFilterKernel<T><<<batch, launchDims.y, sharedSize, *stream>>>(
         bufferPtr,
         vocabSize, rowStride, elemStride,
-        static_cast<float>(minP));
+        logMinP);
     DebugHelper::checkGlobalErrorCode("minPFilterKernel failed");
 }
 
@@ -445,10 +417,20 @@ static SD_KERNEL __launch_bounds__(256, 2) void typicalPFilterKernel(void* vLogi
     AccT rowMax = sdata[0];
     __syncthreads();
 
+    // A masked column (tokenSampleIsMasked) weighs EXACTLY 0 -- not sd_exp's
+    // clamped exp(-88) -- so it adds nothing to sumExp, the entropy or the kept
+    // mass, and its p == 0 deviation (max<AccT>) always masks it again in phase 4.
+    // An all-masked row has sumExp == 0 but never divides by it.
+    auto weightAt = [&](LongType v) {
+        const AccT val = static_cast<AccT>(logits[base + v * elemStride]);
+        return tokenSampleIsMasked<T>(val) ? static_cast<AccT>(0.0)
+                                           : sd::math::sd_exp<AccT, AccT>(val - rowMax);
+    };
+
     // Phase 1b: sum-exp for softmax denominator
     AccT localSum = static_cast<AccT>(0.0);
     for (LongType v = threadIdx.x; v < vocabSize; v += blockDim.x) {
-        localSum += sd::math::sd_exp<AccT, AccT>(static_cast<AccT>(logits[base + v * elemStride]) - rowMax);
+        localSum += weightAt(v);
     }
     sdata[threadIdx.x] = localSum;
     __syncthreads();
@@ -460,11 +442,16 @@ static SD_KERNEL __launch_bounds__(256, 2) void typicalPFilterKernel(void* vLogi
     AccT sumExp = sdata[0];
     __syncthreads();
 
+    auto probAt = [&](LongType v) {
+        const AccT val = static_cast<AccT>(logits[base + v * elemStride]);
+        return tokenSampleIsMasked<T>(val) ? static_cast<AccT>(0.0)
+                                           : sd::math::sd_exp<AccT, AccT>(val - rowMax) / sumExp;
+    };
+
     // Phase 2: compute entropy H = -sum p_i log(p_i)
     AccT localH = static_cast<AccT>(0.0);
     for (LongType v = threadIdx.x; v < vocabSize; v += blockDim.x) {
-        AccT w = sd::math::sd_exp<AccT, AccT>(static_cast<AccT>(logits[base + v * elemStride]) - rowMax);
-        AccT p = w / sumExp;
+        AccT p = probAt(v);
         if (p > static_cast<AccT>(0.0)) localH -= p * sd::math::sd_log<AccT, AccT>(p);
     }
     sdata[threadIdx.x] = localH;
@@ -489,8 +476,7 @@ static SD_KERNEL __launch_bounds__(256, 2) void typicalPFilterKernel(void* vLogi
         AccT mid = (lo + hi) * static_cast<AccT>(0.5);
         AccT localKept = static_cast<AccT>(0.0);
         for (LongType v = threadIdx.x; v < vocabSize; v += blockDim.x) {
-            AccT w = sd::math::sd_exp<AccT, AccT>(static_cast<AccT>(logits[base + v * elemStride]) - rowMax);
-            AccT p = w / sumExp;
+            AccT p = probAt(v);
             AccT negLogP = (p > static_cast<AccT>(0.0)) ? -sd::math::sd_log<AccT, AccT>(p) : sd::DataTypeUtils::max<AccT>();
             AccT dev = sd::math::sd_abs<AccT, AccT>(negLogP - entropy);
             if (dev <= mid) localKept += p;
@@ -519,8 +505,7 @@ static SD_KERNEL __launch_bounds__(256, 2) void typicalPFilterKernel(void* vLogi
     // path (sort-based, same epsilon) must agree with this kernel on which
     // deviation class survives the cutoff.
     for (LongType v = threadIdx.x; v < vocabSize; v += blockDim.x) {
-        AccT w = sd::math::sd_exp<AccT, AccT>(static_cast<AccT>(logits[base + v * elemStride]) - rowMax);
-        AccT p = w / sumExp;
+        AccT p = probAt(v);
         AccT negLogP = (p > static_cast<AccT>(0.0)) ? -sd::math::sd_log<AccT, AccT>(p) : sd::DataTypeUtils::max<AccT>();
         AccT dev = sd::math::sd_abs<AccT, AccT>(negLogP - entropy);
         if (dev > deviationThr + static_cast<AccT>(1e-6)) {
@@ -565,7 +550,7 @@ static void typicalPFilterLauncher(NDArray* logits, double typicalP, LaunchConte
         rowOffset = (logitsSeqLen - 1) * strides[1];
     }
 
-    dim3 launchDims = getLaunchDims("token_sample");
+    dim3 launchDims = tokenSampleLaunchDims("typicalPFilterKernel");
     size_t sharedSize = launchDims.y * sizeof(typename AccType<T>::type);
 
     typicalPFilterKernel<T><<<batch, launchDims.y, sharedSize, *stream>>>(
@@ -592,9 +577,10 @@ void applyTypicalPFilter(NDArray* logits, double typicalP, LaunchContext* contex
 // if there are >= 2 such tokens, mask all EXCEPT the lowest-probability one.
 //
 // CUDA: one block per batch element.
-//   - Thread 0 makes the apply/skip decision via curand uniform.
-//   - All threads cooperate to find count and argmin-above-threshold.
-//   - Thread 0 writes the mask.
+//   - Thread 0 makes the apply/skip decision via the shared uniform draw.
+//   - All threads cooperate to find count and the (probability, index)
+//     argmin above threshold; ties keep the LOWEST index.
+//   - All threads write the mask for their columns.
 // ────────────────────────────────────────────────────────────────────────────
 
 template <typename T>
@@ -605,7 +591,7 @@ static SD_KERNEL __launch_bounds__(256, 2) void xtcFilterKernel(void* vLogits,
                                         const LongType rowOffset,
                                         const float xtcProbability,
                                         const float xtcThreshold,
-                                        const LongType seed) {
+                                        const LongType rootSeed) {
     using AccT = typename AccType<T>::type;
 
     extern __shared__ char sharedMem[];
@@ -618,15 +604,14 @@ static SD_KERNEL __launch_bounds__(256, 2) void xtcFilterKernel(void* vLogits,
 
     AccT xtcThr = static_cast<AccT>(xtcThreshold);
 
-    // Thread 0: curand uniform to decide apply/skip (curand stays float by API design)
+    // Thread 0: the shared gate draw, bit-identical to CPU and Vulkan for the
+    // same rootSeed/row (token_sample_semantics.h).
     __shared__ bool doApply;
     __shared__ AccT sumExpShared;
     __shared__ AccT rowMaxShared;
     if (threadIdx.x == 0) {
-        curandState state;
-        curand_init(static_cast<unsigned long long>(seed + b * 1000007ULL), 0ULL, 0ULL, &state);
-        float u = curand_uniform(&state);
-        doApply = (u <= xtcProbability);  // xtcProbability stays float (RNG gate)
+        float u = tokenSampleUniform(rootSeed, b, kTokenSampleDrawXtcGate);
+        doApply = tokenSampleXtcFires(u, xtcProbability);
     }
     __syncthreads();
     if (!doApply) return;
@@ -648,10 +633,25 @@ static SD_KERNEL __launch_bounds__(256, 2) void xtcFilterKernel(void* vLogits,
     __syncthreads();
     AccT rowMax = rowMaxShared;
 
+    // A masked column (tokenSampleIsMasked) weighs EXACTLY 0: it adds nothing
+    // to sumExp, has p == 0 and never qualifies, even for xtcThreshold <= 0, so
+    // XTC can neither keep it as the survivor nor count it toward the two
+    // qualifiers. An all-masked row has sumExp == 0 but never divides by it.
+    auto maskedAt = [&](LongType v) {
+        return tokenSampleIsMasked<T>(static_cast<AccT>(logits[base + v * elemStride]));
+    };
+    auto probAt = [&](LongType v, AccT sumExpRow) {
+        const AccT val = static_cast<AccT>(logits[base + v * elemStride]);
+        return tokenSampleIsMasked<T>(val) ? static_cast<AccT>(0.0)
+                                           : sd::math::sd_exp<AccT, AccT>(val - rowMax) / sumExpRow;
+    };
+
     // Phase 1b: sum-exp
     AccT localSum = static_cast<AccT>(0.0);
     for (LongType v = threadIdx.x; v < vocabSize; v += blockDim.x) {
-        localSum += sd::math::sd_exp<AccT, AccT>(static_cast<AccT>(logits[base + v * elemStride]) - rowMax);
+        if (!maskedAt(v)) {
+            localSum += sd::math::sd_exp<AccT, AccT>(static_cast<AccT>(logits[base + v * elemStride]) - rowMax);
+        }
     }
     sdata[threadIdx.x] = localSum;
     __syncthreads();
@@ -667,9 +667,7 @@ static SD_KERNEL __launch_bounds__(256, 2) void xtcFilterKernel(void* vLogits,
     // Phase 2: count above-threshold tokens (int count, sidata aliases sharedMem base)
     int localCount = 0;
     for (LongType v = threadIdx.x; v < vocabSize; v += blockDim.x) {
-        AccT w = sd::math::sd_exp<AccT, AccT>(static_cast<AccT>(logits[base + v * elemStride]) - rowMax);
-        AccT p = w / sumExp;
-        if (p >= xtcThr) localCount++;
+        if (!maskedAt(v) && probAt(v, sumExp) >= xtcThr) localCount++;
     }
     sidata[threadIdx.x] = localCount;
     __syncthreads();
@@ -684,43 +682,45 @@ static SD_KERNEL __launch_bounds__(256, 2) void xtcFilterKernel(void* vLogits,
     // Need >= 2 to apply XTC
     if (totalAbove < 2) return;
 
-    // Phase 3: find argmin-probability above threshold
-    // Each thread tracks its local (minP, minIdx); then we reduce to global min.
-    // Use AccT* sdata for minP values, int* sMinI for indices (offset by blockDim.x AccT slots).
-    AccT* sMinP = reinterpret_cast<AccT*>(sharedMem);
-    int*  sMinI = reinterpret_cast<int*>(sharedMem + blockDim.x * sizeof(AccT));
+    // Phase 3: argmin probability over the qualifying tokens, carrying the
+    // column index. tokenSampleXtcTakeOther orders by (probability, index), so
+    // equal probabilities resolve to the LOWEST column for every block size and
+    // tree shape — the CPU serial scan and Vulkan lowerXtc use the same rule.
+    // (The old tree kept the lower SLOT on ties, so the survivor depended on
+    // which thread owned which column.) LongType indices first keeps both arrays
+    // aligned; the region was released by the __syncthreads() after phase 2.
+    LongType* sMinI = reinterpret_cast<LongType*>(sharedMem);
+    AccT* sMinP = reinterpret_cast<AccT*>(sharedMem + blockDim.x * sizeof(LongType));
 
     AccT localMinP = sd::DataTypeUtils::max<AccT>();
-    int  localMinI = -1;
+    LongType localMinI = vocabSize;  // absent: never wins
     for (LongType v = threadIdx.x; v < vocabSize; v += blockDim.x) {
-        AccT w = sd::math::sd_exp<AccT, AccT>(static_cast<AccT>(logits[base + v * elemStride]) - rowMax);
-        AccT p = w / sumExp;
-        if (p >= xtcThr && p < localMinP) {
+        if (maskedAt(v)) continue;
+        AccT p = probAt(v, sumExp);
+        if (p >= xtcThr && tokenSampleXtcTakeOther<AccT>(localMinP, localMinI, p, v, vocabSize)) {
             localMinP = p;
-            localMinI = static_cast<int>(v);
+            localMinI = v;
         }
     }
-    sMinP[threadIdx.x] = localMinP;
     sMinI[threadIdx.x] = localMinI;
+    sMinP[threadIdx.x] = localMinP;
     __syncthreads();
     for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride) {
-            if (sMinP[threadIdx.x + stride] < sMinP[threadIdx.x]) {
-                sMinP[threadIdx.x] = sMinP[threadIdx.x + stride];
-                sMinI[threadIdx.x] = sMinI[threadIdx.x + stride];
-            }
+        if (threadIdx.x < stride &&
+            tokenSampleXtcTakeOther<AccT>(sMinP[threadIdx.x], sMinI[threadIdx.x],
+                                          sMinP[threadIdx.x + stride], sMinI[threadIdx.x + stride], vocabSize)) {
+            sMinP[threadIdx.x] = sMinP[threadIdx.x + stride];
+            sMinI[threadIdx.x] = sMinI[threadIdx.x + stride];
         }
         __syncthreads();
     }
-    int keepIdx = sMinI[0];
+    const LongType keepIdx = sMinI[0];
     __syncthreads();
 
     // Phase 4: mask all above-threshold tokens except keepIdx
     for (LongType v = threadIdx.x; v < vocabSize; v += blockDim.x) {
-        if (static_cast<int>(v) == keepIdx) continue;
-        AccT w = sd::math::sd_exp<AccT, AccT>(static_cast<AccT>(logits[base + v * elemStride]) - rowMax);
-        AccT p = w / sumExp;
-        if (p >= xtcThr) {
+        if (v == keepIdx || maskedAt(v)) continue;
+        if (probAt(v, sumExp) >= xtcThr) {
             logits[base + v * elemStride] = static_cast<T>(-sd::DataTypeUtils::infOrMax<T>());
         }
     }
@@ -728,7 +728,7 @@ static SD_KERNEL __launch_bounds__(256, 2) void xtcFilterKernel(void* vLogits,
 
 template <typename T>
 static void xtcFilterLauncher(NDArray* logits, double xtcProbability, double xtcThreshold,
-                               LongType seed, LaunchContext* context) {
+                               LongType rootSeed, LaunchContext* context) {
     auto stream = context->getCudaStream();
     auto rank = logits->rankOf();
 
@@ -763,16 +763,17 @@ static void xtcFilterLauncher(NDArray* logits, double xtcProbability, double xtc
         rowOffset = (logitsSeqLen - 1) * strides[1];
     }
 
-    dim3 launchDims = getLaunchDims("token_sample");
-    // Shared mem: blockDim.x * (sizeof(AccT) + sizeof(int)) for minP/minI reduction
-    size_t sharedSize = launchDims.y * (sizeof(typename AccType<T>::type) + sizeof(int));
+    dim3 launchDims = tokenSampleLaunchDims("xtcFilterKernel");
+    // Shared mem: blockDim.x * (sizeof(LongType) + sizeof(AccT)) for the
+    // (index, probability) argmin reduction; covers the AccT/int phases too.
+    size_t sharedSize = launchDims.y * (sizeof(LongType) + sizeof(typename AccType<T>::type));
 
     xtcFilterKernel<T><<<batch, launchDims.y, sharedSize, *stream>>>(
         logits->specialBuffer(),
         vocabSize, rowStride, elemStride, rowOffset,
         static_cast<float>(xtcProbability),
         static_cast<float>(xtcThreshold),
-        seed);
+        rootSeed);
     DebugHelper::checkGlobalErrorCode("xtcFilterKernel failed");
 }
 
@@ -780,9 +781,13 @@ void applyXtcFilter(NDArray* logits, double xtcProbability, double xtcThreshold,
                     LongType seed, LaunchContext* context) {
     if (xtcProbability <= 0.0) return;
 
+    // Resolved once per call (never per row/block): seed<=0 asks for a
+    // nondeterministic stream via RandomGenerator's own time-based root.
+    const LongType rootSeed = resolveTokenSampleSeed(seed);
+
     NDArray::prepareSpecialUse({logits}, {logits});
     BUILD_SINGLE_SELECTOR(logits->dataType(), xtcFilterLauncher,
-                          (logits, xtcProbability, xtcThreshold, seed, context),
+                          (logits, xtcProbability, xtcThreshold, rootSeed, context),
                           SD_FLOAT_TYPES);
     NDArray::registerSpecialUse({logits}, {logits});
 }

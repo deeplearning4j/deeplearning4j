@@ -19,53 +19,61 @@
 //
 //  @author George A. Shulinok <sgazeos@gmail.com>
 //
+#include <execution/Threads.h>
+#include <helpers/shape.h>
 #include <ops/declarable/helpers/matrix_band.h>
-#if NOT_EXCLUDED(OP_matrix_band)
+#if NOT_EXCLUDED(OP_matrix_band_part)
 namespace sd {
 namespace ops {
 namespace helpers {
 
+// Every element is read and written through its own operand's strides, so
+// views, F-order and in-place (input == output) all take the same path. The
+// last two coordinates are the matrix row and column; leading ones are batch.
 template <typename T>
-void matrixBandPart_(NDArray* input, NDArray* output, sd::LongType lowerBand, sd::LongType upperBand) {
-  const int rank = input->rankOf();
-  // Last two dims are the matrix dimensions; all leading dims are batch.
-  sd::LongType M = input->sizeAt(rank - 2);
-  sd::LongType N = input->sizeAt(rank - 1);
-  sd::LongType matrixSize = M * N;
+static void matrixBandPart_(NDArray* input, NDArray* output, LongType lowerBand, LongType upperBand) {
+  const LongType length = input->lengthOf();
+  const T* x = input->bufferAsT<T>();
+  T* z = output->bufferAsT<T>();
 
-  // Compute numMatrices from batch dimensions (everything except last two).
-  sd::LongType numMatrices = 1;
-  for (int i = 0; i < rank - 2; ++i) numMatrices *= input->sizeAt(i);
+  const int xRank = input->rankOf();
+  const int zRank = output->rankOf();
+  const auto xShape = input->shapeOf();
+  const auto zShape = output->shapeOf();
+  const auto xStrides = input->stridesOf();
+  const auto zStrides = output->stridesOf();
 
-  PRAGMA_OMP_PARALLEL_FOR
-  for (sd::LongType e = 0; e < numMatrices; ++e) {
-    sd::LongType offset = e * matrixSize;
+  auto func = PRAGMA_THREADS_FOR {
+    for (auto linearIndex = start; linearIndex < stop; ++linearIndex) {
+      LongType xCoords[SD_MAX_RANK] = {};
+      LongType zCoords[SD_MAX_RANK] = {};
+      LongType xOffset = 0;
+      LongType zOffset = 0;
 
-    // Copy this matrix from input to output first.
-    if (output->buffer() != input->buffer()) {
-      for (sd::LongType idx = 0; idx < matrixSize; ++idx)
-        output->r<T>(offset + idx) = input->t<T>(offset + idx);
+      INDEX2COORDS(linearIndex, xRank, xShape, xCoords);
+      COORDS2INDEX(xRank, xStrides, xCoords, xOffset);
+
+      INDEX2COORDS(linearIndex, zRank, zShape, zCoords);
+      COORDS2INDEX(zRank, zStrides, zCoords, zOffset);
+
+      const LongType row = xCoords[xRank - 2];
+      const LongType column = xCoords[xRank - 1];
+      const bool outsideLower = lowerBand >= 0 && row - column > lowerBand;
+      const bool outsideUpper = upperBand >= 0 && column - row > upperBand;
+      z[zOffset] = outsideLower || outsideUpper ? static_cast<T>(0) : x[xOffset];
     }
+  };
 
-    // Zero elements outside the band using flat 1-D indexing on the main arrays.
-    for (sd::LongType row = 0; row < M; ++row) {
-      for (sd::LongType col = 0; col < N; ++col) {
-        bool inBand = true;
-        if (lowerBand >= 0 && (row - col) > lowerBand) inBand = false;
-        if (upperBand >= 0 && (col - row) > upperBand) inBand = false;
-        if (!inBand) output->r<T>(offset + row * N + col) = T(0);
-      }
-    }
-  }
+  samediff::Threads::parallel_for(func, 0, length);
 }
 
-void matrixBandPart(sd::LaunchContext* context, NDArray* input, NDArray* output, sd::LongType lowerBand,
-                    sd::LongType upperBand) {
-  BUILD_SINGLE_SELECTOR(input->dataType(), matrixBandPart_, (input, output, lowerBand, upperBand), SD_FLOAT_TYPES);
+void matrixBandPart(LaunchContext* context, NDArray* input, NDArray* output, LongType lowerBand,
+                    LongType upperBand) {
+  BUILD_SINGLE_SELECTOR(input->dataType(), matrixBandPart_, (input, output, lowerBand, upperBand), SD_NUMERIC_TYPES);
 }
-BUILD_SINGLE_TEMPLATE( void matrixBandPart_,
-                      (NDArray * input, NDArray* output, sd::LongType lowerBand, sd::LongType upperBand),
-                      SD_FLOAT_TYPES);
+BUILD_SINGLE_TEMPLATE(void matrixBandPart_,
+                      (NDArray * input, NDArray* output, LongType lowerBand, LongType upperBand),
+                      SD_NUMERIC_TYPES);
 }  // namespace helpers
 }  // namespace ops
 }  // namespace sd

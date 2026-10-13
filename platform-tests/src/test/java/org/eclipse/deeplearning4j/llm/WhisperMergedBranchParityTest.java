@@ -471,7 +471,9 @@ public class WhisperMergedBranchParityTest {
         }
         boolean freshAllMatch = true;
         for (int k = PROMPT_LEN; k < PREFIX.length; k++) {
-            clearSessions(decoder);
+            // Drop this thread's InferenceSession so the step runs on a fresh session; the
+            // compiled plan cache is kept, so only per-session state is discarded.
+            decoder.resetSession();
             Map<String, INDArray> mapB = new LinkedHashMap<>(pasts2);
             mapB.put("input_ids", Nd4j.createFromArray(new long[][]{{PREFIX[k]}}));
             mapB.put("encoder_hidden_states", enc);
@@ -492,16 +494,6 @@ public class WhisperMergedBranchParityTest {
                 allMatch ? "PARITY" : "DIVERGED", freshAllMatch ? "PARITY" : "DIVERGED");
 
         assertTrue(allMatch, "then-branch stepwise logits diverged from else-branch teacher forcing — see log");
-    }
-
-    private static void clearSessions(SameDiff sd) {
-        try {
-            java.lang.reflect.Field f = SameDiff.class.getDeclaredField("sessions");
-            f.setAccessible(true);
-            ((Map<?, ?>) f.get(sd)).clear();
-        } catch (Exception e) {
-            throw new RuntimeException(e);
-        }
     }
 
     private static double maxAbsDiff(INDArray a, INDArray b) {

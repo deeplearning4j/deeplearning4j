@@ -21,6 +21,7 @@
 //
 #include <array/DataTypeUtils.h>
 #include <helpers/ConstantTadHelper.h>
+#include <helpers/ShapeBuilders.h>
 #include <helpers/ShapeUtils.h>
 
 #include <ops/declarable/LegacyReduceBoolOp.h>
@@ -40,6 +41,16 @@ LegacyReduceBoolOp::LegacyReduceBoolOp(int opNum) : LegacyOp(1, opNum) {
 }
 
 LegacyOp* LegacyReduceBoolOp::clone() { return new LegacyReduceBoolOp(this->_opNum); }
+
+// See LegacyReduceSameOp::emptyHandling() for the rationale: the dispatched
+// kernels (loops/{cpu,cuda}/reduce/reduce_bool.{hpp,cu}) already guard every
+// empty-input case (identity write when z is non-empty, no-op when z is also
+// empty), so the default EMPTY_SKIP would only make a full (no-axis) reduction's
+// scalar output -- which is never empty -- keep stale data instead of the
+// correct identity.
+samediff::EmptyHandling LegacyReduceBoolOp::emptyHandling() {
+  return samediff::EmptyHandling::EMPTY_EXECUTE;
+}
 
 void LegacyReduceBoolOp::registerTypes() {
   // Reduce-bool ops (any_true, any_false, etc.) produce BOOL output regardless of input type.
@@ -103,6 +114,36 @@ Status LegacyReduceBoolOp::validateAndExecute(Context& block) {
     STORE_RESULT(*z);
   } else {
     auto indices = INPUT_VARIABLE(1);
+
+    // TF/ONNX noop_with_empty_axes identity: a wired axes input that is
+    // genuinely empty means "no axes to reduce over" -> return the input
+    // unchanged, computed by this op's OWN kernel rather than a dtype cast.
+    // z was already allocated with x's exact shape (dense) and forced BOOL
+    // dtype by the calculateOutputShape identity branch above. Do NOT fall
+    // through to the allAxes/TAD logic below: that treats an empty indices
+    // vector as "reduce all" (D7), which is the deliberately different
+    // contract for the width == 1 case (no axis input wired at all).
+    //
+    // A straight cast (z->assign(x)) is WRONG here: it answers "is x
+    // nonzero" for every element, not the op's actual per-element predicate.
+    // isinf(5.0) must be false, not "cast(5.0 != 0) == true"; isfinite(0.0)
+    // must be true, not false. Reusing the op's own update()/postProcess()
+    // over a synthetic trailing unit axis (TAD length 1) gives the exact
+    // same result a genuine singleton reduction would, for every reduce-bool
+    // op uniformly -- no per-op special-casing needed here.
+    if (indices->lengthOf() == 0) {
+      std::vector<LongType> viewShape(x->shapeOf(), x->shapeOf() + x->rankOf());
+      viewShape.push_back(1);
+      NDArray* xView = x->reshape(x->ordering(), viewShape, false);
+      std::vector<LongType> unitDims = {x->rankOf()};
+      std::vector<LongType>* dims2 = ShapeUtils::evalDimsForReduceOp(xView->rankOf(), &unitDims);
+      NativeOpExecutioner::execReduceBool(block.launchContext(), opNum, xView->buffer(), xView->shapeInfo(),
+                                          xView->specialBuffer(), xView->specialShapeInfo(), nullptr,
+                                          z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
+                                          dims2->data(), dims2->size());
+      delete dims2;
+      delete xView;
+    } else {
     if (indices->lengthOf() == x->rankOf()) allAxes = true;
 
 
@@ -142,6 +183,7 @@ Status LegacyReduceBoolOp::validateAndExecute(Context& block) {
       delete dims2;
 
     }
+    }
   }
 
   manager.synchronize();
@@ -158,6 +200,40 @@ Status LegacyReduceBoolOp::validateAndExecute(Context& block) {
 ShapeList* LegacyReduceBoolOp::calculateOutputShape(ShapeList* inputShape, Context& block) {
   auto inShape = inputShape->at(0);
 
+  // A wired (width > 1) axes input that is genuinely empty means TF/ONNX
+  // noop_with_empty_axes identity: return the input's shape unchanged, not a
+  // reduction. This must stay in lockstep with
+  // InferenceSession.handleReduceOpAxis/executeStandardOp (the eager Java
+  // path). DTYPE, however, is NOT preserved from the input: this op family
+  // (any/all/matchConditionCount's bool sibling) ALWAYS declares BOOL output
+  // (registerTypes() below, and BaseReduceBoolOp.calculateOutputDataTypes()
+  // on the Java side) regardless of input dtype -- including in the normal,
+  // non-identity reduction branch just below, which forces BOOL via
+  // evalReduceShapeInfo's explicit-dtype overload. Preserving the raw input
+  // dtype here instead would make this one identity case the only path in
+  // the whole op where the SDVariable's actual runtime dtype disagrees with
+  // its own statically-declared dtype. A compile-time-only empty axis
+  // (width == 1, no axis input wired at all) is a different case -- "no
+  // axis argument was given" -- and must still reduce all dimensions per D7
+  // / evalReduceShapeInfo's own "empty dimsToExclude == reduce all"
+  // contract.
+  //
+  // The output shape is built FRESH via ShapeBuilders::createShapeInfo
+  // (dims + order only) rather than copying inShape's strides via
+  // copyShapeInfoWithNewType. If x is a non-dense view (permuted, F-order,
+  // or a stepped/offset slice), its strides can require addressing past
+  // shape::length(inShape) elements -- e.g. a stride-2 view of 10 elements
+  // reaches element index 18, but a freshly allocated 10-element output
+  // buffer only has valid indices 0-9. createShapeInfo recomputes dense
+  // strides via shape::updateStrides, so the output's packing never depends
+  // on how x happens to be laid out.
+  if (block.width() > 1 && INPUT_VARIABLE(1)->lengthOf() == 0) {
+    auto boolShape = ShapeBuilders::createShapeInfo(BOOL, shape::order(inShape), shape::rank(inShape),
+                                                     shape::shapeOf(inShape), block.workspace(), false);
+    auto result = CONSTANT(boolShape);
+    delete[] boolShape;
+    return SHAPELIST(result);
+  }
 
 
   auto keepDims = block.numB() > 0 ? B_ARG(0) : false;

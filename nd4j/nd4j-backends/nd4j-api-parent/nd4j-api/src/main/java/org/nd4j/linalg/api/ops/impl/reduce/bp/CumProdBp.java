@@ -22,7 +22,12 @@ package org.nd4j.linalg.api.ops.impl.reduce.bp;
 
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.common.base.Preconditions;
+import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+
+import java.util.Arrays;
+import java.util.List;
 
 
 public class CumProdBp extends BaseReductionBp {
@@ -119,6 +124,16 @@ public class CumProdBp extends BaseReductionBp {
         if(dimensions != null && dimensions.length > 0){
             addIArgument(dimensions);
         }
+    }
+
+    @Override
+    public List<DataType> calculateOutputDataTypes(List<DataType> dataTypes) {
+        if (dataTypes != null && dataTypes.size() == 3) {
+            // (input, axis, gradient): gradients for the input and for the (discrete) axis
+            Preconditions.checkState(dataTypes.get(0).isFPType(), "First input must be a floating point type, got %s", dataTypes.get(0));
+            return Arrays.asList(dataTypes.get(0), dataTypes.get(1));
+        }
+        return super.calculateOutputDataTypes(dataTypes);
     }
 
     @Override

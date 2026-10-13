@@ -23,8 +23,9 @@
 //
 
 #include <cuda_runtime.h>
+#include <execution/cuda/LaunchDims.h>
+#include <helpers/DebugHelper.h>
 #include <helpers/PointersManager.h>
-#include <memory/cuda/CudaMemoryPool.h>
 #include <ops/declarable/helpers/relative_position_bias.h>
 #include <system/selective_rendering.h>
 
@@ -34,14 +35,23 @@ namespace sd {
 namespace ops {
 namespace helpers {
 
-template <typename T>
+// Gather-family out-of-range contract: clamp into [0, rows - 1]; negative ids
+// are not wrapped. The generic op guarantees rows > 0 in learned mode.
+static SD_INLINE SD_HOST_DEVICE sd::LongType clampRelativePositionRow(sd::LongType value, sd::LongType rows) {
+    return value < 0 ? 0 : (value >= rows ? rows - 1 : value);
+}
+
+// I is the relative-position index storage type (SD_INDEXING_TYPES). When
+// hasIndex is false the ids are computed on the fly and the index pointer is null.
+template <typename T, typename I>
 SD_KERNEL static void relativePositionBiasLearnedKernel(
     const T* biasTable,
-    const sd::LongType* relativePositionIndex,
+    const I* relativePositionIndex,
     T* output,
     const sd::LongType numHeads,
     const sd::LongType windowSize,
     const sd::LongType windowArea,
+    const sd::LongType numRelPos,
     const bool hasIndex,
     const sd::LongType biasTableStride0,
     const sd::LongType biasTableStride1,
@@ -51,32 +61,35 @@ SD_KERNEL static void relativePositionBiasLearnedKernel(
     const sd::LongType outRowStride,
     const sd::LongType outColStride) {
 
-    const sd::LongType idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const sd::LongType total = numHeads * windowArea * windowArea;
+    const sd::LongType planeSize = windowArea * windowArea;
+    const sd::LongType total = numHeads * planeSize;
+    const sd::LongType step = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
 
-    if (idx >= total) return;
+    for (sd::LongType linearIndex = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+         linearIndex < total; linearIndex += step) {
+        const sd::LongType h = linearIndex / planeSize;
+        const sd::LongType i = (linearIndex / windowArea) % windowArea;
+        const sd::LongType j = linearIndex % windowArea;
 
-    const sd::LongType h = idx / (windowArea * windowArea);
-    const sd::LongType i = (idx / windowArea) % windowArea;
-    const sd::LongType j = idx % windowArea;
+        sd::LongType relIdx;
+        if (hasIndex && relativePositionIndex != nullptr) {
+            relIdx = static_cast<sd::LongType>(relativePositionIndex[i * indexStride0 + j * indexStride1]);
+        } else {
+            // Compute on the fly
+            const sd::LongType maxRelDist = 2 * windowSize - 1;
+            const sd::LongType iRow = i / windowSize;
+            const sd::LongType iCol = i % windowSize;
+            const sd::LongType jRow = j / windowSize;
+            const sd::LongType jCol = j % windowSize;
+            const sd::LongType rowDiff = iRow - jRow + windowSize - 1;
+            const sd::LongType colDiff = iCol - jCol + windowSize - 1;
+            relIdx = rowDiff * maxRelDist + colDiff;
+        }
+        relIdx = clampRelativePositionRow(relIdx, numRelPos);
 
-    sd::LongType relIdx;
-    if (hasIndex && relativePositionIndex != nullptr) {
-        relIdx = relativePositionIndex[i * indexStride0 + j * indexStride1];
-    } else {
-        // Compute on the fly
-        const int maxRelDist = 2 * windowSize - 1;
-        int iRow = i / windowSize;
-        int iCol = i % windowSize;
-        int jRow = j / windowSize;
-        int jCol = j % windowSize;
-        int rowDiff = iRow - jRow + windowSize - 1;
-        int colDiff = iCol - jCol + windowSize - 1;
-        relIdx = rowDiff * maxRelDist + colDiff;
+        output[h * outHeadStride + i * outRowStride + j * outColStride] =
+            biasTable[relIdx * biasTableStride0 + h * biasTableStride1];
     }
-
-    T biasVal = biasTable[relIdx * biasTableStride0 + h * biasTableStride1];
-    output[h * outHeadStride + i * outRowStride + j * outColStride] = biasVal;
 }
 
 template <typename T>
@@ -89,103 +102,110 @@ SD_KERNEL static void relativePositionBiasAlibiKernel(
     const sd::LongType outRowStride,
     const sd::LongType outColStride) {
 
-    const sd::LongType idx = blockIdx.x * blockDim.x + threadIdx.x;
-    const sd::LongType total = numHeads * seqLen * seqLen;
+    const sd::LongType planeSize = seqLen * seqLen;
+    const sd::LongType total = numHeads * planeSize;
+    const sd::LongType step = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
 
-    if (idx >= total) return;
+    for (sd::LongType linearIndex = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+         linearIndex < total; linearIndex += step) {
+        const sd::LongType h = linearIndex / planeSize;
+        const sd::LongType i = (linearIndex / seqLen) % seqLen;
+        const sd::LongType j = linearIndex % seqLen;
 
-    const sd::LongType h = idx / (seqLen * seqLen);
-    const sd::LongType i = (idx / seqLen) % seqLen;
-    const sd::LongType j = idx % seqLen;
+        T slope = slopes[h];
+        T distance = static_cast<T>(j - i);
 
-    T slope = slopes[h];
-    T distance = static_cast<T>(j - i);
+        output[h * outHeadStride + i * outRowStride + j * outColStride] = slope * distance;
+    }
+}
 
-    output[h * outHeadStride + i * outRowStride + j * outColStride] = slope * distance;
+// Launch geometry: the named entry "relative_position_bias" (default 256 threads per block, one
+// block per 256 elements, grid capped at 2^31 - 1, no dynamic shared memory). The kernels are
+// grid-stride, so any grid covers the full logical range; getGridStrideLaunchDims validates the
+// GRID/BLOCK/SHARED_MEM_SIZE_RELATIVE_POSITION_BIAS overrides and never truncates the block count.
+static dim3 relativePositionBiasLaunchDims(sd::LongType total) {
+    return getGridStrideLaunchDims("relative_position_bias", total);
 }
 
 template <typename T>
-static void relativePositionBiasCuda_(sd::LaunchContext* context,
-                                       NDArray* biasTable,
-                                       NDArray* relativePositionIndex,
-                                       NDArray* output,
-                                       int numHeads,
-                                       int windowSize,
-                                       bool useAlibi) {
+static void relativePositionBiasAlibiCuda_(sd::LaunchContext* context, NDArray* output, int numHeads) {
+    const sd::LongType seqLen = output->sizeAt(1);
+    const sd::LongType total = static_cast<sd::LongType>(numHeads) * seqLen * seqLen;
+    if (total <= 0) return;
 
-    PointersManager manager(context, "relativePositionBias");
+    // Slopes are host-computed metadata; PointersManager uploads them on the
+    // context stream (capture-aware) and releases them stream-ordered.
+    // Same slope schedule as the CPU helper: 2^(-8/n), 2^(-16/n), ..., 2^(-8).
+    std::vector<T> slopesVec(numHeads);
+    const double ratio = std::pow(2.0, -8.0 / numHeads);
+    double slope = 1.0;
+    for (int h = 0; h < numHeads; h++) {
+        slope *= ratio;
+        slopesVec[h] = static_cast<T>(slope);
+    }
 
-    if (useAlibi) {
-        // ALiBi mode
-        sd::LongType seqLen = output->sizeAt(1);
+    PointersManager manager(context, "relativePositionBiasAlibi");
+    auto* slopesDevice = reinterpret_cast<const T*>(
+        manager.replicatePointer(slopesVec.data(), slopesVec.size() * sizeof(T)));
 
-        // Compute slopes on CPU and copy to GPU
-        std::vector<T> slopesVec(numHeads);
-        double ratio = std::pow(2.0, -8.0 / numHeads);
-        double slope = 1.0;
-        for (int h = 0; h < numHeads; h++) {
-            slope *= ratio;
-            slopesVec[h] = static_cast<T>(slope);
-        }
+    T* outputBuffer = output->specialBufferasT<T>();
+    const auto outHeadStride = output->strideAt(0);
+    const auto outRowStride = output->strideAt(1);
+    const auto outColStride = output->strideAt(2);
 
-        T* slopesDevice;
-        int rpbDevId = 0; cudaGetDevice(&rpbDevId);
-        slopesDevice = reinterpret_cast<T*>(sd::memory::CudaMemoryPool::getInstance().allocate(numHeads * sizeof(T), rpbDevId, nullptr));
-        if (slopesDevice == nullptr) THROW_EXCEPTION("Cannot allocate memory for ALiBi slopes");
-        cudaMemcpyAsync(slopesDevice, slopesVec.data(), numHeads * sizeof(T),
-                        cudaMemcpyHostToDevice, *context->getCudaStream());
-
-        const sd::LongType total = numHeads * seqLen * seqLen;
-        const int blockSize = 256;
-        const int numBlocks = (total + blockSize - 1) / blockSize;
-
-        T* outputBuffer = output->specialBufferasT<T>();
-        const auto outHeadStride = output->strideAt(0);
-        const auto outRowStride = output->strideAt(1);
-        const auto outColStride = output->strideAt(2);
-
-        relativePositionBiasAlibiKernel<T><<<numBlocks, blockSize, 0, *context->getCudaStream()>>>(
+    auto* stream = context->getCudaStream();
+    const dim3 launchDims = relativePositionBiasLaunchDims(total);
+    relativePositionBiasAlibiKernel<T>
+        <<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
             outputBuffer, slopesDevice, numHeads, seqLen,
             outHeadStride, outRowStride, outColStride);
+    if (!DebugHelper::inGraphCapture(stream)) {
+        DebugHelper::checkGlobalErrorCode("relativePositionBiasAlibiKernel failed");
+    }
+}
 
-        sd::memory::CudaMemoryPool::getInstance().free(slopesDevice, rpbDevId, nullptr);
-    } else {
-        // Learned bias mode
-        const T* biasBuffer = biasTable->specialBufferasT<T>();
-        T* outputBuffer = output->specialBufferasT<T>();
+template <typename T, typename I>
+static void relativePositionBiasLearnedCuda_(sd::LaunchContext* context,
+                                              NDArray* biasTable,
+                                              NDArray* relativePositionIndex,
+                                              NDArray* output,
+                                              int numHeads,
+                                              int windowSize) {
+    const sd::LongType windowArea = static_cast<sd::LongType>(windowSize) * windowSize;
+    const sd::LongType total = static_cast<sd::LongType>(numHeads) * windowArea * windowArea;
+    if (total <= 0) return;
 
-        const sd::LongType windowArea = windowSize * windowSize;
-        const bool hasIndex = relativePositionIndex != nullptr && !relativePositionIndex->isEmpty();
+    const bool hasIndex = relativePositionIndex != nullptr;
+    const T* biasBuffer = biasTable->specialBufferasT<T>();
+    T* outputBuffer = output->specialBufferasT<T>();
+    const I* indexBuffer = hasIndex ? relativePositionIndex->specialBufferasT<I>() : nullptr;
 
-        const sd::LongType* indexBuffer = hasIndex ?
-            relativePositionIndex->specialBufferasT<sd::LongType>() : nullptr;
+    const sd::LongType numRelPos = biasTable->sizeAt(0);
+    const auto biasTableStride0 = biasTable->strideAt(0);
+    const auto biasTableStride1 = biasTable->strideAt(1);
 
-        const auto biasTableStride0 = biasTable->strideAt(0);
-        const auto biasTableStride1 = biasTable->strideAt(1);
+    sd::LongType indexStride0 = 0, indexStride1 = 0;
+    if (hasIndex) {
+        indexStride0 = relativePositionIndex->strideAt(0);
+        indexStride1 = relativePositionIndex->strideAt(1);
+    }
 
-        sd::LongType indexStride0 = 0, indexStride1 = 0;
-        if (hasIndex) {
-            indexStride0 = relativePositionIndex->strideAt(0);
-            indexStride1 = relativePositionIndex->strideAt(1);
-        }
+    const auto outHeadStride = output->strideAt(0);
+    const auto outRowStride = output->strideAt(1);
+    const auto outColStride = output->strideAt(2);
 
-        const auto outHeadStride = output->strideAt(0);
-        const auto outRowStride = output->strideAt(1);
-        const auto outColStride = output->strideAt(2);
-
-        const sd::LongType total = numHeads * windowArea * windowArea;
-        const int blockSize = 256;
-        const int numBlocks = (total + blockSize - 1) / blockSize;
-
-        relativePositionBiasLearnedKernel<T><<<numBlocks, blockSize, 0, *context->getCudaStream()>>>(
+    auto* stream = context->getCudaStream();
+    const dim3 launchDims = relativePositionBiasLaunchDims(total);
+    relativePositionBiasLearnedKernel<T, I>
+        <<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
             biasBuffer, indexBuffer, outputBuffer,
-            numHeads, windowSize, windowArea, hasIndex,
+            numHeads, windowSize, windowArea, numRelPos, hasIndex,
             biasTableStride0, biasTableStride1,
             indexStride0, indexStride1,
             outHeadStride, outRowStride, outColStride);
+    if (!DebugHelper::inGraphCapture(stream)) {
+        DebugHelper::checkGlobalErrorCode("relativePositionBiasLearnedKernel failed");
     }
-
-    manager.synchronize();
 }
 
 void relativePositionBias(sd::LaunchContext* context,
@@ -196,15 +216,35 @@ void relativePositionBias(sd::LaunchContext* context,
                            int windowSize,
                            bool useAlibi) {
 
-    BUILD_SINGLE_SELECTOR(output->dataType(), relativePositionBiasCuda_,
-                          (context, biasTable, relativePositionIndex, output, numHeads, windowSize, useAlibi),
-                          SD_FLOAT_TYPES);
+    if (useAlibi) {
+        NDArray::prepareSpecialUse({output}, {});
+        BUILD_SINGLE_SELECTOR(output->dataType(), relativePositionBiasAlibiCuda_,
+                              (context, output, numHeads),
+                              SD_FLOAT_TYPES);
+        NDArray::registerSpecialUse({output}, {});
+        return;
+    }
+
+    // Dispatch on the real index storage type; the computed-id path (no index
+    // tensor) runs with the INT64 instantiation and never reads an index buffer.
+    NDArray* index =
+        (relativePositionIndex != nullptr && !relativePositionIndex->isEmpty()) ? relativePositionIndex : nullptr;
+    const auto indexType = index != nullptr ? index->dataType() : sd::DataType::INT64;
+
+    NDArray::prepareSpecialUse({output}, {biasTable, index});
+    BUILD_DOUBLE_SELECTOR(output->dataType(), indexType, relativePositionBiasLearnedCuda_,
+                          (context, biasTable, index, output, numHeads, windowSize),
+                          SD_FLOAT_TYPES, SD_INDEXING_TYPES);
+    NDArray::registerSpecialUse({output}, {biasTable, index});
 }
 
-BUILD_SINGLE_TEMPLATE(void relativePositionBiasCuda_,
-                      (sd::LaunchContext* context, NDArray* biasTable, NDArray* relativePositionIndex,
-                       NDArray* output, int numHeads, int windowSize, bool useAlibi),
+BUILD_SINGLE_TEMPLATE(void relativePositionBiasAlibiCuda_,
+                      (sd::LaunchContext* context, NDArray* output, int numHeads),
                       SD_FLOAT_TYPES);
+BUILD_DOUBLE_TEMPLATE(void relativePositionBiasLearnedCuda_,
+                      (sd::LaunchContext* context, NDArray* biasTable, NDArray* relativePositionIndex,
+                       NDArray* output, int numHeads, int windowSize),
+                      SD_FLOAT_TYPES, SD_INDEXING_TYPES);
 
 }  // namespace helpers
 }  // namespace ops

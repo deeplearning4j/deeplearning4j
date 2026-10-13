@@ -23,6 +23,7 @@ package org.nd4j.linalg.api.ops.impl.transforms.custom;
 import lombok.NoArgsConstructor;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
@@ -52,12 +53,27 @@ public class FusedLayerNormBp extends DynamicCustomOp {
         this(sameDiff, input, gain, gradOut, null, epsilon);
     }
 
+    /**
+     * Pass every gradient array (gradBias exactly when bias is present), or none to let the op allocate them.
+     */
     public FusedLayerNormBp(INDArray input, INDArray gain, INDArray gradOut, INDArray bias,
                             INDArray gradInput, INDArray gradGain, INDArray gradBias, double epsilon) {
         super(bias != null ? new INDArray[]{input, gain, gradOut, bias} : new INDArray[]{input, gain, gradOut},
-              gradBias != null ? new INDArray[]{gradInput, gradGain, gradBias} : new INDArray[]{gradInput, gradGain});
+              buildOutputs(bias, gradInput, gradGain, gradBias));
         this.epsilon = epsilon;
         addTArgument(epsilon);
+    }
+
+    private static INDArray[] buildOutputs(INDArray bias, INDArray gradInput, INDArray gradGain, INDArray gradBias) {
+        if (gradInput == null && gradGain == null && gradBias == null) {
+            return null;
+        }
+        Preconditions.checkArgument(gradInput != null && gradGain != null,
+                "fused_layer_norm_bp takes gradInput and gradGain together, or no gradient arrays");
+        Preconditions.checkArgument((bias == null) == (gradBias == null),
+                "fused_layer_norm_bp produces gradBias exactly when bias is supplied: bias %s, gradBias %s",
+                bias == null ? "absent" : "present", gradBias == null ? "absent" : "present");
+        return gradBias != null ? new INDArray[]{gradInput, gradGain, gradBias} : new INDArray[]{gradInput, gradGain};
     }
 
     @Override
@@ -75,13 +91,22 @@ public class FusedLayerNormBp extends DynamicCustomOp {
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
-        DataType dt = inputDataTypes.get(0);
-        // Output: gradInput, gradGain (same shapes as input, gain)
-        return Arrays.asList(dt, dt);
+        Preconditions.checkState(inputDataTypes != null && (inputDataTypes.size() == 3 || inputDataTypes.size() == 4),
+                "fused_layer_norm_bp expects input, gain, gradOut and optional bias; got datatypes %s", inputDataTypes);
+        // Each gradient takes the dtype of the tensor it differentiates: gradInput, gradGain[, gradBias].
+        if (inputDataTypes.size() == 4) {
+            return Arrays.asList(inputDataTypes.get(0), inputDataTypes.get(1), inputDataTypes.get(3));
+        }
+        return Arrays.asList(inputDataTypes.get(0), inputDataTypes.get(1));
     }
 
     @Override
     public int getNumOutputs() {
-        return 2;
+        // SameDiff restores inputs, not constructor-only optional-input state; the bias input
+        // is what adds the gradBias output.
+        SDVariable[] inputs = args();
+        int numInputs = inputs == null || inputs.length == 0 ? numInputArguments() : inputs.length;
+        if (numInputs == 0) return super.getNumOutputs();
+        return numInputs > 3 ? 3 : 2;
     }
 }

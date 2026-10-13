@@ -31,9 +31,20 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
-/** FLOAT32 storage admission, not a claim of low-precision JIT lowering. */
+/**
+ * FLOAT32 storage admission, not a claim of low-precision JIT lowering.
+ *
+ * <p>The subject is the CUDA NVRTC and PTX graph backends (NvrtcGraphBackend.cu,
+ * PtxGraphBackend.cu, JitGraphBackendCommon.cu) and their FLOAT32-only tensor contract, so the
+ * runtime tests stay CUDA-only. Vulkan has no NVRTC/PTX compiler: it compiles segments to SPIR-V
+ * under GraphExecutionMode.VULKAN, whose dtype coverage is checked per emitter by the Vulkan
+ * backend tests.</p>
+ */
 @Tag("dsp")
 class JitGraphBackendPrecisionAdmissionTest {
+    private static final String CUDA_JIT_ONLY =
+            "NVRTC_JIT and PTX_JIT are CUDA graph backends (NvrtcGraphBackend / PtxGraphBackend)";
+
     private enum Binding { INPUT, INTERMEDIATE, OUTPUT }
 
     static Stream<GraphExecutionMode> modes() {
@@ -80,7 +91,7 @@ class JitGraphBackendPrecisionAdmissionTest {
     @ParameterizedTest
     @MethodSource("modes")
     void floatCompilesAndReplaysWithUnrelatedBooleanModelTensor(GraphExecutionMode mode) {
-        assumeTrue(Nd4j.backends().isCudaAvailable(), "Requires CUDA JIT backends");
+        assumeTrue(Nd4j.backends().isCudaAvailable(), CUDA_JIT_ONLY);
         boolean enabled = InferenceSession.isDynamicShapePlanEnabled();
         InferenceSession.setDynamicShapePlanEnabled(true);
         try (SameDiff sd = graph(mode, DataType.FLOAT, Binding.INPUT);
@@ -115,7 +126,7 @@ class JitGraphBackendPrecisionAdmissionTest {
     @ParameterizedTest(name = "{0}-{1}-{2}")
     @MethodSource("rejectedBindings")
     void unsupportedStorageFailsAtCompilation(GraphExecutionMode mode, DataType type, Binding binding) {
-        assumeTrue(Nd4j.backends().isCudaAvailable(), "Requires CUDA JIT backends");
+        assumeTrue(Nd4j.backends().isCudaAvailable(), CUDA_JIT_ONLY);
         boolean enabled = InferenceSession.isDynamicShapePlanEnabled();
         int mask = Nd4j.getNativeOps().dspDiagGetEnabledMask();
         int level = Nd4j.getNativeOps().dspDiagGetLevel();

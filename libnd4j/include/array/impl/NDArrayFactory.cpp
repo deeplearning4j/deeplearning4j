@@ -36,6 +36,20 @@
 
 namespace sd {
 
+// The buffer-wrapping NDArray constructor leaves ownership with the caller, which is right for
+// borrowed storage but leaked every buffer these factory methods allocate for themselves.
+NDArray* NDArrayFactory::wrapOwned(DataBuffer* buffer, LongType* shapeInfo, LaunchContext* context) {
+  NDArray* result = nullptr;
+  try {
+    result = new NDArray(buffer, shapeInfo, context);
+  } catch (...) {
+    delete buffer;
+    throw;
+  }
+  result->_ownsBuffer = true;
+  return result;
+}
+
 SD_LIB_EXPORT NDArray* NDArrayFactory::create(DataType dataType, char order, const std::vector<LongType>& shape, LaunchContext* context) {
   if ((int)shape.size() > SD_MAX_RANK)
     THROW_EXCEPTION("NDArrayFactory::create: rank of NDArray can't exceed 32");
@@ -43,7 +57,7 @@ SD_LIB_EXPORT NDArray* NDArrayFactory::create(DataType dataType, char order, con
   auto shapeInfo = ConstantShapeHelper::getInstance().createShapeInfo(dataType, order, shape);
   LongType allocSize = shape::length(shapeInfo) * DataTypeUtils::sizeOfElement(dataType);
   DataBuffer* buffer = new DataBuffer(allocSize, dataType, context->getWorkspace());
-  NDArray* result = new NDArray(buffer, shapeInfo, context);
+  NDArray* result = wrapOwned(buffer, shapeInfo, context);
   result->nullify();
   return result;
 }
@@ -70,7 +84,7 @@ SD_LIB_EXPORT NDArray* NDArrayFactory::create<bool>(const char order, const std:
 
   DataBuffer * buffer = new DataBuffer(hostBuffer, data.size() * sizeof(bool), BOOL, true, context->getWorkspace());
 
-  NDArray *result = new NDArray(buffer, shapeInfo, context);
+  NDArray *result = wrapOwned(buffer, shapeInfo, context);
   return result;
 }
 
@@ -91,16 +105,14 @@ NDArray* NDArrayFactory::create(const char order,
     THROW_EXCEPTION("NDArrayFactory::create: data size doesn't match shape");
   }
 
-  T *hostData = nullptr;
-  ALLOCATE(hostData, context->getWorkspace(), data.size(), T);
-  std::copy(data.begin(), data.end(), hostData);
-
   //note here we use data.size() to work around the scalar case. If the shape is zero but the data is actually length 1 we need this reflected
   //to create a correct length data buffer
+  // The copying constructor owns its storage, so copy straight from the vector: an intermediate host
+  // allocation here was never freed.
   DataBuffer *  buffer = new DataBuffer(
-      hostData, DataTypeUtils::fromT<T>(), data.size() * sizeof(T), context->getWorkspace());
+      data.data(), DataTypeUtils::fromT<T>(), data.size() * sizeof(T), context->getWorkspace());
 
-  NDArray *result = new NDArray(buffer, shapeInfo, context);
+  NDArray *result = wrapOwned(buffer, shapeInfo, context);
   return result;
 }
 
@@ -187,7 +199,7 @@ NDArray* NDArrayFactory::create_(const T scalar, LaunchContext* context) {
   auto desc = ShapeBuilders::createScalarShapeInfo(DataTypeUtils::fromT<T>());
   auto constDesc = ConstantShapeHelper::getInstance().bufferForShapeInfo(desc);
   auto recast = const_cast<LongType*>(constDesc->primary());
-  NDArray* res = new NDArray(buffer, recast, context);
+  NDArray* res = wrapOwned(buffer, recast, context);
   res->p<T>(0,scalar);
 
   res->tickWriteHost();
@@ -238,7 +250,7 @@ NDArray* NDArrayFactory::create(const T scalar, LaunchContext* context) {
       new DataBuffer(1 * sizeof(T), DataTypeUtils::fromT<T>(), context->getWorkspace(), true);
 
   auto shapeInfo = ConstantShapeHelper::getInstance().scalarShapeInfo(DataTypeUtils::fromT<T>());
-  NDArray *res = new NDArray(buffer, shapeInfo, context);
+  NDArray *res = wrapOwned(buffer, shapeInfo, context);
   res->bufferAsT<T>()[0] = scalar;
 
   res->tickWriteHost();
@@ -352,7 +364,7 @@ NDArray* NDArrayFactory::vector(LongType length,  T value, LaunchContext* contex
   auto desc = ShapeBuilders::createVectorShapeInfo(DataTypeUtils::fromT<T>(),length);
   auto constDesc = ConstantShapeHelper::getInstance().bufferForShapeInfo(desc);
   auto recast = const_cast<LongType*>(constDesc->primary());
-  auto res = new NDArray(buffer, recast, context);
+  auto res = wrapOwned(buffer, recast, context);
   if (value == (T)0.0f)
     res->nullify();
   else
@@ -396,7 +408,7 @@ NDArray *NDArrayFactory::create(const char order, const std::vector<LongType>& s
   DataBuffer *  buffer = new DataBuffer(
       shape::length(shapeInfo) * DataTypeUtils::sizeOfElement(dtype), dtype, context->getWorkspace());
 
-  NDArray *result = new NDArray(buffer, shapeInfo, context);
+  NDArray *result = wrapOwned(buffer, shapeInfo, context);
   result->nullify();
 
   return result;
@@ -407,16 +419,6 @@ NDArray* NDArrayFactory::create_(DataType dtype, LaunchContext* context) {
   return result;
 }
 
-template <typename T>
-static NDArray *create(DataType type, const std::vector<LongType>& shape, LaunchContext* context) {
-  auto buffer = new DataBuffer(DataTypeUtils::sizeOfElement(type) * shape::prodLong(shape.data(),shape.size()), type, context->getWorkspace());
-  auto desc = ShapeBuilders::createShapeInfo(type,'c',shape);
-  auto cachedDesc = ConstantShapeHelper::getInstance().bufferForShapeInfo(desc);
-  NDArray *result = new NDArray(buffer, cachedDesc->primary(), context);
-  delete[] desc;
-  return result;
-}
-
 ////////////////////////////////////////////////////////////////////////
 template <typename T>
 NDArray *NDArrayFactory::create(const std::vector<T>& values, LaunchContext* context) {
@@ -424,7 +426,7 @@ NDArray *NDArrayFactory::create(const std::vector<T>& values, LaunchContext* con
       new DataBuffer(values.size() * sizeof(T), DataTypeUtils::fromT<T>(), context->getWorkspace(), true);
 
   auto shapeInfo = ConstantShapeHelper::getInstance().vectorShapeInfo(values.size(), DataTypeUtils::fromT<T>());
-  NDArray *res = new NDArray(buffer, shapeInfo, context);
+  NDArray *res = wrapOwned(buffer, shapeInfo, context);
   memcpyFromVector<T>(res->buffer(), values);
 
   res->tickWriteHost();
@@ -514,7 +516,7 @@ NDArray *NDArrayFactory::create(T* buffer, const char order, const std::initiali
   DataBuffer *  pBuffer = new DataBuffer(
       buffer, shape::length(shapeInfo) * sizeof(T), DataTypeUtils::fromT<T>(), false, context->getWorkspace());
 
-  NDArray *result = new NDArray(pBuffer, shapeInfo, context);
+  NDArray *result = wrapOwned(pBuffer, shapeInfo, context);
   return result;
 }
 

@@ -44,7 +44,7 @@ namespace ops {
  *    0: 3d tensor of cell output [bS x K x N]
  *    1: 3d tensor of cell state [bS x K x N]
  */
-DECLARE_CUSTOM_OP(sru, 5, 2, false, 0, 0);
+DECLARE_CUSTOM_OP(sru, 4, 2, false, 0, 0);
 /**
  * Implementation of operation for back propagation in Simple Recurrent Unit: "Training RNNs as Fast as CNNs" Tao Lei,
  * Yu Zhang, Yoav Artzi
@@ -65,7 +65,7 @@ DECLARE_CUSTOM_OP(sru, 5, 2, false, 0, 0);
  *    2: 2d, row of biases gradients [1 x 2K]
  *    3: 2d, tensor of state gradients [bS x K]
  */
-DECLARE_CUSTOM_OP(sru_bp, 8, 4, true, 0, 0);
+DECLARE_CUSTOM_OP(sru_bp, 7, 4, true, 0, 0);
 #endif
 
 
@@ -87,7 +87,7 @@ DECLARE_CUSTOM_OP(sru_bp, 8, 4, true, 0, 0);
  *    1: 3d tensor of cell state [N x bS x 2K]
  */
 
-DECLARE_CUSTOM_OP(sru_bi, 5, 2, true, 0, 0);
+DECLARE_CUSTOM_OP(sru_bi, 4, 2, true, 0, 0);
  
 //////////////////////////////////////////////////////////////////////////
 /**
@@ -110,7 +110,7 @@ DECLARE_CUSTOM_OP(sru_bi, 5, 2, true, 0, 0);
  *    2: 2d, row of biases gradients [1 x 4K]
  *    3: 2d, tensor of state gradients [bS x 2K]
  */
-DECLARE_CUSTOM_OP(sru_bi_bp, 8, 4, true, 0, 0);
+DECLARE_CUSTOM_OP(sru_bi_bp, 7, 4, true, 0, 0);
 #endif
 
 //////////////////////////////////////////////////////////////////////////
@@ -312,15 +312,39 @@ DECLARE_CUSTOM_OP(lstm, 8, 2, false, 3, 2);
 
 //////////////////////////////////////////////////////////////////////////
 /**
- * Implementation of gated Recurrent Unit:
+ * Implementation of gated Recurrent Unit. Gate order along the 3*numUnits axis is [reset, update, cell]:
+ *    r  = sigmoid(x × Wxr + hI × Whr + br)
+ *    u  = sigmoid(x × Wxu + hI × Whu + bu)
+ *    c  = tanh(x × Wxc + bc + r * (hI × Whc + bRc))   when linearBeforeReset = true  (default)
+ *    c  = tanh(x × Wxc + bc + (r * hI) × Whc + bRc)   when linearBeforeReset = false
+ *    h  = (1 - u) * c + u * hI
+ * linearBeforeReset = true matches cuDNN CUDNN_GRU, ONNX linear_before_reset=1 and Keras reset_after=True;
+ * linearBeforeReset = false matches ONNX linear_before_reset=0 (Cho et al. 2014).
  *
- * Input arrays:
- *    0: input with shape [time x batchSize x inSize], time - number of time steps, batchSize - batch size, inSize -
- * number of features 1: initial cell output [batchSize x numUnits],  that is at time step = 0 2: input-to-hidden
- * weights, [inSize   x 3*numUnits] 3: hidden-to-hidden weights, [numUnits x 3*numUnits] 4: biases, [3*numUnits]
+ * gru input arrays:
+ *    0: input with shape [time x batchSize x inSize]
+ *    1: initial cell output [batchSize x numUnits], that is at time step = 0
+ *    2: input-to-hidden weights, [inSize x 3*numUnits]
+ *    3: hidden-to-hidden weights, [numUnits x 3*numUnits]
+ *    4: biases, [3*numUnits]
+ *    5: optional recurrent cell bias bRc, [numUnits]; absent means zero
  *
- * Output arrays:
+ * Input boolean arguments (optional):
+ *    0: linearBeforeReset, default true when omitted
+ *    1: hasSequenceLens, default false; append integer sequence_lens [batch] after b or bRc
+ * Optional activation arguments, supplied together: IArgs [fId,gId] (lstmLayer IDs 0..10),
+ * TArgs [clip,alphaF,betaF,alphaG,betaG]. clip=-1 disables clipping; clip>=0 clips preactivations.
+ * Absent arguments retain Sigmoid/Tanh without clipping. Lengths must be in [0,time];
+ * Y is zero outside each valid prefix, including length zero. Reverse order is handled by the importer.
+ *
+ * gru output arrays:
  *    0: cell outputs [time x batchSize x numUnits], that is per each time step
+ *
+ * gru_bp input arrays: the gru inputs (including optional sequence_lens) followed by dLdh [time x batchSize x numUnits];
+ *    6 inputs = {x, hI, Wx, Wh, b, dLdh}, 7 inputs = {x, hI, Wx, Wh, b, bRc, dLdh}
+ * gru_bp boolean arguments: same as gru
+ * gru_bp output arrays: dLdx, dLdhI, dLdWx, dLdWh, dLdb and, when bRc is given, dLdbRc [numUnits]
+ * No native output is allocated for integer sequence_lens; the Java doDiff supplies its zero gradient.
  */
 #if NOT_EXCLUDED(OP_gru)
 DECLARE_CUSTOM_OP(gru, 5, 1, false, 0, 0);

@@ -32,6 +32,7 @@
 #include <helpers/ShapeUtils.h>
 #include <helpers/logger.h>
 #include <system/Environment.h>
+#include <system/common.h>
 #include <ops/declarable/headers/shape.h>
 #include <ops/declarable/helpers/batched_gemm.h>
 #include <system/openmp_pragmas.h>
@@ -221,6 +222,7 @@ bool MmulHelper::tryOneDnnBatched(NDArray* A, NDArray* B, NDArray* C,
 
     return true;
   } catch (const dnnl::error& e) {
+    safeSetErrorContext(1, e.what());
     return false;
   }
 }
@@ -817,14 +819,19 @@ void MmulHelper::tensorDot(NDArray* a, NDArray* b, NDArray* c,
 
   // reshape returns nullptr when the array is non-contiguous and can't be reshaped as a view.
   // In that case, make a contiguous copy.
+  // dup() already returns a freshly allocated, populated NDArray*; take ownership of it
+  // directly instead of wrapping it in `new NDArray(...dup(...))`. That wrapper invokes
+  // NDArray's other-pointer constructor, which (post Phase-0 aliasing fix) allocates its
+  // own *uninitialized* storage and never copies dup()'s data, leaving aPR/bPR/cPR empty
+  // while dup()'s real (correctly copied) result leaks.
   bool aPROwned = false, bPROwned = false, cPROwned = false;
   if (aPR == nullptr) {
-    aPR = new NDArray(aP->dup(aP->ordering()));
+    aPR = aP->dup(aP->ordering());
     aPR->reshapei(aP->ordering(), shapeAt);
     aPROwned = true;
   }
   if (bPR == nullptr) {
-    bPR = new NDArray(bP->dup(bP->ordering()));
+    bPR = bP->dup(bP->ordering());
     bPR->reshapei(bP->ordering(), shapeBt);
     bPROwned = true;
   }
@@ -832,7 +839,7 @@ void MmulHelper::tensorDot(NDArray* a, NDArray* b, NDArray* c,
   std::vector<LongType> requiredCshape = {aPR->sizeAt(0), bPR->sizeAt(1)};
   NDArray* cPR = cP->isSameShape(requiredCshape) ? cP : cP->reshape(cP->ordering(), requiredCshape, false);
   if (cPR == nullptr) {
-    cPR = new NDArray(cP->dup(cP->ordering()));
+    cPR = cP->dup(cP->ordering());
     cPR->reshapei(cP->ordering(), requiredCshape);
     cPROwned = true;
   }

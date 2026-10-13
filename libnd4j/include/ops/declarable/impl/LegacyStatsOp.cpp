@@ -25,6 +25,7 @@
 #include <helpers/ConstantTadHelper.h>
 #include <helpers/ShapeUtils.h>
 #include <system/Environment.h>
+#include <limits>
 
 #include <ops/declarable/LegacyStatsOp.h>
 #include <ops/declarable/OpRegistrator.h>
@@ -65,20 +66,32 @@ Status LegacyStatsOp::validateAndExecute(Context &block) {
 
     REQUIRE_TRUE(dims.size() > 0, 0, "Some dimensions requuired for reduction!");
 
-    auto packX = ConstantTadHelper::getInstance().tadForDimensions(x->shapeInfo(), &dims);
+    if (x->isEmpty()) {
+      // ConstantTadHelper::tadForDimensions throws "Cannot create TADs for empty array"
+      // unconditionally -- that guard must stay intact. The n==0 identity for both
+      // variance and standard deviation is NaN regardless of biasCorrected (see
+      // SummaryStatsData::variance/varianceBiasCorrected), so write it directly to every
+      // output element instead of ever building a TAD pack. This covers both legacy
+      // Java StandardDeviation and Variance op classes (both backends dispatch through
+      // this shared, backend-agnostic op body).
+      double nanValue = std::numeric_limits<double>::quiet_NaN();
+      z->assign(nanValue);
+    } else {
+      auto packX = ConstantTadHelper::getInstance().tadForDimensions(x->shapeInfo(), &dims);
 
-    auto pTadShape = Environment::getInstance().isCPU()
-                         ? packX->primaryShapeInfo()
-                         : packX->specialShapeInfo();
+      auto pTadShape = Environment::getInstance().isCPU()
+                           ? packX->primaryShapeInfo()
+                           : packX->specialShapeInfo();
 
-    auto pTadOffsets = Environment::getInstance().isCPU()
-                           ? packX->primaryOffsets()
-                           : packX->specialOffsets();
+      auto pTadOffsets = Environment::getInstance().isCPU()
+                             ? packX->primaryOffsets()
+                             : packX->specialOffsets();
 
-    NativeOpExecutioner::execSummaryStats(block.launchContext(), opNum, x->buffer(), x->shapeInfo(), x->specialBuffer(),
-                                          x->specialShapeInfo(), extras.argumentsAsT(z->dataType()), z->buffer(),
-                                          z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(), dims.data(),
-                                          (int)dims.size(), pTadShape, pTadOffsets, biasCorrected);
+      NativeOpExecutioner::execSummaryStats(block.launchContext(), opNum, x->buffer(), x->shapeInfo(), x->specialBuffer(),
+                                            x->specialShapeInfo(), extras.argumentsAsT(z->dataType()), z->buffer(),
+                                            z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(), dims.data(),
+                                            (int)dims.size(), pTadShape, pTadOffsets, biasCorrected);
+    }
   }
 
   manager.synchronize();

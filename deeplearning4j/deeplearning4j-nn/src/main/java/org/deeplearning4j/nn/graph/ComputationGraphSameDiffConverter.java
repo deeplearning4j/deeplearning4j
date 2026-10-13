@@ -671,7 +671,8 @@ public class ComputationGraphSameDiffConverter {
         INDArray weights = cgLayer.getParam("W");
 
         SDVariable embeddingMatrix = sd.var(layerName + "_W", weights);
-        return sd.gather(layerName, embeddingMatrix, input, 0);
+        return sd.gather(layerName, embeddingMatrix,
+                MultiLayerNetworkSameDiffConverter.embeddingIndices(sd, layerName, input), 0);
     }
 
     /**
@@ -684,7 +685,8 @@ public class ComputationGraphSameDiffConverter {
         INDArray weights = cgLayer.getParam("W");
 
         SDVariable embeddingMatrix = sd.var(layerName + "_W", weights);
-        SDVariable gathered = sd.gather(layerName + "_gather", embeddingMatrix, input, 0);
+        SDVariable gathered = sd.gather(layerName + "_gather", embeddingMatrix,
+                MultiLayerNetworkSameDiffConverter.embeddingIndices(sd, layerName, input), 0);
         return sd.permute(layerName, gathered, 0, 2, 1);
     }
 

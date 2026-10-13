@@ -56,7 +56,7 @@ void makeArmSliceCoordinates(const std::vector<int>& begin, const std::vector<in
 }  // namespace
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_IMPL(strided_slice, ENGINE_CPU) {
+PLATFORM_IMPL(strided_slice, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 
@@ -131,7 +131,7 @@ PLATFORM_IMPL(strided_slice, ENGINE_CPU) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(strided_slice, ENGINE_CPU) {
+PLATFORM_CHECK(strided_slice, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 

@@ -108,6 +108,54 @@ public class ParseOpFile {
             }
         }
 
+        //A Java constructor can name tensor slots the op never touches (the generic 2-input/2-output
+        //BaseReductionBp form of reduce_mean_bp): where the C++ bodies address an op's tensors by literal slot
+        //only, no other source may declare a slot beyond the highest one they address.
+        for(OpNamespace.ArgDescriptor.ArgType tensorType : new OpNamespace.ArgDescriptor.ArgType[] {
+                OpNamespace.ArgDescriptor.ArgType.INPUT_TENSOR, OpNamespace.ArgDescriptor.ArgType.OUTPUT_TENSOR}) {
+            Map<String, Integer> bounds = libnd4jArgDescriptorSource.literalTensorBounds(tensorType);
+            for(Map.Entry<String, List<ArgDescriptorProposal>> opProposals : proposals.entrySet()) {
+                Integer bound = bounds.get(opProposals.getKey());
+                if(bound == null)
+                    continue;
+                opProposals.getValue().removeIf(proposal -> proposal.getDescriptor().getArgType() == tensorType
+                        && proposal.getDescriptor().getArgIndex() > bound
+                        && !Libnd4jArgDescriptorSource.isLibnd4jSource(proposal.getSourceOfProposal()));
+            }
+        }
+
+        //Opt-in audit: -Dnd4j.opdef.audit=true lists every tensor input another source still proposes for a C++ op
+        //beyond the highest input slot the C++ names, or under a name the op also proposes as an output - the
+        //shape of svd's former INPUT s/u/v.
+        if(Boolean.getBoolean("nd4j.opdef.audit")) {
+            Map<String, Integer> inputBounds = libnd4jArgDescriptorSource.literalTensorBounds(OpNamespace.ArgDescriptor.ArgType.INPUT_TENSOR);
+            for(Map.Entry<String, List<ArgDescriptorProposal>> opProposals : new TreeMap<>(proposals).entrySet()) {
+                List<ArgDescriptorProposal> list = opProposals.getValue();
+                boolean cppOp = list.stream().anyMatch(p -> Libnd4jArgDescriptorSource.isLibnd4jSource(p.getSourceOfProposal()));
+                if(!cppOp)
+                    continue;
+                int maxCppInput = list.stream()
+                        .filter(p -> p.getDescriptor().getArgType() == OpNamespace.ArgDescriptor.ArgType.INPUT_TENSOR
+                                && Libnd4jArgDescriptorSource.isLibnd4jSource(p.getSourceOfProposal()))
+                        .mapToInt(p -> p.getDescriptor().getArgIndex()).max().orElse(-1);
+                Set<String> outputNames = list.stream()
+                        .filter(p -> p.getDescriptor().getArgType() == OpNamespace.ArgDescriptor.ArgType.OUTPUT_TENSOR)
+                        .map(p -> p.getDescriptor().getName()).collect(Collectors.toSet());
+                for(ArgDescriptorProposal p : list) {
+                    if(p.getDescriptor().getArgType() != OpNamespace.ArgDescriptor.ArgType.INPUT_TENSOR
+                            || Libnd4jArgDescriptorSource.isLibnd4jSource(p.getSourceOfProposal()))
+                        continue;
+                    boolean beyond = p.getDescriptor().getArgIndex() > maxCppInput;
+                    boolean namedOutput = outputNames.contains(p.getDescriptor().getName());
+                    if(beyond || namedOutput)
+                        System.err.println("AUDIT " + opProposals.getKey() + " INPUT[" + p.getDescriptor().getArgIndex() + "] "
+                                + p.getDescriptor().getName() + " src=" + p.getSourceOfProposal() + " cppMaxInput=" + maxCppInput
+                                + " bound=" + (inputBounds.containsKey(opProposals.getKey()) ? inputBounds.get(opProposals.getKey()) : "open")
+                                + (beyond ? " BEYOND" : "") + (namedOutput ? " OUTPUT_NAME" : ""));
+                }
+            }
+        }
+
         javaSourceArgDescriptorSource.getOpTypes().forEach((k,v) -> {
             opTypes.put(k, OpNamespace.OpDescriptor.OpDeclarationType.valueOf(v.name()));
         });
@@ -120,9 +168,18 @@ public class ParseOpFile {
         opTypes.putAll(javaSourceArgDescriptorSource.getOpTypes());
         opTypes.putAll(libnd4jArgDescriptorSource.getOpTypes());
 
+        // Opt-in diagnostics: -Dnd4j.opdef.debug=op1,op2 prints every proposal that competes for those ops.
+        Set<String> debugOps = new HashSet<>(Arrays.asList(System.getProperty("nd4j.opdef.debug", "").split(",")));
         OpNamespace.OpDescriptorList.Builder listBuilder = OpNamespace.OpDescriptorList.newBuilder();
         for(Map.Entry<String,List<ArgDescriptorProposal>> proposal : proposals.entrySet()) {
             Preconditions.checkState(!proposal.getKey().isEmpty());
+            if(debugOps.contains(proposal.getKey())) {
+                for(ArgDescriptorProposal p : proposal.getValue()) {
+                    System.err.println("DEBUG " + proposal.getKey() + " " + p.getDescriptor().getArgType() + "["
+                            + p.getDescriptor().getArgIndex() + "] " + p.getDescriptor().getName() + " w="
+                            + p.getProposalWeight() + " src=" + p.getSourceOfProposal() + " line=" + p.getSourceLine());
+                }
+            }
             Map<String, List<ArgDescriptorProposal>> collect = proposal.getValue().stream()
                     .collect(Collectors.groupingBy(input -> input.getDescriptor().getName()));
             //merge boolean and int64
@@ -149,7 +206,9 @@ public class ParseOpFile {
         for(int i = 0; i < listBuilder.getOpListCount(); i++) {
             OpNamespace.OpDescriptor opList = listBuilder.getOpList(i);
             OpNamespace.OpDescriptor.Builder sortedOpBuilder = OpNamespace.OpDescriptor.newBuilder();
-            Map<OpNamespace.ArgDescriptor.ArgType, List<OpNamespace.ArgDescriptor>> sortedByType = opList.getArgDescriptorList().stream().collect(Collectors.groupingBy(input -> input.getArgType()));
+            //enum hash codes are identity hashes: a hashed grouping would order the types differently on every run
+            Map<OpNamespace.ArgDescriptor.ArgType, List<OpNamespace.ArgDescriptor>> sortedByType = opList.getArgDescriptorList().stream()
+                    .collect(Collectors.groupingBy(input -> input.getArgType(), TreeMap::new, Collectors.toList()));
             Set<String> namesEncountered = new HashSet<>();
             sortedByType.entrySet().forEach(entry -> {
                 // Deduplicate by name within each arg type, keeping the entry with the lowest index.

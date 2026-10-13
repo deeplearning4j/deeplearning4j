@@ -22,6 +22,7 @@
 
 #include <ops/declarable/helpers/audio.h>
 #include <helpers/PointersManager.h>
+#include <memory/cuda/CudaMemoryPool.h>
 #include <math/templatemath.h>
 #include <system/op_boilerplate.h>
 #include <execution/cuda/LaunchDims.h>
@@ -85,13 +86,9 @@ static void melFilterbank_(LaunchContext* context, int numMelBins, int fftSize,
     dim3 launchDims = getLaunchDims("audio");
     const int numBlocks = (total + launchDims.y - 1) / launchDims.y;
 
-    PointersManager manager(context, "melFilterbank");
-
     melFilterbankKernel<T><<<numBlocks, launchDims.y, launchDims.z, *context->getCudaStream()>>>(
         reinterpret_cast<T*>(output->specialBuffer()),
         numMelBins, numFreqBins, fftSize, sampleRate, lowerMel, upperMel);
-
-    manager.synchronize();
 }
 
 void melFilterbank(LaunchContext* context, int numMelBins, int fftSize,
@@ -136,14 +133,10 @@ static void preEmphasis_(LaunchContext* context, NDArray* input,
     dim3 launchDims = getLaunchDims("audio");
     const int numBlocks = (total + launchDims.y - 1) / launchDims.y;
 
-    PointersManager manager(context, "preEmphasis");
-
     preEmphasisKernel<T><<<numBlocks, launchDims.y, launchDims.z, *context->getCudaStream()>>>(
         reinterpret_cast<const T*>(input->specialBuffer()),
         reinterpret_cast<T*>(output->specialBuffer()),
         batchSize, numSamples, static_cast<T>(coefficient));
-
-    manager.synchronize();
 }
 
 void preEmphasis(LaunchContext* context, NDArray* input,
@@ -222,15 +215,11 @@ static void audioNormalize_(LaunchContext* context, NDArray* input,
     dim3 launchDims = getLaunchDims("audio");
     const int sharedMemSize = launchDims.y * sizeof(T);
 
-    PointersManager manager(context, "audioNormalize");
-
     // grid = batchSize (one block per batch element, data-driven), block+shmem from launchDims
     audioNormalizeKernel<T><<<batchSize, launchDims.y, sharedMemSize, *context->getCudaStream()>>>(
         reinterpret_cast<const T*>(input->specialBuffer()),
         reinterpret_cast<T*>(output->specialBuffer()),
         batchSize, numSamples, static_cast<T>(targetLevel), useRms);
-
-    manager.synchronize();
 }
 
 void audioNormalize(LaunchContext* context, NDArray* input,
@@ -271,14 +260,10 @@ static void aWeighting_(LaunchContext* context, NDArray* frequencies,
     dim3 launchDims = getLaunchDims("audio");
     const int numBlocks = (length + launchDims.y - 1) / launchDims.y;
 
-    PointersManager manager(context, "aWeighting");
-
     aWeightingKernel<T><<<numBlocks, launchDims.y, launchDims.z, *context->getCudaStream()>>>(
         reinterpret_cast<const T*>(frequencies->specialBuffer()),
         reinterpret_cast<T*>(output->specialBuffer()),
         length);
-
-    manager.synchronize();
 }
 
 void aWeighting(LaunchContext* context, NDArray* frequencies,
@@ -330,14 +315,10 @@ static void zeroCrossingRate_(LaunchContext* context, NDArray* input,
     dim3 launchDims = getLaunchDims("audio");
     const int numBlocks = (total + launchDims.y - 1) / launchDims.y;
 
-    PointersManager manager(context, "zeroCrossingRate");
-
     zeroCrossingRateKernel<T><<<numBlocks, launchDims.y, launchDims.z, *context->getCudaStream()>>>(
         reinterpret_cast<const T*>(input->specialBuffer()),
         reinterpret_cast<T*>(output->specialBuffer()),
         batchSize, numSamples, frameLength, hopLength, numFrames);
-
-    manager.synchronize();
 }
 
 void zeroCrossingRate(LaunchContext* context, NDArray* input,
@@ -389,14 +370,10 @@ static void spectralCentroid_(LaunchContext* context, NDArray* input,
     dim3 launchDims = getLaunchDims("audio");
     const int numBlocks = (total + launchDims.y - 1) / launchDims.y;
 
-    PointersManager manager(context, "spectralCentroid");
-
     spectralCentroidKernel<T><<<numBlocks, launchDims.y, launchDims.z, *context->getCudaStream()>>>(
         reinterpret_cast<const T*>(input->specialBuffer()),
         reinterpret_cast<T*>(output->specialBuffer()),
         batchSize, numFreqBins, numFrames, freqScale);
-
-    manager.synchronize();
 }
 
 void spectralCentroid(LaunchContext* context, NDArray* input,
@@ -453,14 +430,10 @@ static void spectralRolloff_(LaunchContext* context, NDArray* input,
     dim3 launchDims = getLaunchDims("audio");
     const int numBlocks = (total + launchDims.y - 1) / launchDims.y;
 
-    PointersManager manager(context, "spectralRolloff");
-
     spectralRolloffKernel<T><<<numBlocks, launchDims.y, launchDims.z, *context->getCudaStream()>>>(
         reinterpret_cast<const T*>(input->specialBuffer()),
         reinterpret_cast<T*>(output->specialBuffer()),
         batchSize, numFreqBins, numFrames, freqScale, static_cast<T>(rolloffPercent));
-
-    manager.synchronize();
 }
 
 void spectralRolloff(LaunchContext* context, NDArray* input,
@@ -517,14 +490,10 @@ static void chromaFeatures_(LaunchContext* context, NDArray* input,
     dim3 launchDims = getLaunchDims("audio");
     const int numBlocks = (total + launchDims.y - 1) / launchDims.y;
 
-    PointersManager manager(context, "chromaFeatures");
-
     chromaFeaturesKernel<T><<<numBlocks, launchDims.y, launchDims.z, *context->getCudaStream()>>>(
         reinterpret_cast<const T*>(input->specialBuffer()),
         reinterpret_cast<T*>(output->specialBuffer()),
         batchSize, numFreqBins, numFrames, numChroma, sampleRate, fftSize);
-
-    manager.synchronize();
 }
 
 void chromaFeatures(LaunchContext* context, NDArray* input,
@@ -610,16 +579,12 @@ static void melSpectrogram_(LaunchContext* context, NDArray* input,
     dim3 launchDims = getLaunchDims("audio");
     const int numBlocks = (total + launchDims.y - 1) / launchDims.y;
 
-    PointersManager manager(context, "melSpectrogram");
-
     melSpectrogramKernelFull<T><<<numBlocks, launchDims.y, launchDims.z, *context->getCudaStream()>>>(
         reinterpret_cast<const T*>(input->specialBuffer()),
         reinterpret_cast<T*>(output->specialBuffer()),
         batchSize, numSamples, fftSize, hopLength,
         numMelBins, numFreqBins, numFrames, sampleRate,
         lowerMel, upperMel, power);
-
-    manager.synchronize();
 }
 
 void melSpectrogram(LaunchContext* context, NDArray* input,
@@ -737,8 +702,6 @@ static void mfcc_(LaunchContext* context, NDArray* input,
     dim3 launchDims = getLaunchDims("audio");
     int numBlocks = (melTotal + launchDims.y - 1) / launchDims.y;
 
-    PointersManager manager(context, "mfcc");
-
     logMelSpectrogramKernel<T><<<numBlocks, launchDims.y, launchDims.z, *context->getCudaStream()>>>(
         reinterpret_cast<const T*>(input->specialBuffer()),
         reinterpret_cast<T*>(melTemp.specialBuffer()),
@@ -746,7 +709,6 @@ static void mfcc_(LaunchContext* context, NDArray* input,
         numMelBins, numFreqBins, numFrames, sampleRate,
         lowerMel, upperMel);
 
-    manager.synchronize();
     NDArray::registerSpecialUse({&melTemp}, {input});
 
     // Kernel 2: DCT-II → output
@@ -755,14 +717,11 @@ static void mfcc_(LaunchContext* context, NDArray* input,
     const auto mfccTotal = batchSize * numMfcc * numFrames;
     numBlocks = (mfccTotal + launchDims.y - 1) / launchDims.y;
 
-    PointersManager manager2(context, "mfcc_dct");
-
     dctKernel<T><<<numBlocks, launchDims.y, launchDims.z, *context->getCudaStream()>>>(
         reinterpret_cast<const T*>(melTemp.specialBuffer()),
         reinterpret_cast<T*>(output->specialBuffer()),
         batchSize, numMelBins, numMfcc, numFrames);
 
-    manager2.synchronize();
     NDArray::registerSpecialUse({output}, {&melTemp});
 }
 
@@ -904,10 +863,8 @@ static void griffinLim_(LaunchContext* context, NDArray* magnitudeSpectrogram,
     {
         sd::LongType phaseN = batchSize * numFreqBins * numFrames;
         int nb = (phaseN + launchDims.y - 1) / launchDims.y;
-        PointersManager mgr(context, "griffinLim_initPhase");
         zeroBufferKernel<T><<<nb, launchDims.y, launchDims.z, *context->getCudaStream()>>>(
             reinterpret_cast<T*>(phaseArr.specialBuffer()), phaseN);
-        mgr.synchronize();
     }
 
     for (int iter = 0; iter < numIterations; iter++) {
@@ -915,19 +872,16 @@ static void griffinLim_(LaunchContext* context, NDArray* magnitudeSpectrogram,
         {
             sd::LongType sigN = batchSize * numSamples;
             int nb = (sigN + launchDims.y - 1) / launchDims.y;
-            PointersManager mgr(context, "griffinLim_zeroSig");
             zeroBufferKernel<T><<<nb, launchDims.y, launchDims.z, *context->getCudaStream()>>>(
                 reinterpret_cast<T*>(sigArr.specialBuffer()), sigN);
             zeroBufferKernel<T><<<nb, launchDims.y, launchDims.z, *context->getCudaStream()>>>(
                 reinterpret_cast<T*>(winArr.specialBuffer()), sigN);
-            mgr.synchronize();
         }
 
         // ISTFT overlap-add
         {
             sd::LongType istftTotal = batchSize * numFrames * fftSize;
             int nb = (istftTotal + launchDims.y - 1) / launchDims.y;
-            PointersManager mgr(context, "griffinLim_istft");
             NDArray::prepareSpecialUse({&sigArr, &winArr}, {magnitudeSpectrogram, &phaseArr});
             istftKernel<T><<<nb, launchDims.y, launchDims.z, *context->getCudaStream()>>>(
                 reinterpret_cast<const T*>(magnitudeSpectrogram->specialBuffer()),
@@ -935,7 +889,6 @@ static void griffinLim_(LaunchContext* context, NDArray* magnitudeSpectrogram,
                 reinterpret_cast<T*>(sigArr.specialBuffer()),
                 reinterpret_cast<T*>(winArr.specialBuffer()),
                 batchSize, numFreqBins, numFrames, numSamples, fftSize, hopLength);
-            mgr.synchronize();
             NDArray::registerSpecialUse({&sigArr, &winArr}, {magnitudeSpectrogram, &phaseArr});
         }
 
@@ -943,13 +896,11 @@ static void griffinLim_(LaunchContext* context, NDArray* magnitudeSpectrogram,
         {
             sd::LongType sigN = batchSize * numSamples;
             int nb = (sigN + launchDims.y - 1) / launchDims.y;
-            PointersManager mgr(context, "griffinLim_norm");
             NDArray::prepareSpecialUse({&sigArr}, {&winArr});
             windowSumNormalizeKernel<T><<<nb, launchDims.y, launchDims.z, *context->getCudaStream()>>>(
                 reinterpret_cast<T*>(sigArr.specialBuffer()),
                 reinterpret_cast<const T*>(winArr.specialBuffer()),
                 batchSize, numSamples);
-            mgr.synchronize();
             NDArray::registerSpecialUse({&sigArr}, {&winArr});
         }
 
@@ -957,13 +908,11 @@ static void griffinLim_(LaunchContext* context, NDArray* magnitudeSpectrogram,
         if (iter < numIterations - 1) {
             sd::LongType phaseTotal = batchSize * numFreqBins * numFrames;
             int nb = (phaseTotal + launchDims.y - 1) / launchDims.y;
-            PointersManager mgr(context, "griffinLim_phase");
             NDArray::prepareSpecialUse({&phaseArr}, {&sigArr});
             stftPhaseKernel<T><<<nb, launchDims.y, launchDims.z, *context->getCudaStream()>>>(
                 reinterpret_cast<const T*>(sigArr.specialBuffer()),
                 reinterpret_cast<T*>(phaseArr.specialBuffer()),
                 batchSize, numFreqBins, numFrames, numSamples, fftSize, hopLength);
-            mgr.synchronize();
             NDArray::registerSpecialUse({&phaseArr}, {&sigArr});
         }
     }
@@ -972,13 +921,11 @@ static void griffinLim_(LaunchContext* context, NDArray* magnitudeSpectrogram,
     {
         sd::LongType sigN = batchSize * numSamples;
         int nb = (sigN + launchDims.y - 1) / launchDims.y;
-        PointersManager mgr(context, "griffinLim_copy");
         NDArray::prepareSpecialUse({output}, {&sigArr});
         copySignalToOutputKernel<T><<<nb, launchDims.y, launchDims.z, *context->getCudaStream()>>>(
             reinterpret_cast<const T*>(sigArr.specialBuffer()),
             reinterpret_cast<T*>(output->specialBuffer()),
             batchSize, numSamples);
-        mgr.synchronize();
         NDArray::registerSpecialUse({output}, {&sigArr});
     }
 }
@@ -1053,15 +1000,11 @@ static void pitchDetection_(LaunchContext* context, NDArray* input,
     dim3 launchDims = getLaunchDims("audio");
     const int numBlocks = (total + launchDims.y - 1) / launchDims.y;
 
-    PointersManager manager(context, "pitchDetection");
-
     pitchDetectionKernel<T><<<numBlocks, launchDims.y, launchDims.z, *context->getCudaStream()>>>(
         reinterpret_cast<const T*>(input->specialBuffer()),
         reinterpret_cast<T*>(output->specialBuffer()),
         batchSize, numSamples, numFrames, frameLength, hopLength,
         minLag, maxLag, sampleRate);
-
-    manager.synchronize();
 }
 
 void pitchDetection(LaunchContext* context, NDArray* input,
@@ -1135,14 +1078,10 @@ static void audioResample_(LaunchContext* context, NDArray* input,
     dim3 launchDims = getLaunchDims("audio");
     const int numBlocks = (total + launchDims.y - 1) / launchDims.y;
 
-    PointersManager manager(context, "audioResample");
-
     resampleKernel<T><<<numBlocks, launchDims.y, launchDims.z, *context->getCudaStream()>>>(
         reinterpret_cast<const T*>(input->specialBuffer()),
         reinterpret_cast<T*>(output->specialBuffer()),
         batchSize, origSamples, targetSamples, ratio, sincRadius);
-
-    manager.synchronize();
 }
 
 void audioResample(LaunchContext* context, NDArray* input,
@@ -1243,18 +1182,19 @@ static void whisperMelSpectrogram_(LaunchContext* context, NDArray* input,
         NDArray tmpMel('c', tmpShape, input->dataType(), context);
         NDArray::prepareSpecialUse({&tmpMel}, {input});
 
-        PointersManager mgr(context, "whisperMel_spec");
         melSpectrogramKernelFull<T><<<numBlocks, launchDims.y, launchDims.z, *context->getCudaStream()>>>(
             reinterpret_cast<const T*>(input->specialBuffer()),
             reinterpret_cast<T*>(tmpMel.specialBuffer()),
             batchSize, numSamples, fftSize, hopLength,
             numMelBins, numFreqBins, rawNumFrames, sampleRate,
             lowerMel, upperMel, 2.0);
-        mgr.synchronize();
         NDArray::registerSpecialUse({&tmpMel}, {input});
 
-        // Pad/trim: copy each (b, m) stripe via D2D cudaMemcpyAsync on context stream
+        // Pad/trim: copy each (b, m) stripe D2D on the launch stream through the pool readiness
+        // contract (both tmpMel and output are pool-backed specials). tmpMel's free at scope exit is
+        // ordered after these copies by DataBuffer::prepareSpecialFree, so no host sync is needed.
         NDArray::prepareSpecialUse({output}, {&tmpMel});
+        cudaStream_t padStream = *context->getCudaStream();
         const sd::LongType framesToCopy = (rawNumFrames < targetFrames) ? rawNumFrames : targetFrames;
         const size_t elemSz = sizeof(T);
         T* tmpPtr = reinterpret_cast<T*>(tmpMel.specialBuffer());
@@ -1263,16 +1203,18 @@ static void whisperMelSpectrogram_(LaunchContext* context, NDArray* input,
             for (int m = 0; m < numMelBins; m++) {
                 T* src = tmpPtr + b * numMelBins * rawNumFrames + m * rawNumFrames;
                 T* dst = outPtr + b * numMelBins * targetFrames + m * targetFrames;
-                cudaMemcpyAsync(dst, src, framesToCopy * elemSz,
-                                cudaMemcpyDeviceToDevice, *context->getCudaStream());
-                if (framesToCopy < targetFrames)
-                    cudaMemsetAsync(dst + framesToCopy, 0,
-                                   (targetFrames - framesToCopy) * elemSz,
-                                   *context->getCudaStream());
+                cudaError_t copyStatus = sd::memory::CudaMemoryPool::memcpyAsync(
+                    dst, src, framesToCopy * elemSz, cudaMemcpyDeviceToDevice, padStream);
+                if (copyStatus == cudaSuccess && framesToCopy < targetFrames)
+                    copyStatus = sd::memory::CudaMemoryPool::memsetAsync(
+                        dst + framesToCopy, 0, (targetFrames - framesToCopy) * elemSz, padStream);
+                if (copyStatus != cudaSuccess) {
+                    std::string error = "whisperMelSpectrogram: pad/trim stripe copy failed: ";
+                    error += cudaGetErrorString(copyStatus);
+                    THROW_EXCEPTION(error.c_str());
+                }
             }
         }
-        PointersManager syncMgr(context, "whisperMel_padtrim");
-        syncMgr.synchronize();
         NDArray::registerSpecialUse({output}, {&tmpMel});
     }
 
@@ -1280,11 +1222,9 @@ static void whisperMelSpectrogram_(LaunchContext* context, NDArray* input,
     {
         const sd::LongType outTotal = batchSize * numMelBins * targetFrames;
         int numBlocks = (outTotal + launchDims.y - 1) / launchDims.y;
-        PointersManager mgr(context, "whisperMel_log10");
         NDArray::prepareSpecialUse({output}, {});
         log10InPlaceKernel<T><<<numBlocks, launchDims.y, launchDims.z, *context->getCudaStream()>>>(
             reinterpret_cast<T*>(output->specialBuffer()), outTotal);
-        mgr.synchronize();
         NDArray::registerSpecialUse({output}, {});
     }
 
@@ -1295,13 +1235,11 @@ static void whisperMelSpectrogram_(LaunchContext* context, NDArray* input,
     {
         NDArray::prepareSpecialUse({&batchMaxArr}, {output});
         int sharedSz = launchDims.y * sizeof(T);
-        PointersManager mgr(context, "whisperMel_max");
         // grid = batchSize (one block per batch element, data-driven), block+shmem from launchDims
         batchMaxKernel<T><<<batchSize, launchDims.y, sharedSz, *context->getCudaStream()>>>(
             reinterpret_cast<const T*>(output->specialBuffer()),
             reinterpret_cast<T*>(batchMaxArr.specialBuffer()),
             batchSize, elemsPerBatch);
-        mgr.synchronize();
         NDArray::registerSpecialUse({&batchMaxArr}, {output});
     }
 
@@ -1309,13 +1247,11 @@ static void whisperMelSpectrogram_(LaunchContext* context, NDArray* input,
     {
         const sd::LongType outTotal = batchSize * elemsPerBatch;
         int numBlocks = (outTotal + launchDims.y - 1) / launchDims.y;
-        PointersManager mgr(context, "whisperMel_normalize");
         NDArray::prepareSpecialUse({output}, {&batchMaxArr});
         whisperNormalizeKernel<T><<<numBlocks, launchDims.y, launchDims.z, *context->getCudaStream()>>>(
             reinterpret_cast<T*>(output->specialBuffer()),
             reinterpret_cast<const T*>(batchMaxArr.specialBuffer()),
             batchSize, elemsPerBatch);
-        mgr.synchronize();
         NDArray::registerSpecialUse({output}, {&batchMaxArr});
     }
 }

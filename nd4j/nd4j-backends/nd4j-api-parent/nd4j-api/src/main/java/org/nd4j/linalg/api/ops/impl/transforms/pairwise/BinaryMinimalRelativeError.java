@@ -63,7 +63,7 @@ public class BinaryMinimalRelativeError extends BaseTransformSameOp {
 
     @Override
     public int opNum() {
-        return 28;
+        return 26;
     }
 
     @Override

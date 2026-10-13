@@ -24,26 +24,36 @@
 #include <execution/cuda/LaunchDims.h>
 #include <cuda_runtime.h>
 
+#if NOT_EXCLUDED(OP_per_layer_embedding)
+
 namespace sd {
 namespace ops {
 namespace helpers {
 
+// Out-of-range token ids are CLAMPED to [0, vocabSize - 1] (the cross-backend gather-family
+// contract; identical to helpers/cpu/per_layer_embedding.cpp). Negative ids are not wrapped.
+static SD_DEVICE SD_INLINE LongType clampTokenRow(const LongType v, const LongType vocabSize) {
+  return v < 0 ? 0 : (v >= vocabSize ? vocabSize - 1 : v);
+}
+
 /**
  * CUDA kernel: per-layer embedding
  *
- * output[b, s, d] = hidden[b, s, d] + ple_weight[token_ids[b, s], d] * scale
+ * output[b, s, d] = hidden[b, s, d] + ple_weight[clamp(token_ids[b, s]), d] * scale
  *
  * Grid-stride loop over total elements (B * S * D).
- * Each thread handles one output element.
+ * Each thread handles one output element. hidden/output are not restrict-qualified: the op does
+ * not forbid a caller passing hidden_states as its own output buffer.
  */
-template <typename T>
-SD_KERNEL void perLayerEmbeddingKernel(const T* __restrict__ hidden,
+template <typename T, typename I>
+SD_KERNEL void perLayerEmbeddingKernel(const T* hidden,
                                         const T* __restrict__ pleWeight,
-                                        const LongType* __restrict__ tokenIds,
-                                        T* __restrict__ output,
-                                        const LongType batch,
+                                        const I* __restrict__ tokenIds,
+                                        T* output,
                                         const LongType seqLen,
                                         const LongType hiddenDim,
+                                        const LongType vocabSize,
+                                        const LongType totalElements,
                                         const LongType hiddenStride0,
                                         const LongType hiddenStride1,
                                         const LongType hiddenStride2,
@@ -55,71 +65,59 @@ SD_KERNEL void perLayerEmbeddingKernel(const T* __restrict__ hidden,
                                         const LongType outStride1,
                                         const LongType outStride2,
                                         const T scale) {
-  auto totalElements = batch * seqLen * hiddenDim;
+  for (LongType linearIndex = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+       linearIndex < totalElements;
+       linearIndex += static_cast<LongType>(gridDim.x) * blockDim.x) {
+    const LongType d = linearIndex % hiddenDim;
+    const LongType s = (linearIndex / hiddenDim) % seqLen;
+    const LongType b = linearIndex / (hiddenDim * seqLen);
 
-  for (auto idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
-       idx < totalElements;
-       idx += static_cast<LongType>(gridDim.x) * blockDim.x) {
-
-    auto d = idx % hiddenDim;
-    auto s = (idx / hiddenDim) % seqLen;
-    auto b = idx / (hiddenDim * seqLen);
-
-    auto tokenId = tokenIds[b * tokenStride0 + s * tokenStride1];
+    const LongType tokenRow =
+        clampTokenRow(static_cast<LongType>(tokenIds[b * tokenStride0 + s * tokenStride1]), vocabSize);
 
     output[b * outStride0 + s * outStride1 + d * outStride2] =
         hidden[b * hiddenStride0 + s * hiddenStride1 + d * hiddenStride2] +
-        pleWeight[tokenId * pleStride0 + d * pleStride1] * scale;
+        pleWeight[tokenRow * pleStride0 + d * pleStride1] * scale;
   }
 }
 
-template <typename T>
-static void perLayerEmbeddingCudaLauncher(const cudaStream_t* stream,
-                                           const void* vHidden,
-                                           const void* vPleWeight,
-                                           const void* vTokenIds,
-                                           void* vOutput,
-                                           LongType batch, LongType seqLen, LongType hiddenDim,
-                                           LongType hiddenStride0, LongType hiddenStride1, LongType hiddenStride2,
-                                           LongType pleStride0, LongType pleStride1,
-                                           LongType tokenStride0, LongType tokenStride1,
-                                           LongType outStride0, LongType outStride1, LongType outStride2,
-                                           double scaleDouble) {
-  auto hidden = reinterpret_cast<const T*>(vHidden);
-  auto pleWeight = reinterpret_cast<const T*>(vPleWeight);
-  auto tokenIds = reinterpret_cast<const LongType*>(vTokenIds);
-  auto output = reinterpret_cast<T*>(vOutput);
+template <typename T, typename I>
+static void perLayerEmbeddingCudaLauncher(cudaStream_t* stream, NDArray* hiddenStates, NDArray* pleWeight,
+                                           NDArray* tokenIds, NDArray* output, double scaleDouble) {
+  const LongType batch = hiddenStates->sizeAt(0);
+  const LongType seqLen = hiddenStates->sizeAt(1);
+  const LongType hiddenDim = hiddenStates->sizeAt(2);
+  const LongType vocabSize = pleWeight->sizeAt(0);
 
-  T scale = static_cast<T>(scaleDouble);
+  const LongType totalElements = batch * seqLen * hiddenDim;
+  if (totalElements == 0) return;
 
-  auto totalElements = batch * seqLen * hiddenDim;
   dim3 launchDims = getLaunchDims("per_layer_embedding");
+  if (launchDims.x == 0 || launchDims.y == 0) {
+    THROW_EXCEPTION("per_layer_embedding: launch dims must have a positive grid cap (x) and block size (y)");
+  }
 
-  auto gridSize = static_cast<int>((totalElements + launchDims.y - 1) / launchDims.y);
-  if (gridSize > static_cast<int>(launchDims.x)) gridSize = launchDims.x;
+  // Grid-stride kernel: cap the block count at the named grid limit in LongType before narrowing.
+  LongType blocks = (totalElements + static_cast<LongType>(launchDims.y) - 1) / static_cast<LongType>(launchDims.y);
+  if (blocks > static_cast<LongType>(launchDims.x)) blocks = static_cast<LongType>(launchDims.x);
 
-  perLayerEmbeddingKernel<T><<<gridSize, launchDims.y, launchDims.z, *stream>>>(
-      hidden, pleWeight, tokenIds, output,
-      batch, seqLen, hiddenDim,
-      hiddenStride0, hiddenStride1, hiddenStride2,
-      pleStride0, pleStride1,
-      tokenStride0, tokenStride1,
-      outStride0, outStride1, outStride2,
-      scale);
+  // specialBuffer() is already shifted to each view's base: only stride-derived relative offsets.
+  perLayerEmbeddingKernel<T, I><<<static_cast<unsigned int>(blocks), launchDims.y, launchDims.z, *stream>>>(
+      reinterpret_cast<const T*>(hiddenStates->specialBuffer()),
+      reinterpret_cast<const T*>(pleWeight->specialBuffer()),
+      reinterpret_cast<const I*>(tokenIds->specialBuffer()),
+      reinterpret_cast<T*>(output->specialBuffer()),
+      seqLen, hiddenDim, vocabSize, totalElements,
+      hiddenStates->strideAt(0), hiddenStates->strideAt(1), hiddenStates->strideAt(2),
+      pleWeight->strideAt(0), pleWeight->strideAt(1),
+      tokenIds->strideAt(0), tokenIds->strideAt(1),
+      output->strideAt(0), output->strideAt(1), output->strideAt(2),
+      static_cast<T>(scaleDouble));
 
-  DebugHelper::checkGlobalErrorCode("per_layer_embedding kernel failed");
+  if (!DebugHelper::inGraphCapture(stream)) {
+    DebugHelper::checkGlobalErrorCode("per_layer_embedding kernel failed");
+  }
 }
-
-BUILD_SINGLE_TEMPLATE(void perLayerEmbeddingCudaLauncher,
-                       (const cudaStream_t* stream, const void* vHidden, const void* vPleWeight,
-                        const void* vTokenIds, void* vOutput,
-                        LongType batch, LongType seqLen, LongType hiddenDim,
-                        LongType hiddenStride0, LongType hiddenStride1, LongType hiddenStride2,
-                        LongType pleStride0, LongType pleStride1,
-                        LongType tokenStride0, LongType tokenStride1,
-                        LongType outStride0, LongType outStride1, LongType outStride2,
-                        double scaleDouble),
-                       SD_FLOAT_TYPES);
 
 void perLayerEmbedding(LaunchContext* context,
                         NDArray* hiddenStates,
@@ -127,34 +125,19 @@ void perLayerEmbedding(LaunchContext* context,
                         NDArray* tokenIds,
                         NDArray* output,
                         double scale) {
-  auto stream = context->getCudaStream();
+  NDArray::prepareSpecialUse({output}, {hiddenStates, pleWeight, tokenIds});
 
-  auto batch = hiddenStates->sizeAt(0);
-  auto seqLen = hiddenStates->sizeAt(1);
-  auto hiddenDim = hiddenStates->sizeAt(2);
+  auto* stream = context->getCudaStream();
+  // Token ids are read in their own INT32/INT64 dtype: no per-call cast kernel or temporary.
+  BUILD_DOUBLE_SELECTOR(hiddenStates->dataType(), tokenIds->dataType(), perLayerEmbeddingCudaLauncher,
+                        (stream, hiddenStates, pleWeight, tokenIds, output, scale),
+                        SD_FLOAT_TYPES, SD_INDEXING_TYPES);
 
-  // Token IDs must be INT64 on device for the kernel
-  NDArray tokenIdsLong = tokenIds->dataType() == INT64 ? *tokenIds : *tokenIds->cast(INT64);
-
-  NDArray::prepareSpecialUse({output}, {hiddenStates, pleWeight, &tokenIdsLong});
-
-  BUILD_SINGLE_SELECTOR(hiddenStates->dataType(), perLayerEmbeddingCudaLauncher,
-                         (stream,
-                          hiddenStates->specialBuffer(),
-                          pleWeight->specialBuffer(),
-                          tokenIdsLong.specialBuffer(),
-                          output->specialBuffer(),
-                          batch, seqLen, hiddenDim,
-                          hiddenStates->strideAt(0), hiddenStates->strideAt(1), hiddenStates->strideAt(2),
-                          pleWeight->strideAt(0), pleWeight->strideAt(1),
-                          tokenIdsLong.strideAt(0), tokenIdsLong.strideAt(1),
-                          output->strideAt(0), output->strideAt(1), output->strideAt(2),
-                          scale),
-                         SD_FLOAT_TYPES);
-
-  NDArray::registerSpecialUse({output}, {hiddenStates, pleWeight, &tokenIdsLong});
+  NDArray::registerSpecialUse({output}, {hiddenStates, pleWeight, tokenIds});
 }
 
 }  // namespace helpers
 }  // namespace ops
 }  // namespace sd
+
+#endif  // NOT_EXCLUDED(OP_per_layer_embedding)

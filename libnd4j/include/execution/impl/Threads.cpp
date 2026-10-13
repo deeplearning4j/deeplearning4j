@@ -37,6 +37,19 @@
 
 namespace samediff {
 
+#ifdef _OPENMP
+// Team size for an OpenMP loop over numChunks independent chunks. A bare `parallel for` forks the
+// runtime's whole team even when there are only a few chunks, and every idle member still joins the
+// fork/join barriers; capping the team at the chunk count keeps small loops from waking the pool.
+// Chunk boundaries are computed before this call, so the cap never changes how work is split.
+static int ompTeamSize(sd::LongType numChunks) {
+  return static_cast<int>(sd::math::sd_min<sd::LongType>(numChunks, omp_get_max_threads()));
+}
+#endif
+
+// parallel_long / parallel_double keep one partial result per chunk on the stack.
+static constexpr sd::LongType kMaxReductionChunks = 256;
+
 int ThreadsHelper::numberOfThreads(int maxThreads, uint64_t numberOfElements) {
   // let's see how many threads we actually need first
   auto optimalThreads = sd::math::sd_max<sd::UnsignedLong>(1, numberOfElements / 1024);
@@ -404,7 +417,8 @@ int Threads::parallel_tad(FUNC_1D function, sd::LongType start, sd::LongType sto
   if (tryAcquire(numThreads)) {
 
 			auto span = delta / numThreads;
-#pragma omp parallel for  schedule(guided) default(shared)
+			const int teamSize = ompTeamSize(numThreads);
+			PRAGMA_OMP_PARALLEL_FOR_ARGS(num_threads(teamSize) schedule(guided))
 			for (sd::LongType e = 0; e < numThreads; e++) {
 				auto start_ = span * e + start;
 				auto stop_ = start_ + span;
@@ -534,7 +548,8 @@ int Threads::parallel_for(FUNC_2D function, int64_t startX, int64_t stopX, int64
 #ifdef _OPENMP
 
     if (tryAcquire(numThreads)) {
-#pragma omp parallel for
+				const int teamSize = ompTeamSize(numThreads);
+				PRAGMA_OMP_PARALLEL_FOR_ARGS(num_threads(teamSize))
 				for (sd::LongType e = 0; e < numThreads; e++) {
 					auto span = Span2::build(splitLoop, e, numThreads, startX, stopX, incX, startY, stopY, incY);
 					function(e, span.startX(), span.stopX(), span.incX(), span.startY(), span.stopY(), span.incY());
@@ -612,7 +627,8 @@ int Threads::parallel_for(FUNC_3D function, int64_t startX, int64_t stopX, int64
   if (tryAcquire(numThreads)) {
 
 			auto splitLoop = ThreadsHelper::pickLoop3d(numThreads, itersX, itersY, itersZ);
-#pragma omp parallel for
+			const int teamSize = ompTeamSize(numThreads);
+			PRAGMA_OMP_PARALLEL_FOR_ARGS(num_threads(teamSize))
 			for (sd::LongType e = 0; e < numThreads; e++) {
 				auto thread_id = numThreads - e - 1;
 				auto span = Span3::build(splitLoop, thread_id, numThreads, startX, stopX, incX, startY, stopY, incY, startZ, stopZ, incZ);
@@ -671,7 +687,8 @@ int Threads::parallel_do(FUNC_DO function, sd::LongType numThreads) {
 #ifdef _OPENMP
 
   if (tryAcquire(numThreads)) {
-#pragma omp parallel for
+			const int teamSize = ompTeamSize(numThreads);
+			PRAGMA_OMP_PARALLEL_FOR_ARGS(num_threads(teamSize))
 			for (int e = 0; e < numThreads; e++) {
 				function(e, numThreads);
 			}
@@ -730,16 +747,18 @@ int64_t Threads::parallel_long(FUNC_RL function, FUNC_AL aggregator, sd::LongTyp
 
   // we decide what's optimal number of threads we need here, and execute it
   numThreads = ThreadsHelper::numberOfThreads(numThreads, numElements);
+  numThreads = sd::math::sd_min<sd::LongType>(numThreads, kMaxReductionChunks);
   if (numThreads == 1)
     return function(0, start, stop, increment);
 
   // create temporary array
-  int64_t intermediatery[256];
+  int64_t intermediatery[kMaxReductionChunks];
   auto span = delta / numThreads;
 
 #ifdef _OPENMP
   if (tryAcquire(numThreads)) {
-#pragma omp parallel for
+			const int teamSize = ompTeamSize(numThreads);
+			PRAGMA_OMP_PARALLEL_FOR_ARGS(num_threads(teamSize))
 			for (int e = 0; e < numThreads; e++) {
 				auto start_ = span * e + start;
 				auto stop_ = span * (e + 1) + start;
@@ -796,17 +815,19 @@ double Threads::parallel_double(FUNC_RD function, FUNC_AD aggregator, int64_t st
 
   // we decide what's optimal number of threads we need here, and execute it
   numThreads = ThreadsHelper::numberOfThreads(numThreads, numElements);
+  numThreads = sd::math::sd_min<uint64_t>(numThreads, kMaxReductionChunks);
   if (numThreads == 1)
     return function(0, start, stop, increment);
 
   // create temporary array
-  double intermediatery[256];
+  double intermediatery[kMaxReductionChunks];
   auto span = delta / numThreads;
 
 #ifdef _OPENMP
 
   if (tryAcquire(numThreads)) {
-#pragma omp parallel for
+			const int teamSize = ompTeamSize(numThreads);
+			PRAGMA_OMP_PARALLEL_FOR_ARGS(num_threads(teamSize))
 			for (sd::LongType e = 0; e < numThreads; e++) {
 				auto start_ = span * e + start;
 				auto stop_ = span * (e + 1) + start;
@@ -951,7 +972,8 @@ int  Threads::parallel_aligned_increment(FUNC_1D function, int64_t start, int64_
 
 #ifdef _OPENMP
   if (tryAcquire(numThreads)) {
-#pragma omp parallel for
+			const int teamSize = ompTeamSize(numThreads);
+			PRAGMA_OMP_PARALLEL_FOR_ARGS(num_threads(teamSize))
 			for (int j = 0; j < numThreads; j++) {
 				function(j, thread_spans[j].start, thread_spans[j].end, increment);
 			}

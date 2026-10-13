@@ -40,6 +40,7 @@ import java.util.LinkedHashSet;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * Extended tests for {@link DevicePlacementPlanner} and its output data model.
@@ -251,6 +252,65 @@ public class DevicePlacementPlannerExtendedTest {
         assertNotNull(placement);
         assertTrue(placement.isValid());
         assertEquals(16, placement.getSlotDeviceIds().length);
+    }
+
+    // ─── Fit-aware placement: no gratuitous producer/consumer cuts ──────────────
+
+    /**
+     * Builds a trivial 2-slot producer/consumer chain (slot 0 produces "p0", slot 1
+     * consumes it as a {@code SOURCE_OP_OUTPUT} input) backed by a SameDiff model
+     * holding a single small real constant, so {@link ModelMemoryEstimator#estimateWeightMemory(SameDiff)}
+     * is non-zero and {@code DevicePlacementPlanner}'s fit check actually engages.
+     */
+    private static DynamicShapePlan makeProducerConsumerChain() {
+        DynamicShapeSlot producer = slot("producer_op", 0, -1,
+                new int[0], new byte[0], new String[0],
+                new int[]{0}, new String[]{"p0"});
+        DynamicShapeSlot consumer = slot("consumer_op", 1, -1,
+                new int[]{0}, new byte[]{3}, new String[]{"p0"},
+                new int[]{1}, new String[]{"p1"});
+        return makePlan(new DynamicShapeSlot[]{producer, consumer});
+    }
+
+    @Test
+    @DisplayName("MEMORY_FIT: a fitting 2-slot producer/consumer chain is not split across devices")
+    void testMemoryFitDoesNotCutFittingProducerConsumerChain() {
+        assumeTrue(Nd4j.getAffinityManager().getNumberOfDevices() > 1,
+                "Requires 2+ devices to meaningfully exercise cross-device cut avoidance");
+
+        SameDiff sd = SameDiff.create();
+        // A tiny constant: real, nonzero known weight bytes, trivially small relative
+        // to any real device budget - this is the "plan obviously fits" case.
+        sd.constant("w", Nd4j.ones(DataType.FLOAT, 4, 4));
+
+        DynamicShapePlan plan = makeProducerConsumerChain();
+        PlacementPlan placement = DevicePlacementPlanner.plan(plan, sd, PlacementStrategy.MEMORY_FIT);
+
+        assertNotNull(placement);
+        assertTrue(placement.isValid());
+        assertEquals(2, placement.getSlotDeviceIds().length);
+        assertEquals(placement.getSlotDeviceIds()[0], placement.getSlotDeviceIds()[1],
+                "Producer and consumer should stay on the same device when the whole plan fits on one device");
+    }
+
+    @Test
+    @DisplayName("PIPELINE_PARALLEL: a fitting 2-slot producer/consumer chain is not split across devices")
+    void testPipelineParallelDoesNotCutFittingProducerConsumerChain() {
+        assumeTrue(Nd4j.getAffinityManager().getNumberOfDevices() > 1,
+                "Requires 2+ devices to meaningfully exercise cross-device cut avoidance");
+
+        SameDiff sd = SameDiff.create();
+        sd.constant("w", Nd4j.ones(DataType.FLOAT, 4, 4));
+
+        DynamicShapePlan plan = makeProducerConsumerChain();
+        PlacementPlan placement = DevicePlacementPlanner.plan(plan, sd, PlacementStrategy.PIPELINE_PARALLEL);
+
+        assertNotNull(placement);
+        assertTrue(placement.isValid());
+        assertEquals(2, placement.getSlotDeviceIds().length);
+        assertEquals(placement.getSlotDeviceIds()[0], placement.getSlotDeviceIds()[1],
+                "Producer and consumer should stay on the same device when the whole plan fits on one device; "
+                        + "pipeline-parallel must not cut at the single direct edge just because device count > 1");
     }
 
     // ─── applyPlan ────────────────────────────────────────────────────────────

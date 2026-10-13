@@ -356,10 +356,13 @@ jobs:
           compression-level: 0
           retention-days: 7
 
+  # Retention must finish before entering the cancellable Sonatype queue.
   publish:
-    concurrency:
-      group: ossrh-upload-${{ inputs.stagingRepositoryId || github.run_id }}
-      cancel-in-progress: false
+    outputs:
+      release-version: ${{ steps.staged.outputs['release-version'] }}
+      source-commit: ${{ needs.matrix.outputs.source }}
+      publication-mode: ${{ steps.staged.outputs['publication-mode'] }}
+      publish: ${{ steps.staged.outputs.publish }}
     needs: [matrix, linux, host]
     if: ${{ always() && needs.matrix.result == 'success' &&
       (needs.linux.result == 'success' || needs.linux.result == 'skipped') &&
@@ -513,6 +516,94 @@ jobs:
             --manifest "${merged_manifest}" \
             --release-version "${RELEASE_VERSION}" \
             --commit "${SOURCE_COMMIT}" "${metadata_args[@]}"
+      - name: Retain verified Maven payload in R2 before publication
+        uses: ./.github/actions/retain-maven-payload
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        with:
+          merged-root: ${{ github.workspace }}/.release-worker-merged
+          release-version: ${{ steps.staged.outputs['release-version'] }}
+          source-commit: ${{ needs.matrix.outputs.source }}
+      - name: Hand off verified Maven repository
+        if: steps.staged.outputs.publish == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: verified-maven-handoff
+          path: ${{ github.workspace }}/.release-worker-merged/
+          include-hidden-files: true
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+      - name: Retain merged Maven repository for build-only inspection
+        if: ${{ always() && steps.staged.outputs.publish == 'false' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: merged-maven-repository-${{ needs.matrix.outputs['release-version'] }}
+          path: ${{ github.workspace }}/.release-worker-merged/
+          include-hidden-files: true
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+      - name: Retain preparation evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: maven-preparation-${{ needs.matrix.outputs['release-version'] }}
+          path: |
+            ${{ github.workspace }}/.release-worker-merged/repository-manifest.json
+            ${{ github.workspace }}/.release-worker-merged/repository-manifest.json.sha256
+            ${{ github.workspace }}/.release-worker-merged/*effective-pom.xml
+            ${{ github.workspace }}/.release-worker-merged/consumers/
+          if-no-files-found: warn
+          retention-days: 90
+
+  deploy:
+    needs: [matrix, publish]
+    if: needs.publish.outputs.publish == 'true'
+    concurrency:
+      group: ossrh-upload-${{ needs.publish.outputs['publication-mode'] == 'snapshot' && 'snapshots' || inputs.stagingRepositoryId }}
+      cancel-in-progress: false
+    name: deploy / verified Maven repository
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - name: Require a GitHub-hosted runner
+        if: runner.environment != 'github-hosted'
+        shell: bash
+        run: |
+          echo "::error::Release jobs run on GitHub-hosted runners only; this runner reports '${{ runner.environment }}'."
+          exit 1
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Download verified Maven handoff
+        uses: actions/download-artifact@v8
+        with:
+          name: verified-maven-handoff
+          path: ${{ github.workspace }}/.release-worker-merged
+      - name: Verify publication handoff
+        id: staged
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.publish.outputs['release-version'] }}
+          SOURCE_COMMIT: ${{ needs.publish.outputs['source-commit'] }}
+          PUBLICATION_MODE: ${{ needs.publish.outputs['publication-mode'] }}
+        run: |
+          set -Eeuo pipefail
+          merged_root="${GITHUB_WORKSPACE}/.release-worker-merged"
+          metadata_args=()
+          if [[ "$RELEASE_VERSION" != *-SNAPSHOT ]]; then
+            metadata_args+=(--release-metadata)
+          fi
+          python3 release/central/repository.py verify \
+            --repository "$merged_root/maven-repository" \
+            --manifest "$merged_root/repository-manifest.json" \
+            --release-version "$RELEASE_VERSION" --commit "$SOURCE_COMMIT" "${metadata_args[@]}"
+          (cd "$merged_root" && sha256sum --check repository-manifest.json.sha256)
+          printf 'release-version=%s\npublication-mode=%s\npublish=true\n' \
+            "$RELEASE_VERSION" "$PUBLICATION_MODE" >>"$GITHUB_OUTPUT"
       - name: Configure Maven Central snapshots
         if: ${{ steps.staged.outputs.publish == 'true' && steps.staged.outputs['publication-mode'] == 'snapshot' }}
         uses: actions/setup-java@v5
@@ -564,16 +655,6 @@ jobs:
             --repository "${merged_root}/maven-repository" \
             --receipt "${merged_root}/open-staging.json" \
             2>&1 | tee "${merged_root}/central-deployment.log"
-      - name: Retain merged Maven repository for build-only inspection
-        if: ${{ always() && steps.staged.outputs.publish == 'false' }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: merged-maven-repository-${{ needs.matrix.outputs['release-version'] }}
-          path: ${{ github.workspace }}/.release-worker-merged/
-          include-hidden-files: true
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 7
       - name: Retain publication evidence
         if: always()
         uses: actions/upload-artifact@v7

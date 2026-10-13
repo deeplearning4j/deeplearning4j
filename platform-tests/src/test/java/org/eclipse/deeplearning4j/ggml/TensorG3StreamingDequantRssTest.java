@@ -13,7 +13,6 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
 
 import java.io.File;
-import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -58,9 +57,6 @@ public class TensorG3StreamingDequantRssTest {
                 .embeddingDataType(DataType.HALF)
                 .build();
         GGMLToSameDiffConverter converter = new GGMLToSameDiffConverter(options);
-        Method streaming = GGMLToSameDiffConverter.class.getDeclaredMethod(
-                "dequantizeTensorStreaming", GGUFReader.class, GGMLTensorInfo.class, DataType.class);
-        streaming.setAccessible(true);
 
         try (GGUFReader reader = new GGUFReader(model)) {
             GGMLTensorInfo embedding = reader.getMetadata().getTensors().stream()
@@ -89,8 +85,8 @@ public class TensorG3StreamingDequantRssTest {
             sampler.setDaemon(true);
             sampler.start();
 
-            try (INDArray output = (INDArray) streaming.invoke(
-                    converter, reader, embedding, DataType.HALF)) {
+            try (INDArray output = converter.dequantizeTensorStreaming(
+                    reader, embedding, DataType.HALF)) {
                 assertEquals(embedding.getNumElements(), output.length());
                 assertEquals(DataType.HALF, output.dataType());
                 assertArrayEquals(new long[]{248_320, 1_024}, output.shape());

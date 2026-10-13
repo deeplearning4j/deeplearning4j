@@ -324,14 +324,13 @@ public class CudaDataBufferExpansionAccountingTest {
         assertArrayEquals(expected, actual, 0.0f, "expansion/migration must preserve the old prefix");
     }
 
-    private static long groupCounter() throws Exception {
+    private static long groupCounter() {
         return groupCounter(DEVICE_GROUP);
     }
 
-    private static long groupCounter(int group) throws Exception {
-        // Keep CUDA bindings off the compile-time classpath, as in the migration test.
-        Class<?> type = Class.forName("org.nd4j.linalg.jcublas.bindings.Nd4jCuda$Environment");
-        Object environment = type.getMethod("getInstance").invoke(null);
-        return ((Number) type.getMethod("getGroupCounter", int.class).invoke(environment, group)).longValue();
+    private static long groupCounter(int group) {
+        // Process-wide group charge from the native MemoryCounter, via the
+        // backend-neutral Environment (sd::Environment::getGroupCounter).
+        return Nd4j.getEnvironment().getGroupCounter(group);
     }
 }

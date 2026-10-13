@@ -33,17 +33,23 @@ LIST_OP_IMPL(pick_list, 1, 1, 0, -2) {
   std::vector<LongType> indices;
   if (block.width() > 1 && block.getVariable(1)->getNDArray()->isVector()) {
     auto ia = INPUT_VARIABLE(1);
-    for (int e = 0; e < ia->lengthOf(); e++) indices.emplace_back(ia->e<int>(e));
+    REQUIRE_TRUE(DataTypeUtils::isZ(ia->dataType()), 0,
+                 "PickList: indices must be an integer type, got %s",
+                 DataTypeUtils::asString(ia->dataType()).c_str());
+    for (LongType e = 0; e < ia->lengthOf(); e++) indices.emplace_back(ia->e<LongType>(e));
   } else if (block.getIArguments()->size() > 0) {
     indices = *(block.getIArguments());
   } else
     return Status::BAD_ARGUMENTS;
 
+  REQUIRE_TRUE(list->height() > 0, 0, "PickList: number of elements in list should be positive prior to Pick call");
+  // Same rule as read_list / gather_list (NDArrayList::readRaw): every index must
+  // name a chunk that was written. Negative, out-of-range and never-written
+  // indices are rejected (list ops do not clamp or wrap).
   for (auto& v : indices) {
-    if (v >= list->height()) {
-      sd_printf("Requested index [%i] is higher (or equal) then ArrayList height: [%i]", v, list->height());
-      return Status::BAD_ARGUMENTS;
-    }
+    REQUIRE_TRUE(v >= 0 && v < list->height() && list->isWritten(static_cast<int>(v)), 0,
+                 "PickList: requested index [%lld] wasn't written yet (list height %i)", (long long)v,
+                 list->height());
   }
   auto result = list->pick(indices);
 

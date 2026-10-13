@@ -29,6 +29,8 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.diagnostics.DspDiagnostics;
+import org.nd4j.autodiff.samediff.execution.DspHandle;
 import org.nd4j.autodiff.samediff.execution.DspPlanAssertions;
 import org.nd4j.autodiff.samediff.execution.ExecutionPhase;
 import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
@@ -46,6 +48,7 @@ import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.NDArrayIndex;
 import org.nd4j.nativeblas.NativeOps;
 import org.nd4j.nativeblas.NativeOpsHolder;
+import org.nd4j.nativeblas.OpaqueContext;
 import org.nd4j.nativeblas.OpaqueDataBuffer;
 import org.nd4j.nativeblas.OpaqueNDArray;
 
@@ -57,6 +60,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.IntFunction;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -70,10 +74,10 @@ import static org.nd4j.autodiff.samediff.execution.DynamicShapePlanExecutorTestA
  *
  * <p>These flesh out the non-P2P cross-device execution path — input migration,
  * secondary-device constant replication, and output-back-migration — on minimal
- * MLPs with a single-GPU reference, so each behavior can be verified and
- * regressed far faster than the full BGE model.</p>
+ * MLPs with both single-GPU parity and independent scalar Java references, so
+ * shared accelerator math bugs cannot pass solely by agreeing with themselves.</p>
  *
- * <p>Requires &gt;1 CUDA device; every test is skipped otherwise.</p>
+ * <p>Requires &gt;1 accelerator device (CUDA or Vulkan); every test is skipped otherwise.</p>
  */
 @Slf4j
 public class DspMultiGpuShardingTest extends BaseND4JTest {
@@ -113,6 +117,101 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
         return sd;
     }
 
+    /**
+     * Host snapshot in logical C order, including offset/strided views. Only readback
+     * uses ND4J: the reference below never invokes SameDiff or backend tensor math.
+     * One bulk read avoids a device synchronization for every scalar.
+     */
+    private static double[] javaValues(INDArray array) {
+        float[] storage = array.data().asFloat();
+        double[] values = new double[Math.toIntExact(array.length())];
+        long[] shape = array.shape();
+        long[] stride = array.stride();
+        for (int i = 0; i < values.length; i++) {
+            long remaining = i;
+            long offset = array.offset();
+            for (int axis = shape.length - 1; axis >= 0; axis--) {
+                offset += (remaining % shape[axis]) * stride[axis];
+                remaining /= shape[axis];
+            }
+            values[i] = storage[Math.toIntExact(offset)];
+        }
+        return values;
+    }
+
+    private static double[][] javaMatrix(INDArray array) {
+        assertEquals(2, array.rank(), "Java matrix reference requires rank 2");
+        int rows = Math.toIntExact(array.size(0));
+        int cols = Math.toIntExact(array.size(1));
+        double[] values = javaValues(array);
+        double[][] matrix = new double[rows][cols];
+        for (int row = 0; row < rows; row++) {
+            System.arraycopy(values, row * cols, matrix[row], 0, cols);
+        }
+        return matrix;
+    }
+
+    /** Double scalar accumulation of the actual FLOAT inputs/weights, not regenerated seeds. */
+    private static double[][] javaMatmul(double[][] input, INDArray weight) {
+        double[][] weights = javaMatrix(weight);
+        assertEquals(input[0].length, weights.length, "Java matmul inner dimension");
+        double[][] output = new double[input.length][weights[0].length];
+        for (int row = 0; row < input.length; row++) {
+            for (int col = 0; col < weights[0].length; col++) {
+                double sum = 0.0;
+                for (int k = 0; k < weights.length; k++) sum += input[row][k] * weights[k][col];
+                output[row][col] = sum;
+            }
+        }
+        return output;
+    }
+
+    /** h[l+1] = tanh(h[l] W[l] + b[l]); out = h[last] Wo, optionally transposed. */
+    private static double[][] javaMlp(SameDiff sd, INDArray input, int layers, boolean viewOutput) {
+        double[][] h = javaMatrix(input);
+        for (int layer = 0; layer < layers; layer++) {
+            h = javaMatmul(h, sd.getVariable("w" + layer).getArr());
+            double[] bias = javaValues(sd.getVariable("b" + layer).getArr());
+            for (double[] row : h) {
+                for (int col = 0; col < row.length; col++) row[col] = Math.tanh(row[col] + bias[col]);
+            }
+        }
+        double[][] output = javaMatmul(h, sd.getVariable("wo").getArr());
+        if (!viewOutput) return output;
+        double[][] transposed = new double[output[0].length][output.length];
+        for (int row = 0; row < output.length; row++) {
+            for (int col = 0; col < output[0].length; col++) transposed[col][row] = output[row][col];
+        }
+        return transposed;
+    }
+
+    private static void assertJavaMatrix(double[][] expected, INDArray actual, double tolerance, String label) {
+        assertEquals(DataType.FLOAT, actual.dataType(), label + " dtype");
+        assertArrayEquals(new long[]{expected.length, expected[0].length}, actual.shape(), label + " shape");
+        double[] values = javaValues(actual);
+        for (int row = 0; row < expected.length; row++) {
+            for (int col = 0; col < expected[0].length; col++) {
+                double value = values[row * expected[0].length + col];
+                assertTrue(Double.isFinite(value), label + " non-finite at [" + row + "," + col + "]");
+                assertEquals(expected[row][col], value, tolerance,
+                        label + " Java reference at [" + row + "," + col + "]");
+            }
+        }
+    }
+
+    /** Check both the written HALF KV prefix and every untouched sentinel in its suffix. */
+    private static void assertJavaKv(INDArray cache, double[] initial, double[] row, int writtenRows, String label) {
+        assertEquals(DataType.HALF, cache.dataType(), label + " dtype");
+        assertArrayEquals(new long[]{1, 8, 1, row.length}, cache.shape(), label + " shape");
+        double[] actual = javaValues(cache);
+        for (int i = 0; i < actual.length; i++) {
+            // This identity-weight/all-ones fixture's row and sentinels are exactly
+            // representable in HALF, so neither writes nor suffix preservation need epsilon.
+            double expected = i < writtenRows * row.length ? row[i % row.length] : initial[i];
+            assertEquals(expected, actual[i], 0.0, label + " row=" + i / row.length + " col=" + i % row.length);
+        }
+    }
+
     /** A small fan-out graph whose parallel matmuls share one predecessor. */
     private static SameDiff buildParallelMlp(int inDim, int branches, int outDim, long seed) {
         Nd4j.getRandom().setSeed(seed);
@@ -133,8 +232,7 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
     /** Device-local staging must not repeat plan-wide H2D preparation on a secondary GPU. */
     @Test
     public void testPreReplayKeepsPrimaryOnlyInputOnItsDevice() {
-        assumeTrue(Nd4j.backends().isCudaAvailable(), "requires CUDA");
-        assumeTrue(Nd4j.getAffinityManager().getNumberOfDevices() == 2, "requires two CUDA devices");
+        assumeTrue(Nd4j.getAffinityManager().getNumberOfDevices() == 2, "requires two devices");
         NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
         int originalDevice = Nd4j.getAffinityManager().getDeviceForCurrentThread();
         boolean originalDsp = InferenceSession.isDynamicShapePlanEnabled();
@@ -186,11 +284,162 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
         }
     }
 
+    /**
+     * The shape pre-pass computes tiny integral controls before the first functional
+     * slot. It allocates each control on its slot's device, so the kernels that compute
+     * one must run there too: on another device the op migrates the control's storage,
+     * and functional execution then stages copies around the misplaced original.
+     */
+    @Test
+    public void testShapePrepassMaterializesControlsOnTheirDevice() {
+        assumeTrue(Nd4j.getAffinityManager().getNumberOfDevices() == 2, "requires two devices");
+        int originalDevice = Nd4j.getAffinityManager().getDeviceForCurrentThread();
+        boolean originalDsp = InferenceSession.isDynamicShapePlanEnabled();
+        SameDiff sd = null;
+        try {
+            InferenceSession.setDynamicShapePlanEnabled(true);
+            Nd4j.getAffinityManager().setDeviceForCurrentThread(0);
+            sd = SameDiff.create();
+            // A plan in the default AUTO mode never runs the pre-pass; an explicit mode does.
+            sd.setGraphExecutionMode(GraphExecutionMode.CUDA_GRAPHS);
+            SDVariable x = sd.placeHolder("x", DataType.FLOAT, -1, 8, 6);
+            // The pre-pass materializes all three controls: shape_of from h's metadata,
+            // then the cast and the add from those values. Each launches a CUDA kernel.
+            sd.shape("dims", x.add("h", 1.0)).castTo("dims32", DataType.INT32).add("out", 1);
+            DynamicShapePlan plan = sd.compileDynamicShapePlan("out");
+            for (var slot : plan.getSlots()) {
+                slot.setTargetDeviceId(Arrays.asList(slot.getOutputVarNames()).contains("h") ? 0 : 1);
+            }
+            sd.compileNativeDynamicShapePlan("out");
+            for (var slot : plan.getSlots()) {
+                if (Arrays.asList(slot.getOutputVarNames()).contains("dims32")) {
+                    assertEquals(1, slot.getTargetDeviceId(), plan.getDeviceAssignmentSummary());
+                }
+            }
+            for (int batch = 2; batch <= 4; batch++) {
+                Nd4j.getAffinityManager().setDeviceForCurrentThread(0);
+                try (INDArray input = Nd4j.ones(DataType.FLOAT, batch, 8, 6)) {
+                    INDArray output = sd.output(Map.of("x", input), "out").get("out");
+                    try {
+                        assertArrayEquals(new int[]{batch + 1, 9, 7}, output.toIntVector(), "batch " + batch);
+                    } finally {
+                        SameDiffMemoryUtils.safeClose(output);
+                    }
+                }
+                if (batch == 2) {
+                    // Only this first plan ran the pre-pass.
+                    DspHandle dsp = new DspHandle(sd);
+                    Set<String> checked = new HashSet<>();
+                    for (DynamicShapeSlot slot : sd.getOrCreateSession().getDynamicShapePlanExecutor()
+                            .getCurrentPlan().getSlots()) {
+                        String[] names = slot.getOutputVarNames();
+                        int[] indices = slot.getOutputSlotIndices();
+                        if (names == null || indices == null) continue;
+                        for (int i = 0; i < Math.min(names.length, indices.length); i++) {
+                            if (!names[i].equals("dims") && !names[i].equals("dims32")) continue;
+                            checked.add(names[i]);
+                            assertEquals(1, dsp.slotOutputDevice(indices[i]),
+                                    "the shape pre-pass moved " + names[i] + " off its slot's device");
+                        }
+                    }
+                    assertEquals(Set.of("dims", "dims32"), checked);
+                }
+            }
+        } finally {
+            try {
+                if (sd != null) sd.close();
+            } finally {
+                InferenceSession.setDynamicShapePlanEnabled(originalDsp);
+                Nd4j.getAffinityManager().setDeviceForCurrentThread(originalDevice);
+                SameDiffMemoryUtils.reclaimClosedGraphResources();
+            }
+        }
+    }
+
+    /**
+     * A pre-pass control can read a constant from another device, such as a gather
+     * index on the primary consumed by a control on the secondary. Without peer access
+     * its kernel cannot read the constant there (CUDA error 700), and access-time
+     * migration never moves a constant, so materialization must stage its inputs the
+     * way functional execution stages a segment's inputs.
+     */
+    @Test
+    public void testShapePrepassStagesCrossDeviceConstantInputs() {
+        assumeTrue(Nd4j.getAffinityManager().getNumberOfDevices() == 2, "requires two devices");
+        NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
+        int originalDevice = Nd4j.getAffinityManager().getDeviceForCurrentThread();
+        boolean originalDsp = InferenceSession.isDynamicShapePlanEnabled();
+        SameDiff sd = null;
+        try {
+            InferenceSession.setDynamicShapePlanEnabled(true);
+            Nd4j.getAffinityManager().setDeviceForCurrentThread(0);
+            sd = SameDiff.create();
+            // A plan in the default AUTO mode never runs the pre-pass; an explicit mode does.
+            sd.setGraphExecutionMode(GraphExecutionMode.CUDA_GRAPHS);
+            SDVariable x = sd.placeHolder("x", DataType.FLOAT, -1, 8, 6);
+            SDVariable picks = sd.constant("picks", Nd4j.createFromArray(0L, 2L));
+            // Resident on the primary, where the plan's H2D preparation leaves a constant.
+            INDArray picksArr = picks.getArr();
+            nativeOps.dbSyncToSpecial(picksArr.data().opaqueBuffer());
+            // The pre-pass materializes all three controls: shape_of from h's metadata,
+            // then the gather, whose kernel reads the constant index, and the add.
+            sd.gather("picked", sd.shape("dims", x.add("h", 1.0)), picks, 0).add("out", 1);
+            DynamicShapePlan plan = sd.compileDynamicShapePlan("out");
+            for (var slot : plan.getSlots()) {
+                slot.setTargetDeviceId(Arrays.asList(slot.getOutputVarNames()).contains("h") ? 0 : 1);
+            }
+            sd.compileNativeDynamicShapePlan("out");
+            for (var slot : plan.getSlots()) {
+                if (Arrays.asList(slot.getOutputVarNames()).contains("picked")) {
+                    assertEquals(1, slot.getTargetDeviceId(), plan.getDeviceAssignmentSummary());
+                }
+            }
+            for (int batch = 2; batch <= 4; batch++) {
+                Nd4j.getAffinityManager().setDeviceForCurrentThread(0);
+                try (INDArray input = Nd4j.ones(DataType.FLOAT, batch, 8, 6)) {
+                    INDArray output = sd.output(Map.of("x", input), "out").get("out");
+                    try {
+                        assertArrayEquals(new long[]{batch + 1, 7}, output.toLongVector(), "batch " + batch);
+                    } finally {
+                        SameDiffMemoryUtils.safeClose(output);
+                    }
+                }
+                assertEquals(0, nativeOps.dbDeviceId(picksArr.data().opaqueBuffer()),
+                        "staging must copy the constant index, never move it");
+                if (batch == 2) {
+                    // Only this first plan ran the pre-pass.
+                    DspHandle dsp = new DspHandle(sd);
+                    boolean checked = false;
+                    for (DynamicShapeSlot slot : sd.getOrCreateSession().getDynamicShapePlanExecutor()
+                            .getCurrentPlan().getSlots()) {
+                        String[] names = slot.getOutputVarNames();
+                        int[] indices = slot.getOutputSlotIndices();
+                        if (names == null || indices == null) continue;
+                        for (int i = 0; i < Math.min(names.length, indices.length); i++) {
+                            if (!names[i].equals("picked")) continue;
+                            checked = true;
+                            assertEquals(1, dsp.slotOutputDevice(indices[i]),
+                                    "the shape pre-pass moved picked off its slot's device");
+                        }
+                    }
+                    assertTrue(checked, "picked must be a plan slot output");
+                }
+            }
+        } finally {
+            try {
+                if (sd != null) sd.close();
+            } finally {
+                InferenceSession.setDynamicShapePlanEnabled(originalDsp);
+                Nd4j.getAffinityManager().setDeviceForCurrentThread(originalDevice);
+                SameDiffMemoryUtils.reclaimClosedGraphResources();
+            }
+        }
+    }
+
     /** Physical space on the secondary must not hide a tighter allocation cap. */
     @Test
     public void testMigrationCapacityShiftHonorsDeviceLimit() {
-        assumeTrue(Nd4j.backends().isCudaAvailable(), "requires CUDA");
-        assumeTrue(Nd4j.getAffinityManager().getNumberOfDevices() == 2, "requires two CUDA devices");
+        assumeTrue(Nd4j.getAffinityManager().getNumberOfDevices() == 2, "requires two devices");
         NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
         int originalDevice = Nd4j.getAffinityManager().getDeviceForCurrentThread();
         boolean originalDsp = InferenceSession.isDynamicShapePlanEnabled();
@@ -264,7 +513,6 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
 
     @Test
     public void testReusablePoolDoesNotDiscountLiveAllocationCap() {
-        assumeTrue(Nd4j.backends().isCudaAvailable(), "requires CUDA");
         int device = Nd4j.getAffinityManager().getDeviceForCurrentThread();
         long originalLimit = Nd4j.getEnvironment().getDeviceLimit(device);
         NativeOps ops = NativeOpsHolder.getInstance().getDeviceNativeOps();
@@ -375,10 +623,17 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
         INDArray x = Nd4j.rand(DataType.FLOAT, 8, 64);
         SameDiff single  = buildMlp(64, 128, 6, 16, 12345L);
         SameDiff sharded = buildMlp(64, 128, 6, 16, 12345L);
+        // This MLP's weights comfortably fit one device's real free memory, so
+        // automatic placement is fit-aware and would otherwise keep it on one GPU.
+        // Force the split explicitly to exercise the cross-device path this test
+        // is named for.
+        sharded.setForceMultiGpuSharding(true);
 
+        double[][] javaReference = javaMlp(sharded, x, 6, false);
         INDArray ref = runOnce(single,  x.dup(), true);
         INDArray got = runOnce(sharded, x.dup(), false);
         assertUsesEveryCudaDevice(sharded);
+        assertJavaMatrix(javaReference, got, 1e-4, "sharded MLP");
 
         assertArrayEquals(ref.shape(), got.shape(), "sharded output shape must match single-GPU");
         double maxDiff = ref.sub(got).amaxNumber().doubleValue();
@@ -416,6 +671,10 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
 
         // ONE sharded instance reused across all iterations to exercise steady state.
         SameDiff sharded = buildMlp(64, 128, 6, 16, 42L);
+        // Weights are trivially small relative to real device memory; force the split
+        // so steady-state replay still exercises the cross-device capture/replay path.
+        sharded.setForceMultiGpuSharding(true);
+        double[][] javaReference = javaMlp(sharded, x, 6, false);
 
         boolean prevDsp   = InferenceSession.isDynamicShapePlanEnabled();
         InferenceSession.setDynamicShapePlanEnabled(true);
@@ -424,6 +683,7 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
                 Map<String, INDArray> res = sharded.output(Collections.singletonMap("x", x.dup()), "out");
                 INDArray got = res.get("out").dup();
                 assertUsesEveryCudaDevice(sharded);
+                assertJavaMatrix(javaReference, got, 1e-4, "sharded MLP replay iteration=" + i);
 
                 assertArrayEquals(ref.shape(), got.shape(),
                         "sharded output shape mismatch at iteration " + i);
@@ -444,9 +704,8 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
     /** A reused sharded plan must not retain the previous caller's stream/device. */
     @Test
     public void testShardedReplayWithAlternatingCallerDevice() {
-        assumeTrue(Nd4j.backends().isCudaAvailable(), "requires CUDA");
         int deviceCount = Nd4j.getAffinityManager().getNumberOfDevices();
-        assumeTrue(deviceCount > 1, "requires multiple CUDA devices");
+        assumeTrue(deviceCount > 1, "requires multiple devices");
         int originalDevice = Nd4j.getAffinityManager().getDeviceForCurrentThread();
         SameDiff single = null;
         SameDiff sharded = null;
@@ -461,6 +720,10 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
             reference = runOnce(single, input, true);
             sharded = buildViewMlp(64, 128, 6, 16, 42L);
             sharded.setGraphExecutionMode(GraphExecutionMode.TRITON);
+            // Trivially small weights fit one device; force the split so alternating
+            // caller-device replay still exercises cross-device execution.
+            sharded.setForceMultiGpuSharding(true);
+            double[][] javaReference = javaMlp(sharded, input, 6, true);
             for (int iteration = 0; iteration < REPLAY_ITERATIONS; iteration++) {
                 int callerDevice = iteration % deviceCount;
                 Nd4j.getAffinityManager().setDeviceForCurrentThread(callerDevice);
@@ -469,6 +732,7 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
                         "execution/readback changed caller device at iteration " + iteration);
                 try (INDArray got = result.get("out").dup()) {
                     assertUsesEveryCudaDevice(sharded);
+                    assertJavaMatrix(javaReference, got, 1e-4, "alternating caller iteration=" + iteration);
                     assertTrue(got.equalsWithEps(reference, 1e-3),
                             "alternating-device replay diverged at iteration " + iteration);
                 }
@@ -481,6 +745,84 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
                 SameDiffMemoryUtils.safeClose(reference);
                 SameDiffMemoryUtils.safeClose(input);
             } finally {
+                InferenceSession.setDynamicShapePlanEnabled(originalDsp);
+                Nd4j.getAffinityManager().setDeviceForCurrentThread(originalDevice);
+            }
+        }
+    }
+
+    /** DspNativeOnlyCaptureTest#test78's vision encoder: reshape, rmsNorm, mmul, mean, reshape, identity. */
+    private static SameDiff buildVisionEncoder(int dim, long seed) {
+        Nd4j.getRandom().setSeed(seed);
+        SameDiff sd = SameDiff.create();
+        SDVariable patches = sd.placeHolder("x", DataType.FLOAT, 1, 4, dim);
+        SDVariable weight = sd.var("w_enc", Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.01f));
+        SDVariable gamma = sd.var("gamma_enc", Nd4j.ones(DataType.FLOAT, dim));
+        SDVariable normed = sd.nn().rmsNorm("enc_norm", sd.reshape("patch_flat", patches, 4, dim), gamma, 1e-5);
+        SDVariable pooled = sd.mean("enc_pooled", sd.mmul("enc_out", normed, weight), 0);
+        sd.identity("out", sd.reshape("enc_reshape", pooled, 1, 1, dim));
+        return sd;
+    }
+
+    /**
+     * The count-proportional split puts the encoder's last two ops (reshape, identity)
+     * on device 1, so the plan output is a view produced on the secondary device while
+     * the caller stays on device 0. DspNativeOnlyCaptureTest#test78 only gets this 4/2
+     * split after earlier tests have filled the GPUs (budgets 6283/4293 MB). Capping
+     * both devices at those budgets makes the split deterministic.
+     */
+    @ParameterizedTest(name = "viewOnlySecondaryBand mode={0}")
+    @EnumSource(value = GraphExecutionMode.class, names = {"AUTO", "TRITON"})
+    public void testViewOnlySecondaryBandReturnsOutputToCaller(GraphExecutionMode mode) {
+        assumeTrue(Nd4j.getAffinityManager().getNumberOfDevices() == 2, "requires two devices");
+        int originalDevice = Nd4j.getAffinityManager().getDeviceForCurrentThread();
+        boolean originalDsp = InferenceSession.isDynamicShapePlanEnabled();
+        String originalExclude = Nd4j.getEnvironment().tritonExcludeOps();
+        long[] originalLimits = {Nd4j.getEnvironment().getDeviceLimit(0), Nd4j.getEnvironment().getDeviceLimit(1)};
+        long[] budgetMb = {6283, 4293};
+        SameDiff single = null;
+        SameDiff sharded = null;
+        List<INDArray> owned = new ArrayList<>();
+        try {
+            InferenceSession.setDynamicShapePlanEnabled(true);
+            Nd4j.getAffinityManager().setDeviceForCurrentThread(0);
+            Nd4j.getEnvironment().setTritonExcludeOps("mmul");
+            single = buildVisionEncoder(64, 78L);
+            sharded = buildVisionEncoder(64, 78L);
+            sharded.setGraphExecutionMode(mode);
+            // The encoder's real weights are tiny; even the capped per-device budgets
+            // below comfortably fit one device under fit-aware automatic placement.
+            // Force the split so this still reproduces the count-proportional
+            // view-only-secondary-band scenario the test is named for.
+            sharded.setForceMultiGpuSharding(true);
+            for (int device = 0; device < 2; device++) {
+                long limit = Nd4j.getEnvironment().getDeviceCounter(device) + budgetMb[device] * 1024 * 1024;
+                if (originalLimits[device] > 0) limit = Math.min(limit, originalLimits[device]);
+                Nd4j.getEnvironment().setDeviceLimit(device, limit);
+            }
+            for (int page = 0; page < 3; page++) {
+                INDArray patches = Nd4j.randn(DataType.FLOAT, 1, 4, 64).muli(0.1f);
+                owned.add(patches);
+                INDArray expected = runOnce(single, patches, true);
+                owned.add(expected);
+                INDArray got = runOnce(sharded, patches, false);
+                owned.add(got);
+                assertTrue(got.equalsWithEps(expected, 1e-4),
+                        "page " + page + " diverged from the standard path: expected " + expected + " got " + got);
+            }
+            DynamicShapePlan plan = sharded.getOrCreateSession().getDynamicShapePlanExecutor().getCurrentPlan();
+            assertNotNull(plan, "the sharded run did not retain its DSP plan");
+            assertEquals(2, countAssignedSlots(plan, 1),
+                    "the view band must run on device 1: " + plan.getDeviceAssignmentSummary());
+        } finally {
+            try {
+                if (sharded != null) sharded.close();
+                if (single != null) single.close();
+                for (INDArray array : owned) SameDiffMemoryUtils.safeClose(array);
+            } finally {
+                Nd4j.getEnvironment().setDeviceLimit(0, originalLimits[0]);
+                Nd4j.getEnvironment().setDeviceLimit(1, originalLimits[1]);
+                Nd4j.getEnvironment().setTritonExcludeOps(originalExclude != null ? originalExclude : "");
                 InferenceSession.setDynamicShapePlanEnabled(originalDsp);
                 Nd4j.getAffinityManager().setDeviceForCurrentThread(originalDevice);
             }
@@ -508,8 +850,7 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
     }
 
     private void runNativeDecodeAfterShardedJavaWarmup(boolean withKvAttention, boolean fullPlanReentry) {
-        assumeTrue(Nd4j.backends().isCudaAvailable(), "requires CUDA");
-        assumeTrue(Nd4j.getAffinityManager().getNumberOfDevices() == 2, "requires two CUDA devices");
+        assumeTrue(Nd4j.getAffinityManager().getNumberOfDevices() == 2, "requires two devices");
         int originalDevice = Nd4j.getAffinityManager().getDeviceForCurrentThread();
         boolean originalDsp = InferenceSession.isDynamicShapePlanEnabled();
         SameDiff graph = null;
@@ -523,6 +864,10 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
             Nd4j.getAffinityManager().setDeviceForCurrentThread(0);
             graph = SameDiff.create();
             graph.setGraphExecutionMode(GraphExecutionMode.TRITON);
+            // The identity-weight graph below is trivially small relative to real
+            // device memory; force the split so native decode/KV-attention/full-plan
+            // re-entry after Java warmup still exercises the cross-device path.
+            graph.setForceMultiGpuSharding(true);
             Map<String, INDArray> feeds = new java.util.LinkedHashMap<>();
             java.util.List<INDArray> kvArrays = new java.util.ArrayList<>();
             java.util.List<String> kvNames = new java.util.ArrayList<>();
@@ -541,8 +886,9 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
                 if (withKvAttention) {
                     String keyName = "past_key_values." + layer + ".key";
                     String valueName = "past_key_values." + layer + ".value";
-                    INDArray key = Nd4j.ones(DataType.HALF, 1, 8, 1, 16);
-                    INDArray value = Nd4j.ones(DataType.HALF, 1, 8, 1, 16);
+                    // Distinct sentinels make omitted, overrun and K/V-crossed writes visible.
+                    INDArray key = Nd4j.create(DataType.HALF, 1, 8, 1, 16).assign(-23);
+                    INDArray value = Nd4j.create(DataType.HALF, 1, 8, 1, 16).assign(31);
                     Collections.addAll(owned, key, value);
                     Collections.addAll(kvArrays, key, value);
                     Collections.addAll(kvNames, keyName, valueName);
@@ -569,8 +915,40 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
             INDArray positions = Nd4j.zeros(DataType.LONG, 1, 1);
             Collections.addAll(owned, embeddings, table, ids, mask, positions);
             feeds.put("embeddings", embeddings);
+
+            // Independent scalar CPU contract for this fixture: h = ReLU(h W).
+            // Every embedding-table row equals the initial input, so all historical
+            // K/V rows at a given layer are identical. Scaled-dot-product softmax
+            // weights sum to one; attention over its written prefix therefore returns
+            // that same row, irrespective of the prefix length. No GPU attention,
+            // matmul, activation, or sampling result participates in the reference.
+            double[][] javaHidden = new double[][]{javaValues(embeddings)};
+            for (double[] tableRow : javaMatrix(table)) {
+                assertArrayEquals(javaHidden[0], tableRow, 0.0, "uniform decode embedding fixture");
+            }
+            List<double[]> javaKvRows = new ArrayList<>();
+            for (int layer = 0; layer < 6; layer++) {
+                javaHidden = javaMatmul(javaHidden, graph.getVariable("w" + layer).getArr());
+                for (int col = 0; col < javaHidden[0].length; col++) {
+                    javaHidden[0][col] = Math.max(0.0, javaHidden[0][col]);
+                }
+                javaKvRows.add(javaHidden[0].clone());
+            }
+            double[] javaLogits = javaMatmul(javaHidden, projection)[0];
+            int javaToken = 0; // Greedy temperature=0, no penalties; ties select the first maximum.
+            for (int token = 1; token < javaLogits.length; token++) {
+                if (javaLogits[token] > javaLogits[javaToken]) javaToken = token;
+            }
+            List<double[]> initialKv = new ArrayList<>();
+            for (INDArray cache : kvArrays) initialKv.add(javaValues(cache));
+
             for (int iteration = 0; iteration < 12; iteration++) {
                 Map<String, INDArray> warmup = graph.output(feeds, "logits");
+                INDArray logits = warmup.get("logits");
+                assertEquals(DataType.FLOAT, logits.dataType(), "Java decode logits dtype");
+                assertArrayEquals(new long[]{1, 1, javaLogits.length}, logits.shape(), "Java decode logits shape");
+                assertArrayEquals(javaLogits, javaValues(logits), 1e-4,
+                        "Java decode warmup CPU reference iteration=" + iteration);
                 if (withKvAttention) {
                     float[] actual = warmup.get("logits").data().asFloat();
                     for (int token = 0; token < 8; token++) {
@@ -578,6 +956,10 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
                                 "Java KV warmup iteration=" + iteration + " logit=" + token);
                     }
                 }
+            }
+            for (int cache = 0; cache < kvArrays.size(); cache++) {
+                assertJavaKv(kvArrays.get(cache), initialKv.get(cache), javaKvRows.get(cache / 2), 1,
+                        "Java warmup " + kvNames.get(cache));
             }
             assertUsesEveryCudaDevice(graph);
             assertTrue(DspPlanAssertions.getTotalGraphReplays(graph) > 0, "warmup must reach graph replay");
@@ -588,7 +970,14 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
             int cachePositionIndex = java.util.Arrays.asList(externalKeys).indexOf("cache_position");
             int[] kvIndices = kvNames.stream().mapToInt(name -> java.util.Arrays.asList(externalKeys).indexOf(name)).toArray();
             for (int index : kvIndices) assertTrue(index >= 0, "KV input missing from native plan");
-            if (withKvAttention) assertTrue(cachePositionIndex >= 0);
+            if (withKvAttention) {
+                assertTrue(cachePositionIndex >= 0);
+                // Native decode consumes caller-staged step-0 inputs and publishes
+                // positions only after each commit (GenerationPipeline stages
+                // cache_position = prefill length before the handoff). The Java
+                // warmup wrote row 0; the first native step must write row 1.
+                feeds.get("cache_position").assign(1);
+            }
             Nd4j.getAffinityManager().setDeviceForCurrentThread(1);
             if (fullPlanReentry) {
                 // Enter the full native lifecycle directly, as executeSteadyState does
@@ -610,8 +999,75 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
             INDArray[] outputs = Nd4j.getExecutioner().exec(decode);
             Collections.addAll(owned, outputs);
             assertEquals(3, outputs[1].getLong(0), "native loop must execute all three steps");
+            assertEquals(DataType.LONG, outputs[0].dataType(), "native greedy tokens dtype");
             for (int token = 0; token < 3; token++) {
                 assertEquals(7, outputs[0].getLong(token), "wrong token at native step " + token);
+                assertEquals(javaToken, outputs[0].getLong(token),
+                        "native device greedy token must match Java logits at step " + token);
+            }
+            for (int cache = 0; cache < kvArrays.size(); cache++) {
+                // One prefill row plus three native steps: every row [0,4) must be
+                // written, and [4,8) must retain its original sentinel exactly.
+                assertJavaKv(kvArrays.get(cache), initialKv.get(cache), javaKvRows.get(cache / 2), 4,
+                        "native decode " + kvNames.get(cache));
+            }
+
+            // Steady state, measured on further calls after the first one captured
+            // everything on the foreign device (no capture-time work counts). Two calls
+            // of different length separate per-call work from per-step work: their
+            // difference is exactly the extra step's cost.
+            //  - host waits: exactly ONE per step (the sampled-token readback) plus one
+            //    per call (the pinned snapshot drain before the pinned buffers are
+            //    freed). Cross-device migration, result delivery, staging and
+            //    drifted-input refresh are event-ordered on the streams.
+            //  - KV traffic: a steady step adds NO REBOUND staging copy, NO REBOUND
+            //    write-back, NO state copy-in and NO state write-back. The KV storage is
+            //    address-stable (the captured/refreshed addresses stay current) and is
+            //    homed on the device whose segments write it, so no replica round trip.
+            NativeOps statsOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
+            Pointer planHandle = executor.getNativePlanHandle();
+            final int expectedToken = javaToken;
+            IntFunction<INDArray[]> steadyDecode = steps -> {
+                var decodeCall = new org.nd4j.linalg.api.ops.impl.transforms.custom.AutoregressiveDecode(
+                        embeddings, table, ids, mask, positions,
+                        withKvAttention ? kvArrays.toArray(new INDArray[0]) : null,
+                        planHandle, executor.getCachedOpContext(),
+                        externalKeys.length, 1, embeddingIndex, -1, -1, -1, -1, 0, -1, cachePositionIndex,
+                        kvIndices, new int[0], steps, -1, kvArrays.size() / 2, 1, 0.0, 0, 0.0, 1.0,
+                        Collections.emptySet());
+                INDArray[] steadyOutputs = Nd4j.getExecutioner().exec(decodeCall);
+                Collections.addAll(owned, steadyOutputs);
+                assertEquals(steps, steadyOutputs[1].getLong(0),
+                        "steady native loop must execute all " + steps + " steps");
+                for (int token = 0; token < steps; token++) {
+                    assertEquals(expectedToken, steadyOutputs[0].getLong(token),
+                            "steady native greedy token must match Java logits at step " + token);
+                }
+                return steadyOutputs;
+            };
+            final int shortSteps = 1;
+            final int longSteps = 2;
+            Map<String, Long> beforeShort = planCounters(statsOps, planHandle);
+            steadyDecode.apply(shortSteps);
+            Map<String, Long> afterShort = planCounters(statsOps, planHandle);
+            steadyDecode.apply(longSteps);
+            Map<String, Long> afterLong = planCounters(statsOps, planHandle);
+            String steadyStats = "stats beforeShort=" + beforeShort + " afterShort=" + afterShort
+                    + " afterLong=[" + statsOps.getPlanCaptureStats(planHandle) + "]";
+            assertEquals(shortSteps + 1L, delta(beforeShort, afterShort, "hostWaits"),
+                    "steady-state sharded decode must take exactly one host wait per step (+1 final "
+                            + "drain per call); " + steadyStats);
+            assertEquals(longSteps + 1L, delta(afterShort, afterLong, "hostWaits"),
+                    "steady-state sharded decode must take exactly one host wait per step (+1 final "
+                            + "drain per call); " + steadyStats);
+            // The KV state is homed on the device that consumes it (its owning shard),
+            // so a steady step also writes NO replica back to a foreign home.
+            for (String transfer : new String[]{"reboundCopies", "reboundCopyBytes", "reboundWritebacks",
+                    "reboundWritebackBytes", "stateCopies", "stateCopyBytes",
+                    "stateWritebacks", "stateWritebackBytes"}) {
+                long perStep = delta(afterShort, afterLong, transfer) - delta(beforeShort, afterShort, transfer);
+                assertEquals(0L, perStep, "a steady decode step must add no KV " + transfer
+                        + " (no avoidable per-step KV copy); " + steadyStats);
             }
             DspPlanAssertions.assertNoCaptureFailures(graph, "native decode handoff");
         } finally {
@@ -626,6 +1082,30 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
         }
     }
 
+    /** Integer {@code key=value} counters of getPlanCaptureStats ('|' or space separated). */
+    private static Map<String, Long> planCounters(NativeOps nativeOps, Pointer planHandle) {
+        String stats = nativeOps.getPlanCaptureStats(planHandle);
+        assertNotNull(stats, "getPlanCaptureStats returned null");
+        Map<String, Long> counters = new LinkedHashMap<>();
+        for (String token : stats.trim().split("[|\\s]+")) {
+            int separator = token.indexOf('=');
+            if (separator <= 0) continue;
+            String value = token.substring(separator + 1);
+            if (value.matches("[0-9]+")) counters.put(token.substring(0, separator), Long.parseLong(value));
+        }
+        for (String required : new String[]{"hostWaits", "reboundCopies", "reboundCopyBytes",
+                "reboundWritebacks", "reboundWritebackBytes", "stateCopies", "stateCopyBytes",
+                "stateWritebacks", "stateWritebackBytes"}) {
+            assertTrue(counters.containsKey(required),
+                    "getPlanCaptureStats does not expose " + required + "=: " + stats);
+        }
+        return counters;
+    }
+
+    private static long delta(Map<String, Long> before, Map<String, Long> after, String counter) {
+        return after.get(counter) - before.get(counter);
+    }
+
     // -----------------------------------------------------------------------
     // Test 3 — cross-device output back-migration
     // -----------------------------------------------------------------------
@@ -637,10 +1117,11 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
      * back-migration path preserves values accurately (tol 1e-4, tighter than the
      * 6-layer MLP because the graph is tiny and accumulates less FP rounding).
      *
-     * <p>We rely entirely on DSP's own segment-placement logic.  If DSP does not split
-     * the 2-layer graph the test still passes (maxAbsDiff will be ~0); the log message
-     * records whether any divergence was observed so it is obvious whether the
-     * migration path was actually exercised.</p>
+     * <p>This 2-layer graph's weights are trivially small relative to any real
+     * device's free memory, so automatic placement is fit-aware and would otherwise
+     * keep it on one GPU. {@code sharded.setForceMultiGpuSharding(true)} opts back
+     * into DSP's proportional split so the back-migration path is deterministically
+     * exercised rather than left to chance.</p>
      */
     @Test
     public void testCrossDeviceTransferPreservesValues() {
@@ -653,10 +1134,13 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
 
         SameDiff single  = buildMlp(32, 64, 2, 8, seed);
         SameDiff sharded = buildMlp(32, 64, 2, 8, seed);
+        sharded.setForceMultiGpuSharding(true);
 
+        double[][] javaReference = javaMlp(sharded, x, 2, false);
         INDArray ref = runOnce(single,  x.dup(), true);
         INDArray got = runOnce(sharded, x.dup(), false);
         assertUsesEveryCudaDevice(sharded);
+        assertJavaMatrix(javaReference, got, 1e-4, "cross-device transfer");
 
         assertArrayEquals(ref.shape(), got.shape(),
                 "cross-device: output shape must match single-GPU");
@@ -698,10 +1182,13 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
 
         SameDiff single  = buildMlp(64, 128, 6, 16, 55555L);
         SameDiff sharded = buildMlp(64, 128, 6, 16, 55555L);
+        sharded.setForceMultiGpuSharding(true);
 
+        double[][] javaReference = javaMlp(sharded, x, 6, false);
         INDArray ref = runOnce(single,  x.dup(), true);
         INDArray got = runOnce(sharded, x.dup(), false);
         assertUsesEveryCudaDevice(sharded);
+        assertJavaMatrix(javaReference, got, 1e-4, "sharded MLP batch=" + batch);
 
         assertArrayEquals(new long[]{batch, 16}, got.shape(),
                 "unexpected output shape for batch=" + batch);
@@ -769,6 +1256,8 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
         INDArray ref = runOnce(single, x.dup(), true);
 
         SameDiff sharded = buildViewMlp(64, 128, 6, 16, 7L);
+        sharded.setForceMultiGpuSharding(true);
+        double[][] javaReference = javaMlp(sharded, x, 6, true);
 
         boolean prevDsp  = InferenceSession.isDynamicShapePlanEnabled();
         InferenceSession.setDynamicShapePlanEnabled(true);
@@ -777,6 +1266,7 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
                 Map<String, INDArray> res = sharded.output(Collections.singletonMap("x", x.dup()), "out");
                 INDArray got = res.get("out").dup();
                 assertUsesEveryCudaDevice(sharded);
+                assertJavaMatrix(javaReference, got, 1e-4, "sharded view replay iteration=" + i);
 
                 assertArrayEquals(ref.shape(), got.shape(),
                         "sharded view-op output shape mismatch at iteration " + i);
@@ -802,10 +1292,13 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
         INDArray x = Nd4j.rand(DataType.FLOAT, 8, 64);
         SameDiff single = buildViewMlp(64, 128, 6, 16, 99L);
         SameDiff sharded = buildViewMlp(64, 128, 6, 16, 99L);
+        sharded.setForceMultiGpuSharding(true);
+        double[][] javaReference = javaMlp(sharded, x, 6, true);
         INDArray ref = runOnce(single, x.dup(), true);
         INDArray got = runOnce(sharded, x.dup(), false);
 
         assertUsesEveryCudaDevice(sharded);
+        assertJavaMatrix(javaReference, got, 1e-4, "automatic sharded view boundary");
         assertArrayEquals(ref.shape(), got.shape(), "automatic sharded output shape mismatch");
         assertFalse(got.isNaN().any(), "automatic sharded output has NaN");
         double maxDiff = ref.sub(got).amaxNumber().doubleValue();
@@ -825,11 +1318,10 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
      */
     @Test
     public void testFunctionalShardedExternalWeightsPoolPlateaus() {
-        assumeTrue(Nd4j.backends().isCudaAvailable(), "requires CUDA");
         int deviceCount = Nd4j.getAffinityManager().getNumberOfDevices();
-        assumeTrue(deviceCount == 2, "bounded regression requires two CUDA devices");
+        assumeTrue(deviceCount == 2, "bounded regression requires two devices");
         NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
-        assumeTrue(nativeOps.isMemoryPoolEnabled(), "physical retention check requires CUDA pools");
+        assumeTrue(nativeOps.isMemoryPoolEnabled(), "physical retention check requires device memory pools");
 
         final long allowance = 64L * 1024 * 1024;
         final long plateauSlack = 64L * 1024;
@@ -856,6 +1348,10 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
             }
             sharded = SameDiff.create();
             sharded.setGraphExecutionMode(GraphExecutionMode.EMULATED_REPLAY);
+            // The 8 migration weights total ~2MB, trivially small next to the 64MB
+            // per-device allowance below; force the split so this plateau check still
+            // exercises real cross-device external-weight migration.
+            sharded.setForceMultiGpuSharding(true);
             SDVariable h = sharded.placeHolder("x", DataType.FLOAT, 2, 256);
             // VARIABLE, not CONSTANT: these primary-device weights become
             // SOURCE_VARIABLE external inputs to secondary-device segments.
@@ -946,8 +1442,7 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
      */
     @Test
     public void testMutableShardedInputReplicasAreFreshAndPoolPlateaus() {
-        assumeTrue(Nd4j.backends().isCudaAvailable(), "requires CUDA");
-        assumeTrue(Nd4j.getAffinityManager().getNumberOfDevices() == 2, "requires two real CUDA devices");
+        assumeTrue(Nd4j.getAffinityManager().getNumberOfDevices() == 2, "requires two real devices");
         NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
         assumeTrue(nativeOps.isMemoryPoolEnabled(), "requires physical used-pool accounting");
         final int gdnWidth = 262144;
@@ -1146,8 +1641,7 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
     @ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(ints = {0, 1})
     public void testShapeSwitchEnforcesLeaseBudgetAfterOutgoingBecomesInactive(int inputDevice) throws Exception {
-        assumeTrue(Nd4j.backends().isCudaAvailable(), "requires CUDA");
-        assumeTrue(Nd4j.getAffinityManager().getNumberOfDevices() == 2, "requires two CUDA devices");
+        assumeTrue(Nd4j.getAffinityManager().getNumberOfDevices() == 2, "requires two devices");
         int originalDevice = Nd4j.getAffinityManager().getDeviceForCurrentThread();
         boolean originalDsp = InferenceSession.isDynamicShapePlanEnabled();
         String property = "nd4j.dsp.planLeaseBudgetFraction";
@@ -1207,8 +1701,7 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
         Map<String, INDArray> runtimeFeeds = new LinkedHashMap<>();
         String budgetProperty = "nd4j.dsp.planLeaseBudgetFraction";
         String savedBudget = System.getProperty(budgetProperty);
-        assumeTrue(Nd4j.backends().isCudaAvailable(), "requires CUDA");
-        assumeTrue(Nd4j.getAffinityManager().getNumberOfDevices() == 2, "requires two CUDA devices");
+        assumeTrue(Nd4j.getAffinityManager().getNumberOfDevices() == 2, "requires two devices");
         int originalDevice = Nd4j.getAffinityManager().getDeviceForCurrentThread();
         boolean originalDsp = InferenceSession.isDynamicShapePlanEnabled();
         SameDiff graph = null;
@@ -1310,9 +1803,8 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
     @ParameterizedTest
     @EnumSource(value = GraphExecutionMode.class, names = {"TRITON", "CUDA_GRAPHS"})
     public void testMixedPrecisionCastSlotsStayPerSegmentAcrossDevices(GraphExecutionMode mode) {
-        assumeTrue(Nd4j.backends().isCudaAvailable(), "requires CUDA");
         int deviceCount = Nd4j.getAffinityManager().getNumberOfDevices();
-        assumeTrue(deviceCount == 2, "requires two CUDA devices");
+        assumeTrue(deviceCount == 2, "requires two devices");
         NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
         boolean poolEnabled = nativeOps.isMemoryPoolEnabled();
         int hidden = 256;
@@ -1333,6 +1825,10 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
             Nd4j.getAffinityManager().setDeviceForCurrentThread(0);
             graph = SameDiff.create();
             graph.setGraphExecutionMode(mode);
+            // The HALF-precision block weights total a few MB, trivially small next to
+            // real device memory; force the split so mixed-precision cast slots still
+            // land per-segment across real devices.
+            graph.setForceMultiGpuSharding(true);
             SDVariable h = graph.placeHolder("x", DataType.FLOAT, 1, hidden);
             for (int block = 0; block < blockWidths.length; block++) {
                 int width = blockWidths[block];
@@ -1405,7 +1901,11 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
             }
             assertTrue(DspPlanAssertions.getTotalGraphReplays(graph) > 0, "must exercise replay");
             DspPlanAssertions.assertNoCaptureFailures(graph, "mixed-precision cast slots across devices");
-            if (mode == GraphExecutionMode.TRITON) {
+            // The composite island/gap split is the CUDA Triton replay shape. Vulkan resolves
+            // TRITON to its MLIR graph backend and replays each device segment as one recorded
+            // command buffer (no islands or gaps), so the cast-cache parity and pool plateau
+            // above are the whole contract there.
+            if (mode == GraphExecutionMode.TRITON && Nd4j.backends().isCudaAvailable()) {
                 // Each device half must replay Triton islands around live gap matmuls;
                 // a monolithic replay never consults the cast cache.
                 int segments = nativeOps.getPlanSegmentCount(DspPlanAssertions.getPlanHandleForQuery(graph));
@@ -1450,8 +1950,7 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
     /** Eviction must return logical headroom BEFORE incoming allocation or execution. */
     @Test
     public void testMutableReplicaEvictionFreesBeforeAdmission() throws Exception {
-        assumeTrue(Nd4j.backends().isCudaAvailable(), "requires CUDA");
-        assumeTrue(Nd4j.getAffinityManager().getNumberOfDevices() == 2, "requires two real CUDA devices");
+        assumeTrue(Nd4j.getAffinityManager().getNumberOfDevices() == 2, "requires two real devices");
         final int width = 262144;
         NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
         int originalDevice = Nd4j.getAffinityManager().getDeviceForCurrentThread();
@@ -1584,8 +2083,7 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
     /** Abort after real packed-view copies, before/after binding and during replay; retry in place. */
     @Test
     public void testMutableReplicaFailureRetryReleasesOwnedCopies() throws Exception {
-        assumeTrue(Nd4j.backends().isCudaAvailable(), "requires CUDA");
-        assumeTrue(Nd4j.getAffinityManager().getNumberOfDevices() == 2, "requires two real CUDA devices");
+        assumeTrue(Nd4j.getAffinityManager().getNumberOfDevices() == 2, "requires two real devices");
         final int width = 262144;
         int originalDevice = Nd4j.getAffinityManager().getDeviceForCurrentThread();
         boolean originalDsp = InferenceSession.isDynamicShapePlanEnabled();
@@ -1752,8 +2250,7 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
 
     @Test
     public void testOutputReadbackFailureCompletesBeforeCrossThreadRelease() throws Exception {
-        assumeTrue(Nd4j.backends().isCudaAvailable(), "requires CUDA");
-        assumeTrue(Nd4j.getAffinityManager().getNumberOfDevices() == 2, "requires two real CUDA devices");
+        assumeTrue(Nd4j.getAffinityManager().getNumberOfDevices() == 2, "requires two real devices");
         int originalDevice = Nd4j.getAffinityManager().getDeviceForCurrentThread();
         boolean originalDsp = InferenceSession.isDynamicShapePlanEnabled();
         SameDiff sd = null;
@@ -1994,7 +2491,10 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
      */
     @Test
     public void testCaptureRehomePreservesExactInPlaceAlias() {
-        assumeTrue(Nd4j.backends().isCudaAvailable(), "requires CUDA");
+        // CUDA-only by construction: this drives the CUDA graph capture-admission
+        // rehome (cudaStreamBeginCapture under physical cudaMemGetInfo pressure). Vulkan
+        // records command buffers per segment and has no capture-admission rehome stage.
+        assumeTrue(Nd4j.backends().isCudaAvailable(), "CUDA graph capture-admission rehome");
         assumeTrue(Nd4j.getAffinityManager().getNumberOfDevices() == 2,
                 "requires exactly two CUDA devices");
 
@@ -2221,6 +2721,11 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
             x = Nd4j.rand(DataType.FLOAT, 8, 64);
             single = buildParallelMlp(64, 16, 32, 20260905L);
             sharded = buildParallelMlp(64, 16, 32, 20260905L);
+            // The parallel MLP's real weights (~128 KB) are trivially small next to
+            // even the smallest configured per-device allowance below (>=16 MiB); force
+            // the split so this still exercises per-device budget enforcement under
+            // automatic placement rather than fitting on one device.
+            sharded.setForceMultiGpuSharding(true);
 
             singleInput = x.dup();
             ref = runOnce(single, singleInput, true);
@@ -2378,6 +2883,153 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
         }
     }
 
+    /**
+     * Byte-aware placement (see {@code assignDevices(Map)} around
+     * "this device's byte band is full; next device takes over") sizes each non-last
+     * device's band as a PROPORTIONAL SHARE of the plan's total bytes
+     * ({@code round(cumulativeMem/totalMem * effectiveTotalBytes)}), which is always
+     * strictly less than the plan's full byte size whenever more than one device is
+     * present. A single-slot plan's {@code effectiveTotalBytes} IS that one slot's own
+     * cost, so it always overflows the first device's band on its only slot and falls
+     * through — device after device — until it lands on whichever device happens to be
+     * LAST, even when the first (resident) device could hold the plan many times over.
+     *
+     * <p>A real-sized budget (gigabytes, as production {@code assignDevices()}
+     * actually passes from discovered free memory) must keep a trivially small plan
+     * on the first device instead.</p>
+     */
+    @Test
+    public void testSingleSlotPlanStaysOnFirstDeviceWhenItFits() {
+        assumeTrue(Nd4j.getAffinityManager().getNumberOfDevices() > 1,
+                "per-device DSP placement requires >1 CUDA device");
+
+        int originalDevice = Nd4j.getAffinityManager().getDeviceForCurrentThread();
+        INDArray residencyAnchor = null;
+        INDArray[] outputs = null;
+        DynamicShapePlan plan = null;
+        try {
+            // Make device 0 unambiguously the resident/anchor device for this call,
+            // independent of whatever other tests left allocated: assignDevices()
+            // sorts the resident device (highest allocated-bytes counter) first.
+            Nd4j.getAffinityManager().setDeviceForCurrentThread(0);
+            residencyAnchor = Nd4j.create(DataType.FLOAT, 4L * 1024 * 1024); // 16MB (FLOAT)
+
+            final long bigBudget = 8L * 1024 * 1024 * 1024; // 8 GiB: comfortably holds one 4096-byte slot
+            outputs = new INDArray[]{Nd4j.create(DataType.FLOAT, 1024)}; // 4096 bytes, known static shape
+            plan = staticOutputPlan(outputs);
+
+            plan.assignDevices(Map.of(0, bigBudget, 1, bigBudget));
+            DynamicShapeSlot[] slots = plan.getSlots();
+            assertEquals(0, slots[0].getTargetDeviceId(),
+                    "a single-slot plan that fits the first device's real budget must stay there, "
+                            + "not fall through to the last device: " + plan.getDeviceAssignmentSummary());
+            assertEquals(1, plan.getNumDistinctDevices(),
+                    "a plan that stays entirely on one device must report one distinct device");
+        } finally {
+            if (plan != null) plan.close();
+            if (outputs != null) for (INDArray output : outputs) SameDiffMemoryUtils.safeClose(output);
+            SameDiffMemoryUtils.safeClose(residencyAnchor);
+            Nd4j.getAffinityManager().setDeviceForCurrentThread(originalDevice);
+        }
+    }
+
+    /**
+     * Same defect, a few slots: none individually overflows the first device's real
+     * budget, but the proportional byte target derived from cumulativeMem/totalMem is
+     * minuscule next to a real multi-gigabyte GPU budget, so the unfixed band-fill
+     * strands every slot on the last device instead of keeping the (trivially small)
+     * whole plan on the first.
+     */
+    @Test
+    public void testSmallMultiSlotPlanStaysOnFirstDeviceWhenItFits() {
+        assumeTrue(Nd4j.getAffinityManager().getNumberOfDevices() > 1,
+                "per-device DSP placement requires >1 CUDA device");
+
+        int originalDevice = Nd4j.getAffinityManager().getDeviceForCurrentThread();
+        INDArray residencyAnchor = null;
+        INDArray[] outputs = null;
+        DynamicShapePlan plan = null;
+        try {
+            Nd4j.getAffinityManager().setDeviceForCurrentThread(0);
+            residencyAnchor = Nd4j.create(DataType.FLOAT, 4L * 1024 * 1024); // 16MB (FLOAT)
+
+            final long bigBudget = 8L * 1024 * 1024 * 1024; // 8 GiB
+            outputs = new INDArray[]{
+                    Nd4j.create(DataType.FLOAT, 1024),
+                    Nd4j.create(DataType.FLOAT, 1024),
+                    Nd4j.create(DataType.FLOAT, 1024)
+            }; // 3 x 4096 bytes = 12288 bytes total, trivially small next to 8 GiB
+            plan = staticOutputPlan(outputs);
+
+            plan.assignDevices(Map.of(0, bigBudget, 1, bigBudget));
+            DynamicShapeSlot[] slots = plan.getSlots();
+            for (int s = 0; s < slots.length; s++) {
+                assertEquals(0, slots[s].getTargetDeviceId(),
+                        "a small plan that fits the first device's real budget must stay there entirely, "
+                                + "slot " + s + ": " + plan.getDeviceAssignmentSummary());
+            }
+            assertEquals(1, plan.getNumDistinctDevices(),
+                    "a plan that stays entirely on one device must report one distinct device");
+        } finally {
+            if (plan != null) plan.close();
+            if (outputs != null) for (INDArray output : outputs) SameDiffMemoryUtils.safeClose(output);
+            SameDiffMemoryUtils.safeClose(residencyAnchor);
+            Nd4j.getAffinityManager().setDeviceForCurrentThread(originalDevice);
+        }
+    }
+
+    /**
+     * The AUTOMATIC (no-arg) placement path — what {@code InferenceSession} actually calls on every
+     * compile, via {@code assignDevices()} / {@code reassignDevices()} — must stay fit-aware the same
+     * way the explicit real-budget calls above do. A trivially small plan (a handful of 4KB static
+     * outputs) must not be sharded across both real CUDA devices just because a second device exists:
+     * the real free-memory budget it discovers is many orders of magnitude larger than this plan's
+     * known footprint, so every slot should land on one (the resident/anchor) device.
+     */
+    @Test
+    public void testAutoAssignDevicesKeepsSmallPlanOnOneDeviceWithTwoDevicesAvailable() {
+        assumeTrue(Nd4j.getAffinityManager().getNumberOfDevices() > 1,
+                "per-device DSP placement requires >1 CUDA device");
+
+        int originalDevice = Nd4j.getAffinityManager().getDeviceForCurrentThread();
+        INDArray residencyAnchor = null;
+        INDArray[] outputs = null;
+        DynamicShapePlan plan = null;
+        try {
+            // Make device 0 unambiguously the resident/anchor device, same as the explicit-budget
+            // tests above: assignDevices() sorts the resident device (highest allocated-bytes
+            // counter) first and the automatic path queries the SAME real device free memory.
+            Nd4j.getAffinityManager().setDeviceForCurrentThread(0);
+            residencyAnchor = Nd4j.create(DataType.FLOAT, 4L * 1024 * 1024); // 16MB (FLOAT)
+
+            outputs = new INDArray[]{
+                    Nd4j.create(DataType.FLOAT, 1024),
+                    Nd4j.create(DataType.FLOAT, 1024)
+            }; // 2 x 4096 bytes, trivially small next to any real device's free memory
+            plan = staticOutputPlan(outputs);
+
+            // The automatic, no-arg path: this is what InferenceSession and
+            // SameDiff.reassignDynamicShapePlanDevices() actually call in production.
+            plan.assignDevices();
+
+            assertEquals(1, plan.getNumDistinctDevices(),
+                    "a trivially small plan must stay on one device under automatic placement "
+                            + "even with 2+ real devices available: " + plan.getDeviceAssignmentSummary());
+            DynamicShapeSlot[] slots = plan.getSlots();
+            int firstDevice = slots[0].getTargetDeviceId();
+            for (int s = 0; s < slots.length; s++) {
+                assertEquals(firstDevice, slots[s].getTargetDeviceId(),
+                        "every slot of a fitting plan must share the same device under automatic "
+                                + "placement, slot " + s + ": " + plan.getDeviceAssignmentSummary());
+            }
+        } finally {
+            if (plan != null) plan.close();
+            if (outputs != null) for (INDArray output : outputs) SameDiffMemoryUtils.safeClose(output);
+            SameDiffMemoryUtils.safeClose(residencyAnchor);
+            Nd4j.getAffinityManager().setDeviceForCurrentThread(originalDevice);
+        }
+    }
+
     /** A plan of zero-input slots, one per array, each declaring that array's shape info. */
     private static DynamicShapePlan staticOutputPlan(INDArray[] outputs) {
         DynamicShapeSlot[] slots = new DynamicShapeSlot[outputs.length];
@@ -2391,5 +3043,203 @@ public class DspMultiGpuShardingTest extends BaseND4JTest {
         int[][] releaseAtStep = new int[slots.length][0];
         return new DynamicShapePlan(slots, slots.length, releaseAtStep, new OpContext[slots.length],
                 new String[0], Collections.emptySet(), Collections.emptyMap(), false);
+    }
+
+    /**
+     * clearReplicaCaches() between pages frees the executor's cross-device constant replicas.
+     * The next page must migrate a fresh replica and rebind the native context to it; a
+     * context still holding the closed replica replays freed memory.
+     */
+    @Test
+    public void testClearReplicaCachesBetweenPages() {
+        runClearReplicaCachesBetweenPages(false, false);
+    }
+
+    /**
+     * The same, with the replica feeding a reshape: the native view slot installed over the
+     * freed replica must be re-minted over the fresh one instead of replaying its dead parent.
+     */
+    @Test
+    public void testClearReplicaCachesBetweenPagesUnderView() {
+        runClearReplicaCachesBetweenPages(true, false);
+    }
+
+    /**
+     * The same, entering each page through executeSteadyState(). That decode entry skips the
+     * protected-weight refresh, so it must notice the destroyed pin itself and fall back to
+     * execute() instead of replaying the capture taken over the freed replica.
+     */
+    @Test
+    public void testClearReplicaCachesBetweenPagesSteadyState() {
+        runClearReplicaCachesBetweenPages(false, true);
+    }
+
+    private void runClearReplicaCachesBetweenPages(boolean viewOfBias, boolean steadyState) {
+        assumeTrue(Nd4j.getAffinityManager().getNumberOfDevices() == 2, "requires two devices");
+        NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
+        int originalDevice = Nd4j.getAffinityManager().getDeviceForCurrentThread();
+        boolean originalDsp = InferenceSession.isDynamicShapePlanEnabled();
+        int diagMask = nativeOps.dspDiagGetEnabledMask(), diagLevel = nativeOps.dspDiagGetLevel();
+        final int width = 64;
+        float[] biasValues = new float[width];
+        for (int i = 0; i < width; i++) biasValues[i] = 0.25f * (i + 1);
+        SameDiff sd = null;
+        List<INDArray> owned = new ArrayList<>();
+        try {
+            InferenceSession.setDynamicShapePlanEnabled(true);
+            if (steadyState) {
+                // EXECUTE records which path the native decode entry took.
+                DspDiagnostics.setCategories(diagMask | DspDiagnostics.EXECUTE);
+                DspDiagnostics.setLevel(DspDiagnostics.LEVEL_FULL);
+            }
+            // The bias constant lives on device 1; every slot executes on device 0.
+            Nd4j.getAffinityManager().setDeviceForCurrentThread(1);
+            INDArray bias = Nd4j.create(biasValues,
+                    viewOfBias ? new long[]{width} : new long[]{1, width}, DataType.FLOAT);
+            owned.add(bias);
+            nativeOps.dbSyncToSpecial(bias.data().opaqueBuffer());
+            assertEquals(1, nativeOps.dbDeviceId(bias.data().opaqueBuffer()));
+            Nd4j.getAffinityManager().setDeviceForCurrentThread(0);
+            Nd4j.getRandom().setSeed(42);
+            INDArray weight = Nd4j.rand(DataType.FLOAT, width, width).muli(0.1);
+            INDArray x = Nd4j.rand(DataType.FLOAT, 8, width);
+            INDArray localBias = Nd4j.create(biasValues, new long[]{1, width}, DataType.FLOAT);
+            INDArray expected = x.mmul(weight).addiRowVector(localBias);
+            double[][] javaReference = javaMatmul(javaMatrix(x), weight);
+            double[] javaBias = javaValues(bias);
+            for (double[] row : javaReference) {
+                for (int col = 0; col < width; col++) row[col] += javaBias[col];
+            }
+            owned.addAll(List.of(weight, x, localBias, expected));
+            sd = SameDiff.create();
+            SDVariable in = sd.placeHolder("x", DataType.FLOAT, -1, width);
+            SDVariable b = sd.constant("b", bias);
+            in.mmul(sd.constant("w", weight)).add("out", viewOfBias ? b.reshape(1, width) : b);
+            DynamicShapePlan plan = sd.compileDynamicShapePlan("out");
+            if (viewOfBias) {
+                assertTrue(Arrays.stream(plan.getSlots()).anyMatch(s -> "reshape".equals(s.getOpName())),
+                        "the bias must feed a reshape slot");
+            }
+            for (var slot : plan.getSlots()) slot.setTargetDeviceId(0);
+            sd.compileNativeDynamicShapePlan("out");
+
+            INDArray previousReplica = null;
+            int replaysBefore = 0;
+            int[] segmentReplays = new int[0];
+            // Several pages: the allocator often hands a freed replica's DataBuffer, NDArray and
+            // device addresses to its successor, so pointer equality cannot tell the two apart.
+            for (int page = 0; page < 5; page++) {
+                for (int call = 0; call < REPLAY_ITERATIONS; call++) {
+                    Nd4j.getAffinityManager().setDeviceForCurrentThread(0);
+                    // The decode entry takes a page's first call, which follows the replica's
+                    // free, and its last call, when every pin is intact.
+                    boolean decode = steadyState && (call == 0 ? page > 0 : call == REPLAY_ITERATIONS - 1);
+                    INDArray got = decode
+                            ? executeSteadyState(sd, x, call == 0, "page " + page + " call " + call)
+                            : sd.output(Map.of("x", x), "out").get("out");
+                    try {
+                        assertTrue(expected.equalsWithEps(got, 1e-4), "page " + page + " call " + call);
+                        assertJavaMatrix(javaReference, got, 1e-4, "constant replica page=" + page + " call=" + call);
+                    } finally {
+                        SameDiffMemoryUtils.safeClose(got);
+                    }
+                    if (call > 0) continue;
+                    // A segment's replay count belongs to its current capture. The first call
+                    // after the replica was freed must not replay a capture taken over it, even
+                    // when the successor landed at the same addresses.
+                    for (int s = 0; s < segmentReplays.length; s++) {
+                        int now = DspPlanAssertions.getSegmentReplayCount(sd, s);
+                        assertTrue(segmentReplays[s] == 0 || now <= segmentReplays[s],
+                                "page " + page + ": segment " + s + " replayed a capture taken over the freed replica ("
+                                        + segmentReplays[s] + " -> " + now + " replays)");
+                    }
+                }
+                DynamicShapePlanExecutor executor = sd.getOrCreateSession().getDynamicShapePlanExecutor();
+                assertTrue(executor.isShapesFrozen(), "page " + page + " must reach the frozen fast path");
+                int biasIndex = Arrays.asList(executor.getCurrentPlan().getExternalInputKeys()).indexOf("b");
+                assertTrue(biasIndex >= 0, "the bias constant must be an external input");
+                INDArray replica = nativeConstantReplicas(executor).get(biasIndex);
+                assertNotNull(replica, "page " + page + " must migrate the device-1 bias");
+                assertNotSame(bias, replica);
+                assertFalse(replica.wasClosed());
+                assertEquals(0, nativeOps.dbDeviceId(replica.data().opaqueBuffer()));
+                assertEquals(1, nativeOps.dbDeviceId(bias.data().opaqueBuffer()),
+                        "migration must copy the caller's constant, not move it");
+                assertArrayEquals(javaBias, javaValues(replica), 0.0, "replicated constant page=" + page);
+                if (previousReplica != null) {
+                    assertNotSame(previousReplica, replica, "page " + page + " kept the cleared replica");
+                }
+                INDArray[] inputs = executor.getExternalInputsSnapshot();
+                assertTrue(DynamicShapePlanExecutor.areExternalInputsReusable(inputs),
+                        "page " + page + ": every bound external input must be open");
+                assertSame(replica, inputs[biasIndex]);
+                OpaqueContext ctx = executor.getCachedOpContext();
+                // Borrowed from the context: no deallocator, so never close it.
+                OpaqueNDArray bound = nativeOps.getInputArrayNative(ctx, biasIndex);
+                assertEquals(nativeArray(replica.getOrCreateOpaqueNDArray()), nativeArray(bound),
+                        "page " + page + ": the native context must bind the live replica");
+                int replays = DspPlanAssertions.getTotalGraphReplays(sd);
+                assertTrue(replays > replaysBefore, "page " + page + " must reach graph replay");
+                replaysBefore = replays;
+                segmentReplays = new int[nativeOps.getPlanSegmentCount(DspPlanAssertions.getPlanHandleForQuery(sd))];
+                for (int s = 0; s < segmentReplays.length; s++) {
+                    segmentReplays[s] = DspPlanAssertions.getSegmentReplayCount(sd, s);
+                }
+                assertTrue(Arrays.stream(segmentReplays).anyMatch(r -> r > 0),
+                        "page " + page + " must end on a live capture");
+
+                executor.clearReplicaCaches();
+                assertTrue(replica.wasClosed(), "clearReplicaCaches must free the replica");
+                assertTrue(nativeConstantReplicas(executor).isEmpty());
+                previousReplica = replica;
+            }
+            DspPlanAssertions.assertNoCaptureFailures(sd, "clearReplicaCaches between pages"
+                    + (viewOfBias ? " under a view" : "") + (steadyState ? " through executeSteadyState" : ""));
+        } finally {
+            try {
+                if (sd != null) sd.close();
+            } finally {
+                for (INDArray array : owned) SameDiffMemoryUtils.safeClose(array);
+                InferenceSession.setDynamicShapePlanEnabled(originalDsp);
+                Nd4j.getAffinityManager().setDeviceForCurrentThread(originalDevice);
+                if (steadyState) {
+                    DspDiagnostics.setCategories(diagMask);
+                    DspDiagnostics.setLevel(diagLevel);
+                }
+                SameDiffMemoryUtils.reclaimClosedGraphResources();
+            }
+        }
+    }
+
+    /**
+     * One call through the native decode entry. It must take the FAST path while every pin
+     * the plan trusts is alive, and fall back to execute() once one of them was destroyed.
+     */
+    private static INDArray executeSteadyState(SameDiff sd, INDArray x, boolean pinDestroyed, String label) {
+        DynamicShapePlanExecutor executor = sd.getOrCreateSession().getDynamicShapePlanExecutor();
+        DspDiagnostics.clear(); // Only diagnostic events, never the live plan.
+        INDArray got = executor.executeSteadyState(executor.getCurrentPlan(), Map.of("x", x)).get("out");
+        Matcher gate = Pattern.compile("\\[DSP_GATE\\][^\"]*").matcher(DspDiagnostics.getJsonReport());
+        List<String> gates = new ArrayList<>();
+        while (gate.find()) gates.add(gate.group());
+        assertEquals(1, gates.size(), label + ": one native gate decision per call: " + gates);
+        if (pinDestroyed) {
+            assertTrue(gates.get(0).startsWith("[DSP_GATE] FALLBACK execute()")
+                            && gates.get(0).contains("pinDestroyed=1"),
+                    label + " follows the freed replica and must fall back to execute(): " + gates);
+        } else {
+            assertTrue(gates.get(0).startsWith("[DSP_GATE] FAST executeSteadyState()"),
+                    label + " must take the native FAST path: " + gates);
+        }
+        return got;
+    }
+
+    /**
+     * The {@code sd::NDArray*} behind a wrapper. OpaqueNDArray is a JavaCPP {@code @ByVal}
+     * handle: {@code address()} is the cell holding the pointer, and every native call that
+     * returns one allocates a new cell.
+     */
+    private static long nativeArray(OpaqueNDArray handle) {
+        return handle == null || handle.isNull() ? 0 : new LongPointer(handle).get(0L);
     }
 }

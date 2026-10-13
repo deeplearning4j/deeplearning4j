@@ -109,7 +109,6 @@ void onehot(const LaunchContext *context, NDArray *indices, NDArray *output, con
   const auto zType = output->dataType();
 
   dim3 oneHotLaunch = oneHotDims(output->lengthOf(),output->rankOf(), sizeof(decltype(*output->shapeInfo())));
-  PointersManager manager(context, "onehot");
 
   NDArray::prepareSpecialUse({output}, {indices});
   BUILD_DOUBLE_SELECTOR(
@@ -118,8 +117,6 @@ void onehot(const LaunchContext *context, NDArray *indices, NDArray *output, con
        indices->specialShapeInfo(), output->specialBuffer(), output->specialShapeInfo(), axis, depth, on, off),
       SD_COMMON_TYPES, SD_COMMON_TYPES);
   NDArray::registerSpecialUse({output}, {indices});
-
-  manager.synchronize();
 }
 
 }  // namespace helpers

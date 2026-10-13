@@ -30,7 +30,7 @@ namespace platforms {
 
 //////////////////////////////////////////////////////////////////////////
 // HardTanh: clip(x, -1, 1)
-PLATFORM_IMPL(hardtanh, ENGINE_CPU) {
+PLATFORM_IMPL(hardtanh, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 
@@ -77,7 +77,7 @@ PLATFORM_IMPL(hardtanh, ENGINE_CPU) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(hardtanh, ENGINE_CPU) {
+PLATFORM_CHECK(hardtanh, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 

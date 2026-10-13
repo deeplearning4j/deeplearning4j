@@ -26,6 +26,9 @@
 #include <system/op_boilerplate.h>
 #ifdef __CUDACC__
 #include <memory/cuda/CudaMemoryPool.h>
+
+#include <new>
+#include <string>
 #endif
 
 #ifdef _MSC_VER
@@ -60,8 +63,11 @@ class SD_LIB_EXPORT CudaManaged {
 
  public:
   void *operator new(size_t len) {
-    void *ptr;
-    cudaHostAlloc(&ptr, len, cudaHostAllocDefault);
+    void *ptr = nullptr;
+    if (cudaHostAlloc(&ptr, len, cudaHostAllocDefault) != cudaSuccess) {
+      cudaGetLastError();  // the failure is reported by the throw, not the runtime's last error
+      throw std::bad_alloc();
+    }
     return ptr;
   }
 
@@ -130,7 +136,17 @@ class SD_LIB_EXPORT RandomBuffer {
 
   SD_HOST
   void propagateToDevice(sd::random::RandomBuffer *buffer, cudaStream_t stream) {
-    cudaMemcpyAsync(devHolder, buffer, sizeof(sd::random::RandomBuffer), cudaMemcpyHostToDevice, stream);
+    // devHolder comes from CudaMemoryPool::allocateDirect (stream-ordered on the pool's dedicated
+    // allocation stream): the readiness-aware pool copy orders this H2D on `stream` after that
+    // allocation. The source is this pinned object, so the copy stays asynchronous.
+    const cudaError_t err = sd::memory::CudaMemoryPool::memcpyAsync(
+        devHolder, buffer, sizeof(sd::random::RandomBuffer), cudaMemcpyHostToDevice, stream);
+    if (err != cudaSuccess) {
+      cudaGetLastError();  // reported by the throw below, not the runtime's last error
+      std::string msg = std::string("RandomBuffer::propagateToDevice: H2D copy of the generator state failed: ") +
+                        cudaGetErrorString(err);
+      THROW_EXCEPTION(msg.c_str());
+    }
   }
 
   SD_HOST_DEVICE

@@ -18,7 +18,11 @@
 
 //
 // Apple Accelerate framework - Transcendental functions
-// Uses vForce (vectorized math) and vDSP for optimized exp, log, sqrt, abs, neg, pow
+// Legacy transform-strict Exp/Log/Expm1/Log1p via vForce, and the binary declarable Pow.
+//
+// No Sqrt, Abs or Neg legacy helpers: each is one memory-bound pass (vvsqrtf, vvfabsf, vDSP_vneg) that the native
+// transform already runs at memory bandwidth on more threads, so admitting them could only slow the op down
+// (accelerateUtils.h, legacy helper admission).
 //
 
 #include <ops/declarable/PlatformHelper.h>
@@ -26,6 +30,7 @@
 #include <system/platform_boilerplate.h>
 
 #include "accelerateUtils.h"
+#include <ops/declarable/platform/legacy_transform_edges.h>
 
 #ifdef HAVE_ACCELERATE
 
@@ -34,25 +39,24 @@ namespace ops {
 namespace platforms {
 
 //==============================================================================
-// EXP - Exponential function
+// EXP - legacy transform::StrictOps::Exp
+//
+// vForce vvexpf/vvexp match expf/exp to vendor-ulp accuracy, but the native functor clamps its
+// argument to [-88, 88] (sd_exp) where vForce overflows to +inf / underflows to 0. The vendor
+// kernel runs block by block on the native thread count and the native functor recomputes, in
+// the same cache-resident block, exactly the elements outside (-87, 88) and every NaN.
 //==============================================================================
 
-PLATFORM_IMPL(exp, ENGINE_CPU) {
+PLATFORM_TRANSFORM_STRICT_IMPL(Exp, ENGINE_ACCELERATE) {
     auto x = INPUT_VARIABLE(0);
     auto z = OUTPUT_VARIABLE(0);
 
-    const int n = static_cast<int>(x->lengthOf());
-
-    if (x->dataType() == DataType::FLOAT32) {
-        vvexpf(z->bufferAsT<float>(), x->bufferAsT<float>(), &n);
-    } else if (x->dataType() == DataType::DOUBLE) {
-        vvexp(z->bufferAsT<double>(), x->bufferAsT<double>(), &n);
-    }
-
+    legacyedges::fusedUnary<simdOps::Exp>(*x, *z, vvexpf, vvexp,
+                                          [](auto v) { return legacyedges::expTrusted(v); });
     return Status::OK;
 }
 
-PLATFORM_CHECK(exp, ENGINE_CPU) {
+PLATFORM_TRANSFORM_STRICT_CHECK(Exp, ENGINE_ACCELERATE) {
     auto x = INPUT_VARIABLE(0);
     auto z = OUTPUT_VARIABLE(0);
 
@@ -61,30 +65,33 @@ PLATFORM_CHECK(exp, ENGINE_CPU) {
     reqs.expectTrue(accelerateUtils::isContiguous(*x), EWS_MSG_INPUT0);
     reqs.expectTrue(accelerateUtils::isContiguous(*z), EWS_MSG_OUTPUT0);
     reqs.expectTrue(accelerateUtils::isAccelerateSupported(x->dataType()), TYPE_MSG_INPUT0);
+    reqs.expectEq(makeInfoVariable(z->dataType(), TYPE_MSG_OUTPUT0), x->dataType());
+    reqs.expectGreaterEq(makeInfoVariable(accelerateElementsPerNativeThread(x->lengthOf(), sd::env_maxMasterThreads()),
+                                          "elementsPerNativeThread"),
+                         kAccelerateExpLogMinElementsPerThread);
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 //==============================================================================
-// LOG - Natural logarithm
+// LOG - legacy transform::StrictOps::Log
+//
+// vvlogf/vvlog match logf/log on normal positive finite input. The native functor maps 0 to
+// log(SD_EPSILON) (p_log); zero, subnormals, negatives, +inf and NaN are recomputed natively in
+// the same block (legacyedges::fusedUnary).
 //==============================================================================
 
-PLATFORM_IMPL(log, ENGINE_CPU) {
+PLATFORM_TRANSFORM_STRICT_IMPL(Log, ENGINE_ACCELERATE) {
     auto x = INPUT_VARIABLE(0);
     auto z = OUTPUT_VARIABLE(0);
 
-    const int n = static_cast<int>(x->lengthOf());
-
-    if (x->dataType() == DataType::FLOAT32) {
-        vvlogf(z->bufferAsT<float>(), x->bufferAsT<float>(), &n);
-    } else if (x->dataType() == DataType::DOUBLE) {
-        vvlog(z->bufferAsT<double>(), x->bufferAsT<double>(), &n);
-    }
-
+    legacyedges::fusedUnary<simdOps::Log>(*x, *z, vvlogf, vvlog,
+                                          [](auto v) { return legacyedges::normalPositive(v); });
     return Status::OK;
 }
 
-PLATFORM_CHECK(log, ENGINE_CPU) {
+PLATFORM_TRANSFORM_STRICT_CHECK(Log, ENGINE_ACCELERATE) {
     auto x = INPUT_VARIABLE(0);
     auto z = OUTPUT_VARIABLE(0);
 
@@ -93,112 +100,97 @@ PLATFORM_CHECK(log, ENGINE_CPU) {
     reqs.expectTrue(accelerateUtils::isContiguous(*x), EWS_MSG_INPUT0);
     reqs.expectTrue(accelerateUtils::isContiguous(*z), EWS_MSG_OUTPUT0);
     reqs.expectTrue(accelerateUtils::isAccelerateSupported(x->dataType()), TYPE_MSG_INPUT0);
+    reqs.expectEq(makeInfoVariable(z->dataType(), TYPE_MSG_OUTPUT0), x->dataType());
+    reqs.expectGreaterEq(makeInfoVariable(accelerateElementsPerNativeThread(x->lengthOf(), sd::env_maxMasterThreads()),
+                                          "elementsPerNativeThread"),
+                         kAccelerateExpLogMinElementsPerThread);
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 //==============================================================================
-// SQRT - Square root
+// EXPM1 - legacy transform::StrictOps::Expm1
+//
+// Native: sd_expm1 = expm1f / expm1 of the argument clamped to [-88, 88], the TRUE expm1 (no cancellation near 0).
+// vForce vvexpm1f / vvexpm1 are true expm1 as well (<= 1 ulp, like libm), so the two agree to <= 2 ulp relative at
+// every |x|, tiny ones included -- no cancellation window to exclude. Outside the vendor's trusted range:
+//   x >= 88: native clamps (expm1(88) = 1.65e38), vForce returns expm1(x) (inf in float above 88.72);
+//   x <= -88: both are exactly -1 (float and double), but -inf is recomputed with the other edges;
+//   subnormals (a vector library may flush them; expm1(x) == x there), +-inf and NaN.
+// Those are recomputed by simdOps::Expm1 in the same cache-resident block (legacyedges::fusedUnary).
 //==============================================================================
 
-PLATFORM_IMPL(sqrt, ENGINE_CPU) {
+PLATFORM_TRANSFORM_STRICT_IMPL(Expm1, ENGINE_ACCELERATE) {
     auto x = INPUT_VARIABLE(0);
     auto z = OUTPUT_VARIABLE(0);
 
-    const int n = static_cast<int>(x->lengthOf());
-
-    if (x->dataType() == DataType::FLOAT32) {
-        vvsqrtf(z->bufferAsT<float>(), x->bufferAsT<float>(), &n);
-    } else if (x->dataType() == DataType::DOUBLE) {
-        vvsqrt(z->bufferAsT<double>(), x->bufferAsT<double>(), &n);
-    }
-
+    legacyedges::fusedUnary<simdOps::Expm1>(
+        *x, *z, vvexpm1f, vvexpm1,
+        [](auto v) { return v < decltype(v)(88) && legacyedges::zeroOrNormalFinite(v); });
     return Status::OK;
 }
 
-PLATFORM_CHECK(sqrt, ENGINE_CPU) {
+PLATFORM_TRANSFORM_STRICT_CHECK(Expm1, ENGINE_ACCELERATE) {
     auto x = INPUT_VARIABLE(0);
     auto z = OUTPUT_VARIABLE(0);
 
-    Requirements reqs("SQRT ACCELERATE");
+    Requirements reqs("EXPM1 ACCELERATE");
     accelerateUtils::checkAccelerateRequirements(reqs, block, x, z);
     reqs.expectTrue(accelerateUtils::isContiguous(*x), EWS_MSG_INPUT0);
     reqs.expectTrue(accelerateUtils::isContiguous(*z), EWS_MSG_OUTPUT0);
     reqs.expectTrue(accelerateUtils::isAccelerateSupported(x->dataType()), TYPE_MSG_INPUT0);
+    reqs.expectEq(makeInfoVariable(z->dataType(), TYPE_MSG_OUTPUT0), x->dataType());
+    reqs.expectGreaterEq(makeInfoVariable(accelerateElementsPerNativeThread(x->lengthOf(), sd::env_maxMasterThreads()),
+                                          "elementsPerNativeThread"),
+                         kAccelerateExpLogMinElementsPerThread);
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 //==============================================================================
-// ABS - Absolute value
+// LOG1P - legacy transform::StrictOps::Log1p
+//
+// Native: sd_log1p = log1pf / log1p (TRUE log1p, no rounding of 1 + x), with x == -1 mapped to log(SD_EPSILON).
+// vForce vvlog1pf / vvlog1p are true log1p (<= 1 ulp), so the two agree to <= 2 ulp relative at every x > -1,
+// tiny |x| included. x <= -1 (the epsilon edge and the NaN domain), subnormals (a vector library may flush them;
+// log1p(x) == x there), +inf and NaN are recomputed by simdOps::Log1p in the same block (legacyedges::fusedUnary).
 //==============================================================================
 
-PLATFORM_IMPL(abs, ENGINE_CPU) {
+PLATFORM_TRANSFORM_STRICT_IMPL(Log1p, ENGINE_ACCELERATE) {
     auto x = INPUT_VARIABLE(0);
     auto z = OUTPUT_VARIABLE(0);
 
-    const int n = static_cast<int>(x->lengthOf());
-
-    if (x->dataType() == DataType::FLOAT32) {
-        vvfabsf(z->bufferAsT<float>(), x->bufferAsT<float>(), &n);
-    } else if (x->dataType() == DataType::DOUBLE) {
-        vvfabs(z->bufferAsT<double>(), x->bufferAsT<double>(), &n);
-    }
-
+    legacyedges::fusedUnary<simdOps::Log1p>(
+        *x, *z, vvlog1pf, vvlog1p,
+        [](auto v) { return v > decltype(v)(-1) && legacyedges::zeroOrNormalFinite(v); });
     return Status::OK;
 }
 
-PLATFORM_CHECK(abs, ENGINE_CPU) {
+PLATFORM_TRANSFORM_STRICT_CHECK(Log1p, ENGINE_ACCELERATE) {
     auto x = INPUT_VARIABLE(0);
     auto z = OUTPUT_VARIABLE(0);
 
-    Requirements reqs("ABS ACCELERATE");
+    Requirements reqs("LOG1P ACCELERATE");
     accelerateUtils::checkAccelerateRequirements(reqs, block, x, z);
     reqs.expectTrue(accelerateUtils::isContiguous(*x), EWS_MSG_INPUT0);
     reqs.expectTrue(accelerateUtils::isContiguous(*z), EWS_MSG_OUTPUT0);
     reqs.expectTrue(accelerateUtils::isAccelerateSupported(x->dataType()), TYPE_MSG_INPUT0);
+    reqs.expectEq(makeInfoVariable(z->dataType(), TYPE_MSG_OUTPUT0), x->dataType());
+    reqs.expectGreaterEq(makeInfoVariable(accelerateElementsPerNativeThread(x->lengthOf(), sd::env_maxMasterThreads()),
+                                          "elementsPerNativeThread"),
+                         kAccelerateExpLogMinElementsPerThread);
 
-    return reqs.ok();
-}
-
-//==============================================================================
-// NEG - Negation
-//==============================================================================
-
-PLATFORM_IMPL(neg, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    const vDSP_Length n = static_cast<vDSP_Length>(x->lengthOf());
-
-    if (x->dataType() == DataType::FLOAT32) {
-        // vDSP_vneg: z[i] = -x[i]
-        vDSP_vneg(x->bufferAsT<float>(), 1, z->bufferAsT<float>(), 1, n);
-    } else if (x->dataType() == DataType::DOUBLE) {
-        vDSP_vnegD(x->bufferAsT<double>(), 1, z->bufferAsT<double>(), 1, n);
-    }
-
-    return Status::OK;
-}
-
-PLATFORM_CHECK(neg, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    Requirements reqs("NEG ACCELERATE");
-    accelerateUtils::checkAccelerateRequirements(reqs, block, x, z);
-    reqs.expectTrue(accelerateUtils::isContiguous(*x), EWS_MSG_INPUT0);
-    reqs.expectTrue(accelerateUtils::isContiguous(*z), EWS_MSG_OUTPUT0);
-    reqs.expectTrue(accelerateUtils::isAccelerateSupported(x->dataType()), TYPE_MSG_INPUT0);
-
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 //==============================================================================
 // POW - Power function
 //==============================================================================
 
-PLATFORM_IMPL(pow, ENGINE_CPU) {
+PLATFORM_IMPL(Pow, ENGINE_ACCELERATE) {
     auto x = INPUT_VARIABLE(0);
     auto y = INPUT_VARIABLE(1);
     auto z = OUTPUT_VARIABLE(0);
@@ -229,10 +221,15 @@ PLATFORM_IMPL(pow, ENGINE_CPU) {
     return Status::OK;
 }
 
-PLATFORM_CHECK(pow, ENGINE_CPU) {
+PLATFORM_CHECK(Pow, ENGINE_ACCELERATE) {
+    if (block.width() != 2) return false;
     auto x = INPUT_VARIABLE(0);
     auto y = INPUT_VARIABLE(1);
     auto z = OUTPUT_VARIABLE(0);
+
+    if (x->dataType() != y->dataType() || x->dataType() != z->dataType() ||
+        !x->isSameShape(z) || x->ordering() != z->ordering() ||
+        (!y->isScalar() && x->ordering() != y->ordering())) return false;
 
     Requirements reqs("POW ACCELERATE");
     accelerateUtils::checkAccelerateRequirements(reqs, block, x, z);
@@ -248,7 +245,8 @@ PLATFORM_CHECK(pow, ENGINE_CPU) {
         reqs.expectTrue(accelerateUtils::isContiguous(*y), EWS_MSG_INPUT1);
     }
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 }  // namespace platforms

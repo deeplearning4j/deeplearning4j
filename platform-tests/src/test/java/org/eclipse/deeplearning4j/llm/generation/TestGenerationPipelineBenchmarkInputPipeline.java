@@ -59,7 +59,6 @@ import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
 import java.awt.image.BufferedImage;
 import java.io.File;
 import java.io.IOException;
-import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -1251,7 +1250,7 @@ public class TestGenerationPipelineBenchmarkInputPipeline {
             return "Vision plan unavailable";
         }
 
-        INDArray[] outputSlots = getExecutorOutputSlots(executor);
+        INDArray[] outputSlots = executor.getOutputSlotsSnapshot();
         StringBuilder sb = new StringBuilder();
         for (int slotIdx : slotIndices) {
             if (sb.length() > 0) {
@@ -1280,16 +1279,6 @@ public class TestGenerationPipelineBenchmarkInputPipeline {
                 + slot
                 + " nativeState=" + state
                 + " cachedOut=" + arrayDesc;
-    }
-
-    private INDArray[] getExecutorOutputSlots(DynamicShapePlanExecutor executor) {
-        try {
-            Field field = DynamicShapePlanExecutor.class.getDeclaredField("outputSlots");
-            field.setAccessible(true);
-            return (INDArray[]) field.get(executor);
-        } catch (ReflectiveOperationException e) {
-            throw new RuntimeException("Unable to access DynamicShapePlanExecutor.outputSlots", e);
-        }
     }
 
     private String summarizeThrowableMessages(Throwable t) {

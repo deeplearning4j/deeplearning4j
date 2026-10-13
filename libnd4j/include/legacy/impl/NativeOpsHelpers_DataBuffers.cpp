@@ -26,6 +26,8 @@
 #endif
 
 #include <helpers/ConstantTadHelper.h>
+#include <execution/LaunchContext.h>
+#include <system/common.h>
 #include <helpers/TransferMetrics.h>
 #include <graph/DspLifecycleContext.h>
 #include <legacy/NativeOps.h>
@@ -631,6 +633,18 @@ void dbTickHostRead(OpaqueDataBuffer *dataBuffer) {
   dataBuffer->dataBuffer()->readPrimary();
 }
 
+// The backend-neutral host-read counter (sd::DataBuffer::recordHostRead, hooked where the
+// device-to-host copy of syncToPrimary actually happens on CUDA and Vulkan).
+sd::LongType dbHostReadCount() { return static_cast<sd::LongType>(sd::DataBuffer::hostReadCount()); }
+
+sd::LongType dbHostReadBytes() { return static_cast<sd::LongType>(sd::DataBuffer::hostReadBytes()); }
+
+sd::LongType dbHostWideReadCount() { return static_cast<sd::LongType>(sd::DataBuffer::hostWideReadCount()); }
+
+void dbSetHostWideReadThreshold(sd::LongType elements) { sd::DataBuffer::setHostWideReadThreshold(elements); }
+
+void dbResetHostReadStats() { sd::DataBuffer::resetHostReadStats(); }
+
 void dbTickHostWrite(OpaqueDataBuffer *dataBuffer) {
   if(dataBuffer == nullptr)
     THROW_EXCEPTION("dbTickHostWrite: dataBuffer is null");
@@ -654,6 +668,21 @@ void dbExpand(OpaqueDataBuffer *dataBuffer, sd::LongType elements) {
   if(dataBuffer == nullptr)
     THROW_EXCEPTION("dbExpand: dataBuffer is null");
   dataBuffer->expand(elements);
+}
+
+void dbCopyBufferFrom(OpaqueDataBuffer *target, OpaqueDataBuffer *source, sd::LongType bytes,
+                      sd::LongType targetOffset, sd::LongType sourceOffset) {
+  if (target == nullptr || source == nullptr)
+    THROW_EXCEPTION("dbCopyBufferFrom: the target or source buffer is null");
+  if (bytes < 0)
+    THROW_EXCEPTION("dbCopyBufferFrom: the byte count is negative");
+  auto targetBuffer = target->dataBuffer();
+  if (targetBuffer == nullptr)
+    THROW_EXCEPTION("dbCopyBufferFrom: the target buffer is closed");
+  // A closed source has nothing to copy, as DataBuffer::copyBufferFrom treats a closed buffer.
+  auto sourceBuffer = source->dataBuffer();
+  if (sourceBuffer == nullptr) return;
+  targetBuffer->copyBufferFrom(*sourceBuffer, static_cast<size_t>(bytes), targetOffset, sourceOffset);
 }
 
 // dbClose and dbDeviceId are backend-owned because release ordering and

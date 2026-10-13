@@ -156,6 +156,11 @@ void *ConstantHelper::replicatePointer(void *src, size_t numBytes, memory::Works
 
   int8_t *ptr = nullptr;
   bool usedPinnedHost = false;
+  // One capture decision for the whole call, from the capture authority (thread flags AND the
+  // launch stream's ground truth) — tl_graphExecutionActive alone misses composite-region and
+  // flag-less captures, which then reached the host-synchronizing non-capture path below.
+  auto* lcStreamPtr = LaunchContext::defaultContext()->getCudaStream();
+  const bool capturing = DebugHelper::inGraphCapture(lcStreamPtr);
   if (workspace == nullptr) {
     // Constant shape buffers MUST be on the correct device or GPU-accessible from all devices.
     // If allocateFailover places a shape buffer on a different device, non-P2P GPUs can't
@@ -169,12 +174,12 @@ void *ConstantHelper::replicatePointer(void *src, size_t numBytes, memory::Works
     // Order cudaMallocAsync with the non-capture H2D copy below. Allocation on
     // the legacy stream is not ordered before a copy on cudaStreamPerThread.
     cudaStream_t allocStream = cudaStreamPerThread;
-    if (tl_graphExecutionActive) {
+    if (capturing) {
       allocStream = captureSafeStreamOrDefault();
     }
     ptr = reinterpret_cast<int8_t*>(
         memory::CudaMemoryPool::getInstance().allocate(allocSize, deviceId, allocStream, &actualDevice));
-    if (ptr == nullptr && tl_graphExecutionActive) {
+    if (ptr == nullptr && capturing) {
       // During CUDA graph capture, CudaMemoryPool::allocate() uses the capture
       // workspace (bump allocator). If it returned nullptr, the workspace is
       // exhausted. The fallback paths (trimPool, cudaMallocHost, pool.free) are
@@ -240,7 +245,7 @@ void *ConstantHelper::replicatePointer(void *src, size_t numBytes, memory::Works
     // Host-to-host copy for pinned memory (no CUDA context needed)
     memcpy(ptr, src, numBytes);
   } else {
-    if (tl_graphExecutionActive) {
+    if (capturing) {
       // During CUDA graph capture, synchronous cudaMemcpy on the legacy default stream
       // implicitly syncs with ALL named streams (including the captured stream), causing
       // capture invalidation (error 901). Use cudaMemcpyAsync on the CAPTURED stream
@@ -262,18 +267,35 @@ void *ConstantHelper::replicatePointer(void *src, size_t numBytes, memory::Works
         return reinterpret_cast<int8_t*>(ptr) + constantOffset;
       }
 
+      // The recorded node must read from memory that lives as long as the graph: the pinned
+      // capture host workspace, which the replay handle adopts. `src` is caller-owned and may be
+      // gone (or rewritten) by replay time, so a capture without staging room is refused rather
+      // than recorded with `src` baked in. Allocating a fresh pinned block here is not an option:
+      // cudaHostAlloc is not capture-safe on the capturing thread. When the stream is not actually
+      // capturing (DSP replay gap ops run with the capture flags set), the copy executes now and a
+      // pageable `src` is staged by the driver before cudaMemcpyAsync returns, so `src` is fine.
+      const size_t aligned = (numBytes + 255) & ~size_t(255);
+      const bool fits = tl_captureHostWorkspace != nullptr &&
+                        tl_captureHostWorkspaceOffset <= tl_captureHostWorkspaceSize &&
+                        aligned <= tl_captureHostWorkspaceSize - tl_captureHostWorkspaceOffset;
+      const bool recorded = capStat == cudaStreamCaptureStatusActive;
       void* h2dSource = src;
-      if (tl_captureHostWorkspace != nullptr) {
-        size_t aligned = (numBytes + 255) & ~255ULL;
-        if (tl_captureHostWorkspaceOffset + aligned <= tl_captureHostWorkspaceSize) {
-          void* pinnedCopy = static_cast<char*>(tl_captureHostWorkspace) + tl_captureHostWorkspaceOffset;
-          tl_captureHostWorkspaceOffset += aligned;
-          std::memcpy(pinnedCopy, src, numBytes);
-          h2dSource = pinnedCopy;
-        }
-        // If workspace exhausted, fall through to use src directly — best effort
+      if (fits) {
+        h2dSource = static_cast<char*>(tl_captureHostWorkspace) + tl_captureHostWorkspaceOffset;
+        tl_captureHostWorkspaceOffset += aligned;
+        std::memcpy(h2dSource, src, numBytes);
+      } else if (recorded) {
+        std::string errorMessage =
+            "ConstantHelper::replicatePointer: capture host workspace " +
+            std::string(tl_captureHostWorkspace == nullptr ? "is not available" : "is exhausted") +
+            " while staging a " + std::to_string(numBytes) + "-byte constant upload (used " +
+            std::to_string(tl_captureHostWorkspaceOffset) + " of " + std::to_string(tl_captureHostWorkspaceSize) +
+            " bytes); refusing to record a copy whose host source is a caller-owned address";
+        THROW_EXCEPTION(errorMessage.c_str());
       }
-      auto res = cudaMemcpyAsync(ptr, h2dSource, numBytes, cudaMemcpyHostToDevice, capturedStream);
+      // Pool copy: records the allocation-readiness dependency (an external wait under capture).
+      auto res = memory::CudaMemoryPool::memcpyAsync(ptr, h2dSource, numBytes, cudaMemcpyHostToDevice,
+                                                     capturedStream);
       if (res != 0) {
         std::string errorMessage = "cudaMemcpyAsync (graph capture) failed with error code " + std::to_string(res);
         THROW_EXCEPTION(errorMessage.c_str());
@@ -292,13 +314,20 @@ void *ConstantHelper::replicatePointer(void *src, size_t numBytes, memory::Works
       // cudaErrorInvalidValue; that is a real allocation bug to fix at the source, NOT to
       // paper over with a synchronous copy. Never a synchronous cudaMemcpy / cudaDeviceSynchronize here.
       cudaSetDevice(deviceId);
-      auto res = cudaMemcpyAsync(ptr, src, numBytes, cudaMemcpyHostToDevice, cudaStreamPerThread);
+      auto res = memory::CudaMemoryPool::memcpyAsync(ptr, src, numBytes, cudaMemcpyHostToDevice, cudaStreamPerThread);
       if (res != cudaSuccess) {
         cudaGetLastError();
         std::string errorMessage = "cudaMemcpyAsync (constant helper) failed with error code "
             + std::to_string(res) + " — secondary-device constant is not on device VRAM (allocation bug)";
         THROW_EXCEPTION(errorMessage.c_str());
       }
+      // Publication barrier, scoped to this thread's per-thread stream (which carries only this
+      // allocation and this upload — no compute is drained). The returned pointer goes into
+      // process-wide caches (constant shape buffers, TAD packs) and is consumed by kernels on ANY
+      // thread's stream from then on, with no consumer-side hook to wait on a per-entry event;
+      // completing the upload before the pointer is published is the only ordering every future
+      // consumer inherits. Paid once per cache miss, never in steady state. Capture never gets
+      // here (the branch above records the copy into the graph instead).
       auto syncRes = cudaStreamSynchronize(cudaStreamPerThread);
       if (syncRes != cudaSuccess) {
         std::string errorMessage = "Constant helper copy synchronization failed: "
@@ -315,16 +344,16 @@ void *ConstantHelper::replicatePointer(void *src, size_t numBytes, memory::Works
 ConstantDataBuffer *ConstantHelper::constantBuffer(const ConstantDescriptor &descriptor, DataType dataType) {
   const auto deviceId = getCurrentDevice();
 
-  // all cache modifications are synchronous
-  _mutexHolder.lock();
-
-  if (_cache[deviceId].count(descriptor) == 0) {
-    _cache[deviceId][descriptor] = new ConstantHolder();
+  ConstantHolder *holder = nullptr;
+  {
+    std::lock_guard<std::mutex> cacheLock(_mutexHolder);
+    auto &deviceCache = _cache[deviceId];
+    auto found = deviceCache.find(descriptor);
+    if (found == deviceCache.end()) {
+      found = deviceCache.emplace(descriptor, new ConstantHolder()).first;
+    }
+    holder = found->second;
   }
-  auto holder = _cache[deviceId][descriptor];
-
-  // release cache lock
-  _mutexHolder.unlock();
 
   ConstantDataBuffer *result;
 

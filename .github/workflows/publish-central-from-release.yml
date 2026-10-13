@@ -23,7 +23,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: maven-central-${{ inputs.releaseVersion }}
+  # Prebuilt inputs remain durably available on the source GitHub Release.
+  group: ${{ endsWith(inputs.releaseVersion, '-SNAPSHOT') && 'ossrh-upload-snapshots' || format('maven-central-{0}', inputs.releaseVersion) }}
   cancel-in-progress: false
 
 jobs:

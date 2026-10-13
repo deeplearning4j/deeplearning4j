@@ -27,6 +27,7 @@
 #include <string>
 #include <helpers/logger.h>
 #include <memory/cuda/CudaMemoryPool.h>
+#include <helpers/cuda/ThreadCudaHandleRetirement.h>
 
 namespace sd {
 
@@ -103,57 +104,59 @@ ContextBuffers& ContextBuffers::operator=(ContextBuffers&& other) {
 
 void ContextBuffers::release() {
   if (_allocated) {
-    // Must be on the correct device to sync/destroy streams and free memory.
-    // Streams and device memory are only valid on the device they were created on.
-    int currentDevice = -1;
-    auto getDevRes = cudaGetDevice(&currentDevice);
-
-    // If CUDA is shutting down, just clean up C++ memory
-    if (getDevRes != cudaSuccess) {
-      if (_execStream != nullptr) delete reinterpret_cast<cudaStream_t*>(_execStream);
-      if (_specialStream != nullptr) delete reinterpret_cast<cudaStream_t*>(_specialStream);
-      _allocated = false;
-      _deviceId = -1;
-      this->_specialStream = nullptr;
-      this->_execStream = nullptr;
-      this->_allocationPointer = nullptr;
-      this->_reductionPointer = nullptr;
-      this->_scalarPointer = nullptr;
-      _initialized = false;
-      return;
-    }
-
-    // Switch to the context's device if needed
-    bool switchedDevice = false;
-    if (_deviceId >= 0 && currentDevice != _deviceId) {
-      cudaSetDevice(_deviceId);
-      switchedDevice = true;
-    }
-
-    // Free workspace buffers behind their consumer stream. On ZLUDA this
-    // forwards directly to hipFreeAsync on the same underlying HIP stream.
+    // THREAD-EXIT SAFETY — read helpers/cuda/ThreadCudaHandleRetirement.h before touching this.
+    //
+    // This destructor can run during the exiting thread's own TLS teardown (glibc's
+    // __call_tls_dtors), which completes BEFORE glibc invokes libcuda's own, separately
+    // registered pthread-key destructor (__nptl_deallocate_tsd). A thread_local destructor that
+    // calls back into the CUDA driver here (cudaGetDevice/cudaSetDevice/cudaFreeHost/pool free)
+    // can return successfully itself while leaving libcuda's per-thread state in a condition that
+    // causes libcuda's OWN later-run destructor to deadlock (sem_wait on a second libcuda worker
+    // thread stuck spinning in sched_yield, wedging a process-wide libcuda lock every other
+    // CUDA-touching thread then piles up behind — a host-side driver deadlock, not a stuck
+    // kernel). This is not hypothetical: it is the exact, gdb-confirmed failure this file's own
+    // historical comment used to warn about, and it reproduced again live via
+    // CudaDataBufferCopyTest#asyncCopyFromViewSurvivesSourceOwnerClose's short-lived
+    // "cuda-copy-source-owner-close" closer thread (closer thread calls setDevice(1) +
+    // deleteDataBuffer, which lazily initializes this slot's ContextBuffers for device 1 via
+    // execStream()/reductionBuffer()/etc., so _allocated is true here on that thread's exit).
+    //
+    // So: this function must never itself call a CUDA API. It only retires handles — a plain
+    // mutex + vector push, zero CUDA calls, safe during TLS teardown — via
+    // sd::memory::retireDevicePoolPointer/retireRawPinnedHostPointer. A later, always-live thread
+    // performs the actual CudaMemoryPool::free()/cudaFreeHost() via drainRetiredThreadCudaHandles()
+    // (called from DataBuffer's tryOrderOn, NativeDynamicShapePlan's cross-device order/relay
+    // acquisition, PointersManager's PinnedUploadRing::stage — never from here).
     cudaStream_t releaseStream = nullptr;
     if (_execStream != nullptr) {
       releaseStream = *reinterpret_cast<cudaStream_t*>(_execStream);
     }
     if (_allocationPointer != nullptr) {
-      memory::CudaMemoryPool::getInstance().free(_allocationPointer, _deviceId, releaseStream);
+      memory::retireDevicePoolPointer(_allocationPointer, _deviceId, releaseStream);
     }
-    if (_scalarPointer != nullptr) cudaFreeHost(_scalarPointer);
+    if (_scalarPointer != nullptr) {
+      // _scalarPointer is raw cudaHostAlloc'd (see initialize()), NOT pool-tracked via
+      // CudaMemoryPool::allocatePinnedHost — must go through retireRawPinnedHostPointer (raw
+      // cudaFreeHost on drain), never retirePinnedHostPointer (which routes through
+      // CudaMemoryPool::free() and only recognizes pointers in the pool's own hostAllocations_).
+      memory::retireRawPinnedHostPointer(_scalarPointer, _deviceId);
+    }
     if (_reductionPointer != nullptr) {
-      memory::CudaMemoryPool::getInstance().free(_reductionPointer, _deviceId, releaseStream);
+      memory::retireDevicePoolPointer(_reductionPointer, _deviceId, releaseStream);
     }
 
     if (_execStream != nullptr) {
       auto _cudaStream = reinterpret_cast<cudaStream_t*>(_execStream);
       if (*_cudaStream != nullptr) {
+        // removeDirtyStream() is a plain mutex-guarded set erase -- zero CUDA calls -- so it is
+        // safe to call directly even during TLS teardown.
         memory::CudaMemoryPool::getInstance().removeDirtyStream(_deviceId, *_cudaStream);
-        // Do NOT sync or destroy streams here. Pending async operations on these streams
-        // may reference memory that is about to be freed or has already been freed (e.g.,
-        // DSP graph replay, cudaFreeAsync). Synchronizing would execute those operations
-        // and trigger illegal memory access (error 700). Destroying corrupts CUDA context
-        // causing "invalid resource handle" (error 900) on subsequent operations.
-        // Stream handles are leaked; resources reclaimed at process exit.
+        // Do NOT sync, destroy, or retire-for-destroy the stream here. Pending async operations
+        // on these streams may reference memory that is about to be freed or has already been
+        // freed (e.g., DSP graph replay, cudaFreeAsync). Synchronizing would execute those
+        // operations and trigger illegal memory access (error 700). Destroying corrupts CUDA
+        // context causing "invalid resource handle" (error 900) on subsequent operations.
+        // Stream handles are deliberately leaked; resources reclaimed at process exit.
       }
       delete _cudaStream;
     }
@@ -165,14 +168,6 @@ void ContextBuffers::release() {
       }
       delete _cudaSpecialStream;
     }
-
-    // Restore original device if we switched
-    if (switchedDevice && currentDevice >= 0) {
-      cudaSetDevice(currentDevice);
-    }
-
-    // Clear any errors that may have occurred during release.
-    cudaGetLastError();
 
     _allocated = false;
     _deviceId = -1;
@@ -252,7 +247,9 @@ void ContextBuffers::initialize() {
 
   res = cudaHostAlloc(reinterpret_cast<void**>(&_scalarPointer), 16, cudaHostAllocDefault);
   if (res != cudaSuccess) {
-    memory::CudaMemoryPool::getInstance().free(_reductionPointer, _deviceId);
+    // Freed behind the legacy stream that allocated it: a null stream would be resolved through
+    // this thread's launch context, whose buffers are the ones being initialized here.
+    memory::CudaMemoryPool::getInstance().free(_reductionPointer, _deviceId, cudaStreamLegacy);
     _reductionPointer = nullptr;
     _scalarPointer = nullptr;
     _allocationPointer = nullptr;
@@ -275,14 +272,27 @@ void ContextBuffers::initialize() {
   _allocationPointer = memory::CudaMemoryPool::getInstance().allocateLocalAsync(
       1024 * 1024 * 8, _deviceId, nullptr);
   res = (_allocationPointer != nullptr) ? cudaSuccess : cudaErrorMemoryAllocation;
+  // The pool hands out memory that arrays and other threads' buffers used before. Every
+  // multi-block full reduction takes its last-block ticket from tc[16384] of the reduction
+  // buffer and resets it only when the reduction completes, so a stale non-zero word there
+  // means no block finalizes and the result is never written. Zero both buffers on their
+  // allocation stream, ahead of any kernel.
+  if (res == cudaSuccess) {
+    res = memory::CudaMemoryPool::memsetAsync(_reductionPointer, 0, 1024 * 1024 * 8, nullptr);
+  }
+  if (res == cudaSuccess) {
+    res = memory::CudaMemoryPool::memsetAsync(_allocationPointer, 0, 1024 * 1024 * 8, nullptr);
+  }
   if (res != cudaSuccess) {
-    memory::CudaMemoryPool::getInstance().free(_reductionPointer, _deviceId);
+    // Freed behind the legacy stream that allocated and zeroed them, for the same reason as above.
+    memory::CudaMemoryPool::getInstance().free(_reductionPointer, _deviceId, cudaStreamLegacy);
     _reductionPointer = nullptr;
+    memory::CudaMemoryPool::getInstance().free(_allocationPointer, _deviceId, cudaStreamLegacy);
     cudaFreeHost(_scalarPointer);
     _scalarPointer = nullptr;
     _allocationPointer = nullptr;
-    sd_printf("WARNING: ContextBuffers: _allocationPointer allocation failed on device %d "
-              "(error %d: %s)\n", _deviceId, (int)res, cudaGetErrorString(res));
+    sd_printf("WARNING: ContextBuffers: allocating or zeroing the reduction/allocation buffers failed on "
+              "device %d (error %d: %s)\n", _deviceId, (int)res, cudaGetErrorString(res));
     cudaGetLastError();
     // CRITICAL: same as the other early-return paths — create streams so that
     // getCudaStream() never returns null and syncToPrimary does not null-deref.
@@ -296,8 +306,9 @@ void ContextBuffers::initialize() {
     _initialized = true;
     return;
   }
-  // No host synchronization is required: subsequently created blocking streams
-  // observe legacy-default-stream ordering, and DSP allocations use its exact stream.
+  // No host synchronization is required: subsequently created blocking streams observe
+  // legacy-default-stream ordering of the allocations and their zero fill, and DSP
+  // allocations use its exact stream.
 
   _execStream = new cudaStream_t();
   _specialStream = new cudaStream_t();

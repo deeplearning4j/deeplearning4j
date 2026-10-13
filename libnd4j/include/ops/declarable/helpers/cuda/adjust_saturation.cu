@@ -96,8 +96,6 @@ void adjustSaturation(LaunchContext* context, NDArray* input, NDArray* factorSca
 
   dim3 adjustDims = getAdjustDims(numOfTads);
 
-  PointersManager manager(context, "adjustSaturation");
-
   NDArray::prepareSpecialUse({output}, {input, factorScalarArr});
   BUILD_SINGLE_SELECTOR(input->dataType(), adjustSaturationCudaLauncher,
                         (adjustDims.x,adjustDims.y, context->getCudaStream(), input->specialBuffer(),
@@ -105,8 +103,6 @@ void adjustSaturation(LaunchContext* context, NDArray* input, NDArray* factorSca
                          output->specialShapeInfo(), packZ->platformOffsets(), numOfTads, factorScalarArr, dimC),
                         SD_FLOAT_TYPES);
   NDArray::registerSpecialUse({output}, {input, factorScalarArr});
-
-  manager.synchronize();
 }
 
 

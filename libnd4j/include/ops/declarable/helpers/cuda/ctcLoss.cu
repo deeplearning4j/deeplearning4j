@@ -19,6 +19,7 @@
 //
 #include <array/DataTypeUtils.h>
 #include <array/NDArrayFactory.h>
+#include <helpers/MmulHelper.h>
 #include <helpers/PointersManager.h>
 #include <math/platformmath.h>
 #include <ops/declarable/helpers/ctc.h>
@@ -48,12 +49,23 @@ SD_DEVICE SD_INLINE T d_local_log(T x) {
   return d_negative_infinity<T>();
 }
 
+// log(1 + e^d) for d <= 0 through log1p (keeps the e^d tail log(1 + e^d)
+// rounded away); a NaN d (both arguments -inf) gives -inf like d_local_log.
+template <typename T>
+SD_DEVICE SD_INLINE T d_local_log1p_exp(T d) {
+  T e = math::p_exp<T>(d);
+  if (e >= T(0)) {
+    return math::p_log1p<T>(e);
+  }
+  return d_negative_infinity<T>();
+}
+
 template <typename T>
 SD_DEVICE SD_INLINE T d_log_sum_exp(T x1, T x2) {
   if (x1 >= x2) {
-    return x1 + d_local_log<T>(T(1) + math::p_exp<T>(x2 - x1));
+    return x1 + d_local_log1p_exp<T>(x2 - x1);
   }
-  return x2 + d_local_log<T>(T(1) + math::p_exp<T>(x1 - x2));
+  return x2 + d_local_log1p_exp<T>(x1 - x2);
 }
 
 template <typename T>
@@ -380,7 +392,8 @@ void ctc_loss_(NDArray& logits, NDArray& targetLabels, NDArray& logitsLengths,
   auto context = logits.getContext();
   auto stream = context->getCudaStream();
 
-  auto workspaceArr = NDArrayFactory::create<Type>('c', {lenBatch * workspacePerBatch});
+  // Allocated (and zero-filled) on the kernel's context so every use is ordered on one stream.
+  auto workspaceArr = NDArrayFactory::create<Type>('c', {lenBatch * workspacePerBatch}, context);
 
   // Prepare arrays for special use (sync host->device as needed)
   if (hasLoss && hasGrad) {
@@ -427,7 +440,8 @@ void ctc_loss_(NDArray& logits, NDArray& targetLabels, NDArray& logitsLengths,
     NDArray::registerSpecialUse({&gradients}, {&logits, &targetLabels, &logitsLengths, &targetLabelLengths});
   }
 
-  delete workspaceArr;
+  // ctcLossKernel may still be using the workspace: free it on the stream the kernel was queued on.
+  MmulHelper::deleteTemporary(workspaceArr);
 }
 
 // ============================================================================

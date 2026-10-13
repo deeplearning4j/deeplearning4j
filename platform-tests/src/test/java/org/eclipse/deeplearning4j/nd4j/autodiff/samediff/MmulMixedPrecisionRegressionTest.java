@@ -385,8 +385,9 @@ public class MmulMixedPrecisionRegressionTest {
                 float refAltVal = refLogits.getFloat(0, (int) sdToken);
                 float sdTopVal = sdLogits.getFloat(0, (int) sdToken);
                 float sdAltVal = sdLogits.getFloat(0, (int) refToken);
-                log.warn("Argmax mismatch at trial {}: ref={} (logit={:.4f}, alt={:.4f}) vs sd={} (logit={:.4f}, alt={:.4f})",
-                        i, refToken, refTopVal, refAltVal, sdToken, sdTopVal, sdAltVal);
+                log.warn("Argmax mismatch at trial {}: ref={} (logit={}, alt={}) vs sd={} (logit={}, alt={})",
+                        i, refToken, String.format("%.4f", refTopVal), String.format("%.4f", refAltVal),
+                        sdToken, String.format("%.4f", sdTopVal), String.format("%.4f", sdAltVal));
                 mismatches++;
             }
 

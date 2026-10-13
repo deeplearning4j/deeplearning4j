@@ -29,7 +29,7 @@ class MultiTargetBundleTest(unittest.TestCase):
             spirv_payload = struct.pack("<5I", 0x07230203, 0x00010000, 0, 1, 0)
             (spirv / "spv_0123456789abcdef.spv").write_bytes(spirv_payload)
             (spirv / "spv_0123456789abcdef.meta").write_text(
-                "cacheAbi=vulkan-spirv-disk-cache-v2\n"
+                "cacheAbi=vulkan-spirv-disk-cache-v3\n"
                 "descriptorBindings=0;1\n"
                 f"spirvWords={len(spirv_payload) // 4}\n",
                 encoding="utf-8",

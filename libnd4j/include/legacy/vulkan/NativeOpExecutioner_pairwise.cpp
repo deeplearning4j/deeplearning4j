@@ -9,6 +9,7 @@
 
 #if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
 
+#include <array/ArrayOptions.h>
 #include <legacy/NativeOpExecutioner.h>
 #include <legacy/vulkan/VulkanLegacyExecutor.h>
 
@@ -35,20 +36,34 @@ void execPairwiseVulkan(
     const void* dY, const sd::LongType* dYShapeInfo, void* hZ,
     const sd::LongType* hZShapeInfo, void* dZ, const sd::LongType* dZShapeInfo,
     void* extraParams) {
-  if (extraParams != nullptr) {
-    THROW_EXCEPTION(
-        "Vulkan legacy descriptor execution cannot infer floating argument count from "
-        "non-null extraParams");
-  }
-
-  graph::VulkanLegacyInvocation invocation(family, opNum);
-  invocation.inputs.emplace_back(inputTensor(hX, dX, hXShapeInfo, dXShapeInfo));
-  invocation.inputs.emplace_back(inputTensor(hY, dY, hYShapeInfo, dYShapeInfo));
-  invocation.outputs.emplace_back(outputTensor(hZ, dZ, hZShapeInfo, dZShapeInfo));
-  graph::requireVulkanLegacyExecution(launchContext, invocation);
+  graph::executeVulkanLegacyPairwise(
+      launchContext, family, opNum, inputTensor(hX, dX, hXShapeInfo, dXShapeInfo),
+      inputTensor(hY, dY, hYShapeInfo, dYShapeInfo),
+      outputTensor(hZ, dZ, hZShapeInfo, dZShapeInfo), extraParams);
 }
 
 }  // namespace
+
+namespace graph {
+
+void executeVulkanLegacyPairwise(sd::LaunchContext* launchContext,
+                                 VulkanLegacyOpFamily family, int opNum,
+                                 const VulkanLegacyTensor& x,
+                                 const VulkanLegacyTensor& y,
+                                 const VulkanLegacyTensor& z, void* extraParameters) {
+  VulkanLegacyInvocation invocation(family, opNum);
+  invocation.inputs.emplace_back(x);
+  invocation.inputs.emplace_back(y);
+  invocation.outputs.emplace_back(z);
+  // extraParams is allocated by the caller to match the shared pairwise
+  // operand dtype (X and Y are always the same dtype for a pairwise op).
+  appendVulkanLegacyFloatingArguments(
+      family, opNum, extraParameters,
+      sd::ArrayOptions::dataType(x.hostShapeInfo), invocation);
+  requireVulkanLegacyExecution(launchContext, invocation);
+}
+
+}  // namespace graph
 
 void NativeOpExecutioner::execPairwiseTransform(
     sd::LaunchContext* lc, int opNum, const void* hX, const sd::LongType* hXShapeInfo,

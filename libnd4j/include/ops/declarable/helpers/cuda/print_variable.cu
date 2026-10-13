@@ -73,10 +73,12 @@ static SD_HOST void exec_print_device(LaunchContext &ctx, const void *special, c
 void print_special(LaunchContext &ctx, NDArray&array, const std::string &message) {
   NDArray::prepareSpecialUse({}, {&array});
 
-  PointersManager pm(&ctx, "print_device");
   BUILD_SINGLE_SELECTOR(array.dataType(), exec_print_device, (ctx, array.specialBuffer(), array.specialShapeInfo()),
                         SD_COMMON_TYPES)
-  pm.synchronize();
+  // Host readback: the device printf FIFO is drained to host stdout only at a sync point, so
+  // the printout must be flushed before the op returns. Stream-scoped; under graph capture the
+  // kernel prints when the graph replays (no host memory is read here).
+  sd::DebugHelper::syncForHostRead(ctx.getCudaStream(), "print_variable: device printf output");
 
   NDArray::registerSpecialUse({}, {&array});
 }

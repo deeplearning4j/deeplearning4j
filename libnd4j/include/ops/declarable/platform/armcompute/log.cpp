@@ -20,6 +20,7 @@
 
 #include <ops/declarable/OpRegistrator.h>
 #include <ops/declarable/PlatformHelper.h>
+#include <ops/declarable/platform/legacy_transform_edges.h>
 #include <system/platform_boilerplate.h>
 
 #include "armcomputeUtils.h"
@@ -29,52 +30,24 @@ namespace ops {
 namespace platforms {
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_IMPL(log, ENGINE_CPU) {
+// Legacy TRANSFORM_STRICT Log (24) on ARM Compute: NELogLayer over the whole array, then the
+// native sd_log recomputes every element that is not a normal positive finite value (p_log
+// maps 0 to log(SD_EPSILON); NaN, negatives, subnormals and +inf are also recomputed).
+PLATFORM_TRANSFORM_STRICT_IMPL(Log, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 
-  // Create tensor info
-  auto inInfo = getArmTensorInfo(*input, Arm_DataLayout::UNKNOWN);
-  auto outInfo = getArmTensorInfo(*output, Arm_DataLayout::UNKNOWN);
-
-  Arm_Tensor inTensor, outTensor;
-  inTensor.allocator()->init(inInfo);
-  outTensor.allocator()->init(outInfo);
-
-  // Configure log
-  arm_compute::NELogLayer log;
-  log.configure(&inTensor, &outTensor);
-
-  // Import or allocate memory for input
-  if (!input->hasPaddedBuffer() && !inTensor.info()->has_padding()) {
-    inTensor.allocator()->import_memory(input->buffer());
-  } else {
-    inTensor.allocator()->allocate();
-    copyToTensor(*input, inTensor);
-  }
-
-  // Import or allocate memory for output
-  bool copyOutput = false;
-  if (!output->hasPaddedBuffer() && !outTensor.info()->has_padding()) {
-    outTensor.allocator()->import_memory(output->buffer());
-  } else {
-    outTensor.allocator()->allocate();
-    copyOutput = true;
-  }
-
-  // Run log
+  ArmFunction<arm_compute::NELogLayer> log;
+  log.configure(input, output, Arm_DataLayout::UNKNOWN);
   log.run();
 
-  // Copy output if needed
-  if (copyOutput) {
-    copyFromTensor(outTensor, *output);
-  }
-
+  legacyedges::fixupEdges<float>(*input, *output, [](float v) { return legacyedges::normalPositive(v); },
+                                 [](float v) { return simdOps::Log<float>::op(v, nullptr); });
   return sd::Status::OK;
 }
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(log, ENGINE_CPU) {
+PLATFORM_TRANSFORM_STRICT_CHECK(Log, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 
@@ -83,6 +56,7 @@ PLATFORM_CHECK(log, ENGINE_CPU) {
       req.expectEq(makeInfoVariable(output->dataType(), TYPE_MSG_OUTPUT), DataType::FLOAT32) &&
       req.expectLessEq(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT), arm_compute::MAX_DIMS) &&
       req.expectGreater(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT), 0) &&
+      req.expectGreaterEq(makeInfoVariable(input->lengthOf(), "input#length"), kArmLegacyTranscendentalMinLength) &&
       req.expectEq(makeInfoVariable(input->ordering(), ORDERING_MSG_INPUT), 'c') &&
       req.expectEq(makeInfoVariable(input->stridesOf()[input->rankOf() - 1], "input#lastStride"), 1) &&
       req.expectEq(makeInfoVariable(output->ordering(), ORDERING_MSG_OUTPUT), 'c') &&

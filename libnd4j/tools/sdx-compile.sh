@@ -37,5 +37,7 @@ if [[ "$needs_build" == "1" ]]; then
   "$MVN_CMD" "${maven_flags[@]}" -f "$MODEL_MODULE/pom.xml" -DskipTests package >&2
 fi
 
-exec "$JAVA_CMD" -cp "$MODEL_MODULE/target/classes" \
+# Optional host-native sampler generation uses the caller's installed Vulkan
+# runtime classpath. Ordinary cache/packaging commands remain dependency-free.
+exec "$JAVA_CMD" -cp "$MODEL_MODULE/target/classes${SDX_COMPILER_CLASSPATH:+:$SDX_COMPILER_CLASSPATH}" \
   org.nd4j.dsp.model.SdxCompilerCli "$@"

@@ -33,10 +33,15 @@ OP_IMPL(scatter_nd_sub, 3, 1, true) {
   auto input = INPUT_VARIABLE(0);
   auto indices = INPUT_VARIABLE(1);
   auto updates = INPUT_VARIABLE(2);
-  if(indices->isEmpty())
-    return Status::OK;
-
   auto output = OUTPUT_VARIABLE(0);
+  // No index rows: nothing is subtracted, so the result is the input itself.
+  // The op runs on empty inputs (EMPTY_EXECUTE); an empty z has nothing to write -- the
+  // zero-length no-op every backend takes.
+  if (output->isEmpty()) return Status::OK;
+  if (indices->isEmpty()) {
+    if (!block.isInplace()) output->assign(input);
+    return Status::OK;
+  }
 
   const bool lock = block.getBArguments()->empty() ? false : B_ARG(0);
   const bool checkIndices = block.getBArguments()->size() <= 1 ? false : B_ARG(1);

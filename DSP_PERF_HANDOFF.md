@@ -364,7 +364,7 @@ cd /home/agibsonccc/Documents/GitHub/deeplearning4j/platform-tests && \
   -Dnd4j.dsp.diagnostics=ALL -Dnd4j.dsp.diagnostics.level=full \
   -Dnd4j.dsp.diagnostics.file=/tmp/dsp-core-batch.json 2>&1 | tee /tmp/dsp-core-batch.log
 ```
-   Reference milestone: 1590 tests, 0 failures/errors/skipped.
+   Reference milestone (CUDA, 2026-10-12): 1358 tests, 0 failures/errors, 1 opt-in skip closed by the five staging-fault runs in AGENTS.md.
 3. GPU perf changes — 4-config benchmark sweep, 250 tokens each
    (SLOT_BY_SLOT, OPTIMAL, TRITON, CUDA_GRAPHS via `./run-benchmark.sh --backend cuda
    --tokens 250 --config <C> --op-timing [--diag-replay --diag-stream]`), recording

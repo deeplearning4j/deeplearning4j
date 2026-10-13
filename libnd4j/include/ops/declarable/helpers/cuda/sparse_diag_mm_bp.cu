@@ -46,6 +46,7 @@
 
 #include <cuda_runtime.h>
 #include <math/templatemath.h>
+#include <memory/cuda/CudaMemoryPool.h>
 #include <ops/declarable/helpers/sparse_diag_mm_bp.h>
 #include <system/op_boilerplate.h>
 #include <types/bfloat16.h>
@@ -130,11 +131,20 @@ static void csrDiagMmBpCuda_(NDArray& aValues, NDArray& aColIdx, NDArray& aRowPt
   X*       ddrBuf = reinterpret_cast<X*>(ddr.specialBuffer());
 
   const LongType nnz = aValues.lengthOf();
-  if (nnz == 0) return;
 
-  // Zero the scatter-accumulation buffers on the same stream before the kernel
-  cudaMemsetAsync(ddlBuf, 0, sizeof(X) * static_cast<size_t>(ddl.lengthOf()), *stream);
-  cudaMemsetAsync(ddrBuf, 0, sizeof(X) * static_cast<size_t>(ddr.lengthOf()), *stream);
+  // Zero the scatter-accumulation buffers on the same stream before the kernel (pool-aware,
+  // stream-ordered). Done before the nnz==0 early return so an empty matrix yields zero gradients.
+  {
+    cudaError_t s = sd::memory::CudaMemoryPool::memsetAsync(
+        ddlBuf, 0, sizeof(X) * static_cast<size_t>(ddl.lengthOf()), *stream);
+    if (s == cudaSuccess)
+      s = sd::memory::CudaMemoryPool::memsetAsync(ddrBuf, 0, sizeof(X) * static_cast<size_t>(ddr.lengthOf()),
+                                                  *stream);
+    if (s != cudaSuccess)
+      THROW_EXCEPTION(("csr_diag_mm_bp: zeroing ddl/ddr failed: " + std::string(cudaGetErrorString(s))).c_str());
+  }
+
+  if (nnz == 0) return;
 
   const int blockSize = 256;
   const int gridSize  = static_cast<int>((nnz + blockSize - 1) / blockSize);

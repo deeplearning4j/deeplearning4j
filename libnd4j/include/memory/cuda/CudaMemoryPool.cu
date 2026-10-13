@@ -19,10 +19,15 @@
 // @author Adam Gibson
 //
 
+#include <memory/cuda/BackingLeases.h>
 #include <memory/cuda/CudaMemoryPool.h>
+#include <memory/cuda/DeviceAllocationFailureCounters.h>
+#include <helpers/cuda/ThreadCudaHandleRetirement.h>
+#include <memory/DeviceFailoverPolicy.h>
 #include <array/DataBuffer.h>
 #include <memory/MemoryCounter.h>
 #include <system/Environment.h>
+#include <system/common.h>
 #include <helpers/DebugHelper.h>
 #include <execution/LaunchContext.h>
 #include <graph/DspDiagnostics.h>
@@ -43,11 +48,58 @@
 namespace sd {
 namespace memory {
 
-// Minimum free memory a device must retain after a failover allocation. See the
-// failover-floor check in allocateFailover() — below this floor a device cannot
-// service cuBLAS workspace/module/driver allocations and the consumer cascades
-// into 'cuBLAS handle creation failed [3]'.
-static constexpr size_t kFailoverFloorMinBytes = 512ULL * 1024 * 1024;
+// kFailoverFloorMinBytes and the candidate admission/ordering/host-limit policy
+// live in memory/DeviceFailoverPolicy.h (backend-neutral, shared with Vulkan).
+
+// ── Persistent-allocation failure counters (DeviceAllocationFailureCounters.h) ──
+// Failures are rare and never on a hot path, so a mutex-guarded per-device map
+// keeps the counters unbounded in device count.
+namespace {
+struct DeviceFailureCounter {
+  std::mutex mutex;
+  std::unordered_map<int, uint64_t> perDevice;
+
+  void record(int deviceId) {
+    std::lock_guard<std::mutex> lock(mutex);
+    ++perDevice[deviceId];
+  }
+
+  uint64_t count(int deviceId) {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (deviceId >= 0) {
+      auto it = perDevice.find(deviceId);
+      return it == perDevice.end() ? 0 : it->second;
+    }
+    uint64_t total = 0;
+    for (const auto& entry : perDevice) total += entry.second;
+    return total;
+  }
+};
+
+DeviceFailureCounter& directAllocationFailures() {
+  static DeviceFailureCounter counter;
+  return counter;
+}
+
+DeviceFailureCounter& cublasWorkspaceAllocationFailures() {
+  static DeviceFailureCounter counter;
+  return counter;
+}
+}  // namespace
+
+void recordDirectAllocationFailure(int deviceId) { directAllocationFailures().record(deviceId); }
+
+uint64_t directAllocationFailureCount(int deviceId) {
+  return directAllocationFailures().count(deviceId);
+}
+
+void recordCublasWorkspaceAllocationFailure(int deviceId) {
+  cublasWorkspaceAllocationFailures().record(deviceId);
+}
+
+uint64_t cublasWorkspaceAllocationFailureCount(int deviceId) {
+  return cublasWorkspaceAllocationFailures().count(deviceId);
+}
 
 namespace {
 struct AllocationReadiness {
@@ -109,22 +161,53 @@ cudaError_t waitAllocationLocked(const void* ptr, size_t bytes, cudaStream_t str
 }
 }  // namespace
 
+// Lock order: the workspace ledger is taken only after the readiness lock is released.
+// noteAccess and orderBeforeAccess never free, so they never re-enter the pool.
 cudaError_t CudaMemoryPool::memcpyAsync(void* dst, const void* src, size_t bytes,
                                        cudaMemcpyKind kind, cudaStream_t stream) {
-  std::lock_guard<std::mutex> lock(allocationReadinessMutex);
-  auto status = waitAllocationLocked(dst, bytes, stream);
-  if (status == cudaSuccess) status = waitAllocationLocked(src, bytes, stream);
+  // Reused workspace storage: the copy waits on the GPU for the users of earlier generations.
+  auto status = leases::orderBeforeAccess(dst, bytes, stream);
+  if (status == cudaSuccess) status = leases::orderBeforeAccess(src, bytes, stream);
   if (status != cudaSuccess) return status;
-  return cudaMemcpyAsync(dst, src, bytes, kind, stream);
+  {
+    std::lock_guard<std::mutex> lock(allocationReadinessMutex);
+    status = waitAllocationLocked(dst, bytes, stream);
+    if (status == cudaSuccess) status = waitAllocationLocked(src, bytes, stream);
+    if (status == cudaSuccess) status = cudaMemcpyAsync(dst, src, bytes, kind, stream);
+  }
+  if (status != cudaSuccess) return status;
+  status = leases::noteAccess(dst, bytes, stream);
+  if (status == cudaSuccess) status = leases::noteAccess(src, bytes, stream);
+  return status;
 }
 
 cudaError_t CudaMemoryPool::memcpyPeerAsync(void* dst, int dstDevice, const void* src,
                                            int srcDevice, size_t bytes, cudaStream_t stream) {
-  std::lock_guard<std::mutex> lock(allocationReadinessMutex);
-  auto status = waitAllocationLocked(dst, bytes, stream);
-  if (status == cudaSuccess) status = waitAllocationLocked(src, bytes, stream);
+  auto status = leases::orderBeforeAccess(dst, bytes, stream);
+  if (status == cudaSuccess) status = leases::orderBeforeAccess(src, bytes, stream);
   if (status != cudaSuccess) return status;
-  return cudaMemcpyPeerAsync(dst, dstDevice, src, srcDevice, bytes, stream);
+  {
+    std::lock_guard<std::mutex> lock(allocationReadinessMutex);
+    status = waitAllocationLocked(dst, bytes, stream);
+    if (status == cudaSuccess) status = waitAllocationLocked(src, bytes, stream);
+    if (status == cudaSuccess) status = cudaMemcpyPeerAsync(dst, dstDevice, src, srcDevice, bytes, stream);
+  }
+  if (status != cudaSuccess) return status;
+  status = leases::noteAccess(dst, bytes, stream);
+  if (status == cudaSuccess) status = leases::noteAccess(src, bytes, stream);
+  return status;
+}
+
+cudaError_t CudaMemoryPool::memsetAsync(void* dst, int value, size_t bytes, cudaStream_t stream) {
+  auto status = leases::orderBeforeAccess(dst, bytes, stream);
+  if (status != cudaSuccess) return status;
+  {
+    std::lock_guard<std::mutex> lock(allocationReadinessMutex);
+    status = waitAllocationLocked(dst, bytes, stream);
+    if (status == cudaSuccess) status = cudaMemsetAsync(dst, value, bytes, stream);
+  }
+  if (status != cudaSuccess) return status;
+  return leases::noteAccess(dst, bytes, stream);
 }
 
 SD_INLINE cudaError_t streamOrderedMalloc(void** ptr, size_t size, cudaStream_t stream) {
@@ -219,6 +302,57 @@ SD_INLINE const char* streamOrderedErrorString(cudaError_t status) {
 #else
   return cudaGetErrorString(status);
 #endif
+}
+
+// Per-thread ordering events, one per device (an event can only be recorded on a stream of the
+// device it was created on). Re-recording leaves an already-enqueued cudaStreamWaitEvent intact.
+// FreeOrderEvents' own destructor never calls a CUDA API — the thread may be mid-exit. See
+// helpers/cuda/ThreadCudaHandleRetirement.h for the full root-cause writeup (a thread_local
+// destructor calling back into the CUDA driver races libcuda's own per-thread teardown — confirmed
+// live with gdb on a hung CudaDataBufferCopyTest fork) and the shared retire() facility this
+// struct uses to hand its events off. orderStreamAfter() below must NEVER call the matching
+// drainRetiredThreadCudaHandles(): it runs from inside CudaMemoryPool::free() while
+// directAllocMutex_ is already held, and the drain's pinned-pointer branch re-enters
+// CudaMemoryPool::getInstance().free() — for an untracked pointer that re-entrant call reaches
+// the same directAllocMutex_-guarded block again on the same thread and self-deadlocks on that
+// non-recursive mutex. The retirement queue is process-global, so the other call sites
+// (DataBuffer.cu's tryOrderOn, PointersManager.cu's PinnedUploadRing::stage,
+// NativeDynamicShapePlan_cuda.cu's CrossDeviceOrderEvents::order and
+// CrossDeviceRelayScratch::acquire) drain it just as well without this risk.
+struct FreeOrderEvents {
+  std::vector<cudaEvent_t> events;
+  ~FreeOrderEvents() {
+    for (size_t device = 0; device < events.size(); device++) {
+      if (events[device] != nullptr) sd::memory::retireEvent(events[device], static_cast<int>(device));
+    }
+  }
+};
+thread_local FreeOrderEvents tl_freeOrderEvents;
+
+// Makes `waiter` wait (GPU-side, no host block) for everything issued so far to `signaller`, a
+// stream of the CURRENT device. Used where a free must run on a different stream than the one
+// the caller ordered after the buffer's last use.
+//
+// Deliberately does NOT call sd::memory::drainRetiredThreadCudaHandles() — see the comment above
+// FreeOrderEvents for why that would self-deadlock (this function's only caller,
+// CudaMemoryPool::free(), holds directAllocMutex_ across this call).
+SD_INLINE cudaError_t orderStreamAfter(cudaStream_t signaller, cudaStream_t waiter) {
+  if (signaller == waiter) return cudaSuccess;
+  int device = -1;
+  auto err = cudaGetDevice(&device);
+  if (err != cudaSuccess) return err;
+  auto& events = tl_freeOrderEvents.events;
+  if (events.size() <= static_cast<size_t>(device)) events.resize(device + 1, nullptr);
+  if (events[device] == nullptr) {
+    err = cudaEventCreateWithFlags(&events[device], cudaEventDisableTiming);
+    if (err != cudaSuccess) {
+      events[device] = nullptr;
+      return err;
+    }
+  }
+  err = cudaEventRecord(events[device], signaller);
+  if (err == cudaSuccess) err = cudaStreamWaitEvent(waiter, events[device], 0);
+  return err;
 }
 
 namespace {
@@ -440,6 +574,7 @@ CudaMemoryPool::CudaMemoryPool() {
       sd_debug("CudaMemoryPool: Construction completed successfully\n", "");
     }
   } catch (...) {
+    safeSetErrorContext(1, "CudaMemoryPool: pool construction failed with an unknown exception");
     supported_ = false;
     sd_debug("CudaMemoryPool: Exception during construction - disabling CUDA memory pools\n", "");
   }
@@ -715,9 +850,9 @@ void* CudaMemoryPool::allocate(size_t size, int deviceId, cudaStream_t stream, i
 
   // CROSS-DEVICE PLACEMENT: cudaMallocAsync allocates from the mem pool of the STREAM'S
   // device, NOT the current device. The resolved allocStream (tl_dspExecutionStream / the
-  // LaunchContext stream) is bound to the PRIMARY DSP device (0). For a secondary-device
-  // allocation (multi-GPU op-segment sharding) using it silently places the buffer on device
-  // 0 even though we cudaSetDevice(deviceId) above — and a later device-`deviceId` H2D onto
+  // LaunchContext stream) can be bound to the plan's PRIMARY device (a bound segment's stream
+  // is on its own device). For a secondary-device allocation using it silently places the
+  // buffer on the primary device even though we cudaSetDevice(deviceId) above — and a later device-`deviceId` H2D onto
   // that device-0 buffer then fails with cudaErrorInvalidValue. We are already on deviceId
   // here, so use its per-thread stream to guarantee the allocation lands in device
   // `deviceId`'s VRAM. Device 0 keeps the resolved DSP stream (single-GPU hot path untouched).
@@ -999,8 +1134,9 @@ void* CudaMemoryPool::allocate(size_t size, int deviceId, cudaStream_t stream, i
 
     // CROSS-DEVICE STREAM FIX: the resolved allocStream (e.g. tl_dspExecutionStream, the DSP
     // execution stream) can belong to a DIFFERENT device than `deviceId`. During multi-GPU
-    // op-segment sharding a secondary-device segment allocates its constants while that device
-    // is current, but tl_dspExecutionStream is still device 0's stream — and cudaMallocAsync
+    // op-segment sharding a secondary device's constants can be allocated while that device is
+    // current but no segment is bound there (e.g. weight preload), so tl_dspExecutionStream is
+    // still the primary device's stream — and cudaMallocAsync
     // requires a stream on the allocating device, so it fails. Retry on the target device's OWN
     // per-thread stream (valid: we are on `deviceId` here) BEFORE spilling to managed host
     // memory, so the constant lands in device `deviceId`'s VRAM (where an async H2D is valid)
@@ -1052,19 +1188,12 @@ void* CudaMemoryPool::allocateFailover(size_t size, int currentDeviceId, int* ac
             currentDeviceId, size, reinterpret_cast<void*>(consumerStream));
   return nullptr;
 #endif
-  const char* failoverReason = skipSameDeviceRetry ? "proactive-or-budget" : "primary-allocation-failed";
-  DSP_DIAG(MEMORY,
-           "ALLOCATE_FAILOVER_BEGIN: reason=%s currentDevice=%d requestedBytes=%zu skipSameDeviceRetry=%d consumerStream=%p",
-           failoverReason, currentDeviceId, size, (int)skipSameDeviceRetry, (void*)consumerStream);
-  if (DSP_DIAG_ENABLED(MEMORY) || sd::Environment::getInstance().isVerbose()) {
-    sd_printf("CudaMemoryPool::allocateFailover: BEGIN reason=%s currentDevice=%d requested=%zu bytes "
-              "skipSameDeviceRetry=%d consumerStream=%p\n",
-              failoverReason, currentDeviceId, size, (int)skipSameDeviceRetry, (void*)consumerStream);
-  } else {
-    sd_debug("CudaMemoryPool::allocateFailover: %s on device %d for %zu bytes\n",
-             skipSameDeviceRetry ? "Proactive soft-limit failover" : "Primary allocation failed",
-             currentDeviceId, size);
-  }
+  // Policy (reason, candidate admission/order, pressure event, host limits,
+  // diagnostics) is the backend-neutral memory/DeviceFailoverPolicy.h.
+  static const char* const kWho = "CudaMemoryPool::allocateFailover";
+  const char* failoverReason = failoverReasonName(skipSameDeviceRetry);
+  logFailoverBegin(kWho, failoverReason, currentDeviceId, size, skipSameDeviceRetry,
+                   (const void*)consumerStream);
 
   // OOM path: reap any completed deferred direct frees first — their memory may
   // be exactly what this allocation needs (task #57).
@@ -1191,103 +1320,48 @@ void* CudaMemoryPool::allocateFailover(size_t size, int currentDeviceId, int* ac
   int deviceCount = 0;
   cudaGetDeviceCount(&deviceCount);
 
-  struct DeviceInfo { int id; size_t freeMem; bool isPeer; };
-  std::vector<DeviceInfo> candidates;
-  for (int d = 0; d < deviceCount && d < MAX_DEVICES; d++) {
-    if (d == currentDeviceId) {
-      DSP_DIAG(MEMORY, "ALLOCATE_FAILOVER_CANDIDATE_SKIP: device=%d reason=current-device", d);
-      continue;
-    }
-    if (isDeviceExcludedFromFailover(d)) {
-      DSP_DIAG(MEMORY, "ALLOCATE_FAILOVER_CANDIDATE_SKIP: device=%d reason=excluded", d);
-      continue;
-    }
+  std::vector<FailoverCandidate> candidates = collectFailoverCandidates(
+      deviceCount, MAX_DEVICES, currentDeviceId, size,
+      [this](int d) { return isDeviceExcludedFromFailover(d); },
+      [this, currentDeviceId](int d, size_t& freeMem, size_t& totalMem, bool& isPeer) {
+        isPeer = peerAccessEnabled_[currentDeviceId][d];
+        cudaError_t setDeviceErr = cudaSetDevice(d);
+        if (setDeviceErr != cudaSuccess) {
+          DSP_DIAG(MEMORY,
+                   "ALLOCATE_FAILOVER_CANDIDATE_SKIP: device=%d reason=cudaSetDevice-failed error=%d message=%s",
+                   d, (int)setDeviceErr, cudaGetErrorString(setDeviceErr));
+          cudaGetLastError();
+          return false;
+        }
 
-    bool isPeer = peerAccessEnabled_[currentDeviceId][d];
-    cudaError_t setDeviceErr = cudaSetDevice(d);
-    if (setDeviceErr != cudaSuccess) {
-      DSP_DIAG(MEMORY,
-               "ALLOCATE_FAILOVER_CANDIDATE_SKIP: device=%d reason=cudaSetDevice-failed error=%d message=%s",
-               d, (int)setDeviceErr, cudaGetErrorString(setDeviceErr));
-      cudaGetLastError();
-      continue;
-    }
+        // Trim this device's pool before checking free memory. Without trimming,
+        // cudaMemGetInfo reports free memory MINUS pool reserved, which can be
+        // much lower than actual available memory.
+        if (supported_ && poolInitialized_[d]) {
+          trimPool(d);
+        }
 
-    // Trim this device's pool before checking free memory. Without trimming,
-    // cudaMemGetInfo reports free memory MINUS pool reserved, which can be
-    // much lower than actual available memory.
-    if (supported_ && poolInitialized_[d]) {
-      trimPool(d);
-    }
-
-    size_t freeMem = 0, totalMem = 0;
-    cudaGetLastError();
-    cudaError_t infoErr = cudaMemGetInfo(&freeMem, &totalMem);
-    if (infoErr != cudaSuccess) {
-      DSP_DIAG(MEMORY,
-               "ALLOCATE_FAILOVER_CANDIDATE_SKIP: device=%d reason=cudaMemGetInfo-failed error=%d message=%s",
-               d, (int)infoErr, cudaGetErrorString(infoErr));
-      cudaGetLastError();
-      continue;
-    }
-    if (freeMem > size * 1.1) {  // 10% margin
-      // Failover floor: a failover allocation must never strand the target device.
-      // CUDA leaves ~600-800MB unreserveable per device for cuBLAS workspaces, module
-      // loads and driver scratch; draining past that produced 'cuBLAS handle creation
-      // failed [3]' cascades (fpna capture 2026-09-22, dev1 driven to 10MB free).
-      // Reserve the larger of 5% of device memory or 512MB before admitting ANY
-      // failover allocation on this device.
-      size_t floorBytes = totalMem / 20;              // 5% of the device
-      if (floorBytes < kFailoverFloorMinBytes) floorBytes = kFailoverFloorMinBytes;
-      if (freeMem - size >= floorBytes) {
-        candidates.push_back({d, freeMem, isPeer});
-      } else {
-        DSP_DIAG(MEMORY,
-                 "ALLOCATE_FAILOVER_CANDIDATE_SKIP: device=%d reason=failover-floor freeMB=%zu totalMB=%zu requestedBytes=%zu floorMB=%zu peer=%d",
-                 d, freeMem / (1024*1024), totalMem / (1024*1024), size, floorBytes / (1024*1024), (int)isPeer);
-      }
-    } else {
-      DSP_DIAG(MEMORY,
-               "ALLOCATE_FAILOVER_CANDIDATE_SKIP: device=%d reason=insufficient-free freeMB=%zu totalMB=%zu requestedBytes=%zu peer=%d",
-               d, freeMem / (1024*1024), totalMem / (1024*1024), size, (int)isPeer);
-    }
-  }
+        cudaGetLastError();
+        cudaError_t infoErr = cudaMemGetInfo(&freeMem, &totalMem);
+        if (infoErr != cudaSuccess) {
+          DSP_DIAG(MEMORY,
+                   "ALLOCATE_FAILOVER_CANDIDATE_SKIP: device=%d reason=cudaMemGetInfo-failed error=%d message=%s",
+                   d, (int)infoErr, cudaGetErrorString(infoErr));
+          cudaGetLastError();
+          return false;
+        }
+        // Admission (10% margin + failover floor) is admitFailoverCandidate().
+        return true;
+      });
   cudaSetDevice(prevDev);
 
   // Sort: peer devices first (faster access), then by free memory descending
-  std::sort(candidates.begin(), candidates.end(), [](const DeviceInfo& a, const DeviceInfo& b) {
-    if (a.isPeer != b.isPeer) return a.isPeer > b.isPeer;  // peers first
-    return a.freeMem > b.freeMem;
-  });
-  DSP_DIAG(MEMORY,
-           "ALLOCATE_FAILOVER_CANDIDATES: reason=%s currentDevice=%d deviceCount=%d candidateCount=%zu requestedBytes=%zu",
-           failoverReason, currentDeviceId, deviceCount, candidates.size(), size);
-  if (DSP_DIAG_ENABLED(MEMORY) || sd::Environment::getInstance().isVerbose()) {
-    sd_printf("CudaMemoryPool::allocateFailover: candidates reason=%s currentDevice=%d "
-              "deviceCount=%d candidateCount=%zu requested=%zu bytes\n",
-              failoverReason, currentDeviceId, deviceCount, candidates.size(), size);
-  }
-  for (size_t rank = 0; rank < candidates.size(); rank++) {
-    const auto& c = candidates[rank];
-    DSP_DIAG(MEMORY,
-             "ALLOCATE_FAILOVER_CANDIDATE: rank=%zu device=%d peer=%d freeMB=%zu requestedBytes=%zu",
-             rank, c.id, (int)c.isPeer, c.freeMem / (1024*1024), size);
-    if (DSP_DIAG_ENABLED(MEMORY) || sd::Environment::getInstance().isVerbose()) {
-      sd_printf("CudaMemoryPool::allocateFailover: candidate rank=%zu device=%d %s free=%zu MB requested=%zu bytes\n",
-                rank, c.id, c.isPeer ? "peer" : "non-peer/managed", c.freeMem / (1024*1024), size);
-    }
-  }
+  sortFailoverCandidates(candidates);
+  logFailoverCandidates(kWho, failoverReason, currentDeviceId, deviceCount, candidates, size,
+                        "non-peer/managed");
 
   // MEMORY PRESSURE EVENT: Build and report to callback
-  MemoryPressureEvent event;
-  event.requestedDeviceId = currentDeviceId;
-  event.requestedSize = size;
-  event.availableMemory = currentFreeMem;
-  event.alternativeDeviceId = candidates.empty() ? -1 : candidates[0].id;
-  event.isPeerAccessible = !candidates.empty() && candidates[0].isPeer;
-  event.recommendedAction = candidates.empty() ?
-    MemoryPressureEvent::Action::USE_PINNED_HOST :
-    MemoryPressureEvent::Action::FAILOVER;
+  MemoryPressureEvent event = makeMemoryPressureEvent(currentDeviceId, size, currentFreeMem, candidates);
 
   // Store the event and set flag
   {
@@ -1331,14 +1405,7 @@ void* CudaMemoryPool::allocateFailover(size_t size, int currentDeviceId, int* ac
       if (err == cudaSuccess && ptr != nullptr) {
         sd_debug("CudaMemoryPool::allocateFailover: Succeeded via pool on peer device %d for %zu bytes\n", d, size);
         if (actualDeviceId) *actualDeviceId = d;
-        DSP_DIAG(MEMORY,
-                 "ALLOCATE_FAILOVER_CHOSEN: reason=%s kind=peer-device requestedDevice=%d actualDevice=%d bytes=%zu freeBeforeMB=%zu",
-                 failoverReason, currentDeviceId, d, size, candidate.freeMem / (1024*1024));
-        if (DSP_DIAG_ENABLED(MEMORY) || sd::Environment::getInstance().isVerbose()) {
-          sd_printf("CudaMemoryPool::allocateFailover: CHOSEN kind=peer-device requestedDevice=%d actualDeviceId=%d "
-                    "bytes=%zu freeBefore=%zu MB\n",
-                    currentDeviceId, d, size, candidate.freeMem / (1024*1024));
-        }
+        logFailoverChosenPeerDevice(kWho, failoverReason, currentDeviceId, d, size, candidate.freeMem);
         recordDiagnosticPoolAllocation(ptr, size, d, "allocate-failover-peer");
         cudaSetDevice(prevDev);
         return ptr;
@@ -1389,14 +1456,8 @@ void* CudaMemoryPool::allocateFailover(size_t size, int currentDeviceId, int* ac
                   currentDeviceId, size);
         registerDirectAllocation(ptr, size);
         if (actualDeviceId) *actualDeviceId = currentDeviceId;
-        DSP_DIAG(MEMORY,
-                 "ALLOCATE_FAILOVER_CHOSEN: reason=%s kind=managed-host-resident requestedDevice=%d candidateDevice=%d actualDevice=%d bytes=%zu freeBeforeMB=%zu",
-                 failoverReason, currentDeviceId, d, currentDeviceId, size, candidate.freeMem / (1024*1024));
-        if (DSP_DIAG_ENABLED(MEMORY) || sd::Environment::getInstance().isVerbose()) {
-          sd_printf("CudaMemoryPool::allocateFailover: CHOSEN kind=managed-host-resident requestedDevice=%d "
-                    "candidateDevice=%d actualDeviceId=%d bytes=%zu freeBefore=%zu MB\n",
-                    currentDeviceId, d, currentDeviceId, size, candidate.freeMem / (1024*1024));
-        }
+        logFailoverChosenHostResident(kWho, failoverReason, "managed-host-resident", currentDeviceId, d,
+                                      currentDeviceId, size, candidate.freeMem);
         cudaSetDevice(prevDev);
         return ptr;
       }
@@ -1418,36 +1479,20 @@ void* CudaMemoryPool::allocateFailover(size_t size, int currentDeviceId, int* ac
   size_t limit = pinnedHostBytesLimit_.load();
   size_t currentUsage = pinnedHostBytesUsed_.load();
 
-  // Also check host-side memory: MemoryCounter HOST group tracks primary buffer allocations.
-  // Pinned host memory from cudaMallocHost is ADDITIONAL host consumption on top of those
-  // primary buffers. JavaCPP's maxPhysicalBytes caps total physical memory — if primary
-  // buffers already use most of that budget, adding pinned host memory will cause OOM.
-  size_t hostGroupUsed = MemoryCounter::getInstance().allocatedGroup(MemoryType::HOST);
-  int64_t hostGroupLimit = MemoryCounter::getInstance().groupLimit(MemoryType::HOST);
-  size_t totalHostUsage = hostGroupUsed + currentUsage + size;
-
-  if (hostGroupLimit > 0 && totalHostUsage > static_cast<size_t>(hostGroupLimit)) {
-    sd_printf("CudaMemoryPool::allocateFailover: HOST memory limit would be exceeded: "
-              "primary=%zu MB + pinned=%zu MB + new=%zu MB = %zu MB > limit=%lld MB\n",
-              hostGroupUsed / (1024*1024), currentUsage / (1024*1024), size / (1024*1024),
-              totalHostUsage / (1024*1024), hostGroupLimit / (1024LL*1024LL));
+  // Also check host-side memory (MemoryCounter HOST group + pinned fallback) —
+  // checkHostFallbackLimits() prints the limit / WARNING line.
+  size_t hostGroupUsed = 0;
+  const HostFallbackVerdict hostVerdict =
+      checkHostFallbackLimits(kWho, currentDeviceId, size, currentUsage, limit, &hostGroupUsed);
+  if (hostVerdict == HostFallbackVerdict::HOST_LIMIT_EXCEEDED) {
     THROW_EXCEPTION("CUDA out of memory: all GPU devices exhausted and total host memory "
                     "(primary buffers + pinned fallback) would exceed host memory limit. "
                     "Set SD_MAX_PRIMARY_BYTES to increase the host limit.");
   }
-
-  if (limit > 0 && (currentUsage + size) > limit) {
-    sd_printf("CudaMemoryPool::allocateFailover: Pinned host memory limit exceeded (%zu + %zu > %zu bytes, limit=%.1f GB). "
-              "Increase via SD_CUDA_PINNED_HOST_LIMIT env var (in MB) or Environment::setCudaPinnedHostLimit().\n",
-              currentUsage, size, limit, limit / (1024.0 * 1024.0 * 1024.0));
+  if (hostVerdict == HostFallbackVerdict::PINNED_LIMIT_EXCEEDED) {
     THROW_EXCEPTION("CUDA out of memory: all GPU devices exhausted and pinned host memory limit exceeded. "
                     "Set SD_CUDA_PINNED_HOST_LIMIT (in MB) to increase the limit.");
   }
-
-  sd_printf("CudaMemoryPool::allocateFailover: WARNING - All GPUs exhausted, falling back to pinned host memory "
-            "for %zu bytes on device %d (pinned used: %zu MB, host primary: %zu MB, total host: %zu MB)\n",
-            size, currentDeviceId, currentUsage / (1024*1024), hostGroupUsed / (1024*1024),
-            (currentUsage + hostGroupUsed) / (1024*1024));
   cudaGetLastError();  // clear error state
   void* ptr = nullptr;
   cudaError_t err = cudaMallocHost(&ptr, size);
@@ -1459,16 +1504,8 @@ void* CudaMemoryPool::allocateFailover(size_t size, int currentDeviceId, int* ac
     pinnedHostBytesUsed_.fetch_add(size);
     sd_debug("CudaMemoryPool::allocateFailover: Pinned host fallback succeeded for %zu bytes (ptr=%p, total pinned: %zu)\n", size, ptr, pinnedHostBytesUsed_.load());
     if (actualDeviceId) *actualDeviceId = currentDeviceId;
-    DSP_DIAG(MEMORY,
-             "ALLOCATE_FAILOVER_CHOSEN: reason=%s kind=pinned-host requestedDevice=%d actualDevice=%d bytes=%zu pinnedUsedMB=%zu hostGroupMB=%zu",
-             failoverReason, currentDeviceId, currentDeviceId, size,
-             pinnedHostBytesUsed_.load() / (1024*1024), hostGroupUsed / (1024*1024));
-    if (DSP_DIAG_ENABLED(MEMORY) || sd::Environment::getInstance().isVerbose()) {
-      sd_printf("CudaMemoryPool::allocateFailover: CHOSEN kind=pinned-host requestedDevice=%d actualDeviceId=%d "
-                "bytes=%zu pinnedUsed=%zu MB hostGroup=%zu MB\n",
-                currentDeviceId, currentDeviceId, size,
-                pinnedHostBytesUsed_.load() / (1024*1024), hostGroupUsed / (1024*1024));
-    }
+    logFailoverChosenPinnedHost(kWho, failoverReason, currentDeviceId, size,
+                                pinnedHostBytesUsed_.load(), hostGroupUsed);
     return ptr;
   }
 
@@ -1584,6 +1621,7 @@ void CudaMemoryPool::free(void* ptr, int deviceId, cudaStream_t stream) {
       }
     }
   } catch (...) {
+    safeSetErrorContext(1, "CudaMemoryPool::free: accessing host allocations failed with an unknown exception");
     // DO NOT call cudaFreeHost(ptr) here — if the map lookup threw, we don't know
     // whether ptr is pinned (cudaMallocHost) or GPU (cudaMallocAsync) or regular heap (malloc).
     // Calling cudaFreeHost on a malloc'd pointer would munmap the pages, corrupting the
@@ -1625,8 +1663,8 @@ void CudaMemoryPool::free(void* ptr, int deviceId, cudaStream_t stream) {
   freeStream = resolveNullStream(freeStream);
 
   // CROSS-DEVICE PLACEMENT (mirror of allocate): cudaFreeAsync must run on a stream that
-  // belongs to the buffer's device. The resolved freeStream is bound to the primary DSP
-  // device (0); freeing a secondary-device buffer on it fails silently / leaks. We are on
+  // belongs to the buffer's device. The resolved freeStream can be bound to the plan's
+  // primary device; freeing a secondary-device buffer on it fails silently / leaks. We are on
   // deviceId here (cudaSetDevice above), so use its per-thread stream. deviceId <= 0 (primary
   // or unknown) keeps the resolved stream so the single-GPU path is untouched.
 #if !defined(HAVE_ZLUDA_HIP_MEMORY_BRIDGE)
@@ -1655,12 +1693,35 @@ void CudaMemoryPool::free(void* ptr, int deviceId, cudaStream_t stream) {
     auto asyncIt = directAsyncAllocations_.find(ptr);
     if (asyncIt != directAsyncAllocations_.end()) {
       int dev = asyncIt->second.deviceId;
-      directAsyncAllocations_.erase(asyncIt);
 #if defined(HAVE_ZLUDA_HIP_MEMORY_BRIDGE)
       cudaStream_t s = freeStream;
 #else
       cudaStream_t s = (dev >= 0 && dev < MAX_DEVICES) ? directAllocStreams_[dev] : nullptr;
+      // The caller ordered freeStream after the buffer's last use; the free itself runs on the
+      // dedicated allocation stream, so carry that ordering across (GPU-side event wait, no host
+      // block). A capturing freeStream cannot be waited on from outside the capture: keep the
+      // allocation tracked (releaseAll() frees it) instead of freeing it under in-flight work.
+      if (s != freeStream) {
+        cudaStreamCaptureStatus freeCapture = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(freeStream, &freeCapture) != cudaSuccess) {
+          cudaGetLastError();
+          freeCapture = cudaStreamCaptureStatusNone;
+        }
+        cudaError_t orderErr = freeCapture != cudaStreamCaptureStatusNone ? cudaErrorStreamCaptureUnsupported
+                                                                         : orderStreamAfter(freeStream, s);
+        if (orderErr != cudaSuccess) {
+          if (orderErr != cudaErrorStreamCaptureUnsupported) cudaGetLastError();
+          if (sd::Environment::getInstance().isDebug()) {
+            sd_printf("CudaMemoryPool::free: allocateDirect ptr=%p dev=%d kept until releaseAll: %s\n", ptr, dev,
+                      orderErr == cudaErrorStreamCaptureUnsupported ? "free stream is capturing"
+                                                                    : cudaGetErrorString(orderErr));
+          }
+          if (needDeviceRestore) cudaSetDevice(savedDev);
+          return;
+        }
+      }
 #endif
+      directAsyncAllocations_.erase(asyncIt);
       cudaError_t err = streamOrderedFree(ptr, s);
       if (err == cudaSuccess) {
         eraseDiagnosticPoolAllocation(ptr);
@@ -2152,10 +2213,14 @@ CudaMemoryPool::CaptureRetirement* CudaMemoryPool::prepareCaptureRetirement(
     // No CUDA operations: source protection must be established before recording
     // the copy, while the DataBuffer still owns and accounts for this allocation.
     if (!primary) {
-      std::lock_guard<std::mutex> pinLock(graphBakedMutex_);
-      auto& info = graphBakedPins_[pointer];
-      info.refCount++;
-      info.deviceId = deviceId;
+      {
+        std::lock_guard<std::mutex> pinLock(graphBakedMutex_);
+        auto& info = graphBakedPins_[pointer];
+        info.refCount++;
+        info.deviceId = deviceId;
+      }
+      // Each pin holds one storage lease; unpinGraphBakedAddress returns it.
+      leases::acquireCaptureLease(pointer);
     }
   } catch (...) {
     records.pop_back();
@@ -2209,12 +2274,17 @@ void CudaMemoryPool::unregisterCaptureWorkspace(void* basePtr) {
 
 void CudaMemoryPool::pinGraphBakedAddress(void* ptr, int deviceId) {
   if (ptr == nullptr) return;
-  std::lock_guard<std::mutex> lock(graphBakedMutex_);
-  auto& info = graphBakedPins_[ptr];
-  info.refCount++;
-  info.deviceId = deviceId;
-  DSP_DIAG(MEMORY, "GRAPH_PIN pin ptr=%p dev=%d refCount=%d",
-           ptr, deviceId, info.refCount);
+  {
+    std::lock_guard<std::mutex> lock(graphBakedMutex_);
+    auto& info = graphBakedPins_[ptr];
+    info.refCount++;
+    info.deviceId = deviceId;
+    DSP_DIAG(MEMORY, "GRAPH_PIN pin ptr=%p dev=%d refCount=%d",
+             ptr, deviceId, info.refCount);
+  }
+  // A graph-baked address inside reusable workspace storage keeps that storage, and its
+  // contents, for the graph: the workspace continues on fresh storage at its next scope exit.
+  leases::acquireCaptureLease(ptr);
 }
 
 void CudaMemoryPool::unpinGraphBakedAddress(void* ptr, int deviceId, cudaStream_t stream) {
@@ -2252,6 +2322,9 @@ void CudaMemoryPool::unpinGraphBakedAddress(void* ptr, int deviceId, cudaStream_
   DSP_DIAG(MEMORY,
            "GRAPH_PIN unpin ptr=%p dev=%d remainingRefCount=%d freeRequested=%d release=%d",
            ptr, deviceId, remainingRefCount, freeRequested ? 1 : 0, shouldFree ? 1 : 0);
+  // The pin's storage lease, outside graphBakedMutex_: released storage whose last lease
+  // this was returns to the pool here.
+  leases::releaseCaptureLease(ptr, stream);
   if (shouldFree) {
     // Deferred-free path: free() was skipped while pinned (freeRequested); now that no
     // live segment holds the address, release it to the pool on the provided stream.
@@ -2315,6 +2388,7 @@ void* CudaMemoryPool::allocateDirect(size_t size, int deviceId) {
         captureStatus != cudaStreamCaptureStatusNone) {
       sd_printf("CudaMemoryPool::allocateDirect: refusing mid-capture ROCm allocation; "
                 "capture constants must come from the preallocated arena\n", "");
+      recordDirectAllocationFailure(deviceId);
       return nullptr;
     }
   }
@@ -2330,6 +2404,7 @@ void* CudaMemoryPool::allocateDirect(size_t size, int deviceId) {
                 "graphExecActive=%d (ensureDirectAllocStream returned null)\n",
                 deviceId, size, (int)tl_graphExecutionActive);
     }
+    recordDirectAllocationFailure(deviceId);
     return nullptr;
   }
 #endif
@@ -2403,6 +2478,9 @@ void* CudaMemoryPool::allocateDirect(size_t size, int deviceId) {
                 "graphExecActive=%d err=%d (%s)\n",
                 deviceId, size, (int)tl_graphExecutionActive, (int)err, streamOrderedErrorString(err));
     }
+    // The log above is bounded; the counter is not, so every failure stays observable
+    // (NativeOps getDirectAllocationFailureCount).
+    recordDirectAllocationFailure(deviceId);
     cudaGetLastError();
     ptr = nullptr;
   }
@@ -2684,16 +2762,23 @@ void CudaMemoryPool::drainDeferredDirectFrees(bool force) {
     while (it != deferredDirectFrees_.end()) {
       bool reap = force;
       if (!reap) {
-        cudaError_t q = cudaEventQuery(reinterpret_cast<cudaEvent_t>(it->readyEvent));
-        if (q == cudaSuccess) {
-          reap = true;
-        } else if (q != cudaErrorNotReady) {
-          // Event unusable (poisoned/destroyed context) — reap anyway; leaking
-          // here would compound an already-fatal state.
-          DSP_DIAG(MEMORY, "DRAIN_DEFERRED_FREES: event query error %d for ptr=%p — reaping anyway",
-                   (int)q, it->ptr);
-          cudaGetLastError();
-          reap = true;
+        // Reap only once every event of the entry completed.
+        reap = true;
+        auto queryReady = [&](void* event) {
+          cudaError_t q = cudaEventQuery(reinterpret_cast<cudaEvent_t>(event));
+          if (q == cudaErrorNotReady) return false;
+          if (q != cudaSuccess) {
+            // Event unusable (poisoned/destroyed context) — reap anyway; leaking
+            // here would compound an already-fatal state.
+            DSP_DIAG(MEMORY, "DRAIN_DEFERRED_FREES: event query error %d for ptr=%p — reaping anyway",
+                     (int)q, it->ptr);
+            cudaGetLastError();
+          }
+          return true;
+        };
+        if (!queryReady(it->readyEvent)) reap = false;
+        for (size_t e = 0; reap && e < it->extraReadyEvents.size(); e++) {
+          if (!queryReady(it->extraReadyEvents[e])) reap = false;
         }
       }
       if (reap) {
@@ -2711,9 +2796,115 @@ void CudaMemoryPool::drainDeferredDirectFrees(bool force) {
   }
   for (auto& e : ready) {
     cudaEventDestroy(reinterpret_cast<cudaEvent_t>(e.readyEvent));
+    for (void* extra : e.extraReadyEvents) cudaEventDestroy(reinterpret_cast<cudaEvent_t>(extra));
     cudaGetLastError();
     immediateDirectFree(e.ptr, e.size, e.deviceId, e.isHostAlloc);
   }
+}
+
+cudaError_t CudaMemoryPool::deferPinnedHostFree(void* ptr) {
+  if (ptr == nullptr) return cudaSuccess;
+  if (released_.load(std::memory_order_acquire)) {
+    // Teardown: releaseAll already reaped every deferred free; nothing consumes this block.
+    cudaError_t err = cudaFreeHost(ptr);
+    if (err != cudaSuccess) cudaGetLastError();
+    return err;
+  }
+  drainDeferredDirectFrees();
+
+  // A capturing thread cannot touch the legacy stream (it would join the capture's implicit
+  // synchronization and invalidate it) and cannot call cudaFreeHost either: park the pointer.
+  // The memory is not reused while parked, so nothing in flight can observe it being freed.
+  if (tl_graphExecutionActive || DebugHelper::inGraphCapture(nullptr)) {
+    std::lock_guard<std::mutex> lock(deferredFreeMutex_);
+    pinnedHostFreesAwaitingEvents_.push_back(ptr);
+    DSP_DIAG(MEMORY, "DEFER_PINNED_HOST_FREE: capture active — parked ptr=%p", ptr);
+    return cudaSuccess;
+  }
+
+  std::vector<void*> ptrs;
+  {
+    std::lock_guard<std::mutex> lock(deferredFreeMutex_);
+    ptrs.swap(pinnedHostFreesAwaitingEvents_);
+  }
+  ptrs.push_back(ptr);
+
+  int current = -1;
+  if (cudaGetDevice(&current) != cudaSuccess) {
+    cudaGetLastError();
+    current = -1;
+  }
+  int deviceCount = 0;
+  if (cudaGetDeviceCount(&deviceCount) != cudaSuccess) {
+    cudaGetLastError();
+    deviceCount = 0;
+  }
+  if (deviceCount > MAX_DEVICES) deviceCount = MAX_DEVICES;
+
+  // One event set per pointer (drain destroys an entry's events with it). Devices in use are the
+  // current one and every device whose pool was initialized; a device without a context runs no
+  // work and is not touched (recording there would create its context).
+  bool recordedAll = true;
+  std::vector<std::vector<void*>> eventsPerPtr(ptrs.size());
+  for (int d = 0; d < deviceCount && recordedAll; d++) {
+    if (d != current && !poolInitialized_[d]) continue;
+    if (d != current && cudaSetDevice(d) != cudaSuccess) {
+      cudaGetLastError();
+      recordedAll = false;
+      break;
+    }
+    for (size_t i = 0; i < ptrs.size(); i++) {
+      cudaEvent_t evt = nullptr;
+      if (cudaEventCreateWithFlags(&evt, cudaEventDisableTiming) != cudaSuccess) {
+        cudaGetLastError();
+        recordedAll = false;
+        break;
+      }
+      if (cudaEventRecord(evt, cudaStreamLegacy) != cudaSuccess) {
+        cudaGetLastError();
+        cudaEventDestroy(evt);
+        recordedAll = false;
+        break;
+      }
+      eventsPerPtr[i].push_back(static_cast<void*>(evt));
+    }
+  }
+  if (current >= 0) cudaSetDevice(current);
+
+  if (!recordedAll || eventsPerPtr[0].empty()) {
+    // No usable ordering point: cudaFreeHost itself waits for the device, which is the only
+    // remaining way to release the memory without unmapping it under in-flight copies.
+    for (auto& events : eventsPerPtr) {
+      for (void* evt : events) cudaEventDestroy(reinterpret_cast<cudaEvent_t>(evt));
+    }
+    cudaGetLastError();
+    cudaError_t firstError = cudaSuccess;
+    for (void* p : ptrs) {
+      cudaError_t err = cudaFreeHost(p);
+      if (err != cudaSuccess) {
+        cudaGetLastError();
+        if (firstError == cudaSuccess) firstError = err;
+      }
+    }
+    DSP_DIAG(MEMORY, "DEFER_PINNED_HOST_FREE: no ordering event — synchronous free of %zu ptrs result=%d",
+             ptrs.size(), (int)firstError);
+    return firstError;
+  }
+
+  int pending;
+  {
+    std::lock_guard<std::mutex> lock(deferredFreeMutex_);
+    for (size_t i = 0; i < ptrs.size(); i++) {
+      DeferredDirectFree entry{ptrs[i], 0, -1, eventsPerPtr[i][0], /*isHostAlloc=*/true, {}};
+      entry.extraReadyEvents.assign(eventsPerPtr[i].begin() + 1, eventsPerPtr[i].end());
+      deferredDirectFrees_.push_back(std::move(entry));
+    }
+    pending = static_cast<int>(deferredDirectFrees_.size());
+    deferredFreeCount_.store(pending, std::memory_order_release);
+  }
+  DSP_DIAG(MEMORY, "DEFER_PINNED_HOST_FREE: ptr=%p queued=%zu events/ptr=%zu pending=%d",
+           ptr, ptrs.size(), eventsPerPtr[0].size(), pending);
+  return cudaSuccess;
 }
 
 void CudaMemoryPool::registerDirectAllocation(void* ptr, size_t size) {
@@ -2741,6 +2932,17 @@ void CudaMemoryPool::releaseAll() {
   // Force-reap all event-deferred direct frees — at teardown nothing consumes
   // these buffers anymore, so event state no longer matters (task #57).
   drainDeferredDirectFrees(/*force=*/true);
+  {
+    // Pinned host frees parked during a capture (deferPinnedHostFree): nothing consumes them now.
+    std::vector<void*> parked;
+    {
+      std::lock_guard<std::mutex> lock(deferredFreeMutex_);
+      parked.swap(pinnedHostFreesAwaitingEvents_);
+    }
+    for (void* p : parked) {
+      if (cudaFreeHost(p) != cudaSuccess) cudaGetLastError();
+    }
+  }
 
   if (!supported_) {
     return;
@@ -2829,6 +3031,7 @@ void CudaMemoryPool::releaseAll() {
       }
     }
   } catch (...) {
+    safeSetErrorContext(1, "CudaMemoryPool::releaseAll: pool cleanup failed with an unknown exception");
     if (sd::Environment::getInstance().isDebug() || sd::Environment::getInstance().isVerbose()) {
       sd_debug("CudaMemoryPool::releaseAll: Exception during cleanup - possible heap corruption\n", "");
     }
@@ -2850,26 +3053,22 @@ void CudaMemoryPool::releaseAll() {
 // ─── Device exclusion list for failover ───────────────────────────────────────
 
 void CudaMemoryPool::addExcludedFailoverDevice(int deviceId) {
-  std::lock_guard<std::mutex> lock(exclusionMutex_);
-  excludedFailoverDevices_.insert(deviceId);
+  excludedFailoverDevices_.add(deviceId);
   sd_debug("CudaMemoryPool: Device %d added to failover exclusion list\n", deviceId);
 }
 
 void CudaMemoryPool::removeExcludedFailoverDevice(int deviceId) {
-  std::lock_guard<std::mutex> lock(exclusionMutex_);
-  excludedFailoverDevices_.erase(deviceId);
+  excludedFailoverDevices_.remove(deviceId);
   sd_debug("CudaMemoryPool: Device %d removed from failover exclusion list\n", deviceId);
 }
 
 void CudaMemoryPool::clearExcludedFailoverDevices() {
-  std::lock_guard<std::mutex> lock(exclusionMutex_);
   excludedFailoverDevices_.clear();
   sd_debug("CudaMemoryPool: Failover exclusion list cleared\n", "");
 }
 
 bool CudaMemoryPool::isDeviceExcludedFromFailover(int deviceId) const {
-  std::lock_guard<std::mutex> lock(exclusionMutex_);
-  return excludedFailoverDevices_.count(deviceId) > 0;
+  return excludedFailoverDevices_.contains(deviceId);
 }
 
 }  // namespace memory

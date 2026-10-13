@@ -230,7 +230,8 @@ CONFIGURABLE_OP_IMPL(cbow, 15, 15, true, 0, 0) {
 }
 
 DECLARE_TYPES(cbow) {
-  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
+  // HOST_READBACK: the CUDA cbow_ helper reads its device-produced context-validity flag on the host.
+  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING | OP_TRAIT_HOST_READBACK);
   getOpDescriptor()
       ->setAllowedInputTypes(0, sd::DataType::INT32)
       ->setAllowedInputTypes(1, sd::DataType::INT32)

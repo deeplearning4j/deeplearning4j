@@ -62,6 +62,13 @@ CUSTOM_OP_IMPL(csr_edge_gather_bp, 3, 1, false, 0, 0) {
   REQUIRE_TRUE(gradEdge->sizeAt(1) == xArr->sizeAt(1), 0,
                "csr_edge_gather_bp: gradEdge.shape[1] (%lld) must equal X.shape[1] (%lld)",
                (long long)gradEdge->sizeAt(1), (long long)xArr->sizeAt(1));
+  // Node ids are never validated against n here (that would read device memory
+  // on CUDA): the helpers scatter into the clamped row [0, n - 1] (no wrap),
+  // which needs at least one node row whenever any gradient is scattered. This
+  // is a metadata-only check.
+  REQUIRE_TRUE(colIdx->lengthOf() == 0 || xArr->sizeAt(1) == 0 || xArr->sizeAt(0) > 0, 0,
+               "csr_edge_gather_bp: X has no node rows to scatter %lld edge gradients into",
+               (long long)colIdx->lengthOf());
 
   auto dX = OUTPUT_NULLIFIED(0);  // [n, F] — same shape as X
 

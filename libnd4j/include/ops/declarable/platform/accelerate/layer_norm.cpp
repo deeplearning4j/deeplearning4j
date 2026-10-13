@@ -38,7 +38,7 @@ namespace platforms {
 // output = gamma * (input - mean) / sqrt(variance + epsilon) + beta
 //==============================================================================
 
-PLATFORM_IMPL(layer_norm, ENGINE_CPU) {
+PLATFORM_IMPL(layer_norm, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto gamma = INPUT_VARIABLE(1);  // scale
     auto beta = block.width() > 2 ? INPUT_VARIABLE(2) : nullptr;  // shift (optional)
@@ -135,7 +135,7 @@ PLATFORM_IMPL(layer_norm, ENGINE_CPU) {
     return Status::OK;
 }
 
-PLATFORM_CHECK(layer_norm, ENGINE_CPU) {
+PLATFORM_CHECK(layer_norm, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto gamma = INPUT_VARIABLE(1);
     auto output = OUTPUT_VARIABLE(0);
@@ -149,14 +149,15 @@ PLATFORM_CHECK(layer_norm, ENGINE_CPU) {
     // Only support 1D input for now (simple case)
     reqs.expectTrue(input->rankOf() == 1, RANK_MSG_INPUT0);
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 //==============================================================================
 // LAYER_NORM_BP - Layer normalization backward pass
 //==============================================================================
 
-PLATFORM_IMPL(layer_norm_bp, ENGINE_CPU) {
+PLATFORM_IMPL(layer_norm_bp, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto gamma = INPUT_VARIABLE(1);
     auto gradOutput = INPUT_VARIABLE(2);  // gradient from next layer
@@ -320,7 +321,7 @@ PLATFORM_IMPL(layer_norm_bp, ENGINE_CPU) {
     return Status::OK;
 }
 
-PLATFORM_CHECK(layer_norm_bp, ENGINE_CPU) {
+PLATFORM_CHECK(layer_norm_bp, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto gamma = INPUT_VARIABLE(1);
     auto gradOutput = INPUT_VARIABLE(2);
@@ -335,7 +336,8 @@ PLATFORM_CHECK(layer_norm_bp, ENGINE_CPU) {
     reqs.expectTrue(accelerateUtils::isAccelerateSupported(input->dataType()), TYPE_MSG_INPUT0);
     reqs.expectTrue(input->rankOf() == 1, RANK_MSG_INPUT0);
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 }  // namespace platforms

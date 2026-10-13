@@ -29,7 +29,7 @@ namespace ops {
 namespace platforms {
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_IMPL(onehot, ENGINE_CPU) {
+PLATFORM_IMPL(onehot, ENGINE_ARM) {
   auto indices = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 
@@ -103,7 +103,7 @@ PLATFORM_IMPL(onehot, ENGINE_CPU) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(onehot, ENGINE_CPU) {
+PLATFORM_CHECK(onehot, ENGINE_ARM) {
   auto indices = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 

@@ -178,12 +178,9 @@ public class CudaDataBufferMigrationAccountingTest {
         assertArrayEquals(expected, actual, 0.0f, "migration must preserve every element");
     }
 
-    private static long groupCounter() throws Exception {
-        // The public Java Environment interface exposes only per-device counters.
-        // Use its existing native Environment binding, loaded only after the CUDA
-        // assumption so this test still compiles/runs (skipped) on CPU classpaths.
-        Class<?> type = Class.forName("org.nd4j.linalg.jcublas.bindings.Nd4jCuda$Environment");
-        Object environment = type.getMethod("getInstance").invoke(null);
-        return ((Number) type.getMethod("getGroupCounter", int.class).invoke(environment, DEVICE_GROUP)).longValue();
+    private static long groupCounter() {
+        // Process-wide DEVICE-group charge from the native MemoryCounter, via the
+        // backend-neutral Environment (sd::Environment::getGroupCounter).
+        return Nd4j.getEnvironment().getGroupCounter(DEVICE_GROUP);
     }
 }

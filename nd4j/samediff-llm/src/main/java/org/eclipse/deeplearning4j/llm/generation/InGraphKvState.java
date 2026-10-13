@@ -261,6 +261,28 @@ class InGraphKvState implements AutoCloseable {
         }
     }
 
+    /**
+     * Release both MTP K/V repair leases. The repair sessions outlive a prompt and every new prompt
+     * captures fresh leases on them, so the previous leases must be closed first: a lease that is
+     * merely overwritten stays registered on its executor and makes that session's teardown fail.
+     */
+    void releaseMtpRepairBindings() {
+        if (mtpRepairBinding != null) {
+            try {
+                mtpRepairBinding.close();
+            } finally {
+                mtpRepairBinding = null;
+            }
+        }
+        if (mtpRepairBatchBinding != null) {
+            try {
+                mtpRepairBatchBinding.close();
+            } finally {
+                mtpRepairBatchBinding = null;
+            }
+        }
+    }
+
     // ── Running decode state ─────────────────────────────────────────────────────────────────────
     /** Absolute position at which the next-fed token ({@link #lastGeneratedToken}) is written: {@code P + G - 1}. */
     volatile int cachePosition;
@@ -408,13 +430,7 @@ class InGraphKvState implements AutoCloseable {
         // Lease/context wrappers must be released before any borrowed buffers or sessions.
         // Leave ownership retryable if binding teardown fails.
         closeScalarTarget();
-        if (mtpRepairBinding != null) {
-            try {
-                mtpRepairBinding.close();
-            } finally {
-                mtpRepairBinding = null;
-            }
-        }
+        releaseMtpRepairBindings();
         if (mtpRepairSession != null) {
             try {
                 mtpRepairSession.clearAllCaches();
@@ -422,13 +438,6 @@ class InGraphKvState implements AutoCloseable {
                 log.warn("[GenerationSession] error clearing MTP repair session: {}", e.getMessage());
             } finally {
                 mtpRepairSession = null;
-            }
-        }
-        if (mtpRepairBatchBinding != null) {
-            try {
-                mtpRepairBatchBinding.close();
-            } finally {
-                mtpRepairBatchBinding = null;
             }
         }
         if (mtpRepairBatchSession != null) {

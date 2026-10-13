@@ -113,6 +113,11 @@ public class Range extends DynamicCustomOp {
             this.to = tArguments.get(1).doubleValue();
             this.delta = tArguments.get(2).doubleValue();
         }
+
+        // calculateOutputDataTypes needs dataType back after deserialization
+        if(dArguments != null && !dArguments.isEmpty()) {
+            this.dataType = dArguments.get(0);
+        }
     }
 
     @Override

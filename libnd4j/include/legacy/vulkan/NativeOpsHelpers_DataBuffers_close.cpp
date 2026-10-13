@@ -44,6 +44,11 @@ std::atomic<int64_t> g_dbCloseNotOwner{0};
 std::atomic<int64_t> g_dbCloseDeviceError{0};
 std::atomic<int64_t> g_dbCloseDeleted{0};
 std::atomic<int64_t> g_dbCloseFreedBytes{0};
+// Owner-release calls that arrived while a frozen DSP plan still pinned the
+// buffer; not exposed via the 9-slot public diagnostics array (kept for
+// internal visibility, mirrors the CPU/CUDA backends' counter of the same
+// name).
+std::atomic<int64_t> g_dbCloseDeferredFrozen{0};
 
 void recordSuccessfulFree(size_t bytes) {
   g_dataBufferCount.fetch_sub(1, std::memory_order_relaxed);
@@ -51,6 +56,10 @@ void recordSuccessfulFree(size_t bytes) {
   g_dbCloseDeleted.fetch_add(1, std::memory_order_relaxed);
   g_dbCloseFreedBytes.fetch_add(static_cast<int64_t>(bytes),
                                std::memory_order_relaxed);
+}
+
+void recordDeferredFrozenRelease() {
+  g_dbCloseDeferredFrozen.fetch_add(1, std::memory_order_relaxed);
 }
 
 void restoreOpenAfterReleaseFailure(OpaqueDataBuffer* dataBuffer) {
@@ -89,8 +98,16 @@ void dbCloseGetDiagnostics(sd::LongType* outStats) {
   outStats[4] = g_dbCloseNoDataBuffer.load(std::memory_order_relaxed);
   outStats[5] = g_dbCloseNotOwner.load(std::memory_order_relaxed);
   outStats[6] = g_dbCloseDeviceError.load(std::memory_order_relaxed);
-  outStats[7] = g_dbCloseDeleted.load(std::memory_order_relaxed);
-  outStats[8] = g_dbCloseFreedBytes.load(std::memory_order_relaxed);
+  // A release deferred past this wrapper's own call (a frozen DSP plan still
+  // pinned the buffer when the owner let go of it) is counted by
+  // DataBuffer::recordOwnerRelease() once the plan's last removeFrozenRef()
+  // actually performs it -- fold that in here so index 7/8 report every
+  // owner-released buffer, not just the ones that happened to be unpinned
+  // already. See the doc comment on DataBuffer::recordOwnerRelease().
+  outStats[7] = g_dbCloseDeleted.load(std::memory_order_relaxed)
+                + sd::DataBuffer::ownerReleaseDeletedCount();
+  outStats[8] = g_dbCloseFreedBytes.load(std::memory_order_relaxed)
+                + sd::DataBuffer::ownerReleaseFreedBytes();
 }
 
 void dbCloseResetDiagnostics() {
@@ -103,6 +120,8 @@ void dbCloseResetDiagnostics() {
   g_dbCloseDeviceError.store(0, std::memory_order_relaxed);
   g_dbCloseDeleted.store(0, std::memory_order_relaxed);
   g_dbCloseFreedBytes.store(0, std::memory_order_relaxed);
+  g_dbCloseDeferredFrozen.store(0, std::memory_order_relaxed);
+  sd::DataBuffer::resetOwnerReleaseStats();
 }
 
 void dbClose(OpaqueDataBuffer* dataBuffer) {
@@ -145,20 +164,41 @@ void dbClose(OpaqueDataBuffer* dataBuffer) {
   }
 #endif
 
+  // DataBuffer::releaseForOwner() replaces the direct
+  // `buffer->freeGpuOnly(); delete buffer;` pair. If a frozen DSP plan still
+  // pins this buffer, throwIfFrozen() inside freeGpuOnly() would otherwise
+  // fire a LIFECYCLE VIOLATION here -- on this backend that exception used to
+  // propagate straight out of dbClose() (the GC-driven deallocator thread),
+  // poisoning the thread's native error context for whatever op runs next on
+  // it. Instead, releaseForOwner() defers the free + delete until the plan's
+  // last removeFrozenRef() drains the pin count to zero. Any OTHER exception
+  // (e.g. a genuine Vulkan device/queue error) still propagates via the
+  // catch block below exactly as before -- note invalidateDataBuffer() is
+  // only called AFTER releaseForOwner() returns normally (see comment at the
+  // bottom of this function), so a genuine exception still leaves the
+  // InteropDataBuffer retryable via restoreOpenAfterReleaseFailure(), same
+  // as before this change.
   try {
     // The public Vulkan lifecycle entry resolves the owning device from
     // VulkanMemoryPool, waits for its write event, retires the allocation in
     // queue order, and releases any primary storage before object deletion.
-    buffer->freeGpuOnly();
+    bool released = buffer->releaseForOwner(sd::DataBuffer::ReleaseKind::FREE_GPU_ONLY);
+    // Only reached if releaseForOwner() didn't throw -- safe to invalidate
+    // now regardless of `released`: on `false` (deferred), the owner is
+    // still gone for good, ownership of the eventual free/delete has just
+    // transferred to removeFrozenRef(); on `true` the free already ran.
+    dataBuffer->invalidateDataBuffer();
+    if (released) {
+      delete buffer;
+      recordSuccessfulFree(bytes);
+    } else {
+      recordDeferredFrozenRelease();
+    }
   } catch (...) {
     g_dbCloseDeviceError.fetch_add(1, std::memory_order_relaxed);
     restoreOpenAfterReleaseFailure(dataBuffer);
     throw;
   }
-
-  dataBuffer->invalidateDataBuffer();
-  delete buffer;
-  recordSuccessfulFree(bytes);
 }
 
 void dbFreeBuffersOnly(OpaqueDataBuffer* dataBuffer) {
@@ -166,17 +206,24 @@ void dbFreeBuffersOnly(OpaqueDataBuffer* dataBuffer) {
   size_t bytes = 0;
   if (!claimOwnedBuffer(dataBuffer, buffer, bytes)) return;
 
+  // See dbClose() above: releaseForOwner() defers the free + delete instead
+  // of throwing/freeing out from under a still-pinning frozen DSP plan;
+  // invalidateDataBuffer() only runs once releaseForOwner() returns
+  // normally, preserving the retry-on-genuine-exception contract.
   try {
-    buffer->freeGpuOnly();
+    bool released = buffer->releaseForOwner(sd::DataBuffer::ReleaseKind::FREE_GPU_ONLY);
+    dataBuffer->invalidateDataBuffer();
+    if (released) {
+      delete buffer;
+      recordSuccessfulFree(bytes);
+    } else {
+      recordDeferredFrozenRelease();
+    }
   } catch (...) {
     g_dbCloseDeviceError.fetch_add(1, std::memory_order_relaxed);
     restoreOpenAfterReleaseFailure(dataBuffer);
     throw;
   }
-
-  dataBuffer->invalidateDataBuffer();
-  delete buffer;
-  recordSuccessfulFree(bytes);
 }
 
 void dbFreeBuffersOnStream(OpaqueDataBuffer* dataBuffer, void* stream) {
@@ -184,19 +231,28 @@ void dbFreeBuffersOnStream(OpaqueDataBuffer* dataBuffer, void* stream) {
   size_t bytes = 0;
   if (!claimOwnedBuffer(dataBuffer, buffer, bytes)) return;
 
+  // See dbClose() above. The real `stream` is used only on the synchronous
+  // (not-frozen) path; releaseForOwner() never replays a caller-supplied
+  // stream pointer on the deferred path, since it may no longer be live by
+  // the time a frozen plan's last removeFrozenRef() drains the pin count to
+  // zero. invalidateDataBuffer() only runs once releaseForOwner() returns
+  // normally, preserving the retry-on-genuine-exception contract.
   try {
     // Vulkan validates that the opaque stream belongs to the allocation's
     // owning device and retires the allocation in that stream's queue order.
-    buffer->freeGpuOnStream(stream);
+    bool released = buffer->releaseForOwner(sd::DataBuffer::ReleaseKind::FREE_GPU_ON_STREAM, stream);
+    dataBuffer->invalidateDataBuffer();
+    if (released) {
+      delete buffer;
+      recordSuccessfulFree(bytes);
+    } else {
+      recordDeferredFrozenRelease();
+    }
   } catch (...) {
     g_dbCloseDeviceError.fetch_add(1, std::memory_order_relaxed);
     restoreOpenAfterReleaseFailure(dataBuffer);
     throw;
   }
-
-  dataBuffer->invalidateDataBuffer();
-  delete buffer;
-  recordSuccessfulFree(bytes);
 }
 
 bool dbIsOwner(OpaqueDataBuffer* dataBuffer) {

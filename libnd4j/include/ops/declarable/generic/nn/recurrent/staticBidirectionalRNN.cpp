@@ -147,7 +147,8 @@ CUSTOM_OP_IMPL(static_bidirectional_rnn, 7, 3, false, 0, 0) {
   helpers::rnnTimeLoop(block.launchContext(), revOut, WxBW, WhBW, bBW, h0BW, maxTimeStep, hBW, hBWFinal);
 
   // reverse hBW
-  auto hBWcopy = new NDArray(*hBW);
+  // dup(), not the copy constructor: that makes a view, and reverseSequence would then reverse hBW into itself
+  auto hBWcopy = hBW->dup();
   helpers::reverseSequence(block.launchContext(), hBWcopy, seqLen, hBW, 0, 1);
 
   // concatenate hFW and hBW along last third dimension

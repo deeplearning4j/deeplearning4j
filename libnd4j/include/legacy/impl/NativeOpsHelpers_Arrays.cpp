@@ -26,6 +26,8 @@
 #endif
 
 #include <array/ArrayOptions.h>
+#include <execution/LaunchContext.h>
+#include <system/common.h>
 #include <graph/DspDiagnostics.h>
 #include <helpers/ConstantTadHelper.h>
 #include <legacy/NativeOps.h>
@@ -86,6 +88,7 @@ std::mutex g_dataBufferMutex;
 
 #include <execution/Threads.h>
 #include <graph/Context.h>
+#include <graph/RandomGeneratorDeviceState.h>
 #include <helpers/ConstantTadHelper.h>
 #include <helpers/DebugHelper.h>
 
@@ -352,9 +355,104 @@ OpaqueNDArray createOpaqueNDArray(OpaqueDataBuffer *shapeInfo,
   return ret;
 }
 
+OpaqueNDArray dupNDArray(OpaqueNDArray array, char order) {
+  try {
+    if (array == nullptr) THROW_EXCEPTION("dupNDArray: the source array is null");
+    sd::NDArray* copy = array->dup(order, false);
+    if (copy == nullptr) THROW_EXCEPTION("dupNDArray: NDArray::dup returned null");
+    // The caller frees the copy with deleteNDArray, which decrements the live OpaqueNDArray count.
+    g_opaqueArrayCount.fetch_add(1, std::memory_order_relaxed);
+    return copy;
+  } catch (const std::exception& e) {
+    safeSetErrorContext(1, e.what());
+    return nullptr;
+  }
+}
+
+void assignNDArray(OpaqueNDArray target, OpaqueNDArray source) {
+  try {
+    if (target == nullptr) THROW_EXCEPTION("assignNDArray: the target array is null");
+    if (source == nullptr) THROW_EXCEPTION("assignNDArray: the source array is null");
+    target->assign(source);
+  } catch (const std::exception& e) {
+    safeSetErrorContext(1, e.what());
+  }
+}
+
+void syncNDArrayToHost(OpaqueNDArray array) {
+  try {
+    if (array == nullptr) THROW_EXCEPTION("syncNDArrayToHost: the array is null");
+    array->syncToHost();
+  } catch (const std::exception& e) {
+    safeSetErrorContext(1, e.what());
+  }
+}
+
 
 void copyBuffer(OpaqueDataBuffer *target, long n,  OpaqueDataBuffer *from, long fromOffset, long targetOffset) {
   sd::DataBuffer::memcpy(target->dataBuffer(), from->dataBuffer(), fromOffset, targetOffset, n);
+}
+
+int copyBufferFromNDArray(OpaqueDataBuffer* target, sd::LongType n, OpaqueNDArray from,
+                          sd::LongType fromOffset, sd::LongType targetOffset) {
+  try {
+    if (target == nullptr || from == nullptr)
+      THROW_EXCEPTION("copyBufferFromNDArray: null copy operand");
+    if (n < 0 || fromOffset < 0 || targetOffset < 0 || fromOffset > from->lengthOf())
+      THROW_EXCEPTION("copyBufferFromNDArray: invalid copy range");
+    const sd::LongType count = n == 0 ? from->lengthOf() - fromOffset : n;
+    if (count > from->lengthOf() - fromOffset)
+      THROW_EXCEPTION("copyBufferFromNDArray: source view range exceeded");
+    if (count == 0) return 0;
+    auto* source = from->dataBuffer();
+    auto* destination = target->dataBuffer();
+    if (source == nullptr || destination == nullptr || source->isClosed() || destination->isClosed())
+      THROW_EXCEPTION("copyBufferFromNDArray: closed or missing storage");
+    auto* shapeInfo = from->shapeInfo();
+    if (from->isS()) THROW_EXCEPTION("copyBufferFromNDArray: variable-width string storage is unsupported");
+    if (shapeInfo == nullptr || from->dataType() != source->getDataType() ||
+        source->getDataType() != destination->getDataType())
+      THROW_EXCEPTION("copyBufferFromNDArray: descriptor/storage dtype mismatch");
+    const auto width = static_cast<sd::LongType>(from->sizeOfT());
+    if (width == 0 || source->getLenInBytes() < 0 || destination->getLenInBytes() < 0 ||
+        source->getLenInBytes() % width != 0 || destination->getLenInBytes() % width != 0)
+      THROW_EXCEPTION("copyBufferFromNDArray: invalid element/storage size");
+    const auto sourceElements = static_cast<sd::LongType>(source->getLenInBytes() / width);
+    const auto destinationElements = static_cast<sd::LongType>(destination->getLenInBytes() / width);
+    const sd::LongType baseOffset = from->offset();
+    if (baseOffset < 0 || baseOffset > sourceElements || fromOffset > sourceElements - baseOffset ||
+        targetOffset > destinationElements)
+      THROW_EXCEPTION("copyBufferFromNDArray: allocation range exceeded");
+    // Publication keeps the native descriptor's strides. A whole strided view
+    // needs its reachable STORAGE span, not lengthOf() bytes. Bound each term
+    // before multiplication/addition; never use ews as a contiguity proof.
+    sd::LongType span = 1;
+    const sd::LongType available = sourceElements - baseOffset;
+    for (int d = 0; d < from->rankOf(); ++d) {
+      const auto dimension = from->sizeAt(d);
+      const auto stride = from->stridesOf()[d];
+      if (dimension <= 0 || stride < 0 || span > available ||
+          (stride != 0 && dimension - 1 > (available - span) / stride))
+        THROW_EXCEPTION("copyBufferFromNDArray: invalid or out-of-allocation view geometry");
+      span += (dimension - 1) * stride;
+    }
+    const bool dense = shape::strideDescendingCAscendingF(shapeInfo);
+    if (!dense && (fromOffset != 0 || count != from->lengthOf()))
+      THROW_EXCEPTION("copyBufferFromNDArray: partial strided storage copy is undefined");
+    const sd::LongType storageCount = dense ? count : span;
+    if (storageCount > sourceElements - baseOffset - fromOffset ||
+        storageCount > destinationElements - targetOffset)
+      THROW_EXCEPTION("copyBufferFromNDArray: allocation range exceeded");
+    // Keep the original DataBuffer identity and pending events. This does not
+    // establish ownership of borrowed physical storage. DataBuffer::memcpy uses
+    // unshifted storage: apply the NDArray displacement exactly ONCE here, never
+    // wrap specialBuffer()/buffer() (already shifted) in another DataBuffer.
+    sd::DataBuffer::memcpy(destination, source, baseOffset + fromOffset, targetOffset, storageCount);
+    return 0;
+  } catch (const std::exception& e) {
+    safeSetErrorContext(1, e.what());
+    return -1;
+  }
 }
 
 
@@ -631,6 +729,16 @@ sd::Pointer getConstantShapeBufferPrimary(OpaqueConstantShapeBuffer dbf) {
 
 sd::Pointer getConstantShapeBufferSpecial(OpaqueConstantShapeBuffer dbf) { return const_cast<sd::LongType *>(dbf->special()); }
 
+int getConstantShapeBufferRefCount(OpaqueConstantShapeBuffer dbf) {
+  if (dbf == nullptr) {
+    return -1;
+  }
+  if (!dbf->isValid()) {
+    return -1;
+  }
+  return dbf->getRefCount();
+}
+
 const char* getConstantShapeBufferStackTrace(OpaqueConstantShapeBuffer buffer) {
   if (buffer == nullptr) {
     return "ConstantShapeBuffer is null";
@@ -805,55 +913,87 @@ OpaqueRandomGenerator* createRandomGenerator(sd::LongType rootSeed, sd::LongType
 #endif
 }
 
-sd::LongType getRandomGeneratorRootState(OpaqueRandomGenerator* ptr) { return ptr->rootState(); }
+// Host reads and writes of a generator. On CUDA a generator used by a captured CUDA graph also
+// owns a device-resident copy that graph replays advance (graph/RandomGeneratorDeviceState.h):
+// reads catch the host value up on demand (no wait unless a replay ran since the last read),
+// writes schedule an ordered device write before the generator's next device use. Both are
+// no-ops on other backends and for generators that were never captured.
+sd::LongType getRandomGeneratorRootState(OpaqueRandomGenerator* ptr) {
+  // The root state never advances on the device (rewindH moves the node state only, and
+  // device-side assignments set the destination's host root), so the host root is always
+  // current: no read-back.
+  return ptr->rootState();
+}
 
-sd::LongType getRandomGeneratorNodeState(OpaqueRandomGenerator* ptr) { return ptr->nodeState(); }
+sd::LongType getRandomGeneratorNodeState(OpaqueRandomGenerator* ptr) {
+  sd::graph::randomStateSyncToHost(ptr);
+  return ptr->nodeState();
+}
 
 void setRandomGeneratorStates(OpaqueRandomGenerator* ptr, sd::LongType rootSeed, sd::LongType nodeSeed) {
   ptr->setStates(rootSeed, nodeSeed);
+  sd::graph::randomStateHostWritten(ptr);
 }
 
 float getRandomGeneratorRelativeFloat(OpaqueRandomGenerator* ptr, sd::LongType index) {
+  sd::graph::randomStateSyncToHost(ptr);
   return ptr->relativeT<float>(index);
 }
 
 double getRandomGeneratorRelativeDouble(OpaqueRandomGenerator* ptr, sd::LongType index) {
+  sd::graph::randomStateSyncToHost(ptr);
   return ptr->relativeT<double>(index);
 }
 
-int getRandomGeneratorRelativeInt(OpaqueRandomGenerator* ptr, sd::LongType index) { return ptr->relativeInt(index); }
+int getRandomGeneratorRelativeInt(OpaqueRandomGenerator* ptr, sd::LongType index) {
+  sd::graph::randomStateSyncToHost(ptr);
+  return ptr->relativeInt(index);
+}
 
 sd::LongType getRandomGeneratorRelativeLong(OpaqueRandomGenerator* ptr, sd::LongType index) {
+  sd::graph::randomStateSyncToHost(ptr);
   return ptr->relativeLong(index);
 }
 
 int getRandomGeneratorNextInt(OpaqueRandomGenerator* ptr) {
   // to nullify  _nodeState._long ^= (steps ^ 0xdeadbeef);
   // we will use step = 0xdeadbeef
+  sd::graph::randomStateSyncToHost(ptr);
   auto result = ptr->relativeInt(1);
   ptr->rewindH(0xdeadbeef);
+  sd::graph::randomStateHostWritten(ptr);
   return result;
 }
 
 sd::LongType getRandomGeneratorNextLong(OpaqueRandomGenerator* ptr) {
+  sd::graph::randomStateSyncToHost(ptr);
   auto result = ptr->relativeLong(1);
   ptr->rewindH(0xdeadbeef);
+  sd::graph::randomStateHostWritten(ptr);
   return result;
 }
 
 float getRandomGeneratorNextFloat(OpaqueRandomGenerator* ptr) {
+  sd::graph::randomStateSyncToHost(ptr);
   auto result = ptr->relativeT<float>(1);
   ptr->rewindH(0xdeadbeef);
+  sd::graph::randomStateHostWritten(ptr);
   return result;
 }
 
 double getRandomGeneratorNextDouble(OpaqueRandomGenerator* ptr) {
+  sd::graph::randomStateSyncToHost(ptr);
   auto result = ptr->relativeT<double>(1);
   ptr->rewindH(0xdeadbeef);
+  sd::graph::randomStateHostWritten(ptr);
   return result;
 }
 
-void deleteRandomGenerator(OpaqueRandomGenerator* ptr) { delete ptr; }
+void deleteRandomGenerator(OpaqueRandomGenerator* ptr) {
+  // Graphs that captured this generator keep its device copy (orphaned) until they are destroyed.
+  sd::graph::randomStateRelease(ptr);
+  delete ptr;
+}
 
 
 /**

@@ -58,8 +58,7 @@ public class FlashAttentionBp extends DynamicCustomOp {
         super(wrapFilterNull(query, key, value, gradOutput), null);
         this.isCausal = isCausal;
         this.scale = scale;
-        addIArgument(isCausal ? 1 : 0);
-        addTArgument(scale);
+        addArguments();
     }
 
     /**
@@ -70,8 +69,7 @@ public class FlashAttentionBp extends DynamicCustomOp {
         super(null, sd, new SDVariable[]{query, key, value, gradOutput}, false);
         this.isCausal = isCausal;
         this.scale = scale;
-        addIArgument(isCausal ? 1 : 0);
-        addTArgument(scale);
+        addArguments();
     }
 
     /**
@@ -92,15 +90,24 @@ public class FlashAttentionBp extends DynamicCustomOp {
         super(null, sd, new SDVariable[]{query, key, value, gradOutput, forwardOutput, softmaxLse}, false);
         this.isCausal = isCausal;
         this.scale = scale;
-        addIArgument(isCausal ? 1 : 0);
+        addArguments();
+    }
+
+    /**
+     * The native op reads T_ARG(0) scale and B_ARG(0) isCausal, like the forward op; its optional
+     * INT_ARG(0)/INT_ARG(1) are the head counts, which it takes from the query/key shapes when absent.
+     * Handing isCausal over as INT_ARG(0) made the op read it as the head count and run causal always.
+     */
+    private void addArguments() {
         addTArgument(scale);
+        addBArgument(isCausal);
     }
 
     @Override
     public void configureFromArguments() {
         super.configureFromArguments();
-        if (!iArguments.isEmpty()) {
-            this.isCausal = iArguments.get(0) != 0;
+        if (!bArguments.isEmpty()) {
+            this.isCausal = bArguments.get(0);
         }
         if (!tArguments.isEmpty()) {
             this.scale = tArguments.get(0);

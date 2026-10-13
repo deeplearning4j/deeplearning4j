@@ -37,6 +37,12 @@
     <properties>
         <skipPublishing>false</skipPublishing>
         <module.name>nd4j.hexagon</module.name>
+        <hexagon.resource.platform>${javacpp.platform}${javacpp.platform.extension}</hexagon.resource.platform>
+        <javacpp.build.output.path>${project.build.outputDirectory}/org/nd4j/linalg/hexagon/bindings/${hexagon.resource.platform}</javacpp.build.output.path>
+        <libnd4jhome>${project.basedir}/../../../../libnd4j</libnd4jhome>
+        <libnd4j.outputPath>${libnd4jhome}/blasbuild/hexagon</libnd4j.outputPath>
+        <!-- Override only for parser-only Java packaging, never native library selection. -->
+        <libnd4j.parserOutputPath>${libnd4j.outputPath}</libnd4j.parserOutputPath>
     </properties>
 
     <dependencies>
@@ -128,12 +134,38 @@
                         </manifestEntries>
                     </archive>
                 </configuration>
+                <executions>
+                    <execution>
+                        <id>default-jar</id>
+                        <configuration>
+                            <excludes>
+                                <exclude>org/nd4j/linalg/hexagon/bindings/${hexagon.resource.platform}/**</exclude>
+                                <exclude>META-INF/native-image/${hexagon.resource.platform}/**</exclude>
+                            </excludes>
+                        </configuration>
+                    </execution>
+                    <execution>
+                        <id>hexagon-native</id>
+                        <phase>package</phase>
+                        <goals><goal>jar</goal></goals>
+                        <configuration>
+                            <classifier>${hexagon.resource.platform}</classifier>
+                            <skipIfEmpty>true</skipIfEmpty>
+                            <includes>
+                                <include>org/nd4j/linalg/hexagon/bindings/${hexagon.resource.platform}/*.so*</include>
+                                <include>org/nd4j/linalg/hexagon/bindings/${hexagon.resource.platform}/*.dylib</include>
+                                <include>org/nd4j/linalg/hexagon/bindings/${hexagon.resource.platform}/*.dll</include>
+                                <include>META-INF/native-image/${hexagon.resource.platform}/**</include>
+                            </includes>
+                        </configuration>
+                    </execution>
+                </executions>
             </plugin>
         </plugins>
     </build>
 
     <profiles>
-        <!-- Generate source declarations without requiring a Hexagon native toolchain. -->
+        <!-- Parser-only builds use javacpp.compiler.skip; native builds compile the JNI bridge. -->
         <profile>
             <id>javacpp</id>
             <activation><property><name>javacpp.generate</name></property></activation>
@@ -157,9 +189,18 @@
                                 <classPath>${project.build.outputDirectory}</classPath>
                             </classPaths>
                             <includePaths>
-                                <includePath>${libnd4j.outputPath}/include</includePath>
-                                <includePath>${project.basedir}/../../../../libnd4j/include</includePath>
+                                <includePath>${libnd4j.parserOutputPath}/include</includePath>
+                                <includePath>${libnd4j.outputPath}/flatbuffers-src/include</includePath>
+                                <includePath>${libnd4jhome}/include</includePath>
                             </includePaths>
+                            <linkPaths><linkPath>${libnd4j.outputPath}</linkPath></linkPaths>
+                            <compilerOptions>
+                                <!-- Hexagon currently exports the sd_cpu ABI namespace, not sd_hexagon.
+                                     This selects its symbol ABI, not a CPU execution fallback. -->
+                                <compilerOption>-DSD_BACKEND_NAMESPACE=sd_cpu</compilerOption>
+                                <compilerOption>-DSD_BACKEND_NAMESPACE_CONFIGURED=1</compilerOption>
+                                <compilerOption>-Wl,--no-undefined</compilerOption>
+                            </compilerOptions>
                         </configuration>
                         <executions>
                             <execution>
@@ -170,6 +211,19 @@
                                     <skip>${javacpp.parser.skip}</skip>
                                     <outputDirectory>${project.build.sourceDirectory}</outputDirectory>
                                     <classOrPackageName>org.nd4j.presets.hexagon.Nd4jHexagonPresets</classOrPackageName>
+                                </configuration>
+                            </execution>
+                            <execution>
+                                <id>javacpp-compiler</id>
+                                <phase>process-classes</phase>
+                                <goals><goal>build</goal></goals>
+                                <configuration>
+                                    <skip>${javacpp.compiler.skip}</skip>
+                                    <classOrPackageName>org.nd4j.linalg.hexagon.bindings.Nd4jHexagon</classOrPackageName>
+                                    <copyLibs>true</copyLibs>
+                                    <copyResources>false</copyResources>
+                                    <configDirectory>${project.build.outputDirectory}/META-INF/native-image/${hexagon.resource.platform}/</configDirectory>
+                                    <outputDirectory>${javacpp.build.output.path}</outputDirectory>
                                 </configuration>
                             </execution>
                         </executions>

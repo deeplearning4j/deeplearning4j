@@ -38,6 +38,7 @@
 
 #include <cuda_runtime.h>
 #include <math/templatemath.h>
+#include <memory/cuda/CudaMemoryPool.h>
 #include <ops/declarable/helpers/sparse_segment_max.h>
 #include <system/op_boilerplate.h>
 #include <types/bfloat16.h>
@@ -199,7 +200,12 @@ static void csrSegmentMaxBpCuda_(NDArray& colIdx, NDArray& rowPtr, NDArray& xArr
   const LongType ds1  = dX.strideAt(1);
 
   // Zero dX on the context stream before scatter-accumulation
-  cudaMemsetAsync(dxBuf, 0, sizeof(X) * static_cast<size_t>(dX.lengthOf()), *stream);
+  {
+    const cudaError_t s = sd::memory::CudaMemoryPool::memsetAsync(
+        dxBuf, 0, sizeof(X) * static_cast<size_t>(dX.lengthOf()), *stream);
+    if (s != cudaSuccess)
+      THROW_EXCEPTION(("csr_segment_max_bp: zeroing dX failed: " + std::string(cudaGetErrorString(s))).c_str());
+  }
 
   const LongType total = rows * f;
   if (total == 0) return;

@@ -25,6 +25,7 @@
 #include <graph/DspAnalysisUtils.h>
 #include <helpers/logger.h>
 #include <system/Environment.h>
+#include <system/common.h>
 
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/IR/BuiltinOps.h"

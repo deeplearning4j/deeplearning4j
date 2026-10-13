@@ -29,9 +29,11 @@ import org.nd4j.common.tests.tags.TagNames;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.buffer.factory.DataBufferFactory;
+import org.nd4j.linalg.factory.NDArrayFactory;
 import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.linalg.factory.Nd4jBackend;
+import org.nd4j.nativeblas.OpaqueDataBuffer;
 
-import java.io.InputStream;
 import java.util.Properties;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -62,39 +64,36 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 public class VulkanDataBufferFactoryTest {
 
     private static final String VULKAN_BACKEND_CLASS   = "org.nd4j.linalg.vulkan.VulkanBackend";
-    private static final String VULKAN_BINDINGS_CLASS  = "org.nd4j.linalg.vulkan.bindings.Nd4jVulkan";
     private static final String VULKAN_FACTORY_CLASS   = "org.nd4j.linalg.vulkan.VulkanDataBufferFactory";
     private static final String VULKAN_NDARRAY_FACTORY = "org.nd4j.linalg.vulkan.VulkanNDArrayFactory";
-    private static final String LINALG_PROPS           = "/nd4j-vulkan.properties";
 
-    private static boolean vulkanClassAvailable = false;
+    /** The SPI-registered VulkanBackend, or null when nd4j-vulkan is not on the classpath. */
+    private static Nd4jBackend vulkanBackend;
     private static boolean vulkanDevicePresent  = false;
 
     @BeforeAll
     static void probeVulkan() {
-        try {
-            Class.forName(VULKAN_BACKEND_CLASS);
-            vulkanClassAvailable = true;
-        } catch (ClassNotFoundException e) {
-            log.warn("VulkanDataBufferFactoryTest: VulkanBackend not on classpath — run with -Ptest-vulkan");
+        vulkanBackend = RegisteredBackends.byClassName(VULKAN_BACKEND_CLASS);
+        if (vulkanBackend == null) {
+            log.warn("VulkanDataBufferFactoryTest: VulkanBackend not registered — run with -Ptest-vulkan");
             return;
         }
+        // Independent of canRun(): count devices on a fresh packaged binding
         try {
-            Class<?> bindings = Class.forName(VULKAN_BINDINGS_CLASS);
-            Object nativeOps  = bindings.getDeclaredConstructor().newInstance();
-            int count = (int) bindings.getMethod("getAvailableDevices").invoke(nativeOps);
+            int count = vulkanBackend.createNativeOps().getAvailableDevices();
             vulkanDevicePresent = (count > 0);
             log.info("VulkanDataBufferFactoryTest: vulkanClassAvailable=true, deviceCount={}", count);
-        } catch (Exception e) {
+        } catch (Exception | LinkageError e) {
             log.info("VulkanDataBufferFactoryTest: bindings unavailable ({}) — device legs skip",
                     e.getClass().getSimpleName());
             vulkanDevicePresent = false;
         }
     }
 
-    private static void requireVulkanClass() {
-        assumeTrue(vulkanClassAvailable,
+    private static Nd4jBackend requireVulkanClass() {
+        assumeTrue(vulkanBackend != null,
                 "VulkanBackend not on classpath — run with -Ptest-vulkan.");
+        return vulkanBackend;
     }
 
     private static void requireVulkanDevice() {
@@ -117,15 +116,8 @@ public class VulkanDataBufferFactoryTest {
      */
     @Test
     @DisplayName("(contract) nd4j-vulkan.properties: factory keys point at Vulkan classes")
-    void testPropertiesKeysFlipped() throws Exception {
-        requireVulkanClass();
-
-        Class<?> backendClass = Class.forName(VULKAN_BACKEND_CLASS);
-        Properties props = new Properties();
-        try (InputStream is = backendClass.getResourceAsStream(LINALG_PROPS)) {
-            assertNotNull(is, LINALG_PROPS + " must be packaged in the nd4j-vulkan jar");
-            props.load(is);
-        }
+    void testPropertiesKeysFlipped() {
+        Properties props = requireVulkanClass().loadConfiguration();
 
         // databufferfactory must not be the cpu.nativecpu stub any more.
         String dbf = props.getProperty("databufferfactory");
@@ -161,44 +153,45 @@ public class VulkanDataBufferFactoryTest {
      */
     @Test
     @DisplayName("(contract) VulkanDataBufferFactory is loadable and instantiable")
-    void testFactoryClassInstantiates() throws Exception {
-        requireVulkanClass();
+    void testFactoryClassInstantiates() {
+        Nd4jBackend backend = requireVulkanClass();
 
-        Class<?> factoryClass = assertDoesNotThrow(
-                () -> Class.forName(VULKAN_FACTORY_CLASS),
-                "VulkanDataBufferFactory must be on the classpath when -Ptest-vulkan is active");
-        assertNotNull(factoryClass, "Class.forName returned null for " + VULKAN_FACTORY_CLASS);
-
-        // Must instantiate without error — the Nd4j init path does this reflectively.
-        Object factory = assertDoesNotThrow(
-                () -> factoryClass.getDeclaredConstructor().newInstance(),
+        // Must instantiate without error — built through the same no-arg constructor Nd4j init uses.
+        DataBufferFactory factory = assertDoesNotThrow(backend::createDataBufferFactory,
                 "VulkanDataBufferFactory() no-arg constructor must not throw");
         assertNotNull(factory, "No-arg constructor returned null");
-        assertTrue(factory instanceof DataBufferFactory,
-                "VulkanDataBufferFactory must implement DataBufferFactory. "
-                        + "Actual supertype chain: " + factoryClass.getSuperclass().getName());
+        assertEquals(VULKAN_FACTORY_CLASS, factory.getClass().getName(),
+                "databufferfactory must construct VulkanDataBufferFactory");
         log.info("VulkanDataBufferFactory instantiated as: {}", factory.getClass().getName());
     }
 
     /**
      * VulkanNDArrayFactory must also be loadable and instantiable (companion to the
-     * databufferfactory flip).
+     * databufferfactory flip). It binds the Vulkan runtime, so it must construct on a device
+     * box and fail closed (never silently degrade) on a 0-device box.
      */
     @Test
     @DisplayName("(contract) VulkanNDArrayFactory is loadable and instantiable")
-    void testNDArrayFactoryClassInstantiates() throws Exception {
-        requireVulkanClass();
+    void testNDArrayFactoryClassInstantiates() {
+        Nd4jBackend backend = requireVulkanClass();
 
-        Class<?> nfClass = assertDoesNotThrow(
-                () -> Class.forName(VULKAN_NDARRAY_FACTORY),
-                "VulkanNDArrayFactory must be on the classpath when -Ptest-vulkan is active");
-        assertNotNull(nfClass, "Class.forName returned null for " + VULKAN_NDARRAY_FACTORY);
-
-        Object nf = assertDoesNotThrow(
-                () -> nfClass.getDeclaredConstructor().newInstance(),
-                "VulkanNDArrayFactory() no-arg constructor must not throw");
-        assertNotNull(nf, "No-arg constructor returned null");
-        log.info("VulkanNDArrayFactory instantiated as: {}", nf.getClass().getName());
+        if (vulkanDevicePresent) {
+            // Built through the same (DataType, char) constructor Nd4j init uses.
+            NDArrayFactory nf = assertDoesNotThrow(
+                    () -> backend.createNDArrayFactory(DataType.FLOAT, 'c'),
+                    "VulkanNDArrayFactory(DataType, char) constructor must not throw on a device box");
+            assertNotNull(nf, "Constructor returned null");
+            assertEquals(VULKAN_NDARRAY_FACTORY, nf.getClass().getName(),
+                    "ndarrayfactory.class must construct VulkanNDArrayFactory");
+            log.info("VulkanNDArrayFactory instantiated as: {}", nf.getClass().getName());
+        } else {
+            IllegalStateException failure = assertThrows(IllegalStateException.class,
+                    () -> backend.createNDArrayFactory(DataType.FLOAT, 'c'),
+                    "VulkanNDArrayFactory must fail closed without a Vulkan device");
+            assertTrue(failure.getMessage().contains(VULKAN_NDARRAY_FACTORY),
+                    "Failure must name the factory class: " + failure.getMessage());
+            log.info("VulkanNDArrayFactory fails closed on a 0-device box: {}", failure.getMessage());
+        }
     }
 
     /**
@@ -209,11 +202,8 @@ public class VulkanDataBufferFactoryTest {
      */
     @Test
     @DisplayName("(contract) VulkanDataBufferFactory.createFloat produces a valid DataBuffer")
-    void testFactoryCreateFloatBuffer() throws Exception {
-        requireVulkanClass();
-
-        Class<?> factoryClass = Class.forName(VULKAN_FACTORY_CLASS);
-        DataBufferFactory factory = (DataBufferFactory) factoryClass.getDeclaredConstructor().newInstance();
+    void testFactoryCreateFloatBuffer() {
+        DataBufferFactory factory = requireVulkanClass().createDataBufferFactory();
 
         DataBuffer buf = assertDoesNotThrow(
                 () -> factory.createFloat(16L),
@@ -231,11 +221,8 @@ public class VulkanDataBufferFactoryTest {
      */
     @Test
     @DisplayName("(contract) VulkanDataBufferFactory.create handles common dtypes")
-    void testFactoryCreateCommonDtypes() throws Exception {
-        requireVulkanClass();
-
-        Class<?> factoryClass = Class.forName(VULKAN_FACTORY_CLASS);
-        DataBufferFactory factory = (DataBufferFactory) factoryClass.getDeclaredConstructor().newInstance();
+    void testFactoryCreateCommonDtypes() {
+        DataBufferFactory factory = requireVulkanClass().createDataBufferFactory();
 
         for (DataType dt : new DataType[]{DataType.FLOAT, DataType.DOUBLE, DataType.INT,
                 DataType.LONG, DataType.HALF, DataType.BOOL}) {
@@ -257,12 +244,10 @@ public class VulkanDataBufferFactoryTest {
      */
     @Test
     @DisplayName("(contract) VulkanBackend.canRun() is unchanged after factory key flip")
-    void testBackendCanRunUnchangedAfterFlip() throws Exception {
-        requireVulkanClass();
+    void testBackendCanRunUnchangedAfterFlip() {
+        Nd4jBackend backend = requireVulkanClass();
 
-        Class<?> backendClass = Class.forName(VULKAN_BACKEND_CLASS);
-        Object backend = backendClass.getDeclaredConstructor().newInstance();
-        boolean canRun = (Boolean) backendClass.getMethod("canRun").invoke(backend);
+        boolean canRun = assertDoesNotThrow(backend::canRun, "VulkanBackend.canRun() must not throw");
         log.info("VulkanBackend.canRun() after factory key flip = {}", canRun);
 
         // Verify canRun() == (device present) — the contract from VulkanBackendSmokeTest.
@@ -288,7 +273,7 @@ public class VulkanDataBufferFactoryTest {
      */
     @Test
     @DisplayName("(device) Nd4j.getDataBufferFactory() is VulkanDataBufferFactory on a device box")
-    void testNd4jUsesVulkanFactory() throws Exception {
+    void testNd4jUsesVulkanFactory() {
         requireVulkanDevice();
 
         DataBufferFactory factory = Nd4j.getDataBufferFactory();
@@ -312,7 +297,7 @@ public class VulkanDataBufferFactoryTest {
      */
     @Test
     @DisplayName("(device) DataBuffer created via Nd4j (VulkanFactory path) supports dual-buffer sync")
-    void testNd4jBufferSupportsDualBufferSync() throws Exception {
+    void testNd4jBufferSupportsDualBufferSync() {
         requireVulkanDevice();
 
         // Allocate via Nd4j (goes through VulkanDataBufferFactory → DefaultDataBufferFactory
@@ -323,7 +308,7 @@ public class VulkanDataBufferFactoryTest {
         assertEquals(64L, buf.length());
 
         // The underlying OpaqueDataBuffer must support the dual-buffer surface.
-        org.nd4j.nativeblas.OpaqueDataBuffer odb = buf.opaqueBuffer();
+        OpaqueDataBuffer odb = buf.opaqueBuffer();
         assertNotNull(odb, "DataBuffer.opaqueBuffer() must not be null");
         assertFalse(odb.isNull(), "OpaqueDataBuffer handle must not be null");
 

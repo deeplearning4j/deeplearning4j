@@ -31,7 +31,7 @@ namespace ops {
 namespace platforms {
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_IMPL(avgpool2d, ENGINE_CPU) {
+PLATFORM_IMPL(avgpool2d, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 
@@ -89,7 +89,7 @@ PLATFORM_IMPL(avgpool2d, ENGINE_CPU) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(avgpool2d, ENGINE_CPU) {
+PLATFORM_CHECK(avgpool2d, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
   const sd::LongType dH = INT_ARG(6);

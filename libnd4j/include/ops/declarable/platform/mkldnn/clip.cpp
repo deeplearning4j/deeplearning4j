@@ -25,49 +25,58 @@
 #include <helpers/MKLDNNStream.h>
 #include <ops/declarable/OpRegistrator.h>
 #include <ops/declarable/PlatformHelper.h>
+#include <ops/declarable/platform/legacy_transform_edges.h>
 #include <system/platform_boilerplate.h>
 
-#include "mkldnnEltwise.h"
+#include <limits>
 
-using namespace dnnl;
+#include "mkldnnEltwise.h"
 
 namespace sd {
 namespace ops {
 namespace platforms {
 
 //////////////////////////////////////////////////////////////////////
-static void clipMKLDNN(NDArray* x, NDArray* z, float minVal, float maxVal) {
-  dnnl::memory::dims shape = *x->getShapeAsFlatVector();
+// clipbyvalue (generic transforms/clip_by_value.cpp, helpers::clipByValue):
+// z = x > right ? T(right) : x < left ? T(left) : x. NaN stays NaN. The bounds come from
+//  - T_ARG(0), T_ARG(1) when the op has fewer than 3 inputs and t-arguments; native requires left < right;
+//  - otherwise INPUT_VARIABLE(1), INPUT_VARIABLE(2) read as e<T>(0) in the input's storage type,
+//    with no ordering requirement (left > right makes native return right above right, left elsewhere).
+// readClipBounds mirrors that selection and reports false wherever native would reject the call, so the
+// CHECK leaves those to the native error path.
+static bool readClipBounds(graph::Context& block, DataType storage, double& left, double& right) {
+  if (block.width() < 3 && !block.getTArguments()->empty()) {
+    if (block.numT() < 2) return false;
+    left = T_ARG(0);
+    right = T_ARG(1);
+    return left < right;
+  }
+  if (block.width() < 3) return false;
+  auto leftArr = INPUT_VARIABLE(1);
+  auto rightArr = INPUT_VARIABLE(2);
+  if (leftArr->isEmpty() || rightArr->isEmpty()) return false;
+  legacyedges::dispatchFloatStorage(storage, [&](auto tag) {
+    using T = decltype(tag);
+    left = static_cast<double>(leftArr->e<T>(0));
+    right = static_cast<double>(rightArr->e<T>(0));
+  });
+  return true;
+}
 
-  auto dataType = onednnUtils::toDnnlDataType(x->dataType());
-
-  dnnl::memory::desc x_mkl_md, x_user_md, z_mkl_md, z_user_md;
-
-  x_user_md = x_mkl_md = dnnl::memory::desc(shape, dataType, onednnUtils::getFormat(*x));
-  onednnUtils::setBlockStrides(*x, x_user_md);
-
-  z_user_md = z_mkl_md = dnnl::memory::desc(shape, dataType, onednnUtils::getFormat(*z));
-  onednnUtils::setBlockStrides(*z, z_user_md);
-
-  auto engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
-
-  dnnl::eltwise_forward::primitive_desc op_prim_desc(engine, dnnl::prop_kind::forward_inference,
-                                                      algorithm::eltwise_clip, x_mkl_md, z_mkl_md, minVal, maxVal);
-
-  std::unordered_map<int, dnnl::memory> args;
-  dnnl::stream stream(engine);
-
-  onednnUtils::loadDataToMklStream(*x, engine, stream, x_user_md, op_prim_desc.src_desc(), args[DNNL_ARG_SRC]);
-
-  auto z_user_mem =
-      onednnUtils::loadDataToMklStream(*z, engine, stream, z_user_md, op_prim_desc.dst_desc(), args[DNNL_ARG_DST]);
-
-  dnnl::eltwise_forward(op_prim_desc).execute(stream, args);
-
-  if (op_prim_desc.dst_desc() != z_user_mem.get_desc())
-    dnnl::reorder(args[DNNL_ARG_DST], z_user_mem).execute(stream, args[DNNL_ARG_DST], z_user_mem);
-
-  stream.wait();
+// Vendor: eltwise_clip(alpha = left, beta = right) = min(max(x, left), right) in f32. With both bounds
+// exact in the storage type (and so in f32), left <= right, and neither NaN nor subnormal, every x that
+// is neither NaN, zero nor subnormal (+-inf included) gets the same selection and the same stored value
+// as native. NaN (the JIT max returns the bound), zeros (the JIT max of two zeros returns the bound's
+// sign) and subnormals (may be flushed) are recomputed natively.
+template <typename T>
+static void clipFixup(NDArray& x, NDArray& z, T left, T right) {
+  legacyedges::fixupEdges<T>(
+      x, z,
+      [](T v) {
+        const float f = static_cast<float>(v);
+        return (f < 0.f ? -f : f) >= std::numeric_limits<float>::min();
+      },
+      [left, right](T v) { return v > right ? right : v < left ? left : v; });
 }
 
 PLATFORM_IMPL(clipbyvalue, ENGINE_ONEDNN) {
@@ -78,14 +87,21 @@ PLATFORM_IMPL(clipbyvalue, ENGINE_ONEDNN) {
   REQUIRE_TRUE(rank <= 6, 0, "CLIP_MKLDNN OP: the rank of input must be less or equal 6, but got rank = %i instead !",
                rank);
 
-  float minVal = block.numT() > 0 ? static_cast<float>(T_ARG(0)) : 0.0f;
-  float maxVal = block.numT() > 1 ? static_cast<float>(T_ARG(1)) : 6.0f;
+  double left = 0.0, right = 0.0;
+  REQUIRE_TRUE(readClipBounds(block, input->dataType(), left, right), 0,
+               "CLIP_MKLDNN OP: the bounds were admitted by the platform check but can no longer be read");
 
-  clipMKLDNN(input, output, minVal, maxVal);
-
+  sd::onednnUtils::eltwiseFwdMKLDNN(input, output, dnnl::algorithm::eltwise_clip, static_cast<float>(left),
+                                    static_cast<float>(right));
+  legacyedges::dispatchFloatStorage(input->dataType(), [&](auto tag) {
+    using T = decltype(tag);
+    clipFixup<T>(*input, *output, static_cast<T>(left), static_cast<T>(right));
+  });
   return sd::Status::OK;
 }
 
+// The fix-up re-reads x after the primitive wrote z, so the CHECK proves fixupOperandsUsable;
+// in-place / aliased calls run native.
 PLATFORM_CHECK(clipbyvalue, ENGINE_ONEDNN) {
   auto x = INPUT_VARIABLE(0);
   auto z = OUTPUT_VARIABLE(0);
@@ -94,99 +110,31 @@ PLATFORM_CHECK(clipbyvalue, ENGINE_ONEDNN) {
   req.expectFalse(makeInfoVariable(x->isEmpty(), IS_EMPTY_MSG_INPUT), EXPECTED_FALSE) &&
       req.expectLess(makeInfoVariable(x->rankOf(), RANK_MSG_INPUT), 7) &&
       req.expectGreater(makeInfoVariable(x->rankOf(), RANK_MSG_INPUT), 0) &&
-      req.expectTrue(makeInfoVariable(onednnUtils::isSupportedEltwiseType(x->dataType()), TYPE_MSG_INPUT),
-                     "Must be FLOAT32, BFLOAT16, or HALF") &&
-      req.expectTrue(makeInfoVariable(onednnUtils::isSupportedEltwiseType(z->dataType()), TYPE_MSG_OUTPUT),
-                     "Must be FLOAT32, BFLOAT16, or HALF") &&
-      req.expectEq(makeInfoVariable(x->dataType(), TYPE_MSG_INPUT),
-                   makeInfoVariable(z->dataType(), TYPE_MSG_OUTPUT));
-  req.logTheSuccess();
-  return req;
-}
+      req.expectTrue(makeInfoVariable(sd::onednnUtils::isSupportedEltwiseType(x->dataType()), TYPE_MSG_INPUT),
+                     EXPECTED_TRUE) &&
+      req.expectTrue(makeInfoVariable(legacyedges::floatStorageFixupCompiled(x->dataType()), TYPE_MSG_INPUT),
+                     EXPECTED_TRUE) &&
+      req.expectEq(makeInfoVariable(z->dataType(), TYPE_MSG_OUTPUT), x->dataType()) &&
+      req.expectTrue(makeInfoVariable(legacyedges::fixupOperandsUsable(x, z), "packedSameShapeNoOverlap"),
+                     EXPECTED_TRUE);
+  if (!req) {
+    req.logTheSuccess();
+    return req;
+  }
 
-//////////////////////////////////////////////////////////////////////
-static void clipBpMKLDNN(NDArray* x, NDArray* dLdz, NDArray* dLdx, float minVal, float maxVal) {
-  dnnl::memory::dims shape = *x->getShapeAsFlatVector();
-
-  auto dataType = onednnUtils::toDnnlDataType(x->dataType());
-
-  dnnl::memory::desc x_mkl_md, x_user_md, dLdx_mkl_md, dLdx_user_md, dLdz_mkl_md, dLdz_user_md;
-
-  x_user_md = x_mkl_md = dnnl::memory::desc(shape, dataType, onednnUtils::getFormat(*x));
-  onednnUtils::setBlockStrides(*x, x_user_md);
-
-  dLdz_user_md = dLdz_mkl_md = dnnl::memory::desc(shape, dataType, onednnUtils::getFormat(*dLdz));
-  onednnUtils::setBlockStrides(*dLdz, dLdz_user_md);
-
-  dLdx_user_md = dLdx_mkl_md = dnnl::memory::desc(shape, dataType, onednnUtils::getFormat(*dLdx));
-  onednnUtils::setBlockStrides(*dLdx, dLdx_user_md);
-
-  auto engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
-
-  std::unordered_map<int, dnnl::memory> args;
-  dnnl::stream stream(engine);
-
-  dnnl::eltwise_forward::primitive_desc op_ff_prim_desc(engine, dnnl::prop_kind::forward_training,
-                                                         algorithm::eltwise_clip, x_mkl_md, x_mkl_md, minVal, maxVal);
-
-  dnnl::eltwise_backward::primitive_desc op_prim_desc(engine, algorithm::eltwise_clip,
-                                                       dLdx_mkl_md, dLdz_mkl_md, x_mkl_md, minVal, maxVal, op_ff_prim_desc);
-
-  onednnUtils::loadDataToMklStream(*x, engine, stream, x_user_md, op_prim_desc.src_desc(), args[DNNL_ARG_SRC]);
-
-  onednnUtils::loadDataToMklStream(*dLdz, engine, stream, dLdz_user_md, op_prim_desc.diff_dst_desc(),
-                                   args[DNNL_ARG_DIFF_DST]);
-
-  auto dLdx_user_mem = onednnUtils::loadDataToMklStream(*dLdx, engine, stream, dLdx_user_md,
-                                                        op_prim_desc.diff_src_desc(), args[DNNL_ARG_DIFF_SRC]);
-
-  dnnl::eltwise_backward(op_prim_desc).execute(stream, args);
-
-  if (op_prim_desc.diff_src_desc() != dLdx_user_mem.get_desc())
-    dnnl::reorder(args[DNNL_ARG_DIFF_SRC], dLdx_user_mem).execute(stream, args[DNNL_ARG_DIFF_SRC], dLdx_user_mem);
-
-  stream.wait();
-}
-
-PLATFORM_IMPL(clipbyvalue_bp, ENGINE_ONEDNN) {
-  auto input = INPUT_VARIABLE(0);
-  auto dLdz = INPUT_VARIABLE(1);
-  auto dLdx = OUTPUT_VARIABLE(0);
-
-  const sd::LongType rank = input->rankOf();
-  const sd::LongType dLdzRank = dLdz->rankOf();
-
-  REQUIRE_TRUE(rank <= 6 && dLdzRank <= 6, 0,
-               "CLIP_BP_MKLDNN OP: the rank of input and dLdz must be less or equal 6");
-
-  float minVal = block.numT() > 0 ? static_cast<float>(T_ARG(0)) : 0.0f;
-  float maxVal = block.numT() > 1 ? static_cast<float>(T_ARG(1)) : 6.0f;
-
-  clipBpMKLDNN(input, dLdz, dLdx, minVal, maxVal);
-
-  return sd::Status::OK;
-}
-
-PLATFORM_CHECK(clipbyvalue_bp, ENGINE_ONEDNN) {
-  auto x = INPUT_VARIABLE(0);
-  auto dLdz = INPUT_VARIABLE(1);
-  auto dLdx = OUTPUT_VARIABLE(0);
-
-  Requirements req("ONEDNN CLIP BP OP");
-  req.expectFalse(makeInfoVariable(x->isEmpty(), IS_EMPTY_MSG_INPUT0), EXPECTED_FALSE) &&
-      req.expectFalse(makeInfoVariable(dLdz->isEmpty(), IS_EMPTY_MSG_INPUT1), EXPECTED_FALSE) &&
-      req.expectLess(makeInfoVariable(x->rankOf(), RANK_MSG_INPUT0), 7) &&
-      req.expectGreater(makeInfoVariable(x->rankOf(), RANK_MSG_INPUT0), 0) &&
-      req.expectTrue(makeInfoVariable(onednnUtils::isSupportedEltwiseType(x->dataType()), TYPE_MSG_INPUT0),
-                     "Must be FLOAT32, BFLOAT16, or HALF") &&
-      req.expectTrue(makeInfoVariable(onednnUtils::isSupportedEltwiseType(dLdz->dataType()), TYPE_MSG_INPUT1),
-                     "Must be FLOAT32, BFLOAT16, or HALF") &&
-      req.expectTrue(makeInfoVariable(onednnUtils::isSupportedEltwiseType(dLdx->dataType()), TYPE_MSG_OUTPUT),
-                     "Must be FLOAT32, BFLOAT16, or HALF") &&
-      req.expectEq(makeInfoVariable(x->dataType(), TYPE_MSG_INPUT0),
-                   makeInfoVariable(dLdz->dataType(), TYPE_MSG_INPUT1)) &&
-      req.expectEq(makeInfoVariable(x->dataType(), TYPE_MSG_INPUT0),
-                   makeInfoVariable(dLdx->dataType(), TYPE_MSG_OUTPUT));
+  // Reading the bounds dispatches on the storage type, so it runs only after the type checks passed.
+  double left = 0.0, right = 0.0;
+  const bool readable = readClipBounds(block, x->dataType(), left, right);
+  req.expectTrue(makeInfoVariable(readable, "boundsAcceptedByNativeOp"), EXPECTED_TRUE) &&
+      req.expectTrue(makeInfoVariable(left <= right, "leftNotAboveRight"), EXPECTED_TRUE) &&
+      req.expectTrue(makeInfoVariable(legacyedges::exactInStorage(x->dataType(), left) &&
+                                          legacyedges::exactInStorage(x->dataType(), right),
+                                      "boundsExactInStorage"),
+                     EXPECTED_TRUE) &&
+      req.expectTrue(makeInfoVariable(legacyedges::vendorScalarUsable(static_cast<float>(left)) &&
+                                          legacyedges::vendorScalarUsable(static_cast<float>(right)),
+                                      "boundsNotNanNorSubnormal"),
+                     EXPECTED_TRUE);
   req.logTheSuccess();
   return req;
 }

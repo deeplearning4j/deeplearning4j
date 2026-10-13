@@ -32,7 +32,6 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace sd {
@@ -65,6 +64,12 @@ class MlxGraphBackend : public GraphBackend {
   bool isAvailable() const override;
   bool isResolvable(const GraphBackendRequest& request) const override;
   int resolutionPriority(const GraphBackendRequest& request) const override;
+  GraphBackendPlanningPolicy planningPolicy(
+      const GraphBackendRequest& request) const override {
+    auto policy = GraphBackend::planningPolicy(request);
+    policy.artifactKind = GraphBackendArtifactKind::DIRECT_COMPILED;
+    return policy;
+  }
   bool canFuseSegment(NativeSlot* slots, int start, int end) override;
 
   bool compileSegment(GraphSegment& seg, NativeSlot* slots,
@@ -89,11 +94,15 @@ class MlxGraphBackend : public GraphBackend {
  private:
   MlxIRBuilder irBuilder_;
 
-  // Compiled segment: holds the MLX graph and argument mapping
+  // Segment-owned compiled artifact. MLX graphs are lazy and snapshot their
+  // input buffers when built, so the artifact records only the admitted
+  // contract; executeSegment rebuilds the graph from the current inputs.
   struct CompiledSegment {
-    MlxIRBuilder::MlxGraph mlxGraph;
     LongType shapeKey;
     bool valid;
+    std::shared_ptr<std::mutex> executionMtx = std::make_shared<std::mutex>();
+    // Slot count of the owning plan; executeSegment's interface does not carry it.
+    int totalSlots = 0;
 
     // ArgMapping from GraphBackendCommon.h
     std::vector<ArgMapping> argMappings;
@@ -102,11 +111,18 @@ class MlxGraphBackend : public GraphBackend {
     std::vector<CompilationAuditEntry> compilationAudit;
 
     CompiledSegment() : shapeKey(0), valid(false) {}
+
+    void invalidate() {
+      std::lock_guard<std::mutex> lock(*executionMtx);
+      valid = false;
+      argMappings.clear();
+    }
   };
 
-  // Segment cache (SegmentCacheKey/Hash from GraphBackendCommon.h)
-  std::unordered_map<SegmentCacheKey, CompiledSegment, SegmentCacheHash> cache_;
-  std::mutex cacheMtx_;
+  // Segments own their artifacts; the singleton keeps weak references only
+  // for explicit invalidation.
+  std::vector<std::weak_ptr<CompiledSegment>> compiledArtifacts_;
+  mutable std::mutex cacheMtx_;
 
   std::vector<CompilationAuditEntry> lastCompilationAudit_;
 

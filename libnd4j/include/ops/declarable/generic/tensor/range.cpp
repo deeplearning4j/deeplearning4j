@@ -70,6 +70,8 @@ CUSTOM_OP_IMPL(range, -2, 1, false, -2, -2) {
     }
   } else if (numIArgs > 0) {
     if (numIArgs == 1) {
+      s = NDArrayFactory::create_(0, block.launchContext());
+      d = NDArrayFactory::create_(1, block.launchContext());
     } else if (numIArgs == 2) {
       s = NDArrayFactory::create_(INT_ARG(0), block.launchContext());
       d = NDArrayFactory::create_(1, block.launchContext());

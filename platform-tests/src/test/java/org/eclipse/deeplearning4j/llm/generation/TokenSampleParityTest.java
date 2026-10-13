@@ -20,12 +20,15 @@
 
 package org.eclipse.deeplearning4j.llm.generation;
 
+import org.eclipse.deeplearning4j.llm.sampling.TokenSampleReference;
 import org.junit.jupiter.api.Test;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.TokenSample;
 import org.nd4j.linalg.factory.Nd4j;
 
+import java.util.Arrays;
 import java.util.HashSet;
+import java.util.Random;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -148,6 +151,97 @@ class TokenSampleParityTest {
         INDArray[] out = Nd4j.getExecutioner().exec(new TokenSample(logits, 1.0, 1, 0.0, 123));
         for (int b = 0; b < B; b++) {
             assertEquals(am[b], out[0].getLong(b), "batch row " + b + " topK=1 must be its argmax");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Reference-mirror parity: these check the native CPU/CUDA op against the independent Java
+    // re-derivation in TokenSampleReference (token_sample_semantics.h), not against each other.
+    // ------------------------------------------------------------------
+
+    @Test
+    void largeVocabGreedyMatchesReference() {
+        // Realistic LLM vocab size (e.g. Qwen-family tokenizers): exercises the exact top-k key
+        // radix-select path's degenerate topK<=0 greedy branch at scale, not just the V=48 fixture.
+        final int bigV = 151936;
+        float[] d = new float[bigV];
+        Random rnd = new Random(99);
+        for (int i = 0; i < bigV; i++) d[i] = (rnd.nextFloat() - 0.5f) * 4.0f;
+
+        int expected = TokenSampleReference.greedy(d);
+        assertEquals(expected, sample(d, 0.0, 0, 0.0, 0),
+                "large-V (" + bigV + ") greedy must match the independent Java reference argmax");
+    }
+
+    @Test
+    void greedyHandlesTiesLowestIndexWins() {
+        float[] d = new float[8];
+        Arrays.fill(d, 3.0f);
+        d[2] = 5.0f;
+        d[5] = 5.0f; // exact tie between index 2 and 5 at the row max
+        long actual = sample(d, 0.0, 0, 0.0, 0);
+        assertEquals(2, actual, "tie at the max value must resolve to the LOWER index");
+        assertEquals(TokenSampleReference.greedy(d), actual);
+    }
+
+    @Test
+    void greedyHandlesNegativeInfinityMasking() {
+        float[] d = logitsData();
+        d[17] = Float.NEGATIVE_INFINITY; // mask out the normal unambiguous argmax
+        int expected = TokenSampleReference.greedy(d);
+        assertEquals(expected, sample(d, 0.0, 0, 0.0, 0),
+                "greedy must skip a -inf-masked former-argmax and match the reference");
+    }
+
+    @Test
+    void greedyAllEqualRowsPicksIndexZero() {
+        float[] d = new float[32];
+        Arrays.fill(d, 1.0f);
+        assertEquals(0, sample(d, 0.0, 0, 0.0, 0),
+                "an all-equal row must resolve to index 0 under the lowest-index tie rule");
+        assertEquals(TokenSampleReference.greedy(d), sample(d, 0.0, 0, 0.0, 0));
+    }
+
+    @Test
+    void seededSamplingMatchesReferenceExactly() {
+        // topK/topP/temperature all active: exercises the full pipeline (exact-key top-k, top-p
+        // nucleus with value-based tie-keeping, index-order CDF scan) against the reference.
+        // Seeds landing within epsilon of a CDF boundary are skipped: a sub-ULP difference between
+        // this JVM's Math.exp and the native sd::math::sd_exp could legitimately flip the pick
+        // there, which is a known, accepted float-precision limitation (see
+        // TokenSampleReference#nearCdfBoundary), not a correctness bug.
+        float[] d = logitsData();
+        int matched = 0, skipped = 0;
+        for (long seed = 1; seed <= 500; seed++) {
+            if (TokenSampleReference.nearCdfBoundary(d, 1.0, 10, 0.9, seed, 0, 1e-4f)) {
+                skipped++;
+                continue;
+            }
+            int expected = TokenSampleReference.sample(d, 1.0, 10, 0.9, seed, 0);
+            long actual = sample(d, 1.0, 10, 0.9, seed);
+            assertEquals(expected, actual, "seed=" + seed + " must match the independent Java reference");
+            matched++;
+        }
+        assertTrue(matched > 400,
+                "expected the vast majority of 500 seeds to be clear of CDF boundaries, got matched="
+                        + matched + " skipped=" + skipped);
+    }
+
+    @Test
+    void uniformDrawDrivesNativeSampleExactlyOnPowerOfTwoVocab() {
+        // V=256, all logits equal -> every kept probability is exactly 1/256 (a dyadic fraction),
+        // so softmax/CDF-scan arithmetic is exact in float with zero rounding ambiguity. This
+        // isolates the RNG draw itself: no nearCdfBoundary skipping is needed, and an exact match
+        // on every seed directly confirms TokenSampleReference.uniform() picks the same bucket as
+        // the native tokenSampleUniform draw actually used by the CPU/CUDA op.
+        final int pow2V = 256;
+        float[] d = new float[pow2V];
+        for (long seed = 1; seed <= 300; seed++) {
+            int expected = TokenSampleReference.sample(d, 1.0, 0, 0.0, seed, 0);
+            long actual = sample(d, 1.0, 0, 0.0, seed);
+            assertEquals(expected, actual,
+                    "seed=" + seed + ": exact dyadic-probability vocab removes all rounding ambiguity, so "
+                            + "the native sample must match the bucket implied by TokenSampleReference.uniform()");
         }
     }
 }

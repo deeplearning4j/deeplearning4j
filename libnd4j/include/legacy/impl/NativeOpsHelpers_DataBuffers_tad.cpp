@@ -22,6 +22,7 @@
 //
 
 #include <legacy/NativeOps.h>
+#include <system/common.h>
 #include <helpers/ConstantTadHelper.h>
 #include <helpers/ConstantShapeHelper.h>
 #include <helpers/shape.h>

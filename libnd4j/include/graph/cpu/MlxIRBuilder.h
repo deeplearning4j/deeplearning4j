@@ -69,6 +69,15 @@ class MlxIRBuilder {
   static bool isMlxMappable(const std::string& opName);
 
   /**
+   * Per-slot contract admission beyond the op name: rejects slots whose native
+   * semantics the emitters cannot reproduce (multi-output slots, clip without a
+   * valid [left, right) pair, layer_norm axis/channel layouts other than the last
+   * axis), so the DSP cascade routes them before execution. Rank-dependent
+   * contracts are checked again in analyzeSegment against the output arrays.
+   */
+  static bool isSlotContractSupported(const NativeSlot& slot, int outputRank, std::string* reason);
+
+  /**
    * Profile a segment — build dataflow graph, count categories.
    * Reuses OpCategoryTable from shared infrastructure.
    */
@@ -112,6 +121,14 @@ class MlxIRBuilder {
   static std::shared_ptr<void> ndArrayToMlxArray(NDArray* arr);
   static void mlxArrayToNDArray(const std::shared_ptr<void>& mlxArr, NDArray* output);
 
+  /**
+   * Compare a lazy MLX result's dtype and element count with the framework output
+   * it is copied into. MLX infers both without evaluation, so compile-time checks
+   * reject dtype promotion or shape mistakes before execution.
+   */
+  static bool matchesOutputContract(const std::shared_ptr<void>& mlxArr, NDArray* output,
+                                    std::string* reason);
+
  private:
   // ─── Phase 1: Element-wise emit helpers ──────────────────────────────
 
@@ -119,9 +136,9 @@ class MlxIRBuilder {
                                                       const std::shared_ptr<void>& lhs,
                                                       const std::shared_ptr<void>& rhs);
 
-  static std::shared_ptr<void> emitUnaryElementwise(const std::string& opName,
-                                                     const std::shared_ptr<void>& input,
-                                                     const double* tArgs, int numTArgs);
+  /** The slot supplies the op name, tArgs, and the legacy/declarable scalar-operand contract. */
+  static std::shared_ptr<void> emitUnaryElementwise(const NativeSlot& slot,
+                                                     const std::shared_ptr<void>& input);
 
   static std::shared_ptr<void> emitComparisonOp(const std::string& opName,
                                                  const std::shared_ptr<void>& lhs,
@@ -175,7 +192,7 @@ class MlxIRBuilder {
 
   // ─── Phase 2: Data movement emit helpers ─────────────────────────────
 
-  /** Data movement: gather, concat, split, stack, tile, scatter_nd, strided_slice, etc. */
+  /** Data movement: gather, concat, split, stack, tile, strided_slice, etc. (scatter_nd* stays native). */
   static std::shared_ptr<void> emitDataMovementOp(const std::string& opName,
                                                    const std::vector<std::shared_ptr<void>>& inputs,
                                                    const LongType* iArgs, int numIArgs,
@@ -221,7 +238,8 @@ class MlxIRBuilder {
   static std::shared_ptr<void> emitFusedLlmOp(const std::string& opName,
                                                 const std::vector<std::shared_ptr<void>>& inputs,
                                                 const double* tArgs, int numTArgs,
-                                                const LongType* iArgs, int numIArgs);
+                                                const LongType* iArgs, int numIArgs,
+                                                const bool* bArgs, int numBArgs);
 
   // ─── Type mapping ────────────────────────────────────────────────────
 

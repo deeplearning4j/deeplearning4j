@@ -79,6 +79,13 @@ void releaseVulkanExecutionStream(const LaunchContext* context) {
   streamBindings().erase(context);
 }
 
+size_t releaseAllVulkanExecutionStreamBindings() {
+  std::lock_guard<std::mutex> lock(streamBindingsMutex());
+  const size_t dropped = streamBindings().size();
+  streamBindings().clear();
+  return dropped;
+}
+
 }  // namespace graph
 
 std::vector<LaunchContext*>& LaunchContext::contexts() {
@@ -172,9 +179,14 @@ LaunchContext* LaunchContext::defaultContext() {
 }
 
 bool LaunchContext::isInitialized() {
-  auto it = contextBuffersByDevice.find(
-      graph::VulkanDeviceManager::currentDeviceId());
-  return it != contextBuffersByDevice.end() && it->second.isInitialized();
+  // defaultContext() and errorReference() need only an initialized manager and
+  // a valid current device. A thread's context buffers are set up lazily, so
+  // requiring them made safeSetErrorContext drop the errors of every thread
+  // that had not used them on its current device.
+  auto& manager = graph::VulkanDeviceManager::getInstance();
+  if (!manager.isInitialized()) return false;
+  const int deviceId = graph::VulkanDeviceManager::currentDeviceId();
+  return deviceId >= 0 && deviceId < manager.deviceCount();
 }
 
 void LaunchContext::releaseBuffers() {
@@ -189,6 +201,11 @@ void LaunchContext::swapContextBuffers(ContextBuffers& buffers) {
 
 ErrorReference* LaunchContext::errorReference() {
   return contextBuffersForCurrentDevice().errorReference();
+}
+
+ErrorReference* LaunchContext::currentErrorReference() {
+  return isInitialized() ? contextBuffersForCurrentDevice().errorReference()
+                         : nullptr;
 }
 
 void* LaunchContext::engine() { return _engine; }

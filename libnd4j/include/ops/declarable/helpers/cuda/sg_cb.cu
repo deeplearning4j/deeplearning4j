@@ -21,6 +21,7 @@
 //
 #include <array/NDArrayFactory.h>
 #include <execution/cuda/LaunchDims.h>
+#include <memory/cuda/CudaMemoryPool.h>
 #include <ops/declarable/helpers/sg_cb.h>
 
 #include "helpers/DebugHelper.h"
@@ -192,7 +193,6 @@ void skipgram_(NDArray &s0, NDArray &s1, NDArray &s1n, NDArray &expTableV, NDArr
   NDArray neu1eArr('c', neuShape, DataTypeUtils::fromT<T>(), s0.getContext());
   neu1eArr.nullify();
   T *neu1e = reinterpret_cast<T*>(neu1eArr.specialBuffer());
-  auto err = cudaError_t(0);
   // hierarchic softmax goes first (if enabled)
 
   auto syn0row = infVector != nullptr ? infVector : syn0 + (target * vectorLength);
@@ -237,10 +237,8 @@ void skipgram_(NDArray &s0, NDArray &s1, NDArray &s1n, NDArray &expTableV, NDArr
     }
     sd::DebugHelper::checkErrorCode(stream, "addInfVectorKernel failed");
   }
-  err = cudaStreamSynchronize(*stream);
-  if (0 != err) {
-    { std::string msg = "helpers::skipgram_: Cannot synchronize stream after addInfVectorKernel; Error code: [" + std::to_string(err) + "]"; THROW_EXCEPTION(msg.c_str()); }
-  }
+  // No sync: nothing device-written is read on the host here; neu1eArr's device free is ordered
+  // after the kernels that use it (DataBuffer free ordering).
 
   NDArray::registerPrimaryUse({}, {&indices, &codes, &negTableV});
   NDArray::registerSpecialUse({&s0, &s1, &s1n, &infV}, {&expTableV});
@@ -287,7 +285,6 @@ void skipgramBatchExec_(NDArray &s0, NDArray &s1, NDArray &s1n, NDArray &expTabl
     NDArray neu1eArr('c', neuShape, DataTypeUtils::fromT<T>(), s0.getContext());
     neu1eArr.nullify();
     T *neu1e = reinterpret_cast<T*>(neu1eArr.specialBuffer());
-    auto err = cudaError_t(0);
 
     auto target = bTarget[t];
     auto alpha = lr.e<double>(t);
@@ -335,11 +332,8 @@ void skipgramBatchExec_(NDArray &s0, NDArray &s1, NDArray &s1n, NDArray &expTabl
       addInfVectorKernel<T><<<w2vDims.y, w2vDims.x, w2vDims.z, *stream>>>(syn0row, neu1e, vectorLength);
       sd::DebugHelper::checkErrorCode(stream, "addInfVectorKernel failed");
     }
-    err = cudaStreamSynchronize(*stream);
-    if (0 != err) {
-      { std::string msg = "helpers::skipgramBatchExec_: Cannot synchronize stream after addInfVectorKernel; Error code: [" + std::to_string(err) + "]"; THROW_EXCEPTION(msg.c_str()); }
-    }
-
+    // No per-target sync: the next target's kernels are stream-ordered after this one, the host
+    // only reads input tables, and neu1eArr's device free is ordered after its uses.
   }
   NDArray::registerPrimaryUse({}, {&negTableV, &targets, &indices, &codes, &lr, &nextRandom, &negStarters});
   NDArray::registerSpecialUse({&s0, &s1, &s1n}, {&expTableV});
@@ -469,6 +463,11 @@ void cbow_(LaunchContext *lc, void *vsyn0, void *vsyn1, void *vsyn1Neg, void *ve
   auto negTable = reinterpret_cast<T *>(vnegTable);
   auto infVector = reinterpret_cast<T *>(vinfVector);
   auto stream = lc->getCudaStream();
+  // The context-validity flag below is read back on the host to decide whether to throw. Under
+  // CUDA graph capture recorded work has not run, so that readback is impossible: reject capture.
+  if (sd::DebugHelper::inGraphCapture(stream))
+    THROW_EXCEPTION("cbow: context validation reads a device-produced flag on the host and cannot run under "
+                    "CUDA graph capture");
 
   std::vector<sd::LongType> neuShape = {vectorLength};
   NDArray neu1Arr('c', neuShape, DataTypeUtils::fromT<T>(), lc);
@@ -477,14 +476,19 @@ void cbow_(LaunchContext *lc, void *vsyn0, void *vsyn1, void *vsyn1Neg, void *ve
   neu1eArr.nullify();
   T *neu1  = reinterpret_cast<T*>(neu1Arr.specialBuffer());
   T *neu1e = reinterpret_cast<T*>(neu1eArr.specialBuffer());
-  auto err = cudaError_t(0);
 
   // building neu1 for current window
   checkContextKernel<T><<<1, 1, 128, *stream>>>(context, syn0, neu1, contextWidth, vectorLength, vocabSize);
   sd::DebugHelper::checkErrorCode(stream, "checkContextKernel failed");
 
   T checkVal;
-  err = cudaMemcpy(&checkVal, neu1, sizeof(T), cudaMemcpyDeviceToHost);
+  const cudaError_t err =
+      sd::memory::CudaMemoryPool::memcpyAsync(&checkVal, neu1, sizeof(T), cudaMemcpyDeviceToHost, *stream);
+  if (err != cudaSuccess)
+    THROW_EXCEPTION(("cbow: readback of the context-validity flag failed: " +
+                     std::string(cudaGetErrorString(err))).c_str());
+  // Host readback: checkVal is read on the host next.
+  sd::DebugHelper::syncForHostRead(stream, "cbow: context-validity flag");
   if (DataTypeUtils::infOrMax<T>() == checkVal) THROW_EXCEPTION("Bad context 4");
   // for inference we add additional inference vector
   if (infVector != nullptr) {
@@ -546,10 +550,8 @@ void cbow_(LaunchContext *lc, void *vsyn0, void *vsyn1, void *vsyn1Neg, void *ve
     addInfVectorKernel<T><<<w2vDims.y, w2vDims.x, w2vDims.z, *stream>>>(infVector, neu1e, vectorLength);
     sd::DebugHelper::checkErrorCode(stream, "addInfVectorKernel (cbow infVector) failed");
   }
-  err = cudaStreamSynchronize(*stream);
-  if (0 != err) {
-    { std::string msg = "helpers::cbow_: Cannot synchronize stream after kernel executing; Error code: [" + std::to_string(err) + "]"; THROW_EXCEPTION(msg.c_str()); }
-  }
+  // No sync: nothing device-written is read on the host after this point; the local neu1/neu1e
+  // arrays are freed after their uses on the stream (DataBuffer free ordering).
 }
 BUILD_SINGLE_TEMPLATE( void cbow_,
                       (LaunchContext * lc, void *syn0, void *syn1, void *syn1Neg, void *expTable, void *vnegTable,
@@ -671,13 +673,15 @@ void cbowBatchExec_(LaunchContext *lc, NDArray &s0, NDArray &s1, NDArray &s1n, v
   T   *neu1          = reinterpret_cast<T*>(neu1Arr.specialBuffer());
   T   *neu1e         = reinterpret_cast<T*>(neu1eArr.specialBuffer());
   int *actualContext = reinterpret_cast<int*>(actualContextArr.specialBuffer());
-  cudaError_t cerr;
 
   for (int e = 0; e < numTargets; e++) {
     auto alpha = lr.e<double>(e);
     auto numLabels = nLabels.isEmpty() ? 0 : nLabels.e<LongType>(e);
 
-    cudaMemsetAsync(actualContext, 0, sizeof(int), *stream);
+    const cudaError_t memsetStatus = sd::memory::CudaMemoryPool::memsetAsync(actualContext, 0, sizeof(int), *stream);
+    if (memsetStatus != cudaSuccess)
+      THROW_EXCEPTION(("cbowBatchExec: clearing the context counter failed: " +
+                       std::string(cudaGetErrorString(memsetStatus))).c_str());
     buildCurrentWindowKernel<T>
         <<<1, 1, 128, *stream>>>(vocabSize, contextWidth, vectorLength, dContext, syn0, neu1, actualContext, e);
     sd::DebugHelper::checkErrorCode(stream, "buildCurrentWindowKernel failed");
@@ -736,10 +740,8 @@ void cbowBatchExec_(LaunchContext *lc, NDArray &s0, NDArray &s1, NDArray &s1n, v
     sd::DebugHelper::checkErrorCode(stream, "applyShiftKernel failed");
 
   }
-  cerr = cudaStreamSynchronize(*stream);
-  if (cerr) {
-    { std::string msg = "Cannot syncronize stream before memory deallocation; Error code: [" + std::to_string(cerr) + "]"; THROW_EXCEPTION(msg.c_str()); }
-  }
+  // No sync before the locals go out of scope: neu1/neu1e/actualContext device frees are ordered
+  // after the kernels that use them (DataBuffer free ordering).
 
   NDArray::registerPrimaryUse({}, {&indices, &codes, &negStarters, &context, &lr, &nLabels, &nextRandom});
   NDArray::registerSpecialUse({&s0, &s1, &s1n}, {&context, &lockedWords});

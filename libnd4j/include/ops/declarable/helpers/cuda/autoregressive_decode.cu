@@ -20,7 +20,9 @@
 #include <system/env_functions.h>
 #include <helpers/logger.h>
 #include <ops/declarable/helpers/autoregressive_decode.h>
+#include <ops/declarable/helpers/decode_loop.h>
 #include <ops/declarable/helpers/token_sample.h>
+#include <ops/declarable/helpers/token_sample_semantics.h>
 #include <ops/declarable/helpers/kv_scatter.h>
 #include <execution/LaunchContext.h>
 #include <graph/Context.h>
@@ -31,6 +33,7 @@
 #include <array/NDArray.h>
 #include <array/NDArrayFactory.h>
 #include <helpers/DebugHelper.h>
+#include <memory/cuda/CudaMemoryPool.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -128,12 +131,13 @@ static bool readDiagElements(NDArray* array, LongType first, int count, float* o
         INDEX2COORDS(linearIndex, rank, shape::shapeOf(shapeInfo), coords);
         LongType offset;
         COORDS2INDEX(rank, shape::stride(shapeInfo), coords, offset);
-        if (cudaMemcpyAsync(raw + i * elemSize, base + offset * elemSize, elemSize,
+        if (sd::memory::CudaMemoryPool::memcpyAsync(raw + i * elemSize, base + offset * elemSize, elemSize,
                             cudaMemcpyDefault, stream) != cudaSuccess) {
             return false;
         }
     }
-    if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+    // Host readback: `raw` is decoded on the host next (capture is rejected at decode entry).
+    sd::DebugHelper::syncForHostRead(&stream, "autoregressive_decode: diagnostic element readback");
     for (int i = 0; i < count; i++) out[i] = diagDecodeFloat(dtype, raw + i * elemSize);
     return true;
 }
@@ -157,11 +161,12 @@ static bool readKvRowForDiag(NDArray* cache, LongType row, int count, float* out
     const char* rowStart = base + row * cache->strideAt(1);
     int8_t quantized[DIAG_MAX_ELEMENTS] = {};
     float scale = 0.0f;
-    if (cudaMemcpyAsync(quantized, rowStart, count, cudaMemcpyDefault, stream) != cudaSuccess
-            || cudaMemcpyAsync(&scale, rowStart + values, sizeof(scale), cudaMemcpyDefault, stream) != cudaSuccess
-            || cudaStreamSynchronize(stream) != cudaSuccess) {
+    if (sd::memory::CudaMemoryPool::memcpyAsync(quantized, rowStart, count, cudaMemcpyDefault, stream) != cudaSuccess
+            || sd::memory::CudaMemoryPool::memcpyAsync(&scale, rowStart + values, sizeof(scale), cudaMemcpyDefault, stream) != cudaSuccess) {
         return false;
     }
+    // Host readback: the quantized row and its scale are decoded on the host next.
+    sd::DebugHelper::syncForHostRead(&stream, "autoregressive_decode: diagnostic INT8 KV row readback");
     for (int i = 0; i < count; i++) out[i] = static_cast<float>(quantized[i]) * scale;
     return true;
 }
@@ -549,6 +554,34 @@ static SD_DEVICE inline bool argmaxTakeOther(T currentVal, LongType currentIdx,
 }
 
 /**
+ * Per-row validity code written by the validity argmax variants:
+ *   kArgmaxRowValid (0)       - the row has an unmasked, non-NaN maximum.
+ *   kArgmaxRowNaN (1)         - some value in the FULL row is NaN.
+ *   kArgmaxRowNoCandidate (2) - no NaN, and every column is masked
+ *                               (tokenSampleIsMasked): the row's maximum is at
+ *                               or below the dtype sentinel -infOrMax<T>.
+ * The argmax slot of a NoCandidate row still holds an in-range index (the
+ * lowest masked column), so device consumers stay in bounds; the HOST gates
+ * treat the code as the token_sample no-candidate terminal (token == V) and
+ * fail before the row's token is accepted, committed, called back or
+ * uploaded. Derived by thread 0 from the already-reduced row maximum - no
+ * extra collective, no extra traversal, no extra sync.
+ */
+static constexpr LongType kArgmaxRowValid = 0;
+static constexpr LongType kArgmaxRowNaN = 1;
+static constexpr LongType kArgmaxRowNoCandidate = 2;
+
+template <typename T>
+static SD_DEVICE inline LongType argmaxRowValidity(bool rowHasNaN, T rowMax) {
+    if (rowHasNaN) return kArgmaxRowNaN;
+    // Same accumulator widening as token_sample.cu (double stays double, every
+    // narrower float dtype compares in float): the sentinel converts exactly.
+    using MaskAccT = typename std::conditional<std::is_same<T, double>::value, double, float>::type;
+    return tokenSampleIsMasked<T, MaskAccT>(static_cast<MaskAccT>(rowMax))
+        ? kArgmaxRowNoCandidate : kArgmaxRowValid;
+}
+
+/**
  * CUDA kernel: find argmax over a float/half row [vocabSize].
  * Writes the index to output[0] as INT64.
  *
@@ -625,7 +658,7 @@ static SD_KERNEL void argmaxKernel(const void* vLogits, void* vOutput, LongType 
 
     if (threadIdx.x == 0) {
         output[0] = sMaxIdx[0];
-        if (kWriteValidity) output[1] = blockNan ? 1L : 0L;
+        if (kWriteValidity) output[1] = argmaxRowValidity<T>(blockNan != 0, sMaxVal[0]);
     }
 }
 
@@ -789,7 +822,7 @@ static SD_KERNEL void argmaxMultiRowKernel(const void* vLogits, void* vOutput,
     if (threadIdx.x == 0) {
         output[row] = sMaxIdx[0];
         if (validity != nullptr) {
-            validity[0] = rowNan ? 1L : 0L;
+            validity[0] = argmaxRowValidity<T>(rowNan != 0, sMaxVal[0]);
         }
     }
 }
@@ -844,6 +877,16 @@ void autoregressiveDecode(
 
     auto stream = context->getCudaStream();
 
+    // The decode loop is host-driven: every step reads the sampled token (and the
+    // speculative acceptance rows) back to the host to decide stop / accept / the next
+    // input, and it executes nested plans that own their own capture. None of that can be
+    // recorded into an outer CUDA graph (syncForHostRead is a no-op under capture, so the
+    // host would read stale tokens), so an outer capture is rejected explicitly here.
+    if (sd::DebugHelper::inGraphCapture(stream)) {
+        THROW_EXCEPTION("autoregressive_decode: cannot run inside CUDA graph capture - the decode loop "
+                        "reads sampled tokens back to the host every step; execute it outside capture");
+    }
+
     // Initialize outputs
     LongType zero = 0;
     float zeroF = 0.0f;
@@ -867,6 +910,9 @@ void autoregressiveDecode(
     }
 
     auto plan = config->planHandle;
+    // The plan's artifact policy, threaded into every step's tokenSamplePolicy.
+    const graph::GraphCompilationPolicy samplerCompilationPolicy{
+        plan->isRuntimeCompilationAllowed(), plan->getRuntimeArtifactDirectory(), {}};
     AutoregressiveP0Counters p0;
     bool p0RepairActive = false;
 
@@ -946,6 +992,11 @@ void autoregressiveDecode(
     // We read NDArray* pointers from it via ctx->array(i).
     auto* extCtx = reinterpret_cast<graph::Context*>(config->extInputContext);
     int numExtInputs = config->numPlanExternalInputs;
+    // Every nested plan execution below binds this generator first (execute() disarms the
+    // binding on every exit), so random slots advance the decode op's stream in step order.
+    graph::RandomGenerator* const planRandomGenerator = config->randomGenerator != nullptr
+        ? config->randomGenerator
+        : (extCtx != nullptr ? &extCtx->randomGenerator() : nullptr);
 
     // Build ext inputs array from the context's registered inputs
     std::vector<NDArray*> extInputsVec(numExtInputs);
@@ -1077,7 +1128,7 @@ void autoregressiveDecode(
             REQUIRE_TRUE(dst->lengthOf() <= src->lengthOf(), 0,
                          "autoregressive_decode: scalar source is smaller than captured input");
             NDArray::prepareSpecialUse({dst}, {src});
-            auto error = cudaMemcpyAsync(dst->specialBuffer(), src->specialBuffer(),
+            auto error = sd::memory::CudaMemoryPool::memcpyAsync(dst->specialBuffer(), src->specialBuffer(),
                 dst->lengthOf() * dst->sizeOfT(), cudaMemcpyDeviceToDevice, *stream);
             REQUIRE_TRUE(error == cudaSuccess, 0, "autoregressive_decode: scalar input copy failed: %s",
                          cudaGetErrorString(error));
@@ -1122,12 +1173,14 @@ void autoregressiveDecode(
                 ++probedCount;
                 NDArray::prepareSpecialUse({}, {arr});
                 float probe[4] = {};
-                cudaMemcpyAsync(probe, arr->specialBuffer(),
+                cudaError_t probeCopy = sd::memory::CudaMemoryPool::memcpyAsync(probe, arr->specialBuffer(),
                                 sizeof(probe), cudaMemcpyDeviceToHost, *stream);
-                cudaError_t probeSync = cudaStreamSynchronize(*stream);
-                REQUIRE_TRUE(probeSync == cudaSuccess, 0,
-                             "autoregressive_decode: scalar-input probe sync failed: %s",
-                             cudaGetErrorString(probeSync));
+                REQUIRE_TRUE(probeCopy == cudaSuccess, 0,
+                             "autoregressive_decode: scalar-input probe copy failed: %s",
+                             cudaGetErrorString(probeCopy));
+                // Host readback: probe[] is scanned for NaN on the host next.
+                plan->noteHostWait();
+                sd::DebugHelper::syncForHostRead(stream, "autoregressive_decode: scalar-input NaN probe");
                 NDArray::registerSpecialUse({}, {arr});
                 for (int j = 0; j < 4; ++j) {
                     if (std::isnan(probe[j])) {
@@ -1143,6 +1196,7 @@ void autoregressiveDecode(
                      scalarInNan ? 1 : 0, poisonIdx, probedCount,
                      config->scalarNumPlanExternalInputs);
         }
+        config->scalarPlanHandle->bindRandomGenerator(planRandomGenerator);
         Status status = config->scalarPlanHandle->executeSteadyState(
             scalarInputs.data(), config->scalarNumPlanExternalInputs,
             scalarOutputs.data(), config->scalarNumPlanOutputs,
@@ -1168,9 +1222,11 @@ void autoregressiveDecode(
                     && logits->lengthOf() >= 8) {
                 NDArray::prepareSpecialUse({}, {logits});
                 float pre[8] = {};
-                cudaMemcpyAsync(pre, logits->specialBuffer(),
+                sd::memory::CudaMemoryPool::memcpyAsync(pre, logits->specialBuffer(),
                                 sizeof(pre), cudaMemcpyDeviceToHost, *stream);
-                cudaStreamSynchronize(*stream);
+                // Host readback: pre[] is scanned for NaN on the host next.
+                plan->noteHostWait();
+                sd::DebugHelper::syncForHostRead(stream, "autoregressive_decode: scalar-retry first-pass logits");
                 NDArray::registerSpecialUse({}, {logits});
                 bool firstNan = false;
                 for (int j = 0; j < 8; j++) firstNan = firstNan || std::isnan(pre[j]);
@@ -1179,6 +1235,7 @@ void autoregressiveDecode(
                              "SCALAR_RETRY pos=%lld firstPass=NaN - re-executing "
                              "the same scalar plan on identical inputs",
                              static_cast<long long>(currentPosition));
+                    config->scalarPlanHandle->bindRandomGenerator(planRandomGenerator);
                     Status retryStatus = config->scalarPlanHandle->executeSteadyState(
                         scalarInputs.data(), config->scalarNumPlanExternalInputs,
                         scalarOutputs.data(), config->scalarNumPlanOutputs,
@@ -1190,9 +1247,11 @@ void autoregressiveDecode(
                         logits = scalarOutputs[config->scalarLogitsOutputIdx];
                         NDArray::prepareSpecialUse({}, {logits});
                         float post[8] = {};
-                        cudaMemcpyAsync(post, logits->specialBuffer(),
+                        sd::memory::CudaMemoryPool::memcpyAsync(post, logits->specialBuffer(),
                                         sizeof(post), cudaMemcpyDeviceToHost, *stream);
-                        cudaStreamSynchronize(*stream);
+                        // Host readback: post[] is scanned and logged on the host next.
+                        plan->noteHostWait();
+                        sd::DebugHelper::syncForHostRead(stream, "autoregressive_decode: scalar-retry logits");
                         NDArray::registerSpecialUse({}, {logits});
                         bool retryNan = false;
                         for (int j = 0; j < 8; j++) retryNan = retryNan || std::isnan(post[j]);
@@ -1381,7 +1440,7 @@ void autoregressiveDecode(
                 const size_t offset =
                     maxOffset * static_cast<size_t>(sample)
                     / static_cast<size_t>(COMMITTED_STATE_FP_SAMPLES - 1);
-                cudaMemcpyAsync(
+                sd::memory::CudaMemoryPool::memcpyAsync(
                     record + static_cast<size_t>(stateIdx) * COMMITTED_STATE_FP_SAMPLES + sample,
                     device + offset, sampleWidth, cudaMemcpyDefault, *stream);
             }
@@ -1463,7 +1522,7 @@ void autoregressiveDecode(
                 const size_t offset =
                     maxOffset * static_cast<size_t>(sample)
                     / static_cast<size_t>(COMMITTED_STATE_FP_SAMPLES - 1);
-                cudaMemcpyAsync(
+                sd::memory::CudaMemoryPool::memcpyAsync(
                     record + static_cast<size_t>(stateIdx) * COMMITTED_STATE_FP_SAMPLES + sample,
                     device + offset, sampleWidth, cudaMemcpyDefault, *stream);
             }
@@ -1723,8 +1782,11 @@ void autoregressiveDecode(
             const char* srcBase = static_cast<const char*>(src->specialBuffer())
                                   + static_cast<size_t>(base) * rowBytes;
             NDArray::prepareSpecialUse({snap}, {src});
-            cudaMemcpyAsync(snap->specialBuffer(), srcBase,
+            auto snapErr = sd::memory::CudaMemoryPool::memcpyAsync(snap->specialBuffer(), srcBase,
                             rowBytes * rows, cudaMemcpyDeviceToDevice, *stream);
+            REQUIRE_TRUE(snapErr == cudaSuccess, 0,
+                "autoregressive_decode: shared-KV row snapshot failed: %s",
+                cudaGetErrorString(snapErr));
             p0.snapshotBytes += static_cast<std::uint64_t>(rowBytes * rows);
             NDArray::registerSpecialUse({snap}, {src});
         }
@@ -1744,7 +1806,7 @@ void autoregressiveDecode(
             char* dstBase = static_cast<char*>(dst->specialBuffer())
                             + static_cast<size_t>(kvRowSnapshotBase) * rowBytes;
             NDArray::prepareSpecialUse({dst}, {snap});
-            auto restoreErr = cudaMemcpyAsync(dstBase, snap->specialBuffer(),
+            auto restoreErr = sd::memory::CudaMemoryPool::memcpyAsync(dstBase, snap->specialBuffer(),
                 rowBytes * rows, cudaMemcpyDeviceToDevice, *stream);
             p0.restoreBytes += static_cast<std::uint64_t>(rowBytes * rows);
             REQUIRE_TRUE(restoreErr == cudaSuccess, 0,
@@ -1786,9 +1848,12 @@ void autoregressiveDecode(
             }
             NDArray* snap = stateSnapshotArrays[s];
             NDArray::prepareSpecialUse({snap}, {src});
-            cudaMemcpyAsync(snap->specialBuffer(), src->specialBuffer(),
+            auto snapErr = sd::memory::CudaMemoryPool::memcpyAsync(snap->specialBuffer(), src->specialBuffer(),
                             src->lengthOf() * src->sizeOfT(),
                             cudaMemcpyDeviceToDevice, *stream);
+            REQUIRE_TRUE(snapErr == cudaSuccess, 0,
+                "autoregressive_decode: recurrent state snapshot failed: %s",
+                cudaGetErrorString(snapErr));
             p0.snapshotBytes += static_cast<std::uint64_t>(src->lengthOf() * src->sizeOfT());
             NDArray::registerSpecialUse({snap}, {src});
         }
@@ -1815,9 +1880,12 @@ void autoregressiveDecode(
             }
             NDArray* snap = stateSnapshotArrays[slot];
             NDArray::prepareSpecialUse({snap}, {src});
-            cudaMemcpyAsync(snap->specialBuffer(), src->specialBuffer(),
+            auto snapErr = sd::memory::CudaMemoryPool::memcpyAsync(snap->specialBuffer(), src->specialBuffer(),
                             src->lengthOf() * src->sizeOfT(),
                             cudaMemcpyDeviceToDevice, *stream);
+            REQUIRE_TRUE(snapErr == cudaSuccess, 0,
+                "autoregressive_decode: recurrent state snapshot failed: %s",
+                cudaGetErrorString(snapErr));
             p0.snapshotBytes += static_cast<std::uint64_t>(src->lengthOf() * src->sizeOfT());
             NDArray::registerSpecialUse({snap}, {src});
         }
@@ -1837,7 +1905,7 @@ void autoregressiveDecode(
                     || snap->dataType() != windowArr->dataType()
                     || snap->lengthOf() != windowArr->lengthOf()) continue;
             NDArray::prepareSpecialUse({windowArr}, {snap});
-            auto restoreErr = cudaMemcpyAsync(windowArr->specialBuffer(),
+            auto restoreErr = sd::memory::CudaMemoryPool::memcpyAsync(windowArr->specialBuffer(),
                 snap->specialBuffer(), snap->lengthOf() * snap->sizeOfT(),
                 cudaMemcpyDeviceToDevice, *stream);
             p0.restoreBytes += static_cast<std::uint64_t>(snap->lengthOf() * snap->sizeOfT());
@@ -2244,8 +2312,11 @@ void autoregressiveDecode(
     auto writeMtpCarry = [&](NDArray* liveArray, int extIdx,
                               const void* src, size_t bytes) {
         NDArray::prepareSpecialUse({liveArray}, {});
-        cudaMemcpyAsync(liveArray->specialBuffer(), src, bytes,
+        auto carryErr = sd::memory::CudaMemoryPool::memcpyAsync(liveArray->specialBuffer(), src, bytes,
                         cudaMemcpyDeviceToDevice, *stream);
+        REQUIRE_TRUE(carryErr == cudaSuccess, 0,
+                     "autoregressive_decode: MTP carry write (ext %d) failed: %s",
+                     extIdx, cudaGetErrorString(carryErr));
         NDArray::registerSpecialUse({liveArray}, {});
     };
 
@@ -2287,6 +2358,7 @@ void autoregressiveDecode(
         }
         sd::graph::dspDestroyEvent(repairCarryEvent);
         const auto repairPhaseBefore = config->mtpRepairPlanHandle->getPlanPhase();
+        config->mtpRepairPlanHandle->bindRandomGenerator(planRandomGenerator);
         Status repairStatus = config->mtpRepairPlanHandle->executeSteadyState(
             mtpRepairExtInputs, config->mtpRepairNumPlanExternalInputs,
             mtpRepairPlanOutputs, config->mtpRepairNumPlanOutputs,
@@ -2383,12 +2455,17 @@ void autoregressiveDecode(
         // fabricated mask write when no repair-plan consumer exists.
         NDArray::prepareSpecialUse({ids, hidden, position, cachePosition},
                                    {specArgmaxDevice, targetHiddenRows});
-        cudaMemcpyAsync(ids->specialBuffer(), specArgmaxDevice->specialBuffer(),
+        auto repairIdsErr = sd::memory::CudaMemoryPool::memcpyAsync(ids->specialBuffer(),
+                        specArgmaxDevice->specialBuffer(),
                         static_cast<size_t>(activeRows) * sizeof(LongType),
                         cudaMemcpyDeviceToDevice, *stream);
-        cudaMemcpyAsync(hidden->specialBuffer(), targetHiddenRows->specialBuffer(),
+        auto repairHiddenErr = repairIdsErr != cudaSuccess ? repairIdsErr
+            : sd::memory::CudaMemoryPool::memcpyAsync(hidden->specialBuffer(), targetHiddenRows->specialBuffer(),
                         static_cast<size_t>(activeRows) * hiddenRowBytes,
                         cudaMemcpyDeviceToDevice, *stream);
+        REQUIRE_TRUE(repairHiddenErr == cudaSuccess, 0,
+                     "autoregressive_decode: batched repair input copy failed: %s",
+                     cudaGetErrorString(repairHiddenErr));
         updatePositionIdsKernel<<<1, 1, 0, *stream>>>(position->specialBuffer(), predictorBase);
         updatePositionIdsKernel<<<1, 1, 0, *stream>>>(cachePosition->specialBuffer(), predictorBase);
         if (config->mtpRepairBatchCausalMaskExtIdx >= 0) {
@@ -2412,6 +2489,7 @@ void autoregressiveDecode(
         }
         sd::graph::dspDestroyEvent(repairCarryEvent);
         const auto repairPhaseBefore = config->mtpRepairBatchPlanHandle->getPlanPhase();
+        config->mtpRepairBatchPlanHandle->bindRandomGenerator(planRandomGenerator);
         Status repairStatus = config->mtpRepairBatchPlanHandle->executeSteadyState(
             mtpRepairBatchExtInputs, config->mtpRepairBatchNumPlanExternalInputs,
             mtpRepairBatchPlanOutputs, config->mtpRepairBatchNumPlanOutputs,
@@ -2509,10 +2587,10 @@ void autoregressiveDecode(
         if (chainProbe) {
             mtpChainSampleBytes[draftSlot] = std::min(sizeof(mtpChainCarryIn[draftSlot]),
                 static_cast<size_t>(config->mtpTargetHidden->lengthOf()) * config->mtpTargetHidden->sizeOfT());
-            cudaMemcpyAsync(mtpChainCarryIn[draftSlot],
+            sd::memory::CudaMemoryPool::memcpyAsync(mtpChainCarryIn[draftSlot],
                             config->mtpTargetHidden->specialBuffer(),
                             mtpChainSampleBytes[draftSlot], cudaMemcpyDeviceToHost, *stream);
-            cudaMemcpyAsync(&mtpChainTok[draftSlot],
+            sd::memory::CudaMemoryPool::memcpyAsync(&mtpChainTok[draftSlot],
                             config->mtpInputIds->specialBuffer(),
                             sizeof(LongType), cudaMemcpyDeviceToHost, *stream);
             if (draftSlot + 1 > mtpChainSampled) mtpChainSampled = draftSlot + 1;
@@ -2526,13 +2604,13 @@ void autoregressiveDecode(
         // the loop armed us for this step.
         if (seamWatchEnabled && draftSlot == 0 && seamPinnedPredTok != nullptr
                 && seamPredArmed) {
-            cudaMemcpyAsync(seamPinnedPredTok, config->mtpInputIds->specialBuffer(),
+            sd::memory::CudaMemoryPool::memcpyAsync(seamPinnedPredTok, config->mtpInputIds->specialBuffer(),
                             sizeof(LongType), cudaMemcpyDeviceToHost, *stream);
             if (config->mtpPositionOffset != nullptr)
-                cudaMemcpyAsync(seamPinnedPredRope, config->mtpPositionOffset->specialBuffer(),
+                sd::memory::CudaMemoryPool::memcpyAsync(seamPinnedPredRope, config->mtpPositionOffset->specialBuffer(),
                                 sizeof(LongType), cudaMemcpyDeviceToHost, *stream);
             if (config->mtpCachePosition != nullptr)
-                cudaMemcpyAsync(seamPinnedPredCache, config->mtpCachePosition->specialBuffer(),
+                sd::memory::CudaMemoryPool::memcpyAsync(seamPinnedPredCache, config->mtpCachePosition->specialBuffer(),
                                 sizeof(LongType), cudaMemcpyDeviceToHost, *stream);
             if (config->mtpCausalMask != nullptr && config->mtpCausalMask->rankOf() == 4) {
                 // Sample 6 columns around predictorRow: [r-3, r-2, r-1, r, r+1, r+2]
@@ -2543,7 +2621,7 @@ void autoregressiveDecode(
                 seamPredMaskCol0 = c0;
                 seamPredMaskCount = n;
                 for (int c = 0; c < n; c++) {
-                    cudaMemcpyAsync(seamPinnedPredMask + c,
+                    sd::memory::CudaMemoryPool::memcpyAsync(seamPinnedPredMask + c,
                                     static_cast<const char*>(config->mtpCausalMask->specialBuffer())
                                         + static_cast<size_t>(c0 + c) * config->mtpCausalMask->sizeOfT(),
                                     config->mtpCausalMask->sizeOfT(), cudaMemcpyDeviceToHost, *stream);
@@ -2612,9 +2690,11 @@ void autoregressiveDecode(
                                      + predictorRow * rowElems * kBuf->sizeOfT();
                 // HALF/BF16 need conversion; sample raw bytes then expand via Nd4j-free path.
                 std::vector<uint8_t> raw(kSample.size() * kBuf->sizeOfT());
-                cudaMemcpyAsync(raw.data(), rowPtr, raw.size(),
+                sd::memory::CudaMemoryPool::memcpyAsync(raw.data(), rowPtr, raw.size(),
                                 cudaMemcpyDeviceToHost, *stream);
-                cudaStreamSynchronize(*stream);
+                // Host readback: raw[] is decoded and logged on the host next.
+                plan->noteHostWait();
+                sd::DebugHelper::syncForHostRead(stream, "autoregressive_decode: MTP KV self-row probe");
                 float vals[8] = {};
                 const int n = static_cast<int>(kSample.size());
                 if (kBuf->dataType() == DataType::FLOAT32) {
@@ -2672,6 +2752,7 @@ void autoregressiveDecode(
             p0.predictorMaintenanceForwards++;
         }
         const auto mtpPhaseBefore = mtpPlan->getPlanPhase();
+        mtpPlan->bindRandomGenerator(planRandomGenerator);
         Status mtpStatus = mtpPlan->executeSteadyState(
             mtpExtInputs, mtpNumExtInputs,
             mtpPlanOutputs, mtpNumOutputs,
@@ -2772,9 +2853,9 @@ void autoregressiveDecode(
             {
                 LongType immDraft[1] = {};
                 uint32_t immLogit[1] = {};
-                cudaMemcpyAsync(immDraft, draftPtr, sizeof(LongType),
+                sd::memory::CudaMemoryPool::memcpyAsync(immDraft, draftPtr, sizeof(LongType),
                                 cudaMemcpyDeviceToHost, *stream);
-                cudaMemcpyAsync(immLogit, mtpLogits->specialBuffer(),
+                sd::memory::CudaMemoryPool::memcpyAsync(immLogit, mtpLogits->specialBuffer(),
                                 std::min<size_t>(sizeof(uint32_t),
                                                  static_cast<size_t>(mtpLogits->sizeOfT())),
                                 cudaMemcpyDeviceToHost, *stream);
@@ -2827,7 +2908,7 @@ void autoregressiveDecode(
                         const LongType chunkLen =
                             std::min<LongType>(static_cast<LongType>(immChunkElems),
                                                immVocab - chunkStart);
-                        cudaMemcpyAsync(
+                        sd::memory::CudaMemoryPool::memcpyAsync(
                             immRaw.data()
                                 + static_cast<size_t>(chunkStart) * immElemSize,
                             static_cast<const char*>(mtpLogits->specialBuffer())
@@ -2836,7 +2917,12 @@ void autoregressiveDecode(
                             cudaMemcpyDeviceToHost, *stream);
                     }
                 }
-                cudaError_t immErr = cudaStreamSynchronize(*stream);
+                // Host readback: immDraft/immLogit/immRaw are decoded and ranked on the host
+                // next. syncForHostRead throws with the CUDA cause on a stream error, so a
+                // reported err is always cudaSuccess here.
+                plan->noteHostWait();
+                sd::DebugHelper::syncForHostRead(stream, "autoregressive_decode: MTP draft top-5 probe");
+                const cudaError_t immErr = cudaSuccess;
                 if (fullRowReady) {
                     // Decode one raw element by dtype into float. Bit-level
                     // decode keeps the reported scores the raw device bits
@@ -3002,7 +3088,7 @@ void autoregressiveDecode(
         }
 
         if (chainProbe) {
-            cudaMemcpyAsync(mtpChainHidOut[draftSlot], mtpHidden->specialBuffer(),
+            sd::memory::CudaMemoryPool::memcpyAsync(mtpChainHidOut[draftSlot], mtpHidden->specialBuffer(),
                             mtpChainSampleBytes[draftSlot], cudaMemcpyDeviceToHost, *stream);
         }
 
@@ -3037,8 +3123,11 @@ void autoregressiveDecode(
             void* targetTokenPtr = static_cast<LongType*>(inputIds->specialBuffer())
                                    + draftSlot + 1;
             NDArray::prepareSpecialUse({inputIds}, {mtpDraftDevice});
-            cudaMemcpyAsync(targetTokenPtr, draftPtr, sizeof(LongType),
-                            cudaMemcpyDeviceToDevice, *stream);
+            auto draftRowErr = sd::memory::CudaMemoryPool::memcpyAsync(targetTokenPtr, draftPtr,
+                            sizeof(LongType), cudaMemcpyDeviceToDevice, *stream);
+            REQUIRE_TRUE(draftRowErr == cudaSuccess, 0,
+                         "autoregressive_decode: CUDA MTP draft %d target-row copy failed: %s",
+                         draftSlot, cudaGetErrorString(draftRowErr));
             NDArray::registerSpecialUse({inputIds}, {mtpDraftDevice});
         }
     };
@@ -3082,9 +3171,11 @@ void autoregressiveDecode(
                                   + static_cast<size_t>(row)
                                         * targetHiddenRows->strideAt(1)
                                         * targetHiddenRows->sizeOfT();
-            cudaMemcpyAsync(carryDump.data(), dumpSrc, carryDump.size(),
+            sd::memory::CudaMemoryPool::memcpyAsync(carryDump.data(), dumpSrc, carryDump.size(),
                             cudaMemcpyDeviceToHost, *stream);
-            cudaStreamSynchronize(*stream);
+            // Host readback: carryDump is formatted on the host next.
+            plan->noteHostWait();
+            sd::DebugHelper::syncForHostRead(stream, "autoregressive_decode: MTP target carry content probe");
             if (targetHiddenRows->dataType() == DataType::BFLOAT16) {
                 auto* vals = reinterpret_cast<uint16_t*>(carryDump.data());
                 DSP_DIAG(KV_CACHE,
@@ -3120,9 +3211,11 @@ void autoregressiveDecode(
                 const void* rowSrc = static_cast<const char*>(targetHiddenRows->specialBuffer())
                                      + static_cast<size_t>(r) * targetHiddenRows->strideAt(1)
                                        * targetHiddenRows->sizeOfT();
-                cudaMemcpyAsync(scratch.data(), rowSrc, scratch.size(),
+                sd::memory::CudaMemoryPool::memcpyAsync(scratch.data(), rowSrc, scratch.size(),
                                 cudaMemcpyDeviceToHost, *stream);
-                cudaStreamSynchronize(*stream);
+                // Host readback: scratch row is reduced to RMS on the host next.
+                plan->noteHostWait();
+                sd::DebugHelper::syncForHostRead(stream, "autoregressive_decode: MTP target row RMS probe");
                 if (targetHiddenRows->dataType() == DataType::BFLOAT16) {
                     auto* h = reinterpret_cast<uint16_t*>(scratch.data());
                     for (int i = 0; i < H; i++) {
@@ -3327,22 +3420,22 @@ void autoregressiveDecode(
     std::vector<NDArray*> selectScratchSrc;
     std::vector<NDArray*> selectScratchDst;
 
-    for (int step = 0; step < maxNewTokens; step++) {
+    // Resolved ONCE per decode call (never per step): seed<=0 asks for a
+    // nondeterministic stream via RandomGenerator's own time-based root.
+    // Every step's RNG root derives from this single resolved seed via
+    // tokenSampleStepSeed below — the same rule CPU and Vulkan use
+    // (token_sample_semantics.h). This replaces the old per-step
+    // "baseSeed + step" computed fresh from the raw (unresolved) config
+    // seed on every iteration.
+    const LongType resolvedTokenSampleRootSeed =
+        resolveTokenSampleSeed(config != nullptr ? config->sampleConfig.seed : 0);
+
+    decode::runDecodeLoop(config, maxNewTokens, tokensGenerated, [&](const decode::Step& loopStep) {
+        const int step = loopStep.index;
+        const auto stepStart = loopStep.started;
         // A rollback snapshot belongs to one commit transaction, not one restore.
         kvRowSnapshotBase = -1;
         selectStateCommittedThisStep = false;
-        // Cancellation is observed only at a committed step boundary. This
-        // keeps KV/recurrent state coherent for a later continuation.
-        if (config->cancelCallback != nullptr &&
-                config->cancelCallback(config->callbackUserData)) {
-            break;
-        }
-        // Multi-token speculative steps advance tokensGenerated faster than the
-        // step counter - without this check the next step writes past the
-        // generatedTokenIds buffer (maxNewTokens-sized) and over-reports count.
-        if (tokensGenerated >= maxNewTokens) break;
-        const int tokensBeforeStep = tokensGenerated;
-        auto stepStart = std::chrono::high_resolution_clock::now();
 
         // SEAM_WATCH: arm Observation A for this step when its global output
         // window intersects the watched range. globalBegin for this step is
@@ -3373,49 +3466,14 @@ void autoregressiveDecode(
         int order2Hits = 0;
         LongType draftIds[33] = {};
 
-        int maxPropose = (specK < 32) ? specK : 32;
-        int remainingOutput = maxNewTokens - tokensGenerated;
-        int outputDraftCapacity = remainingOutput - 1;
-        if (outputDraftCapacity < maxPropose) maxPropose = outputDraftCapacity;
-        LongType remainingKv = maxKvLen - currentPosition;
-        LongType kvDraftCapacity = remainingKv - 1;
-        if (kvDraftCapacity < static_cast<LongType>(maxPropose)) {
-            maxPropose = kvDraftCapacity > 0 ? static_cast<int>(kvDraftCapacity) : 0;
-        }
-        if (maxPropose < 0) maxPropose = 0;
+        int maxPropose = decode::proposalLimit(
+            specK, maxNewTokens, tokensGenerated, maxKvLen, currentPosition);
         if (useMtp && maxPropose > mtpChainCap) maxPropose = mtpChainCap;
 
         if (useNgram && specCurrentToken >= 0) {
-            LongType previous = specPreviousToken;
-            LongType current = specCurrentToken;
-            for (int p = 0; p < maxPropose; p++) {
-                LongType next = -1;
-                bool found = false;
-                if (previous >= 0) {
-                    auto outer = trigramTable.find(previous);
-                    if (outer != trigramTable.end()) {
-                        auto inner = outer->second.find(current);
-                        if (inner != outer->second.end()) {
-                            next = inner->second;
-                            found = true;
-                            order3Hits++;
-                        }
-                    }
-                }
-                if (!found) {
-                    auto backoff = ngramTable.find(current);
-                    if (backoff != ngramTable.end()) {
-                        next = backoff->second;
-                        found = true;
-                        order2Hits++;
-                    }
-                }
-                if (!found) break;
-                draftIds[p] = next;
-                proposedCount++;
-                previous = current;
-                current = next;
-            }
+            proposedCount = decode::proposeNgramTokens(
+                maxPropose, specPreviousToken, specCurrentToken,
+                ngramTable, trigramTable, draftIds, order3Hits, order2Hits);
             DSP_DIAG(KV_CACHE,
                      "NGRAM_PROPOSE step=%d previous=%lld current=%lld proposed=%d order3=%d order2=%d",
                      step, (long long)specPreviousToken, (long long)specCurrentToken,
@@ -3448,9 +3506,15 @@ void autoregressiveDecode(
         if (useNgram && proposedCount > 0 && config->planOwnsKvScatter
                 && inputIds->lengthOf() >= proposedCount + 1) {
             NDArray::prepareSpecialUse({inputIds}, {});
-            cudaMemcpyAsync(static_cast<LongType*>(inputIds->specialBuffer()) + 1,
+            // draftIds is pageable stack memory: a pageable H2D copy stages the
+            // source before returning, so the stack array may go out of scope.
+            auto ngramDraftErr = sd::memory::CudaMemoryPool::memcpyAsync(
+                            static_cast<LongType*>(inputIds->specialBuffer()) + 1,
                             draftIds, proposedCount * sizeof(LongType),
                             cudaMemcpyHostToDevice, *stream);
+            REQUIRE_TRUE(ngramDraftErr == cudaSuccess, 0,
+                         "autoregressive_decode: CUDA n-gram draft input copy failed: %s",
+                         cudaGetErrorString(ngramDraftErr));
             NDArray::registerSpecialUse({inputIds}, {});
         }
 
@@ -3643,18 +3707,18 @@ void autoregressiveDecode(
             seamSlot->currentPositionBase = currentPosition;
             seamSlot->proposedCount = proposedCount;
             seamSlot->maxPropose = maxPropose;
-            seamSlot->remainingOutput = remainingOutput;
-            seamSlot->outputDraftCapacity = outputDraftCapacity;
+            seamSlot->remainingOutput = maxNewTokens - tokensGenerated;
+            seamSlot->outputDraftCapacity = seamSlot->remainingOutput - 1;
             seamSlot->effectiveK = specK;
             if (tIds != nullptr && tIds->dataType() == DataType::INT64) {
                 const int n = static_cast<int>(std::min<LongType>(8, tIds->lengthOf()));
                 seamSlot->targetInputCount = n;
-                cudaMemcpyAsync(seamPinnedInputIds, tIds->specialBuffer(),
+                sd::memory::CudaMemoryPool::memcpyAsync(seamPinnedInputIds, tIds->specialBuffer(),
                                 static_cast<size_t>(n) * sizeof(LongType),
                                 cudaMemcpyDeviceToHost, *stream);
             }
             if (tAsl != nullptr) {
-                cudaMemcpyAsync(seamPinnedAsl, tAsl->specialBuffer(),
+                sd::memory::CudaMemoryPool::memcpyAsync(seamPinnedAsl, tAsl->specialBuffer(),
                                 sizeof(LongType), cudaMemcpyDeviceToHost, *stream);
             }
             if (tMask != nullptr && tMask->rankOf() == 4) {
@@ -3667,7 +3731,7 @@ void autoregressiveDecode(
                 const size_t tsize = tMask->sizeOfT();
                 for (int r = 0; r < 2 && r < tMask->sizeAt(2); r++) {
                     for (int c = 0; c < n; c++) {
-                        cudaMemcpyAsync(
+                        sd::memory::CudaMemoryPool::memcpyAsync(
                             seamPinnedTargetMask + r * 4 + c,
                             static_cast<const char*>(tMask->specialBuffer())
                                 + (static_cast<size_t>(r) * cols + c0 + c) * tsize,
@@ -3678,6 +3742,7 @@ void autoregressiveDecode(
         }
         if (proposedCount > 0) p0.targetVerificationForwards++;
         const auto targetPhaseBefore = plan->getPlanPhase();
+        plan->bindRandomGenerator(planRandomGenerator);
         Status planStatus = plan->executeSteadyState(
             extInputs, numExtInputs,
             planOutputs, numPlanOutputs,
@@ -3750,7 +3815,7 @@ void autoregressiveDecode(
                     const size_t offset =
                         maxOffset * static_cast<size_t>(sample) /
                         static_cast<size_t>(PLAN_OUTPUT_FP_SAMPLES - 1);
-                    cudaMemcpyAsync(
+                    sd::memory::CudaMemoryPool::memcpyAsync(
                         &pinnedPlanOutputSamples[
                             static_cast<size_t>(outputIdx) * PLAN_OUTPUT_FP_SAMPLES + sample],
                         static_cast<const char*>(db->special()) + offset,
@@ -3831,19 +3896,34 @@ void autoregressiveDecode(
                 for (int s = 0; s < config->numGdnStatePairs; s++) {
                     int outIdx = config->gdnStateOutputIndices[s];
                     int extIdx = config->gdnStateExtIndices[s];
-                    if (outIdx >= 0 && outIdx < numPlanOutputs && planOutputs[outIdx] != nullptr
-                        && extIdx >= 0 && extIdx < numExtInputs && extInputs[extIdx] != nullptr) {
-                        NDArray* src = planOutputs[outIdx];
-                        NDArray* dst = extInputs[extIdx];
-                        if (src->lengthOf() == dst->lengthOf() && src->dataType() == dst->dataType()) {
-                            size_t bytes = src->lengthOf() * src->sizeOfT();
-                            NDArray::prepareSpecialUse({dst}, {src});
-                            cudaMemcpyAsync(dst->specialBuffer(), src->specialBuffer(),
-                                            bytes, cudaMemcpyDeviceToDevice, *stream);
-                            p0.stateCommitBytes += static_cast<std::uint64_t>(bytes);
-                            NDArray::registerSpecialUse({dst}, {src});
-                        }
-                    }
+                    // Fail closed: a malformed plan/config must not silently skip the
+                    // recurrent-state commit. A silent skip here leaves stale GDN state
+                    // live into the next decode step with no diagnostic trail at all.
+                    REQUIRE_TRUE(outIdx >= 0 && outIdx < numPlanOutputs && planOutputs[outIdx] != nullptr,
+                                 0, "autoregressive_decode: GDN state commit (pair %d) has invalid/null plan output index %d (numPlanOutputs=%d)",
+                                 s, outIdx, numPlanOutputs);
+                    REQUIRE_TRUE(extIdx >= 0 && extIdx < numExtInputs && extInputs[extIdx] != nullptr,
+                                 0, "autoregressive_decode: GDN state commit (pair %d) has invalid/null ext input index %d (numExtInputs=%d)",
+                                 s, extIdx, numExtInputs);
+                    NDArray* src = planOutputs[outIdx];
+                    NDArray* dst = extInputs[extIdx];
+                    REQUIRE_TRUE(src->lengthOf() == dst->lengthOf(), 0,
+                                 "autoregressive_decode: GDN state commit (pair %d) length mismatch: planOutput[%d].length=%lld vs extInput[%d].length=%lld",
+                                 s, outIdx, static_cast<long long>(src->lengthOf()), extIdx, static_cast<long long>(dst->lengthOf()));
+                    REQUIRE_TRUE(src->dataType() == dst->dataType(), 0,
+                                 "autoregressive_decode: GDN state commit (pair %d) dtype mismatch: planOutput[%d].dtype=%s vs extInput[%d].dtype=%s",
+                                 s, outIdx, DataTypeUtils::asString(src->dataType()).c_str(),
+                                 extIdx, DataTypeUtils::asString(dst->dataType()).c_str());
+                    size_t bytes = src->lengthOf() * src->sizeOfT();
+                    NDArray::prepareSpecialUse({dst}, {src});
+                    auto gdnCommitErr = sd::memory::CudaMemoryPool::memcpyAsync(
+                                    dst->specialBuffer(), src->specialBuffer(),
+                                    bytes, cudaMemcpyDeviceToDevice, *stream);
+                    REQUIRE_TRUE(gdnCommitErr == cudaSuccess, 0,
+                                 "autoregressive_decode: GDN state commit (pair %d) failed: %s",
+                                 s, cudaGetErrorString(gdnCommitErr));
+                    p0.stateCommitBytes += static_cast<std::uint64_t>(bytes);
+                    NDArray::registerSpecialUse({dst}, {src});
                 }
             }
             if (config->numConvStatePairs > 0 && config->convStateExtIndices != nullptr
@@ -3851,19 +3931,33 @@ void autoregressiveDecode(
                 for (int s = 0; s < config->numConvStatePairs; s++) {
                     int outIdx = config->convStateOutputIndices[s];
                     int extIdx = config->convStateExtIndices[s];
-                    if (outIdx >= 0 && outIdx < numPlanOutputs && planOutputs[outIdx] != nullptr
-                        && extIdx >= 0 && extIdx < numExtInputs && extInputs[extIdx] != nullptr) {
-                        NDArray* src = planOutputs[outIdx];
-                        NDArray* dst = extInputs[extIdx];
-                        if (src->lengthOf() == dst->lengthOf() && src->dataType() == dst->dataType()) {
-                            size_t bytes = src->lengthOf() * src->sizeOfT();
-                            NDArray::prepareSpecialUse({dst}, {src});
-                            cudaMemcpyAsync(dst->specialBuffer(), src->specialBuffer(),
-                                            bytes, cudaMemcpyDeviceToDevice, *stream);
-                            p0.stateCommitBytes += static_cast<std::uint64_t>(bytes);
-                            NDArray::registerSpecialUse({dst}, {src});
-                        }
-                    }
+                    // Fail closed: same reasoning as the GDN loop above -- a silent skip
+                    // would leave stale short-conv state live into the next decode step.
+                    REQUIRE_TRUE(outIdx >= 0 && outIdx < numPlanOutputs && planOutputs[outIdx] != nullptr,
+                                 0, "autoregressive_decode: conv state commit (pair %d) has invalid/null plan output index %d (numPlanOutputs=%d)",
+                                 s, outIdx, numPlanOutputs);
+                    REQUIRE_TRUE(extIdx >= 0 && extIdx < numExtInputs && extInputs[extIdx] != nullptr,
+                                 0, "autoregressive_decode: conv state commit (pair %d) has invalid/null ext input index %d (numExtInputs=%d)",
+                                 s, extIdx, numExtInputs);
+                    NDArray* src = planOutputs[outIdx];
+                    NDArray* dst = extInputs[extIdx];
+                    REQUIRE_TRUE(src->lengthOf() == dst->lengthOf(), 0,
+                                 "autoregressive_decode: conv state commit (pair %d) length mismatch: planOutput[%d].length=%lld vs extInput[%d].length=%lld",
+                                 s, outIdx, static_cast<long long>(src->lengthOf()), extIdx, static_cast<long long>(dst->lengthOf()));
+                    REQUIRE_TRUE(src->dataType() == dst->dataType(), 0,
+                                 "autoregressive_decode: conv state commit (pair %d) dtype mismatch: planOutput[%d].dtype=%s vs extInput[%d].dtype=%s",
+                                 s, outIdx, DataTypeUtils::asString(src->dataType()).c_str(),
+                                 extIdx, DataTypeUtils::asString(dst->dataType()).c_str());
+                    size_t bytes = src->lengthOf() * src->sizeOfT();
+                    NDArray::prepareSpecialUse({dst}, {src});
+                    auto convCommitErr = sd::memory::CudaMemoryPool::memcpyAsync(
+                                    dst->specialBuffer(), src->specialBuffer(),
+                                    bytes, cudaMemcpyDeviceToDevice, *stream);
+                    REQUIRE_TRUE(convCommitErr == cudaSuccess, 0,
+                                 "autoregressive_decode: conv state commit (pair %d) failed: %s",
+                                 s, cudaGetErrorString(convCommitErr));
+                    p0.stateCommitBytes += static_cast<std::uint64_t>(bytes);
+                    NDArray::registerSpecialUse({dst}, {src});
                 }
             }
         };
@@ -3952,14 +4046,14 @@ void autoregressiveDecode(
             // D2H: target rows and MTP drafts share the acceptance path's
             // existing synchronization. No predictor-side host boundary is added.
             LongType* argmaxDst = pinnedArgmax ? pinnedArgmax : stackArgmax;
-            cudaMemcpyAsync(argmaxDst, specArgmaxDevice->specialBuffer(),
+            sd::memory::CudaMemoryPool::memcpyAsync(argmaxDst, specArgmaxDevice->specialBuffer(),
                             numRows * sizeof(LongType), cudaMemcpyDeviceToHost, *stream);
             LongType* validityDst = pinnedValidity ? pinnedValidity : stackValidity;
-            cudaMemcpyAsync(validityDst, specValidityDevice->specialBuffer(),
+            sd::memory::CudaMemoryPool::memcpyAsync(validityDst, specValidityDevice->specialBuffer(),
                             numRows * sizeof(LongType), cudaMemcpyDeviceToHost, *stream);
             LongType* mtpDraftDst = pinnedDraftIds ? pinnedDraftIds : stackDraftIds;
             if (useMtp) {
-                cudaMemcpyAsync(mtpDraftDst, mtpDraftDevice->specialBuffer(),
+                sd::memory::CudaMemoryPool::memcpyAsync(mtpDraftDst, mtpDraftDevice->specialBuffer(),
                                 proposedCount * sizeof(LongType),
                                 cudaMemcpyDeviceToHost, *stream);
             }
@@ -3973,9 +4067,9 @@ void autoregressiveDecode(
                     && logitsOutput->dataType() == DataType::FLOAT32) {
                 const char* lgBase = static_cast<const char*>(logitsOutput->specialBuffer());
                 size_t lgRow = static_cast<size_t>(logitsVocab) * logitsOutput->sizeOfT();
-                cudaMemcpyAsync(specLogitsSample, lgBase, 4 * logitsOutput->sizeOfT(),
+                sd::memory::CudaMemoryPool::memcpyAsync(specLogitsSample, lgBase, 4 * logitsOutput->sizeOfT(),
                                 cudaMemcpyDeviceToHost, *stream);
-                cudaMemcpyAsync(specLogitsSample + 4, lgBase + lgRow,
+                sd::memory::CudaMemoryPool::memcpyAsync(specLogitsSample + 4, lgBase + lgRow,
                                 4 * logitsOutput->sizeOfT(),
                                 cudaMemcpyDeviceToHost, *stream);
             }
@@ -3991,16 +4085,13 @@ void autoregressiveDecode(
             p0.hostWaitBoundaries++;
             p0.hostReadbackBytes += static_cast<std::uint64_t>(numRows * sizeof(LongType) * 2
                                                                + proposedCount * sizeof(LongType));
-            const auto acceptanceSync = cudaStreamSynchronize(*stream);
             // ROUND 7 (review finding 3): the acceptance decision consumes the
             // argmax, validity, and draft readbacks - they are only trustworthy
             // after a SUCCESSFUL synchronization, regardless of whether tensor
-            // capture is enabled. The check moved out of the capture-only
-            // branch; no new synchronization is added (this inspects the return
-            // value of the boundary that already exists).
-            REQUIRE_TRUE(acceptanceSync == cudaSuccess, 0,
-                         "autoregressive_decode: acceptance readback failed: %s",
-                         cudaGetErrorString(acceptanceSync));
+            // capture is enabled. syncForHostRead is stream-scoped and throws
+            // with the CUDA cause on failure; capture is rejected at entry.
+            plan->noteHostWait();
+            sd::DebugHelper::syncForHostRead(stream, "autoregressive_decode: speculative acceptance readback");
             // SEAM_WATCH Observation C: fill the decision fields now - the
             // acceptance sync completed all queued pinned reads (A + B) too.
             if (seamSlot != nullptr) {
@@ -4048,9 +4139,10 @@ void autoregressiveDecode(
                 const void* rowPtr = static_cast<const char*>(kvSelfRowAfterBuf->specialBuffer())
                                      + kvSelfRowAfterPos * rowElems * kvSelfRowAfterBuf->sizeOfT();
                 std::vector<uint8_t> raw(4 * kvSelfRowAfterBuf->sizeOfT());
-                cudaMemcpyAsync(raw.data(), rowPtr, raw.size(),
+                sd::memory::CudaMemoryPool::memcpyAsync(raw.data(), rowPtr, raw.size(),
                                 cudaMemcpyDeviceToHost, *stream);
-                cudaStreamSynchronize(*stream);
+                plan->noteHostWait();
+                sd::DebugHelper::syncForHostRead(stream, "autoregressive_decode: MTP KV self-row after probe");
                 float kAfter[4] = {};
                 if (kvSelfRowAfterBuf->dataType() == DataType::FLOAT32) {
                     std::memcpy(kAfter, raw.data(), 16);
@@ -4115,7 +4207,11 @@ void autoregressiveDecode(
                 bool anyInvalid = false;
                 int firstInvalidRow = -1;
                 for (int r = 0; r < numRows; r++) {
-                    if (validityDst[r] != 0) { anyInvalid = true; firstInvalidRow = r; break; }
+                    // NaN only: a NO-CANDIDATE row (kArgmaxRowNoCandidate) is a
+                    // terminal only when it is EMITTED - rows past the committed
+                    // prefix are conditioned on rejected drafts. The emitted-row
+                    // gate runs on the FINALIZED emission below.
+                    if (validityDst[r] == kArgmaxRowNaN) { anyInvalid = true; firstInvalidRow = r; break; }
                 }
                 REQUIRE_TRUE(!anyInvalid, 0,
                              "autoregressive_decode: SPEC VERIFY VALIDITY GUARD step=%d "
@@ -4135,9 +4231,10 @@ void autoregressiveDecode(
                 NDArray::prepareSpecialUse({inputIds}, {});
                 std::vector<uint8_t> rowBytes(
                     std::min<LongType>(8, inputIds->lengthOf()) * sizeof(LongType));
-                cudaMemcpyAsync(rowBytes.data(), inputIds->specialBuffer(), rowBytes.size(),
+                sd::memory::CudaMemoryPool::memcpyAsync(rowBytes.data(), inputIds->specialBuffer(), rowBytes.size(),
                                 cudaMemcpyDeviceToHost, *stream);
-                cudaStreamSynchronize(*stream);
+                plan->noteHostWait();
+                sd::DebugHelper::syncForHostRead(stream, "autoregressive_decode: MTP verify input-row probe");
                 for (int i = 0; i < (int)(rowBytes.size() / sizeof(LongType)); i++) {
                     std::memcpy(&inputRows[i], rowBytes.data() + i * sizeof(LongType),
                                 sizeof(LongType));
@@ -4151,8 +4248,13 @@ void autoregressiveDecode(
                          argmaxRaw[0], argmaxRaw[1], argmaxRaw[2], argmaxRaw[3], argmaxRaw[4]);
             }
 
+            // A NO-CANDIDATE row (every logit masked) validates nothing: its
+            // argmax slot is an in-range placeholder, never the target's token,
+            // so acceptance stops there and the row becomes the correction slot
+            // the emitted-row gate rejects if it is committed.
             int acceptedDrafts = 0;
             while (acceptedDrafts < proposedCount &&
+                   validityDst[acceptedDrafts] == kArgmaxRowValid &&
                    argmaxDst[acceptedDrafts] == draftIds[acceptedDrafts]) {
                 acceptedDrafts++;
             }
@@ -4245,7 +4347,7 @@ void autoregressiveDecode(
                 // error.
                 config->activeWindow = 1;
                 NDArray::registerSpecialUse({sampledToken}, {logitsOutput});
-                break;
+                return false;  // terminal: runDecodeLoop stops after this step
             }
             // Finalized emission truncation note: carryRow is re-derived below
             // (inside the rerun-transaction block) from the FINALIZED
@@ -4276,6 +4378,9 @@ void autoregressiveDecode(
             // COMMITTED token sequence from specArgmaxDevice, which must not be
             // clobbered by a diagnostic rerun.
             LongType rerunRefreshedToken = -1;
+            // Validity of the row rerunRefreshedToken was read from (rerun or
+            // shortened re-execution): true when every logit was masked.
+            bool rerunRefreshedNoCandidate = false;
             NDArray* rerunScratch = nullptr;
             // SCRATCH DOMAIN: dedicated rerun-refresh scratch, shared by BOTH
             // speculators (useSpeculative = useNgram || useMtp both enter the
@@ -4578,7 +4683,7 @@ void autoregressiveDecode(
                         const void* srcBase = static_cast<const char*>(src->specialBuffer())
                             + static_cast<size_t>(selectedRow) * slotElems * src->sizeOfT();
                         void* dstAddr = dst->specialBuffer();
-                        auto selErr = cudaMemcpyAsync(dstAddr, srcBase, rowBytes,
+                        auto selErr = sd::memory::CudaMemoryPool::memcpyAsync(dstAddr, srcBase, rowBytes,
                             cudaMemcpyDeviceToDevice, *stream);
                         // Counted only for successfully submitted copies.
                         REQUIRE_TRUE(selErr == cudaSuccess, 0,
@@ -4773,12 +4878,10 @@ void autoregressiveDecode(
                                 || arr->lengthOf() < 4) return;
                         NDArray::prepareSpecialUse({}, {arr});
                         float probe[4] = {};
-                        cudaMemcpyAsync(probe, arr->specialBuffer(),
+                        sd::memory::CudaMemoryPool::memcpyAsync(probe, arr->specialBuffer(),
                                         sizeof(probe), cudaMemcpyDeviceToHost, *stream);
-                        cudaError_t probeSync = cudaStreamSynchronize(*stream);
-                        REQUIRE_TRUE(probeSync == cudaSuccess, 0,
-                                     "autoregressive_decode: rerun-input probe sync failed: %s",
-                                     cudaGetErrorString(probeSync));
+                        plan->noteHostWait();
+                        sd::DebugHelper::syncForHostRead(stream, "autoregressive_decode: rerun-input NaN probe");
                         NDArray::registerSpecialUse({}, {arr});
                         for (int i = 0; i < 4; i++) {
                             if (std::isnan(probe[i])) {
@@ -4814,6 +4917,7 @@ void autoregressiveDecode(
                     DSP_DIAG(KV_CACHE,
                              "PREFIX_RERUN_EXECUTE step=%d activeWindow=%d physicalWidth=%d",
                              step, rerunActiveWindow, config->windowMax);
+                    plan->bindRandomGenerator(planRandomGenerator);
                     rerunStatus = plan->executeSteadyState(
                         extInputs, numExtInputs, planOutputs, numPlanOutputs,
                         reinterpret_cast<void*>(const_cast<cudaStream_t*>(stream)));
@@ -4858,7 +4962,7 @@ void autoregressiveDecode(
                                            rerunVocab),
                                           SD_FLOAT_TYPES);
                     struct { LongType argmax; LongType nanFlag; } rerunReadback = {};
-                    cudaMemcpyAsync(&rerunReadback, rerunScratch->specialBuffer(),
+                    sd::memory::CudaMemoryPool::memcpyAsync(&rerunReadback, rerunScratch->specialBuffer(),
                                     sizeof(rerunReadback), cudaMemcpyDeviceToHost, *stream);
                     // Diagnostics-only top-8 sample (finding 5: the unconditional
                     // FP32-only probe became gated - the NaN GUARD no longer
@@ -4867,7 +4971,7 @@ void autoregressiveDecode(
                         && rerunVocab >= 8 && rerunLogits->dataType() == DataType::FLOAT32;
                     float rerunTop8[8] = {};
                     if (rerunSample) {
-                        cudaMemcpyAsync(rerunTop8, rerunLogits->specialBuffer(),
+                        sd::memory::CudaMemoryPool::memcpyAsync(rerunTop8, rerunLogits->specialBuffer(),
                                         8 * sizeof(float), cudaMemcpyDeviceToHost, *stream);
                     }
                     // GDN head-of-pair-0 sample rides the same wait (same class:
@@ -4902,7 +5006,7 @@ void autoregressiveDecode(
                     if (gdnProbe) {
                         NDArray::prepareSpecialUse({}, {gdnOut});
                         gdnRaw.resize(static_cast<size_t>(4) * gdnOut->sizeOfT());
-                        cudaMemcpyAsync(gdnRaw.data(), gdnOut->specialBuffer(),
+                        sd::memory::CudaMemoryPool::memcpyAsync(gdnRaw.data(), gdnOut->specialBuffer(),
                                         gdnRaw.size(), cudaMemcpyDeviceToHost, *stream);
                     }
                     NDArray::registerSpecialUse({rerunScratch}, {rerunLogits});
@@ -4912,13 +5016,11 @@ void autoregressiveDecode(
                     // diagnostics + state samples.
                     p0.hostWaitBoundaries++;
                     p0.hostReadbackBytes += sizeof(LongType) * 2;
-                    cudaError_t refreshSync = cudaStreamSynchronize(*stream);
-                    REQUIRE_TRUE(refreshSync == cudaSuccess, 0,
-                                 "autoregressive_decode: rerun emission refresh sync "
-                                 "failed at step %d: %s", step,
-                                 cudaGetErrorString(refreshSync));
+                    plan->noteHostWait();
+                    sd::DebugHelper::syncForHostRead(stream, "autoregressive_decode: rerun emission refresh readback");
                     const LongType rerunRefreshedTokenReadback = rerunReadback.argmax;
-                    const bool rerunNanFlag = rerunReadback.nanFlag != 0;
+                    const bool rerunNanFlag = rerunReadback.nanFlag == kArgmaxRowNaN;
+                    rerunRefreshedNoCandidate = rerunReadback.nanFlag == kArgmaxRowNoCandidate;
                     if (gdnProbe) {
                         NDArray::registerSpecialUse({}, {gdnOut});
                         const char* gdnBase = reinterpret_cast<const char*>(gdnRaw.data());
@@ -5066,6 +5168,7 @@ void autoregressiveDecode(
                                  "history",
                                  step, rerunWidthM);
                         p0.shortenedRecoveryForwards++;
+                        plan->bindRandomGenerator(planRandomGenerator);
                         Status shortenStatus = plan->executeSteadyState(
                             extInputs, numExtInputs, planOutputs, numPlanOutputs,
                             reinterpret_cast<void*>(const_cast<cudaStream_t*>(stream)));
@@ -5097,18 +5200,17 @@ void autoregressiveDecode(
                                                shortenVocab),
                                               SD_FLOAT_TYPES);
                         struct { LongType argmax; LongType nanFlag; } shortenReadback = {};
-                        cudaMemcpyAsync(&shortenReadback, rerunScratch->specialBuffer(),
+                        sd::memory::CudaMemoryPool::memcpyAsync(&shortenReadback, rerunScratch->specialBuffer(),
                                         sizeof(shortenReadback), cudaMemcpyDeviceToHost, *stream);
                         NDArray::registerSpecialUse({rerunScratch}, {shortenLogits});
                         p0.hostWaitBoundaries++;
                         p0.hostReadbackBytes += sizeof(LongType) * 2;
-                        cudaError_t shortenSync = cudaStreamSynchronize(*stream);
-                        REQUIRE_TRUE(shortenSync == cudaSuccess, 0,
-                                     "autoregressive_decode: shortened rerun readback sync "
-                                     "failed at step %d: %s", step,
-                                     cudaGetErrorString(shortenSync));
+                        plan->noteHostWait();
+                        sd::DebugHelper::syncForHostRead(stream, "autoregressive_decode: shortened rerun readback");
                         LongType shortenedToken = shortenReadback.argmax;
-                        const bool shortenNan = shortenReadback.nanFlag != 0;
+                        const bool shortenNan = shortenReadback.nanFlag == kArgmaxRowNaN;
+                        rerunRefreshedNoCandidate =
+                            shortenReadback.nanFlag == kArgmaxRowNoCandidate;
                         REQUIRE_TRUE(!shortenNan, 0,
                                      "autoregressive_decode: SHORTEN REEXEC NaN step=%d - "
                                      "width-1 re-execution produced NaN logits; refusing to "
@@ -5131,6 +5233,27 @@ void autoregressiveDecode(
                     }
                 }
                 shouldStop = matchedStop;
+            }
+
+            // NO-CANDIDATE TERMINAL (sampled-token contract): every FINALIZED
+            // emitted row must have an unmasked candidate. The greedy verifier
+            // is token_sample's greedy contract applied per row - a row whose
+            // logits are all masked has no token (token_sample returns V), so
+            // committing its in-range argmax placeholder would silently remap
+            // the terminal to token 0. Row 0's authority is the rerun/shortened
+            // pass whenever one produced the emitted token; later rows are the
+            // verification rows. Runs BEFORE state commit, the device upload of
+            // the emitted sequence, predictor repair, and callbacks.
+            for (int i = 0; i < n; i++) {
+                const bool rowNoCandidate = (i == 0 && rerunRefreshedToken >= 0)
+                    ? rerunRefreshedNoCandidate
+                    : validityDst[i] == kArgmaxRowNoCandidate;
+                REQUIRE_TRUE(!rowNoCandidate, 0,
+                             "autoregressive_decode: token_sample returned token %lld at step %d, "
+                             "outside [0,%lld). Every logit in the row is masked (stop "
+                             "suppression or filters left no valid candidate); generation "
+                             "cannot continue. [speculative verify row %d of %d emitted]",
+                             (long long)logitsVocab, step, (long long)logitsVocab, i, n);
             }
 
             // Commit recurrent state from the (possibly re-run) accepted-prefix
@@ -5160,8 +5283,15 @@ void autoregressiveDecode(
             // above was finalized against exactly this sequence, so the KV
             // scatter and callbacks below run on the same authoritative prefix.
             NDArray::prepareSpecialUse({specArgmaxDevice}, {});
-            cudaMemcpyAsync(specArgmaxDevice->specialBuffer(), argmaxDst,
+            // argmaxDst is either pinned staging (next host write is the next
+            // step's stream-ordered D2H) or pageable stack memory (staged before
+            // return), so no barrier is needed after this upload.
+            auto finalizedUploadErr = sd::memory::CudaMemoryPool::memcpyAsync(
+                            specArgmaxDevice->specialBuffer(), argmaxDst,
                             n * sizeof(LongType), cudaMemcpyHostToDevice, *stream);
+            REQUIRE_TRUE(finalizedUploadErr == cudaSuccess, 0,
+                         "autoregressive_decode: finalized token upload failed at step %d: %s",
+                         step, cudaGetErrorString(finalizedUploadErr));
             NDArray::registerSpecialUse({specArgmaxDevice}, {});
 
             if (useMtp) {
@@ -5300,21 +5430,19 @@ void autoregressiveDecode(
             // comment there.)
 
             // -- Store accepted tokens to generatedTokenIds ------------------------
-            int storedCount = 0;
             NDArray::prepareSpecialUse({generatedTokenIds}, {specArgmaxDevice});
-            for (int i = 0; i < n && tokensGenerated < maxNewTokens; i++) {
-                LongType tok = argmaxDst[i];
-                void* dstPtr = static_cast<char*>(generatedTokenIds->specialBuffer())
-                               + tokensGenerated * sizeof(LongType);
-                cudaMemcpyAsync(dstPtr,
-                                static_cast<char*>(specArgmaxDevice->specialBuffer()) + i * sizeof(LongType),
-                                sizeof(LongType), cudaMemcpyDeviceToDevice, *stream);
-                tokensGenerated++;
-                storedCount++;
-                if (config->tokenCallback != nullptr) {
-                    config->tokenCallback(tok, config->callbackUserData);
-                }
-            }
+            const int storedCount = decode::commitTokenPrefix(
+                config, argmaxDst, n, maxNewTokens, tokensGenerated,
+                [&](int outputIndex, int row, LongType) {
+                    void* dstPtr = static_cast<char*>(generatedTokenIds->specialBuffer())
+                                   + outputIndex * sizeof(LongType);
+                    auto storeErr = sd::memory::CudaMemoryPool::memcpyAsync(dstPtr,
+                                    static_cast<char*>(specArgmaxDevice->specialBuffer()) + row * sizeof(LongType),
+                                    sizeof(LongType), cudaMemcpyDeviceToDevice, *stream);
+                    REQUIRE_TRUE(storeErr == cudaSuccess, 0,
+                                 "autoregressive_decode: speculative token store failed at step %d: %s",
+                                 step, cudaGetErrorString(storeErr));
+                });
             NDArray::registerSpecialUse({generatedTokenIds}, {specArgmaxDevice});
 
             // SEAM_WATCH Observation D: finalized commit. All decision fields are
@@ -5455,11 +5583,11 @@ void autoregressiveDecode(
             // Advance and expose exactly the tokens that were actually stored. This
             // happens after rerun/state commit so rejected draft rows never become
             // next-step inputs, even transiently.
-            for (int i = 0; i < storedCount; i++) {
-                LongType kvPos = currentPosition;
-                currentPosition++;
+            decode::advancePositions(storedCount, currentPosition, config->planOwnsKvScatter,
+                [&](const decode::PositionUpdate& position) {
+                const LongType kvPos = position.written;
                 {
-                    LongType cmPos = config->planOwnsKvScatter ? kvPos : currentPosition;
+                    const LongType cmPos = position.causal;
                     if (causalMask != nullptr && cmPos >= 0 && cmPos < causalMaskLen) {
                         NDArray::prepareSpecialUse({causalMask}, {});
                         BUILD_SINGLE_SELECTOR(causalMask->dataType(), updateCausalMaskLauncher,
@@ -5482,7 +5610,7 @@ void autoregressiveDecode(
                                           SD_FLOAT_TYPES);
                     NDArray::registerSpecialUse({attnMaskReformat}, {});
                 }
-            }
+                });
             // At a terminal boundary the window is no longer a verification
             // scratch mask: hide every unconsumed KV row, including accepted EOS.
             // Row zero now exposes exactly the committed prefix; publish it to
@@ -5500,8 +5628,12 @@ void autoregressiveDecode(
                                       SD_FLOAT_TYPES);
                 size_t rowBytes = static_cast<size_t>(rowLen) * mask->sizeOfT();
                 for (LongType row = 1; row < mask->lengthOf() / rowLen; row++) {
-                    cudaMemcpyAsync(static_cast<char*>(mask->specialBuffer()) + row * rowBytes,
+                    auto maskRowErr = sd::memory::CudaMemoryPool::memcpyAsync(
+                                    static_cast<char*>(mask->specialBuffer()) + row * rowBytes,
                                     mask->specialBuffer(), rowBytes, cudaMemcpyDeviceToDevice, *stream);
+                    REQUIRE_TRUE(maskRowErr == cudaSuccess, 0,
+                                 "autoregressive_decode: terminal window-mask row %lld copy failed: %s",
+                                 (long long)row, cudaGetErrorString(maskRowErr));
                 }
                 NDArray::registerSpecialUse({mask}, {});
             }
@@ -5516,26 +5648,15 @@ void autoregressiveDecode(
             // -- Update n-gram tables from the verified emission sequence ---------
             // Rejected drafts are never learned. MTP has its own persistent state.
             if (useNgram) {
-                LongType previous = specPreviousToken;
-                LongType current = specCurrentToken;
-                for (int i = 0; i < storedCount; i++) {
-                    LongType tok = argmaxDst[i];
-                    if (current >= 0) {
-                        ngramTable[current] = tok;
-                        if (previous >= 0) {
-                            trigramTable[previous][current] = tok;
-                        }
+                decode::learnNgramTokens(argmaxDst, storedCount, specPreviousToken,
+                    specCurrentToken, ngramTable, trigramTable,
+                    [&](int row, LongType previous, LongType current, LongType token) {
                         DSP_DIAG(KV_CACHE,
                                  "NGRAM_PUT spec step=%d previous=%lld current=%lld next=%lld "
                                  "order3=%d i=%d stored=%d",
-                                 step, (long long)previous, (long long)current, (long long)tok,
-                                 previous >= 0 ? 1 : 0, i, storedCount);
-                    }
-                    previous = current;
-                    current = tok;
-                }
-                specPreviousToken = previous;
-                specCurrentToken = current;
+                                 step, (long long)previous, (long long)current, (long long)token,
+                                 previous >= 0 ? 1 : 0, row, storedCount);
+                    });
             }
 
             LongType nextTokenId = argmaxDst[storedCount - 1];
@@ -5544,10 +5665,7 @@ void autoregressiveDecode(
             config->activeWindow = (specK > 0) ? 1 : config->activeWindow;
 
             // Timing
-            auto tStopCheck = std::chrono::high_resolution_clock::now();
-            double stepMs = std::chrono::duration<double, std::milli>(tStopCheck - stepStart).count();
-            stepTimesMs.push_back(stepMs);
-            stepTokenCounts.push_back(tokensGenerated - tokensBeforeStep);
+            decode::recordStep(loopStep, tokensGenerated, stepTimesMs, stepTokenCounts);
 
             // Publish the terminal input/position too; the last output is pending,
             // not consumed. This is part of the same prefix commit as a live step.
@@ -5569,22 +5687,12 @@ void autoregressiveDecode(
             NDArray::registerSpecialUse({inputIds}, {});
 
             // Update GGUF in-graph KV scalars
-            if (config->positionOffsetExtIdx >= 0 && config->positionOffsetExtIdx < numExtInputs) {
-                NDArray* posOffset = extInputs[config->positionOffsetExtIdx];
-                if (posOffset != nullptr) {
-                    NDArray::prepareSpecialUse({posOffset}, {});
-                    updatePositionIdsKernel<<<1, 1, 0, *stream>>>(posOffset->specialBuffer(), currentPosition);
-                    NDArray::registerSpecialUse({posOffset}, {});
-                }
-            }
-            if (config->cachePositionExtIdx >= 0 && config->cachePositionExtIdx < numExtInputs) {
-                NDArray* cachePosArr = extInputs[config->cachePositionExtIdx];
-                if (cachePosArr != nullptr) {
-                    NDArray::prepareSpecialUse({cachePosArr}, {});
-                    updatePositionIdsKernel<<<1, 1, 0, *stream>>>(cachePosArr->specialBuffer(), currentPosition);
-                    NDArray::registerSpecialUse({cachePosArr}, {});
-                }
-            }
+            decode::publishPositionScalars(config, extInputs, numExtInputs, currentPosition,
+                [&](NDArray* scalar, LongType value) {
+                    NDArray::prepareSpecialUse({scalar}, {});
+                    updatePositionIdsKernel<<<1, 1, 0, *stream>>>(scalar->specialBuffer(), value);
+                    NDArray::registerSpecialUse({scalar}, {});
+                });
 
             // Step timing breakdown (speculative path)
             if (stepTimingEnabled) {
@@ -5602,10 +5710,7 @@ void autoregressiveDecode(
             // keep the CUDA-graph-capture bookkeeping symmetric.
             NDArray::registerSpecialUse({sampledToken}, {logitsOutput});
 
-            if (shouldStop) break;
-
-            // NOTE: skip the rest of the loop body - we handled everything above.
-            continue;
+            return !shouldStop;  // finalized prefix; skip the scalar path
         }
 
         // -- Phase 1 scalar path (W=1 or no proposals this step) -----------------
@@ -5623,41 +5728,21 @@ void autoregressiveDecode(
             logitsForSample = logitsSliceCuda;
         }
 
-        TokenSampleConfig stepSampleConfig = config != nullptr ? config->sampleConfig : TokenSampleConfig();
-        LongType baseSeed = stepSampleConfig.seed;
-        int generatedOffset = stepSampleConfig.generatedTokenOffset;
-        stepSampleConfig.temperature = temperature;
-        stepSampleConfig.topK = topK;
-        stepSampleConfig.topP = topP;
-        stepSampleConfig.repPenalty = repPenalty;
-        // Force scalar B=1/W=1 for the selection step - the substrate runs W-wide
-        // but policy selection is still scalar (Phase 2 will extend this).
-        // Also reset SPECULATIVE strategy to GREEDY: in the scalar fallback path
-        // (proposedCount==0 or no window substrate) we always select greedily.
-        // TOKEN_SAMPLE_SPECULATIVE(3) is not handled by tokenSamplePolicy - it
-        // would throw "only scalar GREEDY/SAMPLE" if left as-is.
-        stepSampleConfig.batchMax = 1;
-        stepSampleConfig.windowMax = 1;
-        stepSampleConfig.activeBatch = 1;
-        stepSampleConfig.activeWindow = 1;
-        if (stepSampleConfig.strategy == TOKEN_SAMPLE_SPECULATIVE) {
-            stepSampleConfig.strategy = TOKEN_SAMPLE_GREEDY;
-        }
-        stepSampleConfig.seed = baseSeed > 0 ? baseSeed + static_cast<LongType>(step) : 0;
-        stepSampleConfig.generatedTokenOffset = generatedOffset + step;
-        stepSampleConfig.stopTokenIds = stopTokenIds.empty() ? nullptr : stopTokenIds.data();
-        stepSampleConfig.stopTokenCount = static_cast<int>(stopTokenIds.size());
+        const TokenSampleConfig stepSampleConfig = decode::scalarSampleConfig(
+            config, resolvedTokenSampleRootSeed, step, temperature, topK, topP, repPenalty, stopTokenIds);
 
         TokenSampleResult sampleResult;
         if (step > 0) {
             std::vector<LongType> range = {0, static_cast<LongType>(step)};
             NDArray* tokensSoFar = (*generatedTokenIds)(range, true);
             tokenSamplePolicy(logitsForSample, sampledToken, tokensSoFar,
-                              stepSampleConfig, &sampleResult, context);
+                              stepSampleConfig, &sampleResult, context,
+                              samplerCompilationPolicy);
             delete tokensSoFar;
         } else {
             tokenSamplePolicy(logitsForSample, sampledToken, inputIds,
-                              stepSampleConfig, &sampleResult, context);
+                              stepSampleConfig, &sampleResult, context,
+                              samplerCompilationPolicy);
         }
 
         if (logitsSliceCuda != nullptr) {
@@ -5675,8 +5760,11 @@ void autoregressiveDecode(
             void* dstPtr = static_cast<char*>(generatedTokenIds->specialBuffer())
                            + tokensGenerated * sizeof(LongType);
             NDArray::prepareSpecialUse({generatedTokenIds}, {sampledToken});
-            cudaMemcpyAsync(dstPtr, sampledToken->specialBuffer(),
+            auto scalarStoreErr = sd::memory::CudaMemoryPool::memcpyAsync(dstPtr, sampledToken->specialBuffer(),
                             sizeof(LongType), cudaMemcpyDeviceToDevice, *stream);
+            REQUIRE_TRUE(scalarStoreErr == cudaSuccess, 0,
+                         "autoregressive_decode: sampled token store failed at step %d: %s",
+                         step, cudaGetErrorString(scalarStoreErr));
             NDArray::registerSpecialUse({generatedTokenIds}, {sampledToken});
         }
         tokensGenerated++;
@@ -5689,8 +5777,8 @@ void autoregressiveDecode(
         // async D2H copy and hides their latency behind the sync wait.
         //
         // Advance position BEFORE updates for the NEXT decode step.
-        currentPosition++;
-        LongType kvJustWritten = currentPosition - 1;
+        const auto position = decode::advancePosition(currentPosition, config->planOwnsKvScatter);
+        const LongType kvJustWritten = position.written;
 
         // P02 K-RE-ENABLE STATE MAINTENANCE (review round 3, finding 2 -
         // corrected semantics): when drafting is OFF but MTP resources exist,
@@ -5828,7 +5916,7 @@ void autoregressiveDecode(
         // For GGUF (planOwnsKvScatter == true), unmask kvJustWritten (the just-written position)
         // because the in-graph attention already unmasked currentPosition via the pre-unmask above.
         {
-            LongType causalMaskUnmaskPos = config->planOwnsKvScatter ? kvJustWritten : currentPosition;
+            const LongType causalMaskUnmaskPos = position.causal;
             if (causalMask != nullptr && causalMaskUnmaskPos >= 0 && causalMaskUnmaskPos < causalMaskLen) {
                 NDArray::prepareSpecialUse({causalMask}, {});
                 BUILD_SINGLE_SELECTOR(causalMask->dataType(), updateCausalMaskLauncher,
@@ -5872,18 +5960,31 @@ void autoregressiveDecode(
         LongType* tokenDst = pinnedTokenId ? pinnedTokenId : &stackTokenId;
         *tokenDst = 0;
         auto tSyncStart = stepTimingEnabled ? std::chrono::high_resolution_clock::now() : stepStart;
-        cudaMemcpyAsync(tokenDst, sampledToken->specialBuffer(),
+        auto tokenReadErr = sd::memory::CudaMemoryPool::memcpyAsync(tokenDst, sampledToken->specialBuffer(),
                         sizeof(LongType), cudaMemcpyDeviceToHost, *stream);
+        REQUIRE_TRUE(tokenReadErr == cudaSuccess, 0,
+                     "autoregressive_decode: sampled token readback copy failed at step %d: %s",
+                     step, cudaGetErrorString(tokenReadErr));
         // Gated diagnostic D2H (rides the sync below - no new sync points):
         // sample the first 8 logits of the live row for cross-pipeline value
         // comparison against the MTP rerun's top-8 probe (T3b step-99 flip).
         float scalarLogitsSample[8] = {};
         if (DSP_DIAG_ENABLED(KV_CACHE) && logitsOutput->lengthOf() >= 8
                 && logitsOutput->dataType() == DataType::FLOAT32) {
-            cudaMemcpyAsync(scalarLogitsSample, logitsOutput->specialBuffer(),
+            sd::memory::CudaMemoryPool::memcpyAsync(scalarLogitsSample, logitsOutput->specialBuffer(),
                             8 * sizeof(float), cudaMemcpyDeviceToHost, *stream);
         }
-        cudaStreamSynchronize(*stream);
+        // Host readback: the sampled token drives the host decode loop (callback,
+        // stop matcher, n-gram tables, next input). Stream-scoped; capture is
+        // rejected at entry. Throws with the CUDA cause on a stream error.
+        plan->noteHostWait();  // THE one host wait of a steady-state decode step
+        sd::DebugHelper::syncForHostRead(stream, "autoregressive_decode: sampled token readback");
+        // Async scatter status precedes the already-required readback on this
+        // stream. Reject even a final-token failure without another host wait.
+        if (plan->checkKvScatterStatus() != Status::OK) {
+            const std::string detail = nestedPlanFailureDetail();
+            REQUIRE_TRUE(false, 0, "%s [autoregressive_decode KV scatter step=%d]", detail.c_str(), step);
+        }
         emitCommittedStateSamples(step);
         // NOTE: mask slices here reflect the already-advanced next-step state (the
         // advance kernels launch before this sync); the KV rows are the payload -
@@ -5892,9 +5993,20 @@ void autoregressiveDecode(
         emitPlanOutputFingerprints();
         auto tSyncEnd = stepTimingEnabled ? std::chrono::high_resolution_clock::now() : stepStart;
         LongType nextTokenId = *tokenDst;
-        if (config->tokenCallback != nullptr) {
-            config->tokenCallback(nextTokenId, config->callbackUserData);
-        }
+        // NO-CANDIDATE TERMINAL (token_sample_semantics.h): token_sample yields
+        // V = logitsVocab when every logit of the row is masked. Reject it HERE,
+        // at the one host readback, before ANY consumer (callback, n-gram tables,
+        // stop/repetition matchers, MTP chain, input_ids, embedding gather). The
+        // check is against the LOGITS vocabulary - embeddingTable is a [1,1]
+        // dummy whenever embeddingsExtIdx < 0 (SDX, in-graph-KV pipelines), and
+        // the plan's in-graph gather does not range-check under DSP. The device
+        // writes already issued for this step (generatedTokenIds slot, MTP
+        // pending input) are never consumed: the op fails here.
+        return decode::commitScalarStep(
+            config, loopStep, nextTokenId, logitsVocab, tokensGenerated,
+            stopMatcher, repetitionMatcher, stepTimesMs, stepTokenCounts,
+            [] {},  // CUDA output/count already committed on-stream before readback.
+            [&] {
 
         // Gated diagnostic event: per-step scalar-path record (host-side counters
         // and the already-synced token only - no additional device reads or syncs).
@@ -5912,40 +6024,17 @@ void autoregressiveDecode(
 
         // ADR 0106 Phase 2: learn the verified scalar transition.
         if (useNgram) {
-            if (specCurrentToken >= 0) {
-                ngramTable[specCurrentToken] = nextTokenId;
-                if (specPreviousToken >= 0) {
-                    trigramTable[specPreviousToken][specCurrentToken] = nextTokenId;
-                }
-                DSP_DIAG(KV_CACHE,
-                         "NGRAM_PUT scalar step=%d previous=%lld current=%lld next=%lld order3=%d",
-                         step, (long long)specPreviousToken, (long long)specCurrentToken,
-                         (long long)nextTokenId, specPreviousToken >= 0 ? 1 : 0);
-            }
-            specPreviousToken = specCurrentToken;
-            specCurrentToken = nextTokenId;
+            decode::learnNgramTokens(&nextTokenId, 1, specPreviousToken,
+                specCurrentToken, ngramTable, trigramTable,
+                [&](int, LongType previous, LongType current, LongType token) {
+                    DSP_DIAG(KV_CACHE,
+                             "NGRAM_PUT scalar step=%d previous=%lld current=%lld next=%lld order3=%d",
+                             step, (long long)previous, (long long)current,
+                             (long long)token, previous >= 0 ? 1 : 0);
+                });
         }
 
-        // -- Check stop condition --
-        bool matchedStop = stopMatcher.accept(nextTokenId);
-        bool shouldStop = matchedStop && stopTerminationAllowed(config, tokensGenerated);
-        bool matchedRepetition = repetitionMatcher.accept(nextTokenId);
-
-        auto tStopCheck = std::chrono::high_resolution_clock::now();
-
-        // Compute step time using the stop check timestamp
-        // Always measure real wall-clock step time - needed for lateSteady metric even
-        // when detailed sub-step timing (stepTimingEnabled) is off.
-        double stepMs = std::chrono::duration<double, std::milli>(tStopCheck - stepStart).count();
-        stepTimesMs.push_back(stepMs);
-        stepTokenCounts.push_back(tokensGenerated - tokensBeforeStep);
-
-        if (shouldStop) break;
-        if (matchedRepetition) {
-            config->nativeFinishReason = 1;
-            break;
-        }
-
+            }, [&](decode::Clock::time_point) {  // Non-terminal backend continuation.
         // -- Step 6: Embedding lookup for next token --
         // Only perform embedding lookup if we have an embeddings ext input to update.
         // In single-model mode (embeddingsExtIdx == -1), the model handles its own
@@ -5974,26 +6063,12 @@ void autoregressiveDecode(
         // -- Update in-graph KV cache scalars (GGUF pattern) --
         // position_offset and cache_position are scalar ext inputs that the
         // attention op reads for RoPE position and KV write position.
-        if (config->positionOffsetExtIdx >= 0 && config->positionOffsetExtIdx < numExtInputs) {
-            NDArray* posOffset = extInputs[config->positionOffsetExtIdx];
-            if (posOffset != nullptr) {
-                NDArray::prepareSpecialUse({posOffset}, {});
-                updatePositionIdsKernel<<<1, 1, 0, *stream>>>(
-                    posOffset->specialBuffer(),
-                    currentPosition);
-                NDArray::registerSpecialUse({posOffset}, {});
-            }
-        }
-        if (config->cachePositionExtIdx >= 0 && config->cachePositionExtIdx < numExtInputs) {
-            NDArray* cachePosArr = extInputs[config->cachePositionExtIdx];
-            if (cachePosArr != nullptr) {
-                NDArray::prepareSpecialUse({cachePosArr}, {});
-                updatePositionIdsKernel<<<1, 1, 0, *stream>>>(
-                    cachePosArr->specialBuffer(),
-                    currentPosition);
-                NDArray::registerSpecialUse({cachePosArr}, {});
-            }
-        }
+        decode::publishPositionScalars(config, extInputs, numExtInputs, currentPosition,
+            [&](NDArray* scalar, LongType value) {
+                NDArray::prepareSpecialUse({scalar}, {});
+                updatePositionIdsKernel<<<1, 1, 0, *stream>>>(scalar->specialBuffer(), value);
+                NDArray::registerSpecialUse({scalar}, {});
+            });
 
         // Per-step timing breakdown (gated behind executionTimingEnabled only - print every step)
         // Note: "preSyncGpu" = argmax + KV scatter + mask/posId updates (all before sync).
@@ -6013,14 +6088,18 @@ void autoregressiveDecode(
                      step, totalStepUs, wireUs, planUs,
                      preSyncGpuUs, syncOnlyUs, postSyncUs);
         }
-    }
+            });
+    });
 
     // -- Final sync --
     p0.hostWaitBoundaries++;
-    const auto finalSnapshotSync = cudaStreamSynchronize(*stream);
+    // Host readback: drains the queued async D2H samples into the pinned host
+    // rings (read just below) and must complete before cudaFreeHost releases
+    // those pinned buffers - an in-flight DMA into freed pinned memory is a
+    // use-after-free. Stream-scoped; capture is rejected at entry; throws on error.
+    plan->noteHostWait();  // once per decode call, not per step
+    sd::DebugHelper::syncForHostRead(stream, "autoregressive_decode: final snapshot drain before pinned free");
     if (captureMtpInputs) {
-        REQUIRE_TRUE(finalSnapshotSync == cudaSuccess, 0,
-                     "DSP tensor snapshot final sync failed: %s", cudaGetErrorString(finalSnapshotSync));
         tensorDiagnostics.drainTensorSnapshots(reinterpret_cast<void*>(*stream), true);
     }
     emitCommittedStateSamples(maxNewTokens - 1);

@@ -37,7 +37,7 @@ namespace platforms {
 // REDUCE_SUM - Sum reduction
 //==============================================================================
 
-PLATFORM_IMPL(reduce_sum, ENGINE_CPU) {
+PLATFORM_IMPL(reduce_sum, ENGINE_ACCELERATE) {
     auto x = INPUT_VARIABLE(0);
     auto z = OUTPUT_VARIABLE(0);
 
@@ -75,7 +75,7 @@ PLATFORM_IMPL(reduce_sum, ENGINE_CPU) {
     return Status::KERNEL_FAILURE;
 }
 
-PLATFORM_CHECK(reduce_sum, ENGINE_CPU) {
+PLATFORM_CHECK(reduce_sum, ENGINE_ACCELERATE) {
     auto x = INPUT_VARIABLE(0);
     auto z = OUTPUT_VARIABLE(0);
 
@@ -101,14 +101,15 @@ PLATFORM_CHECK(reduce_sum, ENGINE_CPU) {
     // Only support full reduction to scalar
     reqs.expectTrue(fullReduction && z->isScalar(), "Only full reduction to scalar is supported");
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 //==============================================================================
 // REDUCE_MEAN - Mean reduction
 //==============================================================================
 
-PLATFORM_IMPL(reduce_mean, ENGINE_CPU) {
+PLATFORM_IMPL(reduce_mean, ENGINE_ACCELERATE) {
     auto x = INPUT_VARIABLE(0);
     auto z = OUTPUT_VARIABLE(0);
 
@@ -144,7 +145,7 @@ PLATFORM_IMPL(reduce_mean, ENGINE_CPU) {
     return Status::KERNEL_FAILURE;
 }
 
-PLATFORM_CHECK(reduce_mean, ENGINE_CPU) {
+PLATFORM_CHECK(reduce_mean, ENGINE_ACCELERATE) {
     auto x = INPUT_VARIABLE(0);
     auto z = OUTPUT_VARIABLE(0);
 
@@ -168,14 +169,15 @@ PLATFORM_CHECK(reduce_mean, ENGINE_CPU) {
     reqs.expectTrue(accelerateUtils::isAccelerateSupported(x->dataType()), TYPE_MSG_INPUT0);
     reqs.expectTrue(fullReduction && z->isScalar(), "Only full reduction to scalar is supported");
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 //==============================================================================
 // REDUCE_MAX - Maximum reduction
 //==============================================================================
 
-PLATFORM_IMPL(reduce_max, ENGINE_CPU) {
+PLATFORM_IMPL(reduce_max, ENGINE_ACCELERATE) {
     auto x = INPUT_VARIABLE(0);
     auto z = OUTPUT_VARIABLE(0);
 
@@ -210,7 +212,7 @@ PLATFORM_IMPL(reduce_max, ENGINE_CPU) {
     return Status::KERNEL_FAILURE;
 }
 
-PLATFORM_CHECK(reduce_max, ENGINE_CPU) {
+PLATFORM_CHECK(reduce_max, ENGINE_ACCELERATE) {
     auto x = INPUT_VARIABLE(0);
     auto z = OUTPUT_VARIABLE(0);
 
@@ -234,14 +236,15 @@ PLATFORM_CHECK(reduce_max, ENGINE_CPU) {
     reqs.expectTrue(accelerateUtils::isAccelerateSupported(x->dataType()), TYPE_MSG_INPUT0);
     reqs.expectTrue(fullReduction && z->isScalar(), "Only full reduction to scalar is supported");
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 //==============================================================================
 // REDUCE_MIN - Minimum reduction
 //==============================================================================
 
-PLATFORM_IMPL(reduce_min, ENGINE_CPU) {
+PLATFORM_IMPL(reduce_min, ENGINE_ACCELERATE) {
     auto x = INPUT_VARIABLE(0);
     auto z = OUTPUT_VARIABLE(0);
 
@@ -276,7 +279,7 @@ PLATFORM_IMPL(reduce_min, ENGINE_CPU) {
     return Status::KERNEL_FAILURE;
 }
 
-PLATFORM_CHECK(reduce_min, ENGINE_CPU) {
+PLATFORM_CHECK(reduce_min, ENGINE_ACCELERATE) {
     auto x = INPUT_VARIABLE(0);
     auto z = OUTPUT_VARIABLE(0);
 
@@ -300,14 +303,15 @@ PLATFORM_CHECK(reduce_min, ENGINE_CPU) {
     reqs.expectTrue(accelerateUtils::isAccelerateSupported(x->dataType()), TYPE_MSG_INPUT0);
     reqs.expectTrue(fullReduction && z->isScalar(), "Only full reduction to scalar is supported");
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 //==============================================================================
 // REDUCE_PROD - Product reduction
 //==============================================================================
 
-PLATFORM_IMPL(reduce_prod, ENGINE_CPU) {
+PLATFORM_IMPL(reduce_prod, ENGINE_ACCELERATE) {
     auto x = INPUT_VARIABLE(0);
     auto z = OUTPUT_VARIABLE(0);
 
@@ -352,7 +356,7 @@ PLATFORM_IMPL(reduce_prod, ENGINE_CPU) {
     return Status::KERNEL_FAILURE;
 }
 
-PLATFORM_CHECK(reduce_prod, ENGINE_CPU) {
+PLATFORM_CHECK(reduce_prod, ENGINE_ACCELERATE) {
     auto x = INPUT_VARIABLE(0);
     auto z = OUTPUT_VARIABLE(0);
 
@@ -376,14 +380,15 @@ PLATFORM_CHECK(reduce_prod, ENGINE_CPU) {
     reqs.expectTrue(accelerateUtils::isAccelerateSupported(x->dataType()), TYPE_MSG_INPUT0);
     reqs.expectTrue(fullReduction && z->isScalar(), "Only full reduction to scalar is supported");
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 //==============================================================================
 // REDUCE_NORM2 - L2 Norm (Euclidean norm)
 //==============================================================================
 
-PLATFORM_IMPL(reduce_norm2, ENGINE_CPU) {
+PLATFORM_IMPL(reduce_norm2, ENGINE_ACCELERATE) {
     auto x = INPUT_VARIABLE(0);
     auto z = OUTPUT_VARIABLE(0);
 
@@ -417,7 +422,7 @@ PLATFORM_IMPL(reduce_norm2, ENGINE_CPU) {
     return Status::KERNEL_FAILURE;
 }
 
-PLATFORM_CHECK(reduce_norm2, ENGINE_CPU) {
+PLATFORM_CHECK(reduce_norm2, ENGINE_ACCELERATE) {
     auto x = INPUT_VARIABLE(0);
     auto z = OUTPUT_VARIABLE(0);
 
@@ -441,14 +446,15 @@ PLATFORM_CHECK(reduce_norm2, ENGINE_CPU) {
     reqs.expectTrue(accelerateUtils::isAccelerateSupported(x->dataType()), TYPE_MSG_INPUT0);
     reqs.expectTrue(fullReduction && z->isScalar(), "Only full reduction to scalar is supported");
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 //==============================================================================
 // REDUCE_NORM1 - L1 Norm (sum of absolute values)
 //==============================================================================
 
-PLATFORM_IMPL(reduce_norm1, ENGINE_CPU) {
+PLATFORM_IMPL(reduce_norm1, ENGINE_ACCELERATE) {
     auto x = INPUT_VARIABLE(0);
     auto z = OUTPUT_VARIABLE(0);
 
@@ -482,7 +488,7 @@ PLATFORM_IMPL(reduce_norm1, ENGINE_CPU) {
     return Status::KERNEL_FAILURE;
 }
 
-PLATFORM_CHECK(reduce_norm1, ENGINE_CPU) {
+PLATFORM_CHECK(reduce_norm1, ENGINE_ACCELERATE) {
     auto x = INPUT_VARIABLE(0);
     auto z = OUTPUT_VARIABLE(0);
 
@@ -506,7 +512,8 @@ PLATFORM_CHECK(reduce_norm1, ENGINE_CPU) {
     reqs.expectTrue(accelerateUtils::isAccelerateSupported(x->dataType()), TYPE_MSG_INPUT0);
     reqs.expectTrue(fullReduction && z->isScalar(), "Only full reduction to scalar is supported");
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 }  // namespace platforms

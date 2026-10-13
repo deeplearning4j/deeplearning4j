@@ -175,6 +175,9 @@ void tryPointer(sd::Pointer extra, sd::Pointer p, int len) {
 int memcpyConstantAsync(sd::LongType dst, sd::Pointer src, sd::LongType size,
                         int flags, sd::Pointer reserved) {
   if (dst < 0 || size < 0 || src == nullptr) return 0;
+  // The constant space is always the destination: flags 0 and 1 copy from host
+  // memory, 3 from device memory. Flags 2 would write it as host memory.
+  if (flags < 0 || flags > 3 || flags == 2) return 0;
   const int device = sd::graph::VulkanDeviceManager::currentDeviceId();
   auto* stream = sd::graph::VulkanExecutionStream::fromOpaque(reserved);
   if (stream == nullptr || stream->deviceId() != device) return 0;
@@ -253,6 +256,15 @@ OpaqueMultiBackendWorkspace createNativeMultiBackendWorkspace(
       initialSize, primaryDeviceType, primaryDeviceIndex);
 }
 
+OpaqueMultiBackendWorkspace createNativeMultiBackendWorkspaceWithConfig(
+    sd::LongType initialSize, sd::LongType maxSize, bool crossDeviceMirroring,
+    bool asyncTransfers, int primaryDeviceType, int primaryDeviceIndex,
+    const char* id) {
+  return sd::memory::createMultiBackendWorkspaceWithConfig(
+      initialSize, maxSize, crossDeviceMirroring, asyncTransfers,
+      primaryDeviceType, primaryDeviceIndex, id);
+}
+
 void destroyNativeMultiBackendWorkspace(OpaqueMultiBackendWorkspace handle) {
   sd::memory::destroyMultiBackendWorkspace(handle);
 }
@@ -282,9 +294,96 @@ int nativeMbwGetCoherenceState(OpaqueMultiBackendWorkspace handle,
   return sd::memory::mbwGetCoherenceState(handle, deviceType, deviceIndex);
 }
 
+void nativeMbwSetCoherenceState(OpaqueMultiBackendWorkspace handle,
+                                int deviceType, int deviceIndex, int state) {
+  sd::memory::mbwSetCoherenceState(handle, deviceType, deviceIndex, state);
+}
+
+void nativeMbwSetCrossDeviceMirroring(OpaqueMultiBackendWorkspace handle,
+                                      bool enabled) {
+  sd::memory::mbwSetCrossDeviceMirroring(handle, enabled);
+}
+
 sd::LongType nativeMbwGetTotalAllocatedSize(
     OpaqueMultiBackendWorkspace handle) {
   return sd::memory::mbwGetTotalAllocatedSize(handle);
+}
+
+void* nativeMbwAllocateBytesOnDevice(OpaqueMultiBackendWorkspace handle,
+                                     sd::LongType numBytes, int deviceType,
+                                     int deviceIndex) {
+  return sd::memory::mbwAllocateBytesOnDevice(handle, numBytes, deviceType,
+                                              deviceIndex);
+}
+
+void nativeMbwSyncDevice(OpaqueMultiBackendWorkspace handle, int deviceType,
+                         int deviceIndex) {
+  sd::memory::mbwSyncDevice(handle, deviceType, deviceIndex);
+}
+
+void nativeMbwSyncAllDevices(OpaqueMultiBackendWorkspace handle) {
+  sd::memory::mbwSyncAllDevices(handle);
+}
+
+sd::LongType nativeMbwGetAllocatedSizeOnDevice(
+    OpaqueMultiBackendWorkspace handle, int deviceType, int deviceIndex) {
+  return sd::memory::mbwGetAllocatedSizeOnDevice(handle, deviceType,
+                                                 deviceIndex);
+}
+
+sd::LongType nativeMbwGetCurrentOffset(OpaqueMultiBackendWorkspace handle) {
+  return sd::memory::mbwGetCurrentOffset(handle);
+}
+
+sd::LongType nativeMbwGetCurrentOffsetOnDevice(OpaqueMultiBackendWorkspace handle,
+                                               int deviceType, int deviceIndex) {
+  return sd::memory::mbwGetCurrentOffsetOnDevice(handle, deviceType, deviceIndex);
+}
+
+void nativeMbwReleaseOnDevice(OpaqueMultiBackendWorkspace handle, int deviceType,
+                              int deviceIndex) {
+  sd::memory::mbwReleaseOnDevice(handle, deviceType, deviceIndex);
+}
+
+int nativeMbwGetActiveDeviceCount(OpaqueMultiBackendWorkspace handle) {
+  return sd::memory::mbwGetActiveDeviceCount(handle);
+}
+
+bool nativeMbwHasDeviceAllocation(OpaqueMultiBackendWorkspace handle, int deviceType,
+                                  int deviceIndex) {
+  return sd::memory::mbwHasDeviceAllocation(handle, deviceType, deviceIndex);
+}
+
+void nativeMbwEnsureValidOn(OpaqueMultiBackendWorkspace handle, int deviceType,
+                            int deviceIndex) {
+  sd::memory::mbwEnsureValidOn(handle, deviceType, deviceIndex);
+}
+
+void nativeMbwEnsureWorkspaceOnDevice(OpaqueMultiBackendWorkspace handle,
+                                      int deviceType, int deviceIndex,
+                                      sd::LongType minSize) {
+  sd::memory::mbwEnsureWorkspaceOnDevice(handle, deviceType, deviceIndex,
+                                         minSize);
+}
+
+void nativeMbwMarkModified(OpaqueMultiBackendWorkspace handle, int deviceType,
+                           int deviceIndex) {
+  sd::memory::mbwMarkModified(handle, deviceType, deviceIndex);
+}
+
+void nativeMbwInvalidateDevice(OpaqueMultiBackendWorkspace handle,
+                               int deviceType, int deviceIndex) {
+  sd::memory::mbwInvalidateDevice(handle, deviceType, deviceIndex);
+}
+
+void nativeMbwInvalidateAllExcept(OpaqueMultiBackendWorkspace handle,
+                                  int deviceType, int deviceIndex) {
+  sd::memory::mbwInvalidateAllExcept(handle, deviceType, deviceIndex);
+}
+
+void nativeMbwSetFailNextTransfer(OpaqueMultiBackendWorkspace handle,
+                                  bool fail) {
+  sd::memory::mbwSetFailNextTransfer(handle, fail);
 }
 
 void recordJavaNDArrayAllocation(OpaqueNDArray array, long size, int dataType,

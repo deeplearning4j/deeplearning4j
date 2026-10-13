@@ -181,6 +181,8 @@ if $DEBUG_MODE; then
     EXTRA_ARGS="$EXTRA_ARGS -Dnd4j.dsp.native.dumpOutputs=true"
 fi
 
+RUN_START=$(date +%s)
+set +e
 $MVN test \
   -Dtest="$TEST_SELECTOR" \
   -Dlibnd4j.triton=ON \
@@ -189,6 +191,7 @@ $MVN test \
   2>&1 | tee "$LOG_FILE"
 
 BUILD_RESULT=${PIPESTATUS[0]}
+set -e
 
 echo ""
 echo "═══════════════════════════════════════════════════════════"
@@ -198,23 +201,33 @@ echo "════════════════════════�
 if [ $BUILD_RESULT -ne 0 ]; then
     echo "  STATUS: FAILED (exit code $BUILD_RESULT)"
     echo ""
-    # Extract test failures
-    if [ -f "$SUREFIRE_OUT" ]; then
-        echo "  Surefire output (last 30 lines):"
-        tail -30 "$SUREFIRE_OUT"
-    else
-        grep -E "FAILED|ERROR|Exception|assert|Token match rate" "$LOG_FILE" | tail -20
-    fi
+    # First failure lines from this run's tee log — the earliest error is the root.
+    # The full output stays in $LOG_FILE.
+    echo "  First failure lines (full output: $LOG_FILE):"
+    grep -m 40 -E "FAILED|ERROR|Exception|assert|Token match rate" "$LOG_FILE"
     exit 1
 fi
 
-# Parse results from surefire output
-if [ -f "$SUREFIRE_OUT" ] && [ -s "$SUREFIRE_OUT" ]; then
-    python3 - "$SUREFIRE_OUT" <<'PYEOF'
+# Maven's aggregate "Tests run:" line is the authority on whether the -Dtest
+# selector matched anything. Surefire reports BUILD SUCCESS for a selector that
+# matches the class but none of its methods, so a zero count must fail here.
+MAVEN_TESTS_RUN=$(awk '/^\[[A-Z]+\] Tests run: [0-9]+, Failures: [0-9]+, Errors: [0-9]+, Skipped: [0-9]+ *$/ { n = $4 + 0 } END { print n + 0 }' "$LOG_FILE")
+if [ "$MAVEN_TESTS_RUN" -eq 0 ]; then
+    echo "  STATUS: FAILED (Maven ran 0 tests — -Dtest=$TEST_SELECTOR matched nothing)"
+    exit 1
+fi
+
+# The surefire report is only evidence for this run if it was written after
+# RUN_START; a report left by an earlier invocation must never be summarized.
+if [ -f "$SUREFIRE_OUT" ] && [ "$(stat -c %Y "$SUREFIRE_OUT")" -ge "$RUN_START" ] \
+        && [ -s "$SUREFIRE_OUT" ]; then
+    set +e
+    python3 - "$SUREFIRE_OUT" "${MATCH_RATE:-90}" <<'PYEOF'
 import sys, re
 
 with open(sys.argv[1]) as f:
     lines = f.read().split('\n')
+min_rate = float(sys.argv[2])
 
 print("  ─────────────────────────────────")
 
@@ -228,7 +241,7 @@ for l in lines:
         total = int(m.group(3))
         pct = float(m.group(4))
         match_results.append((config, matched, total, pct))
-        status = "PASS" if pct >= 90 else "WARN" if pct >= 50 else "FAIL"
+        status = "PASS" if pct >= min_rate else "FAIL"
         print(f"  [{status}] {config}: {matched}/{total} tokens matched ({pct:.1f}%)")
 
     # Also catch non-prefixed match rates (decodeStep, tf32)
@@ -238,7 +251,7 @@ for l in lines:
         total = int(m2.group(2))
         pct = float(m2.group(3))
         match_results.append(("decode", matched, total, pct))
-        status = "PASS" if pct >= 90 else "WARN" if pct >= 50 else "FAIL"
+        status = "PASS" if pct >= min_rate else "FAIL"
         print(f"  [{status}] decode: {matched}/{total} tokens matched ({pct:.1f}%)")
 
     m3 = re.search(r'TF32 token match rate: (\d+)/(\d+) \(([\d.]+)%\)', l)
@@ -284,19 +297,29 @@ if ref_texts:
 # Overall status
 print("")
 if not match_results:
-    print("  OVERALL: No token comparison results found")
-elif all(pct >= 90 for _, _, _, pct in match_results):
-    print("  OVERALL: PASS — all configs match >=90%")
-else:
-    failing = [(c, p) for c, _, _, p in match_results if p < 90]
-    print(f"  OVERALL: WARN — {len(failing)} config(s) below 90% match rate")
-    for c, p in failing:
-        print(f"    {c}: {p:.1f}%")
+    print("  OVERALL: FAIL — no token comparison results in this run's report")
+    sys.exit(1)
+failing = [(c, p) for c, _, _, p in match_results if p < min_rate]
+if not failing:
+    print(f"  OVERALL: PASS — all configs match >={min_rate:g}%")
+    sys.exit(0)
+print(f"  OVERALL: FAIL — {len(failing)} config(s) below {min_rate:g}% match rate")
+for c, p in failing:
+    print(f"    {c}: {p:.1f}%")
+sys.exit(1)
 
 PYEOF
+    SUMMARY_RESULT=$?
+    set -e
+    if [ $SUMMARY_RESULT -ne 0 ]; then
+        echo "═══════════════════════════════════════════════════════════"
+        exit $SUMMARY_RESULT
+    fi
 else
-    echo "  No surefire report found. Grep from log:"
-    grep -E "Token match rate|Interceptor captured|FAIL|PASS" "$LOG_FILE" | tail -15
+    echo "  STATUS: FAILED — no surefire report written by this run at: $SUREFIRE_OUT"
+    echo "  Match-rate lines from this run's log:"
+    grep -E "Token match rate|Interceptor captured" "$LOG_FILE"
+    exit 1
 fi
 
 echo "═══════════════════════════════════════════════════════════"

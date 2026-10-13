@@ -50,7 +50,15 @@ std::vector<T> computeAlibiSlopes(int numHeads) {
     return slopes;
 }
 
-template <typename T>
+// Gather-family out-of-range contract: clamp into [0, rows - 1]; negative ids
+// are not wrapped. The generic op guarantees rows > 0 in learned mode.
+static SD_INLINE sd::LongType clampRelativePositionRow(sd::LongType value, sd::LongType rows) {
+    return value < 0 ? 0 : (value >= rows ? rows - 1 : value);
+}
+
+// I is the relative-position index storage type (SD_INDEXING_TYPES). When no
+// index tensor is supplied the ids are computed on the fly and I is unused.
+template <typename T, typename I>
 static void relativePositionBiasLearned_(sd::LaunchContext* context,
                                           NDArray* biasTable,
                                           NDArray* relativePositionIndex,
@@ -61,8 +69,8 @@ static void relativePositionBiasLearned_(sd::LaunchContext* context,
     const T* biasBuffer = biasTable->bufferAsT<T>();
     T* outputBuffer = output->bufferAsT<T>();
 
-    const auto numRelPos = biasTable->sizeAt(0);
-    const auto windowArea = windowSize * windowSize;
+    const sd::LongType numRelPos = biasTable->sizeAt(0);
+    const sd::LongType windowArea = static_cast<sd::LongType>(windowSize) * windowSize;
 
     // Get strides
     const auto biasTableStride0 = biasTable->strideAt(0);
@@ -74,7 +82,7 @@ static void relativePositionBiasLearned_(sd::LaunchContext* context,
 
     if (relativePositionIndex != nullptr && !relativePositionIndex->isEmpty()) {
         // Use precomputed relative position index
-        const auto* indexBuffer = relativePositionIndex->bufferAsT<sd::LongType>();
+        const I* indexBuffer = relativePositionIndex->bufferAsT<I>();
         const auto indexStride0 = relativePositionIndex->strideAt(0);
         const auto indexStride1 = relativePositionIndex->strideAt(1);
 
@@ -84,7 +92,9 @@ static void relativePositionBiasLearned_(sd::LaunchContext* context,
 
                 for (sd::LongType i = 0; i < windowArea; i++) {
                     for (sd::LongType j = 0; j < windowArea; j++) {
-                        sd::LongType relIdx = indexBuffer[i * indexStride0 + j * indexStride1];
+                        const sd::LongType relIdx = clampRelativePositionRow(
+                            static_cast<sd::LongType>(indexBuffer[i * indexStride0 + j * indexStride1]),
+                            numRelPos);
                         T biasVal = biasBuffer[relIdx * biasTableStride0 + h * biasTableStride1];
                         outHead[i * outRowStride + j * outColStride] = biasVal;
                     }
@@ -96,23 +106,25 @@ static void relativePositionBiasLearned_(sd::LaunchContext* context,
     } else {
         // Compute relative position index on-the-fly
         // For 2D window: relative position = (row_diff + windowSize - 1) * (2*windowSize - 1) + (col_diff + windowSize - 1)
-        const int maxRelDist = 2 * windowSize - 1;
+        const sd::LongType maxRelDist = 2 * static_cast<sd::LongType>(windowSize) - 1;
 
         auto func = [&](uint64_t thread_id, int64_t start, int64_t stop, int64_t increment) {
             for (sd::LongType h = start; h < stop; h += increment) {
                 T* outHead = outputBuffer + h * outHeadStride;
 
                 for (sd::LongType i = 0; i < windowArea; i++) {
-                    int iRow = i / windowSize;
-                    int iCol = i % windowSize;
+                    const sd::LongType iRow = i / windowSize;
+                    const sd::LongType iCol = i % windowSize;
 
                     for (sd::LongType j = 0; j < windowArea; j++) {
-                        int jRow = j / windowSize;
-                        int jCol = j % windowSize;
+                        const sd::LongType jRow = j / windowSize;
+                        const sd::LongType jCol = j % windowSize;
 
-                        int rowDiff = iRow - jRow + windowSize - 1;
-                        int colDiff = iCol - jCol + windowSize - 1;
-                        sd::LongType relIdx = rowDiff * maxRelDist + colDiff;
+                        const sd::LongType rowDiff = iRow - jRow + windowSize - 1;
+                        const sd::LongType colDiff = iCol - jCol + windowSize - 1;
+                        // A table with fewer than (2*windowSize-1)^2 rows is clamped, not overrun.
+                        const sd::LongType relIdx =
+                            clampRelativePositionRow(rowDiff * maxRelDist + colDiff, numRelPos);
 
                         T biasVal = biasBuffer[relIdx * biasTableStride0 + h * biasTableStride1];
                         outHead[i * outRowStride + j * outColStride] = biasVal;
@@ -162,22 +174,6 @@ static void relativePositionBiasAlibi_(sd::LaunchContext* context,
     samediff::Threads::parallel_for(func, 0, numHeads, 1);
 }
 
-template <typename T>
-static void relativePositionBias_(sd::LaunchContext* context,
-                                   NDArray* biasTable,
-                                   NDArray* relativePositionIndex,
-                                   NDArray* output,
-                                   int numHeads,
-                                   int windowSize,
-                                   bool useAlibi) {
-
-    if (useAlibi) {
-        relativePositionBiasAlibi_<T>(context, biasTable, output, numHeads);
-    } else {
-        relativePositionBiasLearned_<T>(context, biasTable, relativePositionIndex, output, numHeads, windowSize);
-    }
-}
-
 void relativePositionBias(sd::LaunchContext* context,
                            NDArray* biasTable,
                            NDArray* relativePositionIndex,
@@ -186,9 +182,26 @@ void relativePositionBias(sd::LaunchContext* context,
                            int windowSize,
                            bool useAlibi) {
 
-    BUILD_SINGLE_SELECTOR(output->dataType(), relativePositionBias_,
-                          (context, biasTable, relativePositionIndex, output, numHeads, windowSize, useAlibi),
-                          SD_FLOAT_TYPES);
+    if (useAlibi) {
+        NDArray::preparePrimaryUse({output}, {});
+        BUILD_SINGLE_SELECTOR(output->dataType(), relativePositionBiasAlibi_,
+                              (context, biasTable, output, numHeads),
+                              SD_FLOAT_TYPES);
+        NDArray::registerPrimaryUse({output}, {});
+        return;
+    }
+
+    // Dispatch on the real index storage type; the computed-id path (no index
+    // tensor) runs with the INT64 instantiation and never reads an index buffer.
+    NDArray* index =
+        (relativePositionIndex != nullptr && !relativePositionIndex->isEmpty()) ? relativePositionIndex : nullptr;
+    const auto indexType = index != nullptr ? index->dataType() : sd::DataType::INT64;
+
+    NDArray::preparePrimaryUse({output}, {biasTable, index});
+    BUILD_DOUBLE_SELECTOR(output->dataType(), indexType, relativePositionBiasLearned_,
+                          (context, biasTable, index, output, numHeads, windowSize),
+                          SD_FLOAT_TYPES, SD_INDEXING_TYPES);
+    NDArray::registerPrimaryUse({output}, {biasTable, index});
 }
 
 

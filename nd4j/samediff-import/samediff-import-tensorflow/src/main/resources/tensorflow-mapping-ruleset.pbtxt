@@ -1767,6 +1767,23 @@ mappings {
 }
 mappings {
   frameworkName: "tensorflow"
+  opName: "eig"
+  inputFrameworkOpName: "Eig"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "input"
+    outputTensorName: "input"
+    inputToOutput {
+      key: "input"
+      value: "input"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "Eig"
+  }
+}
+mappings {
+  frameworkName: "tensorflow"
   opName: "not_equals"
   inputFrameworkOpName: "NotEqual"
   rule {
@@ -1941,8 +1958,8 @@ mappings {
   rule {
     ruleName: "valuemapping"
     functionName: "valuemapping"
+    outputDoubleName: "keepDims"
     inputBooleanName: "keep_dims"
-    outputBooleanName: "keepDims"
     inputToOutput {
       key: "keepDims"
       value: "keep_dims"
@@ -2064,8 +2081,8 @@ mappings {
   rule {
     ruleName: "valuemapping"
     functionName: "valuemapping"
+    outputDoubleName: "keepDims"
     inputBooleanName: "keep_dims"
-    outputBooleanName: "keepDims"
     inputToOutput {
       key: "keepDims"
       value: "keep_dims"
@@ -2341,30 +2358,12 @@ mappings {
     inputFrameworkOpName: "Svd"
   }
   rule {
-    ruleName: "valuemapping"
-    functionName: "valuemapping"
-    inputBooleanName: "compute_uv"
-    inputBooleanName: "full_matrices"
-    outputBooleanName: "computeUv"
-    outputBooleanName: "fullUV"
-    inputToOutput {
-      key: "computeUv"
-      value: "compute_uv"
-    }
-    inputToOutput {
-      key: "fullUV"
-      value: "full_matrices"
-    }
-    ruleType: "attribute"
-    inputFrameworkOpName: "Svd"
-  }
-  rule {
     ruleName: "invertbooleannumber"
     functionName: "invertbooleannumber"
+    outputIntName: "fullUV"
     outputIntName: "calcUV"
-    inputBooleanName: "compute_uv"
     inputBooleanName: "full_matrices"
-    outputBooleanName: "fullUV"
+    inputBooleanName: "compute_uv"
     inputToOutput {
       key: "calcUV"
       value: "compute_uv"
@@ -2445,6 +2444,35 @@ mappings {
     functionName: "ndarraymapping"
     ruleType: "tensor"
     inputFrameworkOpName: "Placeholder"
+  }
+}
+mappings {
+  frameworkName: "tensorflow"
+  opName: "qr"
+  inputFrameworkOpName: "Qr"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "input"
+    outputTensorName: "input"
+    inputToOutput {
+      key: "input"
+      value: "input"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "Qr"
+  }
+  rule {
+    ruleName: "valuemapping"
+    functionName: "valuemapping"
+    inputBooleanName: "full_matrices"
+    outputBooleanName: "fullMatrices"
+    inputToOutput {
+      key: "fullMatrices"
+      value: "full_matrices"
+    }
+    ruleType: "attribute"
+    inputFrameworkOpName: "Qr"
   }
 }
 mappings {
@@ -4383,6 +4411,72 @@ mappings {
 }
 mappings {
   frameworkName: "tensorflow"
+  opName: "einsum"
+  inputFrameworkOpName: "Einsum"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "inputs"
+    outputTensorName: "input"
+    inputToOutput {
+      key: "input"
+      value: "inputs"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "Einsum"
+  }
+  rule {
+    ruleName: "valuemapping"
+    functionName: "valuemapping"
+    inputStringAttrName: "equation"
+    outputStringAttrName: "equation"
+    inputToOutput {
+      key: "equation"
+      value: "equation"
+    }
+    ruleType: "attribute"
+    inputFrameworkOpName: "Einsum"
+  }
+}
+mappings {
+  frameworkName: "tensorflow"
+  opName: "relu_bp"
+  inputFrameworkOpName: "ReluGrad"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "features"
+    inputTensorName: "gradients"
+    outputTensorName: "input"
+    outputTensorName: "epsilon"
+    inputToOutput {
+      key: "epsilon"
+      value: "gradients"
+    }
+    inputToOutput {
+      key: "input"
+      value: "features"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "ReluGrad"
+  }
+  rule {
+    ruleName: "argdescriptorconstant"
+    functionName: "argdescriptorconstant"
+    inputFloatName: "scalar"
+    ruleType: "attribute"
+    transformerArgs {
+      key: "value"
+      transformerArgs {
+        name: "scalar"
+        argType: DOUBLE
+      }
+    }
+    inputFrameworkOpName: "ReluGrad"
+  }
+}
+mappings {
+  frameworkName: "tensorflow"
   opName: "softmax_cross_entropy_loss_with_logits"
   inputFrameworkOpName: "SoftmaxCrossEntropyWithLogits"
   rule {
@@ -4824,7 +4918,36 @@ mappings {
     ruleName: "ndarraymapping"
     functionName: "ndarraymapping"
     inputTensorName: "tensor"
+    inputTensorName: "axis"
     outputTensorName: "input"
+    outputTensorName: "dimensions"
+    inputToOutput {
+      key: "dimensions"
+      value: "axis"
+    }
+    inputToOutput {
+      key: "input"
+      value: "tensor"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "ReverseV2"
+  }
+}
+mappings {
+  frameworkName: "tensorflow"
+  opName: "reverse_v2"
+  inputFrameworkOpName: "ReverseV2"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "tensor"
+    inputTensorName: "axis"
+    outputTensorName: "input"
+    outputTensorName: "dimensions"
+    inputToOutput {
+      key: "dimensions"
+      value: "axis"
+    }
     inputToOutput {
       key: "input"
       value: "tensor"
@@ -4833,14 +4956,17 @@ mappings {
     inputFrameworkOpName: "ReverseV2"
   }
   rule {
-    ruleName: "ndarraytointattributevalue"
-    functionName: "ndarraytointattributevalue"
-    outputIntName: "dimensions"
-    inputToOutput {
-      key: "dimensions"
-      value: "axis"
-    }
+    ruleName: "argdescriptorconstant"
+    functionName: "argdescriptorconstant"
+    inputBooleanName: "isLegacy"
     ruleType: "attribute"
+    transformerArgs {
+      key: "value"
+      transformerArgs {
+        name: "isLegacy"
+        argType: BOOL
+      }
+    }
     inputFrameworkOpName: "ReverseV2"
   }
 }
@@ -5312,7 +5438,7 @@ mappings {
     functionName: "stringequals"
     inputStringAttrName: "padding"
     inputStringAttrName: "padding"
-    outputBooleanName: "isSameMode"
+    outputIntName: "isSameMode"
     inputToOutput {
       key: "isSameMode"
       value: "padding"
@@ -5816,6 +5942,29 @@ mappings {
 }
 mappings {
   frameworkName: "tensorflow"
+  opName: "sigmoid_bp"
+  inputFrameworkOpName: "SigmoidGrad"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "y"
+    inputTensorName: "dy"
+    outputTensorName: "input"
+    outputTensorName: "epsilon"
+    inputToOutput {
+      key: "epsilon"
+      value: "dy"
+    }
+    inputToOutput {
+      key: "input"
+      value: "y"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "SigmoidGrad"
+  }
+}
+mappings {
+  frameworkName: "tensorflow"
   opName: "elu"
   inputFrameworkOpName: "Elu"
   rule {
@@ -6060,6 +6209,29 @@ mappings {
 }
 mappings {
   frameworkName: "tensorflow"
+  opName: "softplus_bp"
+  inputFrameworkOpName: "SoftplusGrad"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "features"
+    inputTensorName: "gradients"
+    outputTensorName: "input"
+    outputTensorName: "epsilon"
+    inputToOutput {
+      key: "epsilon"
+      value: "gradients"
+    }
+    inputToOutput {
+      key: "input"
+      value: "features"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "SoftplusGrad"
+  }
+}
+mappings {
+  frameworkName: "tensorflow"
   opName: "softplus"
   inputFrameworkOpName: "Softplus"
   rule {
@@ -6163,10 +6335,10 @@ mappings {
   rule {
     ruleName: "invertbooleannumber"
     functionName: "invertbooleannumber"
+    outputIntName: "exclusive"
+    outputIntName: "reverse"
     inputBooleanName: "exclusive"
     inputBooleanName: "reverse"
-    outputBooleanName: "exclusive"
-    outputBooleanName: "reverse"
     inputToOutput {
       key: "exclusive"
       value: "exclusive"
@@ -6687,10 +6859,10 @@ mappings {
     inputTensorName: "axis"
     inputTensorName: "shift"
     outputTensorName: "input"
-    outputTensorName: "dimensions"
-    outputTensorName: "shiftsI"
+    outputTensorName: "axesInput"
+    outputTensorName: "shiftsInput"
     inputToOutput {
-      key: "dimensions"
+      key: "axesInput"
       value: "axis"
     }
     inputToOutput {
@@ -6698,7 +6870,7 @@ mappings {
       value: "input"
     }
     inputToOutput {
-      key: "shiftsI"
+      key: "shiftsInput"
       value: "shift"
     }
     ruleType: "tensor"
@@ -6990,10 +7162,10 @@ mappings {
   rule {
     ruleName: "valuemapping"
     functionName: "valuemapping"
+    outputIntName: "outputType"
     inputBooleanName: "init"
     outputBooleanName: "init"
     inputDataTypeName: "dtype"
-    outputDataTypeName: "outputType"
     inputToOutput {
       key: "init"
       value: "init"
@@ -7008,8 +7180,8 @@ mappings {
   rule {
     ruleName: "datatypetoint"
     functionName: "datatypetoint"
+    outputIntName: "outputType"
     inputDataTypeName: "dtype"
-    outputDataTypeName: "outputType"
     inputToOutput {
       key: "outputType"
       value: "dtype"
@@ -8191,6 +8363,29 @@ mappings {
 }
 mappings {
   frameworkName: "tensorflow"
+  opName: "xlogy"
+  inputFrameworkOpName: "Xlogy"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "x"
+    inputTensorName: "y"
+    outputTensorName: "input"
+    outputTensorName: "y"
+    inputToOutput {
+      key: "input"
+      value: "x"
+    }
+    inputToOutput {
+      key: "y"
+      value: "y"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "Xlogy"
+  }
+}
+mappings {
+  frameworkName: "tensorflow"
   opName: "scatter_max"
   inputFrameworkOpName: "TensorScatterMax"
   rule {
@@ -8216,6 +8411,44 @@ mappings {
     }
     ruleType: "tensor"
     inputFrameworkOpName: "TensorScatterMax"
+  }
+}
+mappings {
+  frameworkName: "tensorflow"
+  opName: "elu_bp"
+  inputFrameworkOpName: "EluGrad"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "outputs"
+    inputTensorName: "gradients"
+    outputTensorName: "input"
+    outputTensorName: "epsilon"
+    inputToOutput {
+      key: "epsilon"
+      value: "gradients"
+    }
+    inputToOutput {
+      key: "input"
+      value: "outputs"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "EluGrad"
+  }
+  rule {
+    ruleName: "argdescriptorconstant"
+    functionName: "argdescriptorconstant"
+    inputFloatName: "alpha"
+    ruleType: "attribute"
+    transformerArgs {
+      key: "value"
+      transformerArgs {
+        name: "alpha"
+        doubleValue: 1.0
+        argType: DOUBLE
+      }
+    }
+    inputFrameworkOpName: "EluGrad"
   }
 }
 mappings {
@@ -9101,13 +9334,13 @@ mappings {
     inputTensorName: "x"
     inputTensorName: "perm"
     outputTensorName: "input"
-    outputTensorName: "permuteDims"
+    outputTensorName: "permutationVector"
     inputToOutput {
       key: "input"
       value: "x"
     }
     inputToOutput {
-      key: "permuteDims"
+      key: "permutationVector"
       value: "perm"
     }
     ruleType: "tensor"
@@ -9167,6 +9400,37 @@ mappings {
       }
     }
     inputFrameworkOpName: "Square"
+  }
+}
+mappings {
+  frameworkName: "tensorflow"
+  opName: "identity"
+  inputFrameworkOpName: "Snapshot"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "input"
+    outputTensorName: "input"
+    inputToOutput {
+      key: "input"
+      value: "input"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "Snapshot"
+  }
+  rule {
+    ruleName: "argdescriptorconstant"
+    functionName: "argdescriptorconstant"
+    inputBooleanName: "inPlace"
+    ruleType: "attribute"
+    transformerArgs {
+      key: "value"
+      transformerArgs {
+        name: "inPlace"
+        argType: BOOL
+      }
+    }
+    inputFrameworkOpName: "Snapshot"
   }
 }
 mappings {
@@ -9303,6 +9567,29 @@ mappings {
 }
 mappings {
   frameworkName: "tensorflow"
+  opName: "xlog1py"
+  inputFrameworkOpName: "Xlog1py"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "x"
+    inputTensorName: "y"
+    outputTensorName: "input"
+    outputTensorName: "y"
+    inputToOutput {
+      key: "input"
+      value: "x"
+    }
+    inputToOutput {
+      key: "y"
+      value: "y"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "Xlog1py"
+  }
+}
+mappings {
+  frameworkName: "tensorflow"
   opName: "resize_bilinear"
   inputFrameworkOpName: "ResizeBilinear"
   rule {
@@ -9361,14 +9648,14 @@ mappings {
   rule {
     ruleName: "argdescriptorconstant"
     functionName: "argdescriptorconstant"
-    inputIntName: "dimension"
+    inputIntName: "dimensions"
     inputBooleanName: "inPlace"
     ruleType: "attribute"
     transformerArgs {
       key: "value"
       transformerArgs {
-        name: "dimension"
-        int64Value: 1
+        name: "dimensions"
+        int64Value: -1
         argType: INT64
       }
       transformerArgs {
@@ -9379,8 +9666,8 @@ mappings {
     transformerArgs {
       key: "value"
       transformerArgs {
-        name: "dimension"
-        int64Value: 1
+        name: "dimensions"
+        int64Value: -1
         argType: INT64
       }
       transformerArgs {
@@ -9742,6 +10029,77 @@ mappings {
 }
 mappings {
   frameworkName: "tensorflow"
+  opName: "lrn_bp"
+  inputFrameworkOpName: "LRNGrad"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "input_image"
+    inputTensorName: "input_grads"
+    outputTensorName: "input"
+    outputTensorName: "gradO"
+    inputToOutput {
+      key: "gradO"
+      value: "input_grads"
+    }
+    inputToOutput {
+      key: "input"
+      value: "input_image"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "LRNGrad"
+  }
+  rule {
+    ruleName: "valuemapping"
+    functionName: "valuemapping"
+    inputIntName: "depth_radius"
+    outputIntName: "depth"
+    inputToOutput {
+      key: "depth"
+      value: "depth_radius"
+    }
+    ruleType: "attribute"
+    inputFrameworkOpName: "LRNGrad"
+  }
+  rule {
+    ruleName: "valuemapping"
+    functionName: "valuemapping"
+    inputFloatName: "bias"
+    outputDoubleName: "bias"
+    inputToOutput {
+      key: "bias"
+      value: "bias"
+    }
+    ruleType: "attribute"
+    inputFrameworkOpName: "LRNGrad"
+  }
+  rule {
+    ruleName: "valuemapping"
+    functionName: "valuemapping"
+    inputFloatName: "alpha"
+    outputDoubleName: "alpha"
+    inputToOutput {
+      key: "alpha"
+      value: "alpha"
+    }
+    ruleType: "attribute"
+    inputFrameworkOpName: "LRNGrad"
+  }
+  rule {
+    ruleName: "valuemapping"
+    functionName: "valuemapping"
+    inputFloatName: "beta"
+    outputDoubleName: "beta"
+    inputToOutput {
+      key: "beta"
+      value: "beta"
+    }
+    ruleType: "attribute"
+    inputFrameworkOpName: "LRNGrad"
+  }
+}
+mappings {
+  frameworkName: "tensorflow"
   opName: "lstmBlock"
   inputFrameworkOpName: "BlockLSTM"
   rule {
@@ -9946,8 +10304,8 @@ mappings {
   rule {
     ruleName: "valuemapping"
     functionName: "valuemapping"
+    outputDoubleName: "keepDims"
     inputBooleanName: "keep_dims"
-    outputBooleanName: "keepDims"
     inputToOutput {
       key: "keepDims"
       value: "keep_dims"
@@ -9964,9 +10322,9 @@ mappings {
     ruleName: "multiinputindex"
     functionName: "multiinputindex"
     inputTensorName: "size"
-    outputTensorName: "input"
+    outputTensorName: "height"
     inputToOutput {
-      key: "input"
+      key: "height"
       value: "size"
     }
     ruleType: "tensor"
@@ -10178,8 +10536,8 @@ mappings {
   rule {
     ruleName: "valuemapping"
     functionName: "valuemapping"
+    outputDoubleName: "keepDims"
     inputBooleanName: "keep_dims"
-    outputBooleanName: "keepDims"
     inputToOutput {
       key: "keepDims"
       value: "keep_dims"
@@ -10346,6 +10704,29 @@ mappings {
 }
 mappings {
   frameworkName: "tensorflow"
+  opName: "tanh_bp"
+  inputFrameworkOpName: "TanhGrad"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "y"
+    inputTensorName: "dy"
+    outputTensorName: "input"
+    outputTensorName: "epsilon"
+    inputToOutput {
+      key: "epsilon"
+      value: "dy"
+    }
+    inputToOutput {
+      key: "input"
+      value: "y"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "TanhGrad"
+  }
+}
+mappings {
+  frameworkName: "tensorflow"
   opName: "randomuniform"
   inputFrameworkOpName: "RandomUniformInt"
   rule {
@@ -10491,13 +10872,13 @@ mappings {
     inputTensorName: "images"
     inputTensorName: "size"
     outputTensorName: "image"
-    outputTensorName: "newImageSize"
+    outputTensorName: "size"
     inputToOutput {
       key: "image"
       value: "images"
     }
     inputToOutput {
-      key: "newImageSize"
+      key: "size"
       value: "size"
     }
     ruleType: "tensor"
@@ -10520,6 +10901,41 @@ mappings {
     }
     ruleType: "attribute"
     inputFrameworkOpName: "ResizeBicubic"
+  }
+}
+mappings {
+  frameworkName: "tensorflow"
+  opName: "lrelu_bp"
+  inputFrameworkOpName: "LeakyReluGrad"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "features"
+    inputTensorName: "gradients"
+    outputTensorName: "input"
+    outputTensorName: "epsilon"
+    inputToOutput {
+      key: "epsilon"
+      value: "gradients"
+    }
+    inputToOutput {
+      key: "input"
+      value: "features"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "LeakyReluGrad"
+  }
+  rule {
+    ruleName: "valuemapping"
+    functionName: "valuemapping"
+    inputFloatName: "alpha"
+    outputDoubleName: "alpha"
+    inputToOutput {
+      key: "alpha"
+      value: "alpha"
+    }
+    ruleType: "attribute"
+    inputFrameworkOpName: "LeakyReluGrad"
   }
 }
 mappings {
@@ -10713,6 +11129,29 @@ mappings {
 }
 mappings {
   frameworkName: "tensorflow"
+  opName: "softsign_bp"
+  inputFrameworkOpName: "SoftsignGrad"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "features"
+    inputTensorName: "gradients"
+    outputTensorName: "input"
+    outputTensorName: "epsilon"
+    inputToOutput {
+      key: "epsilon"
+      value: "gradients"
+    }
+    inputToOutput {
+      key: "input"
+      value: "features"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "SoftsignGrad"
+  }
+}
+mappings {
+  frameworkName: "tensorflow"
   opName: "cos"
   inputFrameworkOpName: "Cos"
   rule {
@@ -10752,6 +11191,29 @@ mappings {
       }
     }
     inputFrameworkOpName: "Cos"
+  }
+}
+mappings {
+  frameworkName: "tensorflow"
+  opName: "xdivy"
+  inputFrameworkOpName: "Xdivy"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "x"
+    inputTensorName: "y"
+    outputTensorName: "input"
+    outputTensorName: "y"
+    inputToOutput {
+      key: "input"
+      value: "x"
+    }
+    inputToOutput {
+      key: "y"
+      value: "y"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "Xdivy"
   }
 }
 mappings {
@@ -11585,7 +12047,7 @@ mappings {
   rule {
     ruleName: "ndarrayinputtonumericalattribute"
     functionName: "ndarrayinputtonumericalattribute"
-    outputDoubleName: "k"
+    outputIntName: "k"
     inputToOutput {
       key: "k"
       value: "k"
@@ -11895,9 +12357,9 @@ mappings {
     inputTensorName: "dims"
     inputTensorName: "value"
     outputTensorName: "shape"
-    outputTensorName: "outputs"
+    outputTensorName: "fillValue"
     inputToOutput {
-      key: "outputs"
+      key: "fillValue"
       value: "value"
     }
     inputToOutput {
@@ -12597,7 +13059,7 @@ mappings {
     ruleName: "valuemapping"
     functionName: "valuemapping"
     inputIntName: "k"
-    outputDoubleName: "k"
+    outputIntName: "k"
     inputBooleanName: "sorted"
     outputBooleanName: "needSort"
     inputToOutput {
@@ -12716,9 +13178,9 @@ mappings {
     ruleName: "multiinputindex"
     functionName: "multiinputindex"
     inputTensorName: "inputs"
-    outputTensorName: "i"
+    outputTensorName: "input"
     inputToOutput {
-      key: "i"
+      key: "input"
       value: "inputs"
     }
     ruleType: "tensor"
@@ -13014,8 +13476,8 @@ mappings {
   rule {
     ruleName: "invertbooleannumber"
     functionName: "invertbooleannumber"
+    outputIntName: "reverse"
     inputBooleanName: "reverse"
-    outputBooleanName: "reverse"
     inputToOutput {
       key: "reverse"
       value: "reverse"
@@ -13258,6 +13720,44 @@ mappings {
     }
     ruleType: "attribute"
     inputFrameworkOpName: "Range"
+  }
+}
+mappings {
+  frameworkName: "tensorflow"
+  opName: "relu6_bp"
+  inputFrameworkOpName: "Relu6Grad"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "features"
+    inputTensorName: "gradients"
+    outputTensorName: "input"
+    outputTensorName: "gradO"
+    inputToOutput {
+      key: "gradO"
+      value: "gradients"
+    }
+    inputToOutput {
+      key: "input"
+      value: "features"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "Relu6Grad"
+  }
+  rule {
+    ruleName: "argdescriptorconstant"
+    functionName: "argdescriptorconstant"
+    inputFloatName: "cutoff"
+    ruleType: "attribute"
+    transformerArgs {
+      key: "value"
+      transformerArgs {
+        name: "cutoff"
+        doubleValue: 6.0
+        argType: DOUBLE
+      }
+    }
+    inputFrameworkOpName: "Relu6Grad"
   }
 }
 mappings {
@@ -14360,8 +14860,8 @@ mappings {
   rule {
     ruleName: "valuemapping"
     functionName: "valuemapping"
+    outputDoubleName: "keepDims"
     inputBooleanName: "keep_dims"
-    outputBooleanName: "keepDims"
     inputToOutput {
       key: "keepDims"
       value: "keep_dims"
@@ -14924,7 +15424,7 @@ mappings {
     functionName: "stringequals"
     inputStringAttrName: "padding"
     inputStringAttrName: "padding"
-    outputBooleanName: "isSameMode"
+    outputIntName: "isSameMode"
     inputToOutput {
       key: "isSameMode"
       value: "padding"
@@ -15114,6 +15614,29 @@ mappings {
     }
     ruleType: "attribute"
     inputFrameworkOpName: "ParallelDynamicStitch"
+  }
+}
+mappings {
+  frameworkName: "tensorflow"
+  opName: "selu_bp"
+  inputFrameworkOpName: "SeluGrad"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "outputs"
+    inputTensorName: "gradients"
+    outputTensorName: "input"
+    outputTensorName: "epsilon"
+    inputToOutput {
+      key: "epsilon"
+      value: "gradients"
+    }
+    inputToOutput {
+      key: "input"
+      value: "outputs"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "SeluGrad"
   }
 }
 mappings {
@@ -15377,9 +15900,9 @@ mappings {
     inputTensorName: "data"
     inputTensorName: "segment_ids"
     outputTensorName: "input"
-    outputTensorName: "idxSegments"
+    outputTensorName: "indices"
     inputToOutput {
-      key: "idxSegments"
+      key: "indices"
       value: "segment_ids"
     }
     inputToOutput {
@@ -15665,6 +16188,37 @@ mappings {
 }
 mappings {
   frameworkName: "tensorflow"
+  opName: "stop_gradient"
+  inputFrameworkOpName: "PreventGradient"
+  rule {
+    ruleName: "ndarraymapping"
+    functionName: "ndarraymapping"
+    inputTensorName: "input"
+    outputTensorName: "input"
+    inputToOutput {
+      key: "input"
+      value: "input"
+    }
+    ruleType: "tensor"
+    inputFrameworkOpName: "PreventGradient"
+  }
+  rule {
+    ruleName: "argdescriptorconstant"
+    functionName: "argdescriptorconstant"
+    inputBooleanName: "inPlace"
+    ruleType: "attribute"
+    transformerArgs {
+      key: "value"
+      transformerArgs {
+        name: "inPlace"
+        argType: BOOL
+      }
+    }
+    inputFrameworkOpName: "PreventGradient"
+  }
+}
+mappings {
+  frameworkName: "tensorflow"
   opName: "cumprod"
   inputFrameworkOpName: "Cumprod"
   rule {
@@ -15688,10 +16242,10 @@ mappings {
   rule {
     ruleName: "invertbooleannumber"
     functionName: "invertbooleannumber"
+    outputIntName: "exclusive"
+    outputIntName: "reverse"
     inputBooleanName: "exclusive"
     inputBooleanName: "reverse"
-    outputBooleanName: "exclusive"
-    outputBooleanName: "reverse"
     inputToOutput {
       key: "exclusive"
       value: "exclusive"
@@ -15906,676 +16460,5 @@ mappings {
     }
     ruleType: "tensor"
     inputFrameworkOpName: "AdjustContrastv2"
-  }
-}
-mappings {
-  frameworkName: "tensorflow"
-  opName: "xdivy"
-  inputFrameworkOpName: "Xdivy"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "x"
-    inputTensorName: "y"
-    outputTensorName: "input"
-    outputTensorName: "y"
-    inputToOutput {
-      key: "input"
-      value: "x"
-    }
-    inputToOutput {
-      key: "y"
-      value: "y"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Xdivy"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "Xdivy"
-  }
-}
-mappings {
-  frameworkName: "tensorflow"
-  opName: "xlogy"
-  inputFrameworkOpName: "Xlogy"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "x"
-    inputTensorName: "y"
-    outputTensorName: "input"
-    outputTensorName: "y"
-    inputToOutput {
-      key: "input"
-      value: "x"
-    }
-    inputToOutput {
-      key: "y"
-      value: "y"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Xlogy"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "Xlogy"
-  }
-}
-mappings {
-  frameworkName: "tensorflow"
-  opName: "xlog1py"
-  inputFrameworkOpName: "Xlog1py"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "x"
-    inputTensorName: "y"
-    outputTensorName: "input"
-    outputTensorName: "y"
-    inputToOutput {
-      key: "input"
-      value: "x"
-    }
-    inputToOutput {
-      key: "y"
-      value: "y"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Xlog1py"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "Xlog1py"
-  }
-}
-mappings {
-  frameworkName: "tensorflow"
-  opName: "sigmoid_bp"
-  inputFrameworkOpName: "SigmoidGrad"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "y"
-    inputTensorName: "dy"
-    outputTensorName: "input"
-    outputTensorName: "epsilon"
-    inputToOutput {
-      key: "input"
-      value: "y"
-    }
-    inputToOutput {
-      key: "epsilon"
-      value: "dy"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "SigmoidGrad"
-  }
-}
-mappings {
-  frameworkName: "tensorflow"
-  opName: "tanh_bp"
-  inputFrameworkOpName: "TanhGrad"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "y"
-    inputTensorName: "dy"
-    outputTensorName: "input"
-    outputTensorName: "epsilon"
-    inputToOutput {
-      key: "input"
-      value: "y"
-    }
-    inputToOutput {
-      key: "epsilon"
-      value: "dy"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "TanhGrad"
-  }
-}
-mappings {
-  frameworkName: "tensorflow"
-  opName: "softmax_bp"
-  inputFrameworkOpName: "SoftmaxGrad"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "softmax"
-    inputTensorName: "grad_softmax"
-    outputTensorName: "input"
-    outputTensorName: "gradO"
-    inputToOutput {
-      key: "input"
-      value: "softmax"
-    }
-    inputToOutput {
-      key: "gradO"
-      value: "grad_softmax"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "SoftmaxGrad"
-  }
-}
-mappings {
-  frameworkName: "tensorflow"
-  opName: "reverse_v2"
-  inputFrameworkOpName: "ReverseV2"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "tensor"
-    inputTensorName: "axis"
-    outputTensorName: "input"
-    outputTensorName: "dimensions"
-    inputToOutput {
-      key: "input"
-      value: "tensor"
-    }
-    inputToOutput {
-      key: "dimensions"
-      value: "axis"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "ReverseV2"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "isLegacy"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "isLegacy"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "ReverseV2"
-  }
-}
-mappings {
-  frameworkName: "tensorflow"
-  opName: "matrix_band_part"
-  inputFrameworkOpName: "MatrixBandPart"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "input"
-    inputTensorName: "num_lower"
-    inputTensorName: "num_upper"
-    outputTensorName: "input"
-    outputTensorName: "minLowerT"
-    outputTensorName: "maxUpperT"
-    inputToOutput {
-      key: "input"
-      value: "input"
-    }
-    inputToOutput {
-      key: "minLowerT"
-      value: "num_lower"
-    }
-    inputToOutput {
-      key: "maxUpperT"
-      value: "num_upper"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "MatrixBandPart"
-  }
-}
-mappings {
-  frameworkName: "tensorflow"
-  opName: "softplus_bp"
-  inputFrameworkOpName: "SoftplusGrad"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "features"
-    inputTensorName: "gradients"
-    outputTensorName: "input"
-    outputTensorName: "epsilon"
-    inputToOutput {
-      key: "input"
-      value: "features"
-    }
-    inputToOutput {
-      key: "epsilon"
-      value: "gradients"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "SoftplusGrad"
-  }
-}
-mappings {
-  frameworkName: "tensorflow"
-  opName: "softsign_bp"
-  inputFrameworkOpName: "SoftsignGrad"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "features"
-    inputTensorName: "gradients"
-    outputTensorName: "input"
-    outputTensorName: "epsilon"
-    inputToOutput {
-      key: "input"
-      value: "features"
-    }
-    inputToOutput {
-      key: "epsilon"
-      value: "gradients"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "SoftsignGrad"
-  }
-}
-mappings {
-  frameworkName: "tensorflow"
-  opName: "lrelu_bp"
-  inputFrameworkOpName: "LeakyReluGrad"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "features"
-    inputTensorName: "gradients"
-    outputTensorName: "input"
-    outputTensorName: "epsilon"
-    inputToOutput {
-      key: "input"
-      value: "features"
-    }
-    inputToOutput {
-      key: "epsilon"
-      value: "gradients"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "LeakyReluGrad"
-  }
-  rule {
-    ruleName: "valuemapping"
-    functionName: "valuemapping"
-    inputFloatName: "alpha"
-    outputDoubleName: "alpha"
-    inputToOutput {
-      key: "alpha"
-      value: "alpha"
-    }
-    ruleType: "attribute"
-    inputFrameworkOpName: "LeakyReluGrad"
-  }
-}
-mappings {
-  frameworkName: "tensorflow"
-  opName: "lrn_bp"
-  inputFrameworkOpName: "LRNGrad"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "input_image"
-    inputTensorName: "input_grads"
-    outputTensorName: "input"
-    outputTensorName: "gradO"
-    inputToOutput {
-      key: "input"
-      value: "input_image"
-    }
-    inputToOutput {
-      key: "gradO"
-      value: "input_grads"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "LRNGrad"
-  }
-  rule {
-    ruleName: "valuemapping"
-    functionName: "valuemapping"
-    inputIntName: "depth_radius"
-    outputIntName: "depth"
-    inputToOutput {
-      key: "depth"
-      value: "depth_radius"
-    }
-    ruleType: "attribute"
-    inputFrameworkOpName: "LRNGrad"
-  }
-  rule {
-    ruleName: "valuemapping"
-    functionName: "valuemapping"
-    inputFloatName: "bias"
-    outputDoubleName: "bias"
-    inputToOutput {
-      key: "bias"
-      value: "bias"
-    }
-    ruleType: "attribute"
-    inputFrameworkOpName: "LRNGrad"
-  }
-  rule {
-    ruleName: "valuemapping"
-    functionName: "valuemapping"
-    inputFloatName: "alpha"
-    outputDoubleName: "alpha"
-    inputToOutput {
-      key: "alpha"
-      value: "alpha"
-    }
-    ruleType: "attribute"
-    inputFrameworkOpName: "LRNGrad"
-  }
-  rule {
-    ruleName: "valuemapping"
-    functionName: "valuemapping"
-    inputFloatName: "beta"
-    outputDoubleName: "beta"
-    inputToOutput {
-      key: "beta"
-      value: "beta"
-    }
-    ruleType: "attribute"
-    inputFrameworkOpName: "LRNGrad"
-  }
-}
-mappings {
-  frameworkName: "tensorflow"
-  opName: "einsum"
-  inputFrameworkOpName: "Einsum"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "inputs"
-    outputTensorName: "inputs"
-    inputToOutput {
-      key: "inputs"
-      value: "inputs"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Einsum"
-  }
-  rule {
-    ruleName: "valuemapping"
-    functionName: "valuemapping"
-    inputStringAttrName: "equation"
-    outputStringAttrName: "equation"
-    inputToOutput {
-      key: "equation"
-      value: "equation"
-    }
-    ruleType: "attribute"
-    inputFrameworkOpName: "Einsum"
-  }
-}
-mappings {
-  frameworkName: "tensorflow"
-  opName: "relu_bp"
-  inputFrameworkOpName: "ReluGrad"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "features"
-    inputTensorName: "gradients"
-    outputTensorName: "input"
-    outputTensorName: "epsilon"
-    inputToOutput {
-      key: "input"
-      value: "features"
-    }
-    inputToOutput {
-      key: "epsilon"
-      value: "gradients"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "ReluGrad"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputDoubleName: "scalar"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "scalar"
-        argType: DOUBLE
-      }
-    }
-    inputFrameworkOpName: "ReluGrad"
-  }
-}
-mappings {
-  frameworkName: "tensorflow"
-  opName: "elu_bp"
-  inputFrameworkOpName: "EluGrad"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "outputs"
-    inputTensorName: "gradients"
-    outputTensorName: "input"
-    outputTensorName: "epsilon"
-    inputToOutput {
-      key: "input"
-      value: "outputs"
-    }
-    inputToOutput {
-      key: "epsilon"
-      value: "gradients"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "EluGrad"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputDoubleName: "alpha"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "alpha"
-        doubleValue: 1.0
-        argType: DOUBLE
-      }
-    }
-    inputFrameworkOpName: "EluGrad"
-  }
-}
-mappings {
-  frameworkName: "tensorflow"
-  opName: "relu6_bp"
-  inputFrameworkOpName: "Relu6Grad"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "features"
-    inputTensorName: "gradients"
-    outputTensorName: "input"
-    outputTensorName: "gradO"
-    inputToOutput {
-      key: "input"
-      value: "features"
-    }
-    inputToOutput {
-      key: "gradO"
-      value: "gradients"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Relu6Grad"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputDoubleName: "cutoff"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "cutoff"
-        doubleValue: 6.0
-        argType: DOUBLE
-      }
-    }
-    inputFrameworkOpName: "Relu6Grad"
-  }
-}
-mappings {
-  frameworkName: "tensorflow"
-  opName: "selu_bp"
-  inputFrameworkOpName: "SeluGrad"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "outputs"
-    inputTensorName: "gradients"
-    outputTensorName: "input"
-    outputTensorName: "epsilon"
-    inputToOutput {
-      key: "input"
-      value: "outputs"
-    }
-    inputToOutput {
-      key: "epsilon"
-      value: "gradients"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "SeluGrad"
-  }
-}
-mappings {
-  frameworkName: "tensorflow"
-  opName: "qr"
-  inputFrameworkOpName: "Qr"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "input"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "input"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Qr"
-  }
-  rule {
-    ruleName: "valuemapping"
-    functionName: "valuemapping"
-    inputBooleanName: "full_matrices"
-    outputBooleanName: "fullMatrices"
-    inputToOutput {
-      key: "fullMatrices"
-      value: "full_matrices"
-    }
-    ruleType: "attribute"
-    inputFrameworkOpName: "Qr"
-  }
-}
-mappings {
-  frameworkName: "tensorflow"
-  opName: "eig"
-  inputFrameworkOpName: "Eig"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "input"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "input"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Eig"
-  }
-}
-mappings {
-  frameworkName: "tensorflow"
-  opName: "identity"
-  inputFrameworkOpName: "Snapshot"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "input"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "input"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "Snapshot"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "Snapshot"
-  }
-}
-mappings {
-  frameworkName: "tensorflow"
-  opName: "stop_gradient"
-  inputFrameworkOpName: "PreventGradient"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "input"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "input"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "PreventGradient"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "PreventGradient"
   }
 }

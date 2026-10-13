@@ -62,6 +62,16 @@ public class CumSum extends DynamicCustomOp {
         addArgs();
     }
 
+    /**
+     * Axis given as a second input (the form imported graphs use) rather than as integer arguments.
+     */
+    public CumSum(SameDiff sameDiff, SDVariable x, SDVariable axis, boolean exclusive, boolean reverse) {
+        super(null, sameDiff, new SDVariable[]{x, axis});
+        this.exclusive = exclusive;
+        this.reverse = reverse;
+        addArgs();
+    }
+
     public CumSum(INDArray in, INDArray result, boolean exclusive, boolean reverse, long... axis) {
         super(null, new INDArray[]{in}, wrapOrNull(result), null, (List<Long>)null);
         this.exclusive = exclusive;
@@ -131,17 +141,17 @@ public class CumSum extends DynamicCustomOp {
     protected void addArgs() {
         addIArgument(exclusive ? 1 : 0, reverse ? 1 : 0);
         for (val a: jaxis)
-            addIArgument(jaxis);
+            addIArgument(a);
     }
 
     @Override
     public void configureFromArguments() {
-        if(!iArguments.isEmpty()) {
-            this.jaxis = Longs.toArray(iArguments.subList(1,iArguments.size()));
+        // Same layout as addArgs(): exclusive, reverse, then the axes.
+        if(iArguments.size() >= 2) {
             this.exclusive = iArguments.get(0) > 0;
+            this.reverse = iArguments.get(1) > 0;
+            this.jaxis = Longs.toArray(iArguments.subList(2, iArguments.size()));
         }
-
-
     }
 
     @Override
@@ -166,6 +176,10 @@ public class CumSum extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> grad) {
+        if (args().length > 1) {
+            // Axis given as the second input: cumsum_bp takes (input, axis, gradient).
+            return new CumSumBp(sameDiff, arg(0), arg(1), grad.get(0), false, exclusive, reverse).outputs();
+        }
         return new CumSumBp(sameDiff, arg(0), grad.get(0), exclusive, reverse, jaxis).outputs();
     }
 

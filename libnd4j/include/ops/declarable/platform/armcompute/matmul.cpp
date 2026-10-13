@@ -31,33 +31,19 @@ namespace ops {
 namespace platforms {
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_IMPL(matmul, ENGINE_CPU) {
+PLATFORM_IMPL(matmul, ENGINE_ARM) {
   auto x = INPUT_VARIABLE(0);
   auto y = INPUT_VARIABLE(1);
   auto z = OUTPUT_VARIABLE(0);
 
   if (x->isEmpty() || y->isEmpty()) return sd::Status::OK;
 
-  sd::LongType iSize = (sd::LongType)block.getIArguments()->size();
-  int transX = iSize > 0 ? INT_ARG(0) : 0;
-  int transY = iSize > 1 ? INT_ARG(1) : 0;
-  const int transZ = iSize > 2 ? INT_ARG(2) : 0;
-
-  // optional alpha and beta
-  iSize = (sd::LongType)block.getTArguments()->size();
-  float alpha = iSize > 0 ? static_cast<float>(T_ARG(0)) : 1.0f;
-  float beta = iSize > 1 ? static_cast<float>(T_ARG(1)) : 0.0f;
+  // The CHECK admits only transX == transY == transZ == 0 and beta == 0: NEGEMM below is configured
+  // without transpose info and without a C tensor, so those cases keep the native result.
+  const float alpha = block.getTArguments()->size() > 0 ? static_cast<float>(T_ARG(0)) : 1.0f;
 
   const sd::LongType xRank = x->rankOf();
   const sd::LongType yRank = y->rankOf();
-
-  if (transZ) {
-    x = INPUT_VARIABLE(1);
-    y = INPUT_VARIABLE(0);
-    bool temp = transX;
-    transX = !transY;
-    transY = !temp;
-  }
 
   // ARM Compute GEMM expects 2D matrices
   REQUIRE_TRUE(xRank == 2 && yRank == 2, 0,
@@ -76,7 +62,7 @@ PLATFORM_IMPL(matmul, ENGINE_CPU) {
 
   // Configure GEMM
   arm_compute::NEGEMM gemm;
-  gemm.configure(&xTensor, &yTensor, nullptr, &zTensor, alpha, beta);
+  gemm.configure(&xTensor, &yTensor, nullptr, &zTensor, alpha, 0.0f);
 
   // Import or allocate memory
   if (!x->hasPaddedBuffer() && !xTensor.info()->has_padding()) {
@@ -113,8 +99,15 @@ PLATFORM_IMPL(matmul, ENGINE_CPU) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(matmul, ENGINE_CPU) {
-  if (block.getIArguments()->size() > 3 && INT_ARG(3) != 0) return false;
+PLATFORM_CHECK(matmul, ENGINE_ARM) {
+  // iargs: transX, transY, transZ, arithmetic.  targs: alpha, beta.  The IMPL runs a plain
+  // row-major x*y with alpha and no C tensor, so any transpose, arithmetic mode or non-zero beta
+  // stays on the native path.
+  const auto iSize = block.getIArguments()->size();
+  for (size_t i = 0; i < iSize && i < 4; i++) {
+    if (INT_ARG(i) != 0) return false;
+  }
+  if (block.getTArguments()->size() > 1 && T_ARG(1) != 0.0) return false;
   auto x = INPUT_VARIABLE(0);
   auto y = INPUT_VARIABLE(1);
   auto z = OUTPUT_VARIABLE(0);

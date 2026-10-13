@@ -122,8 +122,8 @@ void backwardAndGrad(Type forwardLogLoss, Type *alphaPtr, Type *bettaPtr, int in
     if (currentGrad == negInf) {
       currentGrad = alphaBettaS;
     } else {
-      Type cMax = std::max(currentGrad, alphaBettaS);
-      currentGrad = sd::math::sd_log<Type, Type>(sd::math::sd_exp<Type, Type>(currentGrad - cMax) + sd::math::sd_exp<Type, Type>(alphaBettaS - cMax)) + cMax;
+      // log(e^currentGrad + e^alphaBettaS) through log1p, like the CUDA kernel.
+      currentGrad = log_sum_exp(currentGrad, alphaBettaS);
     }
   }
   for (int k = 0; k < lenK; k++) {
@@ -180,8 +180,8 @@ void backwardAndGrad(Type forwardLogLoss, Type *alphaPtr, Type *bettaPtr, int in
       if (currentGrad == negInf) {
         currentGrad = alphaBettaS;
       } else {
-        Type cMax = std::max(currentGrad, alphaBettaS);
-        currentGrad = sd::math::sd_log<Type, Type>(sd::math::sd_exp<Type, Type>(currentGrad - cMax) + sd::math::sd_exp<Type, Type>(alphaBettaS - cMax)) + cMax;
+        // log(e^currentGrad + e^alphaBettaS) through log1p, like the CUDA kernel.
+        currentGrad = log_sum_exp(currentGrad, alphaBettaS);
       }
 
 #endif

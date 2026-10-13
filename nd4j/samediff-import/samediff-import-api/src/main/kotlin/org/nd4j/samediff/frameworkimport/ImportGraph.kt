@@ -105,9 +105,12 @@ open class ImportGraph <GRAPH_TYPE: GeneratedMessageV3,
             nodeInputs[assignedName] = mutableSetOf()
             nodeOutputs[assignedName] = mutableSetOf()
 
-            // Track outputs
+            // Track outputs. An empty name is an omitted optional output (ONNX writes ""
+            // for e.g. SkipLayerNormalization's mean and inv_std_var): it names no tensor,
+            // so it has no producer, and every node that omits one must not share it.
             for (i in 0 until node.numOutputs()) {
                 val output = stripVarSuffix(node.outputAt(i))
+                if (output.isEmpty()) continue
                 nodeOutputs[assignedName]!!.add(output)
                 allVariables.add(output)
                 val previousProducer = varProducer.put(output, assignedName)
@@ -120,11 +123,14 @@ open class ImportGraph <GRAPH_TYPE: GeneratedMessageV3,
                 }
             }
 
-            // Track inputs (non-control dependencies only)
+            // Track inputs (non-control dependencies only). An empty name is an omitted
+            // optional input, not an edge: binding it to whichever node last "produced" an
+            // empty name ties unrelated layers into a cycle.
             for (i in 0 until node.numInputs()) {
                 val rawInput = node.inputAt(i)
                 if (!isControlDep(rawInput)) {
                     val input = stripVarSuffix(stripControl(rawInput))
+                    if (input.isEmpty()) continue
                     nodeInputs[assignedName]!!.add(input)
                     allVariables.add(input)
                     if (!varConsumers.containsKey(input)) varConsumers[input] = mutableSetOf()

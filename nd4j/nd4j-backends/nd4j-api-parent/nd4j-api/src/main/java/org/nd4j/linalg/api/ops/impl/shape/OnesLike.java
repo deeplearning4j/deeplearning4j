@@ -96,6 +96,13 @@ public class OnesLike extends DynamicCustomOp {
         return "OnesLike";
     }
 
+    @Override
+    public void configureFromArguments() {
+        // calculateOutputDataTypes needs outputType back after deserialization: dArguments[0] (see addArgs())
+        if (outputType == null && dArguments != null && !dArguments.isEmpty()) {
+            this.outputType = dArguments.get(0);
+        }
+    }
 
     @Override
     public void initFromTensorFlow(NodeDef nodeDef, SameDiff initWith, Map<String, AttrValue> attributesForNode, GraphDef graph) {

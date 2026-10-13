@@ -118,8 +118,8 @@ OpArgsHolder OpArgsHolder::createArgsHolderForBP(const std::vector<NDArray*>& in
 
   for (int i = 0; i < _numInArrs; ++i) {
     if (isInPlace) {
-      NDArray &arr2 = *_inArrs[i];
-      result._inArrs[i] = new NDArray(arr2);  // make copy
+      // dup(), not the copy constructor: that makes a view, so the in-place op would overwrite the forward input
+      result._inArrs[i] = _inArrs[i]->dup();
       result._isArrAlloc[i] = true;
     } else
       result._inArrs[i] = _inArrs[i];

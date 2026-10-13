@@ -26,9 +26,16 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.nd4j.common.tests.tags.TagNames;
 import org.nd4j.linalg.api.concurrency.AffinityManager;
+import org.nd4j.linalg.api.concurrency.DeviceIDProvider;
 import org.nd4j.linalg.api.device.DeviceDescriptor;
 import org.nd4j.linalg.api.device.DeviceType;
+import org.nd4j.linalg.api.memory.MemoryWorkspaceManager;
+import org.nd4j.linalg.api.memory.provider.BasicWorkspaceManager;
+import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
+import org.nd4j.linalg.factory.Nd4j;
 
+import java.io.InputStream;
+import java.util.Properties;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -37,21 +44,20 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
- * Tests for VulkanAffinityManager — the Vulkan thread-to-device binding layer.
+ * Tests for the Vulkan affinity manager — the Vulkan thread-to-device binding layer — and
+ * the rest of the Vulkan backend wiring declared in {@code nd4j-vulkan.properties}.
  *
- * <p>These tests are split into three legs:</p>
- * <ol>
- *   <li><b>NO-DEVICE contract</b> — runs on every machine including CI boxes
- *       without a Vulkan ICD: VulkanAffinityManager must construct cleanly,
- *       report 0 devices, and never throw during backend init.</li>
- *   <li><b>DEVICE leg</b> — skipped unless {@code getNumberOfDevices() >= 1};
- *       exercises thread-binding roundtrip, setDevice/getDevice parity.</li>
- *   <li><b>MEMORY MANAGER leg</b> — verifies VulkanMemoryManager and
- *       VulkanDeviceIDProvider load and contract.</li>
- * </ol>
+ * <p>Everything is reached through the generic nd4j-api surface ({@link Nd4j#getAffinityManager()},
+ * {@link Nd4j#getMemoryManager()}, {@link Nd4j#getWorkspaceManager()},
+ * {@link Nd4j#getDeviceIdProvider()}, {@link Nd4j#getDataBufferFactory()},
+ * {@link Nd4j#getBackend()}) so this test compiles without nd4j-vulkan on the classpath
+ * (it is provided by {@code -Ptest-vulkan}). The test runs only when the active Nd4j
+ * executioner is Vulkan.</p>
  *
- * <p>All Vulkan classes are loaded reflectively so this test compiles without
- * nd4j-vulkan on the classpath (it is provided by {@code -Ptest-vulkan}).</p>
+ * <p>The device legs bind the device selected by {@link VulkanTestDevices}
+ * ({@value VulkanTestDevices#DEVICE_NAME_REGEX_PROPERTY}, or the first enumerated device)
+ * and restore the thread's previous binding afterwards; per-device identity checks iterate
+ * every enumerated device.</p>
  *
  * <p>Run:</p>
  * <pre>
@@ -70,106 +76,117 @@ public class VulkanAffinityManagerTest {
     private static final String DEVID_CLASS     = "org.nd4j.linalg.vulkan.VulkanDeviceIDProvider";
     private static final String WORKSPACE_CLASS = "org.nd4j.linalg.vulkan.VulkanWorkspaceManager";
     private static final String BUFFER_FACTORY_CLASS = "org.nd4j.linalg.vulkan.VulkanDataBufferFactory";
-    private static final String BINDINGS_CLASS  = "org.nd4j.linalg.vulkan.bindings.Nd4jVulkan";
 
-    /** VulkanAffinityManager instance (loaded reflectively). */
-    private static Object affinityManager;
+    /** Whether the active Nd4j backend is Vulkan. */
+    private static boolean vulkanActive = false;
 
-    /** Whether the Vulkan affinity manager class is available on the classpath. */
-    private static boolean classAvailable = false;
+    /** The active affinity manager when the Vulkan backend is active. */
+    private static AffinityManager affinityManager;
 
-    /** Device count reported by the manager; 0 on ICD-less hosts. */
+    /** Device count reported by the manager. */
     private static int deviceCount = 0;
+
+    /** Device under test; {@code null} when no Vulkan device enumerates. */
+    private static VulkanTestDevices.Selection selection;
 
     @BeforeAll
     static void init() {
-        try {
-            Class<?> cls = Class.forName(AFFINITY_CLASS);
-            affinityManager = cls.getDeclaredConstructor().newInstance();
-            classAvailable  = true;
-            deviceCount     = (int) cls.getMethod("getNumberOfDevices").invoke(affinityManager);
-            log.info("VulkanAffinityManager loaded. deviceCount={}", deviceCount);
-        } catch (ClassNotFoundException e) {
-            log.warn("VulkanAffinityManager class not found — nd4j-vulkan not on classpath");
-        } catch (Exception e) {
-            log.warn("VulkanAffinityManager failed to construct: {} {}", e.getClass().getSimpleName(), e.getMessage());
+        vulkanActive = Nd4j.getExecutioner().type() == OpExecutioner.ExecutionerType.VULKAN;
+        if (!vulkanActive) {
+            log.warn("Active Nd4j executioner is {} — Vulkan backend not loaded",
+                    Nd4j.getExecutioner().type());
+            return;
+        }
+        affinityManager = Nd4j.getAffinityManager();
+        deviceCount = affinityManager.getNumberOfDevices();
+        selection = VulkanTestDevices.select();
+        log.info("Vulkan affinity manager {} loaded. deviceCount={}, selected={}",
+                affinityManager.getClass().getName(), deviceCount, selection);
+    }
+
+    private static void requireVulkanBackend() {
+        assumeTrue(vulkanActive, "Vulkan backend not loaded — run with -Ptest-vulkan");
+    }
+
+    private static void requireVulkanDevice() {
+        requireVulkanBackend();
+        assumeTrue(selection != null, "No Vulkan device enumerated");
+    }
+
+    /** Restore a binding captured with {@link AffinityManager#getDeviceForCurrentThread()}. */
+    private static void restoreBinding(Integer previous) {
+        if (previous != null && previous >= 0) {
+            affinityManager.setDeviceForCurrentThread(previous);
         }
     }
 
     // ─────────────────────────────────────────────────────────────────────────
-    // NO-DEVICE contract (runs on every machine)
+    // Backend contract
     // ─────────────────────────────────────────────────────────────────────────
 
     @Test
-    @DisplayName("VulkanAffinityManager class loads on the classpath")
+    @DisplayName("Nd4j uses the Vulkan affinity manager")
     void testClassOnClasspath() {
-        assumeTrue(classAvailable,
-                "VulkanAffinityManager class not available — run with -Ptest-vulkan");
-        assertNotNull(affinityManager,
-                "VulkanAffinityManager must construct without throwing even when no devices exist");
+        requireVulkanBackend();
+        assertNotNull(affinityManager, "Nd4j.getAffinityManager() must not be null");
+        assertEquals(AFFINITY_CLASS, affinityManager.getClass().getName(),
+                "The Vulkan backend must install VulkanAffinityManager");
     }
 
     @Test
     @DisplayName("getNumberOfDevices() returns >= 0 and does not throw")
     void testDeviceCountNonNegative() {
-        assumeTrue(classAvailable, "nd4j-vulkan not on classpath");
+        requireVulkanBackend();
         assertTrue(deviceCount >= 0,
                 "getNumberOfDevices() must return >= 0, got " + deviceCount);
         log.info("VulkanAffinityManager.getNumberOfDevices() = {}", deviceCount);
     }
 
     @Test
-    @DisplayName("getDeviceForCurrentThread() does not throw (no-device machine)")
+    @DisplayName("getDeviceForCurrentThread() does not throw")
     void testGetDeviceForCurrentThreadNoThrow() {
-        assumeTrue(classAvailable, "nd4j-vulkan not on classpath");
+        requireVulkanBackend();
         assertDoesNotThrow(() -> {
-            int dev = (int) affinityManager.getClass()
-                    .getMethod("getDeviceForCurrentThread").invoke(affinityManager);
+            Integer dev = affinityManager.getDeviceForCurrentThread();
             log.info("getDeviceForCurrentThread() = {} (deviceCount={})", dev, deviceCount);
-        }, "getDeviceForCurrentThread() must not throw even when deviceCount == 0");
+        }, "getDeviceForCurrentThread() must not throw");
     }
 
     @Test
-    @DisplayName("isCpuDevice(CPU_DEVICE_ID=-1) returns true; isCpuDevice(0) returns false")
-    void testIsCpuDevice() throws Exception {
-        assumeTrue(classAvailable, "nd4j-vulkan not on classpath");
-        Class<?> cls = affinityManager.getClass();
+    @DisplayName("isCpuDevice(CPU_DEVICE_ID=-1) returns true; isCpuDevice(d) returns false for every Vulkan device")
+    void testIsCpuDevice() {
+        requireVulkanBackend();
         // CPU_DEVICE_ID is -1 per AffinityManager contract.
-        boolean cpuTrue  = (boolean) cls.getMethod("isCpuDevice", int.class)
-                .invoke(affinityManager, -1);
-        boolean cpuFalse = (boolean) cls.getMethod("isCpuDevice", int.class)
-                .invoke(affinityManager, 0);
-        assertTrue(cpuTrue,  "isCpuDevice(-1) must return true");
-        assertFalse(cpuFalse, "isCpuDevice(0) must return false");
+        assertTrue(affinityManager.isCpuDevice(-1), "isCpuDevice(-1) must return true");
+        for (int deviceId = 0; deviceId < deviceCount; deviceId++) {
+            assertFalse(affinityManager.isCpuDevice(deviceId),
+                    "isCpuDevice(" + deviceId + ") must return false for a Vulkan device");
+        }
     }
 
     @Test
     @DisplayName("Vulkan devices retain Vulkan identity in types and descriptors")
-    void testGetDeviceType() throws Exception {
-        assumeTrue(classAvailable, "nd4j-vulkan not on classpath");
-        Class<?> cls = affinityManager.getClass();
-        Object gpu  = cls.getMethod("getDeviceType", int.class).invoke(affinityManager, 0);
-        Object cpu  = cls.getMethod("getDeviceType", int.class).invoke(affinityManager, -1);
-        DeviceDescriptor descriptor = (DeviceDescriptor) cls
-                .getMethod("getDeviceDescriptor", int.class).invoke(affinityManager, 0);
-
-        assertEquals(DeviceType.VULKAN_GPU.name(), gpu.toString(),
-                "getDeviceType(0) must identify the Vulkan backend");
-        assertEquals(DeviceType.CPU.name(), cpu.toString(),
+    void testGetDeviceType() {
+        requireVulkanDevice();
+        assertEquals(DeviceType.CPU, affinityManager.getDeviceType(-1),
                 "getDeviceType(-1) must be CPU");
-        assertEquals(DeviceType.VULKAN_GPU, descriptor.getDeviceType(),
-                "Vulkan device descriptors must not be labeled as CUDA");
-        assertEquals("vulkan", descriptor.getBackendId());
-        assertEquals(0, descriptor.getDeviceIndex());
+        for (int deviceId = 0; deviceId < deviceCount; deviceId++) {
+            DeviceDescriptor descriptor = affinityManager.getDeviceDescriptor(deviceId);
+            assertEquals(DeviceType.VULKAN_GPU, affinityManager.getDeviceType(deviceId),
+                    "getDeviceType(" + deviceId + ") must identify the Vulkan backend");
+            assertEquals(DeviceType.VULKAN_GPU, descriptor.getDeviceType(),
+                    "Vulkan device descriptor " + deviceId + " must not be labeled as CUDA");
+            assertEquals("vulkan", descriptor.getBackendId());
+            assertEquals(deviceId, descriptor.getDeviceIndex());
+        }
     }
 
     @Test
     @DisplayName("isCrossDeviceAccessSupported() returns false (Vulkan has no UVA)")
-    void testCrossDeviceAccess() throws Exception {
-        assumeTrue(classAvailable, "nd4j-vulkan not on classpath");
-        boolean cross = (boolean) affinityManager.getClass()
-                .getMethod("isCrossDeviceAccessSupported").invoke(affinityManager);
-        assertFalse(cross, "Vulkan has no UVA/peer path — isCrossDeviceAccessSupported() must return false");
+    void testCrossDeviceAccess() {
+        requireVulkanBackend();
+        assertFalse(affinityManager.isCrossDeviceAccessSupported(),
+                "Vulkan has no UVA/peer path — isCrossDeviceAccessSupported() must return false");
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -178,158 +195,153 @@ public class VulkanAffinityManagerTest {
 
     @Test
     @DisplayName("thread-binding roundtrip: setDeviceForCurrentThread / getDeviceForCurrentThread")
-    void testThreadBindingRoundtrip() throws Exception {
-        assumeTrue(classAvailable, "nd4j-vulkan not on classpath");
-        assumeTrue(deviceCount >= 1,
-                "Skipping device-binding test: no Vulkan devices enumerated");
-
-        Class<?> cls = affinityManager.getClass();
-
-        // Bind this thread to device 0.
-        cls.getMethod("setDeviceForCurrentThread", int.class).invoke(affinityManager, 0);
-        int result = (int) cls.getMethod("getDeviceForCurrentThread").invoke(affinityManager);
-        assertEquals(0, result, "getDeviceForCurrentThread() must return 0 after setDeviceForCurrentThread(0)");
-
-        log.info("Thread-binding roundtrip passed: setDevice(0) -> getDevice()={}", result);
+    void testThreadBindingRoundtrip() {
+        requireVulkanDevice();
+        int target = selection.deviceId();
+        Integer previous = affinityManager.getDeviceForCurrentThread();
+        try {
+            affinityManager.setDeviceForCurrentThread(target);
+            int result = affinityManager.getDeviceForCurrentThread();
+            assertEquals(target, result, "getDeviceForCurrentThread() must return " + target
+                    + " after setDeviceForCurrentThread(" + target + ") on " + selection);
+            log.info("Thread-binding roundtrip passed: setDevice({}) -> getDevice()={}", target, result);
+        } finally {
+            restoreBinding(previous);
+        }
     }
 
     @Test
     @DisplayName("two threads get independent device bindings")
-    void testTwoThreadsIndependentBindings() throws Exception {
-        assumeTrue(classAvailable, "nd4j-vulkan not on classpath");
-        assumeTrue(deviceCount >= 1,
-                "Skipping thread-isolation test: no Vulkan devices enumerated");
+    void testTwoThreadsIndependentBindings() {
+        requireVulkanDevice();
+        int target = selection.deviceId();
 
-        Class<?> cls = affinityManager.getClass();
         AtomicInteger t1DevAfterSet  = new AtomicInteger(-99);
         AtomicInteger t2DevAfterSet  = new AtomicInteger(-99);
         AtomicReference<Throwable> error = new AtomicReference<>();
 
-        // Thread 1 binds to device 0.
-        CompletableFuture<Void> f1 = CompletableFuture.runAsync(() -> {
+        Runnable bindSelected = () -> {
+            Integer previous = affinityManager.getDeviceForCurrentThread();
             try {
-                cls.getMethod("setDeviceForCurrentThread", int.class).invoke(affinityManager, 0);
-                int dev = (int) cls.getMethod("getDeviceForCurrentThread").invoke(affinityManager);
-                t1DevAfterSet.set(dev);
-            } catch (Throwable t) { error.set(t); }
-        });
+                affinityManager.setDeviceForCurrentThread(target);
+                int dev = affinityManager.getDeviceForCurrentThread();
+                if (!t1DevAfterSet.compareAndSet(-99, dev)) {
+                    t2DevAfterSet.set(dev);
+                }
+            } catch (Throwable t) {
+                error.set(t);
+            } finally {
+                restoreBinding(previous);
+            }
+        };
 
-        // Thread 2 also binds to device 0 (single-device host: both bind to 0).
-        CompletableFuture<Void> f2 = CompletableFuture.runAsync(() -> {
-            try {
-                cls.getMethod("setDeviceForCurrentThread", int.class).invoke(affinityManager, 0);
-                int dev = (int) cls.getMethod("getDeviceForCurrentThread").invoke(affinityManager);
-                t2DevAfterSet.set(dev);
-            } catch (Throwable t) { error.set(t); }
-        });
+        CompletableFuture<Void> f1 = CompletableFuture.runAsync(bindSelected);
+        CompletableFuture<Void> f2 = CompletableFuture.runAsync(bindSelected);
 
         CompletableFuture.allOf(f1, f2).join();
         assertNull(error.get(),
                 "Exception in one of the device-binding threads: " + error.get());
-        assertEquals(0, t1DevAfterSet.get(),
-                "Thread 1 must see device 0 after set");
-        assertEquals(0, t2DevAfterSet.get(),
-                "Thread 2 must see device 0 after set");
+        assertEquals(target, t1DevAfterSet.get(),
+                "Thread 1 must see device " + target + " after set");
+        assertEquals(target, t2DevAfterSet.get(),
+                "Thread 2 must see device " + target + " after set");
 
-        log.info("Two-thread binding: t1={} t2={}", t1DevAfterSet.get(), t2DevAfterSet.get());
+        log.info("Two-thread binding on {}: t1={} t2={}", selection, t1DevAfterSet.get(), t2DevAfterSet.get());
     }
 
     // ─────────────────────────────────────────────────────────────────────────
-    // VulkanMemoryManager contract leg
+    // Memory manager contract leg
     // ─────────────────────────────────────────────────────────────────────────
 
     @Test
-    @DisplayName("VulkanMemoryManager class loads on the classpath")
+    @DisplayName("Nd4j uses the Vulkan memory manager")
     void testMemoryManagerClassLoads() {
-        assumeTrue(classAvailable, "nd4j-vulkan not on classpath");
-        assertDoesNotThrow(() -> {
-            Class<?> cls = Class.forName(MEMORY_CLASS);
-            Object mm = cls.getDeclaredConstructor().newInstance();
-            assertNotNull(mm, "VulkanMemoryManager must construct cleanly");
-            log.info("VulkanMemoryManager constructed: {}", mm.getClass().getName());
-        }, "VulkanMemoryManager must construct without throwing");
+        requireVulkanBackend();
+        assertNotNull(Nd4j.getMemoryManager(), "Nd4j.getMemoryManager() must not be null");
+        assertEquals(MEMORY_CLASS, Nd4j.getMemoryManager().getClass().getName(),
+                "The Vulkan backend must install VulkanMemoryManager");
     }
 
     // ─────────────────────────────────────────────────────────────────────────
-    // VulkanDeviceIDProvider contract leg
+    // Device ID provider contract leg
     // ─────────────────────────────────────────────────────────────────────────
 
     @Test
-    @DisplayName("VulkanDeviceIDProvider.getDeviceId() does not throw")
+    @DisplayName("VulkanDeviceIDProvider.getDeviceId() follows the thread's device binding")
     void testDeviceIDProvider() {
-        assumeTrue(classAvailable, "nd4j-vulkan not on classpath");
-        assertDoesNotThrow(() -> {
-            Class<?> cls = Class.forName(DEVID_CLASS);
-            Object provider = cls.getDeclaredConstructor().newInstance();
-            // Note: getDeviceId() calls Nd4j.getAffinityManager() which may not be
-            // initialized if Nd4j hasn't started. The implementation catches that and
-            // returns 0. So either 0 or a valid device id is acceptable here.
-            int id;
-            try {
-                id = (int) cls.getMethod("getDeviceId").invoke(provider);
-            } catch (Exception e) {
-                // If Nd4j not initialized, the impl catches and returns 0.
-                id = 0;
-            }
-            assertTrue(id >= 0, "VulkanDeviceIDProvider.getDeviceId() must return >= 0, got " + id);
+        requireVulkanDevice();
+        DeviceIDProvider provider = Nd4j.getDeviceIdProvider();
+        assertNotNull(provider, "Nd4j.getDeviceIdProvider() must not be null");
+        assertEquals(DEVID_CLASS, provider.getClass().getName(),
+                "The Vulkan backend must install VulkanDeviceIDProvider");
+
+        int target = selection.deviceId();
+        Integer previous = affinityManager.getDeviceForCurrentThread();
+        try {
+            affinityManager.setDeviceForCurrentThread(target);
+            int id = provider.getDeviceId();
+            assertEquals(target, id, "VulkanDeviceIDProvider.getDeviceId() must report the thread's bound device "
+                    + selection);
             log.info("VulkanDeviceIDProvider.getDeviceId() = {}", id);
-        }, "VulkanDeviceIDProvider must construct and not throw");
+        } finally {
+            restoreBinding(previous);
+        }
     }
 
     // ─────────────────────────────────────────────────────────────────────────
-    // VulkanWorkspaceManager contract leg
+    // Workspace manager contract leg
     // ─────────────────────────────────────────────────────────────────────────
 
     @Test
     @DisplayName("VulkanWorkspaceManager follows CUDA's native-device workspace boundary")
     void testWorkspaceManagerClass() {
-        assumeTrue(classAvailable, "nd4j-vulkan not on classpath");
-        assertDoesNotThrow(() -> {
-            Class<?> wsCls = Class.forName(WORKSPACE_CLASS);
-            Class<?> basicCls = Class.forName(
-                    "org.nd4j.linalg.api.memory.provider.BasicWorkspaceManager");
-            assertEquals(basicCls, wsCls.getSuperclass(),
-                    "VulkanWorkspaceManager must directly extend BasicWorkspaceManager, "
-                            + "matching CUDA's native-device workspace boundary");
-            log.info("VulkanWorkspaceManager uses the native-device workspace boundary: OK");
-        }, "VulkanWorkspaceManager class must load and have correct hierarchy");
+        requireVulkanBackend();
+        MemoryWorkspaceManager workspaceManager = Nd4j.getWorkspaceManager();
+        assertNotNull(workspaceManager, "Nd4j.getWorkspaceManager() must not be null");
+        assertEquals(WORKSPACE_CLASS, workspaceManager.getClass().getName(),
+                "The Vulkan backend must install VulkanWorkspaceManager");
+        assertSame(BasicWorkspaceManager.class, workspaceManager.getClass().getSuperclass(),
+                "VulkanWorkspaceManager must directly extend BasicWorkspaceManager, "
+                        + "matching CUDA's native-device workspace boundary");
+        log.info("VulkanWorkspaceManager uses the native-device workspace boundary: OK");
     }
 
     // ─────────────────────────────────────────────────────────────────────────
-    // Properties contract leg — verify all four flipped keys are wired
+    // Properties contract leg — verify all flipped keys are wired
     // ─────────────────────────────────────────────────────────────────────────
 
     @Test
-    @DisplayName("nd4j-vulkan.properties has all four P4 keys flipped to Vulkan classes")
+    @DisplayName("nd4j-vulkan.properties has all P4 keys flipped to Vulkan classes")
     void testPropertiesKeysFlipped() throws Exception {
-        assumeTrue(classAvailable, "nd4j-vulkan not on classpath");
-        try (java.io.InputStream is =
-                Class.forName(AFFINITY_CLASS).getResourceAsStream("/nd4j-vulkan.properties")) {
-            assertNotNull(is, "/nd4j-vulkan.properties must be on classpath");
-            java.util.Properties props = new java.util.Properties();
+        requireVulkanBackend();
+        Properties props = new Properties();
+        try (InputStream is = Nd4j.getBackend().getConfigurationResource().getInputStream()) {
+            assertNotNull(is, "The Vulkan backend configuration resource (/nd4j-vulkan.properties) must exist");
             props.load(is);
-
-            // Step 1 — affinitymanager
-            assertEquals(AFFINITY_CLASS, props.getProperty("affinitymanager"),
-                    "affinitymanager must point to VulkanAffinityManager");
-
-            // Step 2 — memorymanager
-            assertEquals(MEMORY_CLASS, props.getProperty("memorymanager"),
-                    "memorymanager must point to VulkanMemoryManager");
-
-            // Step 3 — deviceidprovider
-            assertEquals(DEVID_CLASS, props.getProperty("deviceidprovider"),
-                    "deviceidprovider must point to VulkanDeviceIDProvider");
-
-            // Step 4 — workspacemanager
-            assertEquals(WORKSPACE_CLASS, props.getProperty("workspacemanager"),
-                    "workspacemanager must point to VulkanWorkspaceManager");
-
-            // The dual-buffer surface is active, so allocation must use the Vulkan factory.
-            assertEquals(BUFFER_FACTORY_CLASS, props.getProperty("databufferfactory"),
-                    "databufferfactory must point to VulkanDataBufferFactory");
-
-            log.info("All four P4 properties keys verified as flipped to Vulkan implementations");
         }
+
+        // Step 1 — affinitymanager
+        assertEquals(AFFINITY_CLASS, props.getProperty("affinitymanager"),
+                "affinitymanager must point to VulkanAffinityManager");
+
+        // Step 2 — memorymanager
+        assertEquals(MEMORY_CLASS, props.getProperty("memorymanager"),
+                "memorymanager must point to VulkanMemoryManager");
+
+        // Step 3 — deviceidprovider
+        assertEquals(DEVID_CLASS, props.getProperty("deviceidprovider"),
+                "deviceidprovider must point to VulkanDeviceIDProvider");
+
+        // Step 4 — workspacemanager
+        assertEquals(WORKSPACE_CLASS, props.getProperty("workspacemanager"),
+                "workspacemanager must point to VulkanWorkspaceManager");
+
+        // The dual-buffer surface is active, so allocation must use the Vulkan factory.
+        assertEquals(BUFFER_FACTORY_CLASS, props.getProperty("databufferfactory"),
+                "databufferfactory must point to VulkanDataBufferFactory");
+        assertEquals(BUFFER_FACTORY_CLASS, Nd4j.getDataBufferFactory().getClass().getName(),
+                "Nd4j must allocate through VulkanDataBufferFactory");
+
+        log.info("All P4 properties keys verified as flipped to Vulkan implementations");
     }
 }

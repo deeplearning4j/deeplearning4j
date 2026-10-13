@@ -22,6 +22,7 @@ import org.nd4j.linalg.cpu.nativecpu.NDArray;
 import org.nd4j.linalg.factory.Environment;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.factory.Nd4jBackend;
+import org.nd4j.linalg.jtpu.ops.TpuExecutioner;
 import org.nd4j.nativeblas.NativeOps;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -42,16 +43,6 @@ public final class JTpuBackend extends Nd4jBackend {
 
     private static final Logger log = LoggerFactory.getLogger(JTpuBackend.class);
     private static final String LINALG_PROPS = "/nd4j-jtpu.properties";
-    private static final String BINDING_CLASS = "org.nd4j.linalg.jtpu.bindings.Nd4jTpu";
-
-    static NativeOps createNativeOps() throws ReflectiveOperationException {
-        Class<?> binding = Class.forName(BINDING_CLASS, true, JTpuBackend.class.getClassLoader());
-        Object instance = binding.getDeclaredConstructor().newInstance();
-        if (!(instance instanceof NativeOps)) {
-            throw new IllegalStateException(BINDING_CLASS + " does not implement NativeOps");
-        }
-        return (NativeOps) instance;
-    }
 
     @Override
     public boolean isAvailable() {
@@ -141,9 +132,21 @@ public final class JTpuBackend extends Nd4jBackend {
         }
     }
 
+    /**
+     * Return the TPU executioner: the primary one when TPU is the loaded backend, otherwise a
+     * secondary {@link TpuExecutioner} over a freshly initialised TPU binding, so multi-backend
+     * callers ({@code BackendRegistry.getExecutioner("tpu")}) never receive another backend's
+     * executioner.
+     */
     @Override
     public OpExecutioner createExecutioner() {
-        return Nd4j.getExecutioner();
+        OpExecutioner primary = Nd4j.getExecutioner();
+        if (primary instanceof TpuExecutioner) {
+            return primary;
+        }
+        NativeOps nativeOps = createNativeOps();
+        nativeOps.initializeDevicesAndFunctions();
+        return new TpuExecutioner(nativeOps, true);
     }
 
     @Override

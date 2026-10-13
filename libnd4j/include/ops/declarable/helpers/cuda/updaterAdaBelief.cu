@@ -182,8 +182,6 @@ BUILD_SINGLE_TEMPLATE(void adaBeliefUpdaterCudaLauncher, (const int blocksPerGri
 void updaterAdaBelief(LaunchContext* context, NDArray& gradient, NDArray& initStateU,
                       NDArray& initStateM, NDArray& update, NDArray& stateU, NDArray& stateM, const double dLr,
                       const double dBeta1, const double dBeta2, const double dEpsilon, const int nIteration) {
-  PointersManager manager(context, "adamUpdater");
-
   dim3 updaterDims2 = updaterDims(gradient.lengthOf());
   NDArray::prepareSpecialUse({&update, &stateU, &stateM}, {&gradient, &initStateU, &initStateM});
 
@@ -196,8 +194,6 @@ void updaterAdaBelief(LaunchContext* context, NDArray& gradient, NDArray& initSt
                         SD_FLOAT_TYPES);
 
   NDArray::registerSpecialUse({&update, &stateU, &stateM}, {&gradient, &initStateU, &initStateM});
-
-  manager.synchronize();
 }
 
 }  // namespace helpers

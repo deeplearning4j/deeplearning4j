@@ -77,10 +77,17 @@ import java.io.File;
 import java.io.IOException;
 import java.util.IdentityHashMap;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.stream.LongStream;
 
 /**
  * Vision-Language Model wrapper for multi-modal AI.
@@ -525,25 +532,14 @@ public class VisionLanguageModel implements AutoCloseable {
         inputs.put(visionEncoderIOConfig.getPixelValuesName(), normalizedImage);
 
         if (visionEncoderIOConfig.hasPixelAttentionMask()) {
-            long h = normalizedImage.size(normalizedImage.rank() - 2);
-            long w = normalizedImage.size(normalizedImage.rank() - 1);
-            long[] maskShape;
-            if (normalizedImage.rank() == 5) {
-                // [batch, frames, C, H, W] -> mask [batch, frames, H, W]
-                maskShape = new long[]{normalizedImage.size(0), normalizedImage.size(1), h, w};
-            } else {
-                // [batch, C, H, W] -> mask [batch, H, W]
-                maskShape = new long[]{normalizedImage.size(0), h, w};
-            }
-            INDArray mask = Nd4j.ones(DataType.BOOL, maskShape);
-            inputs.put(visionEncoderIOConfig.getPixelAttentionMaskName(), mask);
+            inputs.put(visionEncoderIOConfig.getPixelAttentionMaskName(), allOnesPixelMask(normalizedImage));
         }
 
         Map<String, INDArray> outputs = visionEncoder.output(inputs, visionEncoderIOConfig.getOutputNames());
         INDArray result = outputs.get(visionEncoderIOConfig.getPrimaryOutputName());
 
-        // Close input arrays that we created (mask, normalizedImage if it differs from input).
-        // These are only needed during visionEncoder.output() and leak GPU memory if not freed.
+        // Close the mask we created. normalizedImage is the caller's image or a reshape of it
+        // sharing the caller's buffer, so it is not ours to close.
         if (visionEncoderIOConfig.hasPixelAttentionMask()) {
             INDArray mask = inputs.get(visionEncoderIOConfig.getPixelAttentionMaskName());
             if (mask != null && !mask.wasClosed()) {
@@ -602,12 +598,20 @@ public class VisionLanguageModel implements AutoCloseable {
     public INDArray embedTextBatch(int[] tokenIds, int batchSize) {
         checkNotClosed();
 
-        INDArray inputIds = Nd4j.createFromArray(tokenIds).reshape(batchSize, 1).castTo(DataType.LONG);
+        if (tokenIds.length != batchSize) {
+            throw new IllegalArgumentException("Expected " + batchSize + " token ids, got " + tokenIds.length);
+        }
+        long[][] ids = new long[batchSize][1];
+        for (int i = 0; i < batchSize; i++) {
+            ids[i][0] = tokenIds[i];
+        }
+        INDArray inputIds = Nd4j.createFromArray(ids);
 
         Map<String, INDArray> inputs = new HashMap<>();
         inputs.put("input_ids", inputIds);
 
         Map<String, INDArray> outputs = embedTokens.output(inputs, "inputs_embeds");
+        SameDiffMemoryUtils.safeClose(inputIds);
         return outputs.get("inputs_embeds");
     }
 
@@ -723,6 +727,51 @@ public class VisionLanguageModel implements AutoCloseable {
         // For most VLMs: [batch, image_tokens, hidden] + [batch, text_tokens, hidden]
         // Concatenate along sequence dimension
         return Nd4j.concat(1, imageEmbeddings, textEmbeddings);
+    }
+
+    /** Closes every array in {@code arrays} that is not {@code keep} itself (identity, not equals). */
+    private static void closeAllExcept(INDArray keep, Iterable<INDArray> arrays) {
+        for (INDArray array : arrays) {
+            if (array != keep) {
+                SameDiffMemoryUtils.safeClose(array);
+            }
+        }
+    }
+
+    /**
+     * Closes the decoder outputs the KV cache did not adopt. {@code SameDiff.output()} hands the
+     * caller every requested array, so whatever is not kept has to be freed here.
+     */
+    private static void closeUnadoptedOutputs(Map<String, INDArray> outputs, Map<String, INDArray> kvCache) {
+        Set<INDArray> adopted = Collections.newSetFromMap(new IdentityHashMap<>());
+        if (kvCache != null) {
+            adopted.addAll(kvCache.values());
+        }
+        for (INDArray output : outputs.values()) {
+            if (!adopted.contains(output)) {
+                SameDiffMemoryUtils.safeClose(output);
+            }
+        }
+    }
+
+    /**
+     * The all-ones BOOL pixel attention mask for {@code pixels}: {@code [batch, H, W]} for
+     * {@code [batch, C, H, W]} input, {@code [batch, frames, H, W]} for {@code [batch, frames, C, H, W]}.
+     */
+    private static INDArray allOnesPixelMask(INDArray pixels) {
+        long h = pixels.size(pixels.rank() - 2);
+        long w = pixels.size(pixels.rank() - 1);
+        long[] maskShape = pixels.rank() == 5
+                ? new long[]{pixels.size(0), pixels.size(1), h, w}
+                : new long[]{pixels.size(0), h, w};
+        return Nd4j.ones(DataType.BOOL, maskShape);
+    }
+
+    /** LONG {@code [batchSize, length]} position ids; every row is {@code start .. start + length - 1}. */
+    private static INDArray batchPositionIds(int batchSize, long start, long length) {
+        long[][] rows = new long[batchSize][];
+        Arrays.fill(rows, LongStream.range(start, start + length).toArray());
+        return Nd4j.createFromArray(rows);
     }
 
     // =========================================================================
@@ -858,13 +907,16 @@ public class VisionLanguageModel implements AutoCloseable {
 
         // Stack image embeddings: [batchSize, imageSeqLen, hidden]
         INDArray batchedImageEmbeddings = Nd4j.concat(0, imageEmbeddingsList.toArray(new INDArray[0]));
+        closeAllExcept(batchedImageEmbeddings, imageEmbeddingsList);
 
         // Get text embeddings and replicate for batch
         INDArray singleTextEmbeddings = embedText(promptIds); // [1, textSeqLen, hidden]
         INDArray batchedTextEmbeddings = Nd4j.tile(singleTextEmbeddings, batchSize, 1, 1);
+        closeAllExcept(batchedTextEmbeddings, List.of(singleTextEmbeddings));
 
         // Combine: [batchSize, imageSeqLen + textSeqLen, hidden]
         INDArray currentEmbeddings = combineEmbeddings(batchedImageEmbeddings, batchedTextEmbeddings);
+        closeAllExcept(currentEmbeddings, List.of(batchedImageEmbeddings, batchedTextEmbeddings));
 
         // Discover decoder inputs/outputs for KV cache
         List<String> decoderInputNames = decoder.inputs();
@@ -896,6 +948,7 @@ public class VisionLanguageModel implements AutoCloseable {
         int totalSpeculativeAccepted = 0;
         int totalSpeculativeAttempts = 0;
 
+        try {
         // Autoregressive generation loop
         for (int step = 0; step < maxNewTokens; step++) {
             // Build decoder inputs
@@ -911,16 +964,14 @@ public class VisionLanguageModel implements AutoCloseable {
                     // Zero out attention for finished sequences so decoder ignores them
                     for (int i = 0; i < batchSize; i++) {
                         if (state.isFinished(i)) {
-                            attentionMask.putRow(i, Nd4j.zeros(DataType.LONG, totalSeqLen));
+                            attentionMask.getRow(i).assign(0);
                         }
                     }
                     decoderInputMap.put(inputName, attentionMask);
                 } else if (inputName.equals("_causal_mask")) {
                     decoderInputMap.put(inputName, ModelIOConfig.buildCausalMask(batchSize, currentSeqLen, totalSeqLen));
                 } else if (inputName.equals("position_ids")) {
-                    INDArray posIds = Nd4j.arange(pastSeqLen, pastSeqLen + currentSeqLen)
-                            .reshape(1, currentSeqLen).castTo(DataType.LONG);
-                    decoderInputMap.put(inputName, Nd4j.tile(posIds, batchSize, 1));
+                    decoderInputMap.put(inputName, batchPositionIds(batchSize, pastSeqLen, currentSeqLen));
                 } else if (useKvCache && inputName.startsWith("past_key_values.")) {
                     String presentName = inputName.replace("past_key_values", "present");
                     if (kvCache.containsKey(presentName)) {
@@ -981,13 +1032,23 @@ public class VisionLanguageModel implements AutoCloseable {
             long t2 = System.nanoTime();
             int[] nextTokenIds;
             if (!doSample || temperature <= 0) {
-                nextTokenIds = SamplerUtils.argmaxBatch(lastLogits);
+                // token_sample greedy contract (one launch, one bulk readback); the rank-3 logits
+                // go in whole - the op selects the last position - and a fully masked row raises
+                // NoValidCandidateException instead of yielding token 0.
+                nextTokenIds = SamplerUtils.greedyCandidates(logits.rank() == 3 ? logits : lastLogits,
+                        "VisionLanguageModel.generateBatch", step);
             } else {
-                INDArray scaledLogits = lastLogits.div(temperature);
-                INDArray probs = SamplerUtils.softmax(scaledLogits);
-                nextTokenIds = SamplerUtils.multinomialSampleBatch(probs, new java.util.Random());
+                // Native token_sample (one launch, one bulk readback): the mask decision is taken
+                // on the raw logit and the temperature multiply saturates, so a finite logit row
+                // never turns into -inf at temperature < 1; a fully masked row raises
+                // NoValidCandidateException instead of yielding token 0.
+                nextTokenIds = SamplerUtils.sampleCandidates(logits.rank() == 3 ? logits : lastLogits,
+                        temperature, 0, 0.0, SamplerUtils.nativeSeed(new Random()),
+                        "VisionLanguageModel.generateBatch", step);
             }
             long tSampleNs = System.nanoTime() - t2;
+            // The KV cache adopted the presents; the logits and any other outputs are ours to free.
+            closeUnadoptedOutputs(outputs, kvCache);
 
             // Record tokens
             long stepNanos = System.nanoTime() - startNanos;
@@ -1039,9 +1100,8 @@ public class VisionLanguageModel implements AutoCloseable {
                         } else if (inputName.equals("_causal_mask")) {
                             specDecoderInputMap.put(inputName, ModelIOConfig.buildCausalMask(batchSize, currentSpecSeqLen, totalSpecSeqLen));
                         } else if (inputName.equals("position_ids")) {
-                            INDArray posIds = Nd4j.arange(specPastSeqLen, specPastSeqLen + currentSpecSeqLen)
-                                    .reshape(1, currentSpecSeqLen).castTo(DataType.LONG);
-                            specDecoderInputMap.put(inputName, Nd4j.tile(posIds, batchSize, 1));
+                            specDecoderInputMap.put(inputName,
+                                    batchPositionIds(batchSize, specPastSeqLen, currentSpecSeqLen));
                         } else if (inputName.startsWith("past_key_values.")) {
                             // Reuse KV cache from the greedy step
                             String presentName = inputName.replace("past_key_values", "present");
@@ -1074,7 +1134,10 @@ public class VisionLanguageModel implements AutoCloseable {
                             logitsPerPos[k] = posLogits.toFloatVector();
                         }
 
-                        int accepted = NgramSpeculator.verifySpeculation(specTokens[0], logitsPerPos);
+                        // Mask-aware greedy (native token_sample contract, the device
+                        // dtype's sentinel): a fully masked row never accepts a draft.
+                        int accepted = NgramSpeculator.verifySpeculation(specTokens[0], logitsPerPos,
+                                specLogits.dataType());
                         if (accepted > 0) {
                             // Accept verified tokens for all sequences
                             for (int a = 0; a < accepted; a++) {
@@ -1113,6 +1176,7 @@ public class VisionLanguageModel implements AutoCloseable {
                             pastSeqLen = specPastSeqLen + currentSpecSeqLen;
                         }
                     }
+                    closeUnadoptedOutputs(specOutputs, kvCache);
                     SameDiffMemoryUtils.safeClose(specEmbeddings);
                     decoder.clearPlaceholders(false);
 
@@ -1151,9 +1215,7 @@ public class VisionLanguageModel implements AutoCloseable {
                     }
                 }
                 currentEmbeddings = embedTextBatch(batchTokenIds, batchSize);
-                if (prevEmbeddings != batchedImageEmbeddings) {
-                    SameDiffMemoryUtils.safeClose(prevEmbeddings);
-                }
+                SameDiffMemoryUtils.safeClose(prevEmbeddings);
                 decoder.clearPlaceholders(false);
             } else {
                 // No KV cache: grow embeddings (inefficient but correct)
@@ -1162,7 +1224,9 @@ public class VisionLanguageModel implements AutoCloseable {
                     batchTokenIds[i] = state.isFinished(i) ? tokenizer.getEosTokenId() : nextTokenIds[i];
                 }
                 INDArray batchedNewTokenEmbeds = embedTextBatch(batchTokenIds, batchSize);
-                currentEmbeddings = Nd4j.concat(1, currentEmbeddings, batchedNewTokenEmbeds);
+                INDArray prevEmbeddings = currentEmbeddings;
+                currentEmbeddings = Nd4j.concat(1, prevEmbeddings, batchedNewTokenEmbeds);
+                closeAllExcept(currentEmbeddings, List.of(prevEmbeddings, batchedNewTokenEmbeds));
             }
             long tEmbedNs = System.nanoTime() - t3;
 
@@ -1191,12 +1255,13 @@ public class VisionLanguageModel implements AutoCloseable {
         for (int i = 0; i < batchSize; i++) {
             state.markMaxTokens(i);
         }
-
-        // Clean up KV cache
-        if (kvCache != null) {
-            for (INDArray v : kvCache.values()) {
-                SameDiffMemoryUtils.safeClose(v);
+        } finally {
+            if (kvCache != null) {
+                for (INDArray v : kvCache.values()) {
+                    SameDiffMemoryUtils.safeClose(v);
+                }
             }
+            SameDiffMemoryUtils.safeClose(currentEmbeddings);
         }
 
         // Decode all sequences
@@ -1233,7 +1298,7 @@ public class VisionLanguageModel implements AutoCloseable {
         long[] firstShape = images.get(0).shape();
         boolean sameShape = true;
         for (INDArray img : images) {
-            if (!java.util.Arrays.equals(img.shape(), firstShape)) {
+            if (!Arrays.equals(img.shape(), firstShape)) {
                 sameShape = false;
                 break;
             }
@@ -1248,16 +1313,34 @@ public class VisionLanguageModel implements AutoCloseable {
             INDArray batched = Nd4j.concat(0, normalized.toArray(new INDArray[0]));
             Map<String, INDArray> inputs = new HashMap<>();
             inputs.put(visionEncoderIOConfig.getPixelValuesName(), batched);
-            Map<String, INDArray> outputs = visionEncoder.output(inputs,
-                    java.util.Arrays.asList(visionEncoderIOConfig.getOutputNames()));
-            return outputs.get(visionEncoderIOConfig.getPrimaryOutputName());
+            // The same all-ones mask encodeImage() passes when the encoder takes one
+            INDArray mask = null;
+            if (visionEncoderIOConfig.hasPixelAttentionMask()) {
+                mask = allOnesPixelMask(batched);
+                inputs.put(visionEncoderIOConfig.getPixelAttentionMaskName(), mask);
+            }
+            try {
+                Map<String, INDArray> outputs = visionEncoder.output(inputs,
+                        Arrays.asList(visionEncoderIOConfig.getOutputNames()));
+                INDArray result = outputs.get(visionEncoderIOConfig.getPrimaryOutputName());
+                closeAllExcept(result, outputs.values());
+                return result;
+            } finally {
+                SameDiffMemoryUtils.safeClose(mask);
+                // One image concatenates to itself: the caller's array or a view of it
+                if (normalized.stream().noneMatch(n -> n == batched)) {
+                    SameDiffMemoryUtils.safeClose(batched);
+                }
+            }
         } else {
             // Different shapes - process individually and stack
             List<INDArray> embeddings = new ArrayList<>();
             for (INDArray img : images) {
                 embeddings.add(encodeImage(img));
             }
-            return Nd4j.concat(0, embeddings.toArray(new INDArray[0]));
+            INDArray result = Nd4j.concat(0, embeddings.toArray(new INDArray[0]));
+            closeAllExcept(result, embeddings);
+            return result;
         }
     }
 
@@ -1303,7 +1386,7 @@ public class VisionLanguageModel implements AutoCloseable {
         }
 
         log.info("Encoded {} frames -> vision embeddings shape={}",
-                numFrames, java.util.Arrays.toString(result.shape()));
+                numFrames, Arrays.toString(result.shape()));
         return result;
     }
 
@@ -1320,6 +1403,8 @@ public class VisionLanguageModel implements AutoCloseable {
         ImageTiler.ContentRegion region = splitResult.contentRegions.get(f);
         INDArray pixelMask = ImageTiler.createPixelAttentionMask(
                 region.width, region.height, targetSize);
+        Map<String, INDArray> outputs = null;
+        INDArray kept = null;
         try {
             // Use normalizeVisionInputShape to match what encodeImage() does — it checks
             // whether the encoder expects rank-5 [batch,frames,C,H,W] or rank-4 [batch,C,H,W].
@@ -1335,7 +1420,7 @@ public class VisionLanguageModel implements AutoCloseable {
             }
 
             // Run vision encoder for this frame using discovered output names
-            Map<String, INDArray> outputs = visionEncoder.output(inputs, visionEncoderIOConfig.getOutputNames());
+            outputs = visionEncoder.output(inputs, visionEncoderIOConfig.getOutputNames());
             VisionEncoderUtils.VisionOutput selected = VisionEncoderUtils.selectVisionOutput(outputs);
 
             if (selected == null || selected.tensor == null) {
@@ -1348,30 +1433,28 @@ public class VisionLanguageModel implements AutoCloseable {
                 return null;
             }
 
-            // Ensure rank-3: [1, seqLen, hiddenDim]
+            // selectVisionOutput only picks rank-3 tensors: [1, seqLen, hiddenDim]
             INDArray embedding = selected.tensor;
-            if (embedding.rank() == 2) {
-                embedding = embedding.reshape(1, embedding.size(0), embedding.size(1));
-            }
 
             if (log.isDebugEnabled()) {
                 log.debug("Frame {}/{}: output '{}' shape={}, min={}, max={}",
                         f + 1, numFrames, selected.name,
-                        java.util.Arrays.toString(embedding.shape()),
+                        Arrays.toString(embedding.shape()),
                         embedding.minNumber(), embedding.maxNumber());
             } else {
                 log.info("Frame {}/{}: output '{}' shape={}",
                         f + 1, numFrames, selected.name,
-                        java.util.Arrays.toString(embedding.shape()));
+                        Arrays.toString(embedding.shape()));
             }
 
-            // Do NOT close plan-owned output arrays — their DataBuffers may be
-            // the same GPU allocation the DSP plan's slot buffers reference.
-            // Closing them frees GPU memory that the next execution still reads,
-            // causing Xid 13 (Out Of Range Address). The dup() copies what we need;
-            // the plan will manage its own buffers.
-            return embedding.dup();
+            // output() hands back copies the caller owns, so the selected tensor is returned as
+            // is and every other output is freed below.
+            kept = embedding;
+            return embedding;
         } finally {
+            if (outputs != null) {
+                closeAllExcept(kept, outputs.values());
+            }
             SameDiffMemoryUtils.safeClose(frameTensor);
             SameDiffMemoryUtils.safeClose(pixelMask);
         }
@@ -1622,7 +1705,7 @@ public class VisionLanguageModel implements AutoCloseable {
 
         log.info("generateFromEmbeddings: prompt has {} tokens, {} image tokens expected, vision shape={}",
                 promptTokenCount, totalImageTokens,
-                java.util.Arrays.toString(visionEmbeddings.shape()));
+                Arrays.toString(visionEmbeddings.shape()));
 
         // Embed text tokens
         INDArray textEmbeddings = embedText(promptTokenIds);
@@ -1707,6 +1790,9 @@ public class VisionLanguageModel implements AutoCloseable {
                 expanded.add(new ChatTemplate.Message(message.getRole(), flat.toString(), parts,
                         message.getToolCalls(), message.getToolCallId(), message.getToolName()));
             }
+            if (!frameEmbeddings.isEmpty()) {
+                releaseVisionEncoderIntermediates();
+            }
 
             String templateText = tokenizer.getChatTemplate();
             String prompt = new ChatTemplate(templateText != null ? templateText : "",
@@ -1784,6 +1870,26 @@ public class VisionLanguageModel implements AutoCloseable {
             }
         }
         return ImagePromptBuilder.buildImagePromptString(split.numRows, split.numCols, (int) tokensPerFrame);
+    }
+
+    /**
+     * Give back the vision encoder's intermediates once a chat turn's images are encoded.
+     *
+     * <p>A chat turn encodes its images once and spends the rest of the turn in the decoder's
+     * prefill and decode. Left warm, the encoder plan keeps its slot buffers, CUDA graph
+     * workspaces and staging copies on every device it spans for that whole time, which is
+     * memory the prefill needs. The compiled plan is kept, so the next turn's encode re-warms
+     * it instead of recompiling; the frame embeddings are detached copies and outlive this.</p>
+     */
+    private void releaseVisionEncoderIntermediates() {
+        if (visionEncoder == null) return;
+        DynamicShapePlanExecutor dsp = visionEncoder.getOrCreateSession().getDynamicShapePlanExecutor();
+        int freed = dsp != null ? dsp.releaseGpuIntermediates() : 0;
+        // The array cache is shared by every model on this thread: close only the deferred
+        // buffers no surviving model holds, and leave cached arrays for the decoder to reuse.
+        ArrayCacheMemoryMgr.closeDeferredBuffers(collectAllModelProtectedBuffers());
+        SameDiffMemoryUtils.trimAllDevicePools();
+        logGpuMemoryStatus("after releasing " + freed + " vision-encoder intermediates before decode");
     }
 
     /**
@@ -1947,15 +2053,16 @@ public class VisionLanguageModel implements AutoCloseable {
             if (!doSample || temperature <= 0) {
                 INDArray lastLogits = logits.get(NDArrayIndex.point(0),
                         NDArrayIndex.point(logits.shape()[1] - 1));
-                nextTokenId = SamplerUtils.argmax(lastLogits);
+                nextTokenId = SamplerUtils.greedyCandidate(lastLogits,
+                        "VisionLanguageModel.decodeFromEmbeddings", generatedTokenCount);
             } else {
-                INDArray scaledLogits = logits.div(temperature);
-                INDArray probs = Nd4j.nn().softmax(scaledLogits, 2);
-                INDArray lastProbs = probs.get(NDArrayIndex.point(0),
-                        NDArrayIndex.point(probs.shape()[1] - 1));
-                nextTokenId = SamplerUtils.argmax(lastProbs);
-                SameDiffMemoryUtils.safeClose(scaledLogits);
-                SameDiffMemoryUtils.safeClose(probs);
+                // argmax(softmax(logits / T)) is argmax(logits) for any T > 0 (softmax is
+                // monotone), so this branch was already greedy; it now uses the token_sample
+                // contract directly and skips the full-vocab scale + softmax it never needed.
+                INDArray lastLogits = logits.get(NDArrayIndex.point(0),
+                        NDArrayIndex.point(logits.shape()[1] - 1));
+                nextTokenId = SamplerUtils.greedyCandidate(lastLogits,
+                        "VisionLanguageModel.decodeFromEmbeddings", generatedTokenCount);
             }
 
             // Free logits — we've extracted the token ID already
@@ -2457,17 +2564,17 @@ public class VisionLanguageModel implements AutoCloseable {
         SamplingConfig samplingCfg = requestedSampling != null
                 ? requestedSampling : SamplingConfig.greedy();
         int maxNewTokens = samplingCfg.getMaxNewTokens();
-        java.util.List<Integer> modelEosTokenIds = modelEosTokenIds();
+        List<Integer> modelEosTokenIds = modelEosTokenIds();
         Integer modelEosTokenId = modelEosTokenIds.isEmpty() ? null : modelEosTokenIds.get(0);
         if ((protocolPlan == null || protocolPlan.isInheritModelEos()) && modelEosTokenId != null) {
             samplingCfg = samplingCfg.toBuilder().eosTokenId(modelEosTokenId).build();
         }
         // Secondary model EOS values remain alternate scalar terminators. Task/output protocol
         // stops are independent ordered sequences resolved from package metadata below.
-        java.util.Set<Integer> additionalModelStopTokenIds = protocolPlan != null
-                && !protocolPlan.isInheritModelEos() ? java.util.Collections.emptySet()
-                : modelEosTokenIds.size() <= 1 ? java.util.Collections.emptySet()
-                : new java.util.LinkedHashSet<>(modelEosTokenIds.subList(1, modelEosTokenIds.size()));
+        Set<Integer> additionalModelStopTokenIds = protocolPlan != null
+                && !protocolPlan.isInheritModelEos() ? Collections.emptySet()
+                : modelEosTokenIds.size() <= 1 ? Collections.emptySet()
+                : new LinkedHashSet<>(modelEosTokenIds.subList(1, modelEosTokenIds.size()));
         String protocolKey = protocolPlan == null ? "fallback" : protocolPlan.cacheKey();
 
         try {
@@ -2483,7 +2590,7 @@ public class VisionLanguageModel implements AutoCloseable {
                     : cachedPromptTokenCount > 0 && promptIds.length != cachedPromptTokenCount;
             boolean kvCapacityIncompatible = cachedMaxKvCacheLength > 0
                     && requestedKvCapacity > cachedMaxKvCacheLength;
-            boolean protocolIncompatible = !java.util.Objects.equals(protocolKey, cachedProtocolKey);
+            boolean protocolIncompatible = !Objects.equals(protocolKey, cachedProtocolKey);
             if (cachedPipeline != null
                     && (promptIncompatible || kvCapacityIncompatible || protocolIncompatible)) {
                 log.info("Rebuilding cached generation pipeline for capacity/protocol change "
@@ -2519,7 +2626,7 @@ public class VisionLanguageModel implements AutoCloseable {
                         .samplingConfig(samplingCfg)
                         .additionalStopTokenIds(additionalModelStopTokenIds)
                         .additionalStopTokenSequences(protocolPlan == null
-                                ? java.util.Collections.emptyList()
+                                ? Collections.emptyList()
                                 : protocolPlan.tokenSequences())
                         .inheritModelStopTokenIds(protocolPlan == null || protocolPlan.isInheritModelEos())
                         .inheritDefaultEos(protocolPlan == null || protocolPlan.isInheritModelEos())
@@ -2571,7 +2678,7 @@ public class VisionLanguageModel implements AutoCloseable {
     }
 
     public GenerationResult mergeOutputProtocolRegions(VlmProtocolRequest request,
-                                                       java.util.List<GenerationResult> regions) {
+                                                       List<GenerationResult> regions) {
         VlmProtocolPlan plan = outputProtocols.prepare(request, tokenizer, config);
         return outputProtocols.mergeRegions(request, plan, regions, tokenizer);
     }
@@ -2607,15 +2714,15 @@ public class VisionLanguageModel implements AutoCloseable {
         return contextWindow;
     }
 
-    java.util.List<Integer> modelEosTokenIds() {
-        return config == null ? java.util.Collections.emptyList() : config.getEosTokenIds();
+    List<Integer> modelEosTokenIds() {
+        return config == null ? Collections.emptyList() : config.getEosTokenIds();
     }
 
     static int[] combinedPromptIds(int imageTokenCount, int imageTokenId, int[] textPromptIds) {
         if (imageTokenCount < 0) throw new IllegalArgumentException("imageTokenCount must be >= 0");
         int[] textIds = textPromptIds == null ? new int[0] : textPromptIds;
         int[] combined = new int[imageTokenCount + textIds.length];
-        java.util.Arrays.fill(combined, 0, imageTokenCount, imageTokenId);
+        Arrays.fill(combined, 0, imageTokenCount, imageTokenId);
         System.arraycopy(textIds, 0, combined, imageTokenCount, textIds.length);
         return combined;
     }
@@ -2737,9 +2844,21 @@ public class VisionLanguageModel implements AutoCloseable {
 
         Map<String, INDArray> inputs = new HashMap<>();
         inputs.put(visionEncoderIOConfig.getPixelValuesName(), normalized);
+        INDArray mask = null;
+        if (visionEncoderIOConfig.hasPixelAttentionMask()) {
+            mask = allOnesPixelMask(normalized);
+            ensureOnDevice(mask, device);
+            inputs.put(visionEncoderIOConfig.getPixelAttentionMaskName(), mask);
+        }
 
-        Map<String, INDArray> outputs = visionEncoder.output(inputs, visionEncoderIOConfig.getOutputNames());
+        Map<String, INDArray> outputs;
+        try {
+            outputs = visionEncoder.output(inputs, visionEncoderIOConfig.getOutputNames());
+        } finally {
+            SameDiffMemoryUtils.safeClose(mask);
+        }
         INDArray result = outputs.get(visionEncoderIOConfig.getPrimaryOutputName());
+        closeAllExcept(result, outputs.values());
 
         // Ensure output is on target device
         ensureOnDevice(result, device);
@@ -2759,13 +2878,13 @@ public class VisionLanguageModel implements AutoCloseable {
         // SameDiff's dynamic shape system accepts any input rank regardless of what
         // the placeholder declared.
         log.info("normalizeVisionInputShape: image.rank()={}, shape={}",
-                image.rank(), java.util.Arrays.toString(image.shape()));
+                image.rank(), Arrays.toString(image.shape()));
         if (image.rank() == 5) {
             // [batch, frames, C, H, W] -> [batch*frames, C, H, W]
             long[] shape = image.shape();
             long batchFrames = shape[0] * shape[1];
             INDArray reshaped = image.reshape(batchFrames, shape[2], shape[3], shape[4]);
-            log.info("normalizeVisionInputShape: collapsed rank-5 to rank-4 {}", java.util.Arrays.toString(reshaped.shape()));
+            log.info("normalizeVisionInputShape: collapsed rank-5 to rank-4 {}", Arrays.toString(reshaped.shape()));
             return reshaped;
         }
         return image;
@@ -2779,7 +2898,7 @@ public class VisionLanguageModel implements AutoCloseable {
         }
         long[] shape = pixelValues.getShape();
         log.info("visionEncoderExpectsFramedInput: pixelValues.getShape()={}, length={}",
-                shape != null ? java.util.Arrays.toString(shape) : "null",
+                shape != null ? Arrays.toString(shape) : "null",
                 shape != null ? shape.length : -1);
         return shape != null && shape.length == 5;
     }
@@ -2801,6 +2920,8 @@ public class VisionLanguageModel implements AutoCloseable {
         inputs.put("input_ids", inputIds);
 
         Map<String, INDArray> outputs = embedTokens.output(inputs, "inputs_embeds");
+        // inputIds reshapes a fresh array, so closing it frees that array's buffer
+        SameDiffMemoryUtils.safeClose(inputIds);
         INDArray result = outputs.get("inputs_embeds");
 
         ensureOnDevice(result, device);
@@ -2873,6 +2994,7 @@ public class VisionLanguageModel implements AutoCloseable {
 
         // Combine embeddings
         INDArray combinedEmbeddings = combineEmbeddings(imageEmbeddings, textEmbeddings);
+        closeAllExcept(combinedEmbeddings, List.of(imageEmbeddings, textEmbeddings));
         ensureOnDevice(combinedEmbeddings, device);
 
         // Autoregressive generation with timing
@@ -2883,43 +3005,52 @@ public class VisionLanguageModel implements AutoCloseable {
         int generatedTokenCount = 0;
         GenerationResult.FinishReason finishReason = GenerationResult.FinishReason.MAX_TOKENS;
 
-        for (int i = 0; i < maxNewTokens; i++) {
-            Map<String, INDArray> decoderInputs = new HashMap<>();
-            decoderInputs.put("inputs_embeds", combinedEmbeddings);
+        Random random = new Random();
+        try {
+            for (int i = 0; i < maxNewTokens; i++) {
+                Map<String, INDArray> decoderInputs = new HashMap<>();
+                decoderInputs.put("inputs_embeds", combinedEmbeddings);
 
-            Map<String, INDArray> outputs = decoder.output(decoderInputs, "logits");
-            INDArray logits = outputs.get("logits");
-
-            int nextTokenId;
-            if (!doSample || temperature <= 0) {
+                Map<String, INDArray> outputs = decoder.output(decoderInputs, "logits");
+                INDArray logits = outputs.get("logits");
                 INDArray lastLogits = logits.get(NDArrayIndex.point(0),
                         NDArrayIndex.point(logits.shape()[1] - 1));
-                nextTokenId = SamplerUtils.argmax(lastLogits);
-            } else {
-                INDArray scaledLogits = logits.div(temperature);
-                INDArray probs = Nd4j.nn().softmax(scaledLogits, 2);
-                INDArray lastProbs = probs.get(NDArrayIndex.point(0),
-                        NDArrayIndex.point(probs.shape()[1] - 1));
-                nextTokenId = SamplerUtils.argmax(lastProbs);
+
+                int nextTokenId;
+                if (!doSample || temperature <= 0) {
+                    nextTokenId = SamplerUtils.greedyCandidate(lastLogits,
+                            "VisionLanguageModel.generateOnDeviceWithMetrics", i);
+                } else {
+                    // Native token_sample, same contract as the greedy branch above: raw-logit mask
+                    // decision, saturating temperature, V (no candidate) raised instead of token 0.
+                    nextTokenId = SamplerUtils.sampleCandidates(lastLogits, temperature, 0, 0.0,
+                            SamplerUtils.nativeSeed(random),
+                            "VisionLanguageModel.generateOnDeviceWithMetrics", i)[0];
+                }
+                outputs.values().forEach(SameDiffMemoryUtils::safeClose);
+
+                // Record first token latency
+                if (generatedTokenCount == 0) {
+                    firstTokenLatencyNanos = System.nanoTime() - startNanos;
+                }
+                generatedTokenCount++;
+                generatedTokenIds.add(nextTokenId);
+
+                if (nextTokenId == tokenizer.getEosTokenId()) {
+                    finishReason = GenerationResult.FinishReason.EOS;
+                    break;
+                }
+
+                String tokenText = tokenizer.decode(new int[]{nextTokenId}, true);
+                generated.append(tokenText);
+
+                INDArray newTokenEmbed = embedTextOnDevice(new int[]{nextTokenId}, device);
+                INDArray prevEmbeddings = combinedEmbeddings;
+                combinedEmbeddings = Nd4j.concat(1, prevEmbeddings, newTokenEmbed);
+                closeAllExcept(combinedEmbeddings, List.of(prevEmbeddings, newTokenEmbed));
             }
-
-            // Record first token latency
-            if (generatedTokenCount == 0) {
-                firstTokenLatencyNanos = System.nanoTime() - startNanos;
-            }
-            generatedTokenCount++;
-            generatedTokenIds.add(nextTokenId);
-
-            if (nextTokenId == tokenizer.getEosTokenId()) {
-                finishReason = GenerationResult.FinishReason.EOS;
-                break;
-            }
-
-            String tokenText = tokenizer.decode(new int[]{nextTokenId}, true);
-            generated.append(tokenText);
-
-            INDArray newTokenEmbed = embedTextOnDevice(new int[]{nextTokenId}, device);
-            combinedEmbeddings = Nd4j.concat(1, combinedEmbeddings, newTokenEmbed);
+        } finally {
+            SameDiffMemoryUtils.safeClose(combinedEmbeddings);
         }
 
         long totalNanos = System.nanoTime() - startNanos;

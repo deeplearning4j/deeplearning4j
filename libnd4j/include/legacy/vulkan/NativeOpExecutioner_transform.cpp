@@ -9,6 +9,7 @@
 
 #if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
 
+#include <array/ArrayOptions.h>
 #include <legacy/NativeOpExecutioner.h>
 #include <legacy/vulkan/VulkanLegacyExecutor.h>
 
@@ -32,20 +33,41 @@ void execUnaryVulkan(sd::LaunchContext* launchContext, graph::VulkanLegacyOpFami
                      int opNum, const void* hX, const sd::LongType* hXShapeInfo,
                      const void* dX, const sd::LongType* dXShapeInfo, void* hZ,
                      const sd::LongType* hZShapeInfo, void* dZ,
-                     const sd::LongType* dZShapeInfo, void* extraParams) {
-  if (extraParams != nullptr) {
-    THROW_EXCEPTION(
-        "Vulkan legacy descriptor execution cannot infer floating argument count from "
-        "non-null extraParams");
-  }
-
-  graph::VulkanLegacyInvocation invocation(family, opNum);
-  invocation.inputs.emplace_back(inputTensor(hX, dX, hXShapeInfo, dXShapeInfo));
-  invocation.outputs.emplace_back(outputTensor(hZ, dZ, hZShapeInfo, dZShapeInfo));
-  graph::requireVulkanLegacyExecution(launchContext, invocation);
+                     const sd::LongType* dZShapeInfo, void* extraParams,
+                     const sd::LongType* tadShapeInfo = nullptr,
+                     const sd::LongType* tadOffsets = nullptr) {
+  graph::executeVulkanLegacyTransform(
+      launchContext, family, opNum, inputTensor(hX, dX, hXShapeInfo, dXShapeInfo),
+      outputTensor(hZ, dZ, hZShapeInfo, dZShapeInfo), extraParams, tadShapeInfo,
+      tadOffsets);
 }
 
 }  // namespace
+
+namespace graph {
+
+void executeVulkanLegacyTransform(sd::LaunchContext* launchContext,
+                                  VulkanLegacyOpFamily family, int opNum,
+                                  const VulkanLegacyTensor& x,
+                                  const VulkanLegacyTensor& z, void* extraParameters,
+                                  const sd::LongType* tadShapeInfo,
+                                  const sd::LongType* tadOffsets) {
+  if (tadShapeInfo != nullptr || tadOffsets != nullptr) {
+    THROW_EXCEPTION(
+        "Vulkan legacy transform descriptor execution does not yet support "
+        "explicit TAD shape/offset metadata");
+  }
+  VulkanLegacyInvocation invocation(family, opNum);
+  invocation.inputs.emplace_back(x);
+  invocation.outputs.emplace_back(z);
+  // extraParams is allocated by the caller to match X's dtype.
+  appendVulkanLegacyFloatingArguments(
+      family, opNum, extraParameters,
+      sd::ArrayOptions::dataType(x.hostShapeInfo), invocation);
+  requireVulkanLegacyExecution(launchContext, invocation);
+}
+
+}  // namespace graph
 
 void NativeOpExecutioner::execTransformSame(
     sd::LaunchContext* lc, int opNum, const void* hX, const sd::LongType* hXShapeInfo,
@@ -53,15 +75,9 @@ void NativeOpExecutioner::execTransformSame(
     const sd::LongType* hZShapeInfo, void* dZ, const sd::LongType* dZShapeInfo,
     void* extraParams, const sd::LongType* tadShapeInfo,
     const sd::LongType* tadOffsets) {
-  if (tadShapeInfo != nullptr || tadOffsets != nullptr) {
-    THROW_EXCEPTION(
-        "Vulkan legacy transform-same descriptor execution does not yet support "
-        "explicit TAD shape/offset metadata");
-  }
-
   execUnaryVulkan(lc, graph::VulkanLegacyOpFamily::TRANSFORM_SAME, opNum, hX,
                   hXShapeInfo, dX, dXShapeInfo, hZ, hZShapeInfo, dZ,
-                  dZShapeInfo, extraParams);
+                  dZShapeInfo, extraParams, tadShapeInfo, tadOffsets);
 }
 
 void NativeOpExecutioner::execTransformFloat(

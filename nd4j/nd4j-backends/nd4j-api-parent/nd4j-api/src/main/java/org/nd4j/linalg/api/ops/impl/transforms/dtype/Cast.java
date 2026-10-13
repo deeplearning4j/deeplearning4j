@@ -78,6 +78,15 @@ public class Cast extends BaseDynamicTransformOp {
     }
 
     @Override
+    public void configureFromArguments() {
+        // calculateOutputDataTypes needs typeDst back after deserialization: integer argument 0
+        // encodes the target dtype as a byte (see addArgs()).
+        if (typeDst == null && !iArguments.isEmpty()) {
+            this.typeDst = FlatBuffersMapper.getDataTypeFromByte(iArguments.get(0).byteValue());
+        }
+    }
+
+    @Override
     public Map<String, Map<String, AttributeAdapter>> attributeAdaptersForFunction() {
        throw new RuntimeException();
     }

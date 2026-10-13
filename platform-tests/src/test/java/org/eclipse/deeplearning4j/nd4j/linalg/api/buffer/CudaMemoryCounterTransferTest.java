@@ -8,7 +8,6 @@
  ******************************************************************************/
 package org.eclipse.deeplearning4j.nd4j.linalg.api.buffer;
 
-import java.lang.reflect.InvocationTargetException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.parallel.Isolated;
@@ -18,7 +17,10 @@ import org.nd4j.linalg.factory.Nd4j;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
-/** Exercises the real counter without GPU allocations, using isolated synthetic charges. */
+/**
+ * Exercises the real native MemoryCounter without GPU allocations, using isolated synthetic
+ * charges through the backend-neutral {@link Environment} accounting API.
+ */
 @Tag("cuda-only")
 @Isolated("Temporarily injects native accounting states and restores every counter/limit")
 class CudaMemoryCounterTransferTest {
@@ -26,7 +28,7 @@ class CudaMemoryCounterTransferTest {
     private static final int DEVICE = 10;
 
     @Test
-    void corruptChargesThrowBeforeLimitsOrMutation() throws Exception {
+    void corruptChargesThrowBeforeLimitsOrMutation() {
         try (Counters c = new Counters()) {
             for (boolean commit : new boolean[]{false, true}) {
                 c.state(0, 0, 8);
@@ -55,23 +57,23 @@ class CudaMemoryCounterTransferTest {
     }
 
     @Test
-    void capacityRefusalIsUnchangedAndExactNetCapacitySucceeds() throws Exception {
+    void capacityRefusalIsUnchangedAndExactNetCapacitySucceeds() {
         try (Counters c = new Counters()) {
             c.state(8, 0, 8);
-            c.env.setDeviceLimit(0, 8);
-            c.env.setDeviceLimit(1, 7);
+            c.deviceLimit(0, 8);
+            c.deviceLimit(1, 7);
             c.env.setGroupLimit(DEVICE, 8);
             for (boolean commit : new boolean[]{false, true}) {
                 assertFalse(c.transfer(0, 8, 1, 8, commit));
                 c.assertState(8, 0, 8);
             }
-            c.env.setDeviceLimit(1, 8);
+            c.deviceLimit(1, 8);
             assertTrue(c.transfer(0, 8, 1, 8, false));
             c.assertState(8, 0, 8);
             assertTrue(c.transfer(0, 8, 1, 8, true));
             c.assertState(0, 8, 8);
             // Lowering a cap below an existing charge must not prevent releasing it.
-            c.env.setDeviceLimit(1, 1);
+            c.deviceLimit(1, 1);
             c.env.setGroupLimit(DEVICE, 1);
             assertTrue(c.transfer(1, 8, 1, 8, true));
             assertTrue(c.transfer(1, 8, 1, 4, true));
@@ -80,7 +82,7 @@ class CudaMemoryCounterTransferTest {
             c.assertState(0, 0, 0);
             assertTrue(c.transfer(-99, 0, -98, 0, true));
             // Group cap rejects positive net growth independently of device caps.
-            c.env.setDeviceLimit(0, 8);
+            c.deviceLimit(0, 8);
             assertFalse(c.transfer(-1, 0, 0, 2, true));
             c.assertState(0, 0, 0);
             assertTrue(c.transfer(-1, 0, 0, 1, true));
@@ -89,7 +91,7 @@ class CudaMemoryCounterTransferTest {
     }
 
     @Test
-    void corruptHostChargesThrowBeforeLimitsOrMutation() throws Exception {
+    void corruptHostChargesThrowBeforeLimitsOrMutation() {
         try (HostCounters c = new HostCounters()) {
             for (boolean commit : new boolean[]{false, true}) {
                 c.state(0);
@@ -107,7 +109,7 @@ class CudaMemoryCounterTransferTest {
     }
 
     @Test
-    void invalidHostArgumentsAndDebitsNeverMutateAccounting() throws Exception {
+    void invalidHostArgumentsAndDebitsNeverMutateAccounting() {
         try (HostCounters c = new HostCounters()) {
             c.state(8);
             for (boolean commit : new boolean[]{false, true}) {
@@ -128,7 +130,7 @@ class CudaMemoryCounterTransferTest {
     }
 
     @Test
-    void hostExactCapacitySucceedsAndOneByteOverIsUnchanged() throws Exception {
+    void hostExactCapacitySucceedsAndOneByteOverIsUnchanged() {
         try (HostCounters c = new HostCounters()) {
             c.state(8);
             c.env.setGroupLimit(HOST, 12);
@@ -151,7 +153,7 @@ class CudaMemoryCounterTransferTest {
     }
 
     @Test
-    void hostReservationsRecheckCapacityAndRollbackExactlyTheirGrowth() throws Exception {
+    void hostReservationsRecheckCapacityAndRollbackExactlyTheirGrowth() {
         try (HostCounters c = new HostCounters()) {
             c.state(8); // Two synthetic owners already charged four bytes each.
             c.env.setGroupLimit(HOST, 14);
@@ -178,60 +180,45 @@ class CudaMemoryCounterTransferTest {
         }
     }
 
-    /** HOST coverage needs CUDA bindings, but does not require two physical GPUs. */
+    /** HOST coverage needs the CUDA MemoryCounter binding, but not two physical GPUs. */
     private static final class HostCounters implements AutoCloseable {
         final Environment env;
-        final Class<?> type;
-        final Object counter;
         final long original;
         final long limit;
         final int softLimit;
 
-        HostCounters() throws Exception {
+        HostCounters() {
             assumeTrue("CUDA".equalsIgnoreCase(Nd4j.getExecutioner()
-                    .getEnvironmentInformation().getProperty("backend")), "CUDA bindings required");
+                    .getEnvironmentInformation().getProperty("backend")), "CUDA MemoryCounter required");
             env = Nd4j.getEnvironment();
-            type = Class.forName("org.nd4j.linalg.jcublas.bindings.Nd4jCuda$MemoryCounter");
-            counter = type.getMethod("getInstance").invoke(null);
             original = snapshot();
             assertTrue(original >= 0, "Pre-existing HOST accounting corruption");
             limit = env.getGroupLimit(HOST);
-            softLimit = ((Number) type.getMethod("getSoftLimitPercent").invoke(counter)).intValue();
+            softLimit = env.memoryCounterSoftLimitPercent();
             // Make synthetic cap cases independent of the machine's free RAM.
-            type.getMethod("setSoftLimitPercent", int.class).invoke(counter, 0);
+            env.setMemoryCounterSoftLimitPercent(0);
         }
 
-        long snapshot() throws Exception {
-            return ((Number) type.getMethod("allocatedGroup", int.class).invoke(counter, HOST)).longValue();
+        long snapshot() {
+            return env.getGroupCounter(HOST);
         }
 
-        void state(long allocated) throws Exception {
+        void state(long allocated) {
             // Reset through zero rather than subtracting two extreme signed values.
             // No native allocation/free is performed while synthetic charges are active.
-            type.getMethod("countOutGroup", int.class, long.class).invoke(counter, HOST, snapshot());
-            type.getMethod("countInGroup", int.class, long.class).invoke(counter, HOST, allocated);
+            env.memoryCounterCountOutGroup(HOST, snapshot());
+            env.memoryCounterCountInGroup(HOST, allocated);
         }
 
-        boolean reserve(long owned, long growth, boolean commit) throws Exception {
-            try {
-                return (Boolean) type.getMethod("reserveHostGrowth", long.class, long.class, boolean.class)
-                        .invoke(counter, owned, growth, commit);
-            } catch (InvocationTargetException e) {
-                if (e.getCause() instanceof RuntimeException) throw (RuntimeException) e.getCause();
-                throw e;
-            }
+        boolean reserve(long owned, long growth, boolean commit) {
+            return env.memoryCounterReserveHostGrowth(owned, growth, commit);
         }
 
-        void release(long bytes) throws Exception {
-            try {
-                type.getMethod("releaseHostGrowth", long.class).invoke(counter, bytes);
-            } catch (InvocationTargetException e) {
-                if (e.getCause() instanceof RuntimeException) throw (RuntimeException) e.getCause();
-                throw e;
-            }
+        void release(long bytes) {
+            env.memoryCounterReleaseHostGrowth(bytes);
         }
 
-        void rejectReserve(long owned, long growth, boolean commit, String reason) throws Exception {
+        void rejectReserve(long owned, long growth, boolean commit, String reason) {
             long before = snapshot();
             env.setGroupLimit(HOST, 1);
             RuntimeException error = assertThrows(RuntimeException.class, () -> reserve(owned, growth, commit));
@@ -239,19 +226,19 @@ class CudaMemoryCounterTransferTest {
             assertEquals(before, snapshot(), "Rejected HOST reservation must not change accounting");
         }
 
-        void rejectRelease(long bytes, String reason) throws Exception {
+        void rejectRelease(long bytes, String reason) {
             long before = snapshot();
             RuntimeException error = assertThrows(RuntimeException.class, () -> release(bytes));
             assertTrue(error.getMessage().contains(reason), error.getMessage());
             assertEquals(before, snapshot(), "Rejected HOST debit must not change accounting");
         }
 
-        void assertState(long allocated) throws Exception {
+        void assertState(long allocated) {
             assertEquals(allocated, snapshot(), "HOST accounting");
         }
 
         @Override
-        public void close() throws Exception {
+        public void close() {
             try {
                 state(original);
                 assertEquals(original, snapshot(), "Restore original HOST accounting");
@@ -259,60 +246,68 @@ class CudaMemoryCounterTransferTest {
                 try {
                     env.setGroupLimit(HOST, limit);
                 } finally {
-                    type.getMethod("setSoftLimitPercent", int.class).invoke(counter, softLimit);
+                    env.setMemoryCounterSoftLimitPercent(softLimit);
                 }
             }
         }
     }
 
+    /**
+     * Synthetic DEVICE accounting over two ledger slots. Slot 0 is the calling thread's device
+     * and slot 1 the next device; negative ids pass through unchanged so invalid-device and
+     * zero-charge cases still reach the native validation.
+     */
     private static final class Counters implements AutoCloseable {
         final Environment env;
-        final Class<?> type;
-        final Object counter;
+        final int[] devices;
         final long[] original;
         final long[] limits;
 
-        Counters() throws Exception {
+        Counters() {
             assumeTrue("CUDA".equalsIgnoreCase(Nd4j.getExecutioner()
-                    .getEnvironmentInformation().getProperty("backend")), "CUDA bindings required");
-            assumeTrue(Nd4j.getAffinityManager().getNumberOfDevices() >= 2, "Two device counters required");
+                    .getEnvironmentInformation().getProperty("backend")), "CUDA MemoryCounter required");
+            int numDevices = Nd4j.getAffinityManager().getNumberOfDevices();
+            assumeTrue(numDevices >= 2, "Two device counters required");
             env = Nd4j.getEnvironment();
-            type = Class.forName("org.nd4j.linalg.jcublas.bindings.Nd4jCuda$MemoryCounter");
-            counter = type.getMethod("getInstance").invoke(null);
+            int first = Nd4j.getAffinityManager().getDeviceForCurrentThread();
+            devices = new int[]{first, (first + 1) % numDevices};
             original = snapshot();
             for (long value : original) assertTrue(value >= 0, "Pre-existing accounting corruption");
-            limits = new long[]{env.getDeviceLimit(0), env.getDeviceLimit(1), env.getGroupLimit(DEVICE)};
+            limits = new long[]{env.getDeviceLimit(devices[0]), env.getDeviceLimit(devices[1]),
+                    env.getGroupLimit(DEVICE)};
         }
 
-        long[] snapshot() throws Exception {
-            return new long[]{env.getDeviceCounter(0), env.getDeviceCounter(1),
-                    ((Number) type.getMethod("allocatedGroup", int.class).invoke(counter, DEVICE)).longValue()};
+        int device(int slot) {
+            return slot == 0 || slot == 1 ? devices[slot] : slot;
         }
 
-        void state(long source, long target, long group) throws Exception {
+        void deviceLimit(int slot, long bytes) {
+            env.setDeviceLimit(device(slot), bytes);
+        }
+
+        long[] snapshot() {
+            return new long[]{env.getDeviceCounter(devices[0]), env.getDeviceCounter(devices[1]),
+                    env.getGroupCounter(DEVICE)};
+        }
+
+        void state(long source, long target, long group) {
             long[] before = snapshot();
             // These legacy counter mutators deliberately inject corrupt states;
             // no real allocation is made or freed while the synthetic state is active.
-            type.getMethod("countIn", int.class, long.class).invoke(counter, 0, source - before[0]);
-            type.getMethod("countIn", int.class, long.class).invoke(counter, 1, target - before[1]);
-            type.getMethod("countInGroup", int.class, long.class).invoke(counter, DEVICE, group - before[2]);
+            env.memoryCounterCountIn(devices[0], source - before[0]);
+            env.memoryCounterCountIn(devices[1], target - before[1]);
+            env.memoryCounterCountInGroup(DEVICE, group - before[2]);
         }
 
-        boolean transfer(int source, long from, int target, long to, boolean commit) throws Exception {
-            try {
-                return (Boolean) type.getMethod("transferDeviceAllocation", int.class, long.class,
-                        int.class, long.class, boolean.class).invoke(counter, source, from, target, to, commit);
-            } catch (InvocationTargetException e) {
-                if (e.getCause() instanceof RuntimeException) throw (RuntimeException) e.getCause();
-                throw e;
-            }
+        boolean transfer(int source, long from, int target, long to, boolean commit) {
+            return env.memoryCounterTransferDeviceAllocation(device(source), from, device(target), to, commit);
         }
 
-        void reject(int source, long from, int target, long to, boolean commit, String reason) throws Exception {
+        void reject(int source, long from, int target, long to, boolean commit, String reason) {
             long[] before = snapshot();
             // Invariant errors must take precedence over ordinary cap rejection.
-            env.setDeviceLimit(0, 1);
-            env.setDeviceLimit(1, 1);
+            deviceLimit(0, 1);
+            deviceLimit(1, 1);
             env.setGroupLimit(DEVICE, 1);
             RuntimeException error = assertThrows(RuntimeException.class,
                     () -> transfer(source, from, target, to, commit));
@@ -320,18 +315,18 @@ class CudaMemoryCounterTransferTest {
             assertArrayEquals(before, snapshot(), "Rejected transfer must not change counters");
         }
 
-        void assertState(long source, long target, long group) throws Exception {
+        void assertState(long source, long target, long group) {
             assertArrayEquals(new long[]{source, target, group}, snapshot());
         }
 
         @Override
-        public void close() throws Exception {
+        public void close() {
             try {
                 state(original[0], original[1], original[2]);
                 assertArrayEquals(original, snapshot(), "Restore all original accounting");
             } finally {
-                env.setDeviceLimit(0, limits[0]);
-                env.setDeviceLimit(1, limits[1]);
+                env.setDeviceLimit(devices[0], limits[0]);
+                env.setDeviceLimit(devices[1], limits[1]);
                 env.setGroupLimit(DEVICE, limits[2]);
             }
         }

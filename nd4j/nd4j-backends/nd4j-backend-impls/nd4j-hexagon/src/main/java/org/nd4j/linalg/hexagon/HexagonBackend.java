@@ -27,6 +27,10 @@ import org.nd4j.linalg.factory.Nd4jBackend;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
+
 /**
  * Hexagon NPU backend for ND4J using hexagon-mlir.
  *
@@ -53,6 +57,15 @@ public class HexagonBackend extends Nd4jBackend {
     private static final Logger log = LoggerFactory.getLogger(HexagonBackend.class);
 
     private static final String LINALG_PROPS = "/nd4j-hexagon.properties";
+
+    /** {@link #getCapabilities()} key: Hexagon NPU architecture version string (e.g. "v73"). */
+    public static final String CAPABILITY_NPU_VERSION = "hexagon.npuVersion";
+    /** {@link #getCapabilities()} key: HVX vector width in bytes (Integer). */
+    public static final String CAPABILITY_HVX_VECTOR_WIDTH_BYTES = "hexagon.hvxVectorWidthBytes";
+    /** {@link #getCapabilities()} key: TCM (tightly coupled memory) capacity in bytes (Long). */
+    public static final String CAPABILITY_TCM_CAPACITY_BYTES = "hexagon.tcmCapacityBytes";
+    /** {@link #getCapabilities()} key: whether the NPU prefers INT8 compute (Boolean). */
+    public static final String CAPABILITY_PREFERS_INT8 = "hexagon.prefersInt8";
 
     @Override
     public boolean isAvailable() {
@@ -108,12 +121,23 @@ public class HexagonBackend extends Nd4jBackend {
 
     @Override
     public Environment getEnvironment() {
-        // HexagonEnvironment does not implement the Environment interface until the
-        // hexagon-mlir bindings land — this backend cannot be selected while canRun()
-        // returns false, so this path is unreachable in practice.
-        throw new UnsupportedOperationException(
-                "Hexagon backend environment requires hexagon-mlir native bindings (not yet implemented). "
-                        + "See HexagonEnvironment for NPU device info and ADR 0088 / ADR 0102.");
+        // Forwards to the native sd::Environment through the Nd4jHexagon binding; the native
+        // library loads on the first environment query, not here.
+        return HexagonEnvironment.getInstance();
+    }
+
+    /**
+     * Hexagon device-info facts from {@link HexagonEnvironment}; available without NPU hardware.
+     */
+    @Override
+    public Map<String, Object> getCapabilities() {
+        HexagonEnvironment env = HexagonEnvironment.getInstance();
+        Map<String, Object> capabilities = new LinkedHashMap<>();
+        capabilities.put(CAPABILITY_NPU_VERSION, env.getNpuVersion());
+        capabilities.put(CAPABILITY_HVX_VECTOR_WIDTH_BYTES, env.getHvxVectorWidth());
+        capabilities.put(CAPABILITY_TCM_CAPACITY_BYTES, env.getTcmCapacity());
+        capabilities.put(CAPABILITY_PREFERS_INT8, env.prefersInt8());
+        return Collections.unmodifiableMap(capabilities);
     }
 
     @Override

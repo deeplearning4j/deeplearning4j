@@ -24,29 +24,63 @@
 #include <ops/declarable/headers/nn.h>
 #include <ops/declarable/helpers/token_sample.h>
 
+#include <memory>
+
 namespace sd {
 namespace ops {
 
 CUSTOM_OP_IMPL(token_sample, 1, 1, false, 0, 0) {
   auto logits = INPUT_VARIABLE(0);
+  auto tokenMask = block.width() > 1 ? INPUT_VARIABLE(1) : nullptr;
   auto output = OUTPUT_VARIABLE(0);
 
   auto rank = logits->rankOf();
   REQUIRE_TRUE(rank >= 1 && rank <= 3, 0,
                "token_sample: input must be rank 1, 2, or 3, got %d", rank);
 
+  // Optional input 1: the INT32 token allow-bitmask (helpers::resolveTokenSampleMask). A column
+  // whose bit is clear reads as the dtype sentinel inside the sampling kernels -- the same pick
+  // as sampling a masked copy, with no copy and no extra launch.
+  sd::LongType maskRows = 1;
+  sd::LongType maskVocab = 0;
+  helpers::tokenSampleRowsAndVocab(logits, maskRows, maskVocab);
+  helpers::TokenSampleMaskLayout maskLayout;
+  const char* maskError = "";
+  const bool maskWellFormed = helpers::resolveTokenSampleMask(tokenMask, maskRows, maskVocab, maskLayout, &maskError);
+  REQUIRE_TRUE(maskWellFormed, 0, "token_sample: %s", maskError);
+
   double temperature = block.getTArguments()->size() > 0 ? T_ARG(0) : 0.0;
   double topP = block.getTArguments()->size() > 1 ? T_ARG(1) : 0.0;
   int topK = block.getIArguments()->size() > 0 ? INT_ARG(0) : 0;
   LongType seed = block.getIArguments()->size() > 1 ? INT_ARG(1) : 0;
 
-  helpers::tokenSample(logits, output, temperature, topK, topP, seed, block.launchContext());
+  // Optional decode-policy IArg tail after [topK, seed]: [minNewTokens, generatedOffset,
+  // stopCount, stopIds...]. While its gate is open the stop ids are masked (pipeline stage 1,
+  // tokenSamplePolicy's suppressStopTokens) before sampling. The op's input is never written:
+  // the suppression lands in a device-side working copy, made only on a suppressing step.
+  helpers::TokenSamplePolicyTail tail;
+  const char* tailError = "";
+  const bool tailWellFormed =
+      helpers::parseTokenSamplePolicyTail(*block.getIArguments(), 2, tail, &tailError);
+  REQUIRE_TRUE(tailWellFormed, 0, "token_sample: %s", tailError);
+  if (tail.suppresses()) {
+    // NDArray::dup returns a caller-owned copy on the logits' device; suppressStopTokens writes
+    // only its last-position stop columns (any layout, any stop-id count, on every backend).
+    std::unique_ptr<NDArray> working(logits->dup('c'));
+    helpers::suppressStopTokens(working.get(), tail.suppressionConfig(), block.launchContext());
+    helpers::tokenSampleMasked(working.get(), output, tokenMask, temperature, topK, topP, seed,
+                               block.launchContext());
+    return sd::Status::OK;
+  }
+
+  helpers::tokenSampleMasked(logits, output, tokenMask, temperature, topK, topP, seed, block.launchContext());
 
   return sd::Status::OK;
 }
 
 DECLARE_TYPES(token_sample) {
-  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS});
+  getOpDescriptor()->setAllowedInputTypes(0, {ALL_FLOATS});
+  getOpDescriptor()->setAllowedInputTypes(1, {INT32});
   getOpDescriptor()->setAllowedOutputTypes({INT64});
   getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING);
 }

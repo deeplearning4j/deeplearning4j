@@ -14,6 +14,7 @@ package org.nd4j.dsp.runtime;
 import org.bytedeco.javacpp.BytePointer;
 import org.eclipse.deeplearning4j.llm.generation.GenerationPipeline;
 import org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate;
+import org.eclipse.deeplearning4j.llm.tokenizer.Encoding;
 import org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer;
 import org.junit.jupiter.api.Test;
 import org.nd4j.autodiff.samediff.diagnostics.DspDiagnostics;
@@ -21,13 +22,14 @@ import org.nd4j.dsp.runtime.bindings.SdxNative;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.lang.reflect.Proxy;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BiFunction;
 
-import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class SdxRuntimeJavaCppTest {
@@ -214,8 +216,10 @@ class SdxRuntimeJavaCppTest {
         assertEquals(0, nnapi.allow_runtime_jit);
         assertEquals(SdxRuntime.SDX_GPU_TARGET_AUTO, nnapi.gpu_target);
         assertEquals(cacheDirectory, nnapi.device_compilation_cache_directory);
-        assertDoesNotThrow(() -> SdxNative.sdx_model_options_t.class.getDeclaredMethod(
-                "device_compilation_cache_directory", BytePointer.class));
+        // Compile-time proof that the generated binding exposes the BytePointer setter.
+        BiFunction<SdxNative.sdx_model_options_t, BytePointer, SdxNative.sdx_model_options_t> cacheDirectorySetter =
+                SdxNative.sdx_model_options_t::device_compilation_cache_directory;
+        assertNotNull(cacheDirectorySetter);
 
         SdxRuntime.RunOptions hexagonRun =
                 SdxRuntime.RunOptions.mobileHexagon();
@@ -240,26 +244,102 @@ class SdxRuntimeJavaCppTest {
 
     private static Tokenizer nativeSentinelTokenizer(
             Map<String, Integer> addedTokens, Set<Integer> specialTokenIds) {
-        return (Tokenizer) Proxy.newProxyInstance(
-                Tokenizer.class.getClassLoader(),
-                new Class<?>[]{Tokenizer.class},
-                (proxy, method, args) -> {
-                    if ("getTokenId".equals(method.getName()) || "getToken".equals(method.getName())) {
-                        return null;
-                    }
-                    if ("getAddedTokens".equals(method.getName())) {
-                        return addedTokens;
-                    }
-                    if ("getSpecialTokenIds".equals(method.getName())) {
-                        return specialTokenIds;
-                    }
-                    if ("decode".equals(method.getName())) {
-                        int tokenId = ((int[]) args[0])[0];
-                        return tokenId == 10
-                                ? ChatTemplate.NATIVE_TOOL_CALL_START
-                                : ChatTemplate.NATIVE_TOOL_CALL_END;
-                    }
-                    throw new UnsupportedOperationException(method.getName());
-                });
+        return new SentinelTokenizer(addedTokens, specialTokenIds);
+    }
+
+    /**
+     * Minimal tokenizer whose vocabulary lookups miss the native tool sentinels, so the
+     * protocol must be resolved from added tokens / special ids and a one-token decode.
+     * Every other operation is unsupported and fails loudly if reached.
+     */
+    private static final class SentinelTokenizer implements Tokenizer {
+        private final Map<String, Integer> addedTokens;
+        private final Set<Integer> specialTokenIds;
+
+        private SentinelTokenizer(Map<String, Integer> addedTokens, Set<Integer> specialTokenIds) {
+            this.addedTokens = addedTokens;
+            this.specialTokenIds = specialTokenIds;
+        }
+
+        @Override
+        public Integer getTokenId(String token) {
+            return null;
+        }
+
+        @Override
+        public String getToken(int id) {
+            return null;
+        }
+
+        @Override
+        public Map<String, Integer> getAddedTokens() {
+            return addedTokens;
+        }
+
+        @Override
+        public Set<Integer> getSpecialTokenIds() {
+            return specialTokenIds;
+        }
+
+        @Override
+        public String decode(int[] ids, boolean skipSpecialTokens) {
+            return ids[0] == 10
+                    ? ChatTemplate.NATIVE_TOOL_CALL_START
+                    : ChatTemplate.NATIVE_TOOL_CALL_END;
+        }
+
+        @Override
+        public Encoding encode(String text, boolean addSpecialTokens) {
+            throw new UnsupportedOperationException("encode");
+        }
+
+        @Override
+        public List<Encoding> encodeBatch(List<String> texts, boolean addSpecialTokens) {
+            throw new UnsupportedOperationException("encodeBatch");
+        }
+
+        @Override
+        public List<String> decodeBatch(List<int[]> idsBatch, boolean skipSpecialTokens) {
+            throw new UnsupportedOperationException("decodeBatch");
+        }
+
+        @Override
+        public int getVocabSize() {
+            throw new UnsupportedOperationException("getVocabSize");
+        }
+
+        @Override
+        public Map<String, Integer> getVocab() {
+            throw new UnsupportedOperationException("getVocab");
+        }
+
+        @Override
+        public int getPadTokenId() {
+            throw new UnsupportedOperationException("getPadTokenId");
+        }
+
+        @Override
+        public int getBosTokenId() {
+            throw new UnsupportedOperationException("getBosTokenId");
+        }
+
+        @Override
+        public int getEosTokenId() {
+            throw new UnsupportedOperationException("getEosTokenId");
+        }
+
+        @Override
+        public int getUnkTokenId() {
+            throw new UnsupportedOperationException("getUnkTokenId");
+        }
+
+        @Override
+        public boolean isValid() {
+            throw new UnsupportedOperationException("isValid");
+        }
+
+        @Override
+        public void close() {
+        }
     }
 }

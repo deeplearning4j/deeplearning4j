@@ -957,7 +957,7 @@ public class ArrayCacheMemoryMgr extends AbstractMemoryMgr {
                 }
             }
         }
-        log.info("ArrayCacheMemoryMgr.close: uniqueBuffers={}, closedNormal={}, forceClosedConstant={}, skippedProtected={}, closedBytes={}MB, deferred={}",
+        log.debug("ArrayCacheMemoryMgr.close: uniqueBuffers={}, closedNormal={}, forceClosedConstant={}, skippedProtected={}, closedBytes={}MB, deferred={}",
                 uniqueBuffers.size(), closedNormal, forceClosedConstant, skippedProtected,
                 closedBytes / (1024 * 1024), deferredStats[0]);
 

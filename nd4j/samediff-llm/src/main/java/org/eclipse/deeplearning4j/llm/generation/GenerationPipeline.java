@@ -27,6 +27,7 @@ import org.eclipse.deeplearning4j.llm.generation.constraint.ConstraintMasker;
 import org.eclipse.deeplearning4j.llm.generation.sampling.Sampler;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplerUtils;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
+import org.eclipse.deeplearning4j.llm.generation.sampling.StopTokenSuppression;
 import org.eclipse.deeplearning4j.llm.generation.speculative.Speculator;
 import org.eclipse.deeplearning4j.llm.generation.speculative.DraftModelSpeculator;
 import org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer;
@@ -49,6 +50,8 @@ import org.nd4j.linalg.api.ops.impl.transforms.custom.AutoregressiveDecode;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.GatedDeltaRule;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheQuantize;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheDequantize;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.TopK;
+import org.nd4j.linalg.indexing.conditions.Conditions;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.KvCacheStrategy;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.KvPrefixBlockPool;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.PrefixLookupResult;
@@ -159,6 +162,10 @@ import java.util.concurrent.CompletionException;
 @Slf4j
 public class GenerationPipeline implements AutoCloseable {
 
+    /** Explicit decode-diagnostics switch ({@link ND4JSystemProperties#VLM_DECODE_DIAGNOSTICS}). */
+    static final boolean DECODE_DIAGNOSTICS = Boolean.parseBoolean(
+            System.getProperty(ND4JSystemProperties.VLM_DECODE_DIAGNOSTICS, "false"));
+
     // ---- Core components ----
 
     @Getter
@@ -184,8 +191,11 @@ public class GenerationPipeline implements AutoCloseable {
     /** Decoded control-token lexemes, retained because added tokens may not support string-to-id lookup. */
     private final List<String> specialTokenPieces;
 
-    /** Opt-in raw versus post-constraint candidate observer; disabled by default and non-mutating. */
-    private final ConstraintCandidateDiagnostics constraintCandidateDiagnostics;
+    /**
+     * The per-step token decision of the Java-side decode loops (unconstrained native sampler
+     * chain, or the device-masked constrained path with its opt-in candidate diagnostics).
+     */
+    private final DecodeTokenSampler tokenSampler;
 
     @Getter
     private final ModelIOConfig ioConfig;
@@ -379,8 +389,12 @@ public class GenerationPipeline implements AutoCloseable {
         }
         this.specialTokenIds = Collections.unmodifiableSet(protocolTokens);
         this.specialTokenPieces = decodeSpecialTokenPieces(tokenizer, protocolTokens);
-        this.constraintCandidateDiagnostics =
-                ConstraintCandidateDiagnostics.fromSystemProperties();
+        this.tokenSampler = DecodeTokenSampler.builder()
+                .specialTokenIds(this.specialTokenIds)
+                .specialTokenPieces(this.specialTokenPieces)
+                .diagnostics(ConstraintCandidateDiagnostics.fromSystemProperties())
+                .nonFiniteContext(this::dspNonFiniteContext)
+                .build();
         this.ioConfig = ioConfig;
         this.embeddingTable = embeddingTable;
         this.hiddenSize = hiddenSize;
@@ -397,7 +411,10 @@ public class GenerationPipeline implements AutoCloseable {
         // Enable DSP auto-compile on models if requested. Declare every input the native
         // decode loop mutates before any shape-specific plan is compiled; marking one after
         // capture evicts that plan's owner-scoped Triton entry and forces a lifecycle rebuild.
-        if (config.isDspEnabled()) {
+        // A null decoder only occurs for the admission-only instance built by forTesting().
+        if (decoder == null) {
+            log.debug("GenerationPipeline built without a decoder (admission-only instance)");
+        } else if (config.isDspEnabled()) {
             declareNativeDecodeInputsMutable(decoder, ioConfig);
             enableDspIfConfigured(decoder, "decoder");
             if (embedTokens != null) {
@@ -434,6 +451,22 @@ public class GenerationPipeline implements AutoCloseable {
             log.info("Prefix cache: DISABLED — repeated/extended prompts (e.g. multi-round tool "
                     + "loops) will re-prefill from scratch each call");
         }
+    }
+
+    /**
+     * Package-private construction hook for contract tests. Builds the pipeline through the same
+     * constructor {@link #create(GenerationPipelineConfig)} uses, around an already-built decoder,
+     * with no embed model, embedding table, draft decoder or prefix-block pool, and without
+     * transferring decoder ownership.
+     *
+     * <p>A {@code null} decoder yields an admission-only instance: only the request-admission
+     * checks that run before any decoder or device access are usable; any call that reaches the
+     * decoder fails.</p>
+     */
+    static GenerationPipeline forTesting(SameDiff decoder, Tokenizer tokenizer,
+                                         ModelIOConfig ioConfig, GenerationPipelineConfig config) {
+        return new GenerationPipeline(decoder, false, null, false, tokenizer, null,
+                ioConfig, null, 0L, null, null, null, false, config, null);
     }
 
     private static void disableDsp(SameDiff model, String label) {
@@ -944,7 +977,7 @@ public class GenerationPipeline implements AutoCloseable {
             this.activeSamplingConfig = previousSampling;
             this.activeChatStopTokenIds = previousChatStops;
         }
-        return parseEffectiveChatOutput(effective, generated.getText(), outputBlocks);
+        return parseEffectiveChatOutput(effective, generated.getText(), outputBlocks, generated);
     }
 
     /**
@@ -963,20 +996,26 @@ public class GenerationPipeline implements AutoCloseable {
         String prompt = tokenizer.applyChatTemplate(effective, activeTemplateText);
         List<org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.OutputBlockDefinition>
                 outputBlocks = prefilledOutputBlocks(effective, activeTemplateText, prompt);
-        return parseEffectiveChatOutput(effective, rawText, outputBlocks);
+        return parseEffectiveChatOutput(effective, rawText, outputBlocks, null);
     }
 
+    /**
+     * @param generation the live {@link GenerationResult} backing this chat turn, or
+     *        {@code null} when {@code rawText} was not produced by a generation call on
+     *        this pipeline (e.g. {@link #parseChatOutput} replaying a stored string).
+     */
     private ChatGenerationResult parseEffectiveChatOutput(
             org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.Request effective,
             String rawText,
             List<org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.OutputBlockDefinition>
-                    outputBlocks) {
+                    outputBlocks,
+            GenerationResult generation) {
         org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate activeTemplate =
                 activeChatTemplate();
         org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.AssistantOutput normalized =
                 activeTemplate.parseAssistantOutput(rawText, outputBlocks);
         return new ChatGenerationResult(rawText, normalized, effective.getTools(),
-                effective.getToolCallFormat(), effective.getToolChoice());
+                effective.getToolCallFormat(), effective.getToolChoice(), generation);
     }
 
     private List<org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate.OutputBlockDefinition>
@@ -1188,10 +1227,13 @@ public class GenerationPipeline implements AutoCloseable {
         stopTokenIds.addAll(overlay.getStopTokenIds());
         Set<Integer> specialTokenIds = new LinkedHashSet<>(base.getSpecialTokenIds());
         specialTokenIds.addAll(overlay.getSpecialTokenIds());
+        Boolean addBosToken = overlay.getAddBosToken() != null
+                ? overlay.getAddBosToken() : base.getAddBosToken();
         return ModelMetadata.of(
                 overlay.getBosTokenId() >= 0 ? overlay.getBosTokenId() : base.getBosTokenId(),
                 overlay.getEosTokenId() >= 0 ? overlay.getEosTokenId() : base.getEosTokenId(),
                 overlay.getPadTokenId() >= 0 ? overlay.getPadTokenId() : base.getPadTokenId(),
+                addBosToken,
                 chatTemplate,
                 stopTokenIds,
                 specialTokenIds);
@@ -1707,13 +1749,17 @@ public class GenerationPipeline implements AutoCloseable {
                                                   ModelIOConfig.KVCacheNames kvInputNames,
                                                   long startTime, InGraphKvState reuseState,
                                                   boolean finishOneShotAfterPrefill) {
-        // A new prompt replaces the old scalar execution lease before any lifecycle reset.
-        // Continuation bypasses prefill and retains this binding unchanged.
+        // A new prompt replaces the old scalar and MTP repair execution leases before any
+        // lifecycle reset; prepareMtp re-captures the repair leases on the reused sessions.
+        // Continuation bypasses prefill and retains these bindings unchanged.
         if (pendingScalarTargetCleanup != null) {
             pendingScalarTargetCleanup.closeScalarTarget();
             pendingScalarTargetCleanup = null;
         }
-        if (reuseState != null) reuseState.closeScalarTarget();
+        if (reuseState != null) {
+            reuseState.closeScalarTarget();
+            reuseState.releaseMtpRepairBindings();
+        }
         // Continuation sessions retain their warmup and future-decode state.
         final boolean prefillExhaustsBudget = finishOneShotAfterPrefill && maxNewTokens == 1;
 
@@ -2173,10 +2219,10 @@ public class GenerationPipeline implements AutoCloseable {
                     sampling.getMaxOutputBlockTokens(),
                     sampling.getStructuredOutputTokenReserve());
         }
-        suppressStopsUnderFloor(prefillLogits, logitsSamplePos, sampling, generatedSoFar.size(), stopTokenIds);
         int firstTokenId = sampleToken(
                 prefillLogits, logitsSamplePos, sampling, generatedSoFar, rng,
-                constraintMasker, tokenizer, stopTokenIds);
+                constraintMasker, tokenizer, stopTokenIds,
+                stopFloor(sampling, generatedSoFar.size(), stopTokenIds));
         generatedSoFar.add(firstTokenId);
         prefillLogits.close();
         // prefillInputIds is retained in prefillInputMap (cached in the InGraphKvState) for the
@@ -2709,17 +2755,24 @@ public class GenerationPipeline implements AutoCloseable {
             // list (warmupDecodeOutputNames, includes KV outputs) so configureMaxAllocationForKvCache
             // can max-length-pin the KV slots; decodeOutputNames stays the reduced per-step contract.
             Map<String, INDArray> scalarResults = decoder.output(scalarMap, warmupDecodeOutputNames.toArray(new String[0]));
-            // Keep authoritative outputs independent of per-shape zero-copy readback caches.
-            decodeOutputs = new LinkedHashMap<>();
-            for (String name : decodeOutputNames) {
-                INDArray output = scalarResults.get(name);
-                if (output == null) throw new IllegalStateException("Missing scalar target output: " + name);
-                decodeOutputs.put(name, output.dup('c'));
+            DynamicShapePlanExecutor scalarExecutor;
+            try {
+                // Keep authoritative outputs independent of per-shape zero-copy readback caches.
+                decodeOutputs = new LinkedHashMap<>();
+                for (String name : decodeOutputNames) {
+                    INDArray output = scalarResults.get(name);
+                    if (output == null) throw new IllegalStateException("Missing scalar target output: " + name);
+                    decodeOutputs.put(name, output.dup('c'));
+                }
+                scalarExecutor = decoder.getOrCreateSession().getDynamicShapePlanExecutor();
+                if (scalarExecutor == null) throw new IllegalStateException("Scalar target native executor is unavailable");
+                scalarExecutor.setMaxKvCacheLength((int) maxKvLen);
+                scalarExecutor.configureMaxAllocationForKvCache(scalarResults, kvOutputNamesForMaxAlloc(kvInputNames));
+            } finally {
+                // output() returned copies that belong to this method: decodeOutputs holds its own
+                // dups, and the max-allocation pin above reads only shapes.
+                for (INDArray result : scalarResults.values()) closeOutput(result);
             }
-            DynamicShapePlanExecutor scalarExecutor = decoder.getOrCreateSession().getDynamicShapePlanExecutor();
-            if (scalarExecutor == null) throw new IllegalStateException("Scalar target native executor is unavailable");
-            scalarExecutor.setMaxKvCacheLength((int) maxKvLen);
-            scalarExecutor.configureMaxAllocationForKvCache(scalarResults, kvOutputNamesForMaxAlloc(kvInputNames));
             // Freeze through the normal lifecycle; do not change the selected execution mode.
             if (decoder.getGraphExecutionMode() != GraphExecutionMode.SLOT_BY_SLOT
                     && !Nd4j.getEnvironment().tritonSkipKernels()) scalarExecutor.setShapesFrozen(true);
@@ -2768,10 +2821,10 @@ public class GenerationPipeline implements AutoCloseable {
                     + " during target warmup");
         }
         INDArray decodeLogits = decodeOutputs.get(logitsName);
-        suppressStopsUnderFloor(decodeLogits, 0, sampling, generatedSoFar.size(), stopTokenIds);
         int secondTokenId = sampleToken(
                 decodeLogits, 0, sampling, generatedSoFar, rng,
-                constraintMasker, tokenizer);
+                constraintMasker, tokenizer,
+                stopFloor(sampling, generatedSoFar.size(), stopTokenIds));
         generatedSoFar.add(secondTokenId);
         log.info("[GGUF-KV] STEP 3 second token: {}", secondTokenId);
         try (org.bytedeco.javacpp.LongPointer pu = new org.bytedeco.javacpp.LongPointer(1);
@@ -3262,14 +3315,23 @@ public class GenerationPipeline implements AutoCloseable {
      * Shared by generation, streaming, and continuation sessions.
      */
     private int[] encodePromptToIds(String prompt) {
-        int[] promptTokenIds = tokenizer.encodePrompt(prompt, effectiveChatTemplateText()).getIds();
+        Map<String, Object> templateArgs = chatTemplateArguments(null, modelMetadata, tokenizer);
+        int[] promptTokenIds = tokenizer.encodePrompt(
+                prompt,
+                effectiveChatTemplateText(),
+                templateArgs,
+                modelMetadata.getAddBosToken(),
+                modelMetadata.getBosTokenId()).getIds();
         requirePrefillCapacity(config, requirePromptTokenIds(promptTokenIds).length);
         return promptTokenIds;
     }
 
     private int[] encodeFormattedChatToIds(String formattedPrompt) {
+        boolean addBos = tokenizer.resolveAddBos(modelMetadata.getAddBosToken());
+        int bosId = tokenizer.getBosTokenId() >= 0
+                ? tokenizer.getBosTokenId() : modelMetadata.getBosTokenId();
         int[] promptTokenIds = tokenizer.ensureLeadingBos(
-                tokenizer.encode(formattedPrompt, false)).getIds();
+                tokenizer.encode(formattedPrompt, false), bosId, addBos).getIds();
         requirePrefillCapacity(config, requirePromptTokenIds(promptTokenIds).length);
         return promptTokenIds;
     }
@@ -3638,8 +3700,8 @@ public class GenerationPipeline implements AutoCloseable {
         // Last position in suffix logits corresponds to the last prompt token (index suffixLen-1)
         int logitsSamplePos = suffixLen - 1;
         List<Integer> generatedSoFar = new ArrayList<>();
-        suppressStopsUnderFloor(prefillLogits, logitsSamplePos, sampling, 0, stopTokenIds);
-        int firstTokenId = sampleToken(prefillLogits, logitsSamplePos, sampling, generatedSoFar, rng);
+        int firstTokenId = sampleToken(prefillLogits, logitsSamplePos, sampling, generatedSoFar, rng,
+                stopFloor(sampling, 0, stopTokenIds));
         generatedSoFar.add(firstTokenId);
         prefillLogits.close();
 
@@ -3801,8 +3863,8 @@ public class GenerationPipeline implements AutoCloseable {
         }
 
         INDArray decodeLogits = decodeOutputs.get(logitsName);
-        suppressStopsUnderFloor(decodeLogits, 0, sampling, generatedSoFar.size(), stopTokenIds);
-        int secondTokenId = sampleToken(decodeLogits, 0, sampling, generatedSoFar, rng);
+        int secondTokenId = sampleToken(decodeLogits, 0, sampling, generatedSoFar, rng,
+                stopFloor(sampling, generatedSoFar.size(), stopTokenIds));
         generatedSoFar.add(secondTokenId);
         decodeLogits.close();
 
@@ -3815,6 +3877,9 @@ public class GenerationPipeline implements AutoCloseable {
                 updated.close();
             }
         }
+        // The prefix checkpoint outputs are copies this method owns too. The max-allocation
+        // call below matches only KV output names, which this warmup does not request.
+        closePrefillOutputs(decodeOutputs, logitsName);
 
         // ── Freeze plan (STEP 4) — same as in prefillWarmupAndFreeze ────────────────────────────
         InferenceSession session = decoder.getOrCreateSession();
@@ -4290,10 +4355,11 @@ public class GenerationPipeline implements AutoCloseable {
                 long rows = Math.min(2, state.decodeCausalMask.size(2));
                 StringBuilder sb = new StringBuilder();
                 for (long r = 0; r < rows; r++) {
-                    int visible = 0;
-                    for (long c = 0; c < cols; c++) {
-                        if (state.decodeCausalMask.getDouble(0, 0, r, c) > -1e9f) visible++;
-                    }
+                    // Device count of the visible (> -1e9) columns: one scalar readback per row.
+                    final long visible = DecodeStepDiagnostics.countMatches(
+                            state.decodeCausalMask.get(NDArrayIndex.point(0), NDArrayIndex.point(0),
+                                    NDArrayIndex.point(r), NDArrayIndex.all()),
+                            Conditions.greaterThan(-1e9f));
                     if (r > 0) sb.append('/');
                     sb.append(visible).append('/').append(cols);
                 }
@@ -5027,12 +5093,10 @@ public class GenerationPipeline implements AutoCloseable {
                         "Constrained decode did not return logits '" + state.logitsName
                                 + "': " + outputs.keySet());
             }
-            suppressStopsUnderFloor(
-                    logits, 0, state.sampling, state.generatedSoFar.size(),
-                    state.stopTokenIds);
             int nextToken = sampleToken(
                     logits, 0, state.sampling, state.generatedSoFar, state.rng,
-                    state.constraintMasker, tokenizer, state.stopTokenIds);
+                    state.constraintMasker, tokenizer, state.stopTokenIds,
+                    stopFloor(state.sampling, state.generatedSoFar.size(), state.stopTokenIds));
             logits.close();
 
             boolean copiedRecurrentState = false;
@@ -6122,7 +6186,7 @@ public class GenerationPipeline implements AutoCloseable {
         return -1;
     }
 
-    private static final class MtpPreparedState {
+    static final class MtpPreparedState {
         Map<String, INDArray> kvBuffers;
         Map<String, INDArray> prefillInputMap;
         INDArray inputIds;
@@ -6216,7 +6280,8 @@ public class GenerationPipeline implements AutoCloseable {
      * is advanced to the target warmup hidden and the retained id to the second
      * sampled token so native drafting starts from the second sampled token.</p>
      */
-    private MtpPreparedState prepareBundledMtp(
+    // Package-private (not private) so the bootstrap contract test can drive it directly.
+    MtpPreparedState prepareBundledMtp(
             InGraphKvState reuseState,
             int[] effectiveTokenIds,
             int prefillSeqLen,
@@ -6889,11 +6954,61 @@ public class GenerationPipeline implements AutoCloseable {
         for (INDArray array : arrays) closeOutput(array);
     }
 
+    private static void closeOutputs(Collection<INDArray> arrays) {
+        if (arrays == null) return;
+        for (INDArray array : arrays) closeOutput(array);
+    }
+
+    /** Close every array in {@code outputs} that {@code kept} does not also hold (by identity). */
+    private static void closeOutputsExcept(Map<String, INDArray> outputs, Map<String, INDArray> kept) {
+        Set<INDArray> keep = Collections.newSetFromMap(new IdentityHashMap<>());
+        keep.addAll(kept.values());
+        for (INDArray array : outputs.values()) {
+            if (!keep.contains(array)) closeOutput(array);
+        }
+    }
+
+    /**
+     * Close the prefill inputs a native generation allocated for itself: the built input map
+     * plus {@code owned}. The caller's arrays in {@code notOwned}, the static KV buffers (whose
+     * release depends on the buffer mode), the retained fixed-buffer prefill map, and arrays
+     * bound to graph VARIABLE/CONSTANT variables stay open.
+     */
+    private void closeGenerationPrefillInputs(Map<String, INDArray> prefillInputs,
+                                              Map<String, INDArray> staticKvBuffers,
+                                              Collection<INDArray> owned, Collection<INDArray> notOwned) {
+        Set<INDArray> keep = Collections.newSetFromMap(new IdentityHashMap<>());
+        keep.addAll(staticKvBuffers.values());
+        for (INDArray array : notOwned) {
+            if (array != null) keep.add(array);
+        }
+        if (cachedEmbeddingPrefillInputMap != null) {
+            keep.addAll(cachedEmbeddingPrefillInputMap.values());
+        }
+        for (Map.Entry<String, INDArray> entry : prefillInputs.entrySet()) {
+            // DecoderInputBuilder.associateInternalModelInputs hands these to the graph.
+            SDVariable variable = decoder.hasVariable(entry.getKey()) ? decoder.getVariable(entry.getKey()) : null;
+            if (entry.getValue() != null && variable != null
+                    && (variable.getVariableType() == VariableType.VARIABLE
+                    || variable.getVariableType() == VariableType.CONSTANT)) {
+                keep.add(entry.getValue());
+            }
+        }
+        for (INDArray array : prefillInputs.values()) {
+            if (array != null && !keep.contains(array)) closeOutput(array);
+        }
+        for (INDArray array : owned) {
+            if (array != null && !keep.contains(array)) closeOutput(array);
+        }
+    }
+
     /**
      * Sample a token from logits at a specific sequence position using the full sampling pipeline.
      *
-     * <p>When {@code sampling.isGreedy()}, performs argmax. Otherwise applies:
-     * repetition penalty → temperature scaling → top-k filtering → top-p filtering → multinomial sampling.</p>
+     * <p>When {@code sampling.isGreedy()}, performs argmax. Otherwise runs the native sampling op
+     * chain shared with the device decode paths: {@code sampling_penalties} (repetition /
+     * frequency / presence penalties, min-p) → {@code typical_p_filter} → {@code xtc_filter} →
+     * {@code token_sample} (temperature, top-k, softmax, top-p, seeded multinomial pick).</p>
      *
      * <p>When {@code masker} is non-null, constraint masking is applied first (after extracting the
      * vocab slice), before any other sampling transforms. The masker also receives the selected token
@@ -6903,26 +7018,39 @@ public class GenerationPipeline implements AutoCloseable {
      * @param seqPos         sequence position to sample from
      * @param sampling       sampling configuration
      * @param generatedSoFar previously generated token IDs (for repetition penalty)
-     * @param rng            random number generator (ignored for greedy)
+     * @param rng            seeds the native sampling draws (ignored for greedy)
+     * @param stops          the step's min-new-tokens stop floor ({@link #stopFloor})
      * @return sampled token ID
      */
     private int sampleToken(INDArray logits, long seqPos, SamplingConfig sampling,
-                                   List<Integer> generatedSoFar, Random rng) {
-        return sampleToken(logits, seqPos, sampling, generatedSoFar, rng, null, null);
+                                   List<Integer> generatedSoFar, Random rng, StopTokenSuppression stops) {
+        return sampleToken(logits, seqPos, sampling, generatedSoFar, rng, null, null, stops);
+    }
+
+    /**
+     * The min-new-tokens stop floor of one step as the native stop-token suppression: while
+     * {@code generatedSoFar < sampling.minNewTokens} every id of {@code stopTokenIds} in
+     * {@code [0, V)} is masked to the dtype sentinel (-inf FLOAT/DOUBLE, the finite dtype minimum
+     * HALF/BFLOAT16) on the device, inside the step's first native sampler launch (the decode-policy
+     * Int-args tail) - no host copy of the logits row, no extra launch, the logits never written.
+     */
+    static StopTokenSuppression stopFloor(SamplingConfig sampling, int generatedSoFar,
+                                          Set<Integer> stopTokenIds) {
+        if (sampling.getMinNewTokens() <= 0 || generatedSoFar >= sampling.getMinNewTokens()
+                || stopTokenIds == null || stopTokenIds.isEmpty()) {
+            return StopTokenSuppression.none();
+        }
+        int[] ids = stopTokenIds.stream().filter(Objects::nonNull).mapToInt(Integer::intValue).toArray();
+        return StopTokenSuppression.of(sampling.getMinNewTokens(), generatedSoFar, ids);
     }
 
     /**
      * Sample a token from logits at a specific sequence position using the full sampling pipeline,
      * optionally applying a {@link ConstraintMasker} for structured-output / constrained decoding.
-     *
-     * <p>Constraint masking (v1 — ADR 0111): when {@code masker} is non-null, the raw logit slice
-     * is converted to a {@code float[]} and passed through {@link ConstraintMasker#maskLogits} before
-     * any other sampling filter. The resulting masked float[] is then wrapped back into an INDArray
-     * for the standard pipeline (penalties → temperature → top-k → top-p → sample). After a token
-     * is selected, {@link ConstraintMasker#tokenEmitted} is called to advance the automaton state.</p>
-     *
-     * <p>Performance note: the float[] round-trip adds a copy per step. On CPU this is negligible
-     * relative to the forward pass. See ADR 0111 for the native-path masking design (Phase 2).</p>
+     * The decision itself lives in {@link DecodeTokenSampler} (model-free, driven directly by
+     * tests): the constrained path ranks the row on the device and applies the grammar's
+     * allowed-token mask inside the native sampler launches - the logits row is never copied to
+     * the host.
      *
      * @param logits         logits tensor of shape [1, seqLen, vocab]
      * @param seqPos         sequence position to sample from
@@ -6931,319 +7059,34 @@ public class GenerationPipeline implements AutoCloseable {
      * @param rng            random number generator (ignored for greedy)
      * @param masker         optional constraint masker; null = unconstrained (identical behavior)
      * @param tokenizer      tokenizer, used to decode token pieces for the masker; may be null when masker is null
+     * @param stops          the step's min-new-tokens stop floor ({@link #stopFloor})
      * @return sampled token ID
      */
     private int sampleToken(INDArray logits, long seqPos, SamplingConfig sampling,
                                    List<Integer> generatedSoFar, Random rng,
-                                   ConstraintMasker masker, Tokenizer tokenizer) {
+                                   ConstraintMasker masker, Tokenizer tokenizer, StopTokenSuppression stops) {
         return sampleToken(
-                logits, seqPos, sampling, generatedSoFar, rng, masker, tokenizer, null);
+                logits, seqPos, sampling, generatedSoFar, rng, masker, tokenizer, null, stops);
     }
 
     private int sampleToken(INDArray logits, long seqPos, SamplingConfig sampling,
                                    List<Integer> generatedSoFar, Random rng,
                                    ConstraintMasker masker, Tokenizer tokenizer,
-                                   Set<Integer> stopTokenIds) {
-        INDArray slice = logits.get(
+                                   Set<Integer> stopTokenIds, StopTokenSuppression stops) {
+        final INDArray rowView = logits.get(
                 NDArrayIndex.point(0),
                 NDArrayIndex.point(seqPos),
-                NDArrayIndex.all()).dup();
-
-        int eosId = sampling.getEosTokenId();
-        Set<Integer> effectiveStopTokenIds = stopTokenIds != null
-                ? stopTokenIds
-                : (eosId >= 0 ? Collections.singleton(eosId) : Collections.emptySet());
-
-        // Apply constraint masking before all other sampling transforms.
-        //
-        // The masker consumes host floats, so the vocab row is materialized exactly once
-        // per token (single bulk GPU->host sync) and REUSED for the non-finite check, the
-        // masker, the diagnostic capture, the greedy dedup loop, and the non-greedy
-        // non-finite re-check. Host masking also replaces the former per-token device
-        // putScalar(NEGATIVE_INFINITY) resample writes: while slice is host-backed the
-        // masked value and the device argmax read identical numbers, preserving the exact
-        // pre-workaround CUDA-coherence semantics without per-token transfers.
-        if (masker != null && tokenizer != null) {
-            masker.enforceOutputBlockBudget(
-                    generatedSoFar == null ? 0 : generatedSoFar.size());
-            float[] rawLogits = slice.toFloatVector();
-            // The row dup's sole purpose was producing rawLogits (one dense device copy +
-            // one bulk sync). Release it immediately - the constrained greedy path below
-            // is host-only, so there is no escape-path bookkeeping left to worry about.
-            DataType rawRowType = slice.dataType();
-            slice.close();
-            slice = null;
-            String nonFiniteFailure = nonFiniteLogitsFailure(rawLogits, masker, generatedSoFar);
-            if (nonFiniteFailure != null) {
-                throw new IllegalStateException(nonFiniteFailure);
-            }
-            float[] masked = masker.maskLogitsByDecodedCandidate(
-                    rawLogits,
-                    effectiveStopTokenIds,
-                    specialTokenIds,
-                    token -> constraintTokenPiece(tokenizer, token),
-                    token -> decodeConstraintCandidate(token, generatedSoFar, tokenizer),
-                    specialTokenPieces);
-            String emittedText = masker.getEmittedText();
-            constraintCandidateDiagnostics.captureAndLog(
-                    emittedText,
-                    rawLogits,
-                    masked,
-                    sampling.isGreedy(),
-                    token -> constraintDiagnosticTokenText(
-                            token, emittedText, generatedSoFar, tokenizer));
-            if (sampling.isGreedy()) {
-                // Host-side greedy dedup over the existing masked float[]: exclusion of a
-                // rejected candidate writes Float.NEGATIVE_INFINITY into the host row
-                // instead of a per-candidate device putScalar, and selection reuses the
-                // same array instead of a device argmax launch. Parity with the previous
-                // device loop is exact: masked[] holds the row's values as read back by
-                // getDouble (identical float widening), and argmaxHost mirrors the native
-                // IndexMax tie rule (strict >, lowest index wins). A wholly -inf row
-                // selects index 0, whose non-finite logit triggers the same
-                // constraintDeadEndMessage the device path produced.
-                while (true) {
-                    int token = argmaxHost(masked);
-                    double selectedLogit = masked[token];
-                    if (!Double.isFinite(selectedLogit)) {
-                        throw new IllegalStateException(
-                                constraintDeadEndMessage(masker, generatedSoFar));
-                    }
-                    if (acceptConstraintCandidate(
-                            token, generatedSoFar, masker, tokenizer, effectiveStopTokenIds)) {
-                        return token;
-                    }
-                    masked[token] = Float.NEGATIVE_INFINITY;
-                }
-            }
-            INDArray maskedSlice = Nd4j.create(masked, new long[]{masked.length}, rawRowType);
-            slice = maskedSlice;
-        }
-
-        if (sampling.isGreedy()) {
-            while (true) {
-                int token = SamplerUtils.argmax(slice);
-                double selectedLogit = slice.getDouble(token);
-                if (!Double.isFinite(selectedLogit)) {
-                    String failure = nonFiniteLogitsFailure(
-                            constraintUnconvergedHostLogits(slice, null, generatedSoFar),
-                            null, generatedSoFar);
-                    slice.close();
-                    throw new IllegalStateException(failure);
-                }
-                if (acceptConstraintCandidate(
-                        token, generatedSoFar, masker, tokenizer, effectiveStopTokenIds)) {
-                    slice.close();
-                    return token;
-                }
-                slice.putScalar(token, Double.NEGATIVE_INFINITY);
-            }
-        }
-
-        // Apply seen-token penalties. Note `slice` is a fresh standalone array (the row
-        // dup, or maskedSlice for the constrained path) - never a view of `logits`.
-        if (sampling.hasTokenPenalties() && generatedSoFar != null && !generatedSoFar.isEmpty()) {
-            int[] prev = generatedSoFar.stream().mapToInt(Integer::intValue).toArray();
-            INDArray penalized = SamplerUtils.applyTokenPenalties(slice, prev,
-                    sampling.getRepetitionPenalty(), sampling.getFrequencyPenalty(), sampling.getPresencePenalty());
-            if (penalized != slice) slice.close();
-            slice = penalized;
-        }
-
-        // Apply min-p filtering
-        if (sampling.hasMinP()) {
-            INDArray filtered = SamplerUtils.minPFilter(slice, sampling.getMinP());
-            if (filtered != slice) slice.close();
-            slice = filtered;
-        }
-
-        // Apply typical-p filtering (same placement as the native token_sample pipeline:
-        // after penalties and min-p, before temperature)
-        if (sampling.hasTypicalP()) {
-            INDArray filtered = SamplerUtils.typicalPFilter(slice, sampling.getTypicalP());
-            if (filtered != slice) slice.close();
-            slice = filtered;
-        }
-
-        // Apply XTC (exclude top choices) filtering
-        if (sampling.hasXtc()) {
-            INDArray filtered = SamplerUtils.xtcFilter(slice, sampling.getXtcProbability(),
-                    sampling.getXtcThreshold(), rng);
-            if (filtered != slice) slice.close();
-            slice = filtered;
-        }
-
-        // Apply temperature
-        if (sampling.getTemperature() != 1.0 && sampling.getTemperature() > 0) {
-            INDArray scaled = SamplerUtils.applyTemperature(slice, sampling.getTemperature());
-            if (scaled != slice) slice.close();
-            slice = scaled;
-        }
-
-        // Apply top-k filtering
-        if (sampling.hasTopK()) {
-            INDArray filtered = SamplerUtils.topKFilter(slice, sampling.getTopK());
-            if (filtered != slice) slice.close();
-            slice = filtered;
-        }
-
-        // Apply top-p filtering
-        if (sampling.hasTopP()) {
-            INDArray filtered = SamplerUtils.topPFilter(slice, sampling.getTopP());
-            if (filtered != slice) slice.close();
-            slice = filtered;
-        }
-
-        // Convert to probabilities and sample. If exact full-sequence decoding rejects the
-        // sampled candidate, remove it and resample from the renormalized distribution.
-        while (true) {
-            double bestLogit = slice.maxNumber().doubleValue();
-            if (!Double.isFinite(bestLogit)) {
-                String failure = masker != null
-                        ? constraintDeadEndMessage(masker, generatedSoFar)
-                        : nonFiniteLogitsFailure(
-                        constraintUnconvergedHostLogits(slice, null, generatedSoFar),
-                        null, generatedSoFar);
-                slice.close();
-                throw new IllegalStateException(failure);
-            }
-            INDArray probs = SamplerUtils.softmax(slice);
-            int token = SamplerUtils.multinomialSample(probs, rng);
-            probs.close();
-            if (acceptConstraintCandidate(
-                    token, generatedSoFar, masker, tokenizer, effectiveStopTokenIds)) {
-                slice.close();
-                return token;
-            }
-            slice.putScalar(token, Double.NEGATIVE_INFINITY);
-        }
-    }
-
-    private static String decodeConstraintCandidate(
-            int token, List<Integer> generatedSoFar, Tokenizer tokenizer) {
-        int size = generatedSoFar == null ? 0 : generatedSoFar.size();
-        int[] candidateIds = new int[size + 1];
-        for (int index = 0; index < size; index++) {
-            candidateIds[index] = generatedSoFar.get(index);
-        }
-        candidateIds[size] = token;
-        return tokenizer.decode(candidateIds, false);
+                NDArrayIndex.all());
+        return tokenSampler.sample(
+                rowView, sampling, generatedSoFar, rng, masker, tokenizer, stopTokenIds, stops);
     }
 
     /**
-     * One-shot bulk host materialization of a logits row for failure diagnostics.
-     *
-     * <p>INDArray.toFloatVector() loops per-element synchronized getFloat calls on CUDA
-     * buffers (one device-to-host sync per element). This helper performs a single bulk
-     * host sync instead, giving nonFiniteLogitsFailure identical values without the
-     * per-element transfer storm. The dedup-with-{@code rawLogits} option exists for the
-     * constrained path, which already holds the row's host copy.</p>
-     *
-     * @param rawLogits host copy to reuse, or null to bulk-read {@code slice} once
-     * @return host floats equal element-wise to {@code slice}; the reused array when
-     *         {@code rawLogits} is supplied
+     * Compiled-plan context of a no-finite-logits failure ({@link DecodeTokenSampler.NonFiniteContext}):
+     * the first output slot whose post-execution storage holds a NaN / infinity, its producer and
+     * input lineage. Empty when the decoder runs no compiled plan.
      */
-    private static float[] constraintUnconvergedHostLogits(
-            INDArray slice, float[] rawLogits, List<Integer> generatedSoFar) {
-        if (rawLogits != null) {
-            return rawLogits;
-        }
-        return slice.toFloatVector();
-    }
-
-    /**
-     * Index of the maximum entry of a host logit row, lowest index on exact ties.
-     *
-     * <p>Mirrors the native index-max reduction's strict-greater update rule
-     * (libnd4j {@code simdOps::IndexMax}: {@code opOutput.value > old.value}), so the
-     * result matches device {@code Nd4j.argMax} on equal logits — the constrained greedy
-     * path can select from the host copy with token parity to the device argmax.</p>
-     */
-    private static int argmaxHost(float[] logits) {
-        int best = 0;
-        float bestValue = logits[0];
-        for (int i = 1; i < logits.length; i++) {
-            if (logits[i] > bestValue) {
-                bestValue = logits[i];
-                best = i;
-            }
-        }
-        return best;
-    }
-
-    private static String constraintDiagnosticTokenText(
-            int token,
-            String emittedText,
-            List<Integer> generatedSoFar,
-            Tokenizer tokenizer) {
-        String piece = constraintTokenPiece(tokenizer, token);
-        String decodedCandidate = decodeConstraintCandidate(token, generatedSoFar, tokenizer);
-        String emitted = emittedText == null ? "" : emittedText;
-        String extension = decodedCandidate != null && decodedCandidate.startsWith(emitted)
-                ? decodedCandidate.substring(emitted.length()) : decodedCandidate;
-        if (Objects.equals(piece, extension)) {
-            return extension;
-        }
-        return "piece=" + piece + " extension=" + extension;
-    }
-
-    /**
-     * Emits {@code tokenId} against the active constraint when one is configured; without a
-     * masker every sampled candidate is accepted. Returns false when the exact decode of the
-     * candidate sequence is invalid, which makes the caller exclude the candidate from the
-     * current distribution and resample.
-     */
-    private boolean acceptConstraintCandidate(
-            int token,
-            List<Integer> generatedSoFar,
-            ConstraintMasker masker,
-            Tokenizer tokenizer,
-            Set<Integer> stopTokenIds) {
-        if (masker == null || tokenizer == null) {
-            return true;
-        }
-        Set<Integer> terminals = stopTokenIds == null
-                ? Collections.emptySet() : stopTokenIds;
-        if (terminals.contains(token) && masker.isComplete()) {
-            return true;
-        }
-        if (specialTokenIds.contains(token)) {
-            String piece = constraintTokenPiece(tokenizer, token);
-            if (!masker.allowsSpecialToken(piece)) {
-                return false;
-            }
-            masker.specialTokenEmitted(piece);
-            return true;
-        }
-        String decoded = decodeConstraintCandidate(token, generatedSoFar, tokenizer);
-        if (!masker.allowsDecodedText(decoded, specialTokenPieces)) {
-            return false;
-        }
-        masker.decodedTextEmitted(decoded);
-        return true;
-    }
-
-    private String nonFiniteLogitsFailure(
-            float[] rawLogits, ConstraintMasker masker, List<Integer> generatedSoFar) {
-        int finite = 0;
-        int nan = 0;
-        int positiveInfinity = 0;
-        int negativeInfinity = 0;
-        for (float value : rawLogits) {
-            if (Float.isFinite(value)) {
-                finite++;
-            } else if (Float.isNaN(value)) {
-                nan++;
-            } else if (value > 0.0f) {
-                positiveInfinity++;
-            } else {
-                negativeInfinity++;
-            }
-        }
-        if (finite > 0) {
-            return null;
-        }
-
+    private String dspNonFiniteContext() {
         StringBuilder dsp = new StringBuilder();
         try {
             DspHandle handle = decoder.dsp();
@@ -7281,18 +7124,7 @@ public class GenerationPipeline implements AutoCloseable {
                     .append(diagnosticFailure.getClass().getSimpleName())
                     .append(':').append(diagnosticFailure.getMessage());
         }
-
-        String constraintType = masker == null || masker.getConstraint() == null
-                ? "none" : masker.getConstraint().getClass().getSimpleName();
-        int tokenCount = generatedSoFar == null ? 0 : generatedSoFar.size();
-        return "Model produced no finite logits before constraint masking"
-                + " [constraint=" + constraintType
-                + ", generatedTokens=" + tokenCount
-                + ", finite=" + finite
-                + ", nan=" + nan
-                + ", positiveInfinity=" + positiveInfinity
-                + ", negativeInfinity=" + negativeInfinity
-                + dsp + "]";
+        return dsp.toString();
     }
 
     static String dspStorageObservation(int observedSlot) {
@@ -7318,28 +7150,15 @@ public class GenerationPipeline implements AutoCloseable {
     private static int firstObservedNonFiniteDspStorageSlot(DspHandle handle) {
         for (int slotIndex = 0; slotIndex < handle.totalSlots(); slotIndex++) {
             INDArray slot = handle.getSlotOutput(slotIndex);
-            if (slot == null || !slot.dataType().isNumerical()) {
+            // Integer slots can never hold a non-finite value.
+            if (slot == null || !slot.dataType().isFPType() || slot.isEmpty()) {
                 continue;
             }
-            INDArray contiguous = null;
-            try {
-                INDArray readable = slot;
-                if (slot.isView() || slot.ordering() != 'c'
-                        || slot.elementWiseStride() != 1) {
-                    contiguous = slot.dup('c');
-                    readable = contiguous;
-                }
-                // One host synchronization and one bulk transfer. INDArray.toFloatVector()
-                // loops through synchronized getFloat calls and turns a failure diagnostic into
-                // millions of GPU-to-host synchronizations for production recurrent-state slots.
-                float[] values = readable.data().asFloat();
-                for (float value : values) {
-                    if (!Float.isFinite(value)) {
-                        return slotIndex;
-                    }
-                }
-            } finally {
-                if (contiguous != null) contiguous.close();
+            // Element-wise device match counts (no overflowing sum, strided views read in
+            // place): only the two scalar counts come back to the host.
+            if (DecodeStepDiagnostics.countMatches(slot, Conditions.isNan()) > 0
+                    || DecodeStepDiagnostics.countMatches(slot, Conditions.isInfinite()) > 0) {
+                return slotIndex;
             }
         }
         return -1;
@@ -7601,40 +7420,6 @@ public class GenerationPipeline implements AutoCloseable {
                 .append('}');
     }
 
-    private static String constraintDeadEndMessage(
-            ConstraintMasker masker, List<Integer> generatedSoFar) {
-        String emitted = masker == null ? "" : masker.getEmittedText();
-        String escaped = emitted == null ? "" : emitted
-                .replace("\\", "\\\\")
-                .replace("\r", "\\r")
-                .replace("\n", "\\n")
-                .replace("\t", "\\t");
-        int maxChars = 512;
-        String bounded = escaped.length() <= maxChars
-                ? escaped : "…" + escaped.substring(escaped.length() - maxChars);
-        String constraintType = masker == null || masker.getConstraint() == null
-                ? "none" : masker.getConstraint().getClass().getSimpleName();
-        int tokenCount = generatedSoFar == null ? 0 : generatedSoFar.size();
-        return "Constraint rejected every candidate token after exact sequence decode"
-                + " [constraint=" + constraintType
-                + ", generatedTokens=" + tokenCount
-                + ", complete=" + (masker != null && masker.isComplete())
-                + ", emitted=\"" + bounded + "\"]";
-    }
-
-    /**
-     * Resolve the text actually contributed by one token. Added/special tokens are often absent
-     * from {@link Tokenizer#getToken(int)} even though decode retains them; native tool sentinels
-     * are one such case in LFM2.5. Prefer the cheap vocabulary lookup and fall back to a one-token
-     * decode so a valid sentinel is never mistaken for an unavailable constraint transition.
-     */
-    private static String constraintTokenPiece(Tokenizer tokenizer, int tokenId) {
-        String piece = tokenizer.getToken(tokenId);
-        return piece == null || piece.isEmpty()
-                ? tokenizer.decode(new int[]{tokenId}, false)
-                : piece;
-    }
-
     private static List<String> decodeSpecialTokenPieces(
             Tokenizer tokenizer, Collection<Integer> tokenIds) {
         if (tokenizer == null || tokenIds == null || tokenIds.isEmpty()) {
@@ -7645,7 +7430,7 @@ public class GenerationPipeline implements AutoCloseable {
             if (tokenId == null || tokenId < 0) {
                 continue;
             }
-            String piece = constraintTokenPiece(tokenizer, tokenId);
+            String piece = DecodeTokenSampler.tokenPiece(tokenizer, tokenId);
             if (piece != null && !piece.isEmpty() && !pieces.contains(piece)) {
                 pieces.add(piece);
             }
@@ -7663,6 +7448,11 @@ public class GenerationPipeline implements AutoCloseable {
      * true-length dynamic KV — each step feeds the previous step's presents back as
      * pasts verbatim (the graph derives positions from shape(past), so lengths must
      * be REAL). Runs on the interpreted session; per-step map, no static buffers.
+     *
+     * <p>Takes ownership of {@code prefillOutputs}. output() returns copies that belong to
+     * this loop: a present lives on as the next step's past until a newer present replaces
+     * it, and every other output is closed once it has been read. {@code encoderOutputs}
+     * stays with the caller.</p>
      */
     private GenerationResult dynamicMergedIfDecodeLoop(Map<String, INDArray> prefillOutputs,
             ModelIOConfig.KVCacheNames kvNames, String useCacheBranchName,
@@ -7670,6 +7460,10 @@ public class GenerationPipeline implements AutoCloseable {
             int maxNewTokens, int actualPrefillLen, INDArray encoderOutputs,
             int[] promptTokenIds, long startTime, List<String> allOutputNames) {
 
+        // presents (this step) -> pasts (next step), true-length.
+        Map<String, INDArray> pasts = new LinkedHashMap<>();
+        Map<String, INDArray> stepOut = null;
+        try {
         String logitsOut = ioConfig.getLogitsOutputName() != null
                 && prefillOutputs.containsKey(ioConfig.getLogitsOutputName())
                 ? ioConfig.getLogitsOutputName()
@@ -7683,12 +7477,10 @@ public class GenerationPipeline implements AutoCloseable {
 
         List<Integer> tokens = new ArrayList<>();
         int samplePos = Math.min(actualPrefillLen - 1, (int) logits.shape()[1] - 1);
-        suppressStopsUnderFloor(logits, samplePos, sampling, 0, stopTokenIds);
-        int token = sampleToken(logits, samplePos, sampling, tokens, rng);
+        int token = sampleToken(logits, samplePos, sampling, tokens, rng,
+                stopFloor(sampling, 0, stopTokenIds));
         tokens.add(token);
 
-        // presents (this step) -> pasts (next step), true-length.
-        Map<String, INDArray> pasts = new LinkedHashMap<>();
         List<String> presentNames = new ArrayList<>(kvNames.keyNames);
         presentNames.addAll(kvNames.valueNames);
         for (String presentName : presentNames) {
@@ -7704,12 +7496,16 @@ public class GenerationPipeline implements AutoCloseable {
             for (String presentName : presentNames) {
                 if (shown++ >= 4) break;
                 INDArray p = prefillOutputs.get(presentName);
+                INDArray mean = p.amean();
                 kvStats.append(' ').append(presentName).append("=amean:")
-                        .append(String.format("%.4f", p.amean().getDouble(0)))
-                        .append("/shape:").append(java.util.Arrays.toString(p.shape()));
+                        .append(String.format("%.4f", mean.getDouble(0)))
+                        .append("/shape:").append(Arrays.toString(p.shape()));
+                mean.close();
             }
             log.info("Merged-If prefill KV hand-off stats:{}", kvStats);
         }
+        // The prefill logits and any other non-KV outputs have been read.
+        closeOutputsExcept(prefillOutputs, pasts);
 
         String encName = ioConfig.getEncoderHiddenStatesName();
         // Experiment/diagnostic mode: recompute the WHOLE prefix through the no-past
@@ -7726,37 +7522,50 @@ public class GenerationPipeline implements AutoCloseable {
         while (tokens.size() < maxNewTokens && !stopTokenIds.contains(token)
                 && !matchesConfiguredStopSequence(tokens)) {
             Map<String, INDArray> stepMap;
+            INDArray stepIds;
+            INDArray stepBranch;
             if (recomputeMode) {
                 stepMap = new LinkedHashMap<>();
                 long[] ids = prefixIds.stream().mapToLong(Long::longValue).toArray();
-                stepMap.put(ioConfig.getInputIdsName(), Nd4j.createFromArray(new long[][]{ids}));
-                stepMap.put(useCacheBranchName, Nd4j.scalar(false));
+                stepIds = Nd4j.createFromArray(new long[][]{ids});
+                stepBranch = Nd4j.scalar(false);
             } else {
                 stepMap = new LinkedHashMap<>(pasts);
-                stepMap.put(ioConfig.getInputIdsName(), Nd4j.createFromArray(new long[][]{{token}}));
-                stepMap.put(useCacheBranchName, Nd4j.scalar(true));
+                stepIds = Nd4j.createFromArray(new long[][]{{token}});
+                stepBranch = Nd4j.scalar(true);
             }
+            stepMap.put(ioConfig.getInputIdsName(), stepIds);
+            stepMap.put(useCacheBranchName, stepBranch);
             if (encoderOutputs != null && encName != null && decoder.hasVariable(encName)) {
                 stepMap.put(encName, encoderOutputs);
             }
 
-            Map<String, INDArray> stepOut = decoder.output(stepMap, allOutputNames.toArray(new String[0]));
+            try {
+                stepOut = decoder.output(stepMap, allOutputNames.toArray(new String[0]));
+            } finally {
+                closeOutput(stepIds);
+                closeOutput(stepBranch);
+            }
             logits = stepOut.get(logitsOut);
             if (logits == null) {
                 throw new IllegalStateException("Merged-If decode step " + tokens.size()
                         + ": no logits in outputs " + stepOut.keySet());
             }
-            suppressStopsUnderFloor(logits, logits.shape()[1] - 1, sampling, tokens.size(), stopTokenIds);
-            if (log.isInfoEnabled() && tokens.size() <= 6) {
-                logTopK(logits, logits.shape()[1] - 1, tokens.size());
+            final StopTokenSuppression stepStops = stopFloor(sampling, tokens.size(), stopTokenIds);
+            // Diagnostic top-5 (device top_k + 10-value readback): only under the explicit
+            // decode-diagnostics switch, never on a normal step.
+            if (DECODE_DIAGNOSTICS && tokens.size() <= 6) {
+                logTopK(logits, logits.shape()[1] - 1, tokens.size(), stepStops);
             }
-            token = sampleToken(logits, logits.shape()[1] - 1, sampling, tokens, rng);
+            token = sampleToken(logits, logits.shape()[1] - 1, sampling, tokens, rng, stepStops);
             tokens.add(token);
 
             if (matchesConfiguredStopSequence(tokens)) break;
 
             if (recomputeMode) {
                 prefixIds.add((long) token);
+                closeOutputs(stepOut.values());
+                stepOut = null;
                 continue;
             }
             Map<String, INDArray> nextPasts = new LinkedHashMap<>();
@@ -7778,66 +7587,62 @@ public class GenerationPipeline implements AutoCloseable {
                     nextPasts.put(pastName, present);
                 }
             }
+            // Close the pasts a new present replaced, then the logits and every step output
+            // nextPasts did not adopt.
+            closeOutputsExcept(pasts, nextPasts);
+            closeOutputsExcept(stepOut, nextPasts);
+            stepOut = null;
             pasts = nextPasts;
         }
 
         log.info("Merged-If dynamic decode: {} tokens ({} max), stop={}",
                 tokens.size(), maxNewTokens, stopTokenIds.contains(token));
         return buildResult(tokens, promptTokenIds, stopTokenIds, startTime, firstTokenMs);
-    }
-
-    /** Debug: top-5 token ids/logits at a position — distinguishes near-miss from broken conditioning. */
-    private static void logTopK(INDArray logits, long seqPos, int step) {
-        INDArray row = logits.get(NDArrayIndex.point(0), NDArrayIndex.point(seqPos), NDArrayIndex.all()).dup();
-        float[] vals = row.data().asFloat();
-        Integer[] idx = new Integer[vals.length];
-        for (int i = 0; i < vals.length; i++) idx[i] = i;
-        java.util.Arrays.sort(idx, (a, b) -> Float.compare(vals[b], vals[a]));
-        StringBuilder sb = new StringBuilder();
-        for (int k = 0; k < 5; k++) {
-            sb.append(String.format(" %d:%.2f", idx[k], vals[idx[k]]));
-        }
-        log.info("Decode step {} top-5:{}", step, sb);
-        row.close();
-    }
-
-    /** While under sampling.minNewTokens, mask stop-token logits to -1e9 in-place at the sampled position. */
-    private static void suppressStopsUnderFloor(INDArray logits, long seqPos, SamplingConfig sampling,
-                                                int generatedSoFar, Set<Integer> stopTokenIds) {
-        if (sampling.getMinNewTokens() <= 0 || generatedSoFar >= sampling.getMinNewTokens()
-                || stopTokenIds.isEmpty()) {
-            return;
-        }
-        // Batched single write instead of one putScalar per stop token. The retained
-        // -1e9 floor (not -inf) preserves ranking among suppressed stop tokens so that,
-        // should the floor value ever win, the identical token is chosen as before.
-        INDArray rowView = logits.get(
-                NDArrayIndex.point(0),
-                NDArrayIndex.point(seqPos),
-                NDArrayIndex.all());
-        try {
-            float[] row = rowView.toFloatVector();
-            boolean changed = false;
-            for (int stopId : stopTokenIds) {
-                if (stopId >= 0 && stopId < row.length && row[stopId] > -1e9f) {
-                    row[stopId] = -1e9f;
-                    changed = true;
-                }
-            }
-            if (changed) {
-                INDArray replacement = Nd4j.createFromArray(row);
-                try {
-                    rowView.assign(replacement);
-                    // The temporary is the source of an asynchronous assignment on CUDA.
-                    // Establish completion before releasing it.
-                    Nd4j.getExecutioner().commit();
-                } finally {
-                    if (!replacement.wasClosed()) replacement.close();
-                }
-            }
         } finally {
-            if (!rowView.wasClosed() && rowView.closeable()) rowView.close();
+            // Whatever is still open belongs to this loop: the live pasts, a step that ended the
+            // loop, and on an early throw the prefill outputs themselves.
+            if (stepOut != null) closeOutputs(stepOut.values());
+            closeOutputs(pasts.values());
+            closeOutputs(prefillOutputs.values());
         }
+    }
+
+    /**
+     * Debug: top-5 token ids/logits at a position (after the step's stop floor, as the sampler
+     * sees them) - distinguishes near-miss from broken conditioning. The ranking runs on the
+     * device ({@code top_k}); only the five values and five ids are read back.
+     */
+    static String topKSummary(INDArray logits, long seqPos, StopTokenSuppression stops) {
+        final INDArray rowView = logits.get(
+                NDArrayIndex.point(0), NDArrayIndex.point(seqPos), NDArrayIndex.all());
+        final INDArray row = stops != null && stops.suppresses(rowView.length())
+                ? SamplerUtils.suppressStopTokensCopy(rowView, stops)
+                : rowView;
+        final INDArray[] top;
+        try {
+            top = Nd4j.exec(new TopK(row, Math.min(5L, row.length()), true));
+        } finally {
+            if (row != rowView) {
+                row.close();
+            }
+        }
+        try {
+            final double[] values = top[0].toDoubleVector();
+            final long[] ids = top[1].toLongVector();
+            final StringBuilder sb = new StringBuilder();
+            for (int k = 0; k < values.length; k++) {
+                sb.append(String.format(" %d:%.2f", ids[k], values[k]));
+            }
+            return sb.toString();
+        } finally {
+            for (INDArray out : top) {
+                out.close();
+            }
+        }
+    }
+
+    private static void logTopK(INDArray logits, long seqPos, int step, StopTokenSuppression stops) {
+        log.info("Decode step {} top-5:{}", step, topKSummary(logits, seqPos, stops));
     }
 
     /**
@@ -8228,8 +8033,9 @@ public class GenerationPipeline implements AutoCloseable {
         // cache handles prefill vs decode shape differences automatically.
         // ══════════════════════════════════════════════════════════════════════
 
-        INDArray currentInputIds = Nd4j.createFromArray(effectiveTokenIds)
-                .reshape(1, prefillSeqLen).castTo(DataType.INT64);
+        // Build the INT64 ids directly: castTo() would leave an INT32 intermediate nobody closes.
+        INDArray currentInputIds = Nd4j.createFromArray(
+                new long[][]{Arrays.stream(effectiveTokenIds).asLongStream().toArray()});
 
         // Encoder-decoder models (Whisper): the encoder output feeds the decoder's
         // cross-attention input. Supplied per-call via DecodeOptions; constant across
@@ -8347,22 +8153,29 @@ public class GenerationPipeline implements AutoCloseable {
         String mergedUcbName = ioConfig.getUseCacheBranchName();
         if (mergedUcbName != null && decoder.hasVariable(mergedUcbName)) {
             Random mergedRng = sampling.getSeed() != null ? new Random(sampling.getSeed()) : new Random();
-            return dynamicMergedIfDecodeLoop(prefillOutputs, kvNames, mergedUcbName,
-                    sampling, mergedRng, stopTokenIds, maxNewTokens, actualPrefillLen,
-                    encoderOutputs, promptTokenIds, startTime, allOutputNames);
+            try {
+                return dynamicMergedIfDecodeLoop(prefillOutputs, kvNames, mergedUcbName,
+                        sampling, mergedRng, stopTokenIds, maxNewTokens, actualPrefillLen,
+                        encoderOutputs, promptTokenIds, startTime, allOutputNames);
+            } finally {
+                if (!fixedBuffers) {
+                    for (INDArray kv : staticKvBuffers.values()) {
+                        kv.setCloseable(true);
+                        kv.close();
+                    }
+                }
+                closeGenerationPrefillInputs(freshPrefillInputMap, staticKvBuffers,
+                        Arrays.asList(currentInputIds, effectiveEmbeddings),
+                        Arrays.asList(prefillEmbeddings, encoderOutputs, encoderAttentionMask));
+            }
         }
 
         // ══════════════════════════════════════════════════════════════════════
         // STEP 2: Pad KV caches to static size and prepare decode-step state
         // ══════════════════════════════════════════════════════════════════════
-        // Guard prefill KV close: when DSP is active, the C++ slotArrayCache_ still
-        // holds raw NDArray* pointers to these outputs. Java close() deletes the C++
-        // NDArray, leaving dangling pointers → use-after-free on next execution step.
-        // Matches StaticKvCacheDecodeLoop lines 633-648.
-        InferenceSession prefillSession = decoder.getOrCreateSession();
-        boolean prefillDspActive = prefillSession.getDynamicShapePlanExecutor() != null
-                && prefillSession.getDynamicShapePlanExecutor().getCurrentPlan() != null;
-
+        // The prefill presents came from output(), so they are copies this method owns and
+        // no plan slot references them. Each is closed once padded or assigned below has
+        // copied it into the static KV buffer.
         if (!planOwnedOnnxKv) {
         for (String keyName : kvNames.keyNames) {
             INDArray presentKv = prefillOutputs.get(keyName);
@@ -8407,9 +8220,7 @@ public class GenerationPipeline implements AutoCloseable {
                 padded.setCloseable(false);
             }
             staticKvBuffers.put(inputName, padded);
-            if (!prefillDspActive) {
-                presentKv.close();
-            }
+            presentKv.close();
         }
         for (String valName : kvNames.valueNames) {
             INDArray presentKv = prefillOutputs.get(valName);
@@ -8439,9 +8250,7 @@ public class GenerationPipeline implements AutoCloseable {
                 padded.setCloseable(false);
             }
             staticKvBuffers.put(inputName, padded);
-            if (!prefillDspActive) {
-                presentKv.close();
-            }
+            presentKv.close();
         }
         }
         Nd4j.getExecutioner().commit();
@@ -8472,9 +8281,9 @@ public class GenerationPipeline implements AutoCloseable {
             log.info("[Constraint] Constrained decoding active: type={} evalTopK={}", cc.getType(), cc.getEvalTopK());
         }
 
-        suppressStopsUnderFloor(prefillLogits, logitsSamplePos, sampling, warmupGeneratedTokens.size(), stopTokenIds);
         int firstTokenId = sampleToken(prefillLogits, logitsSamplePos, sampling, warmupGeneratedTokens, rng,
-                constraintMasker, tokenizer);
+                constraintMasker, tokenizer,
+                stopFloor(sampling, warmupGeneratedTokens.size(), stopTokenIds));
         warmupGeneratedTokens.add(firstTokenId);
         log.info("[Native] Prefill firstTokenId={} logitsShape={} samplePos={} (actualPrefillLen={})",
                 firstTokenId, Arrays.toString(prefillLogits.shape()), logitsSamplePos, actualPrefillLen);
@@ -8725,9 +8534,9 @@ public class GenerationPipeline implements AutoCloseable {
 
         // Sample second token using the active SamplingConfig.
         INDArray decodeLogits = decodeOutputs.get(ioConfig.getLogitsOutputName());
-        suppressStopsUnderFloor(decodeLogits, 0, sampling, warmupGeneratedTokens.size(), stopTokenIds);
         int secondTokenId = sampleToken(decodeLogits, 0, sampling, warmupGeneratedTokens, rng,
-                constraintMasker, tokenizer);
+                constraintMasker, tokenizer,
+                stopFloor(sampling, warmupGeneratedTokens.size(), stopTokenIds));
         if (maxNewTokens >= 2 && !stopTokenIds.contains(firstTokenId)
                 && !matchesConfiguredStopSequence(warmupGeneratedTokens)) {
             warmupGeneratedTokens.add(secondTokenId);
@@ -8752,6 +8561,9 @@ public class GenerationPipeline implements AutoCloseable {
             }
         }
         }
+        // The warmup presents are copies this method owns, and the scatter above has copied
+        // what it needs into the static buffers. The logits were closed after sampling.
+        closePrefillOutputs(decodeOutputs, ioConfig.getLogitsOutputName());
 
         // ══════════════════════════════════════════════════════════════════════
         // STEP 4: Get native plan handle and resolve external input indices
@@ -8780,12 +8592,14 @@ public class GenerationPipeline implements AutoCloseable {
                     cachedEmbeddingPrefillInputMap = null;
                 }
             } else {
-                currentInputIds.close();
                 for (INDArray kv : staticKvBuffers.values()) {
                     kv.setCloseable(true);
                     kv.close();
                 }
             }
+            closeGenerationPrefillInputs(freshPrefillInputMap, staticKvBuffers,
+                    Arrays.asList(currentInputIds, effectiveEmbeddings),
+                    Arrays.asList(prefillEmbeddings, encoderOutputs, encoderAttentionMask));
             decodeEmbeddings.close();
             decodeInputIds.close();
             decodeCausalMask.close();
@@ -9054,9 +8868,9 @@ public class GenerationPipeline implements AutoCloseable {
                             stepInputMap, allOutputNames.toArray(new String[0]));
 
                     INDArray stepLogits = stepOutputs.get(ioConfig.getLogitsOutputName());
-                    suppressStopsUnderFloor(stepLogits, 0, sampling, allTokens.size(), stopTokenIds);
                     int nextToken = sampleToken(stepLogits, 0, sampling, allTokens, rng,
-                            constraintMasker, tokenizer, stopTokenIds);
+                            constraintMasker, tokenizer, stopTokenIds,
+                            stopFloor(sampling, allTokens.size(), stopTokenIds));
                     stepLogits.close();
 
                     // External-cache graphs require scatter; in-place ONNX MHA has already committed.
@@ -9209,7 +9023,6 @@ public class GenerationPipeline implements AutoCloseable {
         // Closing any of them destroys device memory tracked by the native plan and
         // drops the live plan before callers can validate or reuse it on the next page.
         if (!fixedBuffers) {
-            currentInputIds.close();
             decodeEmbeddings.close();
             decodeInputIds.close();
             decodeCausalMask.close();
@@ -9224,6 +9037,10 @@ public class GenerationPipeline implements AutoCloseable {
                 kv.close();
             }
         }
+        // The retained fixed-buffer prefill map is skipped; what this call built for itself is not.
+        closeGenerationPrefillInputs(freshPrefillInputMap, staticKvBuffers,
+                Arrays.asList(currentInputIds, effectiveEmbeddings),
+                Arrays.asList(prefillEmbeddings, encoderOutputs, encoderAttentionMask));
 
         return GenerationResult.builder()
                 .text(text)
@@ -9834,24 +9651,20 @@ public class GenerationPipeline implements AutoCloseable {
     }
 
     private boolean matchesConfiguredStopSequence(int[] tokenIds) {
-        if (tokenIds == null || config == null || config.getAdditionalStopTokenSequences() == null) {
+        if (tokenIds == null || !configuredStopSequencesActive(tokenIds.length)) {
+            return false;
+        }
+        return StopSequenceMatcher.endsWithAny(tokenIds, config.getAdditionalStopTokenSequences());
+    }
+
+    /** Stop sequences are configured and the min-new-tokens floor is behind {@code generated}. */
+    private boolean configuredStopSequencesActive(int generated) {
+        if (config == null || config.getAdditionalStopTokenSequences() == null) {
             return false;
         }
         SamplingConfig configuredSampling = config.getSamplingConfig();
-        if (configuredSampling != null && configuredSampling.getMinNewTokens() > 0
-                && tokenIds.length < configuredSampling.getMinNewTokens()) {
-            return false;
-        }
-        for (int[] sequence : config.getAdditionalStopTokenSequences()) {
-            if (sequence == null || sequence.length == 0 || sequence.length > tokenIds.length) continue;
-            int start = tokenIds.length - sequence.length;
-            boolean matches = true;
-            for (int i = 0; i < sequence.length; i++) {
-                if (tokenIds[start + i] != sequence[i]) { matches = false; break; }
-            }
-            if (matches) return true;
-        }
-        return false;
+        return configuredSampling == null || configuredSampling.getMinNewTokens() <= 0
+                || generated >= configuredSampling.getMinNewTokens();
     }
 
     /** True when close() had to retain decoder-borrowed embedding inputs for a safe retry. */
@@ -9860,8 +9673,11 @@ public class GenerationPipeline implements AutoCloseable {
     }
 
     private boolean matchesConfiguredStopSequence(List<Integer> tokenIds) {
-        if (tokenIds == null) return false;
-        return matchesConfiguredStopSequence(tokenIds.stream().mapToInt(Integer::intValue).toArray());
+        if (tokenIds == null || !configuredStopSequencesActive(tokenIds.size())) {
+            return false;
+        }
+        // Matched in place: no per-step copy of the generated history.
+        return StopSequenceMatcher.endsWithAny(tokenIds, config.getAdditionalStopTokenSequences());
     }
 
     private static List<Integer> combinedGeneratedHistory(List<Integer> retained, List<Integer> current) {
@@ -9911,9 +9727,12 @@ public class GenerationPipeline implements AutoCloseable {
             Map<String, INDArray> embedOutputs = embedTokens.output(
                     Map.of(embedInputName, inputIdsTensor), embedOutputNames);
 
+            // output() returns copies that belong to this method: hand the last one to the
+            // caller and close the others.
             INDArray result = null;
-            for (Map.Entry<String, INDArray> entry : embedOutputs.entrySet()) {
-                result = entry.getValue().dup();
+            for (INDArray output : embedOutputs.values()) {
+                closeOutput(result);
+                result = output;
             }
             if (result == null) {
                 throw new IllegalStateException("embed_tokens model produced no output");
@@ -9961,25 +9780,23 @@ public class GenerationPipeline implements AutoCloseable {
             };
         }
 
-        // Decode function: greedy argmax from logits — Java-side argmax
+        // Decode function: greedy argmax from logits, on the device (native IndexMax: strict >,
+        // lowest index wins - the former host loop's tie rule) with ONE scalar readback instead
+        // of the whole vocab row.
+        // Plain argmax is safe: raw draft-graph logits (no processor masks them), and a draft is only a proposal the target re-verifies under requireCandidate.
         Function<INDArray, Integer> decodeFn = logits -> {
             // logits shape: [1, seqLen, vocabSize] -- take last position
             long seqLen = logits.shape()[1];
             INDArray lastLogits = logits.get(
                     NDArrayIndex.point(0),
                     NDArrayIndex.point(seqLen - 1),
-                    NDArrayIndex.all()).dup();
-            float[] vals = lastLogits.data().asFloat();
-            int bestIdx = 0;
-            float bestVal = vals[0];
-            for (int j = 1; j < vals.length; j++) {
-                if (vals[j] > bestVal) {
-                    bestVal = vals[j];
-                    bestIdx = j;
-                }
+                    NDArrayIndex.all());
+            INDArray best = lastLogits.argMax();
+            try {
+                return best.getInt(0);
+            } finally {
+                best.close();
             }
-            lastLogits.close();
-            return bestIdx;
         };
 
         return new DraftModelSpeculator(
@@ -10110,11 +9927,18 @@ public class GenerationPipeline implements AutoCloseable {
      */
     public static final class ModelMetadata {
         private static final ModelMetadata EMPTY = new ModelMetadata(
-                -1, -1, -1, null, Collections.emptySet(), Collections.emptySet());
+                -1, -1, -1, null, null, Collections.emptySet(), Collections.emptySet());
 
         private final int bosTokenId;
         private final int eosTokenId;
         private final int padTokenId;
+        /**
+         * Declared {@code add_bos_token} tokenizer flag, three-state: {@code Boolean.TRUE}/
+         * {@code Boolean.FALSE} when the model declares it, or {@code null} when absent so
+         * callers can fall back to tokenizer-config/post-processor inspection instead of
+         * assuming a default.
+         */
+        private final Boolean addBosToken;
         private final String chatTemplate;
         private final Set<Integer> stopTokenIds;
         private final Set<Integer> specialTokenIds;
@@ -10123,12 +9947,14 @@ public class GenerationPipeline implements AutoCloseable {
                 int bosTokenId,
                 int eosTokenId,
                 int padTokenId,
+                Boolean addBosToken,
                 String chatTemplate,
                 Set<Integer> stopTokenIds,
                 Set<Integer> specialTokenIds) {
             this.bosTokenId = bosTokenId;
             this.eosTokenId = eosTokenId;
             this.padTokenId = padTokenId;
+            this.addBosToken = addBosToken;
             this.chatTemplate = chatTemplate;
             this.stopTokenIds = immutableTokenIds(stopTokenIds);
             this.specialTokenIds = immutableTokenIds(specialTokenIds);
@@ -10145,7 +9971,24 @@ public class GenerationPipeline implements AutoCloseable {
                 String chatTemplate,
                 Set<Integer> stopTokenIds,
                 Set<Integer> specialTokenIds) {
-            return new ModelMetadata(bosTokenId, eosTokenId, padTokenId,
+            return of(bosTokenId, eosTokenId, padTokenId, null,
+                    chatTemplate, stopTokenIds, specialTokenIds);
+        }
+
+        /**
+         * Overload carrying the declared {@code add_bos_token} tri-state flag alongside the
+         * rest of the model-owned metadata. Prefer this overload when the source format (e.g.
+         * GGUF) can distinguish "declared false" from "not declared".
+         */
+        public static ModelMetadata of(
+                int bosTokenId,
+                int eosTokenId,
+                int padTokenId,
+                Boolean addBosToken,
+                String chatTemplate,
+                Set<Integer> stopTokenIds,
+                Set<Integer> specialTokenIds) {
+            return new ModelMetadata(bosTokenId, eosTokenId, padTokenId, addBosToken,
                     chatTemplate, stopTokenIds, specialTokenIds);
         }
 
@@ -10172,6 +10015,14 @@ public class GenerationPipeline implements AutoCloseable {
 
         public int getPadTokenId() {
             return padTokenId;
+        }
+
+        /**
+         * Declared {@code add_bos_token} flag, or {@code null} when the source metadata does
+         * not declare it.
+         */
+        public Boolean getAddBosToken() {
+            return addBosToken;
         }
 
         public String getChatTemplate() {

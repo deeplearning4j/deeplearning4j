@@ -20,6 +20,7 @@
 #define LIBND4J_TRITON_GRAPH_BACKEND_H
 
 #include <graph/GraphBackend.h>
+#include <graph/ModuleResidencyWarning.h>
 #include <graph/NativeDynamicShapePlan.h>
 
 #include <config.h>
@@ -115,6 +116,15 @@ class TritonGraphBackend : public GraphBackend {
   bool rollbackCaptureOwnershipForSegments(
       const std::vector<const GraphSegment*>& segmentInstances);
 
+#ifndef __JAVACPP_HACK__
+  class ModuleResidencyLease;
+  // Reserve the exact compiled artifact's entire module set before capture.
+  // The caller keeps the lease until captured-module refs belong to replay handles.
+  Status leaseModulesForCapture(GraphSegment& seg, NativeSlot* slots,
+      NDArray** externalInputs, int numExternalInputs, NDArray** outputSlots,
+      int totalOutputSlots, ModuleResidencyLease& lease);
+#endif
+
   std::vector<CompilationAuditEntry> getLastCompilationAudit() const override;
 
   static TritonGraphBackend& getInstance();
@@ -150,7 +160,14 @@ class TritonGraphBackend : public GraphBackend {
       int numExternalInputs, NDArray** outputSlots, int totalOutputSlots);
   // Replay bypasses executeSingleKernel. The execution owner must record the
   // stream's consumption of captured pinned argument sources after submission.
-  void recordArgumentSubmission(GraphSegment& seg, void* stream);
+  // rangeMinSlot/rangeMaxSlot restrict the recorded set to the sub-kernels whose
+  // compiled slot range overlaps the range the just-replayed graph actually
+  // captured: a merged-group graph or a standalone (unmerged) island graph only
+  // ever covers its own slot sub-range, never the whole segment's compiled
+  // kernel set. Leave both at the default -1 only for a replay that genuinely
+  // launched the whole segment (monolithic single-graph segment replay).
+  void recordArgumentSubmission(GraphSegment& seg, void* stream,
+                                 int rangeMinSlot = -1, int rangeMaxSlot = -1);
   void awaitArgumentSubmissionsForRetirement(GraphSegment& seg);
 
   // ── ALIAS_PUB probe (diagnostic, BUF_FP_RING=1) ─────────────────────────
@@ -184,6 +201,16 @@ class TritonGraphBackend : public GraphBackend {
   // the graph's baked H2D node rewrites each replay and the kernel node
   // dereferences. nullptr if the sub-kernel has no device table. Diagnostic only.
   void* getSubKernelArgTableDevice(const GraphSegment& seg, size_t subKernelIdx) const;
+#ifndef __JAVACPP_HACK__
+  // Bounds and types come from the actual launch list, not driver error probes.
+  // Only the first four values are displayed by the capture manifest.
+  struct KernelParameterAudit {
+    int count = -1;
+    size_t widths[4] = {};
+    bool pointers[4] = {};
+  };
+  KernelParameterAudit getKernelParameterAudit(const void* function, int deviceId) const;
+#endif
   friend class ::sd::graph::NativeDynamicShapePlan;
 
   // Get the set of slot indices NOT covered by any sub-kernel (ordered native ranges).
@@ -216,10 +243,98 @@ class TritonGraphBackend : public GraphBackend {
  private:
   LongType totalKernelLaunches_ = 0;
   LongType totalCacheHits_ = 0;
-  // Compiled kernel: GPU module + kernel function + launch config
+
+  // ── Shared module cache: ONE loaded driver module per (device, content) ──
+  // A Triton kernel's driver module is a pure function of its content: the
+  // TTIR text plus the compile parameters -- exactly the key the Triton disk
+  // cache stores its binary under (computeDiskCacheHash). Every CompiledKernel
+  // whose TTIR hashes to the same key on the same device (the same sub-segment
+  // of an equivalent or rebuilt plan, a shape-switch rebuild back to a seen
+  // shape, identical sub-segments of one plan) shares ONE loaded
+  // CUmodule/CUfunction through a SharedModule, so plan churn reuses the
+  // resident module instead of recompiling or re-reading the disk cache
+  // (the Vulkan pipeline cache shares pipelines per device the same way).
+  // Segment-local state -- arg slot mapping, grid, arg tables, scratch --
+  // stays per CompiledKernel.
+  //
+  // Ownership and residency:
+  //  - Segment refs: every CompiledKernel holding the module (cache_ entries
+  //    and in-flight compile results) holds a SharedModulePtr. An entry whose
+  //    only holder is the shared table (use_count() == 1 under
+  //    loadedKernelsMtx_) is an ORPHAN. Becoming an orphan does not unload:
+  //    the module stays resident for the next equivalent kernel until the
+  //    residency LRU evicts it. Only the table hands out a reference to an
+  //    orphan (under loadedKernelsMtx_), so an orphan seen under the lock
+  //    cannot gain a holder concurrently.
+  //  - Capture refs: CapturedModuleRegistry handle refs on gpuModule. Every
+  //    capture that bakes the function retains once for its replay handle;
+  //    the handle's destruction releases it.
+  //  - The LRU unloads only a module with 0 capture refs. Orphans are evicted
+  //    before modules a live segment still uses; an evicted orphan's entry is
+  //    erased, and an evicted entry a segment still references keeps its
+  //    metadata and reloads from the disk cache on that segment's next launch.
+  //  - moduleBytes is counted ONCE per loaded SharedModule (residentModuleBytes_
+  //    and tritonDeviceMemory_), never once per segment that shares it.
+  //
+  // gpuModule/kernelFunction are written under loadedKernelsMtx_ and read
+  // lock-free on the launch path; both are null while the module is evicted.
+  struct SharedModule {
+    std::string key;         // computeDiskCacheHash: the disk-cache key
+    std::string kernelName;  // cuModuleGetFunction name (reload after eviction)
+    int deviceId = -1;
+    // False for modules loaded with tritonAlwaysCompile or from the kernel
+    // override directory: those settings exist to bypass reuse, so no other
+    // kernel is ever served the module (it is still tracked and evictable).
+    bool shareable = true;
+    std::atomic<void*> gpuModule{nullptr};
+    std::atomic<void*> kernelFunction{nullptr};
+    // Short-lived preload/capture/launch users; protected by loadedKernelsMtx_.
+    // Unlike a compile reference, this reserves residency, including across reload.
+    unsigned int residencyLeases = 0;
+    size_t moduleBytes = 0;  // binary size proxy for the loaded module
+    std::atomic<uint64_t> lruTick{0};
+    // Launch metadata of the binary, identical for every holder of the key.
+    int numWarps = 4;
+    int sharedMemBytes = 0;
+    int globalScratchBytes = 0;
+    int globalScratchAlignment = 128;
+  };
+  using SharedModulePtr = std::shared_ptr<SharedModule>;
+
+#ifndef __JAVACPP_HACK__
+ public:
+  // Native-internal scoped ownership, not a new cache or Java binding surface.
+  class ModuleResidencyLease {
+   public:
+    explicit ModuleResidencyLease(TritonGraphBackend& backend) : backend_(backend) {}
+    ~ModuleResidencyLease();
+    ModuleResidencyLease(const ModuleResidencyLease&) = delete;
+    ModuleResidencyLease& operator=(const ModuleResidencyLease&) = delete;
+   private:
+    friend class TritonGraphBackend;
+    TritonGraphBackend& backend_;
+    std::vector<SharedModulePtr> modules_;
+    bool reserved_ = false;
+  };
+ private:
+  void reserveModuleResidency(ModuleResidencyLease& lease,
+                              const std::vector<SharedModulePtr>& modules);
+#endif
+
+  // Compiled kernel: shared GPU module + segment-local launch config
   struct CompiledKernel {
-    void* gpuModule;            // Driver module (CUmodule / hipModule_t / ze_module_handle_t)
-    void* kernelFunction;       // Kernel function handle
+    // Segment reference on the shared driver module (null until loaded).
+    SharedModulePtr module;
+    // Driver module (CUmodule / hipModule_t / ze_module_handle_t); null while
+    // the shared module is evicted.
+    void* gpuModule() const {
+      return module ? module->gpuModule.load(std::memory_order_acquire) : nullptr;
+    }
+    void* kernelFunction() const {
+      return module ? module->kernelFunction.load(std::memory_order_acquire) : nullptr;
+    }
+    const char* diskCacheHash() const { return module ? module->key.c_str() : ""; }
+    const char* kernelName() const { return module ? module->kernelName.c_str() : ""; }
     unsigned int gridX, gridY, gridZ;
     unsigned int blockX, blockY, blockZ;
     unsigned int sharedMemBytes;
@@ -232,16 +347,9 @@ class TritonGraphBackend : public GraphBackend {
     bool useMultiPhaseLaunch;   // true if kernel uses multi-phase launch (phase_id arg)
     std::vector<TritonIRModule::LaunchPhase> launchPhases;  // Phase boundaries + grid sizes
 
-    size_t estimatedModuleBytes;  // Approximate GPU memory for loaded CUmodule (binary size proxy)
-
-    // ── Module residency LRU metadata ──
-    // Used by ModuleResidencyCache to evict cold modules when per-device byte
-    // budget is exceeded.  When evicted, gpuModule and kernelFunction are
-    // nulled out and the kernel is reloaded from the disk cache on next use.
-    std::string diskCacheHash;   // FNV-1a key for disk cache lookup (reload after eviction)
-    std::string kernelName;      // Mangled kernel name (cuModuleGetFunction after reload)
-    int loadedDeviceId;          // Device the module is currently loaded on (-1 if evicted)
-    uint64_t lruTick;            // Monotonic LRU tick — bumped on every touchModule()
+    // Module residency (bytes, LRU tick, loaded device, disk-cache key) lives
+    // on the SharedModule: it is a property of the shared driver module, not
+    // of each kernel that launches it.
 
     // Sub-segment range (absolute slot indices)
     int startSlot_;
@@ -249,6 +357,14 @@ class TritonGraphBackend : public GraphBackend {
 
     // Argument mapping: index in args -> {slotIndex, isOutput}
     std::vector<TritonKernelArg> argSlotMapping;
+#ifndef __JAVACPP_HACK__
+    KernelParameterAudit parameterAudit;
+#endif
+
+    // Set instead of a module when the range's fused stores would race other
+    // accesses to shared (colored) storage: the first slot of every piece after
+    // the first. The compile loop recompiles the pieces as separate ranges.
+    std::vector<int> storageHazardCuts;
 
     // Compilation audit
     std::vector<CompilationAuditEntry> audit;
@@ -290,10 +406,13 @@ class TritonGraphBackend : public GraphBackend {
     // registration under the live graph and the next cudaGraphLaunch SIGSEGVs
     // (pointer-matched: freePinnedHost of a baked src between capture and replay).
     bool cachedArgTableCaptureOwned;
-    // Same capture-ownership contract for the kernel's GPU MODULE: once a
-    // captured graph bakes a kernel from gpuModule, unload belongs to the
-    // replay handle. Teardown must skip unloadModule when set.
-    bool moduleCaptureOwned;
+    // The kernel's GPU MODULE has no per-kernel capture flag: its capture
+    // ownership is the per-module handle refcount in CapturedModuleRegistry
+    // (modreg). Every capture that bakes this kernel retains once for the
+    // replay handle that owns the graph, the handle's destruction releases it,
+    // and the residency LRU evicts only while that count is 0. A flag here went
+    // stale: it stayed set after the owning handle died, and a re-capture of
+    // the cached kernel skipped its retain.
     void* cachedSyncCounterDevice;
     int cachedSyncCounterDeviceId;
     void* cachedGlobalScratchDevice;
@@ -320,8 +439,7 @@ class TritonGraphBackend : public GraphBackend {
     }
 
     CompiledKernel()
-        : gpuModule(nullptr), kernelFunction(nullptr),
-          gridX(1), gridY(1), gridZ(1),
+        : gridX(1), gridY(1), gridZ(1),
           blockX(1), blockY(1), blockZ(1),
           sharedMemBytes(0), globalScratchBytes(0), globalScratchAlignment(128),
           numWarps(4),
@@ -329,15 +447,12 @@ class TritonGraphBackend : public GraphBackend {
           useDynamicGrid(true),
           useIndirectArgs(false),
           useMultiPhaseLaunch(false),
-          estimatedModuleBytes(0),
-          loadedDeviceId(-1), lruTick(0),
           startSlot_(-1), endSlot_(-1)
 #ifdef SD_CUDA
           , cachedArgTableDevice(nullptr), cachedArgTableBytes(0),
             cachedArgTableDeviceId(-1),
             cachedArgTableHostPinned(nullptr), cachedArgTableHostPinnedBytes(0),
             cachedArgTableCaptureOwned(false),
-            moduleCaptureOwned(false),
             cachedSyncCounterDevice(nullptr),
             cachedSyncCounterDeviceId(-1),
             cachedGlobalScratchDevice(nullptr), cachedGlobalScratchBytes(0),
@@ -445,9 +560,11 @@ class TritonGraphBackend : public GraphBackend {
     }
 #endif
 
+    // Every sub-kernel holds its shared module (one the LRU evicted reloads
+    // from the disk cache on its next launch).
     bool isValid() const {
       for (const auto& k : subKernels) {
-        if (!k.gpuModule || !k.kernelFunction) return false;
+        if (!k.module) return false;
       }
       return !subKernels.empty();
     }
@@ -611,58 +728,102 @@ class TritonGraphBackend : public GraphBackend {
   }
 
  public:
-  // Per-device GPU memory consumed by compiled Triton modules (arg tables, scratch, modules)
+  // Per-device GPU memory consumed by compiled Triton segments: modules PLUS
+  // their device-side arg tables, sync counters and global scratch. A
+  // footprint report only -- the residency LRU never enforces against it
+  // (those buffers are not evictable); see getResidentModuleBytes().
   static constexpr int kMaxTritonDevices = 16;
   void recordModuleAlloc(int deviceId, size_t bytes);
   void recordModuleFree(int deviceId, size_t bytes);
   size_t getTritonModuleMemory(int deviceId) const;
   size_t getTotalTritonModuleMemory() const;
 
-  // ── ModuleResidencyCache (LRU eviction for loaded CUmodules) ──
-  // Bookkeeping is keyed off the per-device byte counters tritonDeviceMemory_
-  // and the per-CompiledKernel lruTick / loadedDeviceId / estimatedModuleBytes
-  // metadata.  When tritonDeviceMemory_[dev] exceeds
-  // env.triton().moduleResidencyBudgetBytes() (if > 0), the least-recently
-  // used kernels on that device are unloaded via cuModuleUnload until usage
-  // drops below the budget.  Evicted kernels are reloaded from the disk
-  // cache (which is atomic) on next launch.
+  // Bytes of the loaded shared CUmodules the residency LRU tracks on
+  // `deviceId`: by construction the sum of moduleBytes over the loaded
+  // entries of sharedModules_[dev], each counted once however many segments
+  // share it. What the budget and the module-residency warning apply to.
+  // 0 for an out-of-range device.
+  size_t getResidentModuleBytes(int deviceId) const;
+
+  // The part of getResidentModuleBytes(deviceId) pinned by live captured
+  // graphs (CapturedModuleRegistry handle refs > 0): never evictable until
+  // the replay handles that bake those modules are destroyed. Returns to its
+  // earlier value once every capture of a destroyed plan was released, so a
+  // leaked capture retain shows up here as bytes that never unpin.
+  size_t getPinnedModuleBytes(int deviceId) const;
+
+  // Read-only diagnostic: the content identity of every loaded shared module
+  // on `deviceId`, one "<key> pinned=<0|1>" line per module (key = the Triton
+  // disk-cache content hash, pinned = a live capture handle references it),
+  // sorted. Exactly the modules getResidentModuleBytes(deviceId) sums. Empty
+  // for an out-of-range device or none loaded.
+  std::string getResidentModuleKeys(int deviceId) const;
+
+  // ── ModuleResidencyCache (LRU eviction over the shared modules) ──
+  // Every loaded SharedModule is an entry of sharedModules_[dev] (whatever the
+  // budget was at load time, so lowering the budget later can evict it) and
+  // its moduleBytes are counted in residentModuleBytes_[dev]; both change
+  // together, under loadedKernelsMtx_, in installSharedModule /
+  // reloadSharedModule / evictIfOverBudget / releaseOrphanSharedModules only.
+  // When residentModuleBytes_[dev] exceeds
+  // env.triton().moduleResidencyBudgetBytes() (if > 0), unpinned modules on
+  // that device are unloaded via cuModuleUnload -- orphans first, then the
+  // least recently used -- until usage drops below the budget. An evicted
+  // module a live segment still references reloads from the (atomic) disk
+  // cache on its next launch.
   //
-  // Thread safety: registerLoadedKernel/unregisterLoadedKernel/evictIfOverBudget
-  // run under loadedKernelsMtx_.  touchModule writes lruTick with relaxed
+  // Thread safety: the table, residentModuleBytes_ and the module handles are
+  // written under loadedKernelsMtx_. touchModule writes lruTick with relaxed
   // atomicity (a stale tick is fine — eviction picks the lowest, not the
-  // exact lowest).  reloadModuleIfEvicted is called on the launch thread
-  // and serializes with eviction via loadedKernelsMtx_ when it bumps the
-  // device memory counter.
+  // exact lowest). Lock order: cacheMtx_ -> loadedKernelsMtx_ ->
+  // CapturedModuleRegistry mutex (a leaf).
 
   // Bump the LRU tick on a kernel launch.  Cheap, lock-free.
   void touchModule(CompiledKernel* k);
 
-  // Register a freshly-loaded kernel with the residency cache.
-  // Called immediately after cuModuleLoadDataEx + cuModuleGetFunction.
-  // Holds loadedKernelsMtx_ briefly to add to the per-device tracking list
-  // and trigger an eviction sweep if the device is over budget.
-  void registerLoadedKernel(CompiledKernel* k, int deviceId);
+  // A segment reference on the resident shareable module stored under `key`
+  // on `deviceId`, or null when none is resident (an evicted entry is not
+  // served: the caller loads the binary, and installSharedModule refills the
+  // entry). Counts a shared-module hit.
+  SharedModulePtr acquireSharedModule(int deviceId, const std::string& key);
 
-  // Remove a kernel from residency tracking (e.g., when its CompiledSegment
-  // is being deleted from cache_ via invalidateCache or
-  // invalidateCacheForSegments).  Does NOT call cuModuleUnload — the caller
-  // is responsible for that.
-  void unregisterLoadedKernel(CompiledKernel* k);
+  // Install a freshly loaded module (already resolved to `kernelFunction`) as
+  // the shared module for (deviceId, key) and return a segment reference on
+  // it. If a concurrent compile installed the same key first, the duplicate
+  // is unloaded and the resident module is returned instead. Accounts the
+  // bytes once and runs an eviction sweep that never evicts the new module.
+  SharedModulePtr installSharedModule(int deviceId, const std::string& key,
+                                      const std::string& kernelName, bool shareable,
+                                      void* gpuModule, void* kernelFunction,
+                                      const TritonCompiledBinary& binary);
 
-  // Reload an evicted kernel from the disk cache.  Called on the launch
-  // path when gpuModule == nullptr but diskCacheHash is populated.  Returns
-  // Status::OK on success or KERNEL_FAILURE if the disk-cache read or
-  // cuModuleLoadDataEx fails.  Updates k->gpuModule, k->kernelFunction,
-  // k->loadedDeviceId, and k->estimatedModuleBytes; calls recordModuleAlloc
-  // and registers the reloaded kernel with the residency cache.
+  // Reload an evicted shared module from the disk cache (launch path and
+  // preload). Returns Status::OK when the module is resident afterwards
+  // (including when it already was) or KERNEL_FAILURE if the disk-cache read
+  // or cuModuleLoadDataEx fails.
+  Status reloadSharedModule(SharedModule* m);
+
+  // reloadSharedModule for the kernel's shared module.
   Status reloadModuleIfEvicted(CompiledKernel* k);
 
-  // While tritonDeviceMemory_[deviceId] > moduleResidencyBudgetBytes(),
-  // unload the least-recently-used kernel on that device.  Caller may
-  // optionally exclude one kernel pointer from eviction (e.g., the kernel
-  // that just got loaded so it doesn't immediately evict itself).
+  // Run an eviction sweep on every device whose resident modules exceed the
+  // budget. Called after segment references were dropped (cache
+  // invalidation), when new orphans may be evictable.
+  void evictAllDevicesIfOverBudget();
+
+  // While residentModuleBytes_[deviceId] > moduleResidencyBudgetBytes(),
+  // unload an unpinned shared module on that device (orphans first, then the
+  // least recently used). Caller may exclude one module from eviction (e.g.
+  // the module that just got loaded so it does not immediately evict itself).
   // Caller must NOT hold loadedKernelsMtx_; the function takes the lock.
-  void evictIfOverBudget(int deviceId, CompiledKernel* dontEvict = nullptr);
+  void evictIfOverBudget(int deviceId, const SharedModule* dontEvict = nullptr);
+
+  // Launch-path release point: when a capture handle released the last pin on
+  // any module since the previous sweep (modreg::unpinEpoch moved), sweep every
+  // over-budget device, never evicting `launching` on `deviceId`. Two atomic
+  // loads when nothing was unpinned. Must not run while the launch stream is
+  // capturing.
+  void sweepAfterModuleUnpin(int deviceId, const SharedModule* launching);
 
   // ── Batched preload (task #4) ─────────────────────────────────────────────
   // Force-load every CompiledKernel module in the cache into GPU memory in a
@@ -693,9 +854,35 @@ class TritonGraphBackend : public GraphBackend {
 
   // Residency LRU bookkeeping
   mutable std::mutex loadedKernelsMtx_;
-  std::vector<CompiledKernel*> loadedKernels_[kMaxTritonDevices];
+  // Shared module table per device: disk-cache key -> module. Non-shareable
+  // modules are stored under a unique private key no lookup ever matches.
+  // Guarded by loadedKernelsMtx_.
+  std::unordered_map<std::string, SharedModulePtr> sharedModules_[kMaxTritonDevices];
+  uint64_t privateModuleSerial_ = 0;  // guarded by loadedKernelsMtx_
+  // Sum of moduleBytes over the LOADED entries of sharedModules_[dev];
+  // guarded by loadedKernelsMtx_.
+  size_t residentModuleBytes_[kMaxTritonDevices]{};
+  // Debug-build check (at every eviction sweep) that residentModuleBytes_[dev]
+  // equals the sum over the loaded entries. Requires loadedKernelsMtx_ held.
+  void assertResidencyAccountingLocked(int deviceId) const;
+  // Drop every UNPINNED orphan shared module (no segment holds it, no capture
+  // handle bakes it) on every device: unloaded and erased now. A pinned
+  // orphan stays tracked -- its bytes stay counted in residentModuleBytes_
+  // and getPinnedModuleBytes -- until its last capture handle releases it and
+  // an eviction sweep unloads it, so a leaked capture retain stays visible.
+  // Used when the whole compile cache is invalidated.
+  void releaseOrphanSharedModules();
+  // After a module was (re)loaded on deviceId: eviction sweep that never
+  // evicts `loaded`, then the module-residency warn check. Caller must NOT
+  // hold loadedKernelsMtx_.
+  void afterModuleLoaded(int deviceId, const SharedModule* loaded);
   std::atomic<uint64_t> lruTickCounter_{1};
-  std::atomic<bool> residencyWarned_[kMaxTritonDevices]{};
+  // modreg::unpinEpoch() value the last sweepAfterModuleUnpin consumed.
+  std::atomic<uint64_t> sweptUnpinEpoch_{0};
+  // Shared (backend-neutral) residency warn latch; see ModuleResidencyWarning.h.
+  ModuleResidencyWarnLatch residencyWarn_;
+  static constexpr const char* kTritonResidencyRemedy =
+      "Consider raising ND4J_TRITON_MODULE_RESIDENCY_BUDGET_BYTES or the warn ceiling.";
   // Most recent compilation audit
   std::vector<CompilationAuditEntry> lastCompilationAudit_;
 

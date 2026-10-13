@@ -173,6 +173,7 @@ static bool linkAmdgcnObjectToHsaco(const void* objData, size_t objSize,
 #include <mlir/Dialect/LLVMIR/Transforms/InlinerInterfaceImpl.h>
 
 // LLVM backend for PTX generation
+#include <llvm/IR/Instruction.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/Module.h>
@@ -190,6 +191,11 @@ static bool linkAmdgcnObjectToHsaco(const void* objData, size_t objSize,
 #include <llvm/Support/SourceMgr.h>
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Bitcode/BitcodeReader.h>
+#include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/IR/InstrTypes.h>
+#include <llvm/Passes/PassBuilder.h>
+#include <llvm/Transforms/IPO/AlwaysInliner.h>
+#include <llvm/Transforms/IPO/GlobalDCE.h>
 
 
 // Triton dialect passes — TTIR -> TTGIR -> LLVM
@@ -250,6 +256,66 @@ static std::string getTritonDiagDir() {
   }
   if (!dir.empty() && dir.back() != '/' && dir.back() != '\\') dir += '/';
   return dir;
+}
+
+size_t countLinkedLibraryCalls(llvm::Module& module,
+                               const llvm::SmallPtrSetImpl<const llvm::Function*>& kernelFunctions) {
+  size_t calls = 0;
+  for (llvm::Function& fn : module) {
+    for (llvm::BasicBlock& bb : fn) {
+      for (llvm::Instruction& inst : bb) {
+        auto* call = llvm::dyn_cast<llvm::CallBase>(&inst);
+        if (call == nullptr) continue;
+        const llvm::Function* callee = call->getCalledFunction();
+        if (callee != nullptr && !callee->isDeclaration() && kernelFunctions.count(callee) == 0) ++calls;
+      }
+    }
+  }
+  return calls;
+}
+
+// Linked math-library bodies keep external linkage, and this pipeline runs no
+// IR inliner, so NVPTX emitted each one as a .func and every __nv_* use became
+// an ABI call that spills live registers to the local-memory stack: the
+// nativeWarpTree rms_norm fold issued ~1280 calls per thread (4.5 KB stack) and
+// took 170 us per 576-wide row. nvcc inlines libdevice; do the same. Inlined
+// instructions keep their own fast-math flags, so library bodies stay
+// uncontracted and rounding is unchanged. Returns the library calls left.
+size_t inlineLinkedLibraryFunctions(llvm::Module& module,
+                                    const llvm::SmallPtrSetImpl<const llvm::Function*>& kernelFunctions) {
+  for (llvm::Function& fn : module) {
+    if (fn.isDeclaration() || kernelFunctions.count(&fn) != 0) continue;
+    fn.setLinkage(llvm::GlobalValue::InternalLinkage);
+    fn.removeFnAttr(llvm::Attribute::NoInline);
+    fn.addFnAttr(llvm::Attribute::AlwaysInline);
+  }
+  llvm::LoopAnalysisManager loopAnalyses;
+  llvm::FunctionAnalysisManager functionAnalyses;
+  llvm::CGSCCAnalysisManager cgsccAnalyses;
+  llvm::ModuleAnalysisManager moduleAnalyses;
+  llvm::PassBuilder passBuilder;
+  passBuilder.registerModuleAnalyses(moduleAnalyses);
+  passBuilder.registerCGSCCAnalyses(cgsccAnalyses);
+  passBuilder.registerFunctionAnalyses(functionAnalyses);
+  passBuilder.registerLoopAnalyses(loopAnalyses);
+  passBuilder.crossRegisterProxies(loopAnalyses, functionAnalyses, cgsccAnalyses, moduleAnalyses);
+  // A library body inlined into a kernel can expose calls to other library
+  // functions the previous round already visited; repeat until none remain.
+  size_t remaining = countLinkedLibraryCalls(module, kernelFunctions);
+  for (int round = 0; round < 8 && remaining > 0; ++round) {
+    llvm::ModulePassManager modulePasses;
+    modulePasses.addPass(llvm::AlwaysInlinerPass(/*InsertLifetimeIntrinsics=*/false));
+    modulePasses.addPass(llvm::GlobalDCEPass());
+    modulePasses.run(module, moduleAnalyses);
+    moduleAnalyses.clear();
+    size_t next = countLinkedLibraryCalls(module, kernelFunctions);
+    if (next >= remaining) {
+      remaining = next;
+      break;
+    }
+    remaining = next;
+  }
+  return remaining;
 }
 
 std::string canonicalizeAmdArch(const std::string& arch) {
@@ -1348,6 +1414,31 @@ TritonCompiledBinary TritonTargetDispatch::compile(void* mlirModule, int numWarp
     }
   } // phase5Guard destructor fires here, emitting MLIR_TO_LLVM_IR DONE
 
+  // FP contraction is per instruction. Before any math library is linked, the
+  // module holds only kernel code; its fmul/fadd/fsub become contractable and
+  // the TargetMachine uses FPOpFusion::Standard, which fuses flagged
+  // instructions only. Library bodies (libdevice) stay uncontracted, as nvcc
+  // compiles them: a global Fast setting fuses inside __nv_powf and rounds
+  // its result 1 ulp away from the native kernel.
+  if (env.tritonEnableFpFusion()) {
+    for (llvm::Function& fn : *llvmModule) {
+      if (fn.isDeclaration()) continue;
+      for (llvm::BasicBlock& bb : fn) {
+        for (llvm::Instruction& inst : bb) {
+          switch (inst.getOpcode()) {
+            case llvm::Instruction::FMul:
+            case llvm::Instruction::FAdd:
+            case llvm::Instruction::FSub:
+              inst.setHasAllowContract(true);
+              break;
+            default:
+              break;
+          }
+        }
+      }
+    }
+  }
+
   // Phase 5b: Link libdevice for NVIDIA math intrinsics (__nv_sqrtf, __nv_expf, etc.)
   // The math-to-LLVM pass lowers math.sqrt/exp/log/etc. to calls to __nv_* functions
   // which are defined in NVIDIA's libdevice bitcode library.
@@ -1369,6 +1460,12 @@ TritonCompiledBinary TritonTargetDispatch::compile(void* mlirModule, int numWarp
     if (!cudaPath.empty()) {
       libdevicePaths.insert(libdevicePaths.begin(),
           cudaPath + "/nvvm/libdevice/libdevice.10.bc");
+    }
+
+    // Every body the link adds is a library function.
+    llvm::SmallPtrSet<const llvm::Function*, 4> kernelFunctions;
+    for (const llvm::Function& fn : *llvmModule) {
+      if (!fn.isDeclaration()) kernelFunctions.insert(&fn);
     }
 
     bool linked = false;
@@ -1401,6 +1498,12 @@ TritonCompiledBinary TritonTargetDispatch::compile(void* mlirModule, int numWarp
     if (!linked) {
       DSP_DIAG(JIT, "TritonTargetDispatch::compile: WARNING — libdevice.10.bc not found, "
                 "math intrinsics (__nv_sqrtf etc.) will be unresolved");
+    } else {
+      size_t residualCalls = inlineLinkedLibraryFunctions(*llvmModule, kernelFunctions);
+      if (residualCalls > 0) {
+        DSP_DIAG(JIT, "TritonTargetDispatch::compile[%lld]: %zu libdevice calls could not be inlined",
+                  compileId, residualCalls);
+      }
     }
   }
 
@@ -1462,9 +1565,11 @@ TritonCompiledBinary TritonTargetDispatch::compile(void* mlirModule, int numWarp
       return result;
     }
 
+    // Standard, not Fast: only the kernel instructions flagged contractable
+    // above may fuse; see the contraction note before Phase 5b.
     llvm::TargetOptions targetOptions;
     targetOptions.AllowFPOpFusion =
-        env.tritonEnableFpFusion() ? llvm::FPOpFusion::Fast : llvm::FPOpFusion::Strict;
+        env.tritonEnableFpFusion() ? llvm::FPOpFusion::Standard : llvm::FPOpFusion::Strict;
     auto targetMachine = std::unique_ptr<llvm::TargetMachine>(
         llvmTarget->createTargetMachine(triple, proc, features,
                                          targetOptions, llvm::Reloc::PIC_));
@@ -1624,21 +1729,19 @@ void* TritonTargetDispatch::loadModule(const TritonCompiledBinary& binary) {
 
     case TritonGpuTarget::AMD: {
 #if TRITON_HAS_HIP
-      // AMD: HIP for AMDGCN/HSACO loading.
-      // This code path is active for BOTH:
-      //   - Native ROCm/HIP builds (SD_HIP defined, SD_CUDA not defined)
-      //   - ZLUDA+AMD builds (SD_CUDA defined, ZLUDA_TARGET_AMD defined, HAVE_MIOPEN defined)
-      // In ZLUDA+AMD builds, we bypass ZLUDA's CUDA interception and use HIP directly.
+      // AMD: HIP for AMDGCN/HSACO loading. Active in ZLUDA+AMD builds
+      // (SD_CUDA, ZLUDA_TARGET_AMD, HAVE_MIOPEN), which bypass ZLUDA's CUDA
+      // interception and load the HSACO through HIP directly.
       const char* error = nullptr;
       void* module = triton_hip::loadModule(binary.data, error);
       if (!module) {
-        sd_printf("TritonTargetDispatch::loadModule: hipModuleLoadData failed: %s\n",
-                  error);
+        DSP_DIAG(COMPILE, "TritonTargetDispatch::loadModule: hipModuleLoadData failed: %s",
+                 error != nullptr ? error : "unknown");
         return nullptr;
       }
       return module;
 #else
-      DSP_DIAG(COMPILE, "TritonTargetDispatch::loadModule: AMD target requires HIP (HAVE_MIOPEN/SD_HIP/ZLUDA_TARGET_AMD)");
+      DSP_DIAG(COMPILE, "TritonTargetDispatch::loadModule: AMD target requires HIP (HAVE_MIOPEN/ZLUDA_TARGET_AMD)");
       return nullptr;
 #endif
     }

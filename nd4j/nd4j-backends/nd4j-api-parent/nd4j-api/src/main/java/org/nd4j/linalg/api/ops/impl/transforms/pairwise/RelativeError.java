@@ -58,7 +58,7 @@ public class RelativeError extends BaseTransformSameOp {
 
     @Override
     public int opNum() {
-        return 26;
+        return 24;
     }
 
     @Override

@@ -84,8 +84,6 @@ void transformRgbYuv(LaunchContext* context, NDArray& input, NDArray& output, co
   const int threadsPerBlock = SD_MAX_NUM_THREADS / 2;
   const int blocksPerGrid = (numOfTads + threadsPerBlock - 1) / threadsPerBlock;
 
-  PointersManager manager(context, "yuv_to_rgb");
-
   NDArray::prepareSpecialUse({&output}, {&input});
   BUILD_SINGLE_SELECTOR(input.dataType(), rgbToYuvCudaLauncher,
                         (blocksPerGrid, threadsPerBlock, context->getCudaStream(), input.specialBuffer(),
@@ -93,8 +91,6 @@ void transformRgbYuv(LaunchContext* context, NDArray& input, NDArray& output, co
                          output.specialShapeInfo(), packZ->platformOffsets(), numOfTads, dimC),
                         SD_FLOAT_TYPES);
   NDArray::registerSpecialUse({&output}, {&input});
-
-  manager.synchronize();
 }
 
 ///////////////////////////////////////////////////////////////////
@@ -147,8 +143,6 @@ void transformYuvRgb(LaunchContext* context, NDArray& input, NDArray& output, co
   const int threadsPerBlock = SD_MAX_NUM_THREADS / 2;
   const int blocksPerGrid = (numOfTads + threadsPerBlock - 1) / threadsPerBlock;
 
-  PointersManager manager(context, "yuv_to_rgb");
-
   NDArray::prepareSpecialUse({&output}, {&input});
   BUILD_SINGLE_SELECTOR(input.dataType(), yuvToRgbCudaLauncher,
                         (blocksPerGrid, threadsPerBlock, context->getCudaStream(), input.specialBuffer(),
@@ -156,8 +150,6 @@ void transformYuvRgb(LaunchContext* context, NDArray& input, NDArray& output, co
                          output.specialShapeInfo(), packZ->platformOffsets(), numOfTads, dimC),
                         SD_FLOAT_TYPES);
   NDArray::registerSpecialUse({&output}, {&input});
-
-  manager.synchronize();
 }
 
 ///////////////////////////////////////////////////////////////////
@@ -219,8 +211,6 @@ void rgbToGrsCudaLauncher(const int blocksPerGrid, const int threadsPerBlock, co
 
 ///////////////////////////////////////////////////////////////////
 void transformRgbGrs(LaunchContext* context, NDArray& input, NDArray& output, const int dimC) {
-  PointersManager manager(context, "rgbToGrs");
-
   const int threadsPerBlock = SD_MAX_NUM_THREADS / 4;
   const int blocksPerGrid = (input.lengthOf() + threadsPerBlock - 1) / threadsPerBlock;
   const int sharedMem = input.rankOf() * sizeof(LongType) * threadsPerBlock + 128;
@@ -231,8 +221,6 @@ void transformRgbGrs(LaunchContext* context, NDArray& input, NDArray& output, co
                          input.specialShapeInfo(), output.specialBuffer(), output.specialShapeInfo(), dimC),
                         SD_NUMERIC_TYPES);
   NDArray::registerSpecialUse({&output}, {&input});
-
-  manager.synchronize();
 }
 
 ///////////////////////////////////////////////////////////////////
@@ -324,7 +312,6 @@ void transformHsvRgb(LaunchContext* context, NDArray* input, NDArray* output, co
   const LongType numOfTads = packX->numberOfTads();
 
   dim3 launchDims = imageHelper(numOfTads);
-  PointersManager manager(context, "hsv_to_rgb");
 
   NDArray::prepareSpecialUse({output}, {input});
   BUILD_SINGLE_SELECTOR(input->dataType(), hsvToRgbCudaLauncher,
@@ -333,8 +320,6 @@ void transformHsvRgb(LaunchContext* context, NDArray* input, NDArray* output, co
                          output->specialShapeInfo(), packZ->platformOffsets(), numOfTads, dimC),
                         SD_FLOAT_TYPES);
   NDArray::registerSpecialUse({output}, {input});
-
-  manager.synchronize();
 }
 
 ///////////////////////////////////////////////////////////////////
@@ -346,8 +331,6 @@ void transformRgbHsv(LaunchContext* context, NDArray* input, NDArray* output, co
 
   dim3 launchDims = imageHelper(numOfTads);
 
-  PointersManager manager(context, "rgb_to_hsv");
-
   NDArray::prepareSpecialUse({output}, {input});
   BUILD_SINGLE_SELECTOR(input->dataType(), rgbToHsvCudaLauncher,
                         (launchDims.y, launchDims.x,launchDims.z, context->getCudaStream(), input->specialBuffer(),
@@ -355,8 +338,6 @@ void transformRgbHsv(LaunchContext* context, NDArray* input, NDArray* output, co
                          output->specialShapeInfo(), packZ->platformOffsets(), numOfTads, dimC),
                         SD_FLOAT_TYPES);
   NDArray::registerSpecialUse({output}, {input});
-
-  manager.synchronize();
 }
 
 template <typename T>

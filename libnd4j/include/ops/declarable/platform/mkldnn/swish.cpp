@@ -19,8 +19,14 @@
  */
 
 //
-// OneDNN implementation of Swish activation: x * sigmoid(alpha * x)
+// OneDNN implementation of legacy TRANSFORM_STRICT Swish (43): x * sigmoid(x).
+// eltwise_swish with alpha = 1 is s * logistic(s), logistic(s) = 1 / (1 + expf(-s)) -- the native
+// formula. The native sigmoid uses sd_exp, which clamps its argument at 88, so the negative tail
+// x <= -87 (where oneDNN's logistic returns 0 and the native one 1 / (1 + e^88)), NaN, +-inf and
+// subnormals are recomputed with simdOps::Swish.
 //
+
+#include <ops/declarable/platform/legacy_transform_edges.h>
 
 #include "mkldnnEltwise.h"
 
@@ -28,8 +34,11 @@ namespace sd {
 namespace ops {
 namespace platforms {
 
-DEFINE_MKLDNN_ELTWISE_FWD(swish, "SWISH", dnnl::algorithm::eltwise_swish, 1.0f, 0.f)
-DEFINE_MKLDNN_ELTWISE_BP(swish_bp, "SWISH", dnnl::algorithm::eltwise_swish, 1.0f, 0.f)
+DEFINE_MKLDNN_LEGACY_ELTWISE_FWD_FIXUP(
+    TRANSFORM_STRICT, Swish, "SWISH", dnnl::algorithm::eltwise_swish, 1.0f, 0.f,
+    legacyedges::fixupEdges<float>(*input, *output,
+                                   [](float v) { return legacyedges::sigmoidTailTrusted(v, -87.0f); },
+                                   [](float v) { return simdOps::Swish<float>::op(v, nullptr); }))
 
 }  // namespace platforms
 }  // namespace ops

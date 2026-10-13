@@ -29,7 +29,7 @@ namespace ops {
 namespace platforms {
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_IMPL(fill, ENGINE_CPU) {
+PLATFORM_IMPL(fill, ENGINE_ARM) {
   auto output = OUTPUT_VARIABLE(0);
 
   // Get fill value
@@ -66,7 +66,7 @@ PLATFORM_IMPL(fill, ENGINE_CPU) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(fill, ENGINE_CPU) {
+PLATFORM_CHECK(fill, ENGINE_ARM) {
   auto output = OUTPUT_VARIABLE(0);
 
   Requirements req("ARMCOMPUTE FILL OP");

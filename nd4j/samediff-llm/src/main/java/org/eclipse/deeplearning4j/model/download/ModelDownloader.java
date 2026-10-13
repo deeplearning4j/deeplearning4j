@@ -389,6 +389,9 @@ public class ModelDownloader {
                     // A signed redirect can expire. Re-resolve the ORIGINAL (possibly pinned) URL.
                     throw new TransientDownloadException("Transient download HTTP status " + status, null);
                 }
+                if (status == HttpURLConnection.HTTP_NOT_FOUND && sameOrigin(original, current)) {
+                    throw new RemoteFileNotFoundException("Remote file does not exist: " + original);
+                }
                 if (status != HttpURLConnection.HTTP_OK && status != HttpURLConnection.HTTP_PARTIAL) {
                     throw new IOException("Download failed with HTTP status " + status);
                 }
@@ -403,9 +406,21 @@ public class ModelDownloader {
         throw new IOException("Redirect limit exceeded");
     }
 
-    private static boolean isHuggingFaceOrigin(URL url) {
+    /**
+     * Credential-forwarding policy: true only for {@code https://huggingface.co} on the default
+     * port with no user-info. The HF token is sent only while both the original and the current
+     * redirect hop satisfy this. Pure function of the URL (no DNS or network access); public so
+     * the policy, including spoofed-host cases, can be tested directly.
+     */
+    public static boolean isHuggingFaceOrigin(URL url) {
         return "https".equalsIgnoreCase(url.getProtocol()) && "huggingface.co".equalsIgnoreCase(url.getHost())
                 && (url.getPort() == -1 || url.getPort() == 443) && url.getUserInfo() == null;
+    }
+
+    private static boolean sameOrigin(URL first, URL second) {
+        return first.getProtocol().equalsIgnoreCase(second.getProtocol())
+                && first.getHost().equalsIgnoreCase(second.getHost())
+                && first.getPort() == second.getPort();
     }
 
     private static IOException networkFailure(IOException e) {
@@ -501,6 +516,17 @@ public class ModelDownloader {
         private ResumeState(String etag, long length) {
             this.etag = etag;
             this.length = length;
+        }
+    }
+
+    /**
+     * The origin itself answered 404: the file definitively does not exist there. A 404 from a
+     * cross-origin redirect target (CDN, signed URL) is an infrastructure failure, not absence,
+     * and stays a plain IOException. Callers decide whether absence is acceptable.
+     */
+    public static final class RemoteFileNotFoundException extends FileNotFoundException {
+        private RemoteFileNotFoundException(String message) {
+            super(message);
         }
     }
 

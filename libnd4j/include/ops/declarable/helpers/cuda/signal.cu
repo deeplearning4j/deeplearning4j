@@ -21,6 +21,7 @@
 //
 
 #include <ops/declarable/helpers/signal.h>
+#include <helpers/DebugHelper.h>
 #include <helpers/PointersManager.h>
 #include <system/op_boilerplate.h>
 #include <cuda_runtime.h>
@@ -92,14 +93,11 @@ static void dft_(LaunchContext* context, NDArray* input, int axis,
     const int blockSize = 256;
     const int numBlocks = (totalElements + blockSize - 1) / blockSize;
 
-    PointersManager manager(context, "dft");
-
     dftKernel<T><<<numBlocks, blockSize, 0, *context->getCudaStream()>>>(
         reinterpret_cast<const T*>(input->specialBuffer()),
         reinterpret_cast<T*>(output->specialBuffer()),
         outerSize, innerSize, N, M, sign, scale);
-
-    manager.synchronize();
+    sd::DebugHelper::checkErrorCode(context->getCudaStream(), "dftKernel failed");
 }
 
 void dft(LaunchContext* context, NDArray* input, int axis,
@@ -159,8 +157,6 @@ static void stft_(LaunchContext* context, NDArray* signal, int frameStep,
     const int blockSize = 256;
     const int numBlocks = (totalElements + blockSize - 1) / blockSize;
 
-    PointersManager manager(context, "stft");
-
     const T* windowPtr = window ? reinterpret_cast<const T*>(window->specialBuffer()) : nullptr;
 
     stftKernel<T><<<numBlocks, blockSize, 0, *context->getCudaStream()>>>(
@@ -171,8 +167,7 @@ static void stft_(LaunchContext* context, NDArray* signal, int frameStep,
         frameStep, frameLength,
         numFrames, numBins,
         window != nullptr);
-
-    manager.synchronize();
+    sd::DebugHelper::checkErrorCode(context->getCudaStream(), "stftKernel failed");
 }
 
 void stft(LaunchContext* context, NDArray* signal, int frameStep,
@@ -201,12 +196,9 @@ static void hannWindow_(LaunchContext* context, int size, bool periodic, NDArray
     const int blockSize = 256;
     const int numBlocks = (size + blockSize - 1) / blockSize;
 
-    PointersManager manager(context, "hannWindow");
-
     hannWindowKernel<T><<<numBlocks, blockSize, 0, *context->getCudaStream()>>>(
         reinterpret_cast<T*>(output->specialBuffer()), size, denom);
-
-    manager.synchronize();
+    sd::DebugHelper::checkErrorCode(context->getCudaStream(), "hannWindowKernel failed");
 }
 
 void hannWindow(LaunchContext* context, int size, bool periodic, NDArray* output) {
@@ -230,12 +222,9 @@ static void hammingWindow_(LaunchContext* context, int size, bool periodic, NDAr
     const int blockSize = 256;
     const int numBlocks = (size + blockSize - 1) / blockSize;
 
-    PointersManager manager(context, "hammingWindow");
-
     hammingWindowKernel<T><<<numBlocks, blockSize, 0, *context->getCudaStream()>>>(
         reinterpret_cast<T*>(output->specialBuffer()), size, denom);
-
-    manager.synchronize();
+    sd::DebugHelper::checkErrorCode(context->getCudaStream(), "hammingWindowKernel failed");
 }
 
 void hammingWindow(LaunchContext* context, int size, bool periodic, NDArray* output) {
@@ -260,12 +249,9 @@ static void blackmanWindow_(LaunchContext* context, int size, bool periodic, NDA
     const int blockSize = 256;
     const int numBlocks = (size + blockSize - 1) / blockSize;
 
-    PointersManager manager(context, "blackmanWindow");
-
     blackmanWindowKernel<T><<<numBlocks, blockSize, 0, *context->getCudaStream()>>>(
         reinterpret_cast<T*>(output->specialBuffer()), size, denom);
-
-    manager.synchronize();
+    sd::DebugHelper::checkErrorCode(context->getCudaStream(), "blackmanWindowKernel failed");
 }
 
 void blackmanWindow(LaunchContext* context, int size, bool periodic, NDArray* output) {

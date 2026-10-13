@@ -174,6 +174,18 @@ static SD_KERNEL void upperTriangularSolveKernel(T const* leftBuf, LongType cons
 }
 
 
+// The unbatched (rank-2) paths pass a one-entry TAD offset table holding 0. Zero it with a
+// stream-ordered pool memset on the launch stream: no host source (a stack H2D source would be
+// recorded by address under graph capture and read after the frame is gone) and no sync.
+static void zeroSingleOffset(LongType* dOffset, cudaStream_t* stream) {
+  const cudaError_t status = sd::memory::CudaMemoryPool::memsetAsync(dOffset, 0, sizeof(LongType), *stream);
+  if (status != cudaSuccess) {
+    std::string error = "triangular_solve: zeroing the unbatched TAD offset failed: ";
+    error += cudaGetErrorString(status);
+    THROW_EXCEPTION(error.c_str());
+  }
+}
+
 template <typename T>
 static void lowerTriangularSolve(LaunchContext* context, NDArray* leftInput, NDArray* rightInput,
                                  bool const unitsOnDiag, NDArray* output) {
@@ -193,10 +205,9 @@ static void lowerTriangularSolve(LaunchContext* context, NDArray* leftInput, NDA
 
     // For unbatched case, allocate single offset = 0 on device via pool
     int deviceId = sd::AffinityManager::currentDeviceId();
-    LongType zeroOffset = 0;
     LongType* dOffset = reinterpret_cast<LongType*>(
         sd::memory::CudaMemoryPool::getInstance().allocate(sizeof(LongType), deviceId, *stream));
-    cudaMemcpyAsync(dOffset, &zeroOffset, sizeof(LongType), cudaMemcpyHostToDevice, *stream);
+    zeroSingleOffset(dOffset, stream);
 
     dim3 launchDims = getLaunchDims("triangular_solve");
     LongType totalWork = 1 * cols;
@@ -254,10 +265,9 @@ static void upperTriangularSolve(LaunchContext* context, NDArray* leftInput, NDA
     auto outputBuf = reinterpret_cast<T*>(output->specialBuffer());
 
     int deviceId = sd::AffinityManager::currentDeviceId();
-    LongType zeroOffset = 0;
     LongType* dOffset = reinterpret_cast<LongType*>(
         sd::memory::CudaMemoryPool::getInstance().allocate(sizeof(LongType), deviceId, *stream));
-    cudaMemcpyAsync(dOffset, &zeroOffset, sizeof(LongType), cudaMemcpyHostToDevice, *stream);
+    zeroSingleOffset(dOffset, stream);
 
     dim3 launchDims = getLaunchDims("triangular_solve");
     LongType totalWork = 1 * cols;
@@ -405,10 +415,9 @@ static void adjointTriangularMatrix_(LaunchContext* context, NDArray * input, bo
   if (input->rankOf() == 2) {
     // Unbatched: use the array's own shapeInfo directly (TAD for all dims on rank-2 gives wrong strides)
     int deviceId = sd::AffinityManager::currentDeviceId();
-    LongType zeroOffset = 0;
     LongType* dOffset = reinterpret_cast<LongType*>(
         sd::memory::CudaMemoryPool::getInstance().allocate(sizeof(LongType), deviceId, *stream));
-    cudaMemcpyAsync(dOffset, &zeroOffset, sizeof(LongType), cudaMemcpyHostToDevice, *stream);
+    zeroSingleOffset(dOffset, stream);
 
     if (lower) {
       lowerAdjointKernel<T><<<launchDims.y, launchDims.y, launchDims.z, *stream>>>(inputBuf, outputBuf, 1, rows, columns,

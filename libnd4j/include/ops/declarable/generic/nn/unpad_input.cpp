@@ -75,6 +75,27 @@ CUSTOM_OP_IMPL(unpad_input, 2, 4, false, 0, 0) {
     REQUIRE_TRUE(attentionMask->sizeAt(1) == maxSeqLen, 0,
         "unpad_input: attention_mask seq_len (%lld) != hidden_states seq_len (%lld)",
         (long long)attentionMask->sizeAt(1), (long long)maxSeqLen);
+    REQUIRE_TRUE(unpadded->dataType() == hiddenStates->dataType(), 0,
+        "unpad_input: unpadded and hidden_states data types differ");
+    REQUIRE_TRUE(unpadded->rankOf() == 2 && unpadded->sizeAt(0) == batch * maxSeqLen &&
+                     unpadded->sizeAt(1) == hiddenDim, 0,
+        "unpad_input: unpadded must be [%lld, %lld]",
+        (long long)(batch * maxSeqLen), (long long)hiddenDim);
+    REQUIRE_TRUE(indices->dataType() == DataType::INT64 && indices->rankOf() == 1 &&
+                     indices->lengthOf() == batch * maxSeqLen, 0,
+        "unpad_input: indices must be INT64 [%lld]", (long long)(batch * maxSeqLen));
+    REQUIRE_TRUE(cuSeqlens->dataType() == DataType::INT64 && cuSeqlens->rankOf() == 1 &&
+                     cuSeqlens->lengthOf() == batch + 1, 0,
+        "unpad_input: cu_seqlens must be INT64 [%lld]", (long long)(batch + 1));
+    REQUIRE_TRUE(maxSeqlen->dataType() == DataType::INT64 && maxSeqlen->lengthOf() == 1, 0,
+        "unpad_input: max_seqlen must be an INT64 scalar");
+
+    // Host implementation in every artifact that runs it eagerly (the CUDA
+    // artifact compiles this TU with the host compiler). The primary-use
+    // bracket copies only when the device copy is newer and marks the outputs
+    // host-written; it is a no-op on CPU. Every output element is written
+    // below (OP_TRAIT_FULLY_WRITING), so no writable synchronization is needed.
+    NDArray::preparePrimaryUse({unpadded, indices, cuSeqlens, maxSeqlen}, {hiddenStates, attentionMask});
 
     // ----------------------------------------------------------------
     // Pass 1: count real tokens per sequence and total, find max_seqlen
@@ -98,35 +119,50 @@ CUSTOM_OP_IMPL(unpad_input, 2, 4, false, 0, 0) {
     // ----------------------------------------------------------------
     // Write cu_seqlens: prefix sum [0, seqLens[0], seqLens[0]+seqLens[1], ...]
     // ----------------------------------------------------------------
+    // View-safe addressing: every operand is mapped through its own strides
+    // relative to its (already view-shifted) buffer.
     LongType* cuSeqPtr = cuSeqlens->bufferAsT<LongType>();
+    const LongType cuSeqStride = cuSeqlens->strideAt(0);
+    LongType runningTokens = 0;
     cuSeqPtr[0] = 0;
     for (LongType b = 0; b < batch; ++b) {
-        cuSeqPtr[b + 1] = cuSeqPtr[b] + seqLens[b];
+        runningTokens += seqLens[b];
+        cuSeqPtr[(b + 1) * cuSeqStride] = runningTokens;
     }
 
     // ----------------------------------------------------------------
     // Write max_seqlen scalar
     // ----------------------------------------------------------------
-    maxSeqlen->p(0, maxSeqLenVal);
+    maxSeqlen->bufferAsT<LongType>()[0] = maxSeqLenVal;
 
     // ----------------------------------------------------------------
     // Pass 2: copy real token rows and record flat indices.
-    // hiddenStates and unpadded are C-order (guaranteed by DECLARE_SHAPE_FN),
-    // so we compute byte offsets directly and use memcpy for efficiency.
     // ----------------------------------------------------------------
     LongType* idxPtr = indices->bufferAsT<LongType>();
+    const LongType idxStride = indices->strideAt(0);
     const LongType typeBytes = static_cast<LongType>(hiddenStates->sizeOfT());
     const LongType rowBytes  = hiddenDim * typeBytes;
 
-    // Strides for hiddenStates [batch, max_seq_len, hidden_dim] in C-order
-    const LongType strideB = hiddenStates->strideAt(0);  // max_seq_len * hidden_dim
-    const LongType strideS = hiddenStates->strideAt(1);  // hidden_dim
-
-    // Stride for unpadded [worst_case_total, hidden_dim] in C-order
-    const LongType strideOut = unpadded->strideAt(0);    // hidden_dim
+    const LongType strideB    = hiddenStates->strideAt(0);
+    const LongType strideS    = hiddenStates->strideAt(1);
+    const LongType strideH    = hiddenStates->strideAt(2);
+    const LongType strideOut  = unpadded->strideAt(0);
+    const LongType strideOutH = unpadded->strideAt(1);
+    // A row of hiddenDim elements is one contiguous span iff its stride is 1.
+    const bool contiguousRows = strideH == 1 && strideOutH == 1;
 
     auto srcBuf = reinterpret_cast<const char*>(hiddenStates->buffer());
     auto dstBuf = reinterpret_cast<char*>(unpadded->buffer());
+
+    auto copyRow = [&](const char* src, char* dst) {
+        if (contiguousRows) {
+            std::memcpy(dst, src, rowBytes);
+        } else {
+            for (LongType h = 0; h < hiddenDim; ++h) {
+                std::memcpy(dst + h * strideOutH * typeBytes, src + h * strideH * typeBytes, typeBytes);
+            }
+        }
+    };
 
     LongType outRow = 0;
 
@@ -135,18 +171,29 @@ CUSTOM_OP_IMPL(unpad_input, 2, 4, false, 0, 0) {
             LongType maskVal = attentionMask->e<LongType>(b * maxSeqLen + s);
             if (maskVal != 0) {
                 // flat index into hidden_states: b * max_seq_len + s
-                idxPtr[outRow] = b * maxSeqLen + s;
-
-                // memcpy one row of hiddenDim elements
-                const char* src = srcBuf + (b * strideB + s * strideS) * typeBytes;
-                char*       dst = dstBuf + (outRow * strideOut)         * typeBytes;
-                std::memcpy(dst, src, rowBytes);
-
+                idxPtr[outRow * idxStride] = b * maxSeqLen + s;
+                copyRow(srcBuf + (b * strideB + s * strideS) * typeBytes,
+                        dstBuf + (outRow * strideOut) * typeBytes);
                 ++outRow;
             }
         }
     }
 
+    // The outputs carry the worst-case [batch * max_seq_len] extent; only the
+    // first cu_seqlens[batch] rows are real (callers trim to that count). The
+    // tail is written deterministically: zero rows and flat index 0 (an
+    // all-zero bit pattern is +0 for every float type).
+    for (LongType row = outRow; row < batch * maxSeqLen; ++row) {
+        idxPtr[row * idxStride] = 0;
+        char* dst = dstBuf + (row * strideOut) * typeBytes;
+        if (contiguousRows) {
+            std::memset(dst, 0, rowBytes);
+        } else {
+            for (LongType h = 0; h < hiddenDim; ++h) std::memset(dst + h * strideOutH * typeBytes, 0, typeBytes);
+        }
+    }
+
+    NDArray::registerPrimaryUse({unpadded, indices, cuSeqlens, maxSeqlen}, {hiddenStates, attentionMask});
     return Status::OK;
 }
 
@@ -225,31 +272,90 @@ CUSTOM_OP_IMPL(pad_input, 4, 1, false, 0, 0) {
     const LongType hiddenDim   = unpadded->sizeAt(1);
     const LongType batch       = batchSize->e<LongType>(0);
     const LongType maxSeq      = maxSeqLen->e<LongType>(0);
+    const LongType paddedRows  = batch * maxSeq;
 
-    // Zero-fill output
-    double zero = 0.0;
-    padded->assign(zero);
+    REQUIRE_TRUE(batch >= 0 && maxSeq >= 0, 0,
+        "pad_input: batch_size (%lld) and max_seq_len (%lld) must be non-negative",
+        (long long)batch, (long long)maxSeq);
+    REQUIRE_TRUE(indices->dataType() == DataType::INT64, 0,
+        "pad_input: indices must use INT64 storage");
+    REQUIRE_TRUE(indices->lengthOf() == totalTokens, 0,
+        "pad_input: indices length (%lld) != unpadded rows (%lld)",
+        (long long)indices->lengthOf(), (long long)totalTokens);
+    REQUIRE_TRUE(padded->dataType() == unpadded->dataType(), 0,
+        "pad_input: padded and unpadded data types differ");
+    REQUIRE_TRUE(padded->rankOf() == 3 && padded->sizeAt(0) == batch && padded->sizeAt(1) == maxSeq &&
+                     padded->sizeAt(2) == hiddenDim, 0,
+        "pad_input: padded must be [%lld, %lld, %lld]",
+        (long long)batch, (long long)maxSeq, (long long)hiddenDim);
+    // Out-of-range flat indices are clamped into [0, batch * max_seq_len - 1],
+    // the same rule pad_input_bp applies to its gather, so the pair stays
+    // adjoint and a bad index can never write outside `padded`. The clamp needs
+    // at least one padded row.
+    REQUIRE_TRUE(totalTokens == 0 || hiddenDim == 0 || paddedRows > 0, 0,
+        "pad_input: cannot scatter %lld tokens into an empty padded output",
+        (long long)totalTokens);
+    if (padded->lengthOf() == 0) return Status::OK;
+
+    // Host implementation in every artifact that runs it eagerly (the CUDA
+    // artifact compiles this TU with the host compiler). The primary-use
+    // bracket copies only when the device copy is newer and marks the output
+    // host-written; it is a no-op on CPU. The zero fill happens on the host
+    // below, so the output's stale device contents never need a copy back.
+    NDArray::preparePrimaryUse({padded}, {unpadded, indices});
 
     const LongType* idxPtr    = indices->bufferAsT<LongType>();
     const LongType typeBytes  = static_cast<LongType>(unpadded->sizeOfT());
     const LongType rowBytes   = hiddenDim * typeBytes;
 
-    // unpadded is C-order [totalTokens, hiddenDim]; padded is C-order [batch, maxSeq, hiddenDim]
-    const LongType strideUnpad    = unpadded->strideAt(0);  // hiddenDim elements per row
-    // indices[i] = b * maxSeq + s; padded[b,s,:] byte offset = flatIdx * strideAt(1) * typeBytes
-    const LongType paddedStrideBs = padded->strideAt(1);    // hiddenDim elements per (b,s) row
+    // View-safe addressing: every operand is mapped through its own strides
+    // relative to its (already view-shifted) buffer.
+    const LongType indexStride  = indices->strideAt(0);
+    const LongType unpadStrideT = unpadded->strideAt(0);
+    const LongType unpadStrideH = unpadded->strideAt(1);
+    const LongType padStrideB   = padded->strideAt(0);
+    const LongType padStrideS   = padded->strideAt(1);
+    const LongType padStrideH   = padded->strideAt(2);
+    // A row of hiddenDim elements is one contiguous span iff its stride is 1.
+    const bool contiguousRows = padStrideH == 1 && unpadStrideH == 1;
 
     auto srcBuf = reinterpret_cast<const char*>(unpadded->buffer());
     auto dstBuf = reinterpret_cast<char*>(padded->buffer());
 
+    // Zero-fill every padded row (an all-zero bit pattern is +0 for every float type).
     PRAGMA_OMP_PARALLEL_FOR
-    for (LongType i = 0; i < totalTokens; ++i) {
-        LongType flatIdx = idxPtr[i];  // b * maxSeq + s
-        const char* src = srcBuf + (i       * strideUnpad) * typeBytes;
-        char*       dst = dstBuf + (flatIdx * paddedStrideBs) * typeBytes;
-        std::memcpy(dst, src, rowBytes);
+    for (LongType row = 0; row < paddedRows; ++row) {
+        char* dst = dstBuf + ((row / maxSeq) * padStrideB + (row % maxSeq) * padStrideS) * typeBytes;
+        if (padStrideH == 1) {
+            std::memset(dst, 0, rowBytes);
+        } else {
+            for (LongType h = 0; h < hiddenDim; ++h) std::memset(dst + h * padStrideH * typeBytes, 0, typeBytes);
+        }
     }
 
+    // Scatter. Distinct in-range indices (what unpad_input produces) write
+    // distinct rows; duplicate indices write the same row with no ordering
+    // guarantee between them.
+    PRAGMA_OMP_PARALLEL_FOR
+    for (LongType i = 0; i < totalTokens; ++i) {
+        const LongType rawRow = idxPtr[i * indexStride];  // b * maxSeq + s
+        const LongType paddedRow =
+            rawRow < 0 ? 0 : (rawRow >= paddedRows ? paddedRows - 1 : rawRow);
+        const LongType b = paddedRow / maxSeq;
+        const LongType s = paddedRow % maxSeq;
+        const char* src = srcBuf + (i * unpadStrideT) * typeBytes;
+        char*       dst = dstBuf + (b * padStrideB + s * padStrideS) * typeBytes;
+        if (contiguousRows) {
+            std::memcpy(dst, src, rowBytes);
+        } else {
+            for (LongType h = 0; h < hiddenDim; ++h) {
+                std::memcpy(dst + h * padStrideH * typeBytes,
+                            src + h * unpadStrideH * typeBytes, typeBytes);
+            }
+        }
+    }
+
+    NDArray::registerPrimaryUse({padded}, {unpadded, indices});
     return Status::OK;
 }
 
@@ -302,15 +408,46 @@ CUSTOM_OP_IMPL(pad_input_bp, 2, 1, false, 0, 0) {
         "pad_input_bp: indices must be rank 1, got %d", indices->rankOf());
 
     const LongType totalTokens = indices->lengthOf();
+    const LongType batch       = gradPadded->sizeAt(0);
+    const LongType maxSeq      = gradPadded->sizeAt(1);
     const LongType hiddenDim   = gradPadded->sizeAt(2);
+    const LongType paddedRows  = batch * maxSeq;
+
+    REQUIRE_TRUE(indices->dataType() == DataType::INT64, 0,
+        "pad_input_bp: indices must use INT64 storage");
+    REQUIRE_TRUE(gradUnpadded->dataType() == gradPadded->dataType(), 0,
+        "pad_input_bp: grad_unpadded and grad_padded data types differ");
+    REQUIRE_TRUE(gradUnpadded->rankOf() == 2 && gradUnpadded->sizeAt(0) == totalTokens &&
+                     gradUnpadded->sizeAt(1) == hiddenDim, 0,
+        "pad_input_bp: grad_unpadded must be [%lld, %lld]",
+        (long long)totalTokens, (long long)hiddenDim);
+    // Out-of-range flat indices are clamped into [0, batch * max_seq_len - 1]
+    // (gather-family contract); the clamp needs at least one padded row.
+    REQUIRE_TRUE(totalTokens == 0 || hiddenDim == 0 || paddedRows > 0, 0,
+        "pad_input_bp: cannot gather %lld tokens from an empty grad_padded",
+        (long long)totalTokens);
+    if (totalTokens == 0 || hiddenDim == 0) return Status::OK;
+
+    // Host implementation in every artifact that runs it eagerly (the CUDA
+    // artifact compiles this TU with the host compiler). The primary-use
+    // bracket copies only when the device copy is newer and marks the output
+    // host-written; it is a no-op on CPU.
+    NDArray::preparePrimaryUse({gradUnpadded}, {gradPadded, indices});
 
     const LongType* idxPtr   = indices->bufferAsT<LongType>();
     const LongType typeBytes = static_cast<LongType>(gradPadded->sizeOfT());
     const LongType rowBytes  = hiddenDim * typeBytes;
 
-    // gradPadded is C-order [batch, maxSeq, hiddenDim]; gradUnpadded is C-order [totalTokens, hiddenDim]
-    const LongType strideGradPad   = gradPadded->strideAt(1);    // hiddenDim
-    const LongType strideGradUnpad = gradUnpadded->strideAt(0);  // hiddenDim
+    // View-safe addressing: every operand is mapped through its own strides
+    // relative to its (already view-shifted) buffer.
+    const LongType indexStride   = indices->strideAt(0);
+    const LongType padStrideB    = gradPadded->strideAt(0);
+    const LongType padStrideS    = gradPadded->strideAt(1);
+    const LongType padStrideH    = gradPadded->strideAt(2);
+    const LongType unpadStrideT  = gradUnpadded->strideAt(0);
+    const LongType unpadStrideH  = gradUnpadded->strideAt(1);
+    // A row of hiddenDim elements is one contiguous span iff its stride is 1.
+    const bool contiguousRows = padStrideH == 1 && unpadStrideH == 1;
 
     auto srcBuf = reinterpret_cast<const char*>(gradPadded->buffer());
     auto dstBuf = reinterpret_cast<char*>(gradUnpadded->buffer());
@@ -318,12 +455,24 @@ CUSTOM_OP_IMPL(pad_input_bp, 2, 1, false, 0, 0) {
     // Gather: for each token i, copy from grad_padded at flat position indices[i]
     PRAGMA_OMP_PARALLEL_FOR
     for (LongType i = 0; i < totalTokens; ++i) {
-        LongType flatIdx = idxPtr[i];  // b * maxSeq + s
-        const char* src = srcBuf + (flatIdx * strideGradPad)   * typeBytes;
-        char*       dst = dstBuf + (i       * strideGradUnpad) * typeBytes;
-        std::memcpy(dst, src, rowBytes);
+        const LongType rawRow = idxPtr[i * indexStride];  // b * maxSeq + s
+        const LongType paddedRow =
+            rawRow < 0 ? 0 : (rawRow >= paddedRows ? paddedRows - 1 : rawRow);
+        const LongType b = paddedRow / maxSeq;
+        const LongType s = paddedRow % maxSeq;
+        const char* src = srcBuf + (b * padStrideB + s * padStrideS) * typeBytes;
+        char*       dst = dstBuf + (i * unpadStrideT) * typeBytes;
+        if (contiguousRows) {
+            std::memcpy(dst, src, rowBytes);
+        } else {
+            for (LongType h = 0; h < hiddenDim; ++h) {
+                std::memcpy(dst + h * unpadStrideH * typeBytes,
+                            src + h * padStrideH * typeBytes, typeBytes);
+            }
+        }
     }
 
+    NDArray::registerPrimaryUse({gradUnpadded}, {gradPadded, indices});
     return Status::OK;
 }
 

@@ -30,6 +30,7 @@
 #include <execution/LaunchContext.h>
 #include <graph/Context.h>
 #include <helpers/ShapeBuilders.h>
+#include <system/common.h>
 
 // ---------------------------------------------------------------------------
 // Standalone SDX helpers — replace the 6 NativeOps.h functions that
@@ -915,6 +916,7 @@ sdx_status_t validateTensor(const sdx_tensor_view_t& tensor, std::string* errorO
     dtype = sd::DataTypeUtils::fromInt(tensor.dtype);
   } catch (...) {
     *errorOut = "Unsupported tensor dtype code: " + std::to_string(tensor.dtype);
+    safeSetErrorContext(1, errorOut->c_str());
     return SDX_STATUS_INVALID_ARGUMENT;
   }
 
@@ -966,6 +968,7 @@ sdx_status_t wrapTensorView(const sdx_tensor_view_t& tensor, std::unique_ptr<sd:
     dtype = sd::DataTypeUtils::fromInt(tensor.dtype);
   } catch (...) {
     *errorOut = "Unsupported tensor dtype code: " + std::to_string(tensor.dtype);
+    safeSetErrorContext(1, errorOut->c_str());
     return SDX_STATUS_INVALID_ARGUMENT;
   }
 
@@ -1016,10 +1019,12 @@ sdx_status_t wrapTensorView(const sdx_tensor_view_t& tensor, std::unique_ptr<sd:
     *outArray = std::move(array);
     return SDX_STATUS_OK;
   } catch (const std::exception& e) {
+    safeSetErrorContext(1, e.what());
     delete[] shapeInfo;
     *errorOut = std::string("Failed to wrap tensor view: ") + e.what();
     return SDX_STATUS_EXECUTION_FAILED;
   } catch (...) {
+    safeSetErrorContext(1, "Failed to wrap tensor view");
     delete[] shapeInfo;
     *errorOut = "Failed to wrap tensor view";
     return SDX_STATUS_EXECUTION_FAILED;
@@ -1688,10 +1693,12 @@ static sdx_status_t runInternal(
       try {
         sd::AffinityManager::setCurrentDevice(electedDeviceId);
       } catch (const std::exception& e) {
+        safeSetErrorContext(1, e.what());
         setContextError(context, std::string("Failed to switch to device ") +
                         std::to_string(electedDeviceId) + ": " + e.what());
         return SDX_STATUS_EXECUTION_FAILED;
       } catch (...) {
+        safeSetErrorContext(1, "Failed to switch execution device");
         setContextError(context, "Failed to switch to device " + std::to_string(electedDeviceId));
         return SDX_STATUS_EXECUTION_FAILED;
       }
@@ -1742,6 +1749,7 @@ static sdx_status_t runInternal(
         context->input_wrappers[idx] = std::make_unique<sd::NDArray>(
             source->dataBuffer(), source->shapeInfo(), source->getContext(), source->offset());
       } catch (const std::exception& e) {
+        safeSetErrorContext(1, e.what());
         setContextError(context, std::string("runOwnedArrays failed to bind input: ") + e.what());
         return SDX_STATUS_EXECUTION_FAILED;
       }
@@ -1834,10 +1842,12 @@ static sdx_status_t runInternal(
             context->input_wrappers[idx] = std::move(migrated);
             anyInputChanged = true;
           } catch (const std::exception& e) {
+            safeSetErrorContext(1, e.what());
             setContextError(context, "Cross-device migration failed for input[" +
                             std::to_string(i) + "]: " + e.what());
             return SDX_STATUS_EXECUTION_FAILED;
           } catch (...) {
+            safeSetErrorContext(1, "Cross-device input migration failed");
             setContextError(context, "Cross-device migration failed for input[" + std::to_string(i) + "]");
             return SDX_STATUS_EXECUTION_FAILED;
           }
@@ -1926,6 +1936,10 @@ static sdx_status_t runInternal(
   // Keep SDX input mapping, serialization, reporting and output-copy ownership
   // identical; only the native plan entry changes. Admission remains plan-owned.
   const char* nativeEntry = steadyState ? "executeSteadyStatePlan" : "executeDynamicShapePlan";
+  // Random slots draw from (and advance) this SDX context's generator across runs; the plan
+  // disarms the binding on every exit, so it is armed before every execution.
+  reinterpret_cast<sd::graph::NativeDynamicShapePlan*>(context->plan_handle)
+      ->bindRandomGenerator(&context->graph_context->randomGenerator());
   int execCode = steadyState
       ? executeSteadyStatePlan(context->plan_handle, context->graph_context, execStream)
       : executeDynamicShapePlan(context->plan_handle, context->graph_context, execStream);
@@ -2344,11 +2358,13 @@ SDX_API sdx_status_t sdxGetOutputTensor(
     out_tensor->device_type = static_cast<int32_t>(SDX_DEVICE_HOST);
     out_tensor->device_id = -1;
   } catch (const std::exception& e) {
+    safeSetErrorContext(1, e.what());
     setContextError(
         context,
         std::string("sdxGetOutputTensor failed: ") + e.what());
     return SDX_STATUS_EXECUTION_FAILED;
   } catch (...) {
+    safeSetErrorContext(1, "sdxGetOutputTensor failed");
     setContextError(context, "sdxGetOutputTensor failed");
     return SDX_STATUS_EXECUTION_FAILED;
   }
@@ -2445,6 +2461,7 @@ sdx_status_t runOwnedArrays(
       view.device_type = static_cast<int32_t>(SDX_DEVICE_HOST);
       view.device_id = -1;
     } catch (const std::exception& e) {
+      safeSetErrorContext(1, e.what());
       setContextError(
           context, std::string("runOwnedArrays failed to expose input: ") +
                        e.what());

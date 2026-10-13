@@ -27,6 +27,8 @@ import org.nd4j.linalg.api.memory.pointers.PagedPointer;
 import org.nd4j.linalg.vulkan.bindings.Nd4jVulkan;
 import org.nd4j.nativeblas.OpaqueDataBuffer;
 
+import java.io.DataOutputStream;
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Collection;
@@ -93,9 +95,15 @@ public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, H
             bindPrimaryPointer();
         }
         nativeOps.dbTickHostWrite(ptrDataBuffer);
-        this.ownerDevice = special == null
-                ? DeviceDescriptor.cpu()
-                : vulkanDevice(targetDevice());
+        // Mirrors BaseCudaDataBuffer's contract: ownerDevice always identifies the
+        // owning GPU device, regardless of which side (host/device) was written
+        // most recently. Host/device freshness is tracked separately via the
+        // native dbTickHostWrite/dbTickDeviceWrite/dbIsPrimaryActual/dbIsSpecialActual
+        // state, not via ownerDevice. Reporting a CPU owner here (the previous
+        // special == null branch) made getArrayDevice()/DeviceAwareOpExecutioner
+        // routing treat every host-written Vulkan buffer as CPU-owned and send it
+        // to the CPU backend executioner instead of the Vulkan one.
+        this.ownerDevice = vulkanDevice(targetDevice());
     }
 
     public VulkanDataBuffer(ByteBuffer source, DataType dataType, long length) {
@@ -356,7 +364,11 @@ public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, H
 
     private void hostWritten() {
         nativeOps.dbTickHostWrite(ptrDataBuffer);
-        ownerDevice = DeviceDescriptor.cpu();
+        // Do not reassign ownerDevice to CPU here - see the constructor's comment
+        // above. A host write only flips host/device freshness (tracked natively),
+        // it never changes which GPU owns the buffer, matching
+        // BaseCudaDataBuffer.markHostDirty()/syncToPrimary() which also leave
+        // ownerDevice untouched.
     }
 
     @Override
@@ -422,28 +434,65 @@ public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, H
         return result;
     }
 
+    // The *Unsynced accessors back BaseDataBuffer's bulk readers (asFloat,
+    // asDouble, asInt, asLong, asBoolean, write), which synchronize the host
+    // view ONCE before the element loop, as BaseCudaDataBuffer does. Syncing
+    // per element made every bulk read cost one native sync round trip per
+    // element.
     @Override
     protected double getDoubleUnsynced(long index) {
-        synchronizeHostView();
         return super.getDouble(index);
     }
 
     @Override
     protected float getFloatUnsynced(long index) {
-        synchronizeHostView();
         return super.getFloat(index);
     }
 
     @Override
     protected long getLongUnsynced(long index) {
-        synchronizeHostView();
         return super.getLong(index);
     }
 
     @Override
     protected int getIntUnsynced(long index) {
-        synchronizeHostView();
         return super.getInt(index);
+    }
+
+    @Override
+    public boolean[] asBoolean() {
+        synchronizeHostView();
+        return super.asBoolean();
+    }
+
+    @Override
+    public float[] asFloat() {
+        synchronizeHostView();
+        return super.asFloat();
+    }
+
+    @Override
+    public double[] asDouble() {
+        synchronizeHostView();
+        return super.asDouble();
+    }
+
+    @Override
+    public int[] asInt() {
+        synchronizeHostView();
+        return super.asInt();
+    }
+
+    @Override
+    public long[] asLong() {
+        synchronizeHostView();
+        return super.asLong();
+    }
+
+    @Override
+    public void write(DataOutputStream out) throws IOException {
+        synchronizeHostView();
+        super.write(out);
     }
 
     @Override
@@ -602,11 +651,7 @@ public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, H
 
     VulkanDataBuffer duplicateToDevice(int destinationDevice) {
         int sourceDevice = targetDevice();
-        if (!affinityManager.isPeerCopyAllowed(sourceDevice, destinationDevice)) {
-            throw new UnsupportedOperationException(
-                    "Vulkan peer copy is unavailable from device " + sourceDevice
-                            + " to device " + destinationDevice);
-        }
+        affinityManager.validateDeviceCopy(sourceDevice, destinationDevice);
 
         ensureAvailableOn(vulkanDevice(sourceDevice));
         checkNativeError("preparing source buffer for device copy");
@@ -643,10 +688,27 @@ public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, H
             throw new UnsupportedOperationException(
                     "Workspace-owned Vulkan buffers cannot be reallocated in place");
         }
+        long oldLength = this.length;
+        // Native expand copies only the host copy into the new allocation, so a device-side write that never
+        // reached the host would be lost. Graph execution skips the download, so refuse rather than copy stale data.
+        synchronizeHostView();
+        Pointer special = ptrDataBuffer.specialBuffer();
+        if (oldLength > 0 && special != null && !special.isNull() && nativeOps.dbLocality(ptrDataBuffer) > 0) {
+            throw new IllegalStateException(
+                    "reallocate: the host copy could not be synchronized (graph execution in progress)");
+        }
         ptrDataBuffer.expand(newLength);
         this.length = newLength;
         this.underlyingLength = newLength;
         bindPrimaryPointer();
+        if (newLength > oldLength) {
+            // Expand leaves a grown tail uninitialized, and a shrink keeps the old allocation, so growing back
+            // would resurface dropped values. Zero everything past the kept elements on the host.
+            long keptBytes = Math.multiplyExact(oldLength, getElementSize());
+            long tailBytes = Math.multiplyExact(newLength - oldLength, getElementSize());
+            Pointer.memset(new PagedPointer(pointer, tailBytes, keptBytes), 0, tailBytes);
+            hostWritten();
+        }
         return this;
     }
 
@@ -670,6 +732,19 @@ public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, H
 
     @Override
     public Deallocator deallocator() {
+        // Lazily bridge to the native OpaqueDataBuffer#closeBuffer() facade the
+        // first time something (BaseDataBuffer.release(), i.e. an explicit
+        // close()) actually needs a Deallocator -- mirrors
+        // BaseCpuDataBuffer#deallocator()/BaseCudaDataBuffer#deallocator().
+        // Without this, `deallocator` stays permanently null (nothing else in
+        // this class ever assigns it) and release() silently skips deallocate()
+        // entirely: released flips true, the phantom-ref bookkeeping entry is
+        // dropped, but the native buffer is never freed. See VulkanDeallocator's
+        // class doc for the full story.
+        if (deallocator != null) {
+            return deallocator;
+        }
+        deallocator = new VulkanDeallocator(this);
         return deallocator;
     }
 
@@ -732,11 +807,15 @@ public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, H
     public void markValidOn(DeviceDescriptor device) {
         validatePlacement(device);
         if (device.getDeviceType() == DeviceType.CPU) {
+            // Matches BaseCudaDataBuffer.markValidOn(CPU): only the host-side
+            // freshness flag changes. ownerDevice stays the owning GPU device -
+            // it must never become CPU, or DeviceAwareOpExecutioner routing will
+            // send this buffer's op to the CPU backend instead of Vulkan.
             nativeOps.dbTickHostWrite(ptrDataBuffer);
         } else {
             nativeOps.dbTickDeviceWrite(ptrDataBuffer);
+            ownerDevice = device;
         }
-        ownerDevice = device;
     }
 
     @Override
@@ -744,10 +823,12 @@ public class VulkanDataBuffer extends BaseDataBuffer implements Deallocatable, H
         validatePlacement(device);
         if (device.getDeviceType() == DeviceType.CPU) {
             nativeOps.dbTickDeviceWrite(ptrDataBuffer);
-            ownerDevice = vulkanDevice(targetDevice());
         } else {
+            // Matches BaseCudaDataBuffer.markInvalidOn(GPU): freshness flag only.
+            // Do not demote ownerDevice to CPU just because the device-side copy
+            // is stale - the buffer is still owned by (and will be refreshed on)
+            // its Vulkan device.
             nativeOps.dbTickHostWrite(ptrDataBuffer);
-            ownerDevice = DeviceDescriptor.cpu();
         }
     }
 

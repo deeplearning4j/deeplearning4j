@@ -26,6 +26,7 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.TestInfo;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.nd4j.autodiff.samediff.SDIndex;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.validation.OpValidation;
@@ -41,12 +42,14 @@ import org.nd4j.linalg.api.ops.impl.layers.convolution.Pooling2D;
 import org.nd4j.linalg.api.ops.impl.layers.convolution.Pooling2DDerivative;
 import org.nd4j.linalg.api.ops.impl.layers.convolution.config.*;
 import org.nd4j.linalg.api.ops.impl.layers.recurrent.GRU;
+import org.nd4j.linalg.api.ops.impl.layers.recurrent.SRU;
 import org.nd4j.linalg.api.ops.impl.layers.recurrent.config.LSTMActivations;
 import org.nd4j.linalg.api.ops.impl.layers.recurrent.config.LSTMDataFormat;
 import org.nd4j.linalg.api.ops.impl.layers.recurrent.config.LSTMDirectionMode;
 import org.nd4j.linalg.api.ops.impl.layers.recurrent.config.LSTMLayerConfig;
 import org.nd4j.linalg.api.ops.impl.layers.recurrent.outputs.LSTMLayerOutputs;
 import org.nd4j.linalg.api.ops.impl.layers.recurrent.weights.LSTMLayerWeights;
+import org.nd4j.linalg.api.ops.impl.layers.recurrent.weights.SRUWeights;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.LayerNorm;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.Standardize;
 import org.nd4j.linalg.api.shape.Shape;
@@ -201,8 +204,6 @@ public class TestLayerOpValidation extends BaseOpValidation {
         //avg pool, batch norm, conv2d, max pool 2d, pooling2d, upsampling
         //Tested elsewhere: deconv2d, depthwise2d, LRN, sconv2d
 
-        Nd4j.getEnvironment().setDebug(true);
-        Nd4j.getEnvironment().setVerbose(true);
         Nd4j.getRandom().setSeed(12345);
 
         int[][] inputSizes = new int[][]{{1, 3, 8, 8}}; //, {3, 6, 12, 12}};
@@ -378,6 +379,58 @@ public class TestLayerOpValidation extends BaseOpValidation {
 
         }
         assertEquals(0, failed.size(),failed.toString());
+    }
+
+    /**
+     * lrn_bp must back-propagate a NON-uniform upstream gradient g:
+     * dx_j = g_j f_j^-beta - 2 alpha beta x_j sum_{|i-j|<=depth} g_i x_i f_i^(-beta-1),
+     * with f_i = bias + alpha sum_{|s-i|<=depth} x_s^2 along the last axis. A mean or sum loss feeds a uniform g, which
+     * cannot tell this apart from g_j (f_j^-beta - 2 alpha beta x_j sum x_i f_i^(-beta-1)); the loss sum(w * lrn(x)) with
+     * a varying w can.
+     */
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testLrnNonUniformUpstreamGradient(Nd4jBackend backend) {
+        // Hand-computed row: x = {1, -2, 3, 0.5}, w = {0.5, -1, 2, 1.5}, depth 1, bias 2, alpha 0.5, beta 0.75.
+        // f = {4.5, 9, 8.625, 6.625}; dx_0 = 0.5 * 4.5^-0.75 - 0.75 * (0.5 * 4.5^-1.75 + 2 * 9^-1.75) = 0.1027838105
+        SameDiff sdHand = SameDiff.create();
+        SDVariable xHand = sdHand.var("in", Nd4j.createFromArray(1.0, -2.0, 3.0, 0.5).reshape(1, 1, 1, 4));
+        SDVariable wHand = sdHand.constant("w", Nd4j.createFromArray(0.5, -1.0, 2.0, 1.5).reshape(1, 1, 1, 4));
+        SDVariable outHand = sdHand.cnn().localResponseNormalization(xHand, LocalResponseNormalizationConfig.builder()
+                .depth(1)
+                .bias(2)
+                .alpha(0.5)
+                .beta(0.75)
+                .build());
+        sdHand.sum("loss", outHand.mul(wHand));
+        sdHand.setLossVariables("loss");
+        INDArray gradHand = sdHand.calculateGradients(Collections.emptyMap(), "in").get("in");
+        INDArray expectedHand = Nd4j.createFromArray(0.1027838105, 0.1329743918, -0.07152058689, 0.3011335405)
+                .reshape(1, 1, 1, 4);
+        assertTrue(expectedHand.equalsWithEps(gradHand, 1e-8), "lrn_bp hand-computed row: " + gradHand);
+
+        // Finite-difference gradient check over many rows with a depth-2 window and a varying upstream weight.
+        Nd4j.getRandom().setSeed(12345);
+        long[] shape = {2, 3, 4, 6};
+        long length = 2 * 3 * 4 * 6;
+        SameDiff sd = SameDiff.create();
+        SDVariable in = sd.var("in", Nd4j.rand(DataType.DOUBLE, shape).subi(0.5).muli(4));
+        INDArray wArr = Transforms.sin(Nd4j.linspace(0.3, 0.3 + 0.7 * (length - 1), length, DataType.DOUBLE))
+                .addi(Nd4j.linspace(0.0, 1.0, length, DataType.DOUBLE))
+                .reshape(shape);
+        SDVariable w = sd.constant("w", wArr);
+        SDVariable out = sd.cnn().localResponseNormalization(in, LocalResponseNormalizationConfig.builder()
+                .depth(2)
+                .bias(1.5)
+                .alpha(0.3)
+                .beta(0.75)
+                .build());
+        sd.sum("loss", out.mul(w));
+        sd.setLossVariables("loss");
+
+        TestCase tc = new TestCase(sd).gradientCheck(true);
+        String error = OpValidation.validate(tc);
+        assertNull(error, error);
     }
 
     @ParameterizedTest
@@ -1328,8 +1381,6 @@ public class TestLayerOpValidation extends BaseOpValidation {
     public void testLayerNorm4d(Nd4jBackend backend) {
         int mb = 3;
         int ch = 4;
-        Nd4j.getExecutioner().enableVerboseMode(true);
-        Nd4j.getExecutioner().enableDebugMode(true);
         for (boolean nchw : new boolean[]{true, false}) {
             double eps = 0.0;
             INDArray x = Nd4j.rand(DataType.DOUBLE, nchw ? new long[]{mb, ch, 8, 8} : new long[]{mb, 8, 8, ch});
@@ -1706,8 +1757,6 @@ public class TestLayerOpValidation extends BaseOpValidation {
         //  T2NS: 3 = [timeLength, 2, numExamples, inOutSize] (for ONNX)
 
 
-        Nd4j.getExecutioner().enableDebugMode(true);
-        Nd4j.getExecutioner().enableVerboseMode(true);
         for (boolean useCLast : new boolean[]{false, true}) {
             for (boolean useYLast : new boolean[]{false, true}) {
 
@@ -1754,7 +1803,7 @@ public class TestLayerOpValidation extends BaseOpValidation {
                         .testName("cLast=" + cLast + ", yLast=" + yLast)
                 );
 
-                System.out.println("cLast=" + cLast + ", yLast=" + yLast + " grad check: " + err);
+                assertNull(err, err);
             }
         }
 
@@ -1824,8 +1873,6 @@ public class TestLayerOpValidation extends BaseOpValidation {
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void LSTMLayerTestCase3(Nd4jBackend backend) {
-        Nd4j.getExecutioner().enableDebugMode(true);
-        Nd4j.getExecutioner().enableVerboseMode(true);
         int bS = 5;
         int nIn = 3;
         int numUnits = 7;
@@ -1889,8 +1936,6 @@ public class TestLayerOpValidation extends BaseOpValidation {
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void LSTMLayerTestCase3Array(Nd4jBackend backend) {
-        Nd4j.getExecutioner().enableDebugMode(true);
-        Nd4j.getExecutioner().enableVerboseMode(true);
         int bS = 5;
         int nIn = 3;
         int numUnits = 7;
@@ -1975,7 +2020,102 @@ public class TestLayerOpValidation extends BaseOpValidation {
 
     }
 
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void SRUTestCase(Nd4jBackend backend) {
+        int bS = 2;
+        int inSize = 3;
+        int time = 4;
 
+        SameDiff sd = SameDiff.create();
+
+        SDVariable x = sd.var("x", Nd4j.randn(DataType.DOUBLE, bS, inSize, time));
+        SDVariable c0 = sd.var("c0", Nd4j.randn(DataType.DOUBLE, bS, inSize));
+        SDVariable w = sd.var("w", Nd4j.randn(DataType.DOUBLE, 3 * inSize, inSize));
+        SDVariable b = sd.var("b", Nd4j.randn(DataType.DOUBLE, 2 * inSize));
+
+        SRUWeights weights = SRUWeights.builder().weights(w).bias(b).build();
+        SDVariable out = new SRU(sd, x, c0, null, weights).outputVariable();
+
+        assertArrayEquals(new long[]{bS, inSize, time}, out.eval().shape());
+
+        sd.setLossVariables(out.std(true));
+        String err = OpValidation.validate(new TestCase(sd)
+                .gradientCheck(true)
+        );
+
+        assertNull(err);
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void SRUTestCaseMasked(Nd4jBackend backend) {
+        int bS = 2;
+        int inSize = 3;
+        int time = 4;
+
+        SameDiff sd = SameDiff.create();
+
+        SDVariable x = sd.var("x", Nd4j.randn(DataType.DOUBLE, bS, inSize, time));
+        SDVariable c0 = sd.var("c0", Nd4j.randn(DataType.DOUBLE, bS, inSize));
+        SDVariable w = sd.var("w", Nd4j.randn(DataType.DOUBLE, 3 * inSize, inSize));
+        SDVariable b = sd.var("b", Nd4j.randn(DataType.DOUBLE, 2 * inSize));
+        // The dropout mask is a fixed, non-trainable pattern (SRU.doDiff returns a zero
+        // gradient for it, mirroring GRU's treatment of its own non-differentiable trailing
+        // inputs) -- declared as a constant, not a variable, so GradCheckUtil does not attempt
+        // to numerically verify a gradient for it (only VARIABLE/PLACEHOLDER-typed FP variables
+        // are checked; see GradCheckUtil#checkGradients).
+        SDVariable mask = sd.constant("mask", Nd4j.ones(DataType.DOUBLE, bS, inSize));
+
+        SRUWeights weights = SRUWeights.builder().weights(w).bias(b).build();
+        SDVariable out = new SRU(sd, x, c0, mask, weights).outputVariable();
+
+        assertArrayEquals(new long[]{bS, inSize, time}, out.eval().shape());
+
+        sd.setLossVariables(out.std(true));
+        String err = OpValidation.validate(new TestCase(sd)
+                .gradientCheck(true)
+        );
+
+        assertNull(err);
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void SRUTestCaseInteriorCellStateGradient(Nd4jBackend backend) {
+        int bS = 2;
+        int inSize = 3;
+        int time = 4;
+
+        SameDiff sd = SameDiff.create();
+
+        SDVariable x = sd.var("x", Nd4j.randn(DataType.DOUBLE, bS, inSize, time));
+        SDVariable c0 = sd.var("c0", Nd4j.randn(DataType.DOUBLE, bS, inSize));
+        SDVariable w = sd.var("w", Nd4j.randn(DataType.DOUBLE, 3 * inSize, inSize));
+        SDVariable b = sd.var("b", Nd4j.randn(DataType.DOUBLE, 2 * inSize));
+
+        SRUWeights weights = SRUWeights.builder().weights(w).bias(b).build();
+        SDVariable[] outputs = new SRU(sd, x, c0, null, weights).outputVariables();
+        SDVariable h = outputs[0];
+        SDVariable c = outputs[1];
+
+        assertArrayEquals(new long[]{bS, inSize, time}, h.eval().shape());
+
+        // Consume c at an INTERIOR time step (time=4, so index 1 is neither the first (0) nor
+        // the last (3) step). Before sru_bp's rank-3 inGradCt fix, SRU#doDiff sliced
+        // grads.get(1) (the cotangent of this op's c output) down to only its last time step
+        // before handing it to SRUBp, so this interior cotangent was silently dropped and the
+        // gradients wrt x/w/b/c0 below were wrong -- this gradient check fails on that old code
+        // and passes once SRU#doDiff passes the full rank-3 cotangent through to sru_bp.
+        SDVariable interiorC = c.get(SDIndex.all(), SDIndex.all(), SDIndex.point(1));
+        sd.setLossVariables(h.std(true).add(interiorC.std(true)));
+
+        String err = OpValidation.validate(new TestCase(sd)
+                .gradientCheck(true)
+        );
+
+        assertNull(err);
+    }
 
 
 }

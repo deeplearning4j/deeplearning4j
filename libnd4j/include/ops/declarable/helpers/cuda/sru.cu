@@ -129,7 +129,9 @@ void sruTimeLoop(LaunchContext* context, NDArray* x, NDArray* c0, NDArray* w, ND
 
   const int time = x->sizeAt(2);
 
-  NDArray ct_1(*c0);
+  // dup, not the copy constructor: that makes a view of c0, and the per-step assign below
+  // would overwrite the c0 input with the cell states.
+  auto ct_1 = c0->dup();
 
   // loop through time steps
   for (int t = 0; t < time; ++t) {
@@ -137,14 +139,15 @@ void sruTimeLoop(LaunchContext* context, NDArray* x, NDArray* c0, NDArray* w, ND
     auto ht = (*h)({0, 0, 0, 0, t, t + 1});
     auto ct = (*c)({0, 0, 0, 0, t, t + 1});
 
-    sruCell(context, xt, &ct_1, wT, b, ht, ct);
-    ct_1.assign(ct);
+    sruCell(context, xt, ct_1, wT, b, ht, ct);
+    ct_1->assign(ct);
 
     delete xt;
     delete ht;
     delete ct;
   }
 
+  delete ct_1;
   delete wT;
 }
 
@@ -338,8 +341,6 @@ void sruBI(LaunchContext* context, NDArray* x, NDArray* w, NDArray* b, NDArray* 
   // U = x * w
   auto wi = mmul(*x, *w);  //  U [time x bS x 6*K]
 
-  PointersManager manager(context, "sru_bi");
-
   dim3 sruBiDims2 = sruBiDims(x->sizeAt(1) * x->sizeAt(2),x->rankOf());
   NDArray::prepareSpecialUse({ht, ct}, {x, wi, b, c0, mask});
   BUILD_SINGLE_SELECTOR(
@@ -351,8 +352,7 @@ void sruBI(LaunchContext* context, NDArray* x, NDArray* w, NDArray* b, NDArray* 
       SD_FLOAT_TYPES);
   NDArray::registerSpecialUse({ht, ct}, {x, wi, b, c0, mask});
 
-  manager.synchronize();
-
+  // wi's device free is ordered after the kernel that reads it (DataBuffer free ordering).
   delete wi;
 }
 
@@ -629,8 +629,6 @@ void sruBIBP(LaunchContext* context, NDArray* x, NDArray* w, NDArray* b, NDArray
   NDArray gradBias(x->ordering(), gradBiasShape, x->dataType(), context);
   NDArray gradWi(x->ordering(), gradWiShape, x->dataType(), context);
 
-  PointersManager manager(context, "sru_bi_bp");
-
   const int threadsPerBlock = SD_MAX_NUM_THREADS / 4;
   const int blocksPerGrid = (x->sizeAt(1) * x->sizeAt(2) + threadsPerBlock - 1) /
                             threadsPerBlock;  // loop through last two dimensions of x array -> bS, 2*K
@@ -648,8 +646,7 @@ void sruBIBP(LaunchContext* context, NDArray* x, NDArray* w, NDArray* b, NDArray
           gradC0->specialBuffer(), gradC0->specialShapeInfo()),
       SD_FLOAT_TYPES);
   NDArray::registerSpecialUse({gradI, &gradWi, &gradBias, gradC0}, {x, wi, b, c0, ct, gradCt, gradHt, mask});
-
-  manager.synchronize();
+  // No sync: the reduction and mmul below consume gradBias/gradWi on the device, stream-ordered.
 
 
   std::vector<LongType> dims2 = {0};

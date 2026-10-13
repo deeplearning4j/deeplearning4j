@@ -72,7 +72,7 @@ object OnnxExporter {
         }
 
         // Export training state if requested
-        if (config.includeTrainingState && sameDiff.trainingConfig != null) {
+        if (config.isIncludeTrainingState && sameDiff.trainingConfig != null) {
             val trainingFile = File(outputFile.absolutePath + ".training")
             TrainingStateExporter.export(sameDiff, trainingFile)
         }
@@ -178,24 +178,24 @@ object OnnxExporter {
     private fun getTopologicallySortedOps(sameDiff: SameDiff): List<SameDiffOp> {
         val ops = sameDiff.ops
         val visited = mutableSetOf<String>()
+        val visiting = mutableSetOf<String>()
         val result = mutableListOf<SameDiffOp>()
 
         fun visit(opName: String) {
             if (opName in visited) return
-            visited.add(opName)
+            check(visiting.add(opName)) { "Cannot export cyclic SameDiff graph: operation '$opName'" }
+            val op = ops[opName]
+                ?: throw IllegalStateException("Cannot export graph: missing producer operation '$opName'")
 
-            val op = ops[opName] ?: return
-
-            // Visit input ops first
+            // outputOfOp is the producer; inputsForOp contains consumers, not dependencies.
             op.inputsToOp?.forEach { inputVarName ->
                 val inputVar = sameDiff.variables[inputVarName]
-                inputVar?.inputsForOp?.forEach { inputOpName ->
-                    if (!inputOpName.isNullOrEmpty()) {
-                        visit(inputOpName)
-                    }
-                }
+                    ?: throw IllegalStateException("Cannot export '${op.name}': missing input '$inputVarName'")
+                inputVar.outputOfOp?.takeIf { it.isNotEmpty() }?.let { visit(it) }
             }
 
+            visiting.remove(opName)
+            visited.add(opName)
             result.add(op)
         }
 
@@ -238,14 +238,7 @@ object OnnxExporter {
                     val tensorProto = OnnxTensorUtils.toTensorProto(arr, variable.name())
                     graphBuilder.addInitializer(tensorProto)
 
-                    // Also add to inputs for compatibility with some runtimes
-                    val valueInfo = createValueInfoProto(
-                        variable.name(),
-                        arr.shape(),
-                        arr.dataType()
-                    )
-                    graphBuilder.addInput(valueInfo)
-
+                    // Opset >= 13: constants are initializer-only, not caller-supplied graph inputs.
                     logger.debug("Added initializer: {} with shape {}", variable.name(), arr.shape().contentToString())
                 }
             }
@@ -276,10 +269,9 @@ object OnnxExporter {
 
             // Get ONNX op name from mapper
             val onnxOpName = SameDiffToOnnxOpMapper.getOnnxOpName(opName)
-            if (onnxOpName == null) {
-                logger.warn("No ONNX mapping found for operation: {}. Skipping.", opName)
-                continue
-            }
+                ?: throw IllegalStateException(
+                    "Cannot export op '${op.name}' ($opName) to ONNX: no ONNX mapping exists for it. " +
+                            "Dropping it would produce a disconnected model.")
 
             // Build the node
             val nodeProto = buildNode(sameDiff, op, onnxOpName, config)
@@ -316,6 +308,13 @@ object OnnxExporter {
             val attributes = SameDiffToOnnxOpMapper.createAttributes(sameDiff, op.op, op.op.opName())
             attributes.forEach { attr ->
                 addAttribute(attr)
+            }
+            if (op.op.opName() == "cast") {
+                // Cast.iArgs uses FlatBuffers dtype codes, not ONNX TensorProto.DataType codes.
+                val outputName = op.outputsOfOp?.singleOrNull()
+                    ?: throw IllegalArgumentException("Cast '${op.name}' must have one output")
+                val dtype = sameDiff.getVariable(outputName).dataType()
+                addAttribute(exportIntAttribute("to", convertToOnnxDataType(dtype).number.toLong()))
             }
         }
     }
@@ -420,7 +419,9 @@ object OnnxExporter {
 
         sameDiff.ops.values.forEach { op ->
             val opName = op.op.opName()
-            if (!SameDiffToOnnxOpMapper.isSupported(opName)) {
+            // Match buildNodes: a hook can lower an op absent from the one-node mapper.
+            // Individual shape/type/argument contracts are checked by the hook during export.
+            if (PostExportHookRegistry.findHook(opName) == null && !SameDiffToOnnxOpMapper.isSupported(opName)) {
                 unsupported.add(opName)
             }
         }

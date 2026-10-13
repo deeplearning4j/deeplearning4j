@@ -20,16 +20,22 @@
 #include <graph/gpu/NvrtcGraphBackend.h>
 #include <graph/DspDiagnostics.h>
 #include <graph/gpu/GpuKernelLauncher.h>
+#include <graph/gpu/NvrtcEagerMath.h>
 #include <graph/gpu/OpCategoryTable.h>
+#include <helpers/DebugHelper.h>
 #include <system/common.h>
 
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <nvrtc.h>
 
+#include <climits>
 #include <mutex>
 #include <sstream>
+#include <string>
+#include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace sd {
 namespace graph {
@@ -53,9 +59,97 @@ NvrtcGraphBackend::~NvrtcGraphBackend() {
 
 // ---- Availability ----
 
+// NVRTC is linked into every CUDA build, so its presence proves nothing about
+// this lane. The lane works only when the driver loads the CUBIN compileSegment
+// emits (a PTX-translating driver such as ZLUDA does not load SASS). Probe once
+// per device with the production compile options: compile, load, and resolve a
+// trivial kernel. No launch and no synchronization; the probe module is never
+// unloaded (cuModuleUnload synchronizes) and is released with the context.
 bool NvrtcGraphBackend::isAvailable() const {
-  // NVRTC is always available on CUDA builds (ships with toolkit)
-  return true;
+  static std::mutex probeMtx;
+  static std::unordered_map<int, bool> probedDevices;
+
+  int device = -1;
+  if (cudaGetDevice(&device) != cudaSuccess) {
+    cudaGetLastError();
+    DSP_DIAG(BACKEND, "NvrtcGraphBackend: unavailable: no current CUDA device");
+    return false;
+  }
+
+  std::lock_guard<std::mutex> lock(probeMtx);
+  auto it = probedDevices.find(device);
+  if (it != probedDevices.end()) return it->second;
+
+  // Module loading is not legal inside a capture region. Resolution precedes
+  // capture, so an unprobed device here is reported unavailable without
+  // recording a verdict; the next resolution outside capture probes it.
+  if (DebugHelper::inGraphCapture(nullptr)) {
+    DSP_DIAG(BACKEND, "NvrtcGraphBackend: device %d not probed: resolution inside graph capture",
+             device);
+    return false;
+  }
+
+  std::string reason;
+  auto probe = [&]() -> bool {
+    // Binds the primary context on threads that have not entered the runtime.
+    if (cudaSetDevice(device) != cudaSuccess) {
+      cudaGetLastError();
+      reason = "cudaSetDevice failed";
+      return false;
+    }
+    const std::string computeArch = getComputeArch();
+    if (computeArch.empty()) {
+      reason = "compute capability query failed";
+      return false;
+    }
+    static const char* kProbeSource =
+        "extern \"C\" __global__ void nvrtc_probe(float* p) { p[0] = 0.0f; }\n";
+    nvrtcProgram prog;
+    nvrtcResult res = nvrtcCreateProgram(&prog, kProbeSource, "nvrtc_probe.cu", 0, nullptr, nullptr);
+    if (res != NVRTC_SUCCESS) {
+      reason = std::string("nvrtcCreateProgram: ") + nvrtcGetErrorString(res);
+      return false;
+    }
+    const std::string arch = "--gpu-architecture=" + computeArch;
+    std::vector<const char*> opts = {arch.c_str()};
+    nvrtc_eager::appendIeeeCompileOptions(opts);
+    res = nvrtcCompileProgram(prog, static_cast<int>(opts.size()), opts.data());
+    size_t cubinSize = 0;
+    if (res == NVRTC_SUCCESS) res = nvrtcGetCUBINSize(prog, &cubinSize);
+    std::vector<char> cubin;
+    if (res == NVRTC_SUCCESS && cubinSize > 0) {
+      cubin.resize(cubinSize);
+      res = nvrtcGetCUBIN(prog, cubin.data());
+    }
+    nvrtcDestroyProgram(&prog);
+    if (res != NVRTC_SUCCESS) {
+      reason = "compile for " + computeArch + ": " + nvrtcGetErrorString(res);
+      return false;
+    }
+    if (cubin.empty()) {
+      reason = "NVRTC produced no CUBIN for " + computeArch;
+      return false;
+    }
+    void* module = GpuKernelLauncher::loadPtxModule(cubin.data(), cubin.size());
+    if (module == nullptr) {
+      reason = "the driver rejected the " + computeArch + " CUBIN";
+      return false;
+    }
+    if (GpuKernelLauncher::getKernelFunc(module, "nvrtc_probe") == nullptr) {
+      reason = "probe kernel not resolvable in the loaded " + computeArch + " module";
+      return false;
+    }
+    return true;
+  };
+
+  const bool usable = probe();
+  probedDevices[device] = usable;
+  if (usable) {
+    DSP_DIAG(BACKEND, "NvrtcGraphBackend: device %d available", device);
+  } else {
+    DSP_DIAG(BACKEND, "NvrtcGraphBackend: device %d unavailable: %s", device, reason.c_str());
+  }
+  return usable;
 }
 
 bool NvrtcGraphBackend::isResolvable(
@@ -71,181 +165,55 @@ int NvrtcGraphBackend::resolutionPriority(
 
 // ---- Compute arch ----
 
+// Empty when the current device's compute capability cannot be queried.
 std::string NvrtcGraphBackend::getComputeArch() {
-  cudaDeviceProp props;
   int device = 0;
-  cudaGetDevice(&device);
-  cudaGetDeviceProperties(&props, device);
+  int major = 0;
+  int minor = 0;
+  if (cudaGetDevice(&device) != cudaSuccess ||
+      cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
+      cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess) {
+    cudaGetLastError();
+    return "";
+  }
   // Use sm_XX (not compute_XX) so NVRTC generates CUBIN directly.
   // This avoids PTX version mismatch between toolkit and driver
   // (e.g., NVRTC 12.9 emits PTX 8.8 but driver 570.x only JITs PTX ≤8.7).
-  return "sm_" + std::to_string(props.major * 10 + props.minor);
-}
-
-// ---- Segment fusibility (delegates to shared logic) ----
-
-bool NvrtcGraphBackend::canFuseSegment(NativeSlot* slots, int start, int end) {
-  return jitCanFuseSegment(slots, start, end);
+  return "sm_" + std::to_string(major * 10 + minor);
 }
 
 // ---- CUDA C expression generation (category-based dispatch) ----
 
+// Binary/unary lowering lives in NvrtcEagerMath.h so the generated code
+// computes the eager sd_* math (clamped exp, epsilon log, IEEE divide, eager
+// NaN ordering for min/max/clamps, bit-exact tArg literals) and an unmappable
+// op returns "" (loud decline, never a silent substitute).
 static std::string generateBinaryExpr(const std::string& opName,
                                        const std::string& a, const std::string& b) {
-  if (opName == "add" || opName == "Add") return "(" + a + " + " + b + ")";
-  if (opName == "subtract" || opName == "Sub") return "(" + a + " - " + b + ")";
-  if (opName == "multiply" || opName == "Mul") return "(" + a + " * " + b + ")";
-  if (opName == "divide" || opName == "Div" || opName == "RealDiv")
-    return "(" + b + " != 0.0f ? " + a + " / " + b + " : 0.0f)";
-  if (opName == "minimum" || opName == "Min" || opName == "min_pairwise" || opName == "MinPairwise")
-    return "fminf(" + a + ", " + b + ")";
-  if (opName == "maximum" || opName == "Max" || opName == "max_pairwise" || opName == "MaxPairwise")
-    return "fmaxf(" + a + ", " + b + ")";
-  if (opName == "mod" || opName == "Mod" || opName == "floormod" || opName == "FloorMod")
-    return "fmodf(" + a + ", " + b + ")";
-  if (opName == "atan2" || opName == "Atan2")
-    return "atan2f(" + a + ", " + b + ")";
-  if (opName == "floordiv" || opName == "FloorDiv")
-    return "floorf(" + a + " / " + b + ")";
-  if (opName == "reversedivide" || opName == "ReverseDivide")
-    return "(" + a + " != 0.0f ? " + b + " / " + a + " : 0.0f)";
-  if (opName == "reversesubtract" || opName == "ReverseSubtract")
-    return "(" + b + " - " + a + ")";
-  if (opName == "squaredsubtract" || opName == "SquaredSubtract")
-    return "((" + a + " - " + b + ") * (" + a + " - " + b + "))";
-  if (opName == "multiply_no_nan" || opName == "MultiplyNoNan")
-    return "(" + b + " != 0.0f ? " + a + " * " + b + " : 0.0f)";
-  if (opName == "pow" || opName == "Pow")
-    return "powf(" + a + ", " + b + ")";
-  if (opName == "swish_mul" || opName == "SwishMul")
-    return "(" + a + " / (1.0f + expf(-" + a + ")) * " + b + ")";
-  // Unmappable op: return empty string so the caller fails the source
-  // generation loudly (retry resolution with the next backend). NEVER emit a
-  // silently wrong expression (e.g. addition for an unknown binary op) —
-  // that converts an admission bug into a silent numerical-corruption bug.
-  DSP_DIAG(COMPILE,
-           "NvrtcGraphBackend: no binary lowering for op '%s' — failing "
-           "source generation (backend must not silently substitute)",
-           opName.c_str());
-  return "";
+  return nvrtc_eager::binaryExpr("NvrtcGraphBackend", opName, a, b);
 }
 
 static std::string generateUnaryExpr(const std::string& opName, const std::string& val,
                                       const NativeSlot& slot) {
-  if (opName == "relu" || opName == "Relu")
-    return "(" + val + " > 0.0f ? " + val + " : 0.0f)";
-  if (opName == "sigmoid" || opName == "Sigmoid")
-    return "(1.0f / (1.0f + expf(-" + val + ")))";
-  if (opName == "tanh" || opName == "Tanh")
-    return "tanhf(" + val + ")";
-  if (opName == "gelu" || opName == "Gelu")
-    return "(" + val + " * (1.0f / (1.0f + expf(-1.702f * " + val + "))))";
-  if (opName == "exp" || opName == "Exp")
-    return "expf(" + val + ")";
-  if (opName == "log" || opName == "Log")
-    return "(" + val + " > 0.0f ? logf(" + val + ") : -1e38f)";
-  if (opName == "abs" || opName == "Abs")
-    return "fabsf(" + val + ")";
-  if (opName == "neg" || opName == "Neg")
-    return "(-" + val + ")";
-  if (opName == "square" || opName == "Square")
-    return "(" + val + " * " + val + ")";
-  if (opName == "sqrt" || opName == "Sqrt")
-    return "(" + val + " >= 0.0f ? sqrtf(" + val + ") : 0.0f)";
-  if (opName == "swish" || opName == "Swish" || opName == "silu" || opName == "Silu")
-    return "(" + val + " / (1.0f + expf(-" + val + ")))";
-  if (opName == "mish" || opName == "Mish")
-    return "(" + val + " * tanhf(logf(1.0f + expf(" + val + "))))";
-  if (opName == "rsqrt" || opName == "Rsqrt")
-    return "(1.0f / sqrtf(" + val + "))";
-  if (opName == "reciprocal" || opName == "Reciprocal")
-    return "(1.0f / " + val + ")";
-  if (opName == "sign" || opName == "Sign")
-    return "(" + val + " > 0.0f ? 1.0f : (" + val + " < 0.0f ? -1.0f : 0.0f))";
-  if (opName == "erf" || opName == "Erf")
-    return "erff(" + val + ")";
-  if (opName == "erfc" || opName == "Erfc")
-    return "erfcf(" + val + ")";
-  if (opName == "log1p" || opName == "Log1p")
-    return "log1pf(" + val + ")";
-  if (opName == "ceil" || opName == "Ceil")
-    return "ceilf(" + val + ")";
-  if (opName == "floor" || opName == "Floor")
-    return "floorf(" + val + ")";
-  if (opName == "round" || opName == "Round")
-    return "rintf(" + val + ")";
-  if (opName == "sin" || opName == "Sin")
-    return "sinf(" + val + ")";
-  if (opName == "cos" || opName == "Cos")
-    return "cosf(" + val + ")";
-  if (opName == "elu" || opName == "Elu")
-    return "(" + val + " >= 0.0f ? " + val + " : (expf(" + val + ") - 1.0f))";
-  if (opName == "selu" || opName == "Selu")
-    return "(" + val + " >= 0.0f ? 1.0507009873554805f * " + val
-           + " : 1.0507009873554805f * 1.6732632423543772f * (expf(" + val + ") - 1.0f))";
-  if (opName == "softplus" || opName == "Softplus")
-    return "(fmaxf(0.0f, " + val + ") + logf(1.0f + expf(-fabsf(" + val + "))))";
-  if (opName == "softsign" || opName == "Softsign")
-    return "(" + val + " / (1.0f + fabsf(" + val + ")))";
-  if (opName == "hard_sigmoid" || opName == "HardSigmoid")
-    return "fminf(1.0f, fmaxf(0.0f, 0.2f * " + val + " + 0.5f))";
-  if (opName == "hardtanh" || opName == "HardTanh")
-    return "fminf(1.0f, fmaxf(-1.0f, " + val + "))";
-  if (opName == "relu6" || opName == "Relu6")
-    return "fminf(6.0f, fmaxf(0.0f, " + val + "))";
-  if (opName == "leakyrelu" || opName == "LeakyRelu") {
-    std::string alpha = "0.01f";
-    if (slot.args.numTArgs > 0) {
-      alpha = std::to_string(static_cast<float>(slot.args.tArgs[0])) + "f";
-    }
-    return "(" + val + " >= 0.0f ? " + val + " : " + val + " * " + alpha + ")";
-  }
-  // Scalar ops: second operand from tArgs[0]
-  if (opName == "add_scalar") {
-    std::string scalar = std::to_string(static_cast<float>(slot.args.tArgs[0])) + "f";
-    return "(" + val + " + " + scalar + ")";
-  }
-  if (opName == "subtract_scalar" || opName == "sub_scalar") {
-    std::string scalar = std::to_string(static_cast<float>(slot.args.tArgs[0])) + "f";
-    return "(" + val + " - " + scalar + ")";
-  }
-  if (opName == "multiply_scalar" || opName == "mul_scalar") {
-    std::string scalar = std::to_string(static_cast<float>(slot.args.tArgs[0])) + "f";
-    return "(" + val + " * " + scalar + ")";
-  }
-  if (opName == "divide_scalar" || opName == "div_scalar") {
-    std::string scalar = std::to_string(static_cast<float>(slot.args.tArgs[0])) + "f";
-    return "(" + val + " / " + scalar + ")";
-  }
-  if (opName == "rsub_scalar") {
-    std::string scalar = std::to_string(static_cast<float>(slot.args.tArgs[0])) + "f";
-    return "(" + scalar + " - " + val + ")";
-  }
-  if (opName == "rdiv_scalar") {
-    std::string scalar = std::to_string(static_cast<float>(slot.args.tArgs[0])) + "f";
-    return "(" + scalar + " / " + val + ")";
-  }
-  // Unmappable op: empty string = loud source-gen failure upstream.
-  DSP_DIAG(COMPILE,
-           "NvrtcGraphBackend: no unary lowering for op '%s' — failing "
-           "source generation (backend must not silently substitute)",
-           opName.c_str());
-  return "";
+  return nvrtc_eager::unaryExpr("NvrtcGraphBackend", opName, val, slot);
 }
 
 static std::string generateComparisonExpr(const std::string& opName,
                                            const std::string& a, const std::string& b) {
-  if (opName == "greater" || opName == "Greater")
+  // Exact declared names only. "Equals"/"NotEquals" are DECLARE_SYNs of the
+  // eq_scalar/neq_scalar BOOLEAN_OPs (one reduced condition), not of the
+  // per-element equals/not_equals, so they never select this lowering.
+  if (opName == "greater")
     return "(" + a + " > " + b + " ? 1.0f : 0.0f)";
-  if (opName == "greater_equal" || opName == "GreaterEqual")
+  if (opName == "greater_equal")
     return "(" + a + " >= " + b + " ? 1.0f : 0.0f)";
-  if (opName == "less" || opName == "Less")
+  if (opName == "less")
     return "(" + a + " < " + b + " ? 1.0f : 0.0f)";
-  if (opName == "less_equal" || opName == "LessEqual")
+  if (opName == "less_equal")
     return "(" + a + " <= " + b + " ? 1.0f : 0.0f)";
-  if (opName == "equals" || opName == "Equals")
+  if (opName == "equals")
     return "(" + a + " == " + b + " ? 1.0f : 0.0f)";
-  if (opName == "not_equals" || opName == "NotEquals")
+  if (opName == "not_equals")
     return "(" + a + " != " + b + " ? 1.0f : 0.0f)";
   // Unmappable comparison op: empty string = loud source-gen failure.
   DSP_DIAG(COMPILE,
@@ -257,16 +225,15 @@ static std::string generateComparisonExpr(const std::string& opName,
 
 static std::string generateLogicalExpr(const std::string& opName,
                                         const std::string& a, const std::string& b) {
-  if (opName == "boolean_and" || opName == "BooleanAnd" ||
-      opName == "logical_and" || opName == "LogicalAnd")
+  // Exact declared names only (Java BooleanAnd/Or/Xor/Not and LogicalNot all
+  // report the boolean_* opName).
+  if (opName == "boolean_and")
     return "((" + a + " != 0.0f && " + b + " != 0.0f) ? 1.0f : 0.0f)";
-  if (opName == "boolean_or" || opName == "BooleanOr" ||
-      opName == "logical_or" || opName == "LogicalOr")
+  if (opName == "boolean_or")
     return "((" + a + " != 0.0f || " + b + " != 0.0f) ? 1.0f : 0.0f)";
-  if (opName == "boolean_not" || opName == "BooleanNot" ||
-      opName == "logical_not" || opName == "LogicalNot")
+  if (opName == "boolean_not")
     return "(" + a + " == 0.0f ? 1.0f : 0.0f)";
-  if (opName == "boolean_xor" || opName == "BooleanXor")
+  if (opName == "boolean_xor")
     return "(((" + a + " != 0.0f) != (" + b + " != 0.0f)) ? 1.0f : 0.0f)";
   // Unmappable logical op: empty string = loud source-gen failure.
   DSP_DIAG(COMPILE,
@@ -313,159 +280,126 @@ static std::string opToCudaExpr(TritonOpCategory cat, const std::string& opName,
   }
 }
 
+// ---- Segment fusibility ----
+
+bool NvrtcGraphBackend::canFuseSegment(NativeSlot* slots, int start, int end) {
+  if (!jitCanFuseSegment(slots, start, end)) return false;
+  // Admission also proves every op has an eager-exact lowering, so an op the
+  // generator cannot express runs native instead of failing the compile
+  // after the segment was admitted.
+  for (int si = start; si <= end; ++si) {
+    const auto& slot = slots[si];
+    const auto cat = jitOpCategory(slot);
+    if (opToCudaExpr(cat, slot.ident.opName, "a", "b", "c", slot).empty()) {
+      DSP_DIAG(JIT,
+               "NvrtcGraphBackend::canFuseSegment: op '%s' at slot %d has no eager-exact "
+               "NVRTC lowering — segment [%d-%d] not admitted",
+               slot.ident.opName.c_str(), si, start, end);
+      return false;
+    }
+  }
+  return true;
+}
+
 // ---- CUDA C source generation ----
 
 std::string NvrtcGraphBackend::generateCudaSource(
     NativeSlot* slots, int startSlot, int endSlot,
-    NDArray** externalInputs, int numExternalInputs,
-    NDArray** outputSlots, int totalOutputSlots,
+    const JitSegmentPlan& plan,
     JitCompiledKernel& result) {
+  // Inputs (external arrays or outputs of earlier segments) and written
+  // outputs are kernel parameters in the plan's order; every other value is
+  // a per-element register (t<slot>). The kernel follows the shared JIT ABI:
+  // a 64-bit grid-stride loop over the iteration domain, with each operand
+  // addressed through its own strides (0 on broadcast dimensions), so
+  // broadcast operands and strided views are read and written correctly.
+  // No __restrict__: an output may legally alias an identically laid out
+  // input (in-place), which jitBuildLaunchLayout admits.
+  result.argMap.clear();
+  jitAppendArgMap(plan, result);
+  const int numIn = static_cast<int>(plan.inputBindings.size());
+  const int numOut = static_cast<int>(plan.outputSlotIndices.size());
+  const int numArgs = numIn + numOut;
 
-  // Walk the slots, identify external inputs, intermediate SSA values, and outputs.
-  //
-  // Strategy: for each slot in [startSlot, endSlot], resolve its inputs:
-  //   - If inputSourceIndex < 0: external input array at -(idx+1)
-  //   - If inputSourceIndex >= 0: output of a prior slot (intermediate)
-  //
-  // Each slot's output is stored as an SSA variable (t_slotIdx).
-  // External inputs and final outputs become kernel parameters.
+  std::unordered_map<int, std::string> values;  // binding / output slot -> expression
+  for (int p = 0; p < numIn; ++p) values[plan.inputBindings[p]] = "x" + std::to_string(p);
 
-  // Collect unique external input indices and output slot indices
-  std::unordered_map<int, int> externalInputMap;  // extIdx -> paramIdx
-  std::vector<int> outputSlotIndices;
-  int paramIdx = 0;
-
-  // First pass: identify all external inputs across all slots
-  for (int si = startSlot; si <= endSlot; si++) {
-    auto& slot = slots[si];
-    for (int inp = 0; inp < slot.wiring.numInputs; inp++) {
-      int srcIdx = slot.wiring.inputSourceIndices[inp];
-      if (srcIdx < 0) {
-        int extIdx = -(srcIdx + 1);
-        if (externalInputMap.find(extIdx) == externalInputMap.end()) {
-          externalInputMap[extIdx] = paramIdx++;
-        }
-      }
-    }
-  }
-
-  // Identify output slots (last slot's outputs, or any slot whose output is
-  // consumed outside this segment)
-  std::unordered_set<int> segmentSlotOutputs;
-  for (int si = startSlot; si <= endSlot; si++) {
-    for (int o = 0; o < slots[si].wiring.numOutputs; o++) {
-      segmentSlotOutputs.insert(slots[si].wiring.outputSlotIndices[o]);
-    }
-  }
-
-  // The final slot's outputs are always segment outputs
-  auto& lastSlot = slots[endSlot];
-  for (int o = 0; o < lastSlot.wiring.numOutputs; o++) {
-    outputSlotIndices.push_back(lastSlot.wiring.outputSlotIndices[o]);
-  }
-
-  // Build kernel signature
   std::ostringstream src;
+  src << nvrtc_eager::prelude();
+  src << "struct JitDims { long long v[" << JIT_MAX_RANK << "]; };\n";
   src << "extern \"C\" __global__ void nvrtc_fused_kernel(\n";
-
-  // Input parameters
-  for (auto& [extIdx, pIdx] : externalInputMap) {
-    src << "    const float* __restrict__ in" << pIdx << ",\n";
-    JitCompiledKernel::ArgMapping am;
-    am.slotIndex = -(extIdx + 1);  // negative = external
-    am.isOutput = false;
-    result.argMap.push_back(am);
-  }
-
-  // Output parameters
-  for (int i = 0; i < static_cast<int>(outputSlotIndices.size()); i++) {
-    src << "    float* __restrict__ out" << i << ",\n";
-    JitCompiledKernel::ArgMapping am;
-    am.slotIndex = outputSlotIndices[i];
-    am.isOutput = true;
-    result.argMap.push_back(am);
-  }
-
-  // Element count
-  src << "    const int n\n";
+  for (int p = 0; p < numIn; ++p) src << "    const float* in" << p << ",\n";
+  for (int o = 0; o < numOut; ++o) src << "    float* out" << o << ",\n";
+  src << "    const long long n,\n";
+  src << "    const int rank,\n";
+  src << "    const int flat,\n";
+  src << "    const JitDims shape";
+  for (int j = 0; j < numArgs; ++j) src << ",\n    const JitDims st" << j;
   src << ") {\n";
-  src << "    int idx = blockIdx.x * blockDim.x + threadIdx.x;\n";
-  src << "    if (idx >= n) return;\n\n";
-
-  // Load external inputs
-  for (auto& [extIdx, pIdx] : externalInputMap) {
-    src << "    float ext" << pIdx << " = in" << pIdx << "[idx];\n";
+  src << "  const long long step = (long long)blockDim.x * (long long)gridDim.x;\n";
+  src << "  for (long long i = (long long)blockIdx.x * (long long)blockDim.x + threadIdx.x;"
+         " i < n; i += step) {\n";
+  for (int j = 0; j < numArgs; ++j) src << "    long long o" << j << " = 0;\n";
+  src << "    if (flat) {\n";
+  for (int j = 0; j < numArgs; ++j) src << "      o" << j << " = i;\n";
+  src << "    } else {\n";
+  src << "      long long rem = i;\n";
+  src << "      for (int k = 0; k < rank; ++k) {\n";
+  src << "        const long long e = shape.v[k];\n";
+  src << "        const long long c = rem % e;\n";
+  src << "        rem /= e;\n";
+  for (int j = 0; j < numArgs; ++j) src << "        o" << j << " += c * st" << j << ".v[k];\n";
+  src << "      }\n";
+  src << "    }\n";
+  for (int p = 0; p < numIn; ++p) {
+    src << "    const float x" << p << " = in" << p << "[o" << p << "];\n";
   }
-  src << "\n";
-
-  // Walk slots and emit fused ops
-  std::unordered_map<int, std::string> slotOutputVars;  // outputSlotIdx -> variable name
 
   for (int si = startSlot; si <= endSlot; si++) {
     auto& slot = slots[si];
-    auto cat = getOpCategoryFromName(slot.ident.opName);
-    int inputCount = categoryInputCount(cat);
-
-    // Helper to resolve an input source index to a variable name
-    auto resolveInput = [&](int inputIdx) -> std::string {
-      if (inputIdx < slot.wiring.numInputs) {
-        int srcIdx = slot.wiring.inputSourceIndices[inputIdx];
-        if (srcIdx < 0) {
-          int extIdx = -(srcIdx + 1);
-          return "ext" + std::to_string(externalInputMap[extIdx]);
-        } else {
-          auto it = slotOutputVars.find(srcIdx);
-          if (it != slotOutputVars.end()) {
-            return it->second;
-          }
-        }
+    const auto cat = jitOpCategory(slot);
+    const int readCount = jitSlotReadCount(slot);
+    std::string operands[3] = {"0.0f", "0.0f", "0.0f"};
+    for (int i = 0; i < readCount && i < 3; ++i) {
+      const int srcIdx = slot.wiring.inputSourceIndices[i];
+      auto it = values.find(srcIdx);
+      if (it == values.end()) {
+        DSP_DIAG(COMPILE,
+                 "NvrtcGraphBackend: slot %d ('%s') operand %d (binding %d) is not bound "
+                 "in segment [%d-%d]; declining",
+                 si, slot.ident.opName.c_str(), i, srcIdx, startSlot, endSlot);
+        return "";
       }
-      return "0.0f";
-    };
-
-    // Resolve inputs based on category input count
-    std::string inputVar = (slot.wiring.numInputs > 0) ? resolveInput(0) : "0.0f";
-    std::string secVar = (inputCount >= 2 && slot.wiring.numInputs > 1) ? resolveInput(1) : "0.0f";
-    std::string terVar = (inputCount >= 3 && slot.wiring.numInputs > 2) ? resolveInput(2) : "0.0f";
-
-    // Emit the op. Empty expression = unmappable op -> loud failure of this
-    // backend's source generation; resolution continues with the next backend
-    // instead of compiling silently wrong math (identity/addition fallbacks).
-    std::string resultVar = "t" + std::to_string(si);
-    std::string expr;
-    if (isNvrtcJittable(cat)) {
-      expr = opToCudaExpr(cat, slot.ident.opName, inputVar, secVar, terVar, slot);
+      operands[i] = it->second;
     }
+    const std::string expr =
+        opToCudaExpr(cat, slot.ident.opName, operands[0], operands[1], operands[2], slot);
     if (expr.empty()) {
-      DSP_DIAG(
-          COMPILE,
-          "NvrtcGraphBackend: source generation failed at slot %d — no "
-          "lowering for op '%s' (category %d). Backend declines; resolver "
-          "retries with the next backend rather than compiling wrong math.",
-          si, slot.ident.opName.c_str(), static_cast<int>(cat));
+      DSP_DIAG(COMPILE,
+               "NvrtcGraphBackend: source generation failed at slot %d — no lowering for "
+               "op '%s' (category %d); backend declines rather than compiling wrong math",
+               si, slot.ident.opName.c_str(), static_cast<int>(cat));
       return "";
     }
-    src << "    float " << resultVar << " = " << expr << ";\n";
-
-    // Map this slot's output indices to the variable
-    for (int o = 0; o < slot.wiring.numOutputs; o++) {
-      slotOutputVars[slot.wiring.outputSlotIndices[o]] = resultVar;
-    }
+    const std::string var = "t" + std::to_string(si);
+    src << "    const float " << var << " = " << expr << ";\n";
+    values[slot.wiring.outputSlotIndices[0]] = var;
   }
 
-  // Store outputs
-  src << "\n";
-  for (int i = 0; i < static_cast<int>(outputSlotIndices.size()); i++) {
-    int outIdx = outputSlotIndices[i];
-    auto it = slotOutputVars.find(outIdx);
-    if (it != slotOutputVars.end()) {
-      src << "    out" << i << "[idx] = " << it->second << ";\n";
+  for (int o = 0; o < numOut; ++o) {
+    auto it = values.find(plan.outputSlotIndices[o]);
+    if (it == values.end()) {
+      DSP_DIAG(COMPILE, "NvrtcGraphBackend: planned output slot %d has no value; declining",
+               plan.outputSlotIndices[o]);
+      return "";
     }
+    src << "    out" << o << "[o" << (numIn + o) << "] = " << it->second << ";\n";
   }
-
+  src << "  }\n";
   src << "}\n";
 
-  result.numArgs = static_cast<int>(result.argMap.size()) + 1;  // +1 for n
+  // pointers + n + rank + flat + shape + one stride table per pointer
+  result.numArgs = 2 * numArgs + 4;
   return src.str();
 }
 
@@ -492,6 +426,43 @@ bool NvrtcGraphBackend::compileSegment(GraphSegment& seg, NativeSlot* slots,
     return false;
   }
 
+  auto decline = [&](const std::string& reason) {
+    CompilationAuditEntry entry;
+    entry.slotIndex = seg.def.startSlot;
+    entry.wasCompiled = false;
+    entry.reason = reason;
+    lastCompilationAudit_ = {entry};
+    DSP_DIAG(COMPILE, "NvrtcGraphBackend: segment [%d-%d] declined: %s",
+             seg.def.startSlot, seg.def.endSlot, reason.c_str());
+    return false;
+  };
+
+  // Bindings and every output the rest of the plan (or the caller) reads.
+  JitSegmentPlan plan;
+  std::string planReason;
+  if (!jitPlanSegment(slots, seg.def.startSlot, seg.def.endSlot, totalSlots,
+                      requestedOutputSlotIndices, numRequestedOutputs, plan, planReason)) {
+    return decline(planReason);
+  }
+  JitCompiledKernel compiled;
+  jitAppendArgMap(plan, compiled);
+  if (jitKernelParamBytes(compiled.argMap.size()) > JIT_MAX_KERNEL_PARAM_BYTES) {
+    return decline("kernel needs " + std::to_string(jitKernelParamBytes(compiled.argMap.size())) +
+                   " parameter bytes for " + std::to_string(compiled.argMap.size()) +
+                   " tensors; limit is " + std::to_string(JIT_MAX_KERNEL_PARAM_BYTES));
+  }
+  // The concrete arrays must fit the elementwise layout contract (broadcast,
+  // rank, aliasing); execute re-derives the layout from the live arrays.
+  {
+    JitLaunchLayout layout;
+    std::string layoutReason;
+    if (!jitBuildLaunchLayout(slots, seg.def.startSlot, seg.def.endSlot, compiled.argMap,
+                              externalInputs, numExternalInputs, outputSlots, totalOutputSlots,
+                              layout, layoutReason)) {
+      return decline(layoutReason);
+    }
+  }
+
   // ── Device management (mirrors TritonGraphBackend::compileSegment) ─────────
   // Determine the target compile device.  On async precompile threads the
   // CUDA runtime may not have been initialized at all — cudaSetDevice ensures
@@ -514,29 +485,26 @@ bool NvrtcGraphBackend::compileSegment(GraphSegment& seg, NativeSlot* slots,
     }
   }
 
-  JitCompiledKernel compiled;
-
-  // Generate CUDA C source
+  // Generate CUDA C source (fills compiled.argMap from the plan)
   std::string cudaSrc = generateCudaSource(slots, seg.def.startSlot, seg.def.endSlot,
-                                            externalInputs, numExternalInputs,
-                                            outputSlots, totalOutputSlots, compiled);
+                                            plan, compiled);
 
   if (cudaSrc.empty()) {
-    DSP_DIAG(COMPILE, "NvrtcGraphBackend: CUDA source generation failed for segment [%d-%d]",
-             seg.def.startSlot, seg.def.endSlot);
-    return false;
+    return decline("CUDA source generation failed (an op has no eager-exact lowering)");
   }
 
-  // Build audit
+  // Build audit: source generation succeeded, so every slot was lowered.
   for (int i = seg.def.startSlot; i <= seg.def.endSlot; i++) {
     CompilationAuditEntry entry;
     entry.slotIndex = i;
     entry.opName = slots[i].ident.opName;
-    entry.wasCompiled = isNvrtcJittable(getOpCategoryFromName(slots[i].ident.opName));
-    if (!entry.wasCompiled) {
-      entry.reason = "unmappable op (not in OpCategoryTable or not NVRTC-jittable)";
-    }
+    entry.wasCompiled = true;
     compiled.audit.push_back(entry);
+  }
+
+  const std::string computeArch = getComputeArch();
+  if (computeArch.empty()) {
+    return decline("compute capability query failed for device " + std::to_string(compileDevice));
   }
 
   // Compile with NVRTC
@@ -545,14 +513,15 @@ bool NvrtcGraphBackend::compileSegment(GraphSegment& seg, NativeSlot* slots,
                                           "nvrtc_fused_kernel.cu",
                                           0, nullptr, nullptr);
   if (nvRes != NVRTC_SUCCESS) {
-    DSP_DIAG(COMPILE, "NvrtcGraphBackend: nvrtcCreateProgram failed: %s", nvrtcGetErrorString(nvRes));
-    return false;
+    return decline(std::string("nvrtcCreateProgram failed: ") + nvrtcGetErrorString(nvRes));
   }
 
-  std::string arch = "--gpu-architecture=" + getComputeArch();
+  std::string arch = "--gpu-architecture=" + computeArch;
 
-  const char* opts[] = {arch.c_str()};
-  nvRes = nvrtcCompileProgram(prog, 1, opts);
+  // IEEE division/sqrt and denormals pinned explicitly; never fast-math.
+  std::vector<const char*> opts = {arch.c_str()};
+  nvrtc_eager::appendIeeeCompileOptions(opts);
+  nvRes = nvrtcCompileProgram(prog, static_cast<int>(opts.size()), opts.data());
   if (nvRes != NVRTC_SUCCESS) {
     // Get compilation log
     size_t logSize = 0;
@@ -564,34 +533,29 @@ bool NvrtcGraphBackend::compileSegment(GraphSegment& seg, NativeSlot* slots,
                seg.def.startSlot, seg.def.endSlot, log.c_str());
     }
     nvrtcDestroyProgram(&prog);
-    return false;
+    return decline(std::string("NVRTC compilation for ") + computeArch + " failed: " +
+                   nvrtcGetErrorString(nvRes));
   }
 
-  // Get CUBIN (native code, no driver JIT needed — avoids PTX version mismatch)
+  // The lane's artifact is the sm_XX CUBIN (no driver PTX JIT, so no PTX
+  // version mismatch). A missing CUBIN is a failed compile, not a PTX retry.
   size_t cubinSize = 0;
-  nvrtcGetCUBINSize(prog, &cubinSize);
-  if (cubinSize == 0) {
-    // Fallback: if CUBIN not available (shouldn't happen with sm_XX target),
-    // try PTX path
-    DSP_DIAG(COMPILE, "NvrtcGraphBackend: no CUBIN output, falling back to PTX for segment [%d-%d]",
-             seg.def.startSlot, seg.def.endSlot);
-    size_t ptxSize = 0;
-    nvrtcGetPTXSize(prog, &ptxSize);
-    std::string ptx(ptxSize, '\0');
-    nvrtcGetPTX(prog, &ptx[0]);
-    nvrtcDestroyProgram(&prog);
-    compiled.gpuModule = GpuKernelLauncher::loadPtxModule(ptx.c_str(), ptx.size());
-  } else {
-    std::vector<char> cubin(cubinSize);
-    nvrtcGetCUBIN(prog, cubin.data());
-    nvrtcDestroyProgram(&prog);
-    // Load CUBIN via same cuModuleLoadDataEx (handles both PTX and CUBIN)
-    compiled.gpuModule = GpuKernelLauncher::loadPtxModule(cubin.data(), cubinSize);
+  nvRes = nvrtcGetCUBINSize(prog, &cubinSize);
+  std::vector<char> cubin;
+  if (nvRes == NVRTC_SUCCESS && cubinSize > 0) {
+    cubin.resize(cubinSize);
+    nvRes = nvrtcGetCUBIN(prog, cubin.data());
   }
+  nvrtcDestroyProgram(&prog);
+  if (nvRes != NVRTC_SUCCESS) {
+    return decline(std::string("CUBIN retrieval failed: ") + nvrtcGetErrorString(nvRes));
+  }
+  if (cubin.empty()) {
+    return decline("NVRTC produced no CUBIN for " + computeArch);
+  }
+  compiled.gpuModule = GpuKernelLauncher::loadPtxModule(cubin.data(), cubin.size());
   if (!compiled.gpuModule) {
-    DSP_DIAG(COMPILE, "NvrtcGraphBackend: module load failed for segment [%d-%d]",
-             seg.def.startSlot, seg.def.endSlot);
-    return false;
+    return decline("the driver rejected the " + computeArch + " CUBIN");
   }
 
   // Get kernel function

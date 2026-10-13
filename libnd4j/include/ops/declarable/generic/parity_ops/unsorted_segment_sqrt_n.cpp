@@ -81,7 +81,9 @@ DECLARE_SHAPE_FN(unsorted_segment_sqrt_n) {
   return SHAPELIST(CONSTANT(outputShape));
 }
 DECLARE_TYPES(unsorted_segment_sqrt_n) {
-  getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_DATA_DEPENDENT);
+  // HOST_READBACK: CUDA unsortedSegmentIndicesValidate reads the max segment index on the host.
+  getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_DATA_DEPENDENT |
+                               OP_TRAIT_HOST_READBACK);
   getOpDescriptor()
       ->setAllowedOutputTypes({ALL_FLOATS})
       ->setAllowedInputTypes(0, {ALL_FLOATS})

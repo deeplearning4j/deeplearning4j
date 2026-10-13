@@ -102,8 +102,7 @@ public class DspExtInputStalenessTest extends DspExtInputTestSupport {
         warmupWithChangingInput(sd, "x", input, "out", 8, new long[]{1, 8});
 
         DspHandle h = sd.dsp();
-        org.junit.jupiter.api.Assumptions.assumeTrue(h.isCompiled(),
-                "DSP plan did not compile for mode " + mode);
+        DspPlanCompilation.requireCompiled(h, "mode " + mode);
 
         int extIdx = h.extInputIndex("x");
         h.markVariable(extIdx);
@@ -172,8 +171,7 @@ public class DspExtInputStalenessTest extends DspExtInputTestSupport {
         warmupWithChangingInput(sd, "x", input, "out", 8, new long[]{1, 8});
 
         DspHandle h = sd.dsp();
-        org.junit.jupiter.api.Assumptions.assumeTrue(h.isCompiled(),
-                "DSP plan did not compile for mode " + mode);
+        DspPlanCompilation.requireCompiled(h, "mode " + mode);
 
         int extIdx = h.extInputIndex("x");
         // DO NOT call markVariable — test auto-detection
@@ -237,8 +235,7 @@ public class DspExtInputStalenessTest extends DspExtInputTestSupport {
         warmupWithChangingInput(sd, "x", input, "out", 8, new long[]{1, 8});
 
         DspHandle h = sd.dsp();
-        org.junit.jupiter.api.Assumptions.assumeTrue(h.isCompiled(),
-                "DSP plan did not compile for mode " + mode);
+        DspPlanCompilation.requireCompiled(h, "mode " + mode);
 
         // "w" is a true constant (g.constant) — find its ext index
         int wIdx = h.extInputIndex("w");
@@ -267,8 +264,7 @@ public class DspExtInputStalenessTest extends DspExtInputTestSupport {
         warmupWithChangingInput(sd, "x", input, "out", 8, new long[]{1, 8});
 
         DspHandle h = sd.dsp();
-        org.junit.jupiter.api.Assumptions.assumeTrue(h.isCompiled(),
-                "DSP plan did not compile for mode " + mode);
+        DspPlanCompilation.requireCompiled(h, "mode " + mode);
 
         // "w" is a VARIABLE (g.var) — find its ext index
         int wIdx = h.extInputIndex("w");
@@ -473,8 +469,7 @@ public class DspExtInputStalenessTest extends DspExtInputTestSupport {
         warmupWithChangingInput(sd, "x", input, "out", 10, new long[]{1, 8});
 
         DspHandle h = sd.dsp();
-        org.junit.jupiter.api.Assumptions.assumeTrue(h.isCompiled(),
-                "DSP plan did not compile for mode " + mode);
+        DspPlanCompilation.requireCompiled(h, "mode " + mode);
         int phase = h.planPhase();
         log.info("[ARG_REFRESH] mode={} phase={} after 10 warmup steps", mode, phase);
 
@@ -536,8 +531,7 @@ public class DspExtInputStalenessTest extends DspExtInputTestSupport {
         warmupWithChangingInput(sd, "x", input, "out", 12, new long[]{1, 8});
 
         DspHandle h = sd.dsp();
-        org.junit.jupiter.api.Assumptions.assumeTrue(h.isCompiled(),
-                "DSP plan did not compile for mode " + mode);
+        DspPlanCompilation.requireCompiled(h, "mode " + mode);
         log.info("[STEADY] mode={} phase={} after 12 steps", mode, h.planPhase());
 
         // Now run 20 more steps with changing input
@@ -566,8 +560,7 @@ public class DspExtInputStalenessTest extends DspExtInputTestSupport {
         warmupWithChangingInput(sd, "x", input, "out", 10, new long[]{1, 8});
 
         DspHandle h = sd.dsp();
-        org.junit.jupiter.api.Assumptions.assumeTrue(h.isCompiled(),
-                "DSP plan did not compile for mode " + mode);
+        DspPlanCompilation.requireCompiled(h, "mode " + mode);
 
         // Mark variable
         int extIdx = h.extInputIndex("x");
@@ -784,10 +777,7 @@ public class DspExtInputStalenessTest extends DspExtInputTestSupport {
         warmupWithChangingInput(sd, "x", input, "out", 10, new long[]{1, 8});
 
         DspHandle h = sd.dsp();
-        if (!h.isCompiled()) {
-            log.info("[STAGING_STABLE] mode={} — plan not compiled, skipping", mode);
-            return;
-        }
+        DspPlanCompilation.requireCompiled(h, "[STAGING_STABLE] mode " + mode);
 
         int extIdx = h.extInputIndex("x");
         if (extIdx < 0) {
@@ -948,11 +938,10 @@ public class DspExtInputStalenessTest extends DspExtInputTestSupport {
 
         // Also verify that at least some segments actually replayed (graph capture happened)
         DspHandle h = sd.dsp();
-        if (h.isCompiled()) {
-            int totalReplays = h.totalGraphReplays();
-            log.info("[COMPOSITE_GAP] mode={} totalGraphReplays={} stuckCount={}/19",
-                    mode, totalReplays, stuckCount);
-        }
+        DspPlanCompilation.requireCompiled(h, "[COMPOSITE_GAP] mode " + mode);
+        int totalReplays = h.totalGraphReplays();
+        log.info("[COMPOSITE_GAP] mode={} totalGraphReplays={} stuckCount={}/19",
+                mode, totalReplays, stuckCount);
         log.info("[COMPOSITE_GAP] mode={} PASS — composite replay with gap ops handles them correctly", mode);
     }
 
@@ -998,10 +987,7 @@ public class DspExtInputStalenessTest extends DspExtInputTestSupport {
         }
 
         DspHandle h = sd.dsp();
-        if (!h.isCompiled()) {
-            log.info("[MULTI_STAGING] mode={} — plan not compiled, skipping", mode);
-            return;
-        }
+        DspPlanCompilation.requireCompiled(h, "[MULTI_STAGING] mode " + mode);
 
         // Check which placeholders have staging allocated — at minimum all must be ext inputs
         String[] names = {"x1", "x2", "x3", "x4", "x5"};
@@ -1036,9 +1022,8 @@ public class DspExtInputStalenessTest extends DspExtInputTestSupport {
         warmupWithChangingInput(sd, "x", input, "out", 12, new long[]{1, 8});
 
         DspHandle h = sd.dsp();
-        if (h.isCompiled()) {
-            log.info("[STAGING_D2D] mode={} phase={} after 12 warmup steps", mode, h.planPhase());
-        }
+        DspPlanCompilation.requireCompiled(h, "[STAGING_D2D] mode " + mode);
+        log.info("[STAGING_D2D] mode={} phase={} after 12 warmup steps", mode, h.planPhase());
 
         // Record output for two very different inputs after warmup
         input.assign(Nd4j.valueArrayOf(new long[]{1, 8}, 1.0));
@@ -1074,10 +1059,7 @@ public class DspExtInputStalenessTest extends DspExtInputTestSupport {
         warmupWithChangingInput(sd, "x", input, "out", 10, new long[]{1, 8});
 
         DspHandle h = sd.dsp();
-        if (!h.isCompiled()) {
-            log.info("[WEIGHT_STAGING] mode={} — plan not compiled, skipping", mode);
-            return;
-        }
+        DspPlanCompilation.requireCompiled(h, "[WEIGHT_STAGING] mode " + mode);
 
         // "w" and "b" are true constants (g.constant) — neither should have staging
         String[] weightNames = {"w", "b"};
@@ -1723,10 +1705,7 @@ public class DspExtInputStalenessTest extends DspExtInputTestSupport {
         warmupWithChangingInput(sd, "x", input, "out", 12, new long[]{1, 8});
 
         DspHandle h = sd.dsp();
-        if (!h.isCompiled()) {
-            log.info("[LATE_MARK] mode={} — plan not compiled, skipping", mode);
-            return;
-        }
+        DspPlanCompilation.requireCompiled(h, "[LATE_MARK] mode " + mode);
 
         // NOW call markVariable — after replay is already active
         int extIdx = h.extInputIndex("x");
@@ -1772,8 +1751,7 @@ public class DspExtInputStalenessTest extends DspExtInputTestSupport {
         warmupWithChangingInput(sd, "x", input, "out", 8, new long[]{1, 8});
 
         DspHandle h = sd.dsp();
-        org.junit.jupiter.api.Assumptions.assumeTrue(h.isCompiled(),
-                "DSP plan did not compile for mode " + mode);
+        DspPlanCompilation.requireCompiled(h, "mode " + mode);
 
         int extIdx = h.extInputIndex("x");
         h.markVariable(extIdx);

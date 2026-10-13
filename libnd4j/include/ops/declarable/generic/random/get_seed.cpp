@@ -28,10 +28,12 @@
 namespace sd {
 namespace ops {
 CUSTOM_OP_IMPL(get_seed, -2, 1, false, 0, 0) {
-  auto rng = block.getRng();
+  // The root state never advances (rewindH moves the node state only), so the host value is
+  // current even while a captured CUDA graph has moved the device copy ahead: no catch-up wait.
+  const LongType rootState = block.randomGenerator().rootState();
   auto z = OUTPUT_VARIABLE(0);
 
-  z->p(LongType(0), rng.rootState());
+  z->p(LongType(0), rootState);
 
   return Status::OK;
 }

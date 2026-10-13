@@ -19,101 +19,115 @@
  */
 
 //
-// OneDNN implementation of power function: x^alpha (with scalar exponent)
-// Note: This is for scalar exponent only. For element-wise power, use the binary pow op.
+// OneDNN implementation of power function: x^y with a scalar exponent y.
+// Note: This is for scalar exponent only. For element-wise power, the native binary Pow runs.
 //
 
 #include <helpers/MKLDNNStream.h>
 #include <ops/declarable/OpRegistrator.h>
 #include <ops/declarable/PlatformHelper.h>
+#include <ops/declarable/platform/legacy_transform_edges.h>
 #include <system/platform_boilerplate.h>
 
-#include "mkldnnEltwise.h"
+#include <limits>
 
-using namespace dnnl;
+#include "mkldnnEltwise.h"
 
 namespace sd {
 namespace ops {
 namespace platforms {
 
 //////////////////////////////////////////////////////////////////////
-static void powScalarMKLDNN(NDArray* x, NDArray* z, float alpha, float beta, float scale) {
-  dnnl::memory::dims shape = *x->getShapeAsFlatVector();
-
-  dnnl::memory::desc x_mkl_md, x_user_md, z_mkl_md, z_user_md;
-
-  x_user_md = x_mkl_md = dnnl::memory::desc(shape, onednnUtils::toDnnlDataType(x->dataType()), onednnUtils::getFormat(*x));
-  onednnUtils::setBlockStrides(*x, x_user_md);
-
-  z_user_md = z_mkl_md = dnnl::memory::desc(shape, onednnUtils::toDnnlDataType(z->dataType()), onednnUtils::getFormat(*z));
-  onednnUtils::setBlockStrides(*z, z_user_md);
-
-  auto engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
-
-  dnnl::primitive_attr attr;
-
-  // pow: scale * (alpha * x + beta)^exponent
-  // For simple x^exponent: scale=1, alpha=1, beta=0
-  // OneDNN 3.x API: primitive_desc(engine, prop_kind, algorithm, src_md, dst_md, alpha, beta)
-  dnnl::eltwise_forward::primitive_desc op_prim_desc(engine, dnnl::prop_kind::forward_inference,
-                                                      algorithm::eltwise_pow, x_mkl_md, z_mkl_md, alpha, beta);
-
-  std::unordered_map<int, dnnl::memory> args;
-
-  dnnl::stream stream(engine);
-
-  onednnUtils::loadDataToMklStream(*x, engine, stream, x_user_md, op_prim_desc.src_desc(), args[DNNL_ARG_SRC]);
-
-  auto z_user_mem =
-      onednnUtils::loadDataToMklStream(*z, engine, stream, z_user_md, op_prim_desc.dst_desc(), args[DNNL_ARG_DST]);
-
-  dnnl::eltwise_forward(op_prim_desc).execute(stream, args);
-
-  if (op_prim_desc.dst_desc() != z_user_mem.get_desc())
-    dnnl::reorder(args[DNNL_ARG_DST], z_user_mem).execute(stream, args[DNNL_ARG_DST], z_user_mem);
-
-  stream.wait();
+// Pow with a scalar exponent (generic broadcastable/pow.cpp, scalar::Pow): sd_pow<X, Y, Z>(x, y) =
+// p_pow<Z>(Z(x), Z(y)), i.e. powf(x, e) in f32 for float / half / bf16 storage rounded once to the
+// storage type, with e the exponent rounded to the output type. The CHECK proves e is exact in the
+// storage type, so the vendor receives native's exponent.
+// Vendor: eltwise_pow(alpha = 1, beta = e) = alpha * powf(x, e) in f32 rounded once on store -- the
+// same libm call -- except that the x64 JIT evaluates five exponents without powf:
+//   e == 0: alpha, e == 1: x * alpha -- exactly powf(x, 0) = 1 and powf(x, 1) = x;
+//   e == -1: alpha / x, e == 0.5: sqrt(x), e == 2: x * x -- correctly rounded where powf is within
+//   one f32 ulp, but sqrt(-0) = -0 and sqrt(-inf) = NaN where powf gives +0 and +inf, and the
+//   rounding of 1 / x and x * x can land on the other side of the f32 overflow / subnormal boundary
+//   from powf's.
+// oneDNN never changes the floating-point environment (3.8.1 has no MXCSR write), so the multiply
+// by alpha = 1 is exact on subnormals too. The fix-up recomputes natively every element outside the
+// trusted domain of the evaluation the vendor picks for e (always NaN, which no vendor path is
+// required to keep payload-exact).
+template <typename T>
+static void powScalarFixup(NDArray& x, NDArray& z, float exponent) {
+  const T e = static_cast<T>(exponent);
+  auto native = [e](T v) { return simdOps::Pow<T, T, T>::op(v, e); };
+  if (exponent == -1.f) {
+    // |x| in [FLT_MIN, 2^126]: 1 / x is a normal finite f32.
+    legacyedges::fixupEdges<T>(
+        x, z,
+        [](T v) {
+          const float f = static_cast<float>(v);
+          const float a = f < 0.f ? -f : f;
+          return a >= std::numeric_limits<float>::min() && a <= 0x1p126f;
+        },
+        native);
+  } else if (exponent == 0.5f) {
+    // Positive (subnormal and +inf included): sqrt and powf agree up to rounding.
+    legacyedges::fixupEdges<T>(
+        x, z, [](T v) { return static_cast<float>(v) >= std::numeric_limits<float>::denorm_min(); }, native);
+  } else if (exponent == 2.f) {
+    // |x| in [2^-63, 2^63]: x * x is a normal finite f32.
+    legacyedges::fixupEdges<T>(
+        x, z,
+        [](T v) {
+          const float f = static_cast<float>(v);
+          const float a = f < 0.f ? -f : f;
+          return a >= 0x1p-63f && a <= 0x1p63f;
+        },
+        native);
+  } else {
+    // e == 0, e == 1 and the powf path: exactly native's value away from NaN.
+    legacyedges::fixupEdges<T>(x, z, [](T v) { return v == v; }, native);
+  }
 }
-
-// Note: Pow is a binary op with two array inputs - OneDNN binary operations handle this differently
-// This implementation is for the scalar power case
 
 PLATFORM_IMPL(Pow, ENGINE_ONEDNN) {
   auto x = INPUT_VARIABLE(0);
-  auto y = INPUT_VARIABLE(1);  // exponent array
+  auto y = INPUT_VARIABLE(1);  // scalar exponent (CHECK)
   auto z = OUTPUT_VARIABLE(0);
 
-  // Only handle scalar exponent case with OneDNN
-  if (!y->isScalar()) {
-    // Fall back to default implementation for non-scalar case
-    return sd::Status::KERNEL_FAILURE;
-  }
+  REQUIRE_TRUE(x->rankOf() <= 6, 0, "POW_MKLDNN OP: the rank of input must be less or equal 6, but got rank = %i instead !",
+               x->rankOf());
 
-  const sd::LongType rank = x->rankOf();
-  REQUIRE_TRUE(rank <= 6, 0, "POW_MKLDNN OP: the rank of input must be less or equal 6, but got rank = %i instead !",
-               rank);
-
-  float exponent = y->e<float>(0);
-  // OneDNN eltwise_pow signature: primitive_desc(..., scale, exponent)
-  // scale is the first float arg (alpha in primitive_desc), exponent is second (beta)
-  // So call with alpha=1.0f (scale=1), beta=exponent (the actual power)
-  powScalarMKLDNN(x, z, 1.0f, exponent, 1.0f);
-
+  const float exponent = static_cast<float>(y->e<double>(0));
+  legacyedges::dispatchFloatStorage(x->dataType(), [&](auto tag) {
+    using T = decltype(tag);
+    sd::onednnUtils::eltwiseFwdMKLDNN(x, z, dnnl::algorithm::eltwise_pow, 1.f, exponent);
+    powScalarFixup<T>(*x, *z, exponent);
+  });
   return sd::Status::OK;
 }
 
+// The output must be x's shape (a [1, 1] exponent broadcasts a rank-1 x to rank 2), and the fix-up
+// re-reads x after the primitive wrote z, so the CHECK proves fixupOperandsUsable; in-place /
+// aliased calls run native. The exponent must be exact in the storage type: native rounds it to the
+// output type (half / bf16) before powf, the vendor would get the f32 value.
 PLATFORM_CHECK(Pow, ENGINE_ONEDNN) {
   auto x = INPUT_VARIABLE(0);
   auto y = INPUT_VARIABLE(1);
   auto z = OUTPUT_VARIABLE(0);
 
   Requirements req("ONEDNN POW OP");
-  req.expectTrue(makeInfoVariable(y->isScalar(), "SCALAR_EXPONENT"), "Exponent must be scalar for OneDNN") &&
+  req.expectTrue(makeInfoVariable(y->isScalar(), "SCALAR_EXPONENT"), EXPECTED_TRUE) &&
       req.expectFalse(makeInfoVariable(x->isEmpty(), IS_EMPTY_MSG_INPUT), EXPECTED_FALSE) &&
       req.expectLess(makeInfoVariable(x->rankOf(), RANK_MSG_INPUT), 7) &&
       req.expectGreater(makeInfoVariable(x->rankOf(), RANK_MSG_INPUT), 0) &&
-      req.expectTrue(makeInfoVariable(onednnUtils::isSupportedEltwiseType(x->dataType()), TYPE_MSG_INPUT), EXPECTED_TRUE) &&
-      req.expectEq(makeInfoVariable(z->dataType(), TYPE_MSG_OUTPUT), x->dataType());
+      req.expectTrue(makeInfoVariable(sd::onednnUtils::isSupportedEltwiseType(x->dataType()), TYPE_MSG_INPUT),
+                     EXPECTED_TRUE) &&
+      req.expectTrue(makeInfoVariable(legacyedges::floatStorageFixupCompiled(x->dataType()), TYPE_MSG_INPUT),
+                     EXPECTED_TRUE) &&
+      req.expectEq(makeInfoVariable(z->dataType(), TYPE_MSG_OUTPUT), x->dataType()) &&
+      req.expectTrue(makeInfoVariable(legacyedges::fixupOperandsUsable(x, z), "packedSameShapeNoOverlap"),
+                     EXPECTED_TRUE) &&
+      req.expectTrue(
+          makeInfoVariable(legacyedges::exactInStorage(x->dataType(), y->e<double>(0)), "exponentExactInStorage"),
+          EXPECTED_TRUE);
   req.logTheSuccess();
   return req;
 }

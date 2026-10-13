@@ -136,6 +136,15 @@ class SD_LIB_EXPORT VulkanDeviceManager {
    */
   uint64_t getFreeMemory(int deviceId) const;
 
+  /**
+   * Size, driver budget and driver usage of one memory heap of deviceId (the
+   * per-heap cudaMemGetInfo analog). heapSize is filled whenever the heap
+   * exists; budget/usage come from VK_EXT_memory_budget. Returns true only
+   * when the budget figures are driver-reported.
+   */
+  bool getHeapBudget(int deviceId, uint32_t heapIndex, uint64_t& heapSize,
+                     uint64_t& budget, uint64_t& usage) const;
+
   /** The shared VkInstance (or VK_NULL_HANDLE before initialize()). */
   VkInstance getInstance_() const { return instance_; }
 
@@ -145,6 +154,9 @@ class SD_LIB_EXPORT VulkanDeviceManager {
    * VK_API_VERSION_1_0.  Returns 0 before initialize() is called.
    */
   uint32_t negotiatedApiVersion() const { return negotiatedApiVersion_; }
+  bool hasDeviceGroupCreation() const {
+    return negotiatedApiVersion_ >= VK_API_VERSION_1_1 || deviceGroupCreationEnabled_;
+  }
 
   /** Features2 query entry point for the negotiated core/KHR instance path. */
   PFN_vkGetPhysicalDeviceFeatures2 physicalDeviceFeatures2Fn() const {
@@ -165,6 +177,7 @@ class SD_LIB_EXPORT VulkanDeviceManager {
 
   VkInstance instance_ = VK_NULL_HANDLE;
   uint32_t negotiatedApiVersion_ = 0;
+  bool deviceGroupCreationEnabled_ = false;
   PFN_vkGetPhysicalDeviceFeatures2 physicalDeviceFeatures2Fn_ = nullptr;
   PFN_vkGetPhysicalDeviceMemoryProperties2
       physicalDeviceMemoryProperties2Fn_ = nullptr;

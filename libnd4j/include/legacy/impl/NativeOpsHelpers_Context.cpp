@@ -30,10 +30,13 @@
 #include <atomic>
 #include <cerrno>
 #include <exception>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include <graph/Context.h>
+#include <execution/LaunchContext.h>
+#include <system/common.h>
 #include <helpers/ConstantShapeHelper.h>
 #include <helpers/ShapeBuilders.h>
 #include <helpers/logger.h>
@@ -42,6 +45,7 @@
 #include <ops/OpTraitTable.h>
 #include <ops/declarable/OpExecutionLogger.h>
 #include <ops/declarable/OpRegistrator.h>
+#include <ops/declarable/OwnedOutputShapes.h>
 #include <types/utf8string.h>
 
 #ifndef _WIN32
@@ -376,7 +380,8 @@ OpaqueShapeList *calculateOutputShapes2(sd::Pointer *extraPointers, sd::LongType
       inShapes.push_back(context->array(e)->shapeInfo());
     }
 
-    auto shapeList = op->calculateOutputShape(&inShapes, *context);
+    // Callers allocate op-owned outputs from these shapes; never hand back an input view's strides.
+    auto shapeList = sd::ops::ownedOutputShapeList(op->calculateOutputShape(&inShapes, *context));
 
 #if defined(SD_GCC_FUNCTRACE)
     sd::ops::OpExecutionLogger::clearCurrentOpName();
@@ -417,7 +422,7 @@ OpaqueShapeList *calculateOutputShapes2(sd::Pointer *extraPointers, sd::LongType
     inShapes.push_back(context->array(e)->shapeInfo());
   }
 
-  auto shapeList = op->calculateOutputShape(&inShapes, *context);
+  auto shapeList = sd::ops::ownedOutputShapeList(op->calculateOutputShape(&inShapes, *context));
 
 #if defined(SD_GCC_FUNCTRACE)
   sd::ops::OpExecutionLogger::clearCurrentOpName();
@@ -453,7 +458,7 @@ OpaqueShapeList *calculateOutputShapesNoSync(sd::Pointer *extraPointers, sd::Lon
       inShapes.push_back(context->array(e)->shapeInfo());
     }
 
-    auto shapeList = op->calculateOutputShape(&inShapes, *context);
+    auto shapeList = sd::ops::ownedOutputShapeList(op->calculateOutputShape(&inShapes, *context));
 
 #if defined(SD_GCC_FUNCTRACE)
     sd::ops::OpExecutionLogger::clearCurrentOpName();
@@ -491,7 +496,7 @@ OpaqueShapeList *calculateOutputShapesNoSync(sd::Pointer *extraPointers, sd::Lon
     inShapes.push_back(context->array(e)->shapeInfo());
   }
 
-  auto shapeList = op->calculateOutputShape(&inShapes, *context);
+  auto shapeList = sd::ops::ownedOutputShapeList(op->calculateOutputShape(&inShapes, *context));
 
 #if defined(SD_GCC_FUNCTRACE)
   sd::ops::OpExecutionLogger::clearCurrentOpName();
@@ -565,6 +570,28 @@ void printOpTrace() {
 
 std::vector<ExecTrace*> * listOpTraces() {
   return sd::ops::OpRegistrator::getInstance().execTrace();
+}
+
+int bindGraphContextRandomGenerator(OpaqueContext* ptr, sd::LongType opHash, OpaqueRandomGenerator* rng) {
+  if (ptr == nullptr) return 0;
+  bool consumes = false;
+  if (rng != nullptr) {
+    auto* op = sd::ops::OpRegistrator::getInstance().getOperation(opHash);
+    const auto* descriptor = op != nullptr ? op->getOpDescriptor() : nullptr;
+    if (descriptor != nullptr) {
+      const std::vector<double>* tArgs = ptr->getTArguments();
+      const std::vector<bool>* bArgs = ptr->getBArguments();
+      // std::vector<bool> has no contiguous bool storage: copy into a plain array.
+      const int numBArgs = bArgs != nullptr ? static_cast<int>(bArgs->size()) : 0;
+      std::unique_ptr<bool[]> bFlags(numBArgs > 0 ? new bool[static_cast<size_t>(numBArgs)] : nullptr);
+      for (int i = 0; i < numBArgs; i++) bFlags[static_cast<size_t>(i)] = (*bArgs)[static_cast<size_t>(i)];
+      consumes = descriptor->consumesRandomState(
+          tArgs != nullptr && !tArgs->empty() ? tArgs->data() : nullptr,
+          tArgs != nullptr ? static_cast<int>(tArgs->size()) : 0, bFlags.get(), numBArgs);
+    }
+  }
+  ptr->bindRandomGenerator(consumes ? rng : nullptr);
+  return consumes ? 1 : 0;
 }
 
 unsigned int getOpTraits(const char* opName) {

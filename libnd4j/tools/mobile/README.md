@@ -65,6 +65,123 @@ Build the BLAS-free device-only Vulkan SDX AAR with the NDK:
 
 The AAR links Android's system Vulkan loader and packages libnd4jvulkan, libjnisdx, functional replay, and the Java/JavaCPP runtime. Production sessions require cached AOT SPIR-V, capture the lowered command sequence once, and replay it for later tokens. Unsupported or unrecordable operations fail closed.
 
+### Scoped Vulkan sampler bundle generation
+
+`nd4j-sdx-model` has a sampler **recorder entry**, not a second shader compiler.
+`SdxVulkanSamplerCompiler` decorates the existing `TargetCompiler` and appends
+sampler assets to its graph artifact directory. `compile --sampler-config FILE`
+works with both `--compiler-command` and `--prepared-artifact`; the input artifact
+is copied, never changed. Configuration content, native build and enabled Vulkan
+target capabilities participate in the immutable provider cache key. Offline
+generation explicitly sets `GraphCompilationPolicy.artifactOutputDirectory`;
+ordinary runtime plans leave it empty, even when they permit JIT, so their
+bundle directory remains read-only. `VulkanPipelineCache::acquire` must
+publish selected/compiler-produced bytecode through `storeToDirectory` when the
+explicit offline output field is set; a global-cache-only pipeline is not a
+qualified generated bundle. Prepared graph assets must already use native ABI v4;
+never relabel v3 metadata. The native recorder selects ordinary/physical addressing; `nd4j.buffer_device_address` is in
+the module text/key and the v4 logical operand bindings remain native-writer-owned.
+
+The properties file enumerates **only deployed configurations** (no universal
+shape/dtype coverage). For example:
+
+```properties
+count=2
+sampler.0.dtype=FLOAT
+sampler.0.vocab=300
+sampler.0.strategy=1
+sampler.0.session=true
+sampler.0.stages=false
+sampler.0.physicalAddresses=false
+sampler.1.dtype=FLOAT
+sampler.1.vocab=300
+sampler.1.historyLength=65
+sampler.1.strategy=2
+sampler.1.temperature=0.75
+sampler.1.topK=5
+sampler.1.topP=0.95
+sampler.1.minP=0.02
+sampler.1.repPenalty=1.1
+sampler.1.freqPenalty=0.1
+sampler.1.presPenalty=0.1
+sampler.1.typicalP=0.95
+sampler.1.xtcProbability=0.5
+sampler.1.xtcThreshold=0.1
+sampler.1.seed=123
+sampler.1.minNewTokens=2
+sampler.1.stopIds=0,299
+sampler.1.session=true
+sampler.1.stages=true
+sampler.1.mask=true
+sampler.1.physicalAddresses=false
+```
+
+Contracts are scalar C-order `[1,V]` logits, INT64 `[1,historyLength]` history,
+optional contiguous packed INT32 `[ceil(V/32)]` allow-mask, and explicit
+GREEDY/SAMPLE strategies. The decode session binds ONE fixed-capacity prompt
+buffer (`kVulkanDecodeSamplerHistoryCapacity` = 2^20 ids, allocated only when
+penalties are enabled) and passes the live length in the runtime
+`historyLength` parameter word, so one generated session module serves every
+prompt length up to that capacity, including reseeds after speculative steps;
+a longer history fails with an explicit error. `historyLength` in the
+properties therefore only selects whether the session/penalty stages are
+exercised (0 = no history); the eager `stages` variants still bake their history
+shape. Add entries for each dtype/stage presence actually needed, and both
+address modes if deployed. Other layouts,
+batched/windowed decode and all-stop terminal policies are not claimed by this
+qualification probe. Numeric knobs are runtime words, not compile variants.
+Suppression-on/off eager variants are emitted when the configured stop floor can
+reach both states; the session keeps one fixed stop-param capacity.
+
+The orchestrator must first run its serialized canonical native/API + Vulkan
+preset/bindings **installs** (these exports require regeneration, never a hand edit
+of `Nd4jVulkan.java`). The additional model-source install, from the repo root, is:
+
+```bash
+set -o pipefail
+/home/agibsonccc/dev-apps/mvn/bin/mvn -Psdx -pl :nd4j-sdx-model install -DskipTests \
+  2>&1 | tee sampler-model-install.log
+```
+
+Then run from `platform-tests/` on a compatible Vulkan generation device:
+
+```bash
+/home/agibsonccc/dev-apps/mvn/bin/mvn -Ptest-vulkan exec:java \
+  -Dexec.classpathScope=test -Dexec.mainClass=org.nd4j.dsp.model.SdxCompilerCli \
+  -Dexec.args="vulkan-sampler-generate --sampler-config /absolute/sampler.properties --artifact-dir /absolute/sampler-spirv"
+/home/agibsonccc/dev-apps/mvn/bin/mvn -Ptest-vulkan exec:java \
+  -Dexec.classpathScope=test -Dexec.mainClass=org.nd4j.dsp.model.SdxCompilerCli \
+  -Dexec.args="vulkan-sampler-qualify --sampler-config /absolute/sampler.properties --artifact-dir /absolute/sampler-spirv"
+/home/agibsonccc/dev-apps/mvn/bin/mvn -Ptest-vulkan \
+  -Dtest=SdxVulkanSamplerBundleTest test
+/home/agibsonccc/dev-apps/mvn/bin/mvn -Ptest-vulkan -Dvulkan.test.groups= \
+  -Dtest=SdxModelCompilerTest,SdxMultiTargetBundleTest test
+```
+
+These entry points generate/qualify **sampler-only** assets; they do not prove the
+upstream graph compiler's coverage. For the complete immutable model object, use
+`SdxCompilerCli compile` with the existing upstream compiler options plus
+`--sampler-config /absolute/sampler.properties`. `tools/sdx-compile.sh` also accepts
+an explicit `SDX_COMPILER_CLASSPATH` containing the installed Vulkan runtime;
+without that classpath it remains the dependency-free packaging/cache launcher.
+
+Qualification invalidates in-memory pipelines at the generation boundary, forbids
+JIT using the explicit bundle directory, requires real pipeline creation, verifies
+exact independent singleton-candidate outputs (including a greater masked logit),
+and reports **zero MLIR/SPIR-V compiler calls**. VkPipeline creation is expected,
+not counted as a shader compiler call. Missing/corrupt artifacts and unconfigured
+shape or addressing mode fail closed even if the process cache was previously
+warm. It neither reads nor populates a global shader cache during strict execution.
+`autoregressive_decode` passes its actual plan compilation policy into the sampler
+factory, so production session recording follows the same no-JIT gate.
+
+Host generation only proves its enabled Vulkan target/capability band. A weaker
+phone cannot load richer-target shaders; use a compatible generation baseline and
+obtain a genuine cold precompiled-only **target-device receipt** (model/config and
+artifact hashes, native build/device identity, exact outputs and compiler count)
+before mobile qualification or promotion. Unrun device qualification is not an
+unsupported-backend verdict. No Android APK/AAR/dist build is implied here.
+
 ## Google Tensor G3 NNAPI
 
 Build and publish the canonical Pixel Tensor G3 provider from the checkout:

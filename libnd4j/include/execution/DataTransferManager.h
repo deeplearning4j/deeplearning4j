@@ -184,13 +184,11 @@ private:
 /**
  * Data Transfer Manager - Handles all data movement for model parallelism
  *
- * This class provides:
- * - Synchronous and asynchronous transfers
- * - P2P (peer-to-peer) direct GPU-to-GPU transfers
- * - Host-device transfers
- * - Batched and pipelined transfers
- * - Transfer scheduling and prioritization
- * - Bandwidth tracking and optimization
+ * Every transfer has completed when the call returns, except an NDArray copy with async=true (see
+ * copyToDevice). On CUDA, raw pointer transfers are routed by where the memory actually lives and
+ * their device ids only classify the direction in the statistics; Vulkan routes them by the request's
+ * device ids. Transfers are refused inside a CUDA graph capture or a DSP replay, where an eager copy
+ * would break the capture or race the replay.
  */
 class SD_LIB_EXPORT DataTransferManager {
 public:
@@ -223,9 +221,9 @@ public:
      * @param srcPtr Source pointer
      * @param dstPtr Destination pointer
      * @param bytes Number of bytes to transfer
-     * @param srcDevice Source device (-1 for host)
-     * @param dstDevice Destination device (-1 for host)
-     * @param async If true, return immediately
+     * @param srcDevice Source device (-1 for host), used for the statistics
+     * @param dstDevice Destination device (-1 for host), used for the statistics
+     * @param async Hint only: the transfer has completed when this returns
      */
     TransferResult transfer(
         void* srcPtr,
@@ -237,7 +235,15 @@ public:
     );
 
     /**
-     * Copy NDArray to another device
+     * Copy NDArray to another device.
+     *
+     * NDArray copies take the source's current contents, wherever they live, into dst's device
+     * buffer. src and dst must have the same shape and data type, must not be string arrays, and
+     * must both be dense with the same element order; dst must belong to targetDevice. A view is
+     * copied in place without touching the rest of its buffer. With async=true the copy is ordered
+     * on the calling thread's launch stream for targetDevice and reported COMPLETED without timing;
+     * keep src and dst alive until this thread has synchronized that device (synchronizeDevice or
+     * waitAll).
      */
     TransferResult copyToDevice(
         const NDArray* src,
@@ -247,7 +253,8 @@ public:
     );
 
     /**
-     * Copy NDArray from device to host
+     * Copy NDArray from device to host: dst's host buffer receives src's current contents.
+     * Same array contract as copyToDevice; always synchronous.
      */
     TransferResult copyToHost(
         const NDArray* src,
@@ -256,7 +263,7 @@ public:
     );
 
     /**
-     * Copy NDArray from host to device
+     * Copy NDArray from host to device; same contract as copyToDevice.
      */
     TransferResult copyFromHost(
         const NDArray* src,
@@ -270,7 +277,9 @@ public:
     // =========================================================================
 
     /**
-     * Direct GPU-to-GPU transfer using P2P
+     * Device-to-device transfer; both ids must be devices. Routed like transfer: on CUDA, memory on two
+     * different devices is copied with the peer copy API, which does not need peer access to be
+     * enabled between them.
      */
     TransferResult p2pTransfer(
         void* srcPtr,
@@ -282,7 +291,8 @@ public:
     );
 
     /**
-     * P2P copy of NDArray
+     * Device-to-device copy of an NDArray; same contract as copyToDevice, and src must belong to
+     * srcDevice.
      */
     TransferResult p2pCopy(
         const NDArray* src,
@@ -424,17 +434,20 @@ public:
     // =========================================================================
 
     /**
-     * Submit an async transfer request
+     * Submit a transfer request. It runs to completion before this returns; collect its result
+     * with waitFor. The request's callback, if set, runs once with the final status.
      */
     uint64_t submitAsync(TransferRequest& request);
 
     /**
-     * Wait for a specific transfer to complete
+     * Collect the result of a submitted transfer. Each result can be collected once; timeoutMs is
+     * unused because submitted transfers have already completed.
      */
     TransferResult waitFor(uint64_t transferId, int timeoutMs = -1);
 
     /**
-     * Wait for all pending transfers
+     * Wait for the calling thread's pending async NDArray copies and for its work on its current
+     * device, as synchronizeDevice does.
      */
     void waitAll();
 
@@ -458,17 +471,22 @@ public:
     // =========================================================================
 
     /**
-     * Synchronize a specific device
+     * Wait for the calling thread's work on a device. On CUDA that is its launch stream and
+     * per-thread default stream there; other threads' streams are not waited for, because a
+     * device-wide synchronization would invalidate any CUDA graph capture another thread is running
+     * on that device. On Vulkan every stream of the device is waited for. A negative id is the host:
+     * nothing to wait for. Throws when the device reports an error, and on CUDA inside a graph
+     * capture or DSP replay.
      */
     void synchronizeDevice(int deviceId);
 
     /**
-     * Synchronize all devices
+     * Same as waitAll.
      */
     void synchronizeAll();
 
     /**
-     * Create a synchronization barrier for devices
+     * synchronizeDevice for each listed device.
      */
     void barrier(const std::vector<int>& devices);
 
@@ -567,6 +585,24 @@ private:
     void doAsyncTransfer(TransferRequest request);
     void processTransferQueue();
     void updateStats(const TransferRequest& request, TransferStatus status);
+
+    // Every transfer is bracketed by beginTransfer and finishTransfer, which record its status,
+    // timing and statistics. measured=false completes without timing (a stream-ordered copy).
+    void beginTransfer(TransferRequest& request);
+    TransferResult finishTransfer(TransferRequest& request, TransferStatus status,
+                                  const std::string& errorMessage = std::string(), bool measured = true);
+
+    // NDArray copy into dst's device buffer; srcDevice -1 accepts a source on any device or the host.
+    TransferResult copyArrayToDevice(const NDArray* src, NDArray* dst, int srcDevice, int dstDevice, bool async);
+
+    // Backend step of copyArrayToDevice: copies bytes from src (srcOffset elements in) into dst's
+    // device buffer (dstOffset elements in). Runs with deviceId current; throws on failure.
+    void copyArrayStorage(DataBuffer& dst, DataBuffer& src, size_t bytes, LongType dstOffset, LongType srcOffset,
+                          int deviceId, bool async);
+
+    // Runs fn with deviceId current, then restores the caller's device. Returns an empty string on
+    // success, else what failed: fn's exception message and/or the device switch or restore error.
+    static std::string runOnDevice(int deviceId, const std::function<void()>& fn);
 
     // P2P helpers
     void initializeP2PConnections();

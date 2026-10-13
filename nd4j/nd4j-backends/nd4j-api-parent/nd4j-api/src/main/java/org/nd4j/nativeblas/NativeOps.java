@@ -44,6 +44,18 @@ public interface NativeOps {
  OpaqueRandomGenerator createRandomGenerator(long rootSeed,long nodeSeed);
  OpaqueRandomGenerator getGraphContextRandomGenerator(OpaqueContext ptr);
 
+ /**
+  * Bind {@code rng} to an eager op context for one execution iff the op registered under {@code opHash}
+  * consumes random state for the context's current arguments (OP_TRAIT_STATEFUL honoring its argument
+  * gate); otherwise unbind it. A bound op draws from and advances {@code rng} in place (on CUDA a
+  * device-resident state is used directly, without a host round-trip). A null {@code rng} unbinds.
+  * @return 1 bound, 0 unbound, -1 when these bindings do not expose the native call (the caller then
+  *         carries the state through the context: DefaultOpExecutioner.bindRandomGenerator)
+  */
+ default int bindGraphContextRandomGenerator(OpaqueContext ptr, long opHash, OpaqueRandomGenerator rng) {
+     return -1;
+ }
+
  void shuffle(PointerPointer extras,
               OpaqueNDArrayArr x,
               OpaqueNDArrayArr z,
@@ -104,6 +116,18 @@ public interface NativeOps {
  void purgeOpTrace();
  void printOpTrace();
  void copyBuffer(org.nd4j.nativeblas.OpaqueDataBuffer target, long n, org.nd4j.nativeblas.OpaqueDataBuffer from, long fromOffset, long targetOffset);
+ /**
+  * Flat copy from the NDArray's original native DataBuffer; preserves allocation identity,
+  * source actuality and copy-read retirement. Applies the source view displacement once.
+  * Whole nonnegative-stride views copy their storage span, including holes; the destination
+  * must use the same strides. Partial ranges require dense geometry. No strided gather,
+  * host readback or migration. Returns 0 on success, -1 with the native error context on
+  * failure. Captured copies still require graph-lifetime physical allocation owners.
+  */
+ default int copyBufferFromNDArray(OpaqueDataBuffer target, long n, OpaqueNDArray from,
+                                   long fromOffset, long targetOffset) {
+     throw new UnsupportedOperationException("copyBufferFromNDArray is not exported by this backend");
+ }
  int contextNumInputs(Pointer contextPointer);
  int contextNumOutputs(Pointer contextPointer);
  int numInputs(Pointer execTrace);
@@ -456,6 +480,26 @@ public interface NativeOps {
  Pointer getOpaqueNDArraySpecialBufferNoSync(OpaqueNDArray array);
  long getShapeInfoLength(org.nd4j.nativeblas.OpaqueNDArray array);
  long getOpaqueNDArrayLength(org.nd4j.nativeblas.OpaqueNDArray array);
+ /**
+  * Native {@code sd::NDArray::dup(order, false)}: a new array with its own storage holding {@code array}'s values in
+  * {@code order} ('c', 'f', or 'a' to keep the source order); an empty source yields the canonical rank-0 empty
+  * array. The caller frees the result with {@link #deleteNDArray}. Returns null and sets the error context on
+  * failure; see {@code NativeOps.h}.
+  */
+ default OpaqueNDArray dupNDArray(OpaqueNDArray array, char order) {
+     throw new UnsupportedOperationException("dupNDArray is not exported by this backend");
+ }
+ /** Native {@code sd::NDArray::assign}: copies {@code source}'s values into {@code target}; sets the error context on failure. */
+ default void assignNDArray(OpaqueNDArray target, OpaqueNDArray source) {
+     throw new UnsupportedOperationException("assignNDArray is not exported by this backend");
+ }
+ /**
+  * Native {@code sd::NDArray::syncToHost}: makes {@code array}'s host buffer current so {@link #getOpaqueNDArrayBuffer}
+  * reads its latest values; sets the error context on failure.
+  */
+ default void syncNDArrayToHost(OpaqueNDArray array) {
+     throw new UnsupportedOperationException("syncNDArrayToHost is not exported by this backend");
+ }
  void sort(PointerPointer extraPointers, org.nd4j.nativeblas.OpaqueNDArray x, boolean descending);
  void sortTad(PointerPointer extraPointers,  org.nd4j.nativeblas.OpaqueNDArray x,
              LongPointer dimension,  long dimensionLength,
@@ -507,6 +551,13 @@ public interface NativeOps {
  long getConstantDataBufferSizeOf(org.nd4j.nativeblas.OpaqueConstantDataBuffer dbf);
  Pointer getConstantShapeBufferPrimary(org.nd4j.nativeblas.OpaqueConstantShapeBuffer dbf);
  Pointer getConstantShapeBufferSpecial(org.nd4j.nativeblas.OpaqueConstantShapeBuffer dbf);
+
+ /**
+  * Get the current manual reference count of a ConstantShapeBuffer (test/debug hook).
+  * Mirrors native getConstantShapeBufferRefCount() in NativeOps.h. Returns -1 if dbf is
+  * null or fails its native validity check.
+  */
+ int getConstantShapeBufferRefCount(org.nd4j.nativeblas.OpaqueConstantShapeBuffer dbf);
 
  /**
   * Get the stack trace for a ConstantShapeBuffer as a string.
@@ -601,6 +652,95 @@ public interface NativeOps {
  void dbAsyncCrossDeviceCopy(org.nd4j.nativeblas.OpaqueDataBuffer dstBuffer,
                              org.nd4j.nativeblas.OpaqueDataBuffer srcBuffer,
                              org.bytedeco.javacpp.Pointer dstStream);
+ /**
+  * Test hook: records one DataBuffer transfer under CUDA stream capture, replays it {@code launches} times
+  * and throws if any step fails. Operations: 0 = memcpy, 1 = copyBufferFrom, 2 = setToZeroBuffers,
+  * 3 = syncToSpecial, 4 = a buffer constructed from the source's host copy (the host-data constructor), then
+  * memcpy from it, 5 = expand to the source's length
+  * (the destination then ends one element longer), 6 = the raw device-to-device {@code memcpyAsync} between
+  * the special allocations, 7 = that copy captured on the capture device's per-thread stream, 8 = the copy
+  * through {@code dbAsyncCrossDeviceCopy}. Before each
+  * launch after the first, {@code refillBuffer} (nullable) is copied into the source for 0, 1, 6, 7 and 8 and
+  * into the destination otherwise. Before every launch
+  * both buffers' host copies are overwritten with 0x5A bytes. See {@code NativeOps.h}.
+  * <p>
+  * Operations 9 to 12 stage the source's special in workspace storage the hook owns, read it into the
+  * destination's special on a private stream, and then reuse the workspace in its next scope, which must
+  * never hand out bytes that read still needs. The destination ends holding the source's values.
+  * 9 = device storage, read behind a held stream gate; the next scope reuses the same bytes, its stream must
+  * stay held behind the read, and it overwrites them from {@code refillBuffer} (required). 10 = device storage
+  * whose address a captured read bakes and pins; each of {@code launches} replays follows a scope whose
+  * allocation is overwritten from {@code refillBuffer} (nullable) and must lie outside the pinned storage.
+  * 11 = pinned host storage read by an upload behind a held stream gate; the next scope's allocation must lie
+  * outside it and is overwritten with 0x5A bytes. 12 = pinned host storage a captured upload bakes and pins,
+  * reused as in 10 with 0x5A bytes. Operations 9 and 11 need {@code launches == 1}. A scenario whose reuse
+  * violates this throws. CUDA only.
+  */
+ default void dbCaptureAndReplay(org.nd4j.nativeblas.OpaqueDataBuffer dstBuffer,
+                                 org.nd4j.nativeblas.OpaqueDataBuffer srcBuffer,
+                                 org.nd4j.nativeblas.OpaqueDataBuffer refillBuffer,
+                                 int captureDevice, int operation, int launches) {
+     throw new UnsupportedOperationException("dbCaptureAndReplay not implemented in this backend");
+ }
+ /**
+  * DataBuffer::copyBufferFrom: copies {@code bytes} (0 = as many as both buffers hold after their offsets) from
+  * {@code source}, starting {@code sourceOffset} elements in, into {@code target}, starting {@code targetOffset}
+  * elements in. See {@code NativeOps.h}.
+  */
+ default void dbCopyBufferFrom(OpaqueDataBuffer target, OpaqueDataBuffer source, long bytes, long targetOffset,
+                               long sourceOffset) {
+     throw new UnsupportedOperationException("dbCopyBufferFrom not implemented in this backend");
+ }
+ /**
+  * Test hooks for the DataTransferManager: each runs one manager call, optionally inside a CUDA stream capture
+  * ({@code scope} 1, refused by backends that have none) or a DSP replay ({@code scope} 2), and returns the call's
+  * error message ("" on success). {@code result} holds 16 doubles or is null. The operation codes and result slots
+  * are documented in {@code NativeOps.h}. Every backend implements them.
+  */
+ default String dtmTransfer(Pointer src, Pointer dst, long bytes, int srcDevice, int dstDevice, int operation,
+                            int scope, double[] result) {
+     throw new UnsupportedOperationException("dtmTransfer not implemented in this backend");
+ }
+ /** As {@link #dtmTransfer}, for the manager's NDArray copies. */
+ default String dtmCopyArray(OpaqueNDArray src, OpaqueNDArray dst, int srcDevice, int dstDevice, int operation,
+                             boolean async, int scope, double[] result) {
+     throw new UnsupportedOperationException("dtmCopyArray not implemented in this backend");
+ }
+ /** As {@link #dtmTransfer}, for the manager's queue, statistics, device and lifecycle calls. */
+ default String dtmControl(int operation, long idOrBytes, int device, int otherDevice, int scope, double[] result) {
+     throw new UnsupportedOperationException("dtmControl not implemented in this backend");
+ }
+ /**
+  * Allocates through the DataTransferManager, or raw from the backend's runtime (cudaMalloc, the Vulkan memory pool,
+  * or malloc on CPU); see {@code NativeOps.h}.
+  */
+ default Pointer dtmAllocate(int kind, int deviceId, long bytes) {
+     throw new UnsupportedOperationException("dtmAllocate not implemented in this backend");
+ }
+ /** Frees a {@link #dtmAllocate} pointer of the same kind. */
+ default void dtmRelease(int kind, int deviceId, Pointer pointer) {
+     throw new UnsupportedOperationException("dtmRelease not implemented in this backend");
+ }
+ /**
+  * Test hook: hands {@code source} through a real two-stage PipelineScheduler from a producing stage on
+  * {@code srcDevice} to a consuming stage on {@code dstDevice} (activations forward, or gradients backward when
+  * {@code gradients}) and returns what the consuming stage received: {@code source} itself on the same device,
+  * otherwise a new array on {@code dstDevice} that the caller frees with {@link #deleteNDArray}. Returns null and
+  * sets the error context on failure; see {@code NativeOps.h}.
+  */
+ default OpaqueNDArray pipelineSchedulerHandoff(OpaqueNDArray source, int srcDevice, int dstDevice,
+                                                boolean gradients) {
+     throw new UnsupportedOperationException("pipelineSchedulerHandoff not implemented in this backend");
+ }
+ /**
+  * Test hook: the schedule a PipelineScheduler with {@code numStages} stages and {@code numMicroBatches} micro-batches
+  * generates for {@code schedule} (PipelineSchedule ordinal: 0 GPIPE, 1 ONE_F_ONE_B, 2 INTERLEAVED_1F1B, 3 ZERO_BUBBLE,
+  * 4 ASYNC). Writes up to {@code capacity} entries to {@code out} in list order, four ints each: timeStep, stageId,
+  * microBatchId, isForward (1/0). Returns the entry count, or -1 with the error context set; see {@code NativeOps.h}.
+  */
+ default int pipelineSchedulerSchedule(int numStages, int numMicroBatches, int schedule, int[] out, int capacity) {
+     throw new UnsupportedOperationException("pipelineSchedulerSchedule not implemented in this backend");
+ }
  void dbTickHostRead(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
  void dbTickHostWrite(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
  void dbTickDeviceRead(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
@@ -610,8 +750,36 @@ public interface NativeOps {
  void dbFreeBuffersOnly(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
  void dbFreeBuffersOnStream(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer, org.bytedeco.javacpp.Pointer stream);
  boolean dbIsOwner(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
+ /** True when the host (primary) copy of the buffer is current. Exported by the Vulkan backend. */
+ default boolean dbIsPrimaryActual(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer) {
+     throw new UnsupportedOperationException("dbIsPrimaryActual is only available on the Vulkan backend");
+ }
+ /** True when the device (special) copy of the buffer is current. Exported by the Vulkan backend. */
+ default boolean dbIsSpecialActual(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer) {
+     throw new UnsupportedOperationException("dbIsSpecialActual is only available on the Vulkan backend");
+ }
  void dbCloseGetDiagnostics(org.bytedeco.javacpp.LongPointer outStats);
  void dbCloseResetDiagnostics();
+ /**
+  * Backend-neutral host-read counter: device-to-host refreshes of a DataBuffer's host copy
+  * (sd::DataBuffer::recordHostRead). Read through
+  * {@code org.eclipse.deeplearning4j.nd4j.diagnostics.HostReadCounter}; see {@code NativeOps.h}.
+  */
+ default long dbHostReadCount() {
+     throw new UnsupportedOperationException("dbHostReadCount not implemented in this backend");
+ }
+ default long dbHostReadBytes() {
+     throw new UnsupportedOperationException("dbHostReadBytes not implemented in this backend");
+ }
+ default long dbHostWideReadCount() {
+     throw new UnsupportedOperationException("dbHostWideReadCount not implemented in this backend");
+ }
+ default void dbSetHostWideReadThreshold(long elements) {
+     throw new UnsupportedOperationException("dbSetHostWideReadThreshold not implemented in this backend");
+ }
+ default void dbResetHostReadStats() {
+     throw new UnsupportedOperationException("dbResetHostReadStats not implemented in this backend");
+ }
  int dbDeviceId(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
  void dbSetDeviceId(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer, int deviceId);
  int dbLocality(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
@@ -1424,6 +1592,19 @@ public interface NativeOps {
  Pointer createNativeMultiBackendWorkspace(long initialSize, int primaryDeviceType, int primaryDeviceIndex);
 
  /**
+  * Create a multi-backend workspace with full configuration, including crossDeviceMirroring:
+  * when true, allocating on one device keeps every other device that already holds a valid
+  * copy SHARED instead of invalidating it; when false (the 3-arg
+  * {@link #createNativeMultiBackendWorkspace}'s behavior), a new allocation claims its device
+  * EXCLUSIVE and invalidates the rest.
+  */
+ default Pointer createNativeMultiBackendWorkspaceWithConfig(long initialSize, long maxSize,
+         boolean crossDeviceMirroring, boolean asyncTransfers, int primaryDeviceType,
+         int primaryDeviceIndex, String id) {
+     throw new UnsupportedOperationException("createNativeMultiBackendWorkspaceWithConfig not implemented in this backend");
+ }
+
+ /**
   * Destroy a multi-backend workspace.
   */
  void destroyNativeMultiBackendWorkspace(Pointer handle);
@@ -1453,6 +1634,24 @@ public interface NativeOps {
   * Get coherence state for a device.
   */
  int nativeMbwGetCoherenceState(Pointer handle, int deviceType, int deviceIndex);
+
+ /**
+  * Set coherence state for a device directly. Callers are expected to only claim SHARED,
+  * EXCLUSIVE or MODIFIED for a device that actually holds an allocation
+  * ({@link #nativeMbwHasDeviceAllocation}); marking a device INVALID is always safe, including
+  * for a device with no allocation (a no-op).
+  */
+ default void nativeMbwSetCoherenceState(Pointer handle, int deviceType, int deviceIndex, int state) {
+     throw new UnsupportedOperationException("nativeMbwSetCoherenceState not implemented in this backend");
+ }
+
+ /**
+  * Enable or disable crossDeviceMirroring after construction. Takes effect on the next
+  * allocation; it does not retroactively change the coherence state of existing copies.
+  */
+ default void nativeMbwSetCrossDeviceMirroring(Pointer handle, boolean enabled) {
+     throw new UnsupportedOperationException("nativeMbwSetCrossDeviceMirroring not implemented in this backend");
+ }
 
  /**
   * Get total allocated size across all devices.
@@ -1499,6 +1698,83 @@ public interface NativeOps {
      throw new UnsupportedOperationException("nativeMbwGetCurrentOffset not implemented in this backend");
  }
 
+ /**
+  * Get the current offset on a specific device.
+  */
+ default long nativeMbwGetCurrentOffsetOnDevice(Pointer handle, int deviceType, int deviceIndex) {
+     throw new UnsupportedOperationException("nativeMbwGetCurrentOffsetOnDevice not implemented in this backend");
+ }
+
+ /**
+  * Release the allocation on a specific device (freeing its region entirely, not merely
+  * invalidating it). The primary device's allocation must not be released this way; destroy the
+  * whole workspace instead.
+  */
+ default void nativeMbwReleaseOnDevice(Pointer handle, int deviceType, int deviceIndex) {
+     throw new UnsupportedOperationException("nativeMbwReleaseOnDevice not implemented in this backend");
+ }
+
+ /**
+  * Get the number of devices that currently hold an allocation.
+  */
+ default int nativeMbwGetActiveDeviceCount(Pointer handle) {
+     throw new UnsupportedOperationException("nativeMbwGetActiveDeviceCount not implemented in this backend");
+ }
+
+ /**
+  * Check whether a specific device currently holds an allocation.
+  */
+ default boolean nativeMbwHasDeviceAllocation(Pointer handle, int deviceType, int deviceIndex) {
+     throw new UnsupportedOperationException("nativeMbwHasDeviceAllocation not implemented in this backend");
+ }
+
+ /**
+  * Make one device's copy valid, transferring from the newest valid device when needed.
+  */
+ default void nativeMbwEnsureValidOn(Pointer handle, int deviceType, int deviceIndex) {
+     throw new UnsupportedOperationException("nativeMbwEnsureValidOn not implemented in this backend");
+ }
+
+ /**
+  * Ensure one device has a workspace of at least minSize bytes. A region that holds allocations
+  * is not reallocated; a new workspace is INVALID while another device holds a valid copy.
+  */
+ default void nativeMbwEnsureWorkspaceOnDevice(Pointer handle, int deviceType, int deviceIndex, long minSize) {
+     throw new UnsupportedOperationException("nativeMbwEnsureWorkspaceOnDevice not implemented in this backend");
+ }
+
+ /**
+  * Record a write to one device's copy: it becomes the newest copy and every other device's
+  * copy becomes stale. A device with no allocations is left alone.
+  */
+ default void nativeMbwMarkModified(Pointer handle, int deviceType, int deviceIndex) {
+     throw new UnsupportedOperationException("nativeMbwMarkModified not implemented in this backend");
+ }
+
+ /**
+  * Mark one device's copy stale.
+  */
+ default void nativeMbwInvalidateDevice(Pointer handle, int deviceType, int deviceIndex) {
+     throw new UnsupportedOperationException("nativeMbwInvalidateDevice not implemented in this backend");
+ }
+
+ /**
+  * Invalidate every device's copy except the one given.
+  */
+ default void nativeMbwInvalidateAllExcept(Pointer handle, int deviceType, int deviceIndex) {
+     throw new UnsupportedOperationException("nativeMbwInvalidateAllExcept not implemented in this backend");
+ }
+
+ /**
+  * Test-only fault injection: make the next cross-device transfer on this workspace fail
+  * after the target is marked INVALID and before any byte moves, leaving the target INVALID
+  * and the source untouched. Consumed by the first transfer attempt that follows. CPU is
+  * single-device and never reaches the check, so this is a documented no-op there.
+  */
+ default void nativeMbwSetFailNextTransfer(Pointer handle, boolean fail) {
+     throw new UnsupportedOperationException("nativeMbwSetFailNextTransfer not implemented in this backend");
+ }
+
  // ─── Native Graph Executor (DynamicShapePlan) ────────────────────────────
 
  /**
@@ -1526,6 +1802,32 @@ public interface NativeOps {
  default void clearNativePlanCacheHandle(Pointer cache) {
      throw new UnsupportedOperationException("clearNativePlanCacheHandle not implemented in this backend");
  }
+
+ /**
+  * Tear down a native plan cache whose owning SameDiff became unreachable without
+  * {@code close()}. Every executor lease on the cache belongs to that unreachable
+  * owner, so the leases are dropped, all plans run their normal teardown (per-plan
+  * cuBLAS workspaces, CUDA graphs, intermediates) and the cache is deleted. Called
+  * only from the owner's deallocator; never call it on a cache that is still in use.
+  */
+ default void releaseOrphanedNativePlanCache(Pointer cache) {
+     throw new UnsupportedOperationException("releaseOrphanedNativePlanCache not implemented in this backend");
+ }
+
+ /**
+  * Number of failed persistent device allocations ({@code CudaMemoryPool::allocateDirect})
+  * on {@code deviceId} since process start; a negative device sums every device.
+  * Backends without persistent device allocations return 0.
+  */
+ default long getDirectAllocationFailureCount(int deviceId) { return 0; }
+
+ /**
+  * Number of failed per-plan cuBLAS capture-workspace allocations on {@code deviceId}
+  * since process start; a negative device sums every device. Such a failure does not
+  * stop execution (cuBLAS runs without the dedicated workspace), so callers asserting
+  * clean execution check this counter. Backends without cuBLAS return 0.
+  */
+ default long getCublasWorkspaceAllocationFailureCount(int deviceId) { return 0; }
 
  /**
   * Dispatch a serialized DynamicShapePlan against a set of placeholder shapes.
@@ -1630,6 +1932,19 @@ public interface NativeOps {
  }
 
  /**
+  * Bind every slot context of a compiled native plan to the given native random generator
+  * (normally {@code Nd4j.getRandom().getStatePointer()}), so random ops executed by the plan
+  * draw from - and advance - the same generator as eager execution. On CUDA the generator's
+  * state is device-resident and advances inside captured graphs; host reseeds are uploaded
+  * with an ordered device write before the next graph launch. Cheap (O(1)) when the binding
+  * is unchanged. The default is a no-op for backends whose bindings do not expose it yet.
+  * @param planHandle handle from compileDynamicShapePlan()
+  * @param rng native random generator to bind; null is ignored
+  */
+ default void setPlanRandomGenerator(Pointer planHandle, OpaqueRandomGenerator rng) {
+ }
+
+ /**
   * Clear shape caches in a compiled plan. Must be called on session reset.
   * @param planHandle handle from compileDynamicShapePlan()
   */
@@ -1722,6 +2037,372 @@ public interface NativeOps {
  default void resetTritonCounters() {}
 
  /**
+  * Total Vulkan compute pipelines compiled (pipeline-cache misses) since the last
+  * {@link #resetVulkanPipelineCompileCount()}. Returns -1 on backends without the
+  * Vulkan pipeline cache.
+  */
+ default long getVulkanPipelineCompileCount() {
+     return -1;
+ }
+
+ /**
+  * Total SPIR-V modules compiled from MLIR (in-memory and disk cache misses) since the
+  * last {@link #resetVulkanPipelineCompileCount()}. Returns -1 on backends without the
+  * Vulkan pipeline cache.
+  */
+ default long getVulkanSpirvCompileCount() {
+     return -1;
+ }
+
+ /**
+  * Reset the Vulkan pipeline and SPIR-V compile counters to zero.
+  */
+ default void resetVulkanPipelineCompileCount() {}
+
+ /**
+  * Bytes of compiled device modules currently resident on the given device: Triton
+  * CUmodules on CUDA, SPIR-V behind resident VkPipelines on Vulkan. This is the
+  * quantity the module-residency budget and its LRU eviction apply to. Returns -1 on
+  * backends without compiled device modules.
+  */
+ default long getModuleResidencyBytes(int deviceId) {
+     return -1;
+ }
+
+ /**
+  * The pinned subset of {@link #getModuleResidencyBytes(int)}: bytes of resident compiled
+  * modules on the given device held by a live capture or recording (Triton CUmodules
+  * referenced by a CUDA graph capture handle, VkPipelines pinned by a plan or replay
+  * handle). Returns to its pre-plan value once every plan and handle is released,
+  * independent of the residency budget. Returns -1 on backends without compiled device
+  * modules.
+  */
+ default long getModuleResidencyPinnedBytes(int deviceId) {
+     return -1;
+ }
+
+ /**
+  * Explicit module-residency LRU flush on the given device: the same budget sweep a module
+  * load/acquire runs, with no module excluded (Vulkan first retires every deferred pin
+  * release whose submission completed). Never waits on the device. Under a budget smaller
+  * than any module this leaves exactly the pinned set resident. Returns
+  * {@link #getModuleResidencyBytes(int)} afterwards, or -1 on backends without compiled
+  * device modules.
+  */
+ default long enforceModuleResidencyBudget(int deviceId) {
+     return -1;
+ }
+
+ /**
+  * Read-only diagnostic: the content identity of every compiled module resident on the
+  * given device (exactly the modules {@link #getModuleResidencyBytes(int)} sums), one
+  * {@code "<content-key> pinned=<0|1>"} line per module, sorted. CUDA: the Triton disk-cache
+  * content hash; Vulkan: {@code <spirv-hash>/<push-constant-bytes>}. Empty when none is
+  * resident; {@code null} on backends without compiled device modules.
+  */
+ default String getModuleResidencyKeys(int deviceId) {
+     return null;
+ }
+
+ // Vulkan-only device and allocation probes (legacy/vulkan/NativeOpsVulkan.h). The
+ // generated Vulkan binding implements them natively; every other backend throws.
+
+ /** Return the calling thread's Vulkan command-pool handle for a device, or 0. */
+ default long vulkanGetThreadCommandPoolHandle(int deviceId) {
+     throw new UnsupportedOperationException("vulkanGetThreadCommandPoolHandle is only available on the Vulkan backend");
+ }
+
+ /** Return the current Vulkan timeline-semaphore value for a device, or 0. */
+ default long vulkanGetTimelineValue(int deviceId) {
+     throw new UnsupportedOperationException("vulkanGetTimelineValue is only available on the Vulkan backend");
+ }
+
+ /** Return whether a Vulkan device exposes a dedicated transfer queue family (false for an invalid id). */
+ default boolean vulkanHasDedicatedTransferQueue(int deviceId) {
+     throw new UnsupportedOperationException("vulkanHasDedicatedTransferQueue is only available on the Vulkan backend");
+ }
+
+ /**
+  * Return 1 when a Vulkan device's logical device has fp16 compute enabled (shaderFloat16 and
+  * storageBuffer16BitAccess), 0 when it does not, or -1 with the last error set for an invalid
+  * id or a device whose context cannot be created. A probe failure is never reported as 0.
+  */
+ default int vulkanIsFp16Supported(int deviceId) {
+     throw new UnsupportedOperationException("vulkanIsFp16Supported is only available on the Vulkan backend");
+ }
+
+ /**
+  * Return 1 when a Vulkan device's logical device has shaderFloat64 enabled (DOUBLE compute), 0
+  * when it does not, or -1 with the last error set for an invalid id or a device whose context
+  * cannot be created. A probe failure is never reported as 0.
+  */
+ default int vulkanIsFp64Supported(int deviceId) {
+     throw new UnsupportedOperationException("vulkanIsFp64Supported is only available on the Vulkan backend");
+ }
+
+ /**
+  * Return 1 when a Vulkan device's logical device has shaderInt64 enabled (64-bit integer storage
+  * and indexing), 0 when it does not, or -1 with the last error set for an invalid id or a device
+  * whose context cannot be created. A probe failure is never reported as 0.
+  */
+ default int vulkanIsInt64Supported(int deviceId) {
+     throw new UnsupportedOperationException("vulkanIsInt64Supported is only available on the Vulkan backend");
+ }
+
+ /** Return the Vulkan memory-pool block id for a device pointer, or -1. */
+ default int vulkanGetPoolBlockId(Pointer ptr, int deviceId) {
+     throw new UnsupportedOperationException("vulkanGetPoolBlockId is only available on the Vulkan backend");
+ }
+
+ /** Return the VkMemoryPropertyFlags of a Vulkan device allocation, or -1 when deviceId does not own it. */
+ default int vulkanGetAllocationMemoryPropertyFlags(Pointer pointer, int deviceId) {
+     throw new UnsupportedOperationException("vulkanGetAllocationMemoryPropertyFlags is only available on the Vulkan backend");
+ }
+
+ /** Return the number of pending Vulkan retire-list entries for a device. */
+ default int vulkanGetRetireListPendingCount(int deviceId) {
+     throw new UnsupportedOperationException("vulkanGetRetireListPendingCount is only available on the Vulkan backend");
+ }
+
+ // Vulkan backend lifecycle (legacy/vulkan/NativeOpsVulkan.h documents the full contract).
+ // Use org.nd4j.linalg.factory.DeviceLifecycle rather than calling these directly: it
+ // clears the Java-owned DSP plan caches before suspending.
+
+ /**
+  * Suspend the Vulkan backend (Android onPause, surface/device teardown): drain every
+  * queue, copy device-only array contents to host memory, release resident caches,
+  * invalidate replay handles and destroy every device context. Returns 0 on success;
+  * non-zero leaves the backend usable and sets the last error message.
+  */
+ default int vulkanSuspend() {
+     throw new UnsupportedOperationException("vulkanSuspend is only available on the Vulkan backend");
+ }
+
+ /**
+  * Leave the suspended state (contexts re-initialize lazily on next use). After a device
+  * loss this is the only recovery: it runs the suspend teardown first. Returns 0 on success.
+  */
+ default int vulkanResume() {
+     throw new UnsupportedOperationException("vulkanResume is only available on the Vulkan backend");
+ }
+
+ /** Return whether the Vulkan backend is suspended. */
+ default boolean vulkanIsSuspended() {
+     throw new UnsupportedOperationException("vulkanIsSuspended is only available on the Vulkan backend");
+ }
+
+ /** Return whether a Vulkan device's live context reported VK_ERROR_DEVICE_LOST. */
+ default boolean vulkanIsDeviceLost(int deviceId) {
+     throw new UnsupportedOperationException("vulkanIsDeviceLost is only available on the Vulkan backend");
+ }
+
+ /** Test hook: mark a Vulkan device lost exactly as a VK_ERROR_DEVICE_LOST would. Returns 0 on success. */
+ default int vulkanInjectDeviceLost(int deviceId) {
+     throw new UnsupportedOperationException("vulkanInjectDeviceLost is only available on the Vulkan backend");
+ }
+
+ /** Return the Vulkan device-context generation; every suspend (context teardown) bumps it. */
+ default long vulkanGetContextGeneration() {
+     throw new UnsupportedOperationException("vulkanGetContextGeneration is only available on the Vulkan backend");
+ }
+
+ /** Return the number of live Vulkan memory-pool allocations across all devices. */
+ default long vulkanGetLiveAllocationCount() {
+     throw new UnsupportedOperationException("vulkanGetLiveAllocationCount is only available on the Vulkan backend");
+ }
+
+ /** Return the number of allocations invalidated by a suspend whose owners have not yet freed them. */
+ default long vulkanGetInvalidatedAllocationCount() {
+     throw new UnsupportedOperationException("vulkanGetInvalidatedAllocationCount is only available on the Vulkan backend");
+ }
+
+ /** Return the number of live DataBuffers whose only valid copy was lost with a device. */
+ default long vulkanGetLostDataBufferCount() {
+     throw new UnsupportedOperationException("vulkanGetLostDataBufferCount is only available on the Vulkan backend");
+ }
+
+ /** Return the number of live Vulkan replay handles (captured DSP plans). */
+ default int vulkanGetLiveReplayHandleCount() {
+     throw new UnsupportedOperationException("vulkanGetLiveReplayHandleCount is only available on the Vulkan backend");
+ }
+
+ /** Host waits on every Vulkan device since process start (survives context teardown). */
+ default long vulkanGetHostWaitCount() {
+     throw new UnsupportedOperationException("vulkanGetHostWaitCount is only available on the Vulkan backend");
+ }
+
+ /** The teardown-attributed part of {@link #vulkanGetHostWaitCount()}. */
+ default long vulkanGetTeardownHostWaitCount() {
+     throw new UnsupportedOperationException("vulkanGetTeardownHostWaitCount is only available on the Vulkan backend");
+ }
+
+ /**
+  * Host waits made while the most recent suspend teardown ran: per drained context one
+  * device-idle drain plus one device-idle wait at context destruction, plus waits for work
+  * still in flight (stream drains, replay-idle waits, host copies of device-only buffers).
+  */
+ default long vulkanGetLastSuspendHostWaitCount() {
+     throw new UnsupportedOperationException("vulkanGetLastSuspendHostWaitCount is only available on the Vulkan backend");
+ }
+
+ /** The teardown-attributed part of {@link #vulkanGetLastSuspendHostWaitCount()}. */
+ default long vulkanGetLastSuspendTeardownHostWaitCount() {
+     throw new UnsupportedOperationException("vulkanGetLastSuspendTeardownHostWaitCount is only available on the Vulkan backend");
+ }
+
+ /** Device contexts (existing, not lost) the most recent suspend teardown drained. */
+ default long vulkanGetLastSuspendDrainedContextCount() {
+     throw new UnsupportedOperationException("vulkanGetLastSuspendDrainedContextCount is only available on the Vulkan backend");
+ }
+
+ /** DataBuffers the most recent suspend teardown copied device-to-host. */
+ default long vulkanGetLastSuspendHostSyncedCount() {
+     throw new UnsupportedOperationException("vulkanGetLastSuspendHostSyncedCount is only available on the Vulkan backend");
+ }
+
+ /**
+  * Generation (allocation identity) of the live or suspend-invalidated Vulkan pool
+  * allocation whose base is {@code pointer}; 0 when there is none.
+  */
+ default long vulkanGetAllocationGeneration(Pointer pointer) {
+     throw new UnsupportedOperationException("vulkanGetAllocationGeneration is only available on the Vulkan backend");
+ }
+
+ /**
+  * freeDevice of exactly ({@code pointer}, {@code generation}). Returns 1 when the free is
+  * complete (retired, tombstone consumed, or a stale identity: a counted no-op that never
+  * touches a later allocation at the same address); 0 with the native error set otherwise.
+  */
+ default int vulkanFreeDeviceGeneration(Pointer pointer, long generation) {
+     throw new UnsupportedOperationException("vulkanFreeDeviceGeneration is only available on the Vulkan backend");
+ }
+
+ /** Generation-checked Vulkan frees that were no-ops because their identity was stale. */
+ default long vulkanGetStaleGenerationFreeCount() {
+     throw new UnsupportedOperationException("vulkanGetStaleGenerationFreeCount is only available on the Vulkan backend");
+ }
+
+ /** Vulkan placements withheld because they overlapped a suspend-invalidated allocation. */
+ default long vulkanGetTombstoneCollisionCount() {
+     throw new UnsupportedOperationException("vulkanGetTombstoneCollisionCount is only available on the Vulkan backend");
+ }
+
+ /** Withheld Vulkan placements not yet reclaimed. */
+ default long vulkanGetQuarantinedAllocationCount() {
+     throw new UnsupportedOperationException("vulkanGetQuarantinedAllocationCount is only available on the Vulkan backend");
+ }
+
+ /**
+  * Return a Vulkan allocation's out-of-memory failover placement: 0 = the device's own
+  * memory, 1 = host-resident (failover Step 2), 2 = pinned host (Step 3), or -1 when
+  * deviceId does not own the pointer.
+  */
+ default int vulkanGetAllocationFailoverPlacement(Pointer pointer, int deviceId) {
+     throw new UnsupportedOperationException("vulkanGetAllocationFailoverPlacement is only available on the Vulkan backend");
+ }
+
+ /**
+  * Return the calling thread's last Vulkan device-allocation report: the cause of a failed
+  * allocation, or the trigger and CHOSEN placement of one the failover policy or a
+  * soft-limit/budget route placed. Empty after an ordinary allocation.
+  */
+ default String vulkanGetLastAllocationError() {
+     throw new UnsupportedOperationException("vulkanGetLastAllocationError is only available on the Vulkan backend");
+ }
+
+ /** Return whether a Vulkan device is unified-memory (UMA), or false for an invalid id. */
+ default boolean vulkanIsUnifiedMemoryDevice(int deviceId) {
+     throw new UnsupportedOperationException("vulkanIsUnifiedMemoryDevice is only available on the Vulkan backend");
+ }
+
+ /**
+  * Return how many Vulkan eager descriptor passes the calling thread has run: one recorded
+  * capture replayed per op call, whatever its input-chunk count.
+  */
+ default long vulkanGetEagerReplayCount() {
+     throw new UnsupportedOperationException("vulkanGetEagerReplayCount is only available on the Vulkan backend");
+ }
+
+ /**
+  * Return the storage-buffer bindings one Vulkan compute dispatch may carry on a device
+  * (min of maxPerStageDescriptorStorageBuffers and maxDescriptorSetStorageBuffers), or -1.
+  */
+ default int vulkanGetMaxStorageBuffersPerDispatch(int deviceId) {
+     throw new UnsupportedOperationException("vulkanGetMaxStorageBuffersPerDispatch is only available on the Vulkan backend");
+ }
+
+ default boolean vulkanHasBufferDeviceAddress(int deviceId) {
+     throw new UnsupportedOperationException("vulkanHasBufferDeviceAddress is only available on the Vulkan backend");
+ }
+
+ default boolean vulkanGetBufferAddressPreference() {
+     throw new UnsupportedOperationException("vulkanGetBufferAddressPreference is only available on the Vulkan backend");
+ }
+
+ default void vulkanSetBufferAddressPreference(boolean enabled) {
+     throw new UnsupportedOperationException("vulkanSetBufferAddressPreference is only available on the Vulkan backend");
+ }
+
+ /**
+  * Sampler target capability key of a Vulkan device (empty for an invalid or lost
+  * device). Only the Vulkan preset implements it, so it doubles as the Vulkan
+  * backend probe: every other backend throws UnsupportedOperationException.
+  */
+ default String vulkanTokenSamplerTargetKey(int deviceId) {
+     throw new UnsupportedOperationException("Vulkan sampler bundles require the Vulkan backend");
+ }
+
+ /** Explicit-policy sampler transport; implemented only by the Vulkan preset. */
+ default Pointer vulkanCreateDecodeTokenSampler(BytePointer artifactDirectory, boolean compilationAllowed) {
+     throw new UnsupportedOperationException("Vulkan sampler bundles require the Vulkan backend");
+ }
+ default void vulkanDeleteDecodeTokenSampler(Pointer sampler) {
+     throw new UnsupportedOperationException("Vulkan sampler bundles require the Vulkan backend");
+ }
+ /**
+  * One session step (native ABI). {@code history} is an optional RAW
+  * {@code sd::NDArray*} value (null = no history), never an {@link OpaqueNDArray}
+  * wrapper: use the {@link OpaqueNDArray} overload, which resolves the wrapper.
+  * {@code valueCount} must be exactly 10.
+  */
+ default long vulkanDecodeTokenSamplerStep(Pointer sampler, OpaqueNDArray logits,
+         Pointer history, DoublePointer values, int valueCount, LongPointer integers,
+         int integerCount, long step) {
+     throw new UnsupportedOperationException("Vulkan sampler bundles require the Vulkan backend");
+ }
+ /**
+  * One session step with an optional history array (null = no history). The
+  * wrapper's address is the JavaCPP slot holding the {@code sd::NDArray*}, so it is
+  * resolved to the array pointer the native {@code sd::Pointer} parameter expects.
+  */
+ default long vulkanDecodeTokenSamplerStep(Pointer sampler, OpaqueNDArray logits,
+         OpaqueNDArray history, DoublePointer values, int valueCount, LongPointer integers,
+         int integerCount, long step) {
+     return vulkanDecodeTokenSamplerStep(sampler, logits, OpaqueNDArray.rawNDArrayPointer(history),
+             values, valueCount, integers, integerCount, step);
+ }
+ /**
+  * Native ABI: {@code history} and {@code mask} are optional RAW {@code sd::NDArray*}
+  * values (null = absent), never {@link OpaqueNDArray} wrappers: use the
+  * {@link OpaqueNDArray} overload, which resolves the wrappers.
+  */
+ default boolean vulkanExecuteTokenSamplerStage(int stage, OpaqueNDArray logits,
+         Pointer history, Pointer mask, OpaqueNDArray output,
+         DoublePointer tArgs, int numTArgs, LongPointer iArgs, int numIArgs,
+         BytePointer artifactDirectory, boolean compilationAllowed) {
+     throw new UnsupportedOperationException("Vulkan sampler bundles require the Vulkan backend");
+ }
+ /** Optional {@code history} / {@code mask} arrays (null = absent), resolved to raw array pointers. */
+ default boolean vulkanExecuteTokenSamplerStage(int stage, OpaqueNDArray logits,
+         OpaqueNDArray history, OpaqueNDArray mask, OpaqueNDArray output,
+         DoublePointer tArgs, int numTArgs, LongPointer iArgs, int numIArgs,
+         BytePointer artifactDirectory, boolean compilationAllowed) {
+     return vulkanExecuteTokenSamplerStage(stage, logits, OpaqueNDArray.rawNDArrayPointer(history),
+             OpaqueNDArray.rawNDArrayPointer(mask), output, tArgs, numTArgs, iArgs, numIArgs,
+             artifactDirectory, compilationAllowed);
+ }
+
+ /**
   * Invalidate all cached Triton compiled kernels (frees CUmodule GPU memory).
   */
  default void invalidateTritonCache() {}
@@ -1792,6 +2473,67 @@ public interface NativeOps {
  }
 
  /**
+  * Read the declared FlatGraph shape of a variable in a model loaded via
+  * {@link #loadModelFromFile(String)}, including placeholders that do not own an
+  * NDArray (dynamic dimensions are reported as -1). Pass {@code dimensions == null}
+  * and {@code maxRank == 0} to query the rank before allocating the output array.
+  * Maps the {@code getLoadedModelVariableShape} export of NativeOpsDsp.h; the generated
+  * backend bindings override this default with their native method.
+  *
+  * @param modelHandle  handle from loadModelFromFile()
+  * @param variableName variable name in the loaded model
+  * @param dimensions   output buffer for the shape (may be null when maxRank is 0)
+  * @param maxRank      capacity of {@code dimensions}
+  * @return the declared rank, or -1 when the variable/shape is unavailable or
+  *         {@code dimensions} is too small
+  */
+ default int getLoadedModelVariableShape(Pointer modelHandle, String variableName, long[] dimensions, int maxRank) {
+     throw new UnsupportedOperationException("getLoadedModelVariableShape not implemented in this backend");
+ }
+
+ /**
+  * Look up a model-owned NDArray (constant or variable) of a model loaded via
+  * {@link #loadModelFromFile(String)}. Maps the {@code getLoadedModelVariable} export of
+  * NativeOpsDsp.h; the generated backend bindings override this default with their native method.
+  *
+  * @param modelHandle  handle from loadModelFromFile()
+  * @param variableName variable name in the loaded model
+  * @return the borrowed model-owned array (valid only while {@code modelHandle} remains loaded),
+  *         or null / a null pointer when the model does not own that variable
+  */
+ default OpaqueNDArray getLoadedModelVariable(Pointer modelHandle, String variableName) {
+     throw new UnsupportedOperationException("getLoadedModelVariable not implemented in this backend");
+ }
+
+ /**
+  * Get the name of one external input of a compiled plan. Maps the
+  * {@code getPlanExternalInputName} export of NativeOpsDsp.h; the generated backend bindings
+  * override this default with their native method.
+  *
+  * @param planHandle handle from compileDynamicShapePlan() / compileModelPlan()
+  * @param index      external input index in {@code [0, getPlanNumExternalInputs(planHandle))}
+  * @return the external input name, or null when the index is invalid
+  */
+ default String getPlanExternalInputName(Pointer planHandle, int index) {
+     throw new UnsupportedOperationException("getPlanExternalInputName not implemented in this backend");
+ }
+
+ /**
+  * Report the number of inputs and outputs of the op compiled into one plan slot. Maps the
+  * {@code getPlanSlotIOCounts} export of NativeOpsDsp.h; the generated backend bindings
+  * override this default with their native method.
+  *
+  * @param planHandle    handle from compileDynamicShapePlan() / compileModelPlan()
+  * @param slotIdx       op slot index
+  * @param numInputsOut  receives the input count in element 0
+  * @param numOutputsOut receives the output count in element 0
+  * @return 0 on success, -1 when the handle or slot is invalid
+  */
+ default int getPlanSlotIOCounts(Pointer planHandle, int slotIdx, int[] numInputsOut, int[] numOutputsOut) {
+     throw new UnsupportedOperationException("getPlanSlotIOCounts not implemented in this backend");
+ }
+
+ /**
   * Get the number of external inputs required by a compiled plan.
   * @param planHandle handle from compileDynamicShapePlan()
   * @return number of external inputs, or -1 on error
@@ -1835,8 +2577,21 @@ public interface NativeOps {
      return 0;
  }
 
- /** Device address of the plan-owned staging buffer for ext[extIdx], or 0 if none. */
+ /**
+  * Device address of the plan-owned staging buffer for ext[extIdx] in the table of the device
+  * whose segment staged last, or 0 if none. A multi-device plan keeps one staging table per
+  * CUDA device; use {@link #getPlanStagingBufferAddressOnDevice} to ask about one device.
+  */
  default long getPlanStagingBufferAddress(Pointer planHandle, int extIdx) {
+     return 0;
+ }
+
+ /**
+  * Device address of the plan-owned staging buffer for ext[extIdx] on CUDA device
+  * {@code deviceId}, or 0 if that device holds none. A negative deviceId means the calling
+  * thread's current device.
+  */
+ default long getPlanStagingBufferAddressOnDevice(Pointer planHandle, int extIdx, int deviceId) {
      return 0;
  }
 
@@ -1967,7 +2722,7 @@ public interface NativeOps {
    * Controls which backend is used for segment execution.
    * @param planHandle handle from compileDynamicShapePlan()
    * @param mode 0=AUTO, 1=SLOT_BY_SLOT, 2=CUDA_GRAPHS, 3=NVRTC_JIT, 4=PTX_JIT,
-   *             5=TRITON, 6=MLX, 7=ARM_HYBRID, 8=NNAPI, 9=HIP_GRAPHS,
+   *             5=TRITON, 6=MLX, 7=ARM_HYBRID, 8=NNAPI, 9=HIP_GRAPHS (removed),
    *             10=LEVEL_ZERO, 11=VULKAN, 12=METAL, 13=TPU, 14=HEXAGON,
    *             15=OPENVINO, 16=TVM (deprecated), 17=EMULATED_REPLAY,
    *             18=SHAPE_INFERENCE_ONLY, 19=PORTABLE_REPLAY, 20=ONEDNN
@@ -2024,6 +2779,41 @@ public interface NativeOps {
   default void configurePlanKvScatter(Pointer planHandle,
                                        int[] presentSlotIndices,
                                        Pointer[] staticKvBufferPtrs,
+                                       long numPairs,
+                                       int dtypeInt,
+                                       long heads,
+                                       long srcSeqLen,
+                                       long dstSeqLen,
+                                       long dim,
+                                       LongPointer kvPositionPtr) {
+      // Array-convenience overload. This signature can never be the JavaCPP-generated
+      // native binding itself: JavaCPP has no "array of generic Pointer" mapping for a
+      // `const sd::Pointer*` (T**) parameter -- only PointerPointer. Every backend
+      // generates presentSlotIndices/kvPositionPtr in lockstep Pointer/Buffer/array
+      // families (IntPointer+LongPointer, IntBuffer+LongBuffer, int[]+long[]), while the
+      // pointer-to-pointer parameter stays PointerPointer in all three. So this method
+      // must marshal to the IntPointer/PointerPointer/LongPointer overload below (the
+      // one the native bindings actually implement) rather than being a silent no-op.
+      IntPointer slotIndicesPtr = new IntPointer(presentSlotIndices);
+      PointerPointer staticBufPtr = new PointerPointer(staticKvBufferPtrs);
+      try {
+          configurePlanKvScatter(planHandle, slotIndicesPtr, staticBufPtr, numPairs, dtypeInt,
+                  heads, srcSeqLen, dstSeqLen, dim, kvPositionPtr);
+      } finally {
+          slotIndicesPtr.deallocate();
+          staticBufPtr.deallocate();
+      }
+  }
+
+  /**
+   * Native-binding-matching overload of {@link #configurePlanKvScatter(Pointer, int[], Pointer[],
+   * long, int, long, long, long, long, LongPointer)}. Backends that support plan-managed KV
+   * scatter implement this exact signature as a native method; backends that do not simply
+   * inherit this no-op default.
+   */
+  default void configurePlanKvScatter(Pointer planHandle,
+                                       IntPointer presentSlotIndices,
+                                       PointerPointer staticKvBufferPtrs,
                                        long numPairs,
                                        int dtypeInt,
                                        long heads,
@@ -2207,7 +2997,7 @@ public interface NativeOps {
 
   /**
    * Get the replay mode for this segment.
-   * Returns: 0=NONE, 1=MONOLITHIC, 2=COMPOSITE, 3=SLOT_BY_SLOT
+   * Returns: 0=NONE, 1=MONOLITHIC, 2=COMPOSITE
    */
   default int getPlanSegmentReplayMode(Pointer planHandle, int segIdx) { return 0; }
 
@@ -2333,6 +3123,18 @@ public interface NativeOps {
   default int getPlanSlotFlags(Pointer planHandle, int slotIdx) { return -1; }
 
   /**
+   * CUDA device the slot is placed on, as the native plan holds it now (native placement can
+   * rewrite what Java assigned). -1 = the executing thread's device, -2 = invalid slot.
+   */
+  default int getPlanSlotTargetDevice(Pointer planHandle, int slotIdx) { return -2; }
+
+  /**
+   * CUDA device the segment binds before it runs: its first slot's placement.
+   * -1 = the executing thread's device, -2 = invalid segment.
+   */
+  default int getPlanSegmentTargetDevice(Pointer planHandle, int segmentIdx) { return -2; }
+
+  /**
    * Get the monotonic write-generation counter for a slot.
    * Incremented on kernel dispatch, prezero, nullify, fused chain emit, view install.
    * Returns -1 if invalid.
@@ -2392,6 +3194,13 @@ public interface NativeOps {
    * Non-owning view — valid until next execute(). Returns null if out of range or empty.
    */
   default OpaqueNDArray getPlanSlotOutputArray(Pointer planHandle, int slotIdx) { return null; }
+
+  /**
+   * Bytes of the arrays the plan itself allocated; workspaces and compiled
+   * artifacts are not included. Counts owners only, so it is safe between calls,
+   * when a slot may still reference a caller's input that the caller has freed.
+   */
+  default long getPlanOwnedArrayBytes(Pointer planHandle) { return 0; }
 
   /**
    * Get total number of output slots (all intermediate + final).
@@ -2472,6 +3281,18 @@ public interface NativeOps {
    * Get current DSP freeze recompile setting.
    */
   default boolean getDspFreezeRecompile() { return false; }
+
+  /**
+   * Set the autoregressive_decode MTP multi-row commit flag (EXPERIMENTAL, default false).
+   * Process-wide; applies to the next autoregressive_decode call. Initial value comes from the
+   * {@code SD_MTP_MULTI_ROW_COMMIT} environment variable (on iff it starts with '1').
+   */
+  default void setMtpMultiRowCommit(boolean enable) {}
+
+  /**
+   * Get the current autoregressive_decode MTP multi-row commit flag.
+   */
+  default boolean getMtpMultiRowCommit() { return false; }
 
   /**
    * Export the CUDA graph visualization to Chrome trace format.
@@ -2584,7 +3405,8 @@ public interface NativeOps {
    * @param sendBuf      send buffer pointer (device memory)
    * @param recvBuf      receive buffer pointer (can be same as sendBuf for in-place)
    * @param numElements  number of elements
-   * @param dataType     data type ordinal (sd.DataType)
+   * @param dataType     collective datatype code (ncclDataType_t): 1=HALF, 2=INT8, 3=INT32, 5=FLOAT,
+   *                     6=UINT8, 7=DOUBLE, 9=INT64, 16=BFLOAT16 (the same codes on every backend)
    * @param reduceOp     0=SUM, 1=PROD, 2=MAX, 3=MIN, 4=AVG
    * @param stream       CUDA stream pointer (null for default)
    * @return 0 on success, non-zero on failure
@@ -2603,7 +3425,7 @@ public interface NativeOps {
    * @param sendBuf      send buffer (this rank's data)
    * @param recvBuf      receive buffer (numRanks * sendCount elements)
    * @param sendCount    number of elements per rank
-   * @param dataType     data type ordinal
+   * @param dataType     collective datatype code, as for {@link #ncclDoAllReduce}
    * @param stream       CUDA stream pointer
    * @return 0 on success, non-zero on failure
    */
@@ -2621,7 +3443,7 @@ public interface NativeOps {
    * @param sendBuf      send buffer
    * @param recvBuf      receive buffer (this rank's shard)
    * @param recvCount    number of elements per rank after scatter
-   * @param dataType     data type ordinal
+   * @param dataType     collective datatype code, as for {@link #ncclDoAllReduce}
    * @param reduceOp     reduction operation
    * @param stream       CUDA stream pointer
    * @return 0 on success, non-zero on failure
@@ -2639,7 +3461,7 @@ public interface NativeOps {
    * @param commHandle   NCCL communicator handle
    * @param sendBuf      send buffer
    * @param numElements  number of elements
-   * @param dataType     data type ordinal
+   * @param dataType     collective datatype code, as for {@link #ncclDoAllReduce}
    * @param peerRank     destination rank
    * @param stream       CUDA stream pointer
    * @return 0 on success, non-zero on failure
@@ -2656,7 +3478,7 @@ public interface NativeOps {
    * @param commHandle   NCCL communicator handle
    * @param recvBuf      receive buffer
    * @param numElements  number of elements
-   * @param dataType     data type ordinal
+   * @param dataType     collective datatype code, as for {@link #ncclDoAllReduce}
    * @param peerRank     source rank
    * @param stream       CUDA stream pointer
    * @return 0 on success, non-zero on failure
@@ -2773,6 +3595,22 @@ public interface NativeOps {
 
   /** Persist the current diagnostic ring to its configured JSON path. */
   void dspDiagFlushJson();
+
+  /**
+   * Cross-check every registered KernelSpec (ADR-0116) name and alias against the
+   * shared native OpCategoryTable.
+   * @return issue count, or -1 if spec registration or the check failed
+   */
+  default int kernelSpecCatalogIssueCount() {
+      throw new UnsupportedOperationException("KernelSpec catalog checks are not implemented by " + getClass().getName());
+  }
+
+  /**
+   * @return the formatted KernelSpec catalog cross-check report
+   */
+  default String kernelSpecCatalogReport() {
+      throw new UnsupportedOperationException("KernelSpec catalog checks are not implemented by " + getClass().getName());
+  }
 
   /**
    * Clear all diagnostic events and stats.

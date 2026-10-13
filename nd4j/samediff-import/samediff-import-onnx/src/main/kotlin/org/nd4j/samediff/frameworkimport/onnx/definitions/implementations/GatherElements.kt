@@ -66,112 +66,79 @@ class GatherElements : PreImportHook {
     ): Map<String, List<SDVariable>> {
         val opName = op.name
 
-        // Get inputs: data, indices
+        // Get inputs: data, indices. All index arithmetic below runs in INT64.
         val data = sd.getVariable(op.inputsToOp[0])
-        val indices = sd.getVariable(op.inputsToOp[1])
-
-        // Get axis attribute (default is 0)
-        val axis = (attributes.getOrDefault("axis", 0L) as Number).toInt()
-
-        // Get indices shape for creating coordinate grids
-        val indicesShape = sd.shape(indices)
-        val indicesRank = sd.rank(indices)
-
-        // Handle negative axis
-        val dataRank = sd.rank(data)
-        val normalizedAxis = if (axis < 0) {
-            // For negative axis, we can't easily normalize at graph construction time
-            // We'll handle it by using the modulo at runtime
-            sd.math.mod("${opName}_normAxis",
-                sd.constant(axis.toLong()).add(dataRank.castTo(DataType.INT64)),
-                dataRank.castTo(DataType.INT64))
-        } else {
-            sd.constant("${opName}_axis", axis.toLong())
+        var indices = sd.getVariable(op.inputsToOp[1])
+        if (indices.dataType() != DataType.INT64) {
+            indices = sd.castTo("${opName}_indices_i64", indices, DataType.INT64)
         }
 
-        // GatherElements is essentially using the indices tensor to select elements along axis
-        // We need to build full N-D indices for gatherNd
-        //
-        // For each position in the output, we need:
-        // - coordinates from the indices tensor position (for all dims except axis)
-        // - the value from indices tensor (for the axis dim)
-        //
-        // Strategy: Create coordinate grids for each dimension, then replace the axis
-        // dimension's coordinates with the indices values, and use gatherNd
+        // Get axis attribute (default is 0)
+        val axis = (attributes.getOrDefault("axis", 0L) as Number).toLong()
 
-        // For simplicity and robustness, we implement this for common cases (2D, 3D, 4D)
-        // using explicit coordinate construction
+        // Every shape comes from runtime shape/rank ops, so the mapping is rank-generic and holds
+        // for shapes unknown at import time. data and indices have the same rank r.
+        val dataShape = sd.shape("${opName}_data_shape", data)
+        val indicesShape = sd.shape("${opName}_indices_shape", indices)
+        val zero = sd.constant("${opName}_zero", 0L)
+        val one = sd.constant("${opName}_one", 1L)
 
-        // Create meshgrid of indices for each dimension
-        // Then for the 'axis' dimension, use the indices tensor values instead
+        // A negative axis counts from the last dimension: normalise it against the runtime rank.
+        val axisIndex = if (axis < 0) {
+            sd.rank("${opName}_data_rank", data)
+                .add("${opName}_axis_norm", sd.constant("${opName}_axis_neg", axis))
+        } else {
+            sd.constant("${opName}_axis_const", axis)
+        }
 
-        // Build indices for gatherNd: shape [indicesShape..., rank]
-        // Each position [i,j,k,...] should have coordinates [i, j, k, ...] but with
-        // indices[i,j,k,...] substituted at position 'axis'
+        // ONNX: index i < 0 addresses i + data.shape[axis] (valid range [-dim, dim-1]). The native
+        // kernels never wrap negatives, so wrap here: idx' = idx + (idx < 0) * dim.
+        val axisDim = sd.gather("${opName}_axis_dim", dataShape, axisIndex, 0)
+        val isNegative = sd.castTo("${opName}_idx_negative",
+            sd.lt("${opName}_idx_lt_zero", indices, 0.0), DataType.INT64)
+        val wrapped = indices.add("${opName}_idx_wrapped",
+            isNegative.mul("${opName}_idx_offset", axisDim))
+        val flatIdx = sd.reshape("${opName}_idx_flat", wrapped, -1L)
 
-        // We'll flatten everything, create proper indices, then reshape
-        val flatIndices = sd.reshape("${opName}_flatIndices", indices, -1L)
-        val numElements = sd.size(flatIndices)
+        // output[p] = data[coords(p) with coordinate `axis` replaced by idx'(p)], where coords(p) is
+        // the position p in the indices tensor. With row-major strides this is the flat data offset
+        //   sum_k coords_k(p) * dataStride[k] + (idx'(p) - coords_axis(p)) * dataStride[axis]
+        val indicesStrides = rowMajorStrides(sd, "${opName}_indices", indicesShape)
+        val dataStrides = rowMajorStrides(sd, "${opName}_data", dataShape)
 
-        // Create ranges for each dimension of the indices tensor
-        // Then stack them appropriately
+        // coords[p, k] = (p / indicesStride[k]) mod indicesShape[k], shape [N, r]
+        val numElements = sd.gather("${opName}_num_elements",
+            sd.shape("${opName}_idx_flat_shape", flatIdx), zero, 0)
+        val positions = sd.reshape("${opName}_positions",
+            sd.range("${opName}_position_range", zero, numElements, one, DataType.INT64), -1L, 1L)
+        val coords = sd.math.floorMod("${opName}_coords",
+            sd.math.floorDiv("${opName}_coords_div", positions, indicesStrides), indicesShape)
 
-        // For 2D case: indices shape [M, N], output indices shape [M*N, 2]
-        // For position (i, j), we need [indices[i,j], j] if axis=0, or [i, indices[i,j]] if axis=1
+        val baseOffset = sd.sum("${opName}_base_offset",
+            coords.mul("${opName}_coords_weighted", dataStrides), 1L)
+        val axisCoord = sd.gather("${opName}_axis_coord", coords, axisIndex, 1)
+        val axisStride = sd.gather("${opName}_axis_stride", dataStrides, axisIndex, 0)
+        val axisShift = flatIdx.sub("${opName}_axis_delta", axisCoord)
+            .mul("${opName}_axis_shift", axisStride)
+        val linear = baseOffset.add("${opName}_linear", axisShift)
 
-        // General approach: use gatherNd with computed full indices
-        // We need to create a coordinate tensor of shape [prod(indices_shape), rank]
+        val flatData = sd.reshape("${opName}_flat_data", data, -1L)
+        val gathered = sd.gather("${opName}_gathered", flatData, linear, 0)
 
-        // Step 1: Flatten indices to 1D
-        val flatIdx = sd.reshape("${opName}_flat", indices.castTo(DataType.INT64), -1L)
-
-        // Step 2: Create coordinate grids
-        // For a 2D [M, N] shaped indices, we need:
-        // - row indices: 0,0,...,0, 1,1,...,1, ..., M-1,M-1,...,M-1  (each repeated N times)
-        // - col indices: 0,1,...,N-1, 0,1,...,N-1, ..., 0,1,...,N-1 (M repetitions)
-
-        // Use the shape to create these coordinate grids dynamically
-        val indicesShapeInt = indicesShape.castTo(DataType.INT64)
-        val indicesRankInt = indicesRank.castTo(DataType.INT64)
-
-        // Create list of coordinate arrays, one per dimension
-        // For each dim d, create: tile(repeat(range(shape[d]), inner_repeat), outer_repeat)
-        // where inner_repeat = product of dims after d
-        //       outer_repeat = product of dims before d
-
-        // For simplicity, we'll use a different approach with meshgrid-like construction
-        // using stack and reshape operations
-
-        // Build the full indices tensor for gatherNd
-        // The result should have shape [num_elements, rank]
-
-        val dim0 = sd.gather("${opName}_dim0", indicesShape, sd.constant(0L), 0)
-        val dim1 = sd.gather("${opName}_dim1", indicesShape, sd.constant(1L), 0)
-
-        // Create row indices: 0,0,...,0,1,1,...,1,...
-        val rowRange = sd.range("${opName}_rowRange", sd.constant(0L), dim0, sd.constant(1L), DataType.INT64)
-        // Repeat each element dim1 times
-        val rowIndices = sd.repeat("${opName}_rowIndices", rowRange, dim1.castTo(DataType.INT32), 0)
-        val rowFlat = sd.reshape("${opName}_rowFlat", rowIndices, -1L)
-
-        // Create col indices: 0,1,2,...,N-1,0,1,2,...,N-1,...
-        val colRange = sd.range("${opName}_colRange", sd.constant(0L), dim1, sd.constant(1L), DataType.INT64)
-        val colTile = sd.tile("${opName}_colTile", colRange, dim0.castTo(DataType.INT32))
-        val colFlat = sd.reshape("${opName}_colFlat", colTile, -1L)
-
-        // Now substitute the axis dimension with our indices values
-        val finalRowIdx = if (axis == 0) flatIdx else rowFlat
-        val finalColIdx = if (axis == 1) flatIdx else colFlat
-
-        // Stack to create [num_elements, 2] coordinate tensor
-        val coords = sd.stack("${opName}_coords", 1, finalRowIdx, finalColIdx)
-
-        // Use gatherNd to gather elements
-        val gathered = sd.gatherNd("${opName}_gathered", data, coords)
-
-        // Reshape to original indices shape
+        // Output has the shape of indices
         val output = sd.reshape(outputNames[0], gathered, indicesShape)
 
         return mapOf(outputNames[0] to listOf(output))
+    }
+
+    /**
+     * Row-major (C-order) strides of a shape vector: stride[k] = prod(shape[k+1..r-1]), the
+     * exclusive reverse cumulative product. The cumprod runs in DOUBLE (exact for any addressable
+     * size) and is cast back to INT64.
+     */
+    private fun rowMajorStrides(sd: SameDiff, prefix: String, shape: SDVariable): SDVariable {
+        val shapeF64 = sd.castTo("${prefix}_shape_f64", shape, DataType.DOUBLE)
+        val stridesF64 = sd.cumprod("${prefix}_strides_f64", shapeF64, true, true, 0L)
+        return sd.castTo("${prefix}_strides", stridesF64, DataType.INT64)
     }
 }

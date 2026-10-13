@@ -31,6 +31,12 @@ import java.util.List;
 public class BinaryRelativeError extends BaseTransformSameOp {
     private double threshold = 0.0;
 
+    {
+        // The native op reads params[0] as the threshold, so every constructor
+        // (including the SameDiff ones) must supply it.
+        this.extraArgs = new Object[] {threshold};
+    }
+
     public BinaryRelativeError(SameDiff sameDiff, SDVariable i_v1, SDVariable i_v2) {
         super(sameDiff, i_v1, i_v2);
     }
@@ -64,7 +70,7 @@ public class BinaryRelativeError extends BaseTransformSameOp {
 
     @Override
     public int opNum() {
-        return 27;
+        return 25;
     }
 
     @Override

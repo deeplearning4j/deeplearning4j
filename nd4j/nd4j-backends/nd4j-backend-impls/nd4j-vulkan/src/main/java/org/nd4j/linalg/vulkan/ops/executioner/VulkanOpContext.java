@@ -58,7 +58,6 @@ public final class VulkanOpContext extends BaseOpContext implements OpContext, D
     private final VulkanExecutioner executioner;
     private final VulkanDataBufferFactory dataBufferFactory;
     private volatile OpaqueContext context;
-    private volatile boolean closed;
     private final transient long id;
     private long deallocationId;
     private final int deviceId;

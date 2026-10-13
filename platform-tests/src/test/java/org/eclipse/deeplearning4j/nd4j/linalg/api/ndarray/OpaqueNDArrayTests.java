@@ -27,11 +27,18 @@ import org.nd4j.common.tests.tags.TagNames;
 import org.nd4j.linalg.BaseNd4jTestWithBackends;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.BaseOpContext;
 import org.nd4j.linalg.api.ops.OpContext;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.NDArrayIndex;
+import org.nd4j.nativeblas.NativeBufferOwner;
 import org.nd4j.nativeblas.NativeOps;
+import org.nd4j.nativeblas.OpaqueContext;
+import org.nd4j.nativeblas.OpaqueDataBuffer;
 import org.nd4j.nativeblas.OpaqueNDArray;
+import org.nd4j.nativeblas.OpaqueNDArrayArr;
+
+import java.util.Arrays;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -93,11 +100,15 @@ public class OpaqueNDArrayTests extends BaseNd4jTestWithBackends {
 
     @Test
     public void testOpContext() throws Exception {
-        NativeOps nativeOps = Nd4j.getNativeOps();
         OpContext context = Nd4j.getExecutioner().buildContext();
+        // The raw API returns bare JavaCPP wrappers; the caller reads them through the
+        // backend that owns the context.
+        OpaqueContext nativeContext = context.contextPointer();
+        NativeBufferOwner owner = nativeContext.backendOwner();
+        NativeOps nativeOps = owner.nativeOps();
         INDArray arr = Nd4j.linspace(1,4,4).reshape(2,2).castTo(DataType.FLOAT);
         context.setInputArray(0,arr);
-        OpaqueNDArray inputArrayResult = nativeOps.getInputArrayNative(context.contextPointer(), 0);
+        OpaqueNDArray inputArrayResult = nativeOps.getInputArrayNative(nativeContext, 0).attachOwner(owner);
         INDArray converted = OpaqueNDArray.toINDArray(inputArrayResult);
         assertEquals(arr,converted);
 
@@ -146,5 +157,108 @@ public class OpaqueNDArrayTests extends BaseNd4jTestWithBackends {
         arr.close();
     }
 
+    @Test
+    public void testOpContextNativeAccessorsReadThroughContextOwner() throws Exception {
+        try (INDArray input = Nd4j.linspace(1, 4, 4).reshape(2, 2).castTo(DataType.FLOAT);
+             INDArray output = Nd4j.linspace(5, 8, 4).reshape(2, 2).castTo(DataType.FLOAT);
+             OpContext context = Nd4j.getExecutioner().buildContext()) {
+            assertSame(OpaqueDataBuffer.primaryOwner(), context.contextPointer().backendOwner(),
+                    "a primary-backend op context must be created through the primary owner");
+            context.setInputArray(0, input);
+            context.setOutputArray(0, output);
+            context.setIArguments(7L);
+            context.setBArguments(true);
 
+            assertEquals(input, context.getInputArrayNative(0));
+            assertEquals(output, context.getOutputArrayNative(0));
+            assertEquals(1, context.numInputsNative());
+            assertEquals(1, context.numOutArgumentsNative());
+            assertEquals(7, context.iArgumentAtNative(0));
+            assertTrue(context.bArgumentAtNative(0));
+        }
+    }
+
+    @Test
+    public void testClosedOpContextReportsClosed() throws Exception {
+        OpContext context = Nd4j.getExecutioner().buildContext();
+        BaseOpContext baseContext = (BaseOpContext) context;
+        assertFalse(baseContext.isClosed());
+
+        context.close();
+
+        assertTrue(baseContext.isClosed(),
+                "a backend context must set BaseOpContext.closed, not a field of its own that hides it");
+        assertTrue(context.contextPointer().isNull(), "closing the op context frees its native context");
+    }
+
+    @Test
+    public void testTransferArgsKeepArgumentsAndPushThemToNative() throws Exception {
+        try (OpContext context = Nd4j.getExecutioner().buildContext()) {
+            context.setTArguments(1.5, 2.5);
+            context.setIArguments(3L, 4L);
+            context.setBArguments(true, false);
+            context.setDArguments(DataType.FLOAT, DataType.INT32);
+
+            context.transferTArgs();
+            context.transferIArgs();
+            context.transferBArgs();
+            context.transferDArgs();
+
+            assertEquals(Arrays.asList(1.5, 2.5), context.getTArguments(), "transferTArgs must not clear the T args");
+            assertEquals(2, context.numTArgumentsNative());
+            assertEquals(2.5, context.tArgumentNative(1), 0.0);
+            assertEquals(Arrays.asList(3L, 4L), context.getIArguments());
+            assertEquals(2, context.numIArgumentsNative());
+            assertEquals(4, context.iArgumentAtNative(1));
+            assertEquals(Arrays.asList(true, false), context.getBArguments());
+            assertEquals(2, context.numBArgumentsNative());
+            assertFalse(context.bArgumentAtNative(1));
+            assertEquals(Arrays.asList(DataType.FLOAT, DataType.INT32), context.getDArguments());
+            assertEquals(2, context.numDNative());
+            assertEquals(DataType.INT32, context.dataTypeNativeAt(1));
+        }
+    }
+
+    @Test
+    public void testPrimaryOwnerIsSharedAcrossBuffers() {
+        NativeBufferOwner owner = OpaqueDataBuffer.primaryOwner();
+        assertSame(owner, OpaqueDataBuffer.primaryOwner(),
+                "the primary backend must have one owner, not one per call");
+        try (INDArray first = Nd4j.create(DataType.FLOAT, 4, 4);
+             INDArray second = Nd4j.create(DataType.INT32, 8)) {
+            assertSame(owner, first.data().opaqueBuffer().backendOwner());
+            assertSame(owner, second.data().opaqueBuffer().backendOwner());
+        }
+    }
+
+    @Test
+    public void testCreateFromArraysAllocatedOnOneThread() {
+        // Registration requires every array to share one owner and device.
+        try (INDArray features = Nd4j.randn(DataType.FLOAT, 6, 3);
+             INDArray labels = Nd4j.randn(DataType.FLOAT, 6, 2);
+             OpaqueNDArrayArr both = OpaqueNDArrayArr.createFrom(features, labels)) {
+            assertEquals(2, both.getNumArrays());
+        }
+    }
+
+    @Test
+    public void testRegisteredArrayWrappersShareOneOwnerWorker() {
+        // The deallocator starts one permanent worker per distinct owner and device, so
+        // wrappers over primary-backend arrays must all reach the one primary owner.
+        long before = ownerWorkerThreads();
+        for (int i = 0; i < 16; i++) {
+            try (INDArray array = Nd4j.create(DataType.FLOAT, 4);
+                 OpaqueNDArrayArr wrapper = OpaqueNDArrayArr.createFrom(array)) {
+                assertEquals(1, wrapper.getNumArrays());
+            }
+        }
+        long started = ownerWorkerThreads() - before;
+        assertTrue(started <= 1, "16 wrappers started " + started + " owner deallocator workers");
+    }
+
+    private static long ownerWorkerThreads() {
+        return Thread.getAllStackTraces().keySet().stream()
+                .filter(thread -> thread.getName().startsWith("OwnerDeallocatorServiceThread_"))
+                .count();
+    }
 }

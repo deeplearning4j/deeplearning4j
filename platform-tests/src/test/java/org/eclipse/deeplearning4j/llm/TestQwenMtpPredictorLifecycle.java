@@ -4,9 +4,7 @@ package org.eclipse.deeplearning4j.llm;
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
 import lombok.extern.slf4j.Slf4j;
-import org.bytedeco.javacpp.Pointer;
 import org.nd4j.nativeblas.NativeOps;
-import org.nd4j.nativeblas.OpaqueContext;
 import org.eclipse.deeplearning4j.safetensors.ModelOptQwenConfig;
 import org.eclipse.deeplearning4j.safetensors.SafeTensorsReader;
 import org.junit.jupiter.api.Test;
@@ -28,7 +26,6 @@ import org.nd4j.linalg.factory.Nd4j;
 import java.io.File;
 import java.io.IOException;
 import java.io.Reader;
-import java.lang.reflect.Modifier;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -52,27 +49,27 @@ public class TestQwenMtpPredictorLifecycle {
 
     /** Fail before loading weights if the installed backend cannot enter the native MTP path.
      * An inherited default is unsupported; older defaults silently called ordinary execution.
+     * The NativeOps interface default throws UnsupportedOperationException, so the call itself
+     * proves the binding: only the real JNI override reaches NativeDynamicShapePlan and reports
+     * the null plan handle through the native error channel.
      * This is a binding prerequisite only, not an actual-predictor numerical regression.
      */
     @Test void actualPredictorSteadyStateBindingPrerequisite() throws Exception {
         assertTrue(Nd4j.backends().isCudaAvailable(), "CUDA binding prerequisite");
         NativeOps nativeOps = Nd4j.getNativeOps();
-        var method = nativeOps.getClass().getMethod("executeSteadyStatePlan",
-                Pointer.class, OpaqueContext.class, Pointer.class);
-        log.info("MTP_STEADY_BINDING backend={} declaration={} default={}",
-                nativeOps.getClass().getName(), method.getDeclaringClass().getName(), method.isDefault());
-        assertFalse(method.isDefault(),
-                "BINDING BLOCKER: " + nativeOps.getClass().getName()
-                        + " inherits " + method.getDeclaringClass().getName()
-                        + ".executeSteadyStatePlan rather than a real native override. "
-                        + "Expose a native wrapper calling NativeDynamicShapePlan::executeSteadyState "
-                        + "with mapped context inputs/requested outputs and the supplied stream; "
-                        + "ordinary execute is not evidence for the actual MTP fast path.");
-        assertTrue(Modifier.isNative(method.getModifiers()), "JavaCPP native override required");
+        log.info("MTP_STEADY_BINDING backend={}", nativeOps.getClass().getName());
         try {
-            assertEquals(1, nativeOps.executeSteadyStatePlan(null, null, null),
+            int status = assertDoesNotThrow(() -> nativeOps.executeSteadyStatePlan(null, null, null),
+                    "BINDING BLOCKER: " + nativeOps.getClass().getName()
+                            + " inherits NativeOps.executeSteadyStatePlan rather than a real native override. "
+                            + "Expose a native wrapper calling NativeDynamicShapePlan::executeSteadyState "
+                            + "with mapped context inputs/requested outputs and the supplied stream; "
+                            + "ordinary execute is not evidence for the actual MTP fast path.");
+            assertEquals(1, status,
                     "Resolve the actual JNI symbol before loading checkpoint weights");
-            assertTrue(nativeOps.lastErrorMessage().contains("null plan handle"));
+            String error = nativeOps.lastErrorMessage();
+            assertTrue(error != null && error.contains("null plan handle"),
+                    "JavaCPP native override required: expected the native null-plan-handle error, got " + error);
         } finally {
             nativeOps.clearLastError();
         }

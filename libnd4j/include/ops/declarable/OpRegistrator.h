@@ -28,8 +28,10 @@
 #include <ops/declarable/PlatformHelper.h>
 #include <ops/declarable/PlatformHelperLegacy.h>
 
+#include <cstdint>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 // handlers part
@@ -83,6 +85,12 @@ class SD_LIB_EXPORT OpRegistrator {
   SD_MAP_IMPL<std::pair<LongType, samediff::Engine>, platforms::PlatformHelper*> _helpersLH;
   SD_MAP_IMPL<std::pair<std::string, samediff::Engine>, platforms::PlatformHelper*> _helpersH;
   std::vector<platforms::PlatformHelper*> _uniqueH;
+  std::unordered_map<platforms::PlatformHelperLegacyEntry, platforms::PlatformHelperLegacy*,
+                     platforms::PlatformHelperLegacyEntryHasher> _legacyHelpers;
+  // Presence sets filled at registration so dispatch answers "any helper for
+  // this op?" with ONE lookup instead of probing every engine.
+  std::unordered_set<LongType> _helperHashes;
+  std::unordered_set<uint64_t> _legacyHelperOps;  // (family << 32) | opNum, see OpRegistrator.cpp
 
 
   std::mutex _locker;
@@ -91,6 +99,14 @@ class SD_LIB_EXPORT OpRegistrator {
 
   bool isInit = false;
   bool isTrace = false;
+
+  // Shared by every legacy family: the engine walk (fixed helperEngines order,
+  // forced/disabled engines, runtime vendor flags, version/capability gates) and
+  // the invoke-or-throw loop. Defined in OpRegistrator.cpp.
+  int collectLegacyHelpers(platforms::LegacyOpFamily family, int opNum,
+                           platforms::PlatformHelperLegacy** candidates, bool* useONEDNN, bool* useMPS,
+                           bool* useAccelerate);
+  bool invokeLegacyHelpers(platforms::PlatformHelperLegacy** candidates, int count, graph::Context& block);
  public:
   ~OpRegistrator();
 
@@ -116,6 +132,25 @@ class SD_LIB_EXPORT OpRegistrator {
   bool traceOps();
   void toggleTraceOps(bool traceOps);
   void registerHelper(platforms::PlatformHelper* op);
+#ifndef __JAVACPP_HACK__
+  // Legacy-family helper registry: native dispatch only, not part of the Java binding.
+  void registerHelperLegacy(platforms::PlatformHelperLegacy* helper);
+  platforms::PlatformHelperLegacy* getPlatformHelperLegacy(platforms::LegacyOpFamily family, int opNum,
+                                                          samediff::Engine engine);
+
+  // Shared by the raw JNI/NDArray and Context legacy execution paths. False
+  // means an optional helper declined BEFORE invocation; failures after entry throw.
+  bool tryInvokeHelperLegacy(platforms::LegacyOpFamily family, int opNum, LaunchContext* launchContext,
+                             const void* hX, const LongType* xShape, const void* dX,
+                             void* hZ, const LongType* zShape, void* dZ, void* extraParams);
+
+  // Full reduce3 (x, y -> scalar z) entry for LegacyOpFamily::REDUCE3, called from the
+  // CPU execReduce3Scalar only. Same false/throw contract as tryInvokeHelperLegacy.
+  bool tryInvokeHelperLegacyReduce3(int opNum, LaunchContext* launchContext,
+                                    const void* hX, const LongType* xShape,
+                                    const void* hY, const LongType* yShape,
+                                    void* hZ, const LongType* zShape, void* extraParams);
+#endif
 
 
   bool hasHelper(LongType hash, samediff::Engine engine);
@@ -132,10 +167,22 @@ class SD_LIB_EXPORT OpRegistrator {
   platforms::PlatformHelper* getPlatformHelper(LongType hash, samediff::Engine engine);
 
   /**
+   * Single (hash, engine) lookup; nullptr when no helper is registered there.
+   * Dispatch uses this instead of hasHelper + getPlatformHelper (two lookups).
+   */
+  platforms::PlatformHelper* findPlatformHelper(LongType hash, samediff::Engine engine);
+
+  /**
    * Get all registered helpers for an operation across all engines.
    * Used by MultiPlatformDispatcher for kernel selection.
    */
   std::vector<platforms::PlatformHelper*> getAllHelpersForOp(LongType hash);
+
+  /**
+   * Every registered named helper, in registration order (diagnostics/tests:
+   * reachability of each helper's (hash, engine) from the dispatch order).
+   */
+  std::vector<platforms::PlatformHelper*> getAllHelpers();
 
   /**
    * Get all available engines that have helpers for an operation

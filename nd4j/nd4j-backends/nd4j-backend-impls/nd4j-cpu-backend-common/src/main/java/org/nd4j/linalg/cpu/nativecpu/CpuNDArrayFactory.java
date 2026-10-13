@@ -877,8 +877,9 @@ public class CpuNDArrayFactory extends BaseNativeNDArrayFactory {
             CompressedDataBuffer compressed = (CompressedDataBuffer) source;
             CompressionDescriptor descriptor = compressed.getCompressionDescriptor();
 
-            // decompression mode
-            buffer = Nd4j.createBuffer(descriptor.getNumberOfElements(), true);
+            // decompression mode: the target must have typeDst's element width, not the global
+            // default dtype, and must start zeroed because threshold decoding accumulates into it.
+            buffer = Nd4j.createBuffer(plainDataType(typeDst), descriptor.getNumberOfElements(), true);
         }
 
         convertDataEx(typeSrc, source, typeDst, buffer);
@@ -887,6 +888,30 @@ public class CpuNDArrayFactory extends BaseNativeNDArrayFactory {
             throw new RuntimeException(nativeOps.lastErrorMessage());
 
         return buffer;
+    }
+
+    /**
+     * Element DataType of a plain (non-encoded) DataTypeEx.
+     */
+    private static DataType plainDataType(DataTypeEx type) {
+        switch (type) {
+            case INT8:
+                return DataType.BYTE;
+            case UINT8:
+                return DataType.UBYTE;
+            case FLOAT16:
+                return DataType.HALF;
+            case INT16:
+                return DataType.SHORT;
+            case UINT16:
+                return DataType.UINT16;
+            case FLOAT:
+                return DataType.FLOAT;
+            case DOUBLE:
+                return DataType.DOUBLE;
+            default:
+                throw new UnsupportedOperationException("No plain element type for DataTypeEx " + type);
+        }
     }
 
     @Override

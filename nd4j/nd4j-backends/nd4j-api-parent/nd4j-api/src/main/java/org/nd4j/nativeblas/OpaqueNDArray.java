@@ -8,6 +8,7 @@ import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.memory.deallocation.DeallocatorService;
 import org.nd4j.linalg.api.memory.deallocation.OpaqueNDArrayDeallocator;
+import org.nd4j.linalg.api.memory.pointers.PagedPointer;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.shape.LongShapeDescriptor;
 import org.nd4j.linalg.api.shape.Shape;
@@ -73,6 +74,31 @@ public class OpaqueNDArray extends Pointer {
      */
     public OpaqueNDArray(Pointer p) {
         super(p);
+    }
+
+    /**
+     * The wrapped {@code sd::NDArray*} VALUE as a non-owning raw {@link Pointer}
+     * ({@code null} for {@code null}), for native exports whose optional array operands
+     * are typed {@code sd::Pointer} because JavaCPP cannot pass a null
+     * {@code @ByVal OpaqueNDArray}.
+     *
+     * <p>{@link #address()} is NOT the array: it is the JavaCPP wrapper slot that HOLDS
+     * the {@code sd::NDArray*} (an {@code sd::NDArray**}, see {@link OpaqueNDArrayArr}).
+     * Handing the wrapper itself to an {@code sd::Pointer} parameter makes native code
+     * read that slot as an NDArray, i.e. garbage shape-info/buffer pointers.</p>
+     *
+     * <p>The caller keeps {@code array} alive for the duration of the native call.</p>
+     */
+    public static Pointer rawNDArrayPointer(OpaqueNDArray array) {
+        if (array == null) return null;
+        if (array.isNull()) {
+            throw new IllegalStateException("OpaqueNDArray wrapper was already deallocated");
+        }
+        long value = new LongPointer(array).get(0);
+        if (value == 0L) {
+            throw new IllegalStateException("OpaqueNDArray wrapper holds a null sd::NDArray*");
+        }
+        return new PagedPointer(value);
     }
 
     public OpaqueNDArray attachOwner(NativeBufferOwner owner) {

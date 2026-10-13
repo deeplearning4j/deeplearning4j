@@ -112,6 +112,30 @@ public class BatchNorm extends DynamicCustomOp {
         addTArgument(epsilon);
     }
 
+    /**
+     * A copy made by FlatBuffersMapper (such as the gradient function's clone of the graph) is created with the
+     * no-arg constructor and gets only its op arguments back, so rebuild the fields doDiff hands to batchnorm_bp
+     * from them: iArgs are [applyGamma, applyBeta, axis...] and tArgs are [epsilon].
+     */
+    @Override
+    public void configureFromArguments() {
+        if (iArguments.size() >= 2) {
+            applyGamma = iArguments.get(0) != 0;
+            applyBeta = iArguments.get(1) != 0;
+        }
+        if (jaxis == null && iArguments.size() > 2) {
+            jaxis = new int[iArguments.size() - 2];
+            axis.clear();
+            for (int i = 2; i < iArguments.size(); i++) {
+                jaxis[i - 2] = iArguments.get(i).intValue();
+                axis.add(jaxis[i - 2]);
+            }
+        }
+        if (!tArguments.isEmpty()) {
+            epsilon = tArguments.get(0);
+        }
+    }
+
 
     @Override
     public Map<String, Object> propertiesForFunction() {

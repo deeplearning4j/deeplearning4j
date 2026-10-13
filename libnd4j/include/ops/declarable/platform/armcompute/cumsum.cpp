@@ -30,7 +30,7 @@ namespace platforms {
 
 //////////////////////////////////////////////////////////////////////////
 // Cumulative sum along an axis
-PLATFORM_IMPL(cumsum, ENGINE_CPU) {
+PLATFORM_IMPL(cumsum, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 
@@ -109,7 +109,7 @@ PLATFORM_IMPL(cumsum, ENGINE_CPU) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(cumsum, ENGINE_CPU) {
+PLATFORM_CHECK(cumsum, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 

@@ -19,7 +19,9 @@
 //
 
 #include <cuda_runtime.h>
+#include <helpers/PointersManager.h>
 #include <math/templatemath.h>
+#include <memory/cuda/CudaMemoryPool.h>
 #include <ops/declarable/helpers/sparse_graph_batch.h>
 #include <system/op_boilerplate.h>
 #include <types/bfloat16.h>
@@ -132,8 +134,13 @@ static void graphDisjointUnionFwdCuda_(
     I*   rpBuf  = reinterpret_cast<I*>(rowPtrOut.specialBuffer());
     int* bvBuf  = reinterpret_cast<int*>(batchVec.specialBuffer());
 
-    // Zero rowPtr_combined[0]
-    cudaMemsetAsync(rpBuf, 0, sizeof(I), *stream);
+    // Zero rowPtr_combined[0] (pool-aware, stream-ordered)
+    {
+      const cudaError_t s = sd::memory::CudaMemoryPool::memsetAsync(rpBuf, 0, sizeof(I), *stream);
+      if (s != cudaSuccess)
+        THROW_EXCEPTION(("graph_disjoint_union: zeroing rowPtr[0] failed: " +
+                         std::string(cudaGetErrorString(s))).c_str());
+    }
 
     const LongType xos0 = Xout.strideAt(0);
     const LongType xos1 = Xout.strideAt(1);
@@ -193,10 +200,17 @@ static void graphDisjointUnionFwdCuda_(
         cumNnz += nnzk;
     }
 
-    // Write final rowPtr[sumN] = sumNnz  (scalar H2D)
+    // Write final rowPtr[sumN] = sumNnz. The host scalar is staged through the manager's
+    // event-tracked upload (the stack local may go out of scope immediately), then copied D2D
+    // into place on the launch stream; the staged copy is freed stream-ordered at scope exit.
     I finalVal = static_cast<I>(cumNnz);
-    cudaMemcpyAsync(rpBuf + cumN * rpos0, &finalVal, sizeof(I),
-                    cudaMemcpyHostToDevice, *stream);
+    PointersManager manager(Xout.getContext(), "graph_disjoint_union");
+    const void* dFinalVal = manager.replicatePointer(&finalVal, sizeof(I));
+    const cudaError_t s = sd::memory::CudaMemoryPool::memcpyAsync(rpBuf + cumN * rpos0, dFinalVal, sizeof(I),
+                                                                 cudaMemcpyDeviceToDevice, *stream);
+    if (s != cudaSuccess)
+      THROW_EXCEPTION(("graph_disjoint_union: writing rowPtr[sumN] failed: " +
+                       std::string(cudaGetErrorString(s))).c_str());
 }
 
 // ────────────────────────────────────────────────────────────────────────────

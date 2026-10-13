@@ -39,6 +39,10 @@
 #include <legacy/NativeOps.h>
 #include <ops/declarable/PlatformHelper.h>
 #include <system/platform_boilerplate.h>
+#include "ArmComputeVersionProvider.h"
+static sd::ops::platforms::VersionProviderRegistrar legacyArmVersion(
+    sd::ops::platforms::HelperNames::ARM_COMPUTE,
+    sd::ops::platforms::armcompute::ArmComputeVersionProvider::getInfo);
 
 #include <iostream>
 
@@ -73,6 +77,21 @@ using Arm_WeightsInfo = arm_compute::WeightsInfo;
 using Arm_PermutationVector = arm_compute::PermutationVector;
 using Arm_DataLayout = arm_compute::DataLayout;
 
+// Minimum element count at which a typed legacy transform helper (Exp, Log, GELU, Swish) may preempt the native
+// transform. A legacy helper replaces native whenever its CHECK passes, so it must be faster, not just exact. Per
+// call the ACL route pays ArmFunction::configure + import_memory (kernel configuration, tensor-info setup and the
+// scheduler fork/join, tens of microseconds) and the legacyedges::fixupEdges pass (one more parallel read of x).
+// Native runs the same transform on the same thread count (parallel_do, max(1, min(n / 1024, maxMasterThreads)))
+// with scalar libm, so per element ACL saves only the libm-vs-NEON difference divided by the thread count (a few
+// tenths of a nanosecond per element on an 8-core part). Fixed cost / saving puts break-even near 1e5 elements;
+// 1 << 17 keeps every admitted call on the winning side. Memory-bound one-pass ops (Abs, Neg, Floor, Rint,
+// Reciprocal, Sqrt, RSqrt) and the multi-pass ACL compositions (Expm1, Log1p, LogSigmoid, selu) never win and have
+// no helper. The elu and softplus custom-op helpers pay the same configure/import plus fixupEdges pass (their naive
+// exp(x) - 1 / log(1 + exp(x)) forms are recomputed natively where they cancel against the true expm1/log1p of the
+// native functors), so they use the same threshold. PlatformLegacyHelperPerfTests measures every remaining legacy
+// helper against native on an ARM build.
+static constexpr sd::LongType kArmLegacyTranscendentalMinLength = sd::LongType{1} << 17;
+
 // Op macros open SD_NS themselves (platform_boilerplate.h) — the DECLARE list
 // must sit outside the file-level wrap or SD_NS nests inside itself.
 SD_BACKEND_PLATFORMS_INLINE_NAMESPACE_END
@@ -80,358 +99,228 @@ SD_BACKEND_PLATFORMS_INLINE_NAMESPACE_END
 /**
  * Here we actually declare our platform helpers
  */
-DECLARE_PLATFORM(maxpool2d, ENGINE_CPU);
+DECLARE_PLATFORM(maxpool2d, ENGINE_ARM);
 
-DECLARE_PLATFORM(avgpool2d, ENGINE_CPU);
+DECLARE_PLATFORM(avgpool2d, ENGINE_ARM);
 
-DECLARE_PLATFORM(conv2d, ENGINE_CPU);
+DECLARE_PLATFORM(conv2d, ENGINE_ARM);
 
-DECLARE_PLATFORM(deconv2d, ENGINE_CPU);
+DECLARE_PLATFORM(deconv2d, ENGINE_ARM);
 
 // Depthwise convolution
-DECLARE_PLATFORM(depthwise_conv2d, ENGINE_CPU);
+DECLARE_PLATFORM(depthwise_conv2d, ENGINE_ARM);
 
 // Activation functions
-DECLARE_PLATFORM(relu, ENGINE_CPU);
-DECLARE_PLATFORM(sigmoid, ENGINE_CPU);
-DECLARE_PLATFORM(tanh, ENGINE_CPU);
-DECLARE_PLATFORM(softmax, ENGINE_CPU);
-DECLARE_PLATFORM(elu, ENGINE_CPU);
-DECLARE_PLATFORM(lrelu, ENGINE_CPU);
-DECLARE_PLATFORM(relu6, ENGINE_CPU);
-DECLARE_PLATFORM(abs, ENGINE_CPU);
-DECLARE_PLATFORM(softplus, ENGINE_CPU);
-DECLARE_PLATFORM(hardsigmoid, ENGINE_CPU);
-DECLARE_PLATFORM(prelu, ENGINE_CPU);
-DECLARE_PLATFORM(log_softmax, ENGINE_CPU);
+DECLARE_PLATFORM(relu, ENGINE_ARM);
+DECLARE_PLATFORM(sigmoid, ENGINE_ARM);
+DECLARE_PLATFORM(tanh, ENGINE_ARM);
+DECLARE_PLATFORM(softmax, ENGINE_ARM);
+DECLARE_PLATFORM(elu, ENGINE_ARM);
+DECLARE_PLATFORM(lrelu, ENGINE_ARM);
+DECLARE_PLATFORM(relu6, ENGINE_ARM);
+DECLARE_PLATFORM(softplus, ENGINE_ARM);
+DECLARE_PLATFORM(hardsigmoid, ENGINE_ARM);
+DECLARE_PLATFORM(prelu, ENGINE_ARM);
+DECLARE_PLATFORM(log_softmax, ENGINE_ARM);
 
 // Normalization
-DECLARE_PLATFORM(batchnorm, ENGINE_CPU);
-DECLARE_PLATFORM(lrn, ENGINE_CPU);
+DECLARE_PLATFORM(batchnorm, ENGINE_ARM);
+DECLARE_PLATFORM(lrn, ENGINE_ARM);
 
 // Fully connected / Linear
-DECLARE_PLATFORM(xw_plus_b, ENGINE_CPU);
+DECLARE_PLATFORM(xw_plus_b, ENGINE_ARM);
 
 // Matrix operations
-DECLARE_PLATFORM(matmul, ENGINE_CPU);
+DECLARE_PLATFORM(matmul, ENGINE_ARM);
 
 // Concatenation
-DECLARE_PLATFORM(concat, ENGINE_CPU);
+DECLARE_PLATFORM(concat, ENGINE_ARM);
 
 // Reduce operations
-DECLARE_PLATFORM(reduce_mean, ENGINE_CPU);
-DECLARE_PLATFORM(reduce_sum, ENGINE_CPU);
+DECLARE_PLATFORM(reduce_mean, ENGINE_ARM);
+DECLARE_PLATFORM(reduce_sum, ENGINE_ARM);
 
 // Transpose/Permute
-DECLARE_PLATFORM(transpose, ENGINE_CPU);
+DECLARE_PLATFORM(transpose, ENGINE_ARM);
 
 // Elementwise operations
-DECLARE_PLATFORM(add, ENGINE_CPU);
-DECLARE_PLATFORM(subtract, ENGINE_CPU);
-DECLARE_PLATFORM(multiply, ENGINE_CPU);
-DECLARE_PLATFORM(divide, ENGINE_CPU);
-DECLARE_PLATFORM(maximum, ENGINE_CPU);
-DECLARE_PLATFORM(minimum, ENGINE_CPU);
+DECLARE_PLATFORM(add, ENGINE_ARM);
+DECLARE_PLATFORM(subtract, ENGINE_ARM);
+DECLARE_PLATFORM(multiply, ENGINE_ARM);
+DECLARE_PLATFORM(divide, ENGINE_ARM);
+DECLARE_PLATFORM(maximum, ENGINE_ARM);
+DECLARE_PLATFORM(minimum, ENGINE_ARM);
 
-// Math operations
-DECLARE_PLATFORM(exp, ENGINE_CPU);
-DECLARE_PLATFORM(log, ENGINE_CPU);
-DECLARE_PLATFORM(sqrt, ENGINE_CPU);
-DECLARE_PLATFORM(neg, ENGINE_CPU);
-DECLARE_PLATFORM(floor, ENGINE_CPU);
-DECLARE_PLATFORM(ceil, ENGINE_CPU);
-DECLARE_PLATFORM(round, ENGINE_CPU);
-DECLARE_PLATFORM(rsqrt, ENGINE_CPU);
+// Typed legacy transforms: compute-bound NEON kernels with a native edge fix-up (legacy_transform_edges.h), admitted
+// only from kArmLegacyTranscendentalMinLength elements. No legacy helper exists for Abs, Neg, Sqrt, RSqrt, Floor,
+// Rint or Reciprocal (one memory-bound pass that the native loop already runs at bandwidth, so the per-call ACL setup
+// can only lose) or for Expm1, Log1p and LogSigmoid (two ACL passes plus the fix-up pass against one native pass).
+DECLARE_PLATFORM_TRANSFORM_STRICT(Exp, ENGINE_ARM);
+DECLARE_PLATFORM_TRANSFORM_STRICT(Log, ENGINE_ARM);
+DECLARE_PLATFORM_TRANSFORM_STRICT(Swish, ENGINE_ARM);
+DECLARE_PLATFORM_TRANSFORM_STRICT(GELU, ENGINE_ARM);
 
 // Argmax/Argmin
-DECLARE_PLATFORM(argmax, ENGINE_CPU);
-DECLARE_PLATFORM(argmin, ENGINE_CPU);
+DECLARE_PLATFORM(argmax, ENGINE_ARM);
+DECLARE_PLATFORM(argmin, ENGINE_ARM);
 
 // Pad
-DECLARE_PLATFORM(pad, ENGINE_CPU);
+DECLARE_PLATFORM(pad, ENGINE_ARM);
 
 // Split
-DECLARE_PLATFORM(split, ENGINE_CPU);
+DECLARE_PLATFORM(split, ENGINE_ARM);
 
 // Tile
-DECLARE_PLATFORM(tile, ENGINE_CPU);
+DECLARE_PLATFORM(tile, ENGINE_ARM);
 
 // Gather
-DECLARE_PLATFORM(gather, ENGINE_CPU);
-
-// Sign
-DECLARE_PLATFORM(sign, ENGINE_CPU);
+DECLARE_PLATFORM(gather, ENGINE_ARM);
 
 // Squeeze/Reshape
-DECLARE_PLATFORM(squeeze, ENGINE_CPU);
+DECLARE_PLATFORM(squeeze, ENGINE_ARM);
 
 // Stack
-DECLARE_PLATFORM(stack, ENGINE_CPU);
+DECLARE_PLATFORM(stack, ENGINE_ARM);
 
 // Reverse
-DECLARE_PLATFORM(reverse, ENGINE_CPU);
+DECLARE_PLATFORM(reverse, ENGINE_ARM);
 
 // Additional reduction operations
-DECLARE_PLATFORM(reduce_max, ENGINE_CPU);
-DECLARE_PLATFORM(reduce_min, ENGINE_CPU);
-DECLARE_PLATFORM(reduce_prod, ENGINE_CPU);
-DECLARE_PLATFORM(mean, ENGINE_CPU);
+DECLARE_PLATFORM(reduce_max, ENGINE_ARM);
+DECLARE_PLATFORM(reduce_min, ENGINE_ARM);
+DECLARE_PLATFORM(reduce_prod, ENGINE_ARM);
 
 // Power operations
-DECLARE_PLATFORM(pow, ENGINE_CPU);
-DECLARE_PLATFORM(square, ENGINE_CPU);
-DECLARE_PLATFORM(reciprocal, ENGINE_CPU);
+// Binary declarable Pow; lowercase pow is the unrelated legacy scalar op.
+DECLARE_PLATFORM(Pow, ENGINE_ARM);
+DECLARE_PLATFORM(square, ENGINE_ARM);
 
 // Comparison operations
-DECLARE_PLATFORM(greater, ENGINE_CPU);
-DECLARE_PLATFORM(less, ENGINE_CPU);
-DECLARE_PLATFORM(equals, ENGINE_CPU);
-DECLARE_PLATFORM(greater_equal, ENGINE_CPU);
-DECLARE_PLATFORM(less_equal, ENGINE_CPU);
-DECLARE_PLATFORM(not_equals, ENGINE_CPU);
+DECLARE_PLATFORM(greater, ENGINE_ARM);
+DECLARE_PLATFORM(less, ENGINE_ARM);
+DECLARE_PLATFORM(equals, ENGINE_ARM);
+DECLARE_PLATFORM(greater_equal, ENGINE_ARM);
+DECLARE_PLATFORM(less_equal, ENGINE_ARM);
+DECLARE_PLATFORM(not_equals, ENGINE_ARM);
 
 // Shape operations
-DECLARE_PLATFORM(reshape, ENGINE_CPU);
-DECLARE_PLATFORM(flatten, ENGINE_CPU);
-DECLARE_PLATFORM(slice, ENGINE_CPU);
-DECLARE_PLATFORM(expand_dims, ENGINE_CPU);
+DECLARE_PLATFORM(reshape, ENGINE_ARM);
+DECLARE_PLATFORM(flatten, ENGINE_ARM);
+DECLARE_PLATFORM(slice, ENGINE_ARM);
+DECLARE_PLATFORM(expand_dims, ENGINE_ARM);
 
 // Clip operation
-DECLARE_PLATFORM(clip_by_value, ENGINE_CPU);
+DECLARE_PLATFORM(clipbyvalue, ENGINE_ARM);
 
-// Trigonometric operations
-DECLARE_PLATFORM(sin, ENGINE_CPU);
-DECLARE_PLATFORM(cos, ENGINE_CPU);
+// Trigonometric operations: no Sin / Cosine helper. ACL's SIN (NESinLayer) is a degree-9 Taylor
+// polynomial after a float-pi range reduction: ~3.6e-6 relative error near pi/2, unbounded relative
+// error next to every multiple of pi, and sin(+0) = -0; ACL has no COS (the former helper computed
+// sin(x + pi/2), adding the rounding of the shift: 3.6e-6 relative error already at x = 0). The
+// trusted domain is |x| < 1.2 for Sin and empty in practice for Cosine, so a native fix-up would
+// recompute most elements of typical inputs and run slower than the native transform alone.
+//
+// Other legacy transforms without an ARM helper (a usable helper always preempts the native op, so
+// it must be exact AND faster):
+//   Ceiling (SAME): ACL has no ceil. The former body was ceil(x) = -floor(-x) as NENeg -> NEFloor
+//     -> NENeg, plus the Floor edge fix-up pass: four full passes over a memory-bound op the
+//     native transform does in one (sd_ceil -> ceilf, a single vectorized frintp).
+//   Sign (SAME), Mish (STRICT): ACL has neither kernel; the former bodies were host scalar loops
+//     identical to the native functor, i.e. no vendor kernel to restore.
+// The former leaky_relu/mean/dense/gemm bodies are the lrelu (LEAKY_RELU, alpha T_ARG(0) else
+// 0.01), reduce_mean (NEReduceMean, axes + keepDims), xw_plus_b (NEFullyConnectedLayer, bT honored)
+// and matmul (NEGEMM, transposes/beta rejected) helpers below; a second registration would collide
+// on the same descriptor hash. gemm is DECLARE_SYN(gemm, matmul), linear is
+// DECLARE_SYN(linear, identity) (one input -- an FC body would read a missing weight), dequantize
+// is DECLARE_SYN(dequantize, ggml_dequantize) (GGML block decode, not per-tensor affine uint8).
+// No declarable op exists under any spelling of deconv1d, maxpool1d/avgpool1d, quantize, scaleadd,
+// shuffle (random_shuffle is a row permutation), hard_swish or instance_norm (group_norm has no
+// affine and computes a two-pass variance; NEInstanceNormalizationLayer is one-pass).
 
 // Normalization
-DECLARE_PLATFORM(l2_normalize, ENGINE_CPU);
+DECLARE_PLATFORM(l2_normalize, ENGINE_ARM);
 
-// Copy operation
-DECLARE_PLATFORM(copy, ENGINE_CPU);
+// copy is a native alias of assign; helpers register the canonical descriptor.
+DECLARE_PLATFORM(assign, ENGINE_ARM);
 
 // Modern activations
-DECLARE_PLATFORM(silu, ENGINE_CPU);
-DECLARE_PLATFORM(gelu, ENGINE_CPU);
-DECLARE_PLATFORM(hardswish, ENGINE_CPU);
+DECLARE_PLATFORM(silu, ENGINE_ARM);
 
 // Resize/Scale
-DECLARE_PLATFORM(resize_bilinear, ENGINE_CPU);
-DECLARE_PLATFORM(resize_nearest_neighbor, ENGINE_CPU);
-DECLARE_PLATFORM(crop_and_resize, ENGINE_CPU);
+DECLARE_PLATFORM(resize_bilinear, ENGINE_ARM);
+DECLARE_PLATFORM(resize_nearest_neighbor, ENGINE_ARM);
+DECLARE_PLATFORM(crop_and_resize, ENGINE_ARM);
 
 // Logical operations
-DECLARE_PLATFORM(boolean_and, ENGINE_CPU);
-DECLARE_PLATFORM(boolean_or, ENGINE_CPU);
-DECLARE_PLATFORM(boolean_not, ENGINE_CPU);
+DECLARE_PLATFORM(boolean_and, ENGINE_ARM);
+DECLARE_PLATFORM(boolean_or, ENGINE_ARM);
+DECLARE_PLATFORM(boolean_not, ENGINE_ARM);
 
 // Depth/Space operations
-DECLARE_PLATFORM(depth_to_space, ENGINE_CPU);
-DECLARE_PLATFORM(space_to_depth, ENGINE_CPU);
-DECLARE_PLATFORM(batch_to_space, ENGINE_CPU);
-DECLARE_PLATFORM(space_to_batch, ENGINE_CPU);
+DECLARE_PLATFORM(depth_to_space, ENGINE_ARM);
+DECLARE_PLATFORM(space_to_depth, ENGINE_ARM);
+DECLARE_PLATFORM(batch_to_space, ENGINE_ARM);
+DECLARE_PLATFORM(space_to_batch, ENGINE_ARM);
 
 // Shape operations
-DECLARE_PLATFORM(unstack, ENGINE_CPU);
-DECLARE_PLATFORM(strided_slice, ENGINE_CPU);
+DECLARE_PLATFORM(unstack, ENGINE_ARM);
+DECLARE_PLATFORM(strided_slice, ENGINE_ARM);
 
 // Utility operations
-DECLARE_PLATFORM(fill, ENGINE_CPU);
+DECLARE_PLATFORM(fill, ENGINE_ARM);
 
 // Statistical operations
-DECLARE_PLATFORM(moments, ENGINE_CPU);
-DECLARE_PLATFORM(top_k, ENGINE_CPU);
-
-// Normalization
-DECLARE_PLATFORM(instance_normalization, ENGINE_CPU);
-
-// More activations
-DECLARE_PLATFORM(mish, ENGINE_CPU);
-DECLARE_PLATFORM(leaky_relu, ENGINE_CPU);
-
-// Linear/GEMM operations
-DECLARE_PLATFORM(linear, ENGINE_CPU);
-DECLARE_PLATFORM(gemm, ENGINE_CPU);
-
-// Global pooling
-DECLARE_PLATFORM(avgpool2d_bp, ENGINE_CPU);
+DECLARE_PLATFORM(moments, ENGINE_ARM);
+// No top_k helper: ARM Compute Library has no top-k-values kernel (NETopKV is the in_top_k
+// predicate), so top_k always runs the generic helper with the shared topKRanksBefore contract.
 
 // Layer normalization
-DECLARE_PLATFORM(layer_norm, ENGINE_CPU);
+DECLARE_PLATFORM(layer_norm, ENGINE_ARM);
 
 // More activations
-DECLARE_PLATFORM(selu, ENGINE_CPU);
-DECLARE_PLATFORM(thresholded_relu, ENGINE_CPU);
+// No selu helper: native is L * (A * sd_expm1(x)) with the true expm1. ACL has no SELU; the former
+// body was ELU(A) into a temporary, a host loop filling a full-size scale tensor and
+// NEPixelWiseMultiplication -- three passes plus a scale buffer against one native pass -- and its
+// naive exp(x) - 1 cancels near 0 (1.9e-6 relative at x = -1/16), so matching native would add a
+// fourth (fix-up) pass. It could neither match nor beat native and was removed.
+DECLARE_PLATFORM(thresholdedrelu, ENGINE_ARM);
 
 // Data operations
-DECLARE_PLATFORM(onehot, ENGINE_CPU);
-DECLARE_PLATFORM(select, ENGINE_CPU);
-DECLARE_PLATFORM(broadcast_to, ENGINE_CPU);
-DECLARE_PLATFORM(embedding_lookup, ENGINE_CPU);
-
-// Quantization operations
-DECLARE_PLATFORM(quantize, ENGINE_CPU);
-DECLARE_PLATFORM(dequantize, ENGINE_CPU);
+DECLARE_PLATFORM(onehot, ENGINE_ARM);
+DECLARE_PLATFORM(select, ENGINE_ARM);
+DECLARE_PLATFORM(broadcast_to, ENGINE_ARM);
+DECLARE_PLATFORM(embedding_lookup, ENGINE_ARM);
 
 // Identity/Copy operations
-DECLARE_PLATFORM(identity, ENGINE_CPU);
-
-// Range operation
-DECLARE_PLATFORM(range, ENGINE_CPU);
+DECLARE_PLATFORM(identity, ENGINE_ARM);
 
 // 1D Convolution
-DECLARE_PLATFORM(conv1d, ENGINE_CPU);
-
-// 3D Operations
-DECLARE_PLATFORM(conv3dnew, ENGINE_CPU);
-DECLARE_PLATFORM(deconv3d, ENGINE_CPU);
-DECLARE_PLATFORM(avgpool3dnew, ENGINE_CPU);
-DECLARE_PLATFORM(maxpool3dnew, ENGINE_CPU);
+DECLARE_PLATFORM(conv1d, ENGINE_ARM);
 
 // Additional activations
-DECLARE_PLATFORM(hardtanh, ENGINE_CPU);
-DECLARE_PLATFORM(swish, ENGINE_CPU);
-DECLARE_PLATFORM(logsigmoid, ENGINE_CPU);
-
-// 1D Pooling
-DECLARE_PLATFORM(maxpool1d, ENGINE_CPU);
-DECLARE_PLATFORM(avgpool1d, ENGINE_CPU);
-
-// Deconv1D
-DECLARE_PLATFORM(deconv1d, ENGINE_CPU);
-
-// Shuffle (for ShuffleNet)
-DECLARE_PLATFORM(shuffle, ENGINE_CPU);
-
-// Dense (Fully Connected)
-DECLARE_PLATFORM(dense, ENGINE_CPU);
-
-// ScaleAdd
-DECLARE_PLATFORM(scaleadd, ENGINE_CPU);
+DECLARE_PLATFORM(hardtanh, ENGINE_ARM);
 
 // Cumulative operations
-DECLARE_PLATFORM(cumsum, ENGINE_CPU);
-DECLARE_PLATFORM(cumprod, ENGINE_CPU);
+DECLARE_PLATFORM(cumsum, ENGINE_ARM);
+DECLARE_PLATFORM(cumprod, ENGINE_ARM);
 
 // GatherNd
-DECLARE_PLATFORM(gather_nd, ENGINE_CPU);
+DECLARE_PLATFORM(gather_nd, ENGINE_ARM);
 
 // Bias add
-DECLARE_PLATFORM(biasadd, ENGINE_CPU);
+DECLARE_PLATFORM(biasadd, ENGINE_ARM);
 
 // Scatter operations
-DECLARE_PLATFORM(scatter_upd, ENGINE_CPU);
-DECLARE_PLATFORM(scatter_add, ENGINE_CPU);
-DECLARE_PLATFORM(scatter_mul, ENGINE_CPU);
-DECLARE_PLATFORM(scatter_sub, ENGINE_CPU);
-
-// Loss functions
-DECLARE_PLATFORM(l2_loss, ENGINE_CPU);
-DECLARE_PLATFORM(mean_sqerr_loss, ENGINE_CPU);
-DECLARE_PLATFORM(softmax_cross_entropy_loss_with_logits, ENGINE_CPU);
+DECLARE_PLATFORM(scatter_upd, ENGINE_ARM);
+DECLARE_PLATFORM(scatter_add, ENGINE_ARM);
+DECLARE_PLATFORM(scatter_mul, ENGINE_ARM);
+DECLARE_PLATFORM(scatter_sub, ENGINE_ARM);
 
 // Linear algebra
-DECLARE_PLATFORM(diag, ENGINE_CPU);
-DECLARE_PLATFORM(eye, ENGINE_CPU);
-DECLARE_PLATFORM(log1p, ENGINE_CPU);
-DECLARE_PLATFORM(expm1, ENGINE_CPU);
-DECLARE_PLATFORM(standardize, ENGINE_CPU);
+DECLARE_PLATFORM(standardize, ENGINE_ARM);
 
 // Image operations
-DECLARE_PLATFORM(rgb_to_hsv, ENGINE_CPU);
-DECLARE_PLATFORM(hsv_to_rgb, ENGINE_CPU);
-DECLARE_PLATFORM(adjust_contrast, ENGINE_CPU);
-DECLARE_PLATFORM(reverse_sequence, ENGINE_CPU);
-DECLARE_PLATFORM(adjust_hue, ENGINE_CPU);
-DECLARE_PLATFORM(adjust_saturation, ENGINE_CPU);
-DECLARE_PLATFORM(resize_bicubic, ENGINE_CPU);
-DECLARE_PLATFORM(resize_area, ENGINE_CPU);
-DECLARE_PLATFORM(extract_image_patches, ENGINE_CPU);
-DECLARE_PLATFORM(rgb_to_grs, ENGINE_CPU);
-DECLARE_PLATFORM(mirror_pad, ENGINE_CPU);
-
-// Recurrent layers
-DECLARE_PLATFORM(lstmLayer, ENGINE_CPU);
-DECLARE_PLATFORM(lstmCell, ENGINE_CPU);
-DECLARE_PLATFORM(gru, ENGINE_CPU);
-DECLARE_PLATFORM(gruCell, ENGINE_CPU);
-
-// Attention mechanisms
-DECLARE_PLATFORM(dot_product_attention, ENGINE_CPU);
-DECLARE_PLATFORM(multi_head_dot_product_attention, ENGINE_CPU);
-
-// Scatter ND operations
-DECLARE_PLATFORM(scatter_nd, ENGINE_CPU);
-DECLARE_PLATFORM(scatter_nd_add, ENGINE_CPU);
-DECLARE_PLATFORM(scatter_nd_update, ENGINE_CPU);
-
-// Additional operations
-DECLARE_PLATFORM(histogram, ENGINE_CPU);
-DECLARE_PLATFORM(cross, ENGINE_CPU);
-DECLARE_PLATFORM(trace, ENGINE_CPU);
-DECLARE_PLATFORM(matrix_band_part, ENGINE_CPU);
-
-// Reduction operations (norm, variance, stdev)
-DECLARE_PLATFORM(reduce_variance, ENGINE_CPU);
-DECLARE_PLATFORM(reduce_stdev, ENGINE_CPU);
-DECLARE_PLATFORM(reduce_norm1, ENGINE_CPU);
-DECLARE_PLATFORM(reduce_norm2, ENGINE_CPU);
-DECLARE_PLATFORM(reduce_logsumexp, ENGINE_CPU);
-DECLARE_PLATFORM(reduce_sqnorm, ENGINE_CPU);
-DECLARE_PLATFORM(reduce_norm_max, ENGINE_CPU);
-DECLARE_PLATFORM(reduce_dot_bp, ENGINE_CPU);
-
-// Random operations
-DECLARE_PLATFORM(dropout, ENGINE_CPU);
-DECLARE_PLATFORM(dropout_bp, ENGINE_CPU);
-DECLARE_PLATFORM(randomuniform, ENGINE_CPU);
-DECLARE_PLATFORM(randomnormal, ENGINE_CPU);
-DECLARE_PLATFORM(random_bernoulli, ENGINE_CPU);
-
-// Segment operations
-DECLARE_PLATFORM(segment_max, ENGINE_CPU);
-DECLARE_PLATFORM(segment_min, ENGINE_CPU);
-DECLARE_PLATFORM(segment_sum, ENGINE_CPU);
-DECLARE_PLATFORM(segment_mean, ENGINE_CPU);
-DECLARE_PLATFORM(segment_prod, ENGINE_CPU);
-
-// Unsorted segment operations
-DECLARE_PLATFORM(unsorted_segment_max, ENGINE_CPU);
-DECLARE_PLATFORM(unsorted_segment_min, ENGINE_CPU);
-DECLARE_PLATFORM(unsorted_segment_sum, ENGINE_CPU);
-DECLARE_PLATFORM(unsorted_segment_mean, ENGINE_CPU);
-DECLARE_PLATFORM(unsorted_segment_prod, ENGINE_CPU);
-
-// Tensor creation ops
-DECLARE_PLATFORM(lin_space, ENGINE_CPU);
-DECLARE_PLATFORM(ones_as, ENGINE_CPU);
-DECLARE_PLATFORM(zeros_as, ENGINE_CPU);
-
-// BLAS operations
-DECLARE_PLATFORM(batched_gemm, ENGINE_CPU);
-DECLARE_PLATFORM(tensormmul, ENGINE_CPU);
-DECLARE_PLATFORM(axpy, ENGINE_CPU);
-
-// Additional parity operations
-DECLARE_PLATFORM(bincount, ENGINE_CPU);
-DECLARE_PLATFORM(roll, ENGINE_CPU);
-DECLARE_PLATFORM(sequence_mask, ENGINE_CPU);
-DECLARE_PLATFORM(non_max_suppression, ENGINE_CPU);
-DECLARE_PLATFORM(unique, ENGINE_CPU);
-DECLARE_PLATFORM(in_top_k, ENGINE_CPU);
-DECLARE_PLATFORM(boolean_mask, ENGINE_CPU);
-DECLARE_PLATFORM(dynamic_partition, ENGINE_CPU);
-DECLARE_PLATFORM(dynamic_stitch, ENGINE_CPU);
-
-// Additional segment ops
-DECLARE_PLATFORM(segment_sqrt_n, ENGINE_CPU);
-DECLARE_PLATFORM(unsorted_segment_sqrt_n, ENGINE_CPU);
-
-// More math operations
-DECLARE_PLATFORM(weighted_cross_entropy_with_logits, ENGINE_CPU);
-DECLARE_PLATFORM(signum, ENGINE_CPU);
-DECLARE_PLATFORM(truncatediv, ENGINE_CPU);
-DECLARE_PLATFORM(floordiv, ENGINE_CPU);
-DECLARE_PLATFORM(floormod, ENGINE_CPU);
+DECLARE_PLATFORM(reverse_sequence, ENGINE_ARM);
+DECLARE_PLATFORM(mirror_pad, ENGINE_ARM);
 
 SD_BACKEND_PLATFORMS_INLINE_NAMESPACE_BEGIN
 

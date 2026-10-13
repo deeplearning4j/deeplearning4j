@@ -93,6 +93,9 @@ public class FusedRoPEBp extends DynamicCustomOp {
         if (iArguments.size() > 1) {
             this.positionOffset = iArguments.get(1).intValue();
         }
+        if (iArguments.size() > 2) {
+            this.rotaryDims = iArguments.get(2).intValue();
+        }
         if (tArguments.size() > 0) {
             this.freqBase = tArguments.get(0);
         }

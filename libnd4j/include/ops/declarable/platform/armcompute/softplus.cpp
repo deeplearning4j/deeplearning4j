@@ -20,6 +20,7 @@
 
 #include <ops/declarable/OpRegistrator.h>
 #include <ops/declarable/PlatformHelper.h>
+#include <ops/declarable/platform/legacy_transform_edges.h>
 #include <system/platform_boilerplate.h>
 
 #include "armcomputeUtils.h"
@@ -29,7 +30,24 @@ namespace ops {
 namespace platforms {
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_IMPL(softplus, ENGINE_CPU) {
+// softplus on ARM Compute.
+// Native (applyTransform(SoftPlus)): max(0, x) + sd_log1p(sd_exp(-|x|)), log1p TRUE: ~1 ulp
+// relative at every x, including the e^x tail of negative x.
+// ACL SOFT_RELU: vlogq(1 + vexpq(x)) (newer ACL returns x itself above a threshold of 12..16.6,
+// where native x + log1p(e^-x) is within 5e-7 relative of x). Relative to the true softplus, the
+// rounding of t = 1 + e^x (<= ulp(t) / 2) plus the 2-ulp exp error is an absolute error
+// <= 1.2e-7 / t in the log:
+//   -1 <= x < 88: t >= 1.3679, result >= 0.3133: <= 8.7e-8 / 0.3133 = 2.8e-7, plus ~3 ulp of
+//          vlogq (2.9e-7) and the 1-ulp native: < 7e-7 relative to native, falling as x grows.
+//   x < -1: t -> 1 and the result -> e^x: the rounding term grows like 6e-8 / e^x (4.1e-7 at
+//          -2, 1.2e-6 at -3, before the vlogq error) and the result is 0 instead of e^x once
+//          e^x < 2^-24 (x < -16.6). -1 keeps the total under 1e-6 with margin for the polynomial
+//          vlogq/vexpq: recomputed natively below it.
+//   x >= 88: the NEON exp overflows (older ACL returns inf where native returns x): native.
+//   NaN, +-inf, subnormals: native.
+// Admission: fixupOperandsUsable (the fix-up re-reads x after ACL wrote z) and
+// kArmLegacyTranscendentalMinLength (ACL setup + fix-up pass break-even, armcomputeUtils.h).
+PLATFORM_IMPL(softplus, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 
@@ -40,17 +58,25 @@ PLATFORM_IMPL(softplus, ENGINE_CPU) {
   activation.configure(input, output, Arm_DataLayout::UNKNOWN, info);
   activation.run();
 
+  legacyedges::fixupEdges<float>(
+      *input, *output,
+      [](float v) { return v >= -1.0f && v < 88.0f && legacyedges::zeroOrNormalFinite(v); },
+      [](float v) { return simdOps::SoftPlus<float>::op(v, nullptr); });
+
   return sd::Status::OK;
 }
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(softplus, ENGINE_CPU) {
+PLATFORM_CHECK(softplus, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 
   Requirements req("ARMCOMPUTE SOFTPLUS OP");
   req.expectEq(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT), DataType::FLOAT32) &&
       req.expectEq(makeInfoVariable(output->dataType(), TYPE_MSG_OUTPUT), DataType::FLOAT32) &&
+      req.expectGreaterEq(makeInfoVariable(input->lengthOf(), "input#length"), kArmLegacyTranscendentalMinLength) &&
+      req.expectTrue(makeInfoVariable(legacyedges::fixupOperandsUsable(input, output), "packedSameShapeNoOverlap"),
+                     EXPECTED_TRUE) &&
       req.expectLessEq(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT), arm_compute::MAX_DIMS) &&
       req.expectGreater(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT), 0) &&
       req.expectEq(makeInfoVariable(input->ordering(), ORDERING_MSG_INPUT), 'c') &&

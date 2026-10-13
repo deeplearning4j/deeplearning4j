@@ -72,11 +72,18 @@ static void matmulMKLDNN(NDArray* x, NDArray* y, NDArray* z, const bool transX, 
   NDArray* xTContiguous = nullptr;
   NDArray* yTContiguous = nullptr;
   if (xRank > 3 && !shape::strideDescendingCAscendingF(xT->shapeInfo())) {
-    xTContiguous = new NDArray(xT->dup(xT->ordering()));
+    // dup() already returns a freshly allocated, populated NDArray*; take ownership of
+    // it directly. Wrapping it in `new NDArray(xT->dup(...))` invokes NDArray's
+    // other-pointer constructor, which (post Phase-0 aliasing fix) allocates its own
+    // *uninitialized* storage and never copies dup()'s data -- xTContiguous would then
+    // be empty/zero-filled and dup()'s real result would leak.
+    xTContiguous = xT->dup(xT->ordering());
     xT = xTContiguous;
   }
-  if (xRank > 3 && !shape::strideDescendingCAscendingF(yT->shapeInfo())) {
-    yTContiguous = new NDArray(yT->dup(yT->ordering()));
+  if (yRank > 3 && !shape::strideDescendingCAscendingF(yT->shapeInfo())) {
+    // Same fix as above; also this condition previously (incorrectly) tested xRank
+    // instead of yRank.
+    yTContiguous = yT->dup(yT->ordering());
     yT = yTContiguous;
   }
 

@@ -172,7 +172,10 @@ if [[ -n $TEST_RUNNER_PREFIX && $TEST_RUNNER_PREFIX =~ "nsys" ]]; then
 
     # Check if user provided custom options
     if [[ $TEST_RUNNER_PREFIX == *"nsys profile"* ]]; then
-        # User provided full nsys command, use as-is but add output
+        # User provided full nsys command, use as-is but add output. A bare leading
+        # "nsys" is resolved to NSYS_BIN: nsys is usually not on PATH, and the
+        # resulting "command not found" leaves surefire waiting on a fork that never started.
+        TEST_RUNNER_PREFIX="${TEST_RUNNER_PREFIX/#nsys /${NSYS_BIN} }"
         if [[ $TEST_RUNNER_PREFIX != *"--output"* ]]; then
             TEST_RUNNER_PREFIX="${TEST_RUNNER_PREFIX} --output=${nsys_output}"
         fi

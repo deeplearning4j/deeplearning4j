@@ -33,6 +33,7 @@ import org.nd4j.linalg.BaseNd4jTestWithBackends;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
+import org.nd4j.linalg.api.ops.impl.controlflow.Select;
 import org.nd4j.linalg.api.ops.impl.controlflow.WhereNumpy;
 import org.nd4j.linalg.api.ops.impl.reduce.longer.MatchCondition;
 import org.nd4j.linalg.api.ops.impl.transforms.comparison.CompareAndReplace;
@@ -512,6 +513,56 @@ public class BooleanIndexingTest extends BaseNd4jTestWithBackends {
 
         Nd4j.getExecutioner().exec(new WhereNumpy(new INDArray[]{mask,data,put},new INDArray[]{resultData}));
         assertEquals(assertion,resultData);
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testSelectReadsIntStridedViewsElementWise(Nd4jBackend backend) {
+        // Column 1 of a C-order [4,2] matrix: a stride-2 INT32 view.
+        INDArray x = Nd4j.createFromArray(new int[][]{{1, 10}, {2, 20}, {3, 30}, {4, 40}}).getColumn(1);
+        INDArray y = Nd4j.createFromArray(-1, -2, -3, -4);
+        INDArray cond = Nd4j.createFromArray(true, false, true, false);
+        INDArray out = Nd4j.create(DataType.INT32, 4);
+
+        Nd4j.getExecutioner().exec(new Select(new INDArray[]{cond, x, y}, new INDArray[]{out}));
+        assertEquals(Nd4j.createFromArray(10, -2, 30, -4), out);
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testWhereNpConsumesShorterPutInOrderThroughAView(Nd4jBackend backend) {
+        INDArray data = Nd4j.createFromArray(0f, 1f, 2f, 3f);
+        INDArray mask = Nd4j.createFromArray(false, true, false, true);
+        // Column 0 of a C-order [2,2] matrix: {7, 8} with stride 2.
+        INDArray put = Nd4j.createFromArray(new float[][]{{7f, 0f}, {8f, 0f}}).getColumn(0);
+        INDArray out = Nd4j.create(DataType.FLOAT, 4);
+
+        Nd4j.getExecutioner().exec(new WhereNumpy(new INDArray[]{mask, data, put}, new INDArray[]{out}));
+        assertEquals(Nd4j.createFromArray(0f, 7f, 2f, 8f), out);
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testWhereNpRejectsAPutShorterThanTheMatches(Nd4jBackend backend) {
+        INDArray data = Nd4j.createFromArray(0f, 1f, 2f, 3f);
+        INDArray mask = Nd4j.createFromArray(true, true, true, false);
+        INDArray put = Nd4j.createFromArray(7f, 8f);
+        INDArray out = Nd4j.create(DataType.FLOAT, 4);
+
+        assertThrows(RuntimeException.class, () ->
+                Nd4j.getExecutioner().exec(new WhereNumpy(new INDArray[]{mask, data, put}, new INDArray[]{out})));
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testPutWhereHonoursTheComparand(Nd4jBackend backend) {
+        INDArray xs = Nd4j.createFromArray(1f, 5f, 3f, 7f);
+        INDArray puts = Nd4j.createFromArray(-1f, -2f, -3f, -4f);
+        INDArray expected = Nd4j.createFromArray(1f, -2f, 3f, -4f);
+
+        assertEquals(expected, xs.putWhere(Nd4j.createFromArray(4f, 4f, 4f, 4f), puts, Conditions.greaterThan(0)));
+        assertEquals(expected, xs.putWhere(4, puts, Conditions.greaterThan(0)));
+        assertEquals(Nd4j.createFromArray(1f, 5f, 3f, 7f), xs);
     }
 
     @ParameterizedTest

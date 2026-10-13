@@ -20,7 +20,10 @@
 
 package org.nd4j.linalg.api.memory.deallocation;
 
+import lombok.AccessLevel;
 import lombok.Data;
+import lombok.EqualsAndHashCode;
+import lombok.Setter;
 import org.nd4j.linalg.api.memory.Deallocatable;
 import org.nd4j.linalg.api.memory.Deallocator;
 import org.nd4j.linalg.factory.Nd4j;
@@ -34,6 +37,20 @@ public class DeallocatableReference extends PhantomReference<Deallocatable> {
     private Deallocator deallocator;
     private final DeallocatorService service;
     private final long timestamp = System.currentTimeMillis();
+
+    /**
+     * Set once the deallocator has run successfully. Two threads can reach
+     * {@link #deallocate()} for the same reference at once: the service worker
+     * that dequeued it, and a caller-thread flush
+     * ({@link DeallocatorService#forceFlushAll()} or
+     * {@link DeallocatorService#flushCollectedReferences()}) that finds it in the
+     * reference map before the worker has removed it. Without this guard both
+     * free the same native memory. The flag is set only after the deallocator
+     * returns, so a failed attempt can be retried.
+     */
+    @Setter(AccessLevel.NONE)
+    @EqualsAndHashCode.Exclude
+    private volatile boolean deallocated;
 
     public DeallocatableReference(Deallocatable referent, ReferenceQueue<? super Deallocatable> q) {
         this(referent, q, Nd4j.getDeallocatorService());
@@ -96,10 +113,16 @@ public class DeallocatableReference extends PhantomReference<Deallocatable> {
             return;
         }
 
-        if (!service.getListeners().isEmpty()) {
-            service.registerDeallocatbleToListener(this);
+        synchronized (this) {
+            if (deallocated) {
+                return;
+            }
+            if (!service.getListeners().isEmpty()) {
+                service.registerDeallocatbleToListener(this);
+            }
+            deallocator.deallocate();
+            deallocated = true;
         }
-        deallocator.deallocate();
     }
 
 }

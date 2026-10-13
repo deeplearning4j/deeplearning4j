@@ -9,6 +9,7 @@
 
 #if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
 
+#include <array/ArrayOptions.h>
 #include <legacy/NativeOpExecutioner.h>
 #include <legacy/vulkan/VulkanLegacyExecutor.h>
 
@@ -43,11 +44,23 @@ void execBroadcastVulkan(
     void* extraParams, const sd::LongType* dimensions, sd::LongType dimensionLength,
     const sd::LongType* tadShape, const sd::LongType* tadOffsets,
     const sd::LongType* tadShapeZ, const sd::LongType* tadOffsetsZ) {
-  if (extraParams != nullptr) {
-    THROW_EXCEPTION(
-        "Vulkan legacy broadcast descriptor execution cannot infer floating "
-        "argument count from non-null extraParams");
-  }
+  graph::executeVulkanLegacyBroadcast(
+      lc, family, opNum, inputTensor(hX, dX, hXS, dXS),
+      inputTensor(hY, dY, hYS, dYS), outputTensor(hZ, dZ, hZS, dZS), extraParams,
+      dimensions, dimensionLength, tadShape, tadOffsets, tadShapeZ, tadOffsetsZ);
+}
+
+}  // namespace
+
+namespace graph {
+
+void executeVulkanLegacyBroadcast(
+    sd::LaunchContext* lc, VulkanLegacyOpFamily family, int opNum,
+    const VulkanLegacyTensor& x, const VulkanLegacyTensor& y,
+    const VulkanLegacyTensor& z, void* extraParams,
+    const sd::LongType* dimensions, sd::LongType dimensionLength,
+    const sd::LongType* tadShape, const sd::LongType* tadOffsets,
+    const sd::LongType* tadShapeZ, const sd::LongType* tadOffsetsZ) {
   if (dimensionLength < 0) {
     THROW_EXCEPTION(
         "Vulkan legacy broadcast descriptor execution requires a non-negative "
@@ -61,17 +74,22 @@ void execBroadcastVulkan(
   validateDerivedTadPair(tadShape, tadOffsets);
   validateDerivedTadPair(tadShapeZ, tadOffsetsZ);
 
-  graph::VulkanLegacyInvocation invocation(family, opNum);
-  invocation.inputs.emplace_back(inputTensor(hX, dX, hXS, dXS));
-  invocation.inputs.emplace_back(inputTensor(hY, dY, hYS, dYS));
-  invocation.outputs.emplace_back(outputTensor(hZ, dZ, hZS, dZS));
+  VulkanLegacyInvocation invocation(family, opNum);
+  invocation.inputs.emplace_back(x);
+  invocation.inputs.emplace_back(y);
+  invocation.outputs.emplace_back(z);
   if (dimensionLength > 0) {
     invocation.integerArguments.assign(dimensions, dimensions + dimensionLength);
   }
-  graph::requireVulkanLegacyExecution(lc, invocation);
+  // extraParams is allocated by the caller to match the shared broadcast
+  // operand dtype (X and Y are always the same dtype for a broadcast op).
+  appendVulkanLegacyFloatingArguments(
+      family, opNum, extraParams, sd::ArrayOptions::dataType(x.hostShapeInfo),
+      invocation);
+  requireVulkanLegacyExecution(lc, invocation);
 }
 
-}  // namespace
+}  // namespace graph
 
 void NativeOpExecutioner::execBroadcast(
     sd::LaunchContext* lc, int opNum, const void* hX, const sd::LongType* hXS,

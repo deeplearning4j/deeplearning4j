@@ -59,13 +59,19 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * native eager reference. If Triton compilation of a case fails, the segment
  * executes natively and the comparison still passes — the test's regression
  * value is that a compiled-but-wrong kernel can no longer hide.
+ *
+ * <p>Native as compiled is the reference. Selection reductions (max, min,
+ * norm_max) involve no rounding and must match bit for bit; native ignores
+ * NaN in them (sd_max(x, acc) from a +-inf identity never takes a NaN), so
+ * the compiled kernel must too. Arithmetic reductions use a tolerance tight
+ * enough to catch approximate exp/div/sqrt drift.
  */
 public class TritonOrderedReductionCorrectnessTest {
 
     private static final int ROWS = 4;
     private static final int COLS = 37;   // odd, spans multiple lanes of the ordered tree
     private static final int WARMUP_EXECUTIONS = 6;
-    private static final double EPS = 1e-2;
+    private static final double EPS = 1e-5;
 
     private static boolean isTritonAvailable() {
         try {
@@ -82,20 +88,33 @@ public class TritonOrderedReductionCorrectnessTest {
         return Transforms.sin(base, true);
     }
 
+    /** {@link #testInput()} with NaN at the first, last and interior positions of different rows. */
+    private static INDArray nanInput() {
+        INDArray in = testInput();
+        in.putScalar(0, 0, Float.NaN);
+        in.putScalar(1, COLS - 1, Float.NaN);
+        in.putScalar(2, COLS / 2, Float.NaN);
+        in.putScalar(3, 5, Float.NaN);
+        in.putScalar(3, 29, Float.NaN);
+        return in;
+    }
+
+    enum Compare { TOLERANCE, EXACT_FLOAT, EXACT_LONG }
+
     static final class ReductionCase {
         final String name;
         final BiFunction<SameDiff, SDVariable, SDVariable> graph;
         final Function<INDArray, INDArray> expected;
-        final boolean exactLongCompare;
+        final Compare compare;
 
         ReductionCase(String name,
                       BiFunction<SameDiff, SDVariable, SDVariable> graph,
                       Function<INDArray, INDArray> expected,
-                      boolean exactLongCompare) {
+                      Compare compare) {
             this.name = name;
             this.graph = graph;
             this.expected = expected;
-            this.exactLongCompare = exactLongCompare;
+            this.compare = compare;
         }
 
         @Override
@@ -107,39 +126,48 @@ public class TritonOrderedReductionCorrectnessTest {
     static Stream<ReductionCase> reductionCases() {
         List<ReductionCase> cases = new ArrayList<>();
         cases.add(new ReductionCase("reduce_sum",
-                (sd, x) -> x.sum("out", 1), in -> in.sum(1), false));
+                (sd, x) -> x.sum("out", 1), in -> in.sum(1), Compare.TOLERANCE));
         cases.add(new ReductionCase("reduce_mean",
-                (sd, x) -> x.mean("out", 1), in -> in.mean(1), false));
+                (sd, x) -> x.mean("out", 1), in -> in.mean(1), Compare.TOLERANCE));
         cases.add(new ReductionCase("reduce_max",
-                (sd, x) -> x.max("out", 1), in -> in.max(1), false));
+                (sd, x) -> x.max("out", 1), in -> in.max(1), Compare.EXACT_FLOAT));
         cases.add(new ReductionCase("reduce_min",
-                (sd, x) -> x.min("out", 1), in -> in.min(1), false));
+                (sd, x) -> x.min("out", 1), in -> in.min(1), Compare.EXACT_FLOAT));
         cases.add(new ReductionCase("reduce_prod",
-                (sd, x) -> x.prod("out", 1), in -> in.prod(1), false));
+                (sd, x) -> x.prod("out", 1), in -> in.prod(1), Compare.TOLERANCE));
         cases.add(new ReductionCase("reduce_norm1",
-                (sd, x) -> x.norm1("out", 1), in -> in.norm1(1), false));
+                (sd, x) -> x.norm1("out", 1), in -> in.norm1(1), Compare.TOLERANCE));
         cases.add(new ReductionCase("reduce_norm2",
-                (sd, x) -> x.norm2("out", 1), in -> in.norm2(1), false));
+                (sd, x) -> x.norm2("out", 1), in -> in.norm2(1), Compare.TOLERANCE));
         cases.add(new ReductionCase("norm_max",
-                (sd, x) -> x.normmax("out", 1), in -> in.normmax(1), false));
+                (sd, x) -> x.normmax("out", 1), in -> in.normmax(1), Compare.EXACT_FLOAT));
         cases.add(new ReductionCase("reduce_variance_biased",
-                (sd, x) -> sd.variance("out", x, false, 1), in -> in.var(false, 1), false));
+                (sd, x) -> sd.variance("out", x, false, 1), in -> in.var(false, 1), Compare.TOLERANCE));
         cases.add(new ReductionCase("reduce_variance_corrected",
-                (sd, x) -> sd.variance("out", x, true, 1), in -> in.var(true, 1), false));
+                (sd, x) -> sd.variance("out", x, true, 1), in -> in.var(true, 1), Compare.TOLERANCE));
         cases.add(new ReductionCase("reduce_stdev_biased",
-                (sd, x) -> sd.standardDeviation("out", x, false, 1), in -> in.std(false, 1), false));
+                (sd, x) -> sd.standardDeviation("out", x, false, 1), in -> in.std(false, 1),
+                Compare.TOLERANCE));
+        cases.add(new ReductionCase("reduce_stdev_corrected",
+                (sd, x) -> sd.standardDeviation("out", x, true, 1), in -> in.std(true, 1),
+                Compare.TOLERANCE));
         cases.add(new ReductionCase("reduce_logsumexp",
                 (sd, x) -> sd.math().logSumExp("out", x, 1),
                 in -> {
                     INDArray rowMax = in.max(1);
                     INDArray shifted = in.subColumnVector(rowMax.reshape(ROWS, 1));
                     return Transforms.log(Transforms.exp(shifted, true).sum(1), true).add(rowMax);
-                }, false));
+                }, Compare.TOLERANCE));
         cases.add(new ReductionCase("argmax",
-                (sd, x) -> sd.argmax("out", x, 1), in -> Nd4j.argMax(in, 1), true));
+                (sd, x) -> sd.argmax("out", x, 1), in -> Nd4j.argMax(in, 1), Compare.EXACT_LONG));
         cases.add(new ReductionCase("argmin",
-                (sd, x) -> sd.argmin("out", x, 1), in -> Nd4j.argMin(in, 1), true));
+                (sd, x) -> sd.argmin("out", x, 1), in -> Nd4j.argMin(in, 1), Compare.EXACT_LONG));
         return cases.stream();
+    }
+
+    /** The selection reductions, whose native NaN behaviour (ignore NaN) the kernel must match. */
+    static Stream<ReductionCase> nanSelectionCases() {
+        return reductionCases().filter(c -> c.compare == Compare.EXACT_FLOAT);
     }
 
     @ParameterizedTest(name = "{0}")
@@ -151,14 +179,22 @@ public class TritonOrderedReductionCorrectnessTest {
         // the loaded native backend whether its Triton JIT is present is the
         // only correct availability gate.
         assumeTrue(isTritonAvailable(), "Triton unavailable on this build");
+        assertCompiledMatchesNative(c, testInput());
+    }
 
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("nanSelectionCases")
+    public void testTritonCompiledSelectionIgnoresNaNLikeNative(ReductionCase c) {
+        assumeTrue(isTritonAvailable(), "Triton unavailable on this build");
+        assertCompiledMatchesNative(c, nanInput());
+    }
+
+    private static void assertCompiledMatchesNative(ReductionCase c, INDArray input) {
         final boolean prevCompileAll = Nd4j.getEnvironment().tritonCompileAll();
         final String prevIncludeTypes = Nd4j.getEnvironment().tritonIncludeTypes();
         try {
             Nd4j.getEnvironment().setTritonCompileAll(true);
             Nd4j.getEnvironment().setTritonIncludeTypes("REDUCTION");
-
-            INDArray input = testInput();
 
             SameDiff sd = SameDiff.create();
             SDVariable ph = sd.placeHolder("in", DataType.FLOAT, ROWS, COLS);
@@ -176,15 +212,22 @@ public class TritonOrderedReductionCorrectnessTest {
 
             INDArray expected = c.expected.apply(input.mul(2.0));
 
-            if (c.exactLongCompare) {
-                assertArrayEquals(expected.toLongVector(), actual.toLongVector(),
-                        c.name + ": Triton-compiled index reduction diverged from native. expected="
-                                + expected + " actual=" + actual);
-            } else {
-                INDArray actualF = actual.castTo(expected.dataType());
-                assertTrue(expected.equalsWithEps(actualF, EPS),
-                        c.name + ": Triton-compiled reduction diverged from native. expected="
-                                + expected + " actual=" + actualF);
+            switch (c.compare) {
+                case EXACT_LONG:
+                    assertArrayEquals(expected.toLongVector(), actual.toLongVector(),
+                            c.name + ": Triton-compiled index reduction diverged from native. expected="
+                                    + expected + " actual=" + actual);
+                    break;
+                case EXACT_FLOAT:
+                    assertArrayEquals(expected.toFloatVector(), actual.castTo(DataType.FLOAT).toFloatVector(),
+                            c.name + ": Triton-compiled selection reduction diverged from native. expected="
+                                    + expected + " actual=" + actual);
+                    break;
+                default:
+                    INDArray actualF = actual.castTo(expected.dataType());
+                    assertTrue(expected.equalsWithEps(actualF, EPS),
+                            c.name + ": Triton-compiled reduction diverged from native. expected="
+                                    + expected + " actual=" + actualF);
             }
         } finally {
             Nd4j.getEnvironment().setTritonCompileAll(prevCompileAll);

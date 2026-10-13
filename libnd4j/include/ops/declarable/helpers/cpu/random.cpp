@@ -243,7 +243,8 @@ void fillRandomMultiNomial_(LaunchContext* context, graph::RandomGenerator& rng,
   const Tx* x = input.bufferAsT<Tx>();
   Tz* z = output.bufferAsT<Tz>();
 
-  Tx minVal = DataTypeUtils::min_positive<Tx>();
+  // Uniform draws stay in (0, 1): a zero draw makes -log(-log(u)) = -inf and drops the class.
+  Tx minVal = DataTypeUtils::min<Tx>();
   Tx maxVal = static_cast<Tx>(1.0);
 
   auto dimA = (0 == dimC) ? 1 : 0;
@@ -261,7 +262,9 @@ void fillRandomMultiNomial_(LaunchContext* context, graph::RandomGenerator& rng,
         const Tx* xTad = x + (nBatchIndex * xDimCstride);
         Tz* zTad = z + (nBatchIndex * zDimCstride);
         Tz& arg = zTad[nSampleIndexInBatch * zDimAstride];
-        Tx Max = -minVal;
+        // argmax identity: logit + Gumbel noise is routinely negative for every class
+        // (log-probability logits), so starting near zero left arg at its nullified 0.
+        Tx Max = -DataTypeUtils::infinityOrMax<Tx>();
 
         auto nSamplesPerBatch = nBatchIndex * numOfClassX * numOfSamples;
         auto nClassesPerSample = nSampleIndexInBatch * numOfClassX;

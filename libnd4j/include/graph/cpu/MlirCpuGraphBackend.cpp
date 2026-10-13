@@ -21,8 +21,10 @@
 #include <graph/cpu/MlirCpuGraphBackend.h>
 #include <graph/DspDiagnostics.h>
 #include <graph/DspAnalysisUtils.h>
+#include <helpers/shape.h>
 #include <helpers/logger.h>
 #include <system/Environment.h>
+#include <system/common.h>
 
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -33,6 +35,42 @@
 
 namespace sd {
 namespace graph {
+
+namespace {
+NDArray* resolveKernelArgument(const ArgMapping& mapping, NDArray** externalInputs,
+                               int numExternalInputs, NDArray** outputSlots,
+                               int totalOutputSlots) {
+  if (mapping.sourceIndex < 0) {
+    const int index = -(mapping.sourceIndex + 1);
+    return externalInputs != nullptr && index < numExternalInputs ? externalInputs[index] : nullptr;
+  }
+  return outputSlots != nullptr && mapping.sourceIndex < totalOutputSlots
+             ? outputSlots[mapping.sourceIndex] : nullptr;
+}
+
+bool sameArgMappings(const std::vector<ArgMapping>& lhs, const std::vector<ArgMapping>& rhs) {
+  if (lhs.size() != rhs.size()) return false;
+  for (size_t i = 0; i < lhs.size(); ++i) {
+    if (lhs[i].sourceIndex != rhs[i].sourceIndex || lhs[i].isOutput != rhs[i].isOutput) return false;
+  }
+  return true;
+}
+}  // namespace
+
+bool MlirCpuGraphBackend::CompiledSegment::matchesLiveLayouts(
+    NDArray** externalInputs, int numExternalInputs, NDArray** outputSlots,
+    int totalOutputSlots) const {
+  if (argLayouts.size() != argMappings.size()) return false;
+  for (size_t i = 0; i < argMappings.size(); ++i) {
+    auto* array = resolveKernelArgument(argMappings[i], externalInputs, numExternalInputs,
+                                       outputSlots, totalOutputSlots);
+    if (array == nullptr || !CpuIRBuilder::isFlatF32MemrefCompatible(array)) return false;
+    const auto length = shape::shapeInfoLength(array->rankOf());
+    if (argLayouts[i].size() != static_cast<size_t>(length) ||
+        !std::equal(argLayouts[i].begin(), argLayouts[i].end(), array->shapeInfo())) return false;
+  }
+  return true;
+}
 
 MlirCpuGraphBackend::MlirCpuGraphBackend() = default;
 MlirCpuGraphBackend::~MlirCpuGraphBackend() = default;
@@ -91,22 +129,10 @@ bool MlirCpuGraphBackend::compileSegment(GraphSegment& seg, NativeSlot* slots,
   int startSlot = seg.def.startSlot;
   int endSlot = seg.def.endSlot;
 
-  // Check cache first
   SegmentCacheKey key{startSlot, endSlot, shapeKey};
-  {
-    std::lock_guard<std::mutex> lock(cacheMtx_);
-    auto it = cache_.find(key);
-    if (it != cache_.end() && it->second.valid) {
-      DSP_DIAG(JIT, "MlirCpuGraphBackend::compileSegment [%d-%d]: cache HIT (shapeKey=0x%llx)",
-               startSlot, endSlot, (long long)shapeKey);
-      lastCompilationAudit_ = it->second.compilationAudit;
-      return true;
-    }
-  }
 
-  DSP_DIAG(COMPILE, "MlirCpuGraphBackend::compileSegment [%d-%d]: cache MISS, compiling (shapeKey=0x%llx)",
-           startSlot, endSlot, (long long)shapeKey);
-
+  // Admission also validates live aliasing and addressed spans, including on
+  // cache hits. A matching shape alone is not proof of a compatible kernel.
   // Analyze the segment
   auto analysis = CpuIRBuilder::analyzeSegment(slots, startSlot, endSlot, totalSlots,
                                                 externalInputs, numExternalInputs,
@@ -117,6 +143,35 @@ bool MlirCpuGraphBackend::compileSegment(GraphSegment& seg, NativeSlot* slots,
               startSlot, endSlot, analysis.failureReason.c_str());
     return false;
   }
+
+  auto argMappings = buildArgMappings(
+      slots, startSlot, endSlot, externalInputs, numExternalInputs,
+      outputSlots, totalOutputSlots, totalSlots, CpuIRBuilder::computeExternallyVisibleOutputs);
+  std::vector<std::vector<LongType>> argLayouts;
+  argLayouts.reserve(argMappings.size());
+  for (const auto& mapping : argMappings) {
+    auto* array = resolveKernelArgument(mapping, externalInputs, numExternalInputs,
+                                       outputSlots, totalOutputSlots);
+    if (array == nullptr) return false;
+    const auto* info = array->shapeInfo();
+    argLayouts.emplace_back(info, info + shape::shapeInfoLength(array->rankOf()));
+  }
+  {
+    std::lock_guard<std::mutex> lock(cacheMtx_);
+    auto found = cache_.find(key);
+    if (found != cache_.end()) {
+      for (const auto& variant : found->second) {
+        if (variant->valid && sameArgMappings(variant->argMappings, argMappings) &&
+            variant->argLayouts == argLayouts) {
+          lastCompilationAudit_ = variant->compilationAudit;
+          return true;
+        }
+      }
+    }
+  }
+
+  DSP_DIAG(COMPILE, "MlirCpuGraphBackend::compileSegment [%d-%d]: layout cache MISS (shapeKey=0x%llx)",
+           startSlot, endSlot, (long long)shapeKey);
 
   // Build MLIR module
   auto& engine = sd::mlir_runtime::MLIREngine::getInstance();
@@ -148,12 +203,9 @@ bool MlirCpuGraphBackend::compileSegment(GraphSegment& seg, NativeSlot* slots,
   compiled.shapeKey = shapeKey;
   compiled.valid = true;
 
-  // Reconstruct arg ordering via shared buildArgMappings() (GraphBackendCommon.h)
-  compiled.argMappings = buildArgMappings(
-      slots, startSlot, endSlot,
-      externalInputs, numExternalInputs,
-      outputSlots, totalOutputSlots, totalSlots,
-      CpuIRBuilder::computeExternallyVisibleOutputs);
+  compiled.argMappings = std::move(argMappings);
+  compiled.argLayouts = std::move(argLayouts);
+  compiled.totalSlots = totalSlots;
 
   // Build compilation audit
   for (int i = startSlot; i <= endSlot; i++) {
@@ -167,8 +219,6 @@ bool MlirCpuGraphBackend::compileSegment(GraphSegment& seg, NativeSlot* slots,
     compiled.compilationAudit.push_back(entry);
   }
 
-  lastCompilationAudit_ = compiled.compilationAudit;
-
   DSP_DIAG(COMPILE, "MlirCpuGraphBackend: compiled segment [%d-%d] with %d buffer args (%d ops fused)",
             startSlot, endSlot, static_cast<int>(compiled.argMappings.size()),
             endSlot - startSlot + 1);
@@ -176,7 +226,8 @@ bool MlirCpuGraphBackend::compileSegment(GraphSegment& seg, NativeSlot* slots,
   // Cache the result
   {
     std::lock_guard<std::mutex> lock(cacheMtx_);
-    cache_[key] = std::move(compiled);
+    lastCompilationAudit_ = compiled.compilationAudit;
+    cache_[key].push_back(std::make_shared<CompiledSegment>(std::move(compiled)));
   }
 
   return true;
@@ -197,17 +248,37 @@ Status MlirCpuGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
   };
   SegmentCacheKey key{startSlot, endSlot, seg.def.shapeKeyState.compiledShapeKey};
 
-  // Look up cached kernel
-  CompiledSegment* compiled = nullptr;
-  {
+  // Retain the kernel while executing: cache invalidation on another thread
+  // must not destroy this invocation's kernel or its argument metadata.
+  std::shared_ptr<CompiledSegment> compiled;
+  int totalSlots = 0;
+  auto lookup = [&]() {
     std::lock_guard<std::mutex> lock(cacheMtx_);
-    auto it = cache_.find(key);
-    if (it == cache_.end() || !it->second.valid) {
-      DSP_DIAG(EXECUTE, "MlirCpuGraphBackend::executeSegment [%d-%d]: no compiled kernel found",
-               startSlot, endSlot);
-      return fail("compiled MLIR JIT kernel is absent from the segment cache");
+    auto found = cache_.find(key);
+    if (found == cache_.end() || found->second.empty()) return false;
+    totalSlots = found->second.front()->totalSlots;
+    for (const auto& variant : found->second) {
+      if (variant->valid && variant->matchesLiveLayouts(externalInputs, numExternalInputs,
+                                                       outputSlots, totalOutputSlots)) {
+        compiled = variant;
+        break;
+      }
     }
-    compiled = &it->second;
+    return true;
+  };
+  if (!lookup()) return fail("compiled MLIR JIT kernel is absent from the segment cache");
+  // Pointer aliasing can change while extents/strides remain identical. A
+  // cached addressing program does not waive its native aliasing contract.
+  const auto live = CpuIRBuilder::analyzeSegment(slots, startSlot, endSlot, totalSlots,
+      externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
+  if (!live.canCompile) return fail("live MLIR CPU contract changed: " + live.failureReason);
+  if (!compiled) {
+    // Same extents with new strides/order need a different addressing program.
+    // Compile that variant once; an existing matching variant is reused above.
+    if (!compileSegment(seg, slots, externalInputs, numExternalInputs, outputSlots,
+                        totalOutputSlots, key.shapeKey, totalSlots) || !lookup() || !compiled) {
+      return fail("failed to compile the live MLIR CPU argument layout");
+    }
   }
 
   if (!compiled->kernel || !compiled->kernel->isValid()) {
@@ -223,20 +294,22 @@ Status MlirCpuGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
   std::vector<NDArray*> outputArrays;
 
   for (auto& mapping : compiled->argMappings) {
-    NDArray* arr = nullptr;
-    if (mapping.sourceIndex < 0) {
-      int extIdx = -(mapping.sourceIndex + 1);
-      if (extIdx < numExternalInputs && externalInputs) arr = externalInputs[extIdx];
-    } else {
-      if (mapping.sourceIndex < totalOutputSlots && outputSlots)
-        arr = outputSlots[mapping.sourceIndex];
-    }
+    NDArray* arr = resolveKernelArgument(mapping, externalInputs, numExternalInputs,
+                                         outputSlots, totalOutputSlots);
 
     if (!arr) {
       DSP_DIAG(EXECUTE, "MlirCpuGraphBackend: null array for arg sourceIndex=%d in segment [%d-%d]",
                 mapping.sourceIndex, startSlot, endSlot);
       return fail("JIT kernel argument resolved to a null array: sourceIndex=" +
                   std::to_string(mapping.sourceIndex));
+    }
+
+    // The selected variant bakes this array's logical strides into its kernel.
+    // Bind its addressed span, including offset/F-order/negative-stride views.
+    if (!CpuIRBuilder::isFlatF32MemrefCompatible(arr)) {
+      return fail("JIT kernel argument sourceIndex=" + std::to_string(mapping.sourceIndex) +
+                  " is not a non-empty FLOAT32 array with a valid addressed span (dtype=" +
+                  std::to_string(static_cast<int>(arr->dataType())) + ")");
     }
 
     if (mapping.isOutput) {
@@ -263,6 +336,7 @@ void MlirCpuGraphBackend::invalidateCache() {
 }
 
 std::vector<CompilationAuditEntry> MlirCpuGraphBackend::getLastCompilationAudit() const {
+  std::lock_guard<std::mutex> lock(cacheMtx_);
   return lastCompilationAudit_;
 }
 

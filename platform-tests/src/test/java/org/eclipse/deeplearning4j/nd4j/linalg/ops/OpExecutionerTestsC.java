@@ -65,6 +65,7 @@ import org.nd4j.linalg.api.ops.impl.transforms.strict.Exp;
 import org.nd4j.linalg.api.ops.impl.transforms.strict.Log;
 import org.nd4j.linalg.api.ops.impl.transforms.strict.SetRange;
 import org.nd4j.linalg.api.shape.Shape;
+import org.nd4j.linalg.factory.Environment;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.factory.Nd4jBackend;
 import org.nd4j.linalg.indexing.INDArrayIndex;
@@ -73,6 +74,7 @@ import org.nd4j.common.primitives.Pair;
 import org.nd4j.common.util.ArrayUtil;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -673,6 +675,60 @@ public class OpExecutionerTestsC extends BaseNd4jTestWithBackends {
         INDArray assertion = Nd4j.create(new double[] {-3.4401898, -2.4401898, -1.4401897, -0.44018975});
         assertEquals(assertion, logsoftmax);
 
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testLogSoftmaxLargeVector(Nd4jBackend backend) {
+        // Rank-1 inputs well past the 64K elements at which the native vector path used to overflow the
+        // stack, spanning ~210 below the max so the result needs (x - max) - log(sum) rather than
+        // log(exp(x - max) / sum), which underflows. Helpers are disabled to pin the native kernel.
+        int n = 1 << 20;
+        Environment env = Nd4j.getEnvironment();
+        boolean previous = env.helpersAllowed();
+        env.allowHelpers(false);
+        try {
+            for (DataType dataType : new DataType[] {DataType.DOUBLE, DataType.FLOAT}) {
+                // FLOAT: sequential AccT=float summation of 1M terms costs ~1.3e-5 against a double reference.
+                double tolerance = dataType == DataType.DOUBLE ? 1e-10 : 1e-4;
+                INDArray contiguous = Nd4j.linspace(-200.0, 10.0, n, dataType);
+                assertLogSoftmaxMatchesReference(contiguous, Nd4j.createUninitialized(dataType, n), tolerance);
+                INDArray stepped = Nd4j.linspace(-200.0, 10.0, 2L * n, dataType).reshape(n, 2).get(all(), point(1));
+                assertLogSoftmaxMatchesReference(stepped, stepped, tolerance);
+            }
+        } finally {
+            env.allowHelpers(previous);
+        }
+    }
+
+    private static void assertLogSoftmaxMatchesReference(INDArray input, INDArray output, double tolerance) {
+        double[] x = input.dup().data().asDouble();
+        double max = Double.NEGATIVE_INFINITY;
+        for (double v : x) {
+            max = Math.max(max, v);
+        }
+        double sum = 0.0;
+        for (double v : x) {
+            sum += Math.exp(v - max);
+        }
+        double logSum = Math.log(sum);
+
+        INDArray result = Nd4j.getExecutioner().exec(new LogSoftMax(input, output))[0];
+        assertEquals(input.dataType(), result.dataType());
+        assertArrayEquals(new long[] {x.length}, result.shape());
+        double[] actual = result.dup().data().asDouble();
+        int worstIndex = 0;
+        double worstError = 0.0;
+        for (int i = 0; i < x.length; i++) {
+            double error = Math.abs(actual[i] - ((x[i] - max) - logSum));
+            if (!(error <= worstError)) {
+                worstError = error;
+                worstIndex = i;
+            }
+        }
+        assertTrue(worstError <= tolerance, input.dataType() + " log_softmax over " + x.length + " elements (strides "
+                + Arrays.toString(input.stride()) + "): worst |error| " + worstError + " at index "
+                + worstIndex + ", got " + actual[worstIndex] + " expected " + ((x[worstIndex] - max) - logSum));
     }
 
 

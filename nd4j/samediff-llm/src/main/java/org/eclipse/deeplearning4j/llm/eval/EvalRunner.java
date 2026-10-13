@@ -118,7 +118,7 @@ public class EvalRunner {
             log.info("=== Evaluating: {} ===", task.name());
             EvalResult result = evaluate(generator, task, config);
             results.put(task.name(), result);
-            log.info("Result: {} = {:.4f}", task.name(), result.getPrimaryScore());
+            log.info("Result: {} = {}", task.name(), String.format("%.4f", result.getPrimaryScore()));
         }
         return results;
     }
@@ -202,7 +202,7 @@ public class EvalRunner {
             evaluated++;
             if (evaluated % 100 == 0) {
                 double runningScore = primaryMetric.aggregate(primaryScores);
-                log.info("Progress: {}/{} samples, running score: {:.4f}", evaluated, count, runningScore);
+                log.info("Progress: {}/{} samples, running score: {}", evaluated, count, String.format("%.4f", runningScore));
             }
         }
 
@@ -229,8 +229,8 @@ public class EvalRunner {
                 .sampleResults(logSamples ? sampleResults : null)
                 .build();
 
-        log.info("Evaluation complete: {} - score={:.4f}, {}/{} correct, {}ms",
-                benchmarkName, result.getPrimaryScore(), correctCount, evaluated, evalTimeMs);
+        log.info("Evaluation complete: {} - score={}, {}/{} correct, {}ms",
+                benchmarkName, String.format("%.4f", result.getPrimaryScore()), correctCount, evaluated, evalTimeMs);
 
         if (outputFile != null) {
             try {

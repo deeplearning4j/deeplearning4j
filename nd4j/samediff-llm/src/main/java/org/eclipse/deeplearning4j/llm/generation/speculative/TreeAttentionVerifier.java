@@ -27,6 +27,7 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.NDArrayIndex;
 import org.eclipse.deeplearning4j.llm.generation.ModelIOConfig;
+import org.eclipse.deeplearning4j.llm.generation.sampling.SampledTokenContract;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplerUtils;
 
 import java.util.ArrayList;
@@ -268,21 +269,25 @@ public class TreeAttentionVerifier {
         List<List<TreeNode>> paths = new ArrayList<>();
         collectPaths(root, new ArrayList<>(), paths);
 
+        // Greedy selection follows the native token_sample contract: a fully masked row yields the
+        // no-candidate id V. V never matches a tree token (acceptance stops there) and the chosen
+        // path's correction/bonus is checked once, below, before it is returned.
+        final long vocabSize = logits.size(logits.rank() - 1);
         int bestAccepted = -1;
         int[] bestTokens = new int[0];
-        int bestCorrectionToken = -1;
+        long bestCorrectionToken = -1;
 
         for (List<TreeNode> path : paths) {
             // path[0] is the root; path[1..] are the speculative tokens to verify
             int accepted = 0;
-            int correctionToken = -1;
+            long correctionToken = -1;
 
             for (int i = 0; i < path.size() - 1; i++) {
                 TreeNode current = path.get(i);
                 TreeNode next = path.get(i + 1);
 
                 // The logits at current's position predict the next token
-                int modelToken = argmaxAtPosition(logits, current.getFlatIndex());
+                long modelToken = greedyTokenAtPosition(logits, current.getFlatIndex());
 
                 if (modelToken == next.getTokenId()) {
                     accepted++;
@@ -295,9 +300,9 @@ public class TreeAttentionVerifier {
             // If all tokens in path accepted, correction comes from the last node's logits
             if (correctionToken < 0 && path.size() > 1) {
                 TreeNode lastNode = path.get(path.size() - 1);
-                correctionToken = argmaxAtPosition(logits, lastNode.getFlatIndex());
+                correctionToken = greedyTokenAtPosition(logits, lastNode.getFlatIndex());
             } else if (correctionToken < 0) {
-                correctionToken = argmaxAtPosition(logits, root.getFlatIndex());
+                correctionToken = greedyTokenAtPosition(logits, root.getFlatIndex());
             }
 
             if (accepted > bestAccepted) {
@@ -314,10 +319,12 @@ public class TreeAttentionVerifier {
 
         if (bestAccepted < 0) {
             bestAccepted = 0;
-            bestCorrectionToken = argmaxAtPosition(logits, root.getFlatIndex());
+            bestCorrectionToken = greedyTokenAtPosition(logits, root.getFlatIndex());
         }
 
-        return new TreeVerificationResult(bestTokens, bestCorrectionToken, treeSize, paths.size());
+        int correction = SampledTokenContract.requireCandidate(
+                bestCorrectionToken, vocabSize, "TreeAttentionVerifier", bestAccepted);
+        return new TreeVerificationResult(bestTokens, correction, treeSize, paths.size());
     }
 
     /**
@@ -409,9 +416,10 @@ public class TreeAttentionVerifier {
     }
 
     /**
-     * Extract argmax token from logits at a specific flat position.
+     * Contract greedy token from logits at a specific flat position ({@code V} when that row is
+     * fully masked; see {@link SamplerUtils#greedyToken}).
      */
-    private static int argmaxAtPosition(INDArray logits, int position) {
+    private static long greedyTokenAtPosition(INDArray logits, int position) {
         INDArray posLogits;
         if (logits.rank() == 3) {
             posLogits = logits.get(NDArrayIndex.point(0), NDArrayIndex.point(position), NDArrayIndex.all());
@@ -420,6 +428,6 @@ public class TreeAttentionVerifier {
         } else {
             posLogits = logits;
         }
-        return SamplerUtils.argmax(posLogits);
+        return SamplerUtils.greedyToken(posLogits);
     }
 }

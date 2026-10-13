@@ -29,7 +29,7 @@ namespace ops {
 namespace platforms {
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_IMPL(boolean_and, ENGINE_CPU) {
+PLATFORM_IMPL(boolean_and, ENGINE_ARM) {
   auto x = INPUT_VARIABLE(0);
   auto y = INPUT_VARIABLE(1);
   auto output = OUTPUT_VARIABLE(0);
@@ -88,7 +88,7 @@ PLATFORM_IMPL(boolean_and, ENGINE_CPU) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(boolean_and, ENGINE_CPU) {
+PLATFORM_CHECK(boolean_and, ENGINE_ARM) {
   auto x = INPUT_VARIABLE(0);
   auto y = INPUT_VARIABLE(1);
 

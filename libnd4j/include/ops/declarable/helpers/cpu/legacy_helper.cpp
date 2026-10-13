@@ -21,6 +21,8 @@
 //
 
 #include <array/NDArrayFactory.h>
+#include <execution/Threads.h>
+#include <helpers/shape.h>
 #include <ops/declarable/helpers/legacy_helpers.h>
 #include <ops/ops.h>
 
@@ -130,7 +132,7 @@ template <typename T>
 static void sigmCrossEntropy_(NDArray* logits, NDArray* labels, NDArray* output) {
   auto functor = LAMBDA_TT(x, y) {
     return sd::math::sd_max(x, (T)0.f) - x * y +
-           sd::math::sd_log<T, T>((T)1.f + sd::math::sd_exp<T, T>(-sd::math::sd_abs<T,T>(x)));
+           sd::math::sd_log1p<T, T>(sd::math::sd_exp<T, T>(-sd::math::sd_abs<T,T>(x)));
   });
 
   logits->applyPairwiseLambda<T>(labels, functor, output);
@@ -227,10 +229,8 @@ void softSignDerivative(sd::LaunchContext* context, NDArray* theFirst, NDArray* 
 
 template <typename T>
 static void softPlusDerivative_(NDArray* input, NDArray* epsilon, NDArray* output) {
-  auto functor = LAMBDA_TT(x, y) {
-    T p = sd::math::sd_pow<T, T, T>(static_cast<T>(M_E), x);
-    return y * (p / (p + 1.));
-  });
+  // softplus'(x) = e^x / (1 + e^x) = sigmoid(x); the quotient form overflows to inf / inf = NaN for large x.
+  auto functor = LAMBDA_TT(x, y) { return y * sd::math::sd_sigmoid<T, T>(x); });
 
   input->applyPairwiseLambda<T>(epsilon, functor, output);
 }
@@ -279,6 +279,7 @@ static void logSumExp_(NDArray* input, NDArray* axis, NDArray* output) {
   }
   tempInput->reduceAlongDimension(reduce::Sum, output, &axisVector);
   output->applyTransform(transform::Log, output);
+  delete tempInput;
 }
 
 template <typename T>
@@ -295,6 +296,7 @@ static void logSumExp_(NDArray* input, NDArray* subtrah, NDArray* axis, NDArray*
   }
   tempInput->reduceAlongDimension(reduce::Sum, output, &axisVector);
   output->applyTransform(transform::Log, output);
+  delete tempInput;
 }
 
 void logSumExp(sd::LaunchContext* context, NDArray* input, NDArray* axis, NDArray* output) {
@@ -306,40 +308,79 @@ void logSumExp(sd::LaunchContext* context, NDArray* input, NDArray* subtrah, NDA
 }
 
 //////////////////////////////////////////////////////////////////////////
+// out = (1 - z) * x + (1 + (q - 1) * z) * (log1p(exp(-|x|)) + max(-x, 0)) for logits x, targets z and the
+// positive-class weight q: one scalar, or one value per position along the last dimension of the targets.
+// Every operand is read before the output element is written, so the op may run in place on the targets or
+// the logits; no input is modified.
 template <typename T>
 static void weightedCrossEntropyWithLogitsFunctor_(NDArray * targets, NDArray * input, NDArray * weights,
                                                    NDArray* output) {
-  T posWeight = weights->e<T>(0);
+  const T* z = targets->bufferAsT<T>();
+  const T* x = input->bufferAsT<T>();
+  const T* w = weights->bufferAsT<T>();
+  T* out = output->bufferAsT<T>();
 
-  auto mainRoutineT1 = LAMBDA_TT(_x, _z, posWeight) {
-    T targetWeight = (1. + (posWeight - (T)1.f) * _z);
-    return (1. - _z) * _x +
-           targetWeight * (sd::math::sd_log<T, T>((T)1.f + sd::math::sd_exp<T, T>(-sd::math::sd_abs<T,T>(_x))) +
-                           sd::math::sd_max(-_x, T(0.f)));
-  });
+  const auto rank = targets->rankOf();
+  const auto targetsShape = targets->shapeOf();
+  const auto targetsStrides = targets->stridesOf();
+  const auto inputStrides = input->stridesOf();
+  const auto outputStrides = output->stridesOf();
+  const auto weightsRank = weights->rankOf();
+  const auto weightsShape = weights->shapeOf();
+  const auto weightsStrides = weights->stridesOf();
+  const bool weightPerClass = weights->lengthOf() > 1;
 
-  auto mainRoutineT2 = LAMBDA_TTT(_x, _z, _w) {
-    return (((T)1.0 - _z) * _x) + _w * (sd::math::sd_log<T, T>(T(1.) + sd::math::sd_exp<T, T>(-sd::math::sd_abs<T,T>(_x))) +
-                                        sd::math::sd_max(-_x, T(0.f)));
-  });
+  auto func = PRAGMA_THREADS_FOR {
+    for (auto i = start; i < stop; ++i) {
+      sd::LongType coords[SD_MAX_RANK] = {};
+      sd::LongType zOffset = 0, xOffset = 0, outOffset = 0, qOffset = 0;
+      INDEX2COORDS(i, rank, targetsShape, coords);
+      COORDS2INDEX(rank, targetsStrides, coords, zOffset);
+      COORDS2INDEX(rank, inputStrides, coords, xOffset);
+      COORDS2INDEX(rank, outputStrides, coords, outOffset);
+      if (weightPerClass) {
+        const sd::LongType weightIndex = coords[rank - 1];
+        sd::LongType weightCoords[SD_MAX_RANK] = {};
+        INDEX2COORDS(weightIndex, weightsRank, weightsShape, weightCoords);
+        COORDS2INDEX(weightsRank, weightsStrides, weightCoords, qOffset);
+      }
+      const T xv = x[xOffset];
+      const T zv = z[zOffset];
+      const T q = w[qOffset];
+      const T targetWeight = (T)1.f + (q - (T)1.f) * zv;
+      out[outOffset] = ((T)1.f - zv) * xv +
+                       targetWeight * (sd::math::sd_log1p<T, T>(sd::math::sd_exp<T, T>(-sd::math::sd_abs<T, T>(xv))) +
+                                       sd::math::sd_max<T>(-xv, (T)0.f));
+    }
+  };
 
-  if (weights->isScalar()) {
-    input->applyPairwiseLambda<T>(targets, mainRoutineT1, output);
-  } else {
-    weights->applyScalar(scalar::Add, -1.f, weights);
-    auto add = (*targets * *targets);
-    auto addOne = (*add) + T(1.f);
-    *targets = *addOne;
-    delete addOne;
-    delete add;
-    input->applyTriplewiseLambda<T>(targets, targets,mainRoutineT2, output);
-  }
+  samediff::Threads::parallel_for(func, 0, targets->lengthOf());
 }
 
 void weightedCrossEntropyWithLogitsFunctor(sd::LaunchContext* context, NDArray * targets, NDArray * input,
                                            NDArray * weights, NDArray* output) {
-  BUILD_SINGLE_SELECTOR(targets->dataType(), weightedCrossEntropyWithLogitsFunctor_, (targets, input, weights, output),
-                        SD_FLOAT_TYPES);
+  // The op admits any input type and a floating output: every operand is taken in the output's type.
+  const auto dataType = output->dataType();
+  if (!targets->isSameShape(output) || !input->isSameShape(output)) {
+    THROW_EXCEPTION("weighted_cross_entropy_with_logits: targets, logits and output must have the same shape");
+  }
+  if (weights->lengthOf() != 1 && (output->rankOf() == 0 || weights->lengthOf() != output->sizeAt(-1))) {
+    THROW_EXCEPTION("weighted_cross_entropy_with_logits: weights must be a scalar or one value per last-dimension position");
+  }
+  if (output->lengthOf() == 0) return;
+  NDArray* targetsCast = targets->dataType() == dataType ? nullptr : targets->cast(dataType);
+  NDArray* inputCast = input->dataType() == dataType ? nullptr : input->cast(dataType);
+  NDArray* weightsCast = weights->dataType() == dataType ? nullptr : weights->cast(dataType);
+  NDArray* targetsToUse = targetsCast != nullptr ? targetsCast : targets;
+  NDArray* inputToUse = inputCast != nullptr ? inputCast : input;
+  NDArray* weightsToUse = weightsCast != nullptr ? weightsCast : weights;
+  NDArray::preparePrimaryUse({output}, {targetsToUse, inputToUse, weightsToUse});
+  BUILD_SINGLE_SELECTOR(dataType, weightedCrossEntropyWithLogitsFunctor_,
+                        (targetsToUse, inputToUse, weightsToUse, output), SD_FLOAT_TYPES);
+  NDArray::registerPrimaryUse({output}, {targetsToUse, inputToUse, weightsToUse});
+  if (targetsCast != nullptr) delete targetsCast;
+  if (inputCast != nullptr) delete inputCast;
+  if (weightsCast != nullptr) delete weightsCast;
 }
 
 }  // namespace helpers

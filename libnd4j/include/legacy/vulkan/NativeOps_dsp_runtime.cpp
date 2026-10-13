@@ -13,9 +13,9 @@
 #include <graph/vulkan/VulkanDeviceManager.h>
 #include <graph/vulkan/VulkanMemoryPool.h>
 #include <graph/vulkan/VulkanReplayHandle.h>
-#if defined(HAVE_MLIR) && HAVE_MLIR
+// The pipeline cache exists without MLIR: precompiled-only runtimes create
+// device pipelines from bundle SPIR-V through it.
 #include <graph/vulkan/VulkanPipelineCache.h>
-#endif
 
 #include <cstdint>
 #include <limits>
@@ -121,10 +121,12 @@ const char* getPlanSegmentTrackedPointers(sd::Pointer planHandle,
   json << '[';
   for (size_t i = 0; i < captured.size(); ++i) {
     if (i != 0) json << ',';
+    // Recorded at execute time: the plan's borrowed input NDArray* may already
+    // be freed by its caller, so it is never dereferenced here.
     void* current = nullptr;
     if (i < static_cast<size_t>(plan->getNumExternalInputs())) {
-      auto* input = plan->getLastExternalInput(static_cast<int>(i));
-      if (input != nullptr) current = input->specialBuffer();
+      current = reinterpret_cast<void*>(
+          plan->getLastExternalInputDeviceAddress(static_cast<int>(i)));
     }
     json << "{\"inputIdx\":" << i
          << ",\"capturedAddr\":\"0x" << std::hex
@@ -327,32 +329,72 @@ bool isTritonAvailable() {
 }
 
 sd::LongType getTritonKernelLaunchCount() {
-#if defined(HAVE_MLIR) && HAVE_MLIR
   return static_cast<sd::LongType>(
       VulkanPipelineCache::totalKernelLaunches());
-#else
-  return 0;
-#endif
 }
 
 sd::LongType getTritonCacheHitCount() {
-#if defined(HAVE_MLIR) && HAVE_MLIR
   return static_cast<sd::LongType>(VulkanPipelineCache::totalCacheHits());
-#else
-  return 0;
-#endif
 }
 
 void resetTritonCounters() {
-#if defined(HAVE_MLIR) && HAVE_MLIR
   VulkanPipelineCache::resetCounters();
+}
+
+// Pipeline creation is real on every Vulkan build, including MLIR-free
+// precompiled-only runtimes that create pipelines from bundle SPIR-V.
+sd::LongType getVulkanPipelineCompileCount() {
+  return static_cast<sd::LongType>(VulkanPipelineCache::totalPipelineCompiles());
+}
+
+// -1 = this binary has no MLIR -> SPIR-V compiler, so the count is not
+// applicable (a precompiled-only runtime trivially performs zero lowerings).
+sd::LongType getVulkanSpirvCompileCount() {
+#if defined(HAVE_MLIR) && HAVE_MLIR
+  return static_cast<sd::LongType>(VulkanPipelineCache::totalSpirvCompiles());
+#else
+  return -1;
 #endif
 }
 
+void resetVulkanPipelineCompileCount() {
+  VulkanPipelineCache::resetCompileCounters();
+}
+
+// SPIR-V bytes behind every resident VkPipeline of `deviceId`'s pipeline
+// cache (0 when that device has no live context yet).
+sd::LongType getModuleResidencyBytes(int deviceId) {
+  if (deviceId < 0) return -1;
+  return static_cast<sd::LongType>(
+      VulkanPipelineCache::residentBytesForDevice(deviceId));
+}
+
+// SPIR-V bytes behind the pinned (live-plan-held) resident VkPipelines of
+// `deviceId`'s pipeline caches.
+sd::LongType getModuleResidencyPinnedBytes(int deviceId) {
+  if (deviceId < 0) return -1;
+  return static_cast<sd::LongType>(
+      VulkanPipelineCache::pinnedBytesForDevice(deviceId));
+}
+
+// Deferred pin releases retired, then the pipeline-cache budget sweep on every
+// cache of `deviceId`; returns the device's resident SPIR-V bytes afterwards.
+sd::LongType enforceModuleResidencyBudget(int deviceId) {
+  if (deviceId < 0) return -1;
+  return static_cast<sd::LongType>(VulkanPipelineCache::enforceBudgetForDevice(deviceId));
+}
+
+// Content identity (SPIR-V hash / push-constant bytes) of every resident
+// VkPipeline of `deviceId`.
+const char* getModuleResidencyKeys(int deviceId) {
+  if (deviceId < 0) return nullptr;
+  static thread_local std::string keys;
+  keys = VulkanPipelineCache::residentModuleKeysForDevice(deviceId);
+  return keys.c_str();
+}
+
 void invalidateTritonCache() {
-#if defined(HAVE_MLIR) && HAVE_MLIR
   VulkanPipelineCache::invalidateAll();
-#endif
 }
 
 int exportTritonCacheBundle(const char* outputPath) {

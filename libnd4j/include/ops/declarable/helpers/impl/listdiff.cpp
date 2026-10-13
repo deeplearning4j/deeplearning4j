@@ -20,6 +20,7 @@
 //  @author sgazeos@gmail.com
 //
 
+#include <system/common.h>
 #include <system/op_boilerplate.h>
 
 #if NOT_EXCLUDED(OP_listdiff)

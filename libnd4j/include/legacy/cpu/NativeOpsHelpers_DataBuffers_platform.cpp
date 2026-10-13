@@ -65,3 +65,9 @@ void dbAsyncCrossDeviceCopy(OpaqueDataBuffer *dstBuffer, OpaqueDataBuffer *srcBu
     dst->writePrimary();
   }
 }
+
+// Stream capture is CUDA-only; this backend has nothing to record.
+void dbCaptureAndReplay(OpaqueDataBuffer *dstBuffer, OpaqueDataBuffer *srcBuffer, OpaqueDataBuffer *refillBuffer,
+                        int captureDevice, int operation, int launches) {
+  THROW_EXCEPTION("dbCaptureAndReplay requires CUDA stream capture, which this backend does not have");
+}

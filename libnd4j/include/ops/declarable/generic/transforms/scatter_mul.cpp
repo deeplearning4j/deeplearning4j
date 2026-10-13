@@ -35,8 +35,16 @@ OP_IMPL(scatter_mul, 3, 1, true) {
   auto updates = INPUT_VARIABLE(2);
 
   auto output = OUTPUT_VARIABLE(0);
-  if(indices->isEmpty())
+  // z is the input combined with the scattered rows; with no index rows it is the input alone.
+  // z is seeded only after the shapes and (with checkIndices) every index have been
+  // validated, so a rejected call leaves z untouched -- the scatter_nd contract.
+  // The op runs on empty inputs (EMPTY_EXECUTE); an empty z has nothing to write -- the
+  // zero-length no-op every backend takes.
+  if (output->isEmpty()) return Status::OK;
+  if(indices->isEmpty()) {
+    if (!block.isInplace()) output->assign(input);
     return Status::OK;
+  }
 
   const bool lock = block.getBArguments()->empty() ? false : B_ARG(0);
   const bool checkIndices = block.getBArguments()->size() <= 1 ? false : B_ARG(1);
@@ -44,8 +52,6 @@ OP_IMPL(scatter_mul, 3, 1, true) {
   const int inRank = input->rankOf();
   const int indRank = indices->rankOf();
   const int updRank = updates->rankOf();
-
-  if (!block.isInplace()) output->assign(input);
 
   REQUIRE_TRUE(inRank > 0, 0, "SCATTER_MUL OP: input should not be scalar !");
 
@@ -92,6 +98,7 @@ OP_IMPL(scatter_mul, 3, 1, true) {
                    numOfBadIndx);
     }
 
+    if (!block.isInplace()) output->assign(input);
     helpers::scatter(block.launchContext(), pairwise::Multiply, *indices, *updates, *output, lock);
   }
 

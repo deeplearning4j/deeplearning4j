@@ -33,6 +33,7 @@
 #include <cstring>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 #include <vector>
 
@@ -43,6 +44,12 @@ namespace graph {
 
 std::mutex VulkanDeviceContext::contextsMtx_;
 std::vector<std::unique_ptr<VulkanDeviceContext>> VulkanDeviceContext::contexts_;
+std::atomic<uint64_t> VulkanDeviceContext::generation_{0};
+std::atomic<bool> VulkanDeviceContext::suspended_{false};
+std::atomic<uint64_t> VulkanDeviceContext::processHostWaitCount_{0};
+std::atomic<uint64_t> VulkanDeviceContext::processTeardownHostWaitCount_{0};
+std::mutex VulkanDeviceContext::releasersMtx_;
+std::vector<void (*)()> VulkanDeviceContext::releasers_;
 
 // ── Tier-2 pipeline-cache blob persistence helpers (ADR 0115) ──────────────
 
@@ -132,6 +139,9 @@ VulkanDeviceContext* VulkanDeviceContext::getContext(int deviceId) {
     return nullptr;
 
   std::lock_guard<std::mutex> lk(contextsMtx_);
+  // Suspended (vulkanSuspend, or a device loss torn down by it): no context
+  // is handed out or re-created until vulkanResume().
+  if (suspended_.load(std::memory_order_acquire)) return nullptr;
   size_t idx = static_cast<size_t>(deviceId);
   if (idx >= contexts_.size()) contexts_.resize(idx + 1);
   if (!contexts_[idx]) {
@@ -145,10 +155,53 @@ VulkanDeviceContext* VulkanDeviceContext::getContext(int deviceId) {
   return contexts_[idx].get();
 }
 
+VulkanDeviceContext* VulkanDeviceContext::existingContext(int deviceId) {
+  if (deviceId < 0) return nullptr;
+  std::lock_guard<std::mutex> lk(contextsMtx_);
+  const size_t idx = static_cast<size_t>(deviceId);
+  return idx < contexts_.size() ? contexts_[idx].get() : nullptr;
+}
+
+void VulkanDeviceContext::setSuspended(bool suspended) {
+  std::lock_guard<std::mutex> lk(contextsMtx_);
+  suspended_.store(suspended, std::memory_order_release);
+}
+
+bool VulkanDeviceContext::isSuspended() {
+  return suspended_.load(std::memory_order_acquire);
+}
+
 // ── destroyAll ─────────────────────────────────────────────────────────────
 
+uint64_t VulkanDeviceContext::generation() {
+  return generation_.load(std::memory_order_acquire);
+}
+
+void VulkanDeviceContext::addResidentCacheReleaser(void (*releaser)()) {
+  if (releaser == nullptr) return;
+  std::lock_guard<std::mutex> lk(releasersMtx_);
+  if (std::find(releasers_.begin(), releasers_.end(), releaser) == releasers_.end()) {
+    releasers_.push_back(releaser);
+  }
+}
+
+void VulkanDeviceContext::releaseResidentCaches() {
+  // Copied out so a releaser may itself touch contexts or register again.
+  std::vector<void (*)()> releasers;
+  {
+    std::lock_guard<std::mutex> lk(releasersMtx_);
+    releasers = releasers_;
+  }
+  for (auto* releaser : releasers) releaser();
+}
+
 void VulkanDeviceContext::destroyAll() {
+  VulkanTeardownWaitScope teardownScope;
+  // Cached device-resident arrays go first, through the still-live contexts.
+  releaseResidentCaches();
   std::lock_guard<std::mutex> lk(contextsMtx_);
+  // Every context created from here on belongs to a new generation.
+  generation_.fetch_add(1, std::memory_order_acq_rel);
   // Destroy in reverse order.
   for (auto it = contexts_.rbegin(); it != contexts_.rend(); ++it) {
     if (*it) {
@@ -212,6 +265,18 @@ std::vector<const char*> VulkanDeviceContext::selectExtensions(
     exts.push_back(VK_KHR_8BIT_STORAGE_EXTENSION_NAME);
   }
 #endif
+
+  // KHR buffer addresses also require device_group on genuine Vulkan 1.0.
+  // A promoted dependency is supplied by core on 1.1+; otherwise enable its
+  // advertised extension before selecting/querying the dependent feature.
+  const bool addressDependencies = apiVer >= VK_API_VERSION_1_1 ||
+      (VulkanDeviceManager::getInstance().hasDeviceGroupCreation() &&
+       has(VK_KHR_DEVICE_GROUP_EXTENSION_NAME));
+  if (apiVer < VK_API_VERSION_1_2 && features2Available && addressDependencies &&
+      has(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME)) {
+    if (apiVer < VK_API_VERSION_1_1) exts.push_back(VK_KHR_DEVICE_GROUP_EXTENSION_NAME);
+    exts.push_back(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
+  }
 
   // Timeline semaphores: core in Vulkan 1.2+; extension in 1.0/1.1.
   if (apiVer < VK_API_VERSION_1_2 && features2Available &&
@@ -424,6 +489,11 @@ bool VulkanDeviceContext::initialize() {
   VkPhysicalDeviceTimelineSemaphoreFeatures timelineFeatures = {};
   timelineFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
 
+  const bool queryBufferAddress = apiVer >= VK_API_VERSION_1_2 ||
+      extensionEnabled(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
+  VkPhysicalDeviceBufferDeviceAddressFeatures addressFeatures{};
+  addressFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
+
   // Query the complete feature chain that may be enabled on this logical
   // device. A physical-device feature is not a backend capability until it is
   // also present in the VkDeviceCreateInfo chain below.
@@ -447,13 +517,17 @@ bool VulkanDeviceContext::initialize() {
     }
     if (queryTimeline) {
       *queryTail = &timelineFeatures;
+      queryTail = &timelineFeatures.pNext;
     }
+    if (queryBufferAddress) *queryTail = &addressFeatures;
 
     getPhysicalDeviceFeatures2(physicalDevice_, &features2);
     caps_.fp16 = hasFloat16Int8FeatureStruct &&
                  fp16int8Features.shaderFloat16 == VK_TRUE;
     caps_.fp64 = features2.features.shaderFloat64 == VK_TRUE;
     caps_.int64 = features2.features.shaderInt64 == VK_TRUE;
+    caps_.bufferDeviceAddress = queryBufferAddress && addressFeatures.bufferDeviceAddress == VK_TRUE;
+    caps_.int16 = features2.features.shaderInt16 == VK_TRUE;
     caps_.int8 = hasFloat16Int8FeatureStruct &&
                  fp16int8Features.shaderInt8 == VK_TRUE;
     caps_.storage16 = hasStorage16FeatureStruct &&
@@ -472,6 +546,7 @@ bool VulkanDeviceContext::initialize() {
     vkGetPhysicalDeviceFeatures(physicalDevice_, &coreFeatures);
     caps_.fp64 = coreFeatures.shaderFloat64 == VK_TRUE;
     caps_.int64 = coreFeatures.shaderInt64 == VK_TRUE;
+    caps_.int16 = coreFeatures.shaderInt16 == VK_TRUE;
   }
 
   // Verify that the enabled opaque-FD extension pair supports the exact
@@ -486,6 +561,7 @@ bool VulkanDeviceContext::initialize() {
     bufferInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                        VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                        VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (caps_.bufferDeviceAddress) bufferInfo.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     bufferInfo.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
 
     VkExternalBufferProperties bufferProperties = {};
@@ -535,7 +611,10 @@ bool VulkanDeviceContext::initialize() {
     caps_.externalSemaphoreFd = false;
   }
 
-  // Query subgroup size (Vulkan 1.1+).
+  // Query subgroup size (Vulkan 1.1+) and, in the same call, the compute
+  // dispatch grid limit (VkPhysicalDeviceLimits.maxComputeWorkGroupCount) so
+  // bounded-grid kernels (e.g. the token-sampler row sweep) can admission-
+  // reject an oversized vocabulary instead of silently truncating it.
   if (apiVer >= VK_API_VERSION_1_1 &&
       getPhysicalDeviceProperties2 != nullptr) {
     VkPhysicalDeviceSubgroupProperties sgProps = {};
@@ -545,15 +624,87 @@ bool VulkanDeviceContext::initialize() {
     props2.pNext = &sgProps;
     getPhysicalDeviceProperties2(physicalDevice_, &props2);
     caps_.subgroupSize = sgProps.subgroupSize;
+    caps_.maxComputeWorkGroupCount[0] = props2.properties.limits.maxComputeWorkGroupCount[0];
+    caps_.maxComputeWorkGroupCount[1] = props2.properties.limits.maxComputeWorkGroupCount[1];
+    caps_.maxComputeWorkGroupCount[2] = props2.properties.limits.maxComputeWorkGroupCount[2];
+    caps_.maxComputeWorkGroupInvocations =
+        props2.properties.limits.maxComputeWorkGroupInvocations;
+    caps_.maxComputeWorkGroupSizeX =
+        props2.properties.limits.maxComputeWorkGroupSize[0];
+    caps_.maxComputeSharedMemorySize =
+        props2.properties.limits.maxComputeSharedMemorySize;
+    caps_.maxPerStageDescriptorStorageBuffers =
+        props2.properties.limits.maxPerStageDescriptorStorageBuffers;
+    caps_.maxDescriptorSetStorageBuffers =
+        props2.properties.limits.maxDescriptorSetStorageBuffers;
+    caps_.maxStorageBufferRange = props2.properties.limits.maxStorageBufferRange;
+    caps_.minStorageBufferOffsetAlignment = props2.properties.limits.minStorageBufferOffsetAlignment;
+    caps_.maxPushConstantsSize = props2.properties.limits.maxPushConstantsSize;
+  } else {
+    // Pre-1.1 device or loader without Properties2: fall back to the
+    // unconditionally available core query (same struct member, no
+    // extension dependency) rather than leaving the limit at the
+    // "unknown" sentinel.
+    VkPhysicalDeviceProperties coreProps = {};
+    vkGetPhysicalDeviceProperties(physicalDevice_, &coreProps);
+    caps_.maxComputeWorkGroupCount[0] = coreProps.limits.maxComputeWorkGroupCount[0];
+    caps_.maxComputeWorkGroupCount[1] = coreProps.limits.maxComputeWorkGroupCount[1];
+    caps_.maxComputeWorkGroupCount[2] = coreProps.limits.maxComputeWorkGroupCount[2];
+    caps_.maxComputeWorkGroupInvocations =
+        coreProps.limits.maxComputeWorkGroupInvocations;
+    caps_.maxComputeWorkGroupSizeX = coreProps.limits.maxComputeWorkGroupSize[0];
+    caps_.maxComputeSharedMemorySize = coreProps.limits.maxComputeSharedMemorySize;
+    caps_.maxPerStageDescriptorStorageBuffers =
+        coreProps.limits.maxPerStageDescriptorStorageBuffers;
+    caps_.maxDescriptorSetStorageBuffers =
+        coreProps.limits.maxDescriptorSetStorageBuffers;
+    caps_.maxStorageBufferRange = coreProps.limits.maxStorageBufferRange;
+    caps_.minStorageBufferOffsetAlignment = coreProps.limits.minStorageBufferOffsetAlignment;
+    caps_.maxPushConstantsSize = coreProps.limits.maxPushConstantsSize;
   }
 
-  sd_printf("VulkanDeviceContext: device=%d fp16=%s storage16=%s storage8=%s fp64=%s int8=%s timeline=%s externalPeer=%s subgroup=%u\n",
+#ifdef VK_KHR_maintenance4
+  // Maintenance4 properties are queried only when the negotiated core API or
+  // the advertised extension provides them. Older devices retain the documented
+  // zero (not reported), rather than inventing a maximum buffer size.
+  const bool reportsMaintenance4 =
+      apiVer >= VK_MAKE_VERSION(1, 3, 0) ||
+      std::any_of(availExts.begin(), availExts.end(), [](const VkExtensionProperties& ext) {
+        return strcmp(ext.extensionName, VK_KHR_MAINTENANCE_4_EXTENSION_NAME) == 0;
+      });
+  if (reportsMaintenance4 && getPhysicalDeviceProperties2 != nullptr) {
+    VkPhysicalDeviceMaintenance4PropertiesKHR maintenance4{};
+    maintenance4.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES_KHR;
+    VkPhysicalDeviceProperties2 properties{};
+    properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    properties.pNext = &maintenance4;
+    getPhysicalDeviceProperties2(physicalDevice_, &properties);
+    caps_.maxBufferSize = maintenance4.maxBufferSize;
+  }
+#endif
+
+  // Memory model: fixed per physical device, so classify it once here and let
+  // every replay handle read caps().uma instead of re-querying.
+  {
+    VkPhysicalDeviceProperties typeProps = {};
+    vkGetPhysicalDeviceProperties(physicalDevice_, &typeProps);
+    VkPhysicalDeviceMemoryProperties memProps = {};
+    vkGetPhysicalDeviceMemoryProperties(physicalDevice_, &memProps);
+    caps_.uma = vulkanDeviceIsUma(typeProps.deviceType, memProps);
+  }
+
+  // These flags are exactly the features enabled in VkDeviceCreateInfo below
+  // (supported AND legal for the negotiated core/extension path); a failed
+  // vkCreateDevice discards the context, so caps never outlive a mismatch.
+  sd_printf("VulkanDeviceContext: device=%d fp16=%s storage16=%s storage8=%s fp64=%s int64=%s int8=%s int16=%s timeline=%s externalPeer=%s subgroup=%u\n",
             deviceId_,
             caps_.fp16 ? "yes" : "no",
             caps_.storage16 ? "yes" : "no",
             caps_.storage8 ? "yes" : "no",
             caps_.fp64 ? "yes" : "no",
+            caps_.int64 ? "yes" : "no",
             caps_.int8 ? "yes" : "no",
+            caps_.int16 ? "yes" : "no",
             caps_.timelineSem ? "yes" : "no",
             (caps_.externalMemoryFd && caps_.externalSemaphoreFd) ? "yes" : "no",
             caps_.subgroupSize);
@@ -584,6 +735,7 @@ bool VulkanDeviceContext::initialize() {
   enableFeatures2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
   enableFeatures2.features.shaderFloat64 = caps_.fp64 ? VK_TRUE : VK_FALSE;
   enableFeatures2.features.shaderInt64 = caps_.int64 ? VK_TRUE : VK_FALSE;
+  enableFeatures2.features.shaderInt16 = caps_.int16 ? VK_TRUE : VK_FALSE;
 
   VkPhysicalDevice16BitStorageFeatures enableStorage16 = {};
   enableStorage16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
@@ -604,6 +756,10 @@ bool VulkanDeviceContext::initialize() {
   enableTimeline.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
   enableTimeline.timelineSemaphore = caps_.timelineSem ? VK_TRUE : VK_FALSE;
 
+  VkPhysicalDeviceBufferDeviceAddressFeatures enableAddress{};
+  enableAddress.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
+  enableAddress.bufferDeviceAddress = caps_.bufferDeviceAddress ? VK_TRUE : VK_FALSE;
+
   VkDeviceCreateInfo devCI = {};
   devCI.sType                   = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
   devCI.queueCreateInfoCount    = static_cast<uint32_t>(queueInfos.size());
@@ -617,6 +773,7 @@ bool VulkanDeviceContext::initialize() {
   VkPhysicalDeviceFeatures enableCoreFeatures = {};
   enableCoreFeatures.shaderFloat64 = caps_.fp64 ? VK_TRUE : VK_FALSE;
   enableCoreFeatures.shaderInt64 = caps_.int64 ? VK_TRUE : VK_FALSE;
+  enableCoreFeatures.shaderInt16 = caps_.int16 ? VK_TRUE : VK_FALSE;
   if (getPhysicalDeviceFeatures2 != nullptr) {
     devCI.pNext = &enableFeatures2;
     void** enableTail = &enableFeatures2.pNext;
@@ -636,7 +793,9 @@ bool VulkanDeviceContext::initialize() {
     }
     if (caps_.timelineSem) {
       *enableTail = &enableTimeline;
+      enableTail = &enableTimeline.pNext;
     }
+    if (caps_.bufferDeviceAddress) *enableTail = &enableAddress;
   } else {
     devCI.pEnabledFeatures = &enableCoreFeatures;
   }
@@ -646,6 +805,16 @@ bool VulkanDeviceContext::initialize() {
     sd_printf("VulkanDeviceContext: vkCreateDevice failed device=%d res=%d\n",
               deviceId_, static_cast<int>(res));
     return false;
+  }
+
+  if (caps_.bufferDeviceAddress) {
+    bufferDeviceAddressFn_ = reinterpret_cast<PFN_vkGetBufferDeviceAddress>(
+        vkGetDeviceProcAddr(device_, apiVer >= VK_API_VERSION_1_2
+                                       ? "vkGetBufferDeviceAddress" : "vkGetBufferDeviceAddressKHR"));
+    if (bufferDeviceAddressFn_ == nullptr) {
+      sd_printf("VulkanDeviceContext: device %d enabled buffer addresses but has no address entry point\n", deviceId_);
+      return false;
+    }
   }
 
   // Resolve timeline entry points through the exact capability enabled above.
@@ -766,7 +935,7 @@ bool VulkanDeviceContext::initialize() {
   // is optional; precompiled SPIR-V loading remains available on mobile.
   shaderPipelineCache_ =
       std::make_unique<VulkanPipelineCache>(device_, physicalDevice_, caps_,
-                                            pipelineCache_);
+                                            deviceId_, pipelineCache_);
 
   // ── Create timeline semaphore (ordering spine) ────────────────────────
   if (caps_.timelineSem) {
@@ -789,6 +958,18 @@ bool VulkanDeviceContext::initialize() {
     }
     sd_printf("VulkanDeviceContext: timeline semaphore created device=%d\n",
               deviceId_);
+
+    // Queue-signalled timeline for deferred step batches (CUDA in-order
+    // stream analog): one counter per device proves completion of every batch
+    // through a value without a per-submission fence.
+    VkResult submissionResult =
+        vkCreateSemaphore(device_, &semCI, nullptr, &submissionTimeline_);
+    if (submissionResult != VK_SUCCESS) {
+      sd_printf("VulkanDeviceContext: vkCreateSemaphore (submission timeline) "
+                "failed device=%d res=%d\n",
+                deviceId_, static_cast<int>(submissionResult));
+      return false;
+    }
   }
 
   sd_printf("VulkanDeviceContext: initialized device=%d extCount=%zu transferQueue=%s timeline=%s\n",
@@ -803,8 +984,17 @@ bool VulkanDeviceContext::initialize() {
 
 void VulkanDeviceContext::destroy() {
   if (device_ == VK_NULL_HANDLE) return;
+  // Attribute the whole release path, including cache/retirement callbacks,
+  // not only the final device-idle wait. Nested teardown scopes count once.
+  VulkanTeardownWaitScope teardownScope;
+
+  // A still-pending deferred batch holds work that was logically enqueued:
+  // put it on the queue so the idle wait below covers it.
+  (void)flushDeferredSubmission();
 
   {
+    // The counted device-idle wait makes context destruction safe.
+    noteHostWait();
     std::lock_guard<std::mutex> queueLock(computeQueueMtx_);
     VkResult idleResult = vkDeviceWaitIdle(device_);
     if (idleResult != VK_SUCCESS) {
@@ -836,6 +1026,10 @@ void VulkanDeviceContext::destroy() {
   if (timelineSemaphore_ != VK_NULL_HANDLE) {
     vkDestroySemaphore(device_, timelineSemaphore_, nullptr);
     timelineSemaphore_ = VK_NULL_HANDLE;
+  }
+  if (submissionTimeline_ != VK_NULL_HANDLE) {
+    vkDestroySemaphore(device_, submissionTimeline_, nullptr);
+    submissionTimeline_ = VK_NULL_HANDLE;
   }
   if (pipelineCache_ != VK_NULL_HANDLE) {
     // Tier-2 (ADR 0115): persist the accumulated driver blob before the
@@ -914,21 +1108,259 @@ bool VulkanDeviceContext::savePipelineCacheBlob() {
 // ── Canonical queue synchronization ────────────────────────────────────────
 
 VkResult VulkanDeviceContext::submitCompute(
-    uint32_t submitCount, const VkSubmitInfo* submitInfos, VkFence fence) {
+    uint32_t submitCount, const VkSubmitInfo* submitInfos, VkFence fence,
+    uint64_t* queueOrder) {
   if (computeQueue_ == VK_NULL_HANDLE || submitCount == 0 ||
       submitInfos == nullptr) {
     return VK_ERROR_INITIALIZATION_FAILED;
   }
-  std::lock_guard<std::mutex> queueLock(computeQueueMtx_);
-  return vkQueueSubmit(computeQueue_, submitCount, submitInfos, fence);
+  // A lost device (driver-reported or injected) accepts no further work.
+  if (isLost()) return VK_ERROR_DEVICE_LOST;
+  for (;;) {
+    if (deferredPending_.load(std::memory_order_acquire)) {
+      // Work deferred earlier was logically enqueued first: it must reach the
+      // queue before this submission (queue order is the stream order).
+      std::lock_guard<std::mutex> deferredLock(deferredMtx_);
+      const VkResult flushed = flushDeferredLocked();
+      if (flushed != VK_SUCCESS) return flushed;
+      std::lock_guard<std::mutex> queueLock(computeQueueMtx_);
+      const uint64_t ticket =
+          queueOrderTicket_.fetch_add(1, std::memory_order_acq_rel) + 1;
+      if (queueOrder != nullptr) *queueOrder = ticket;
+      queueSubmitCount_.fetch_add(1, std::memory_order_relaxed);
+      return vkQueueSubmit(computeQueue_, submitCount, submitInfos, fence);
+    }
+    std::lock_guard<std::mutex> queueLock(computeQueueMtx_);
+    // deferSubmission publishes deferredPending_ under this lock: re-check so
+    // a batch entry that already holds an earlier ticket is flushed first.
+    if (deferredPending_.load(std::memory_order_acquire)) continue;
+    const uint64_t ticket =
+        queueOrderTicket_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (queueOrder != nullptr) *queueOrder = ticket;
+    queueSubmitCount_.fetch_add(1, std::memory_order_relaxed);
+    return vkQueueSubmit(computeQueue_, submitCount, submitInfos, fence);
+  }
 }
 
 VkResult VulkanDeviceContext::waitComputeIdle() {
   if (computeQueue_ == VK_NULL_HANDLE) {
     return VK_ERROR_INITIALIZATION_FAILED;
   }
+  if (isLost()) return VK_ERROR_DEVICE_LOST;
+  // "Idle" must include deferred work the queue has not seen yet.
+  const VkResult flushed = flushDeferredSubmission();
+  if (flushed != VK_SUCCESS) return flushed;
+  noteHostWait();
   std::lock_guard<std::mutex> queueLock(computeQueueMtx_);
   return vkQueueWaitIdle(computeQueue_);
+}
+
+VkResult VulkanDeviceContext::waitDeviceIdleForTeardown() {
+  if (device_ == VK_NULL_HANDLE) return VK_ERROR_INITIALIZATION_FAILED;
+  // Deferred entries must reach the queue first or "idle" proves nothing; a
+  // lost context drops them (recorded as failed submissions) instead.
+  (void)flushDeferredSubmission();
+  // A counted, teardown-attributed host wait (suspend's per-device drain).
+  VulkanTeardownWaitScope teardownScope;
+  noteHostWait();
+  std::lock_guard<std::mutex> queueLock(computeQueueMtx_);
+  const VkResult result = vkDeviceWaitIdle(device_);
+  if (result == VK_ERROR_DEVICE_LOST) markLost();
+  return result;
+}
+
+// ── Deferred step submission ───────────────────────────────────────────────
+
+bool VulkanDeviceContext::beginDeferredSubmission() {
+  if (submissionTimeline_ == VK_NULL_HANDLE || computeQueue_ == VK_NULL_HANDLE ||
+      isLost()) {
+    return false;
+  }
+  const std::thread::id self = std::this_thread::get_id();
+  std::lock_guard<std::mutex> deferredLock(deferredMtx_);
+  if (deferredDepth_ == 0) {
+    deferredOwner_ = self;
+    deferredDepth_ = 1;
+    deferredWindowActive_.store(true, std::memory_order_release);
+    return true;
+  }
+  if (deferredOwner_ != self) return false;
+  ++deferredDepth_;
+  return true;
+}
+
+VkResult VulkanDeviceContext::endDeferredSubmission() {
+  const std::thread::id self = std::this_thread::get_id();
+  std::lock_guard<std::mutex> deferredLock(deferredMtx_);
+  if (deferredDepth_ <= 0 || deferredOwner_ != self) return VK_SUCCESS;
+  if (--deferredDepth_ > 0) return VK_SUCCESS;
+  deferredOwner_ = std::thread::id();
+  deferredWindowActive_.store(false, std::memory_order_release);
+  return flushDeferredLocked();
+}
+
+bool VulkanDeviceContext::deferSubmission(VkCommandBuffer commandBuffer,
+                                          uint64_t& value, uint64_t* queueOrder) {
+  if (!deferredWindowActive_.load(std::memory_order_acquire)) return false;
+  const std::thread::id self = std::this_thread::get_id();
+  std::lock_guard<std::mutex> deferredLock(deferredMtx_);
+  if (deferredDepth_ <= 0 || deferredOwner_ != self || isLost()) return false;
+  if (!deferredBatchOpen_) {
+    deferredBatchValue_ = ++lastSubmissionValue_;
+    deferredBatchOpen_ = true;
+  }
+  if (commandBuffer != VK_NULL_HANDLE) {
+    deferredCommandBuffers_.push_back(commandBuffer);
+  }
+  value = deferredBatchValue_;
+  deferredEntryCount_.fetch_add(1, std::memory_order_relaxed);
+  {
+    // Ticket and pending flag together under the queue lock: any direct
+    // submission that takes a later ticket sees the flag and flushes this
+    // batch ahead of itself, so ticket order stays queue order.
+    std::lock_guard<std::mutex> queueLock(computeQueueMtx_);
+    const uint64_t ticket =
+        queueOrderTicket_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (queueOrder != nullptr) *queueOrder = ticket;
+    deferredPending_.store(true, std::memory_order_release);
+  }
+  return true;
+}
+
+VkResult VulkanDeviceContext::flushDeferredLocked() {
+  if (!deferredBatchOpen_) return VK_SUCCESS;
+  const uint64_t value = deferredBatchValue_;
+
+  VkTimelineSemaphoreSubmitInfo timelineInfo = {};
+  timelineInfo.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+  timelineInfo.signalSemaphoreValueCount = 1;
+  timelineInfo.pSignalSemaphoreValues = &value;
+
+  // One VkSubmitInfo, command buffers in enqueue order: Vulkan executes them
+  // in submission order and pipeline barriers recorded in a later buffer
+  // cover writes from earlier ones, exactly like kernels on one CUDA stream.
+  VkSubmitInfo submitInfo = {};
+  submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+  submitInfo.pNext = &timelineInfo;
+  submitInfo.commandBufferCount =
+      static_cast<uint32_t>(deferredCommandBuffers_.size());
+  submitInfo.pCommandBuffers =
+      deferredCommandBuffers_.empty() ? nullptr : deferredCommandBuffers_.data();
+  submitInfo.signalSemaphoreCount = 1;
+  submitInfo.pSignalSemaphores = &submissionTimeline_;
+
+  VkResult result = VK_SUCCESS;
+  {
+    std::lock_guard<std::mutex> queueLock(computeQueueMtx_);
+    if (isLost()) {
+      // Same outcome as the driver rejecting the batch after a real loss.
+      result = VK_ERROR_DEVICE_LOST;
+    } else {
+      queueSubmitCount_.fetch_add(1, std::memory_order_relaxed);
+      result = vkQueueSubmit(computeQueue_, 1, &submitInfo, VK_NULL_HANDLE);
+    }
+  }
+  deferredFlushCount_.fetch_add(1, std::memory_order_relaxed);
+  DSP_DIAG(GRAPH_REPLAY,
+           "vulkan_backend STEP_SUBMIT device=%d value=%llu command_buffers=%zu result=%d",
+           deviceId_, static_cast<unsigned long long>(value),
+           deferredCommandBuffers_.size(), static_cast<int>(result));
+  deferredCommandBuffers_.clear();
+  deferredBatchOpen_ = false;
+  deferredPending_.store(false, std::memory_order_release);
+  if (result != VK_SUCCESS) {
+    // The batch never reached the queue: its value must not be reported
+    // complete when a later batch advances the counter past it.
+    failedSubmissionValues_.push_back(value);
+    sd_printf("VulkanDeviceContext: deferred batch submit failed device=%d "
+              "value=%llu res=%d\n",
+              deviceId_, static_cast<unsigned long long>(value),
+              static_cast<int>(result));
+    if (result == VK_ERROR_DEVICE_LOST) markLost();
+  }
+  return result;
+}
+
+VkResult VulkanDeviceContext::flushDeferredSubmission() {
+  if (!deferredPending_.load(std::memory_order_acquire)) return VK_SUCCESS;
+  std::lock_guard<std::mutex> deferredLock(deferredMtx_);
+  return flushDeferredLocked();
+}
+
+VulkanDeviceContext::SubmissionStatus VulkanDeviceContext::submissionStatus(
+    uint64_t value) {
+  if (value == 0) return SubmissionStatus::COMPLETE;
+  {
+    std::lock_guard<std::mutex> deferredLock(deferredMtx_);
+    if (deferredBatchOpen_ && value == deferredBatchValue_) {
+      return SubmissionStatus::PENDING;
+    }
+    if (!failedSubmissionValues_.empty() &&
+        std::find(failedSubmissionValues_.begin(), failedSubmissionValues_.end(),
+                  value) != failedSubmissionValues_.end()) {
+      return SubmissionStatus::FAILED;
+    }
+  }
+  if (value <= completedSubmissionValue_.load(std::memory_order_acquire)) {
+    return SubmissionStatus::COMPLETE;
+  }
+  if (getSemaphoreCounterValueFn_ == nullptr || submissionTimeline_ == VK_NULL_HANDLE) {
+    return SubmissionStatus::FAILED;
+  }
+  uint64_t counter = 0;
+  const VkResult result =
+      getSemaphoreCounterValueFn_(device_, submissionTimeline_, &counter);
+  if (result != VK_SUCCESS) {
+    if (result == VK_ERROR_DEVICE_LOST) markLost();
+    return SubmissionStatus::FAILED;
+  }
+  uint64_t observed = completedSubmissionValue_.load(std::memory_order_relaxed);
+  while (counter > observed &&
+         !completedSubmissionValue_.compare_exchange_weak(
+             observed, counter, std::memory_order_acq_rel)) {
+  }
+  return counter >= value ? SubmissionStatus::COMPLETE : SubmissionStatus::PENDING;
+}
+
+VkResult VulkanDeviceContext::waitSubmission(uint64_t value) {
+  if (value == 0) return VK_SUCCESS;
+  {
+    std::lock_guard<std::mutex> deferredLock(deferredMtx_);
+    if (deferredBatchOpen_ && value == deferredBatchValue_) {
+      // The host consumes this batch's results: it goes to the queue now.
+      const VkResult flushed = flushDeferredLocked();
+      if (flushed != VK_SUCCESS) return flushed;
+    }
+    if (!failedSubmissionValues_.empty() &&
+        std::find(failedSubmissionValues_.begin(), failedSubmissionValues_.end(),
+                  value) != failedSubmissionValues_.end()) {
+      return VK_ERROR_UNKNOWN;
+    }
+  }
+  if (value <= completedSubmissionValue_.load(std::memory_order_acquire)) {
+    return VK_SUCCESS;
+  }
+  if (waitSemaphoresFn_ == nullptr || submissionTimeline_ == VK_NULL_HANDLE) {
+    return VK_ERROR_INITIALIZATION_FAILED;
+  }
+  VkSemaphoreWaitInfo waitInfo = {};
+  waitInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+  waitInfo.semaphoreCount = 1;
+  waitInfo.pSemaphores = &submissionTimeline_;
+  waitInfo.pValues = &value;
+  noteHostWait();
+  const VkResult result =
+      waitSemaphoresFn_(device_, &waitInfo, std::numeric_limits<uint64_t>::max());
+  if (result != VK_SUCCESS) {
+    if (result == VK_ERROR_DEVICE_LOST) markLost();
+    return result;
+  }
+  uint64_t observed = completedSubmissionValue_.load(std::memory_order_relaxed);
+  while (value > observed &&
+         !completedSubmissionValue_.compare_exchange_weak(
+             observed, value, std::memory_order_acq_rel)) {
+  }
+  return VK_SUCCESS;
 }
 
 VkResult VulkanDeviceContext::allocateDescriptorSets(
@@ -1035,6 +1467,8 @@ bool VulkanDeviceContext::waitTimeline(uint64_t value, uint64_t timeoutNs) {
   waitInfo.pSemaphores    = &timelineSemaphore_;
   waitInfo.pValues        = &value;
 
+  // A zero-timeout query is polling, not a host wait.
+  if (timeoutNs != 0) noteHostWait();
   VkResult res = waitSemaphoresFn_(device_, &waitInfo, timeoutNs);
   if (res == VK_SUCCESS) return true;
   if (res == VK_TIMEOUT) return false;
@@ -1091,6 +1525,7 @@ void VulkanDeviceContext::submitAndSweep(VkSubmitInfo submitInfo, uint64_t timel
 
   // This method is synchronous by contract: never advance the retirement
   // timeline until the submitted work is known to have completed.
+  noteHostWait();
   VkResult waitResult =
       vkWaitForFences(device_, 1, &fence, VK_TRUE, UINT64_MAX);
   if (waitResult != VK_SUCCESS) {

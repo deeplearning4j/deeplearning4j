@@ -61,11 +61,19 @@ static int getAndroidApiLevel() {
   return atoi(value);
 }
 
-static std::string toLower(const std::string& s) {
-  std::string r = s;
-  std::transform(r.begin(), r.end(), r.begin(),
-                 [](unsigned char c) { return std::tolower(c); });
-  return r;
+// Resolve only actual DECLARE_SYN spellings. Arbitrary case folding merges
+// distinct contracts, notably scalar pow and binary Pow.
+static std::string nnapiOpKey(const std::string& name) {
+  if (name == "Sub" || name == "sub") return "subtract";
+  if (name == "Mul") return "multiply";
+  if (name == "Div") return "divide";
+  if (name == "RealDiv") return "realdiv";
+  if (name == "AvgPool" || name == "AvgPool2D" || name == "avgpool") return "avgpool2d";
+  if (name == "MaxPool" || name == "MaxPool2D" || name == "maxpool") return "maxpool2d";
+  if (name == "ParallelConcat") return "concat";
+  if (name == "Floor") return "floor";
+  if (name == "Cast") return "cast";
+  return name;
 }
 
 static const char* nnapiStatusName(int status) {
@@ -316,7 +324,7 @@ static std::string makeRequestedOutputIdentity(
 }
 
 static bool isQ4KQMatMul(const NativeSlot& slot) {
-  return toLower(slot.ident.opName) == "ggml_qmatmul" &&
+  return nnapiOpKey(slot.ident.opName) == "ggml_qmatmul" &&
          slot.args.numIArgs == 4 && slot.args.iArgs != nullptr &&
          slot.args.iArgs[0] == 8;
 }
@@ -407,15 +415,15 @@ static NDArray* resolveNnapiSourceArray(
 }
 
 static bool isSignedPointwiseOpName(const std::string& opName) {
-  const std::string name = toLower(opName);
-  return name == "add" || name == "multiply" || name == "mul" ||
-         name == "sigmoid" || name == "logistic";
+  const std::string name = nnapiOpKey(opName);
+  return name == "add" || name == "multiply" ||
+         name == "sigmoid";
 }
 
 static bool isEdgeTpuSignedPointwiseSlot(const NativeSlot& slot) {
   if (!isSignedPointwiseOpName(slot.ident.opName)) return false;
-  const std::string name = toLower(slot.ident.opName);
-  const bool multiply = name == "multiply" || name == "mul";
+  const std::string name = nnapiOpKey(slot.ident.opName);
+  const bool multiply = name == "multiply";
   // Squaring feeds RMS/L2 normalization reductions. Quantizing those tiny
   // squared values to INT8 destroys the norm and amplifies the following
   // divide by orders of magnitude, so normalization squares remain on the
@@ -454,7 +462,7 @@ static bool isRmsNormalizationOutputSource(NativeSlot* slots,
                                            int endExclusive,
                                            int sourceIndex) {
   const int divideSlot = findProducerSlot(slots, endExclusive, sourceIndex);
-  if (divideSlot < 0 || toLower(slots[divideSlot].ident.opName) != "divide" ||
+  if (divideSlot < 0 || nnapiOpKey(slots[divideSlot].ident.opName) != "divide" ||
       slots[divideSlot].wiring.numInputs != 2 ||
       slots[divideSlot].wiring.inputSourceIndices == nullptr) {
     return false;
@@ -463,7 +471,7 @@ static bool isRmsNormalizationOutputSource(NativeSlot* slots,
       slots[divideSlot].wiring.inputSourceIndices[0];
   const int sqrtSlot = findProducerSlot(
       slots, divideSlot, slots[divideSlot].wiring.inputSourceIndices[1]);
-  if (sqrtSlot < 0 || toLower(slots[sqrtSlot].ident.opName) != "sqrt" ||
+  if (sqrtSlot < 0 || nnapiOpKey(slots[sqrtSlot].ident.opName) != "sqrt" ||
       slots[sqrtSlot].wiring.numInputs != 1 ||
       slots[sqrtSlot].wiring.inputSourceIndices == nullptr) {
     return false;
@@ -471,7 +479,7 @@ static bool isRmsNormalizationOutputSource(NativeSlot* slots,
   const int epsilonSlot = findProducerSlot(
       slots, sqrtSlot, slots[sqrtSlot].wiring.inputSourceIndices[0]);
   const std::string epsilonOp =
-      epsilonSlot >= 0 ? toLower(slots[epsilonSlot].ident.opName) : "";
+      epsilonSlot >= 0 ? nnapiOpKey(slots[epsilonSlot].ident.opName) : "";
   if (epsilonSlot < 0 ||
       (epsilonOp != "add_scalar" && epsilonOp != "add") ||
       slots[epsilonSlot].wiring.numInputs < 1 ||
@@ -481,7 +489,7 @@ static bool isRmsNormalizationOutputSource(NativeSlot* slots,
   const int meanSlot = findProducerSlot(
       slots, epsilonSlot, slots[epsilonSlot].wiring.inputSourceIndices[0]);
   const std::string meanOp =
-      meanSlot >= 0 ? toLower(slots[meanSlot].ident.opName) : "";
+      meanSlot >= 0 ? nnapiOpKey(slots[meanSlot].ident.opName) : "";
   if (meanSlot < 0 ||
       (meanOp != "reduce_mean" && meanOp != "reduce_mean_bp") ||
       slots[meanSlot].wiring.numInputs < 1 ||
@@ -491,7 +499,7 @@ static bool isRmsNormalizationOutputSource(NativeSlot* slots,
   const int squareSlot = findProducerSlot(
       slots, meanSlot, slots[meanSlot].wiring.inputSourceIndices[0]);
   if (squareSlot < 0 ||
-      toLower(slots[squareSlot].ident.opName) != "multiply" ||
+      nnapiOpKey(slots[squareSlot].ident.opName) != "multiply" ||
       slots[squareSlot].wiring.numInputs != 2 ||
       slots[squareSlot].wiring.inputSourceIndices == nullptr) {
     return false;
@@ -611,7 +619,7 @@ static bool resolveSignedPointwiseLoweringContract(
         const int producerSlot =
             findProducerSlot(slots, startSlot, sourceIndex);
         if (producerSlot >= 0 &&
-            toLower(slots[producerSlot].ident.opName) == "ggml_qmatmul") {
+            nnapiOpKey(slots[producerSlot].ident.opName) == "ggml_qmatmul") {
           reason =
               "signed pointwise internal qmatmul input requires an "
               "inherited compiled boundary";
@@ -655,8 +663,8 @@ static bool resolveSignedPointwiseLoweringContract(
 
   for (int slotIndex = startSlot; slotIndex <= endSlot; ++slotIndex) {
     NativeSlot& slot = slots[slotIndex];
-    const std::string opName = toLower(slot.ident.opName);
-    const bool logistic = opName == "sigmoid" || opName == "logistic";
+    const std::string opName = nnapiOpKey(slot.ident.opName);
+    const bool logistic = opName == "sigmoid";
     const int expectedInputs = logistic ? 1 : 2;
     if (slot.wiring.numInputs != expectedInputs ||
         slot.wiring.numOutputs != 1 ||
@@ -753,7 +761,7 @@ static bool resolveSignedPointwiseLoweringContract(
   digest.mixValue(startSlot);
   digest.mixValue(endSlot);
   for (int slotIndex = startSlot; slotIndex <= endSlot; ++slotIndex) {
-    digest.mixString(toLower(slots[slotIndex].ident.opName));
+    digest.mixString(nnapiOpKey(slots[slotIndex].ident.opName));
     for (int inputIndex = 0;
          inputIndex < slots[slotIndex].wiring.numInputs; ++inputIndex) {
       digest.mixValue(slots[slotIndex].wiring.inputSourceIndices[inputIndex]);
@@ -1044,7 +1052,10 @@ static bool resolveQ4KLoweringContract(
   NDArray* packedCopy = nullptr;
   NDArray* packedDense = packedWeights;
   if (!isDenseCOrder(packedWeights)) {
-    packedCopy = new NDArray(packedWeights->dup('c'));
+    // dup() already returns an owned, populated NDArray*; take it directly. Wrapping it
+    // in `new NDArray(...)` would allocate independent uninitialized storage instead of
+    // the dense copy, corrupting the snapshot/digest below.
+    packedCopy = packedWeights->dup('c');
     packedDense = packedCopy;
   }
   StableDigest256 packedDigest;
@@ -1288,21 +1299,21 @@ bool NnapiGraphBackend::isNnapiSupportedType(DataType dt) {
 // ─── Op mapping table ───────────────────────────────────────────────────────
 
 int NnapiGraphBackend::getNnapiOpCode(const std::string& opName) {
-  std::string name = toLower(opName);
+  std::string name = nnapiOpKey(opName);
 
   // ── NNAPI 1.0 (API 27+) ──────────────────────────────────────────────
 
   // Binary elementwise
   if (name == "add")         return ANEURALNETWORKS_ADD;
-  if (name == "subtract" || name == "sub") return ANEURALNETWORKS_SUB;
-  if (name == "multiply" || name == "mul") return ANEURALNETWORKS_MUL;
-  if (name == "divide" || name == "div" || name == "realdiv")
+  if (name == "subtract") return ANEURALNETWORKS_SUB;
+  if (name == "multiply") return ANEURALNETWORKS_MUL;
+  if (name == "divide" || name == "realdiv")
                              return ANEURALNETWORKS_DIV;
 
   // Activations
   if (name == "relu")        return ANEURALNETWORKS_RELU;
   if (name == "relu6")       return ANEURALNETWORKS_RELU6;
-  if (name == "sigmoid" || name == "logistic")
+  if (name == "sigmoid")
                              return ANEURALNETWORKS_LOGISTIC;
   if (name == "tanh")        return ANEURALNETWORKS_TANH;
 
@@ -1321,18 +1332,18 @@ int NnapiGraphBackend::getNnapiOpCode(const std::string& opName) {
                              return ANEURALNETWORKS_DEPTHWISE_CONV_2D;
 
   // Pooling
-  if (name == "avgpool2d" || name == "avgpool")
+  if (name == "avgpool2d")
                              return ANEURALNETWORKS_AVERAGE_POOL_2D;
-  if (name == "maxpool2d" || name == "maxpool")
+  if (name == "maxpool2d")
                              return ANEURALNETWORKS_MAX_POOL_2D;
 
   // FC
-  if (name == "xw_plus_b" || name == "fully_connected")
+  if (name == "xw_plus_b")
                              return ANEURALNETWORKS_FULLY_CONNECTED;
 
   // Shape / data movement (basic)
   if (name == "reshape")     return ANEURALNETWORKS_RESHAPE;
-  if (name == "concat" || name == "concatenate")
+  if (name == "concat")
                              return ANEURALNETWORKS_CONCATENATION;
   if (name == "floor")       return ANEURALNETWORKS_FLOOR;
 
@@ -1370,7 +1381,7 @@ int NnapiGraphBackend::getNnapiOpCode(const std::string& opName) {
   // Binary elementwise
   if (name == "maximum")     return ANEURALNETWORKS_MAXIMUM;
   if (name == "minimum")     return ANEURALNETWORKS_MINIMUM;
-  if (name == "pow")         return ANEURALNETWORKS_POW;
+  if (name == "Pow")         return ANEURALNETWORKS_POW;
 
   // Comparison
   if (name == "less")        return ANEURALNETWORKS_LESS;
@@ -1379,7 +1390,7 @@ int NnapiGraphBackend::getNnapiOpCode(const std::string& opName) {
   if (name == "greater_equal") return ANEURALNETWORKS_GREATER_EQUAL;
   if (name == "equals" || name == "equal")
                              return ANEURALNETWORKS_EQUAL;
-  if (name == "not_equals" || name == "not_equal")
+  if (name == "not_equals")
                              return ANEURALNETWORKS_NOT_EQUAL;
 
   // Logical
@@ -1403,7 +1414,7 @@ int NnapiGraphBackend::getNnapiOpCode(const std::string& opName) {
   if (name == "cast")        return ANEURALNETWORKS_CAST;
 
   // Select/where
-  if (name == "where" || name == "select")
+  if (name == "Where" || name == "where_np" || name == "select")
                              return ANEURALNETWORKS_SELECT;
 
   // Data movement
@@ -1416,11 +1427,11 @@ int NnapiGraphBackend::getNnapiOpCode(const std::string& opName) {
   // Resize
   if (name == "resize_bilinear")
                              return ANEURALNETWORKS_RESIZE_BILINEAR;
-  if (name == "resize_nearest" || name == "resize_nearest_neighbor")
+  if (name == "resize_nearest_neighbor")
                              return ANEURALNETWORKS_RESIZE_NEAREST_NEIGHBOR;
 
   // Transpose conv
-  if (name == "deconv2d" || name == "conv2d_transpose")
+  if (name == "deconv2d")
                              return ANEURALNETWORKS_TRANSPOSE_CONV_2D;
 
   // ── NNAPI 1.3 (API 30+) ──────────────────────────────────────────────
@@ -1433,7 +1444,7 @@ int NnapiGraphBackend::getNnapiOpCode(const std::string& opName) {
 // ─── API level requirements ─────────────────────────────────────────────────
 
 int NnapiGraphBackend::getMinApiLevel(const std::string& opName) {
-  std::string name = toLower(opName);
+  std::string name = nnapiOpKey(opName);
 
   // NNAPI 1.3 (API 30)
   if (name == "matmul" || name == "mmul" || name == "ggml_qmatmul") return 30;
@@ -1441,15 +1452,15 @@ int NnapiGraphBackend::getMinApiLevel(const std::string& opName) {
   // NNAPI 1.2 (API 29)
   static const std::unordered_set<std::string> api29Ops = {
       "abs", "exp", "log", "neg", "sqrt", "rsqrt", "sin",
-      "maximum", "minimum", "pow",
+      "maximum", "minimum", "Pow",
       "less", "less_equal", "greater", "greater_equal",
-      "equals", "equal", "not_equals", "not_equal",
+      "equals", "equal", "not_equals",
       "boolean_and", "boolean_or", "boolean_not",
       "reduce_sum", "reduce_max", "reduce_min", "reduce_prod",
       "reduce_any", "reduce_all",
       "argmax", "argmin",
       "cast",
-      "where", "select",
+      "Where", "where_np", "select",
       "gather", "expand_dims", "tile", "split", "split_v",
       "resize_bilinear", "resize_nearest", "resize_nearest_neighbor",
       "deconv2d", "conv2d_transpose",
@@ -1510,7 +1521,7 @@ bool NnapiGraphBackend::validateSlotContract(const NativeSlot& slot, int nnapiOp
     return wiring.numInputs == count || fail("unexpected data-input count");
   };
 
-  if (toLower(slot.ident.opName) == "ggml_qmatmul") {
+  if (nnapiOpKey(slot.ident.opName) == "ggml_qmatmul") {
     if (!exactInputs(2) || !oneOutput()) return false;
     if (args.numIArgs != 4 || args.numTArgs != 0 || args.numBArgs != 0 ||
         args.numDArgs != 0) {
@@ -1950,7 +1961,7 @@ bool NnapiGraphBackend::canFuseSegment(NativeSlot* slots, int start, int end) {
                start, end);
       return false;
     }
-    hasGather |= toLower(slots[i].ident.opName) == "gather";
+    hasGather |= nnapiOpKey(slots[i].ident.opName) == "gather";
   }
 
   // A gather has value-dependent indexing and is only verified here as a

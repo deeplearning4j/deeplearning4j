@@ -663,14 +663,13 @@ val instanceNormalization = OnnxMappingProcess(
         opMappingRegistry = onnxOpRegistry
 )
 
+// ONNX LRN normalises over channel axis 1 with window [c - floor((size-1)/2), c + ceil((size-1)/2)] and alpha / size;
+// native lrn normalises over the last axis with half windows and alpha as given. The LRN PreImportHook
+// (implementations/LRN.kt) does the permute + window + alpha conversion, so this is a noop mapping.
 val lrn = OnnxMappingProcess(
-        opName = "lrn",
+        opName = "noop",
         inputFrameworkOpName = "LRN",
-        opMappingRegistry = onnxOpRegistry,
-        tensorMappingRules = listOf(mappingNDArrayInputs(mutableMapOf("input" to "X"))),
-        attributeMappingRules = listOf(valueMappings(mapOf("alpha" to "alpha","beta" to "beta","bias" to "bias","depth" to "size")),
-                booleanConstant(inputName = "inPlace",constantValue = false,argumentIndex = 0)[0])
-
+        opMappingRegistry = onnxOpRegistry
 )
 
 //0=tanh, 1=relu, 2=sigmoid, 3=affine, 4=leaky relu, 5= thresholded relu, 6=scaled tanh, 7=hard sigmoid, 8=ELU, 9=softsign, 10=softplus
@@ -1053,7 +1052,7 @@ val flatten = OnnxMappingProcess(
         inputFrameworkOpName = "Flatten",
         opName = "flatten_2d",
         tensorMappingRules = listOf(mappingNDArrayInputs(mutableMapOf("input" to "input"))),
-        attributeMappingRules = listOf(valueMappings(mutableMapOf("flattenDimension" to "axis"))),
+        attributeMappingRules = listOf(valueMappings(mutableMapOf("dimensions" to "axis"))),
         opMappingRegistry = onnxOpRegistry
 )
 

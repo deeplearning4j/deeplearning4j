@@ -1138,6 +1138,138 @@ TEST_F(DeclarableOpsTests12, lrn_bp_10) {
 }
 
 //////////////////////////////////////////////////////////////////////
+// lrn_bp is the vector-Jacobian product of z_i = x_i * f_i^-beta, f_i = bias + alpha * sum_{|s-i|<=depth} x_s^2:
+//   dx_j = g_j * f_j^-beta - 2 * alpha * beta * x_j * sum_{|i-j|<=depth} g_i * x_i * f_i^(-beta-1)
+// The upstream g must sit inside the window sum. With a uniform g (every golden above, and GradCheck, which
+// overwrites gradO with ones) that is indistinguishable from g_j * (f_j^-beta - 2ab x_j sum x_i f_i^(-beta-1)),
+// so these cases use a non-uniform g. Hand computation for x = {1, -2, 3, 0.5}, depth 1, bias 2, alpha 0.5,
+// beta 0.75: f = {4.5, 9, 8.625, 6.625}; dx_0 = 0.5 * 4.5^-0.75 - 0.75 * 1 * (0.5 * 1 * 4.5^-1.75 + (-1) * (-2) * 9^-1.75)
+//   = 0.161830 - 0.75 * (0.035962 + 0.042767) = 0.102784.
+// (The g_j-outside form gives {0.150896, -0.339853, 0.196593, 0.314092} here.)
+TEST_F(DeclarableOpsTests12, lrn_bp_11) {
+  NDArray input('c', {1, 1, 1, 4}, {1., -2., 3., 0.5});
+  NDArray gradO('c', {1, 1, 1, 4}, {0.5, -1., 2., 1.5});
+  NDArray exp('c', {1, 1, 1, 4}, {0.1027838105, 0.1329743918, -0.07152058689, 0.3011335405});
+
+  ops::lrn_bp op;
+
+  auto results = op.evaluate({&input, &gradO}, {2., 0.5, 0.75}, {1});
+  ASSERT_EQ(Status::OK, results.status());
+  ASSERT_EQ(*results.at(0), exp);
+}
+
+//////////////////////////////////////////////////////////////////////
+// lrn_bp_8's data with its non-uniform gradO actually applied (GradCheck replaces gradO with ones).
+TEST_F(DeclarableOpsTests12, lrn_bp_12) {
+  NDArray input('c', {1, 1, 1, 5}, {1., 2., 3., 4., 5.});
+  NDArray gradO('c', {1, 1, 1, 5}, {2., 3., 4., 5., 6.});
+  NDArray exp('c', {1, 1, 1, 5}, {0.3000676083, 0.1711653268, -0.1170881319, -0.08096936395, 0.02310709561});
+
+  ops::lrn_bp op;
+
+  auto results = op.evaluate({&input, &gradO}, {1., 2., 0.5}, {2});
+  ASSERT_EQ(Status::OK, results.status());
+  ASSERT_EQ(*results.at(0), exp);
+}
+
+//////////////////////////////////////////////////////////////////////
+// Central finite differences of the scalar loss L(x) = sum(w * lrn(x)) with a non-uniform w, against lrn_bp(x, w).
+TEST_F(DeclarableOpsTests12, lrn_bp_13) {
+  const std::vector<double> tArgs = {1.5, 0.3, 0.75};
+  const std::vector<LongType> iArgs = {2};
+
+  NDArray input('c', {2, 2, 2, 6}, DOUBLE);
+  NDArray weights('c', {2, 2, 2, 6}, DOUBLE);
+  const LongType len = input.lengthOf();
+  for (LongType i = 0; i < len; ++i) {
+    input.p(i, 2. * std::sin(0.7 * static_cast<double>(i) + 0.3));
+    weights.p(i, std::cos(1.3 * static_cast<double>(i)) + 0.02 * static_cast<double>(i));
+  }
+
+  ops::lrn opFF;
+  ops::lrn_bp opBP;
+
+  auto loss = [&](NDArray& x) -> double {
+    auto res = opFF.evaluate({&x}, tArgs, iArgs);
+    EXPECT_EQ(Status::OK, res.status());
+    NDArray* z = res.at(0);
+    double sum = 0.;
+    for (LongType i = 0; i < len; ++i) sum += weights.e<double>(i) * z->e<double>(i);
+    return sum;
+  };
+
+  auto results = opBP.evaluate({&input, &weights}, tArgs, iArgs);
+  ASSERT_EQ(Status::OK, results.status());
+  NDArray* gradI = results.at(0);
+
+  const double h = 1e-6;
+  for (LongType i = 0; i < len; ++i) {
+    const double x0 = input.e<double>(i);
+    input.p(i, x0 + h);
+    const double lossPlus = loss(input);
+    input.p(i, x0 - h);
+    const double lossMinus = loss(input);
+    input.p(i, x0);
+
+    const double numeric = (lossPlus - lossMinus) / (2. * h);
+    ASSERT_NEAR(numeric, gradI->e<double>(i), 1e-7) << "element " << i;
+  }
+}
+
+//////////////////////////////////////////////////////////////////////
+// lrn_bp is inplaceable: gradI may be the input array itself, or the gradO array. Both must equal the
+// out-of-place result.
+TEST_F(DeclarableOpsTests12, lrn_bp_14) {
+  const std::vector<double> tArgs = {2., 0.5, 0.75};
+  const std::vector<LongType> iArgs = {1};
+  const std::vector<double> xData = {1., -2., 3., 0.5, -1.5, 2.5, 0.25, -0.75};
+  const std::vector<double> gData = {0.5, -1., 2., 1.5, -0.25, 0.75, 3., -2.};
+
+  NDArray input('c', {1, 1, 2, 4}, xData, DOUBLE);
+  NDArray gradO('c', {1, 1, 2, 4}, gData, DOUBLE);
+
+  ops::lrn_bp op;
+  auto results = op.evaluate({&input, &gradO}, tArgs, iArgs);
+  ASSERT_EQ(Status::OK, results.status());
+  NDArray* expected = results.at(0);
+
+  NDArray inPlaceInput('c', {1, 1, 2, 4}, xData, DOUBLE);
+  ASSERT_EQ(Status::OK, op.execute({&inPlaceInput, &gradO}, {&inPlaceInput}, tArgs, iArgs));
+  ASSERT_TRUE(expected->equalsTo(inPlaceInput, 1e-12));
+
+  NDArray inPlaceGradO('c', {1, 1, 2, 4}, gData, DOUBLE);
+  ASSERT_EQ(Status::OK, op.execute({&input, &inPlaceGradO}, {&inPlaceGradO}, tArgs, iArgs));
+  ASSERT_TRUE(expected->equalsTo(inPlaceGradO, 1e-12));
+}
+
+//////////////////////////////////////////////////////////////////////
+// gradI overlapping input at a different offset (same allocation, shifted by two elements): the result must still
+// be the gradient of the original input, and nothing outside gradI may change.
+TEST_F(DeclarableOpsTests12, lrn_bp_15) {
+  NDArray base('c', {1, 1, 1, 8}, {1., -2., 3., 0.5, -1.5, 2.5, 0.25, -0.75}, DOUBLE);
+  NDArray gradO('c', {1, 1, 1, 4}, {0.5, -1., 2., 1.5}, DOUBLE);
+  NDArray exp('c', {1, 1, 1, 4}, {0.1027838105, 0.1329743918, -0.07152058689, 0.3011335405}, DOUBLE);
+
+  NDArray* input = base({0, 0, 0, 0, 0, 0, 0, 4}, true);
+  NDArray* gradI = base({0, 0, 0, 0, 0, 0, 2, 6}, true);
+
+  ops::lrn_bp op;
+  const Status status = op.execute({input, &gradO}, {gradI}, std::vector<double>{2., 0.5, 0.75},
+                                   std::vector<LongType>{1});
+
+  const bool gradIMatches = exp.equalsTo(gradI, 1e-9);
+  delete input;
+  delete gradI;
+
+  ASSERT_EQ(Status::OK, status);
+  ASSERT_TRUE(gradIMatches);
+  ASSERT_NEAR(1., base.e<double>(0), 1e-15);
+  ASSERT_NEAR(-2., base.e<double>(1), 1e-15);
+  ASSERT_NEAR(0.25, base.e<double>(6), 1e-15);
+  ASSERT_NEAR(-0.75, base.e<double>(7), 1e-15);
+}
+
+//////////////////////////////////////////////////////////////////////
 TEST_F(DeclarableOpsTests12, lrn_1) {
   NDArray input('c', {2, 2, 2, 5});
   NDArray exp('c', {2, 2, 2, 5},
@@ -1203,6 +1335,257 @@ TEST_F(DeclarableOpsTests12, lrn_5) {
   auto results = op.evaluate({&input}, {0.1, 2., 0.5}, {0});
   auto output = results.at(0);
   ASSERT_EQ(*output, exp);
+}
+
+//////////////////////////////////////////////////////////////////////
+// Asymmetric LRN window: INT arg 0 = depthBefore, INT arg 1 = depthAfter.
+//   forward  y_i  = x_i / (bias + alpha * S_i)^beta,  S_i = sum_{s in [i - depthBefore, i + depthAfter]} x_s^2
+//   backward dx_j = g_j f_j^-beta - 2 alpha beta x_j sum_{i in [j - depthAfter, j + depthBefore]} g_i x_i f_i^(-beta-1)
+// (windows clipped to the last axis). Plain-loop reference for one contiguous row.
+static std::vector<double> lrnAsymmetricReferenceRow(const std::vector<double>& x, double bias, double alpha,
+                                                     double beta, LongType depthBefore, LongType depthAfter) {
+  const LongType n = static_cast<LongType>(x.size());
+  std::vector<double> y(x.size());
+  for (LongType i = 0; i < n; ++i) {
+    double sum = 0.;
+    for (LongType s = std::max<LongType>(0, i - depthBefore); s <= std::min<LongType>(n - 1, i + depthAfter); ++s)
+      sum += x[s] * x[s];
+    y[i] = x[i] / std::pow(bias + alpha * sum, beta);
+  }
+  return y;
+}
+
+//////////////////////////////////////////////////////////////////////
+// Hand-computed asymmetric forward windows: {0, 1} (ONNX size 2), {2, 0} (all before), {1, 2} (ONNX size 4).
+TEST_F(DeclarableOpsTests12, lrn_asymmetric_window_1) {
+  NDArray input('c', {1, 1, 1, 5}, {1., 2., 3., 4., 5.}, DOUBLE);
+  NDArray exp01('c', {1, 1, 1, 5}, {0.4386913377, 0.5645919424, 0.5773502692, 0.5586639871, 0.9622504486}, DOUBLE);
+  NDArray exp20('c', {1, 1, 1, 5}, {0.6434956585, 0.8773826753, 0.8132332238, 0.7008254467, 0.6107409583}, DOUBLE);
+  NDArray exp12('c', {1, 1, 1, 5}, {0.2710777413, 0.3428767375, 0.3476492565, 0.4885927666, 0.6983299839}, DOUBLE);
+
+  ops::lrn op;
+  auto res01 = op.evaluate({&input}, {1.5, 0.3, 0.75}, {0, 1});
+  ASSERT_EQ(Status::OK, res01.status());
+  ASSERT_TRUE(exp01.equalsTo(res01.at(0), 1e-9));
+
+  auto res20 = op.evaluate({&input}, {1.5, 0.3, 0.75}, {2, 0});
+  ASSERT_EQ(Status::OK, res20.status());
+  ASSERT_TRUE(exp20.equalsTo(res20.at(0), 1e-9));
+
+  auto res12 = op.evaluate({&input}, {1.5, 0.3, 0.75}, {1, 2});
+  ASSERT_EQ(Status::OK, res12.status());
+  ASSERT_TRUE(exp12.equalsTo(res12.at(0), 1e-9));
+}
+
+//////////////////////////////////////////////////////////////////////
+// One INT arg is the symmetric window: {d} must equal {d, d} exactly, forward and backward.
+TEST_F(DeclarableOpsTests12, lrn_asymmetric_window_2) {
+  NDArray input('c', {2, 2, 2, 6}, DOUBLE);
+  NDArray gradO('c', {2, 2, 2, 6}, DOUBLE);
+  input.linspace(-3., 0.13);
+  gradO.linspace(1.7, -0.07);
+
+  ops::lrn opFF;
+  ops::lrn_bp opBP;
+  for (LongType depth = 0; depth <= 3; ++depth) {
+    auto ffDefault = opFF.evaluate({&input}, {1.2, 0.4, 0.6}, {depth});
+    auto ffExplicit = opFF.evaluate({&input}, {1.2, 0.4, 0.6}, {depth, depth});
+    ASSERT_EQ(Status::OK, ffDefault.status());
+    ASSERT_EQ(Status::OK, ffExplicit.status());
+    ASSERT_TRUE(ffDefault.at(0)->equalsTo(ffExplicit.at(0), 1e-15)) << "depth " << depth;
+
+    auto bpDefault = opBP.evaluate({&input, &gradO}, {1.2, 0.4, 0.6}, {depth});
+    auto bpExplicit = opBP.evaluate({&input, &gradO}, {1.2, 0.4, 0.6}, {depth, depth});
+    ASSERT_EQ(Status::OK, bpDefault.status());
+    ASSERT_EQ(Status::OK, bpExplicit.status());
+    ASSERT_TRUE(bpDefault.at(0)->equalsTo(bpExplicit.at(0), 1e-15)) << "depth " << depth;
+  }
+}
+
+//////////////////////////////////////////////////////////////////////
+// Asymmetric windows over several rows of a strided view (columns 1..7 of a [1, 2, 3, 9] buffer, so every row starts
+// at a non-zero offset and rows are 9 apart), against the plain-loop reference. Windows include ones wider than the
+// row and zero-width sides.
+TEST_F(DeclarableOpsTests12, lrn_asymmetric_window_3) {
+  NDArray base('c', {1, 2, 3, 9}, DOUBLE);
+  const LongType baseLen = base.lengthOf();
+  for (LongType i = 0; i < baseLen; ++i) base.p(i, 1.7 * std::sin(0.37 * static_cast<double>(i) + 0.2));
+  NDArray* input = base({0, 0, 0, 0, 0, 0, 1, 8}, true);
+
+  const double bias = 0.8, alpha = 0.45, beta = 0.65;
+  const std::vector<std::pair<LongType, LongType>> windows = {{0, 1}, {1, 3}, {3, 0}, {0, 9}, {6, 2}};
+
+  ops::lrn op;
+  for (const auto& window : windows) {
+    auto results = op.evaluate({input}, {bias, alpha, beta}, {window.first, window.second});
+    ASSERT_EQ(Status::OK, results.status());
+    NDArray* output = results.at(0);
+    for (LongType a = 0; a < 2; ++a) {
+      for (LongType b = 0; b < 3; ++b) {
+        std::vector<double> row(7);
+        for (LongType c = 0; c < 7; ++c) row[c] = input->e<double>(0, a, b, c);
+        const std::vector<double> expected =
+            lrnAsymmetricReferenceRow(row, bias, alpha, beta, window.first, window.second);
+        for (LongType c = 0; c < 7; ++c) {
+          ASSERT_NEAR(expected[c], output->e<double>(0, a, b, c), 1e-12)
+              << "window {" << window.first << ", " << window.second << "} at " << a << "," << b << "," << c;
+        }
+      }
+    }
+  }
+  delete input;
+}
+
+//////////////////////////////////////////////////////////////////////
+// lrn is inplaceable: with an asymmetric window, the in-place result must equal the out-of-place one.
+TEST_F(DeclarableOpsTests12, lrn_asymmetric_window_4) {
+  const std::vector<double> tArgs = {2., 0.5, 0.75};
+  const std::vector<LongType> iArgs = {1, 2};
+  const std::vector<double> xData = {1., -2., 3., 0.5, -1.5, 2.5, 0.25, -0.75, 4., -3., 0.125, 1.25};
+
+  NDArray input('c', {1, 1, 2, 6}, xData, DOUBLE);
+  ops::lrn op;
+  auto results = op.evaluate({&input}, tArgs, iArgs);
+  ASSERT_EQ(Status::OK, results.status());
+
+  NDArray inPlace('c', {1, 1, 2, 6}, xData, DOUBLE);
+  ASSERT_EQ(Status::OK, op.execute({&inPlace}, {&inPlace}, tArgs, iArgs));
+  ASSERT_TRUE(results.at(0)->equalsTo(inPlace, 1e-12));
+}
+
+//////////////////////////////////////////////////////////////////////
+// Invalid windows are rejected: negative halves, and more than two INT args.
+TEST_F(DeclarableOpsTests12, lrn_asymmetric_window_5) {
+  NDArray input('c', {1, 1, 1, 5}, {1., 2., 3., 4., 5.}, DOUBLE);
+  NDArray gradO('c', {1, 1, 1, 5}, {1., 1., 1., 1., 1.}, DOUBLE);
+  const std::vector<std::vector<LongType>> invalid = {{-1}, {1, -1}, {-2, 1}, {1, 2, 3}};
+
+  ops::lrn opFF;
+  ops::lrn_bp opBP;
+  for (const auto& iArgs : invalid) {
+    bool ffRejected = false;
+    try {
+      auto res = opFF.evaluate({&input}, {1., 0.5, 0.75}, iArgs);
+      ffRejected = res.status() != Status::OK;
+    } catch (std::exception&) {
+      ffRejected = true;
+    }
+    ASSERT_TRUE(ffRejected) << "lrn accepted " << iArgs.size() << " INT args starting " << iArgs[0];
+
+    bool bpRejected = false;
+    try {
+      auto res = opBP.evaluate({&input, &gradO}, {1., 0.5, 0.75}, iArgs);
+      bpRejected = res.status() != Status::OK;
+    } catch (std::exception&) {
+      bpRejected = true;
+    }
+    ASSERT_TRUE(bpRejected) << "lrn_bp accepted " << iArgs.size() << " INT args starting " << iArgs[0];
+  }
+}
+
+//////////////////////////////////////////////////////////////////////
+// Hand-computed asymmetric backward with a non-uniform gradO: the mirrored window [j - depthAfter, j + depthBefore].
+TEST_F(DeclarableOpsTests12, lrn_bp_asymmetric_1) {
+  NDArray input('c', {1, 1, 1, 5}, {1., 2., 3., 4., 5.}, DOUBLE);
+  NDArray gradO('c', {1, 1, 1, 5}, {2., -1., 0.5, 3., -2.}, DOUBLE);
+  NDArray exp01('c', {1, 1, 1, 5}, {0.745775274, -0.4514121167, 0.1940717603, 0.1426553163, -0.177034514}, DOUBLE);
+  NDArray exp12('c', {1, 1, 1, 5}, {0.5140484512, -0.2364909718, -0.1595646772, 0.4298163154, -0.2735909046}, DOUBLE);
+
+  ops::lrn_bp op;
+  auto res01 = op.evaluate({&input, &gradO}, {1.5, 0.3, 0.75}, {0, 1});
+  ASSERT_EQ(Status::OK, res01.status());
+  ASSERT_TRUE(exp01.equalsTo(res01.at(0), 1e-9));
+
+  auto res12 = op.evaluate({&input, &gradO}, {1.5, 0.3, 0.75}, {1, 2});
+  ASSERT_EQ(Status::OK, res12.status());
+  ASSERT_TRUE(exp12.equalsTo(res12.at(0), 1e-9));
+}
+
+//////////////////////////////////////////////////////////////////////
+// Central finite differences of L(x) = sum(w * lrn(x)) with a non-uniform w against lrn_bp(x, w), asymmetric windows.
+TEST_F(DeclarableOpsTests12, lrn_bp_asymmetric_2) {
+  const std::vector<double> tArgs = {1.5, 0.3, 0.75};
+  const std::vector<std::vector<LongType>> windows = {{1, 3}, {3, 0}, {0, 2}, {0, 1}};
+
+  NDArray input('c', {2, 2, 2, 6}, DOUBLE);
+  NDArray weights('c', {2, 2, 2, 6}, DOUBLE);
+  const LongType len = input.lengthOf();
+  for (LongType i = 0; i < len; ++i) {
+    input.p(i, 2. * std::sin(0.7 * static_cast<double>(i) + 0.3));
+    weights.p(i, std::cos(1.3 * static_cast<double>(i)) + 0.02 * static_cast<double>(i));
+  }
+
+  ops::lrn opFF;
+  ops::lrn_bp opBP;
+  for (const auto& iArgs : windows) {
+    auto loss = [&](NDArray& x) -> double {
+      auto res = opFF.evaluate({&x}, tArgs, iArgs);
+      EXPECT_EQ(Status::OK, res.status());
+      NDArray* z = res.at(0);
+      double sum = 0.;
+      for (LongType i = 0; i < len; ++i) sum += weights.e<double>(i) * z->e<double>(i);
+      return sum;
+    };
+
+    auto results = opBP.evaluate({&input, &weights}, tArgs, iArgs);
+    ASSERT_EQ(Status::OK, results.status());
+    NDArray* gradI = results.at(0);
+
+    const double h = 1e-6;
+    for (LongType i = 0; i < len; ++i) {
+      const double x0 = input.e<double>(i);
+      input.p(i, x0 + h);
+      const double lossPlus = loss(input);
+      input.p(i, x0 - h);
+      const double lossMinus = loss(input);
+      input.p(i, x0);
+
+      const double numeric = (lossPlus - lossMinus) / (2. * h);
+      ASSERT_NEAR(numeric, gradI->e<double>(i), 1e-7)
+          << "window {" << iArgs[0] << ", " << iArgs[1] << "} element " << i;
+    }
+  }
+}
+
+//////////////////////////////////////////////////////////////////////
+TEST_F(DeclarableOpsTests12, lrn_bp_asymmetric_3) {
+  NDArray input('c', {2, 2, 2, 5});
+  NDArray gradO('c', {2, 2, 2, 5});
+  input.linspace(-20, 1);
+  gradO.linspace(-1.5, 0.1);
+
+  const OpArgsHolder argsHolderFF({&input}, {1, 2, 0.5}, {0, 1});
+  const OpArgsHolder argsHolderBP({&input, &gradO}, {1, 2, 0.5}, {0, 1});
+
+  ops::lrn opFF;
+  ops::lrn_bp opBP;
+
+  ASSERT_TRUE(GradCheck::checkGrad(opFF, opBP, argsHolderFF, argsHolderBP));
+}
+
+//////////////////////////////////////////////////////////////////////
+// lrn_bp in place with an asymmetric window: gradI may be the input or the gradO array.
+TEST_F(DeclarableOpsTests12, lrn_bp_asymmetric_4) {
+  const std::vector<double> tArgs = {2., 0.5, 0.75};
+  const std::vector<LongType> iArgs = {2, 1};
+  const std::vector<double> xData = {1., -2., 3., 0.5, -1.5, 2.5, 0.25, -0.75};
+  const std::vector<double> gData = {0.5, -1., 2., 1.5, -0.25, 0.75, 3., -2.};
+
+  NDArray input('c', {1, 1, 2, 4}, xData, DOUBLE);
+  NDArray gradO('c', {1, 1, 2, 4}, gData, DOUBLE);
+
+  ops::lrn_bp op;
+  auto results = op.evaluate({&input, &gradO}, tArgs, iArgs);
+  ASSERT_EQ(Status::OK, results.status());
+  NDArray* expected = results.at(0);
+
+  NDArray inPlaceInput('c', {1, 1, 2, 4}, xData, DOUBLE);
+  ASSERT_EQ(Status::OK, op.execute({&inPlaceInput, &gradO}, {&inPlaceInput}, tArgs, iArgs));
+  ASSERT_TRUE(expected->equalsTo(inPlaceInput, 1e-12));
+
+  NDArray inPlaceGradO('c', {1, 1, 2, 4}, gData, DOUBLE);
+  ASSERT_EQ(Status::OK, op.execute({&input, &inPlaceGradO}, {&inPlaceGradO}, tArgs, iArgs));
+  ASSERT_TRUE(expected->equalsTo(inPlaceGradO, 1e-12));
 }
 
 //////////////////////////////////////////////////////////////////////

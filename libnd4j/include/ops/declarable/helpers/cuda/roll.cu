@@ -129,13 +129,12 @@ void rollFunctorLinear(LaunchContext* context, NDArray* input, NDArray* output, 
 
   NDArray* snapshot = inplace ? input->dup() : nullptr;
   NDArray* source = snapshot == nullptr ? input : snapshot;
-  PointersManager manager(context, "roll");
   NDArray::prepareSpecialUse({output}, {source});
 
   BUILD_SINGLE_SELECTOR(input->dataType(), launchRollLinear, (context, source, output, actualShift), SD_COMMON_TYPES);
 
   NDArray::registerSpecialUse({output}, {source});
-  manager.synchronize();
+  // The snapshot's device free is ordered after the kernel that reads it (DataBuffer free ordering).
   delete snapshot;
 }
 
@@ -173,7 +172,8 @@ void rollFunctorFull(LaunchContext* context, NDArray* input, NDArray* output, co
                         SD_COMMON_TYPES);
   NDArray::registerSpecialUse({output}, {source});
 
-  manager.synchronize();
+  // The replicated tables are freed stream-ordered by the manager; the snapshot's device free is
+  // ordered after the kernel that reads it (DataBuffer free ordering).
   delete snapshot;
 }
 

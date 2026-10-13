@@ -19,9 +19,10 @@ import org.junit.jupiter.api.Test;
 import org.nd4j.common.tests.tags.TagNames;
 import org.nd4j.common.util.ArrayUtil;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
 import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.nativeblas.NativeOps;
 
-import java.lang.reflect.Method;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -35,7 +36,6 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.junit.jupiter.api.Assertions.fail;
 
 /**
  * Real-pipeline coverage for the descriptor-driven indexed-TAD movement family.
@@ -43,73 +43,49 @@ import static org.junit.jupiter.api.Assertions.fail;
  * <p>The public NDArray factory paths call the Vulkan eager executor, which uses
  * the same descriptor catalogue, recorder, MLIR lowering, command capture, and
  * replay submission as DSP. There is no host implementation or unsupported-op
- * fallback in that path. Each probe therefore requires one captured dispatch
- * and one real replay submission on the selected Vulkan device.</p>
+ * fallback in that path. PullRows requires one captured dispatch. Aliased
+ * shuffle requires one pack and one unpack dispatch per array so permutation
+ * cycles never overwrite unread input. Both require real replay submission on
+ * the selected Vulkan device.</p>
  */
 @Slf4j
 @Tag(TagNames.VULKAN)
 @DisplayName("Vulkan indexed-TAD kernels")
 public class VulkanIndexedTadKernelTest {
 
-    private static final String VULKAN_BINDINGS_CLASS =
-            "org.nd4j.linalg.vulkan.bindings.Nd4jVulkan";
-
-    private static Object nativeOps;
+    private static NativeOps nativeOps;
     private static int selectedDeviceId;
     private static String selectedDeviceName;
 
     @BeforeAll
     static void setupVulkan() {
-        try {
-            Class<?> bindingsClass = Class.forName(VULKAN_BINDINGS_CLASS);
-            nativeOps = bindingsClass.getDeclaredConstructor().newInstance();
+        assertEquals(OpExecutioner.ExecutionerType.VULKAN, Nd4j.getExecutioner().type(),
+                "Indexed-TAD kernel tests run through the Vulkan backend; run this suite with -Ptest-vulkan");
+        nativeOps = Nd4j.getNativeOps();
+        assertNotNull(nativeOps, "The Vulkan backend did not initialize NativeOps");
 
-            int deviceCount = ((Number) bindingsClass.getMethod("getAvailableDevices")
-                    .invoke(nativeOps)).intValue();
-            assertTrue(deviceCount > 0,
-                    "Indexed-TAD kernel tests require an enumerated Vulkan device");
+        VulkanTestDevices.Selection selection = VulkanTestDevices.select(nativeOps);
+        assertNotNull(selection,
+                "Indexed-TAD kernel tests require an enumerated Vulkan device");
+        selectedDeviceId = selection.deviceId();
+        selectedDeviceName = selection.deviceName();
+        log.info("Vulkan indexed-TAD selected {}", selection);
 
-            String requestedRegex =
-                    System.getProperty("nd4j.vulkan.test.deviceNameRegex", "").trim();
-            Pattern requested = requestedRegex.isEmpty()
-                    ? null : Pattern.compile(requestedRegex);
-            selectedDeviceId = -1;
-            for (int deviceId = 0; deviceId < deviceCount; deviceId++) {
-                String name = (String) bindingsClass
-                        .getMethod("getDeviceName", int.class)
-                        .invoke(nativeOps, deviceId);
-                log.info("Vulkan indexed-TAD device[{}]='{}'", deviceId, name);
-                if (requested == null || requested.matcher(name).find()) {
-                    selectedDeviceId = deviceId;
-                    selectedDeviceName = name;
-                    break;
-                }
-            }
-            assertTrue(selectedDeviceId >= 0,
-                    "No Vulkan device matched nd4j.vulkan.test.deviceNameRegex="
-                            + requestedRegex);
-
-            assertTrue(probeMlir(bindingsClass),
-                    "Vulkan indexed-TAD kernels require HAVE_MLIR=1");
-            if (Boolean.getBoolean("nd4j.vulkan.test.requireTriton")) {
-                assertTrue((Boolean) bindingsClass.getMethod("isTritonAvailable")
-                                .invoke(nativeOps),
-                        "The Vulkan artifact must include the shared Triton DSP stack");
-            }
-
-            String factoryClass = Nd4j.getNDArrayFactory().getClass()
-                    .getName().toLowerCase(Locale.ROOT);
-            assertTrue(factoryClass.contains("vulkan"),
-                    "The test-vulkan profile must select the Vulkan NDArray factory, got "
-                            + factoryClass);
-
-            activateSelectedDevice();
-            assertHardwareDeviceWhenRequired();
-        } catch (ClassNotFoundException e) {
-            fail("Vulkan bindings are absent; run this suite with -Ptest-vulkan", e);
-        } catch (ReflectiveOperationException e) {
-            fail("Vulkan bindings do not expose the indexed-TAD test contract", e);
+        assertTrue(Nd4j.getEnvironment().isMlirEnabled(),
+                "Vulkan indexed-TAD kernels require HAVE_MLIR=1");
+        if (Boolean.getBoolean("nd4j.vulkan.test.requireTriton")) {
+            assertTrue(nativeOps.isTritonAvailable(),
+                    "The Vulkan artifact must include the shared Triton DSP stack");
         }
+
+        String factoryClass = Nd4j.getNDArrayFactory().getClass()
+                .getName().toLowerCase(Locale.ROOT);
+        assertTrue(factoryClass.contains("vulkan"),
+                "The test-vulkan profile must select the Vulkan NDArray factory, got "
+                        + factoryClass);
+
+        activateSelectedDevice();
+        assertHardwareDeviceWhenRequired();
     }
 
     @BeforeEach
@@ -169,7 +145,7 @@ public class VulkanIndexedTadKernelTest {
     }
 
     @Test
-    @DisplayName("rank-1 shuffle emits one in-place real pipeline")
+    @DisplayName("rank-1 shuffle emits real pack/unpack pipelines")
     void shuffleRankOneExecutesRealKernel() {
         final int seed = 12345;
         int[] map = ArrayUtil.buildInterleavedVector(new Random(seed), 8);
@@ -178,14 +154,14 @@ public class VulkanIndexedTadKernelTest {
 
         try (INDArray vector = Nd4j.createFromArray(
                 10, 11, 12, 13, 14, 15, 16, 17)) {
-            runOnePipeline("shuffle rank-1 INT",
+            runPipelines("shuffle rank-1 INT", 2,
                     () -> Nd4j.shuffle(vector, new Random(seed), 0));
             assertArrayEquals(expected, vector.toDoubleVector(), 0.0);
         }
     }
 
     @Test
-    @DisplayName("multi-array rank-3 shuffle stays one shared real pipeline")
+    @DisplayName("multi-array rank-3 shuffle emits pack/unpack per array")
     void shuffleMultipleRankThreeArraysExecuteOneRealKernel() {
         final int seed = 9876;
         final int itemCount = 6;
@@ -213,7 +189,7 @@ public class VulkanIndexedTadKernelTest {
              INDArray labels = Nd4j.create(
                      labelValues, new long[]{itemCount, 3, 2})) {
             List<INDArray> arrays = Arrays.asList(features, labels);
-            runOnePipeline("shuffle two rank-3 arrays",
+            runPipelines("shuffle two rank-3 arrays", 2 * arrays.size(),
                     () -> Nd4j.shuffle(
                             arrays,
                             new Random(seed),
@@ -245,29 +221,32 @@ public class VulkanIndexedTadKernelTest {
         return result;
     }
 
-    private static void runOnePipeline(String label, Runnable operation) {
+    private static void runPipelines(String label, int dispatches, Runnable operation) {
         beginPipelineProbe();
         operation.run();
         Nd4j.getExecutioner().commit();
-        assertOnePipeline(label);
+        assertDispatches(label, dispatches);
     }
 
     private static void beginPipelineProbe() {
-        invokeNative("dspDiagClear", new Class<?>[0]);
-        invokeNative("dspDiagSetCategories", new Class<?>[]{int.class}, -1);
-        invokeNative("dspDiagSetLevel", new Class<?>[]{int.class}, 2);
+        nativeOps.dspDiagClear();
+        nativeOps.dspDiagSetCategories(-1);
+        nativeOps.dspDiagSetLevel(2);
     }
 
     private static void assertOnePipeline(String label) {
-        String report = (String) invokeNative(
-                "dspDiagGetJsonReport", new Class<?>[0]);
+        assertDispatches(label, 1);
+    }
+
+    private static void assertDispatches(String label, int dispatches) {
+        String report = nativeOps.dspDiagGetJsonReport();
         assertNotNull(report, label + ": Vulkan diagnostic report is null");
         assertTrue(report.contains("vulkan_backend CAPTURE_DONE"),
                 () -> label + ": no Vulkan capture event was emitted:\n" + report);
         assertTrue(report.contains("vulkan_backend REPLAY_DONE"),
                 () -> label + ": no Vulkan replay event was emitted:\n" + report);
-        assertEquals(1L, jsonLongMetric(report, "num_dispatches"),
-                () -> label + ": expected exactly one captured compute dispatch:\n"
+        assertEquals((long) dispatches, jsonLongMetric(report, "num_dispatches"),
+                () -> label + ": expected exactly " + dispatches + " captured compute dispatches:\n"
                         + report);
         assertTrue(jsonLongMetric(report, "replay_count") > 0,
                 () -> label + ": replay_count must be positive:\n" + report);
@@ -304,34 +283,13 @@ public class VulkanIndexedTadKernelTest {
     }
 
     private static void activateSelectedDevice() {
-        Object result = invokeNative(
-                "setDevice", new Class<?>[]{int.class}, selectedDeviceId);
-        assertEquals(1, ((Number) result).intValue(),
-                "setDevice(" + selectedDeviceId + ") must succeed");
+        assertEquals(1, nativeOps.setDevice(selectedDeviceId),
+                () -> "setDevice(" + selectedDeviceId + ") must succeed: "
+                        + nativeOps.lastErrorMessage());
         Nd4j.getAffinityManager().setDeviceForCurrentThread(selectedDeviceId);
         assertEquals(selectedDeviceId,
                 Nd4j.getAffinityManager().getDeviceForCurrentThread(),
                 "ND4J affinity must select the same Vulkan device");
-    }
-
-    private static boolean probeMlir(Class<?> bindingsClass)
-            throws ReflectiveOperationException {
-        try {
-            Object value = bindingsClass.getField("HAVE_MLIR").get(null);
-            return value instanceof Number
-                    && ((Number) value).intValue() == 1;
-        } catch (NoSuchFieldException missingGeneratedConstant) {
-            try {
-                Method method = bindingsClass.getMethod("isMlirEnabled");
-                return (Boolean) method.invoke(nativeOps);
-            } catch (NoSuchMethodException missingCapabilityMethod) {
-                Object value = bindingsClass.getMethod(
-                                "getConfigIntValue", String.class)
-                        .invoke(nativeOps, "HAVE_MLIR");
-                return value instanceof Number
-                        && ((Number) value).intValue() == 1;
-            }
-        }
     }
 
     private static void assertHardwareDeviceWhenRequired() {
@@ -343,20 +301,6 @@ public class VulkanIndexedTadKernelTest {
                         || lowerName.contains("llvmpipe"),
                 "Strict hardware mode selected a software Vulkan device: "
                         + selectedDeviceName);
-    }
-
-    private static Object invokeNative(
-            String methodName, Class<?>[] parameterTypes, Object... arguments) {
-        assertNotNull(nativeOps, "Vulkan NativeOps must be initialized");
-        try {
-            return nativeOps.getClass().getMethod(methodName, parameterTypes)
-                    .invoke(nativeOps, arguments);
-        } catch (ReflectiveOperationException e) {
-            throw new AssertionError(
-                    "Required Vulkan NativeOps method unavailable: "
-                            + methodName,
-                    e);
-        }
     }
 
     private static long jsonLongMetric(String json, String key) {

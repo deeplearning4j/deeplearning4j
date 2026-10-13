@@ -74,6 +74,21 @@ public class Conditions {
             }
         }
 
+        /**
+         * Resolve an op's "mode" property: the enum itself, its index, or its name
+         * (FlatBuffers serialization stores enum properties by name).
+         */
+        public static ConditionMode fromProperty(Object value) {
+            if (value instanceof ConditionMode) {
+                return (ConditionMode) value;
+            } else if (value instanceof Number) {
+                return fromNumber(((Number) value).intValue());
+            } else if (value instanceof String) {
+                return valueOf((String) value);
+            }
+            throw new IllegalArgumentException("Cannot resolve a condition mode from " + value);
+        }
+
         }
 
 
@@ -396,13 +411,13 @@ public class Conditions {
             case IS_FINITE:
                 return Conditions.isFinite();
             case IS_NAN:
-                return Conditions.isInfinite();
+                return Conditions.isNan();
             case LESS_THAN:
                 return Conditions.lessThan(value);
             case ABS_EQUALS:
                 return Conditions.absEquals(value);
             case NOT_EQUALS:
-                return Conditions.notEquals();
+                return Conditions.notEquals(value);
             case NOT_FINITE:
                 return Conditions.notFinite();
             case IS_INFINITE:
@@ -420,7 +435,7 @@ public class Conditions {
             case LESS_THAN_OR_EQUAL:
                 return Conditions.lessThanOrEqual(value);
             case ABS_GREATER_OR_EQUAL:
-                return Conditions.absGreaterThan(value);
+                return Conditions.absGreaterThanOrEqual(value);
             case GREATER_THAN_OR_EQUAL:
                 return Conditions.greaterThanOrEqual(value);
             case ABS_LESS_THAN_OR_EQUAL:

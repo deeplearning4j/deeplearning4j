@@ -28,11 +28,6 @@
  */
 
 #include <config.h>
-
-// This header is only meaningful when at least one graph backend that uses
-// segment analysis is enabled. Guard against accidental inclusion.
-#if defined(SD_CUDA) || defined(HAVE_MLIR) || HAVE_TRITON || HAVE_MLX
-
 #include <graph/gpu/OpCategoryTable.h>
 #include <system/common.h>
 
@@ -183,5 +178,4 @@ struct SegmentAnalysis {
 }  // namespace graph
 }  // namespace sd
 
-#endif  // defined(SD_CUDA) || defined(HAVE_MLIR) || HAVE_TRITON || HAVE_MLX
 #endif  // LIBND4J_SEGMENT_ANALYSIS_TYPES_H

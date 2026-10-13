@@ -225,8 +225,8 @@ public class TransferMetrics {
         recordOpExecution(device, timeNanos);
 
         if (log.isTraceEnabled() && device != null) {
-            log.trace("[OP_EXEC] {} on {} | {:.3f} ms",
-                    opName, device.getDeviceId(), timeNanos / 1_000_000.0);
+            log.trace("[OP_EXEC] {} on {} | {} ms",
+                    opName, device.getDeviceId(), String.format("%.3f", timeNanos / 1_000_000.0));
         }
     }
 
@@ -246,8 +246,8 @@ public class TransferMetrics {
         recordOpExecution(cpuDevice, opName, timeNanos);
 
         if (log.isDebugEnabled()) {
-            log.debug("[CPU_FALLBACK] {} | reason: {} | {:.3f} ms",
-                    opName, reason, timeNanos / 1_000_000.0);
+            log.debug("[CPU_FALLBACK] {} | reason: {} | {} ms",
+                    opName, reason, String.format("%.3f", timeNanos / 1_000_000.0));
         }
     }
 
@@ -342,12 +342,12 @@ public class TransferMetrics {
 
         String bandwidthNote = getBandwidthNote(record.source, record.target, bandwidthGBps);
 
-        log.info("[TRANSFER] {} -> {} | {} | {:.2f} ms | {:.2f} GB/s{}",
+        log.info("[TRANSFER] {} -> {} | {} | {} ms | {} GB/s{}",
             record.source.getDeviceId(),
             record.target.getDeviceId(),
             sizeStr,
-            timeMs,
-            bandwidthGBps,
+            String.format("%.2f", timeMs),
+            String.format("%.2f", bandwidthGBps),
             bandwidthNote);
     }
 
@@ -396,10 +396,10 @@ public class TransferMetrics {
             long lastWarn = lastWarningTime.get();
             if (now - lastWarn > WARNING_COOLDOWN_MS &&
                 lastWarningTime.compareAndSet(lastWarn, now)) {
-                log.warn("[TRANSFER OVERHEAD] {:.1f}% of execution time spent on transfers " +
-                        "(threshold: {:.1f}%) | Total: {} in {} transfers",
-                    overheadPercent,
-                    warningThresholdPercent,
+                log.warn("[TRANSFER OVERHEAD] {}% of execution time spent on transfers " +
+                        "(threshold: {}%) | Total: {} in {} transfers",
+                    String.format("%.1f", overheadPercent),
+                    String.format("%.1f", warningThresholdPercent),
                     formatBytes(totalBytes.sum()),
                     totalTransfers.sum());
             }
@@ -434,9 +434,9 @@ public class TransferMetrics {
         log.info("========== TRANSFER METRICS SUMMARY ==========");
         log.info("Total transfers:     {}", transfers);
         log.info("Total data moved:    {}", formatBytes(bytes));
-        log.info("Total transfer time: {:.2f} ms", totalTimeMs);
-        log.info("Avg bandwidth:       {:.2f} GB/s", avgBandwidthGBps);
-        log.info("Transfer overhead:   {:.1f}% of execution time", overheadPercent);
+        log.info("Total transfer time: {} ms", String.format("%.2f", totalTimeMs));
+        log.info("Avg bandwidth:       {} GB/s", String.format("%.2f", avgBandwidthGBps));
+        log.info("Transfer overhead:   {}% of execution time", String.format("%.1f", overheadPercent));
         log.info("");
 
         // Per-route breakdown
@@ -445,12 +445,12 @@ public class TransferMetrics {
             routeStats.values().stream()
                 .sorted((a, b) -> Long.compare(b.totalBytes.sum(), a.totalBytes.sum()))
                 .forEach(route -> {
-                    log.info("  {} -> {}: {} in {} transfers ({:.2f} GB/s avg)",
+                    log.info("  {} -> {}: {} in {} transfers ({} GB/s avg)",
                         route.source.getDeviceId(),
                         route.target.getDeviceId(),
                         formatBytes(route.totalBytes.sum()),
                         route.transferCount.sum(),
-                        route.getAverageBandwidthGBps());
+                        String.format("%.2f", route.getAverageBandwidthGBps()));
                 });
             log.info("");
         }

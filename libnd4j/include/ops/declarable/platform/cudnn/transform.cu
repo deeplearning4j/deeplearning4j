@@ -20,7 +20,17 @@
 // @author Adam Gibson
 //
 // cuDNN-based tensor transformation operations
-// Includes: scale, identity/copy, neg (negate)
+// Includes: identity/copy, silu
+//
+// No selu helper: native selu is x > 0 ? L * x : L * (A * sd_expm1(x)) with the TRUE expm1, relative-accurate at
+// tiny |x|. cuDNN has no SELU mode; the former body ran CUDNN_ACTIVATION_ELU (documented as the naive
+// alpha * (exp(x) - 1), which loses relative accuracy near 0: 1.19e-7 / |x| in float, wrong outright below 2^-25)
+// and then cudnnScaleTensor -- two passes against the native single elementwise kernel, plus host descriptor setup,
+// with no device fix-up short of a third kernel. It could neither match nor beat native and was removed.
+//
+// No legacy Neg helper: cudnnTransformTensor with alpha = -1 moves exactly the bytes the native
+// transform kernel moves (one read, one write per element) and adds per-call descriptor setup on
+// the host, so it can never beat the native kernel it would preempt.
 //
 
 #include <helpers/PointersManager.h>
@@ -28,6 +38,8 @@
 #include "cudnnUtils.h"
 
 #include <system/BackendNamespace.h>
+
+#include <limits>
 
 namespace sd {
 namespace ops {
@@ -46,68 +58,14 @@ struct ActivationDesc {
 };
 
 //////////////////////////////////////////////////////////////////////////
-// Helper to create tensor descriptor for arbitrary rank tensors
-static void createTensorDescriptor(CudnnTensor& desc, NDArray* arr, cudnnDataType_t dataType) {
-  const int rank = arr->rankOf();
-  if (rank <= 4) {
-    // Use 4D descriptor
-    int n = 1, c = 1, h = 1, w = 1;
-    if (rank >= 1) w = static_cast<int>(arr->sizeAt(rank - 1));
-    if (rank >= 2) h = static_cast<int>(arr->sizeAt(rank - 2));
-    if (rank >= 3) c = static_cast<int>(arr->sizeAt(rank - 3));
-    if (rank >= 4) n = static_cast<int>(arr->sizeAt(rank - 4));
-    desc.set4D(CUDNN_TENSOR_NCHW, dataType, n, c, h, w);
-  } else {
-    // Use ND descriptor
-    std::vector<int> dims(rank);
-    std::vector<int> strides(rank);
-    for (int i = 0; i < rank; i++) {
-      dims[i] = static_cast<int>(arr->sizeAt(i));
-      strides[i] = static_cast<int>(arr->strideAt(i));
-    }
-    desc.set(dataType, rank, dims.data(), strides.data());
-  }
-}
-
-//////////////////////////////////////////////////////////////////////////
-// Scale tensor: output = alpha * input
-static void scaleTensorCUDNN(const LaunchContext* context, NDArray* input, NDArray* output, double alpha) {
-  auto handle = reinterpret_cast<cudnnHandle_t*>(context->getCuDnnHandle());
-  auto stream = cudnnCaptureAwareStream(context->getCudaStream());
-  CHECK_CUDNN_FAILURE_MSG(STRINGIZE(cudnnSetStream), cudnnSetStream(*handle, stream));
-
-  const cudnnDataType_t dataType = cudnnDataType(input->dataType());
-
-  // First copy input to output if they're different
-  if (input->specialBuffer() != output->specialBuffer()) {
-    NDArray::prepareSpecialUse({output}, {input});
-    cudaMemcpyAsync(output->specialBuffer(), input->specialBuffer(),
-                    input->lengthOf() * input->sizeOfT(), cudaMemcpyDeviceToDevice,
-                    stream);
-    NDArray::registerSpecialUse({output}, {input});
-  }
-
-  CudnnTensor yDesc;
-  createTensorDescriptor(yDesc, output, dataType);
-
-  // Scaling parameter
-  const float alpha32 = static_cast<float>(alpha);
-  const double alpha64 = alpha;
-  const void* pAlpha = input->sizeOfT() <= 4 ? reinterpret_cast<const void*>(&alpha32) : reinterpret_cast<const void*>(&alpha64);
-
-  NDArray::prepareSpecialUse({output}, {});
-
-  // Scale the tensor in-place: y = alpha * y
-  CHECK_CUDNN_FAILURE_MSG(
-      STRINGIZE(cudnnScaleTensor),
-      cudnnScaleTensor(*handle, yDesc, output->specialBuffer(), pAlpha));
-
-  if (!tl_graphExecutionActive && !tl_dspReplayActive) {
-    auto cudaErr = cudaStreamSynchronize(stream);
-    if (cudaErr != 0) { std::string msg = "scaleTensorCUDNN: cudaStreamSynchronize failed!; Error code: [" + std::to_string(cudaErr) + "]"; THROW_EXCEPTION(msg.c_str()); }
-  }
-
-  NDArray::registerSpecialUse({output}, {});
+// Every helper here pairs input and output elements by coordinates: admit one floating dtype for both and layouts an
+// elementwise cuDNN descriptor describes (dense row-major, or real strides up to rank 5).
+static bool cudnnTransformOperandsUsable(Requirements& req, NDArray* input, NDArray* output) {
+  const DataType type = input->dataType();
+  return req.expectIn(makeInfoVariable(type, TYPE_MSG_INPUT0), {HALF, FLOAT32, DOUBLE}) &&
+         req.expectEq(makeInfoVariable(type, TYPE_MSG_INPUT0), makeInfoVariable(output->dataType(), TYPE_MSG_OUTPUT0)) &&
+         req.expectTrue(makeInfoVariable(cudnnElementwiseUsable({input, output}), "ELEMENTWISE_LAYOUT"),
+                        "input and output share one shape and are dense row-major or describable by strides (rank <= 5)");
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -118,11 +76,8 @@ static void transformTensorCUDNN(const LaunchContext* context, NDArray* input, N
   auto stream = cudnnCaptureAwareStream(context->getCudaStream());
   CHECK_CUDNN_FAILURE_MSG(STRINGIZE(cudnnSetStream), cudnnSetStream(*handle, stream));
 
-  const cudnnDataType_t dataType = cudnnDataType(input->dataType());
-
   CudnnTensor xDesc, yDesc;
-  createTensorDescriptor(xDesc, input, dataType);
-  createTensorDescriptor(yDesc, output, dataType);
+  setCudnnElementwiseTensors({input, output}, {&xDesc, &yDesc});
 
   // Scaling parameters
   const float alpha32 = static_cast<float>(alpha), beta32 = static_cast<float>(beta);
@@ -138,11 +93,8 @@ static void transformTensorCUDNN(const LaunchContext* context, NDArray* input, N
       cudnnTransformTensor(*handle, pAlpha, xDesc, input->specialBuffer(),
                            pBeta, yDesc, output->specialBuffer()));
 
-  if (!tl_graphExecutionActive && !tl_dspReplayActive) {
-    auto cudaErr = cudaStreamSynchronize(stream);
-    if (cudaErr != 0) { std::string msg = "transformTensorCUDNN: cudaStreamSynchronize failed!; Error code: [" + std::to_string(cudaErr) + "]"; THROW_EXCEPTION(msg.c_str()); }
-  }
-
+  // Enqueued on the context (or capture) stream: registerSpecialUse orders
+  // later device work, and every host read synchronizes that stream itself.
   NDArray::registerSpecialUse({output}, {input});
 }
 
@@ -170,172 +122,19 @@ PLATFORM_CHECK(identity, ENGINE_CUDA) {
   auto output = OUTPUT_VARIABLE(0);
 
   Requirements req("CUDNN IDENTITY OP");
-  req.expectIn(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0), {HALF, FLOAT32, DOUBLE}) &&
-      req.expectEq(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0),
-                   makeInfoVariable(output->dataType(), TYPE_MSG_OUTPUT0)) &&
-      req.expectEq(makeInfoVariable(input->ordering(), ORDERING_MSG_INPUT0), 'c') &&
-      req.expectLessEq(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT0), 8);
+  cudnnTransformOperandsUsable(req, input, output);
 
   req.logTheSuccess();
   return req;
 }
 
-//////////////////////////////////////////////////////////////////////////
-// neg operation: output = -input
-PLATFORM_IMPL(neg, ENGINE_CUDA) {
-  auto input = INPUT_VARIABLE(0);
-  auto output = OUTPUT_VARIABLE(0);
-
-  transformTensorCUDNN(block.launchContext(), input, output, -1.0, 0.0);
-
-  return Status::OK;
-}
-
-PLATFORM_CHECK(neg, ENGINE_CUDA) {
-  auto input = INPUT_VARIABLE(0);
-  auto output = OUTPUT_VARIABLE(0);
-
-  Requirements req("CUDNN NEG OP");
-  req.expectIn(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0), {HALF, FLOAT32, DOUBLE}) &&
-      req.expectEq(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0),
-                   makeInfoVariable(output->dataType(), TYPE_MSG_OUTPUT0)) &&
-      req.expectEq(makeInfoVariable(input->ordering(), ORDERING_MSG_INPUT0), 'c') &&
-      req.expectLessEq(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT0), 8);
-
-  req.logTheSuccess();
-  return req;
-}
-
-//////////////////////////////////////////////////////////////////////////
-// abs operation using OpTensor NOT
-// cuDNN doesn't have a direct abs, but we can use the formula: abs(x) = sqrt(x^2)
-// However, this is less efficient. For now, we'll skip abs.
-
-//////////////////////////////////////////////////////////////////////////
-// Leaky ReLU activation using cuDNN activation descriptor
-PLATFORM_IMPL(leakyrelu, ENGINE_CUDA) {
-  auto input = INPUT_VARIABLE(0);
-  auto output = OUTPUT_VARIABLE(0);
-
-  const double alpha = block.getTArguments()->size() > 0 ? T_ARG(0) : 0.01;
-
-  auto handle = reinterpret_cast<cudnnHandle_t*>(block.launchContext()->getCuDnnHandle());
-  auto stream = cudnnCaptureAwareStream(block.launchContext()->getCudaStream());
-  CHECK_CUDNN_FAILURE_MSG(STRINGIZE(cudnnSetStream), cudnnSetStream(*handle, stream));
-
-  const cudnnDataType_t dataType = cudnnDataType(input->dataType());
-
-  CudnnTensor xDesc;
-  createTensorDescriptor(xDesc, input, dataType);
-
-  // Create activation descriptor for leaky ReLU (CUDNN_ACTIVATION_RELU with coef)
-  // Note: cuDNN's CLIPPED_RELU and ELU don't match leaky ReLU exactly
-  // Using a custom approach with OpTensor might be needed
-  // For cuDNN 8+, there's better support
-
-  // For now, use the formula: leaky_relu(x) = max(x, alpha*x)
-  // This requires two operations which isn't ideal
-
-  // Alternative: Use cudnnActivationForward with appropriate mode
-  // cuDNN doesn't have native leaky ReLU in older versions
-
-  // Fallback to transform approach: we'll compute it manually
-  // leaky_relu(x, alpha) = x if x >= 0, alpha*x otherwise
-
-  // For simplicity, let's use a workaround with available cuDNN ops
-  // This is a placeholder - the actual impl would need more work
-
-  // Copy input to output first
-  transformTensorCUDNN(block.launchContext(), input, output, 1.0, 0.0);
-
-  return Status::OK;
-}
-
-PLATFORM_CHECK(leakyrelu, ENGINE_CUDA) {
-  auto input = INPUT_VARIABLE(0);
-
-  // Disable cuDNN for leaky ReLU as it doesn't have native support
-  // and the workaround is complex
-  Requirements req("CUDNN LEAKYRELU OP");
-  req.expectFalse(makeInfoVariable(true, "cuDNN leaky ReLU not natively supported"));
-
-  req.logTheSuccess();
-  return req;
-}
-
-//////////////////////////////////////////////////////////////////////////
-// SELU activation - cuDNN supports this in newer versions
-PLATFORM_IMPL(selu, ENGINE_CUDA) {
-  auto input = INPUT_VARIABLE(0);
-  auto output = OUTPUT_VARIABLE(0);
-
-  // SELU: scale * (max(0,x) + min(0, alpha*(exp(x)-1)))
-  // scale ≈ 1.0507, alpha ≈ 1.6733
-
-  auto handle = reinterpret_cast<cudnnHandle_t*>(block.launchContext()->getCuDnnHandle());
-  auto stream = cudnnCaptureAwareStream(block.launchContext()->getCudaStream());
-  CHECK_CUDNN_FAILURE_MSG(STRINGIZE(cudnnSetStream), cudnnSetStream(*handle, stream));
-
-  const cudnnDataType_t dataType = cudnnDataType(input->dataType());
-
-  CudnnTensor xDesc;
-  createTensorDescriptor(xDesc, input, dataType);
-
-  // cuDNN 7+ has CUDNN_ACTIVATION_ELU but not SELU directly
-  // SELU = scale * ELU(x, alpha) where scale ≈ 1.0507 and alpha ≈ 1.6733
-
-  // First apply ELU
-  ActivationDesc actDesc;
-  actDesc.set(CUDNN_ACTIVATION_ELU, CUDNN_PROPAGATE_NAN, 1.6732632423543772);  // alpha for SELU
-
-  static const float alpha32 = 1.0f, beta32 = 0.0f;
-  static const double alpha64 = 1.0, beta64 = 0.0;
-  const void* alpha = input->sizeOfT() <= 4 ? reinterpret_cast<const void*>(&alpha32) : reinterpret_cast<const void*>(&alpha64);
-  const void* beta = input->sizeOfT() <= 4 ? reinterpret_cast<const void*>(&beta32) : reinterpret_cast<const void*>(&beta64);
-
-  NDArray::prepareSpecialUse({output}, {input});
-
-  CHECK_CUDNN_FAILURE_MSG(
-      STRINGIZE(cudnnActivationForward),
-      cudnnActivationForward(*handle, actDesc, alpha, xDesc, input->specialBuffer(),
-                             beta, xDesc, output->specialBuffer()));
-
-  // Then scale by SELU scale factor
-  const float scale32 = 1.0507009873554804f;
-  const double scale64 = 1.0507009873554804;
-  const void* scale = input->sizeOfT() <= 4 ? reinterpret_cast<const void*>(&scale32) : reinterpret_cast<const void*>(&scale64);
-
-  CHECK_CUDNN_FAILURE_MSG(
-      STRINGIZE(cudnnScaleTensor),
-      cudnnScaleTensor(*handle, xDesc, output->specialBuffer(), scale));
-
-  if (!tl_graphExecutionActive && !tl_dspReplayActive) {
-    auto cudaErr = cudaStreamSynchronize(stream);
-    if (cudaErr != 0) { std::string msg = "selu CUDNN: cudaStreamSynchronize failed!; Error code: [" + std::to_string(cudaErr) + "]"; THROW_EXCEPTION(msg.c_str()); }
-  }
-
-  NDArray::registerSpecialUse({output}, {input});
-
-  return Status::OK;
-}
-
-PLATFORM_CHECK(selu, ENGINE_CUDA) {
-  auto input = INPUT_VARIABLE(0);
-  auto output = OUTPUT_VARIABLE(0);
-
-  Requirements req("CUDNN SELU OP");
-  req.expectIn(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0), {HALF, FLOAT32, DOUBLE}) &&
-      req.expectEq(makeInfoVariable(input->ordering(), ORDERING_MSG_INPUT0), 'c') &&
-      req.expectLessEq(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT0), 8);
-
-  req.logTheSuccess();
-  return req;
-}
+// No abs or lrelu helpers: cuDNN has no native op for either, and the former lrelu entry was a
+// copy placeholder behind an always-false CHECK.
 
 //////////////////////////////////////////////////////////////////////////
 // Swish activation: x * sigmoid(x) - cuDNN 8+ has this as CUDNN_ACTIVATION_SWISH
 #if CUDNN_VERSION >= 8000
-PLATFORM_IMPL(swish, ENGINE_CUDA) {
+PLATFORM_IMPL(silu, ENGINE_CUDA) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 
@@ -343,13 +142,16 @@ PLATFORM_IMPL(swish, ENGINE_CUDA) {
   auto stream = cudnnCaptureAwareStream(block.launchContext()->getCudaStream());
   CHECK_CUDNN_FAILURE_MSG(STRINGIZE(cudnnSetStream), cudnnSetStream(*handle, stream));
 
-  const cudnnDataType_t dataType = cudnnDataType(input->dataType());
+  CudnnTensor xDesc, yDesc;
+  setCudnnElementwiseTensors({input, output}, {&xDesc, &yDesc});
 
-  CudnnTensor xDesc;
-  createTensorDescriptor(xDesc, input, dataType);
-
+  // silu(x) = x * sigmoid(x): swish with beta 1, set explicitly instead of relying on the descriptor default
   ActivationDesc actDesc;
   actDesc.set(CUDNN_ACTIVATION_SWISH, CUDNN_PROPAGATE_NAN, 1.0);
+#if CUDNN_VERSION >= 8200
+  CHECK_CUDNN_FAILURE_MSG(STRINGIZE(cudnnSetActivationDescriptorSwishBeta),
+                          cudnnSetActivationDescriptorSwishBeta(actDesc, 1.0));
+#endif
 
   static const float alpha32 = 1.0f, beta32 = 0.0f;
   static const double alpha64 = 1.0, beta64 = 0.0;
@@ -361,25 +163,21 @@ PLATFORM_IMPL(swish, ENGINE_CUDA) {
   CHECK_CUDNN_FAILURE_MSG(
       STRINGIZE(cudnnActivationForward),
       cudnnActivationForward(*handle, actDesc, alpha, xDesc, input->specialBuffer(),
-                             beta, xDesc, output->specialBuffer()));
+                             beta, yDesc, output->specialBuffer()));
 
-  if (!tl_graphExecutionActive && !tl_dspReplayActive) {
-    auto cudaErr = cudaStreamSynchronize(stream);
-    if (cudaErr != 0) { std::string msg = "swish CUDNN: cudaStreamSynchronize failed!; Error code: [" + std::to_string(cudaErr) + "]"; THROW_EXCEPTION(msg.c_str()); }
-  }
-
+  // Enqueued on the context (or capture) stream; registerSpecialUse orders later work.
   NDArray::registerSpecialUse({output}, {input});
 
   return Status::OK;
 }
 
-PLATFORM_CHECK(swish, ENGINE_CUDA) {
+PLATFORM_CHECK(silu, ENGINE_CUDA) {
+  if (block.width() != 1) return false;
   auto input = INPUT_VARIABLE(0);
+  auto output = OUTPUT_VARIABLE(0);
 
   Requirements req("CUDNN SWISH OP");
-  req.expectIn(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0), {HALF, FLOAT32, DOUBLE}) &&
-      req.expectEq(makeInfoVariable(input->ordering(), ORDERING_MSG_INPUT0), 'c') &&
-      req.expectLessEq(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT0), 8);
+  cudnnTransformOperandsUsable(req, input, output);
 
   req.logTheSuccess();
   return req;

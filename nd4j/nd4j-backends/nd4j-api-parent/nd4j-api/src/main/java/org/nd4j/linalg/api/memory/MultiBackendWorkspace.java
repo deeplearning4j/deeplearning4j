@@ -114,8 +114,20 @@ public interface MultiBackendWorkspace extends MemoryWorkspace {
     Future<Void> transferToAsync(DeviceDescriptor sourceDevice, DeviceDescriptor targetDevice);
 
     /**
-     * Prefetch workspace data to a device
+     * Make the workspace's data valid ahead of use on a device, without changing the primary
+     * device or any coherence semantics beyond what {@link #transferTo} /
+     * {@link #transferToAsync} already define: a no-op if {@code device} already holds a
+     * valid copy of the data, otherwise a mirror of the current data onto it (asynchronously
+     * where the implementation's {@code asyncTransfers} configuration allows).
+     *
+     * <p>Implementations that cannot move data between devices (e.g. a workspace with no
+     * real cross-device transport) may throw {@link UnsupportedOperationException} rather
+     * than silently doing nothing, except when the device already holds the data: that case
+     * is always a safe no-op.</p>
+     *
      * @param device target device
+     * @throws UnsupportedOperationException if the implementation cannot move data to a
+     *                                        device that does not already hold a valid copy
      */
     void prefetchTo(DeviceDescriptor device);
 

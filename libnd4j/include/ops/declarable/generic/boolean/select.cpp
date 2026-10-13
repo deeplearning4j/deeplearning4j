@@ -23,11 +23,44 @@
 #include <system/op_boilerplate.h>
 #if NOT_EXCLUDED(OP_select)
 
+#include <execution/Threads.h>
 #include <helpers/ShapeUtils.h>
 #include <ops/declarable/headers/boolean.h>
 
 namespace sd {
 namespace ops {
+
+// z = cond ? x : y over equal-shape operands. Every operand is addressed through
+// its own shape and strides, so views and F-order arrays read and write the
+// right elements, and T is the operands' real storage type.
+template <typename T>
+static void selectSameShape(NDArray* cond, NDArray* x, NDArray* y, NDArray* z) {
+  const bool* c = cond->bufferAsT<bool>();
+  const T* xb = x->bufferAsT<T>();
+  const T* yb = y->bufferAsT<T>();
+  T* zb = z->bufferAsT<T>();
+  const auto rank = z->rankOf();
+  const auto shape = z->shapeOf();
+  const auto cStrides = cond->stridesOf();
+  const auto xStrides = x->stridesOf();
+  const auto yStrides = y->stridesOf();
+  const auto zStrides = z->stridesOf();
+
+  auto func = PRAGMA_THREADS_FOR {
+    for (auto i = start; i < stop; ++i) {
+      LongType coords[SD_MAX_RANK] = {};
+      LongType cOffset = 0, xOffset = 0, yOffset = 0, zOffset = 0;
+      INDEX2COORDS(i, rank, shape, coords);
+      COORDS2INDEX(rank, cStrides, coords, cOffset);
+      COORDS2INDEX(rank, xStrides, coords, xOffset);
+      COORDS2INDEX(rank, yStrides, coords, yOffset);
+      COORDS2INDEX(rank, zStrides, coords, zOffset);
+      zb[zOffset] = c[cOffset] ? xb[xOffset] : yb[yOffset];
+    }
+  };
+  samediff::Threads::parallel_for(func, 0, z->lengthOf());
+}
+
 CUSTOM_OP_IMPL(select, 3, 1, false, 0, 0) {
   auto cond = INPUT_VARIABLE(0);
   auto x = INPUT_VARIABLE(1);
@@ -65,41 +98,19 @@ CUSTOM_OP_IMPL(select, 3, 1, false, 0, 0) {
                  "Select: Condition should gave either equal shape to X/Y first dimension or to be scalar");
     if (same) {
       auto z = OUTPUT_VARIABLE(0);
+      REQUIRE_TRUE(x->isSameShape(y) && x->isSameShape(z), 0,
+                   "Select: per-element mask needs x, y and output of the condition's shape");
+      REQUIRE_TRUE(x->dataType() == y->dataType() && z->dataType() == x->dataType(), 0,
+                   "Select: x, y and output must share one data type, but got %s, %s and %s",
+                   DataTypeUtils::asString(x->dataType()).c_str(), DataTypeUtils::asString(y->dataType()).c_str(),
+                   DataTypeUtils::asString(z->dataType()).c_str());
 
       // Sync all inputs to host for direct buffer access, avoiding O(n^2) sync from per-element p()/e()
       cond->syncToHost();
       x->syncToHost();
       y->syncToHost();
 
-      auto condBuf = cond->bufferAsT<bool>();
-      auto len = cond->lengthOf();
-
-      if (y->isR()) {
-#ifdef HAS_DOUBLE
-        auto xBuf = x->bufferAsT<double>();
-        auto yBuf = y->bufferAsT<double>();
-        auto zBuf = z->bufferAsT<double>();
-        for (int e = 0; e < len; e++) {
-          zBuf[e] = !condBuf[e] ? yBuf[e] : xBuf[e];
-        }
-#elif defined(HAS_FLOAT32)
-        auto xBuf = x->bufferAsT<float>();
-        auto yBuf = y->bufferAsT<float>();
-        auto zBuf = z->bufferAsT<float>();
-        for (int e = 0; e < len; e++) {
-          zBuf[e] = !condBuf[e] ? yBuf[e] : xBuf[e];
-        }
-#else
-#error "No floating-point type available for select operation"
-#endif
-      } else {
-        auto xBuf = x->bufferAsT<LongType>();
-        auto yBuf = y->bufferAsT<LongType>();
-        auto zBuf = z->bufferAsT<LongType>();
-        for (int e = 0; e < len; e++) {
-          zBuf[e] = !condBuf[e] ? yBuf[e] : xBuf[e];
-        }
-      }
+      BUILD_SINGLE_SELECTOR(x->dataType(), selectSameShape, (cond, x, y, z), SD_COMMON_TYPES);
 
       z->tickWriteHost();
       z->syncToDevice();

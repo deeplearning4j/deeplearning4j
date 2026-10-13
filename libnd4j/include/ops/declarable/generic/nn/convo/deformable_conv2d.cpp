@@ -131,9 +131,13 @@ CUSTOM_OP_IMPL(deformable_conv2d, 3, 1, false, 0, 11) {
     NDArray* outputTemp = nullptr;
 
     if (!isNCHW) {
-        // Permute input from NHWC to NCHW
+        // Permute input from NHWC to NCHW. permute() already returns a view NDArray*
+        // aliasing input's buffer with permuted strides; wrapping it in
+        // `new NDArray(...)` would invoke the other-pointer constructor, which (post
+        // Phase-0 aliasing fix) allocates its own uninitialized storage instead of
+        // viewing input's data, so the conv helper would read zeros/garbage.
         std::vector<sd::LongType> permDims = {0, 3, 1, 2};
-        inputPermuted = new NDArray(input->permute(permDims, false, false));
+        inputPermuted = input->permute(permDims, false, false);
         inputNCHW = inputPermuted;
 
         // Create temporary output in NCHW format

@@ -159,6 +159,7 @@ public class ImportClassMapping {
             org.nd4j.linalg.api.ops.impl.layers.recurrent.LSTMLayerBp.class,
             org.nd4j.linalg.api.ops.impl.layers.recurrent.LSTMBlock.class,
             org.nd4j.linalg.api.ops.impl.layers.recurrent.SRU.class,
+            org.nd4j.linalg.api.ops.impl.layers.recurrent.SRUBp.class,
             org.nd4j.linalg.api.ops.impl.layers.recurrent.SRUCell.class,
             org.nd4j.linalg.api.ops.impl.loss.AbsoluteDifferenceLoss.class,
             org.nd4j.linalg.api.ops.impl.loss.CosineDistanceLoss.class,
@@ -615,15 +616,24 @@ public class ImportClassMapping {
             org.nd4j.linalg.api.ops.random.custom.RandomPoisson.class,
             org.nd4j.linalg.api.ops.random.custom.RandomShuffle.class,
             org.nd4j.linalg.api.ops.random.impl.AlphaDropOut.class,
+            // Legacy AlphaDropOut must precede CustomAlphaDropOut: both report "alpha_dropout"
+            // and the last registration wins the op-name lookup (same rule as DropOut/CustomDropOut).
+            org.nd4j.linalg.api.ops.random.impl.CustomAlphaDropOut.class,
+            org.nd4j.linalg.api.ops.random.impl.AlphaDropOutBp.class,
             CustomDropOut.class,
+            org.nd4j.linalg.api.ops.random.impl.DropOutBp.class,
             org.nd4j.linalg.api.ops.random.impl.BernoulliDistribution.class,
             org.nd4j.linalg.api.ops.random.impl.BinomialDistribution.class,
             org.nd4j.linalg.api.ops.random.impl.BinomialDistributionEx.class,
             org.nd4j.linalg.api.ops.random.impl.Choice.class,
             org.nd4j.linalg.api.ops.random.impl.DropOutInverted.class,
+            // Legacy random ops 15/16 ("distribution_poisson"/"distribution_gamma"); distinct from the
+            // declarable RandomPoisson/RandomGamma ("random_poisson"/"random_gamma") above.
+            org.nd4j.linalg.api.ops.random.impl.GammaDistribution.class,
             org.nd4j.linalg.api.ops.random.impl.GaussianDistribution.class,
             org.nd4j.linalg.api.ops.random.impl.Linspace.class,
             org.nd4j.linalg.api.ops.random.impl.LogNormalDistribution.class,
+            org.nd4j.linalg.api.ops.random.impl.PoissonDistribution.class,
             org.nd4j.linalg.api.ops.random.impl.ProbablisticMerge.class,
             org.nd4j.linalg.api.ops.random.impl.Range.class,
             org.nd4j.linalg.api.ops.random.impl.TruncatedNormalDistribution.class,

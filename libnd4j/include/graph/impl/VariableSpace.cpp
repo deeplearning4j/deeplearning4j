@@ -21,6 +21,7 @@
 //
 #include <graph/VariableSpace.h>
 #include <legacy/NativeOps.h>
+#include <system/common.h>
 
 namespace sd {
 namespace graph {
@@ -310,6 +311,7 @@ sd::graph::VariableSpace::~VariableSpace() {
       delete _handles;
     }
   } catch (...) {
+    safeSetErrorContext(1, "VariableSpace destructor: failed to clean up handles");
     sd_debug("VariableSpace::~VariableSpace: Exception cleaning up _handles\n", "");
   }
 
@@ -319,6 +321,7 @@ sd::graph::VariableSpace::~VariableSpace() {
     }
     _lists.clear();
   } catch (...) {
+    safeSetErrorContext(1, "VariableSpace destructor: failed to clean up lists");
     sd_debug("VariableSpace::~VariableSpace: Exception cleaning up _lists\n", "");
   }
 }

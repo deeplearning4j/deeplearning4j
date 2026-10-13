@@ -37,6 +37,7 @@
 #if HAVE_TRITON
 
 #include <graph/gpu/TritonGraphBackend.h>
+#include <graph/gpu/TritonCudaDriverDispatch.h>
 #include <graph/DspDiagnostics.h>
 #include <helpers/logger.h>
 #include <system/Environment.h>
@@ -45,9 +46,55 @@
 #include <chrono>
 #include <cstddef>
 #include <mutex>
+#include <unordered_set>
+#include <vector>
 
 namespace sd {
 namespace graph {
+
+Status TritonGraphBackend::leaseModulesForCapture(GraphSegment& seg, NativeSlot* slots,
+    NDArray** externalInputs, int numExternalInputs, NDArray** outputSlots,
+    int totalOutputSlots, ModuleResidencyLease& lease) {
+  const int device = tritonGetCurrentDevice();
+  if (device < 0) THROW_EXCEPTION("Triton capture residency device query failed");
+  auto& env = Environment::getInstance();
+  SegmentCacheKey key{seg.def.startSlot, seg.def.endSlot,
+      seg.def.shapeKeyState.compiledShapeKey, device, env.tritonCompileAll(),
+      std::hash<std::string>()(env.tritonExcludeOps()),
+      std::hash<std::string>()(env.tritonIncludeTypes()), env.tritonGraphCapture(), &seg};
+  key.segInternalDtypeHash = computeSegInternalDtypeHash(slots, seg.def.startSlot,
+      seg.def.endSlot, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
+  std::vector<SharedModulePtr> modules;
+  {
+    std::lock_guard<std::mutex> lock(cacheMtx_);
+    auto it = cache_.find(key);
+    const CompiledSegment* compiled = it != cache_.end() ? &it->second : nullptr;
+    if (!compiled) {
+      // Tuning flags may change while a live artifact survives. Preserve device,
+      // shape, owning segment AND dtype identity; never select an arbitrary variant.
+      for (const auto& entry : cache_) {
+        const auto& k = entry.first;
+        if (k.startSlot != key.startSlot || k.endSlot != key.endSlot ||
+            k.shapeKey != key.shapeKey || k.deviceId != key.deviceId ||
+            k.segmentInstance != key.segmentInstance ||
+            k.segInternalDtypeHash != key.segInternalDtypeHash) continue;
+        if (compiled) THROW_EXCEPTION("Triton capture residency artifact is ambiguous");
+        compiled = &entry.second;
+      }
+    }
+    if (!compiled) THROW_EXCEPTION("Triton capture residency artifact is missing");
+    for (const auto& kernel : compiled->subKernels) {
+      if (kernel.module) modules.push_back(kernel.module);
+    }
+    // Same lock order as eviction: cache -> loaded modules -> capture registry.
+    reserveModuleResidency(lease, modules);
+  }
+  for (const auto& m : lease.modules_) {
+    Status status = reloadSharedModule(m.get());
+    if (status != Status::OK) return status;  // caller's scoped lease unwinds the entire set
+  }
+  return Status::OK;
+}
 
 Status TritonGraphBackend::preloadAllModules(int deviceId) {
   // Honor the config flag. Disabled => preload is a no-op (lazy-load on first
@@ -63,14 +110,20 @@ Status TritonGraphBackend::preloadAllModules(int deviceId) {
   const auto tStart = Clock::now();
 
   // Snapshot the cache under the cache mutex. We compute projected bytes and
-  // gather pointers to kernels that need a reload before releasing the lock,
-  // so we don't hold cacheMtx_ across cuModuleLoadDataEx (which can take ms).
+  // take references on the shared modules that need a reload before releasing
+  // the lock, so we don't hold cacheMtx_ across cuModuleLoadDataEx (which can
+  // take ms) and a concurrent invalidation cannot free what we reload.
+  // Kernels share modules (one per content and device): bytes and reloads are
+  // counted once per shared module, never once per kernel.
   size_t totalKernels = 0;
   size_t alreadyLoadedKernels = 0;
   size_t alreadyLoadedBytes = 0;
   size_t needReloadKernels = 0;
   size_t needReloadBytesEstimate = 0;
-  std::vector<CompiledKernel*> reloadList;
+  std::vector<SharedModulePtr> reloadList;
+  std::vector<SharedModulePtr> preloadSet;
+  ModuleResidencyLease preloadLease(*this);
+  std::unordered_set<const SharedModule*> seenModules;
 
   {
     std::lock_guard<std::mutex> lock(cacheMtx_);
@@ -82,15 +135,24 @@ Status TritonGraphBackend::preloadAllModules(int deviceId) {
 
       auto& seg = entry.second;
       for (auto& k : seg.subKernels) {
+        if (!k.module) continue;  // storage-hazard placeholder: no module
         totalKernels++;
-        if (k.gpuModule != nullptr) {
-          alreadyLoadedKernels++;
-          alreadyLoadedBytes += k.estimatedModuleBytes;
-        } else {
-          needReloadKernels++;
-          needReloadBytesEstimate += k.estimatedModuleBytes;
-          reloadList.push_back(&k);
-        }
+        if (!seenModules.insert(k.module.get()).second) continue;  // shared, counted
+        preloadSet.push_back(k.module);
+      }
+    }
+    // Protect the complete batch before inspecting handles: a loaded module
+    // must not be omitted from reloadList by a snapshot-to-reservation eviction.
+    reserveModuleResidency(preloadLease, preloadSet);
+    std::lock_guard<std::mutex> residencyLock(loadedKernelsMtx_);
+    for (const auto& m : preloadSet) {
+      if (m->gpuModule.load(std::memory_order_acquire) != nullptr) {
+        alreadyLoadedKernels++;
+        alreadyLoadedBytes += m->moduleBytes;
+      } else {
+        needReloadKernels++;
+        needReloadBytesEstimate += m->moduleBytes;
+        reloadList.push_back(m);
       }
     }
   }
@@ -139,47 +201,38 @@ Status TritonGraphBackend::preloadAllModules(int deviceId) {
              static_cast<long long>(totalKernels));
   }
 
-  // Perform any reloads.  Today nothing is evicted at preload time, so this
-  // loop is typically empty — the heavy lifting (cuModuleLoadDataEx) happened
-  // during compileSegment().  Once LRU eviction (task #3) lands and starts
-  // unloading modules between plan compile and plan execute, this loop will
-  // pick them up via reloadModuleIfEvicted().
-  //
-  // The actual reload call is intentionally left to a follow-up integration
-  // patch so that this file links cleanly while task #3's
-  // reloadModuleIfEvicted() implementation is still in flight.  Until then,
-  // any non-loaded kernel is reported via DSP_DIAG and counted as a reload
-  // failure so the surrounding budget bookkeeping stays accurate.
+  // Reload every kernel the residency LRU evicted between plan compile and
+  // plan execute (reloadModuleIfEvicted re-registers it, which may in turn
+  // evict colder unpinned modules when the budget is exceeded). A kernel
+  // that cannot be reloaded is reported and fails the preload.
   size_t reloadOk = 0;
   size_t reloadFail = 0;
   size_t reloadedBytes = 0;
   Status finalStatus = Status::OK;
 
-  for (CompiledKernel* k : reloadList) {
-    if (k == nullptr) continue;
+  for (const SharedModulePtr& m : reloadList) {
     // Defensive re-check: another thread (e.g., a concurrent execute path)
-    // may have raced ahead and reloaded the kernel between snapshot and now.
-    if (k->gpuModule != nullptr) {
+    // may have raced ahead and reloaded the module between snapshot and now.
+    if (m->gpuModule.load(std::memory_order_acquire) != nullptr) {
       reloadOk++;
-      reloadedBytes += k->estimatedModuleBytes;
+      reloadedBytes += m->moduleBytes;
       continue;
     }
 
-    Status reloadStatus = reloadModuleIfEvicted(k);
-    if (reloadStatus == Status::OK && k->gpuModule != nullptr) {
+    Status reloadStatus = reloadSharedModule(m.get());
+    if (reloadStatus == Status::OK && m->gpuModule.load(std::memory_order_acquire) != nullptr) {
       reloadOk++;
-      reloadedBytes += k->estimatedModuleBytes;
+      reloadedBytes += m->moduleBytes;
       DSP_DIAG(COMPILE,
                "TritonGraphBackend::preloadAllModules: reloaded kernel '%s' "
                "(diskCacheHash=%s, %zu bytes)",
-               k->kernelName.c_str(), k->diskCacheHash.c_str(),
-               k->estimatedModuleBytes);
+               m->kernelName.c_str(), m->key.c_str(), m->moduleBytes);
     } else {
       DSP_DIAG(COMPILE,
                "TritonGraphBackend::preloadAllModules: failed to reload kernel '%s' "
-               "(diskCacheHash=%s); will fall back to lazy launch path",
-               k->kernelName.empty() ? "<unnamed>" : k->kernelName.c_str(),
-               k->diskCacheHash.c_str());
+               "(diskCacheHash=%s); preload failed",
+               m->kernelName.empty() ? "<unnamed>" : m->kernelName.c_str(),
+               m->key.c_str());
       reloadFail++;
       finalStatus = Status::KERNEL_FAILURE;
     }
@@ -188,7 +241,9 @@ Status TritonGraphBackend::preloadAllModules(int deviceId) {
   const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                              Clock::now() - tStart)
                              .count();
-  const size_t finalDeviceBytes = getTritonModuleMemory(deviceId);
+  // Module bytes the LRU tracks (what `budget` applies to), not the
+  // arg-table/scratch footprint.
+  const size_t finalDeviceBytes = getResidentModuleBytes(deviceId);
 
   DSP_DIAG(COMPILE,
            "TritonGraphBackend::preloadAllModules DONE device=%d in %lld ms "

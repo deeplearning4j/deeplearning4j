@@ -23,12 +23,14 @@ package org.nd4j.linalg.api.ops.impl.transforms.custom;
 import lombok.NoArgsConstructor;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 
 import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
 
 /**
  * Backward pass for Fused RMS Norm + SwiGLU Operation
@@ -53,13 +55,28 @@ public class FusedRmsNormSwiGLUBp extends DynamicCustomOp {
         addTArgument(epsilon);
     }
 
+    /**
+     * Pass all four gradient arrays, or none to let the op allocate them.
+     */
     public FusedRmsNormSwiGLUBp(INDArray input, INDArray gamma, INDArray wGate, INDArray wUp, INDArray gradOut,
                                 INDArray gradInput, INDArray gradGamma, INDArray gradWGate, INDArray gradWUp,
                                 double epsilon) {
         super(new INDArray[]{input, gamma, wGate, wUp, gradOut},
-              new INDArray[]{gradInput, gradGamma, gradWGate, gradWUp});
+              buildOutputs(gradInput, gradGamma, gradWGate, gradWUp));
         this.epsilon = epsilon;
         addTArgument(epsilon);
+    }
+
+    private static INDArray[] buildOutputs(INDArray gradInput, INDArray gradGamma, INDArray gradWGate,
+                                           INDArray gradWUp) {
+        INDArray[] outputs = {gradInput, gradGamma, gradWGate, gradWUp};
+        long provided = Arrays.stream(outputs).filter(Objects::nonNull).count();
+        if (provided == 0) {
+            return null;
+        }
+        Preconditions.checkArgument(provided == outputs.length,
+                "fused_rms_norm_swiglu_bp takes all four gradient arrays or none; got %s of 4", provided);
+        return outputs;
     }
 
     @Override
@@ -77,9 +94,10 @@ public class FusedRmsNormSwiGLUBp extends DynamicCustomOp {
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
-        DataType dt = inputDataTypes.get(0);
-        // Outputs: gradInput, gradGamma, gradWGate, gradWUp
-        return Arrays.asList(dt, dt, dt, dt);
+        // Outputs: gradInput, gradGamma, gradWGate, gradWUp, each in its operand's dtype
+        // (the native shape function allocates them that way).
+        return Arrays.asList(inputDataTypes.get(0), inputDataTypes.get(1), inputDataTypes.get(2),
+                inputDataTypes.get(3));
     }
 
     @Override

@@ -19,12 +19,14 @@
 #include <array/NDArray.h>
 #include <execution/AffinityManager.h>
 #include <execution/LaunchContext.h>
+#include <execution/vulkan/VulkanDeviceScope.h>
 #include <execution/vulkan/VulkanExecutionStream.h>
 #include <execution/vulkan/VulkanLaunchContext.h>
 #include <graph/Context.h>
 #include <graph/vulkan/VulkanEagerExecutor.h>
 #include <helpers/ShapeUtils.h>
 #include <ops/declarable/headers/transforms.h>
+#include <system/common.h>
 #include <system/op_boilerplate.h>
 
 #include <algorithm>
@@ -34,39 +36,6 @@
 
 namespace sd {
 namespace {
-
-class ScopedVulkanDevice {
- public:
-  explicit ScopedVulkanDevice(int deviceId)
-      : previousDeviceId_(AffinityManager::currentDeviceId()),
-        changed_(previousDeviceId_ != deviceId) {
-    if (deviceId < 0) {
-      THROW_EXCEPTION("ScopedVulkanDevice requires a physical Vulkan device");
-    }
-    if (changed_) {
-      AffinityManager::setCurrentDevice(deviceId);
-    }
-  }
-
-  ~ScopedVulkanDevice() noexcept {
-    if (!changed_) {
-      return;
-    }
-    try {
-      AffinityManager::setCurrentDevice(previousDeviceId_);
-    } catch (...) {
-      // Destructors must not throw while unwinding. The exact-device operation
-      // has already completed or failed; restoration is best-effort only here.
-    }
-  }
-
-  ScopedVulkanDevice(const ScopedVulkanDevice&) = delete;
-  ScopedVulkanDevice& operator=(const ScopedVulkanDevice&) = delete;
-
- private:
-  int previousDeviceId_;
-  bool changed_;
-};
 
 bool validateRepetitions(const std::vector<LongType>& repetitions) {
   bool identity = true;
@@ -146,7 +115,7 @@ void executeTileDescriptor(NDArray& input, NDArray& target,
         "NDArray::tile input and target must reside on one physical device");
   }
 
-  ScopedVulkanDevice deviceScope(deviceId);
+  VulkanDeviceScope deviceScope(deviceId, "NDArray::tile");
 
   const auto contextStream = graph::vulkanExecutionStream(launchContext);
   auto* stream =
@@ -175,7 +144,8 @@ void executeTileDescriptor(NDArray& input, NDArray& target,
   ops::tile descriptor;
   std::string error;
   const Status status = graph::VulkanEagerExecutor::execute(
-      descriptor.getOpHash(), opContext, *stream, &error);
+      descriptor.getOpHash(), opContext, *stream,
+      graph::GraphCompilationPolicy::standaloneEagerOp(), &error);
   if (status != Status::OK) {
     if (error.empty()) {
       error = "NDArray::tile Vulkan descriptor execution failed";
@@ -204,7 +174,7 @@ NDArray NDArray::tile(const std::vector<LongType>& repetitions) {
   if (deviceId < 0 || getContext()->getDeviceID() != deviceId) {
     THROW_EXCEPTION("NDArray::tile received an invalid Vulkan device context");
   }
-  ScopedVulkanDevice deviceScope(deviceId);
+  VulkanDeviceScope deviceScope(deviceId, "NDArray::tile");
 
   const int inputRank = rankOf();
   const int rankDifference =

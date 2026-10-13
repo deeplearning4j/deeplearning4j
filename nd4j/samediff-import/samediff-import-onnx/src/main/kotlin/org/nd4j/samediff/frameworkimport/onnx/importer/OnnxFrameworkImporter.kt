@@ -33,13 +33,14 @@ import org.nd4j.samediff.frameworkimport.onnx.definitions.OnnxOpDeclarations
 import org.nd4j.samediff.frameworkimport.onnx.ir.OnnxIRGraph
 import org.nd4j.samediff.frameworkimport.onnx.opdefs.OnnxOpDescriptorLoader
 import org.nd4j.samediff.frameworkimport.opdefs.OpDescriptorLoaderHolder
-import org.nd4j.shade.protobuf.ByteString
 import org.nd4j.shade.protobuf.GeneratedMessageV3
 import org.nd4j.shade.protobuf.ProtocolMessageEnum
+import org.nd4j.shade.protobuf.UnsafeByteOperations
 import org.slf4j.LoggerFactory
 import java.io.File
-import java.io.RandomAccessFile
+import java.nio.channels.FileChannel
 import java.nio.file.Files
+import java.nio.file.StandardOpenOption
 
 class OnnxFrameworkImporter: FrameworkImporter {
 
@@ -52,12 +53,15 @@ class OnnxFrameworkImporter: FrameworkImporter {
          * bump it whenever an import change alters the imported graph.
          *
          * 2: 0-d raw_data tensors import as rank 0 instead of [1].
+         * 3: GroupQueryAttention imports as causal attention and no longer forwards seqlens_k.
+         * 4: RotaryEmbedding honours rotary_embedding_dim, offset position_ids and 4D input,
+         *    imports ai.onnx RotaryEmbedding-23, and no longer applies `scale`.
          *
          * Not `const`: javac inlines constants into callers, so a cache module built
          * against an older import jar would keep the old version.
          */
         @JvmField
-        val IMPORT_SEMANTICS_VERSION = "onnx-import-2"
+        val IMPORT_SEMANTICS_VERSION = "onnx-import-4"
     }
 
     val onnxImporter = OnnxImportGraph()
@@ -86,15 +90,15 @@ class OnnxFrameworkImporter: FrameworkImporter {
     }
 
     /**
-     * Resolves ONNX external data tensors by reading weight data from sibling files.
+     * Resolves ONNX external data tensors by mapping weight data from sibling files.
      *
      * ONNX models can store tensor data externally (data_location == EXTERNAL) with
      * key-value pairs in external_data describing the file location, byte offset, and length.
      * This is common for large models (>2GB) like bge-m3 where model.onnx contains only
      * the graph structure and model.onnx_data contains the actual weights.
      *
-     * After resolution, all tensors have their raw_data inlined and data_location set to DEFAULT
-     * so the rest of the import pipeline processes them normally.
+     * After resolution, every tensor's raw_data is a read-only mapping of its bytes and
+     * data_location is DEFAULT, so the rest of the import pipeline processes them normally.
      */
     private fun resolveExternalData(model: Onnx.ModelProto, modelDir: File?): Onnx.ModelProto {
         val graph = model.graph
@@ -131,7 +135,12 @@ class OnnxFrameworkImporter: FrameworkImporter {
     }
 
     /**
-     * Resolves a single external data tensor by reading its bytes from the referenced file.
+     * Resolves a single external data tensor to a read-only mapping of the bytes it references.
+     *
+     * The bytes are mapped rather than read, so a multi-GB external data file never lands on the
+     * Java heap: SmolVLM-Instruct's decoder keeps 6.4 GB there, and holding a heap copy of every
+     * tensor until the import finished ran an 8 GB heap out of memory. Each tensor is copied into
+     * its INDArray straight from the mapping, which is released once the proto is collected.
      *
      * Per the ONNX spec, external_data contains key-value pairs:
      * - "location" (required): POSIX path relative to model directory
@@ -160,17 +169,29 @@ class OnnxFrameworkImporter: FrameworkImporter {
         log.debug("Reading external data for tensor '{}': file={}, offset={}, length={}",
             tensor.name, dataFile.name, offset, length ?: "rest-of-file")
 
-        val bytes = RandomAccessFile(dataFile, "r").use { raf ->
-            raf.seek(offset)
-            val readLength = length ?: (raf.length() - offset)
-            val buf = ByteArray(readLength.toInt())
-            raf.readFully(buf)
-            buf
+        val mapped = FileChannel.open(dataFile.toPath(), StandardOpenOption.READ).use { channel ->
+            val fileSize = channel.size()
+            val readLength = length ?: (fileSize - offset)
+            if (offset < 0 || readLength < 0 || offset + readLength > fileSize) {
+                throw IllegalStateException(
+                    "External data for tensor '${tensor.name}' (offset=$offset, length=$readLength) " +
+                    "lies outside ${dataFile.absolutePath} ($fileSize bytes)"
+                )
+            }
+            // raw_data is a protobuf bytes field, so one tensor holds at most Int.MAX_VALUE bytes.
+            if (readLength > Int.MAX_VALUE) {
+                throw IllegalStateException(
+                    "External tensor '${tensor.name}' is $readLength bytes; " +
+                    "raw_data holds at most ${Int.MAX_VALUE}"
+                )
+            }
+            // The mapping stays valid after the channel closes.
+            channel.map(FileChannel.MapMode.READ_ONLY, offset, readLength)
         }
 
-        // Rebuild the tensor with inlined raw data
+        // Rebuild the tensor with the mapped bytes as raw data (wrapped, not copied)
         return Onnx.TensorProto.newBuilder(tensor)
-            .setRawData(ByteString.copyFrom(bytes))
+            .setRawData(UnsafeByteOperations.unsafeWrap(mapped))
             .clearExternalData()
             .setDataLocation(Onnx.TensorProto.DataLocation.DEFAULT)
             .build()
@@ -188,8 +209,11 @@ class OnnxFrameworkImporter: FrameworkImporter {
         val prevCudaGraphs = System.getProperty(ND4JSystemProperties.DSP_CUDA_GRAPHS_ENABLED)
         InferenceSession.setDynamicShapePlanEnabled(false)
         System.setProperty(ND4JSystemProperties.DSP_CUDA_GRAPHS_ENABLED, "false")
+        val shapesBefore = OnnxDeclaredShapes.published()
         try {
             val loadGraph = loadGraph(fileName)
+            // Hooks learn the ranks of intermediate tensors from what the graph declares.
+            OnnxDeclaredShapes.publish(loadGraph.graphDef())
             if(suggestDynamicVariables) {
                 // CONTRACT WARNING: suggested inputs are dummy MINIMAL-shape tensors and
                 // import-time eager evaluation FOLDS shape math over them into constants.
@@ -217,6 +241,7 @@ class OnnxFrameworkImporter: FrameworkImporter {
                 return ret
             }
         } finally {
+            OnnxDeclaredShapes.restore(shapesBefore)
             InferenceSession.setDynamicShapePlanEnabled(dspWasEnabled)
             if (prevCudaGraphs != null) {
                 System.setProperty(ND4JSystemProperties.DSP_CUDA_GRAPHS_ENABLED, prevCudaGraphs)

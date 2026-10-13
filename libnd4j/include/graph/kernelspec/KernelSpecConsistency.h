@@ -25,8 +25,8 @@
 // Drift detection between KernelSpecs and the hand-maintained per-op catalogs
 // (ADR-0116 phase 0). Today it cross-checks the shared OpCategoryTable; the
 // Triton buildOpTable and Vulkan catalog checks land when those tables expose
-// enumeration. Nothing calls this yet — it is the seed of the future
-// startup/CI consistency gate.
+// enumeration. Exported as kernelSpecCatalogIssueCount / kernelSpecCatalogReport
+// (dsp/NativeOpsDsp.h) and gated by platform-tests KernelSpecCatalogConsistencyTest.
 
 namespace sd {
 namespace kernelspec {

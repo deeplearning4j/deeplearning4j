@@ -71,6 +71,15 @@ public class SigmoidCrossEntropyLoss extends BaseLoss {
     }
 
     @Override
+    public void configureFromArguments() {
+        // doDiff needs labelSmoothing back after deserialization: tArguments [labelSmoothing]
+        super.configureFromArguments();
+        if (!tArguments.isEmpty()) {
+            this.labelSmoothing = tArguments.get(tArguments.size() - 1);
+        }
+    }
+
+    @Override
     public List<SDVariable> doDiff(List<SDVariable> grad) {
         // No external gradient
         // Args are: predictions, weights, label

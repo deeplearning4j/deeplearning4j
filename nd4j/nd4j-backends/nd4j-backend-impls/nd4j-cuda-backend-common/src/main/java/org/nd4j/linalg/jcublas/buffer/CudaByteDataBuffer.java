@@ -122,7 +122,7 @@ public class CudaByteDataBuffer extends BaseCudaDataBuffer {
             return;
         byte[] byteData = new byte[data.length];
         for(int i = 0; i < data.length; i++) {
-            byteData[i] = (byte)(data[i] != 0.0f ? 1 : 0);
+            byteData[i] = (byte) data[i];
         }
         set(byteData, byteData.length, 0, 0);
     }
@@ -133,7 +133,7 @@ public class CudaByteDataBuffer extends BaseCudaDataBuffer {
             return;
         byte[] byteData = new byte[data.length];
         for(int i = 0; i < data.length; i++) {
-            byteData[i] = (byte)(data[i] != 0 ? 1 : 0);
+            byteData[i] = (byte) data[i];
         }
         set(byteData, byteData.length, 0, 0);
     }
@@ -144,7 +144,7 @@ public class CudaByteDataBuffer extends BaseCudaDataBuffer {
             return;
         byte[] byteData = new byte[data.length];
         for(int i = 0; i < data.length; i++) {
-            byteData[i] = (byte)(data[i] != 0.0 ? 1 : 0);
+            byteData[i] = (byte) data[i];
         }
         set(byteData, byteData.length, 0, 0);
     }

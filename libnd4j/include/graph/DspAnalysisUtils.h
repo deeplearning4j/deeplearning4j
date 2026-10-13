@@ -227,6 +227,25 @@ SD_INLINE int findProducingStepForOutputSlot(const NativeSlot* slots, int numSlo
   return -1;
 }
 
+// A direct-compiled GraphBackend artifact (e.g. OneDnn/OpenVino on CPU) is a
+// backend-owned compiled artifact that is bound and invoked on every call,
+// rather than a platform replay handle (CUDA graphs, Triton). It reaches a
+// sealed steady state the same way a replay-handle backend does; this check
+// mirrors SegmentLifecycle::markDirectGraphBackendCompiled's publication
+// contract so every caller agrees on what "ready" means for this artifact
+// kind.
+SD_INLINE bool segmentHasReadyDirectArtifact(const GraphSegment& seg) {
+  return seg.exec.outcome == SegmentExecOutcome::DIRECT_COMPILED &&
+         seg.exec.segPhase.isSealed() &&
+         seg.resolvedGraphBackend != nullptr &&
+         seg.resolvedGraphBackendPolicy.artifactKind ==
+             GraphBackendArtifactKind::DIRECT_COMPILED &&
+         seg.compiledGraphBackendArtifactOwner == seg.resolvedGraphBackend &&
+         seg.compiledGraphBackendArtifact &&
+         seg.compiledGraphBackendArtifactShapeKey ==
+             seg.def.shapeKeyState.compiledShapeKey;
+}
+
 // Check if a segment has internal inputs to value-dependent-shape ops.
 // This determines whether replay invariant tracking is needed.
 
@@ -296,6 +315,78 @@ SD_INLINE NDArray* resolveInputSourceArray(int srcIdx,
     return (extIdx >= 0 && extIdx < numExt) ? externalArrays[extIdx] : nullptr;
   }
   return (srcIdx >= 0 && srcIdx < totalOutputSlots) ? outputSlots[srcIdx] : nullptr;
+}
+
+// ─── Dynamic-output-size transitive closure ──────────────────────────────────
+//
+// A slot is "dynamic-output-size-tainted" when it IS a dynamic-output-size
+// producer (NonMaxSuppression, single-arg Where, Unique, NonZero — see
+// NativeSlot::hasDynamicOutputSize()) or consumes, directly or transitively,
+// the output of one. Such a slot has a runtime-varying shape even when the
+// op itself carries no such trait of its own (e.g. gather/reduce_sum/size
+// reading a NonMaxSuppression kept-box count) and can never be a member of a
+// monolithic replaying range (CUDA graph / Triton / Vulkan recorder) that
+// bakes shapes at capture/compile time: a later execution with a different
+// upstream count would replay a kernel compiled for the wrong shape and
+// silently produce wrong values.
+//
+// Deliberately narrower than, and computed independently of, the persistent
+// flags.isDynamicShape field on NativeSlot: that field is seeded the same
+// way (hasDynamicOutputSize()) but ALSO gets promoted by shape drift observed
+// during phaseWarmup/REPLAYING (e.g. KV-cache slices with a genuinely
+// variable sequence length) and is consulted by the REPLAYING ultra-fast
+// path (NativeDynamicShapePlan_gpubackend.cu) to decide whether a slot's own
+// extent needs re-proving — not whether the slot may be captured. Reusing it
+// for capturability would pull already-working KV-cache capture paths out of
+// their capturable segments. This closure intentionally does not read or
+// write flags.isDynamicShape and mutates no slot state; it is a pure,
+// idempotent function of the static op-wiring graph alone, safe to recompute
+// on demand. It is shared between buildSegments() (segmentation-level
+// capture-range exclusion, backend-generic — see NativeDynamicShapePlan.cpp)
+// and detectFrozenConstants() (freeze-eligibility — see
+// NativeDynamicShapePlan_slotexec.cpp) so the propagation lives in exactly
+// one place instead of being duplicated across both call sites.
+//
+// Slots are assumed topologically ordered by construction (producer index <
+// consumer index), matching every other single-forward-pass propagation in
+// this codebase, so one pass over 0..numSlots-1 is sufficient — no fixed-
+// point iteration is required.
+SD_INLINE std::vector<bool> computeDynamicOutputSizeTaintedSlots(
+    const NativeSlot* slots, int numSlots, int totalOutputSlots) {
+  std::vector<bool> tainted(numSlots > 0 ? numSlots : 0, false);
+  if (slots == nullptr || numSlots <= 0 || totalOutputSlots <= 0) return tainted;
+
+  std::vector<bool> taintedOutputSlot(totalOutputSlots, false);
+  for (int s = 0; s < numSlots; s++) {
+    if (slots[s].hasDynamicOutputSize()) {
+      tainted[s] = true;
+      for (int o = 0; o < slots[s].wiring.numOutputs; o++) {
+        int oi = slots[s].wiring.outputSlotIndices[o];
+        if (oi >= 0 && oi < totalOutputSlots) taintedOutputSlot[oi] = true;
+      }
+    }
+  }
+
+  for (int s = 0; s < numSlots; s++) {
+    if (tainted[s]) continue;
+    const auto& sl = slots[s];
+    bool inputTainted = false;
+    for (int i = 0; i < sl.wiring.numInputs; i++) {
+      int src = sl.wiring.inputSourceIndices[i];
+      if (src >= 0 && src < totalOutputSlots && taintedOutputSlot[src]) {
+        inputTainted = true;
+        break;
+      }
+    }
+    if (!inputTainted) continue;
+    tainted[s] = true;
+    for (int o = 0; o < sl.wiring.numOutputs; o++) {
+      int oi = sl.wiring.outputSlotIndices[o];
+      if (oi >= 0 && oi < totalOutputSlots) taintedOutputSlot[oi] = true;
+    }
+  }
+
+  return tainted;
 }
 
 }  // namespace dsp

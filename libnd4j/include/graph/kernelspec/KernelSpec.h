@@ -19,6 +19,7 @@
 #ifndef LIBND4J_KERNELSPEC_KERNELSPEC_H
 #define LIBND4J_KERNELSPEC_KERNELSPEC_H
 
+#include <graph/LegacyOpTypeCodes.h>
 #include <graph/kernelspec/KernelExpr.h>
 #include <system/common.h>
 
@@ -74,7 +75,12 @@ struct ScalarParamSpec {
   std::string name;
   int tArgIndex = 0;
   double defaultValue = 0.0;
+  bool required = false;  // false retains the existing missing-tArg default policy
 };
+
+// IMPLICIT records the existing typed backend policy; it does not select a
+// concrete computation/storage type or change any interpreter's arithmetic.
+enum class KernelAccType : uint8_t { IMPLICIT = 0 };
 
 // Reduction as an (init, combine, finalize) triple.
 // Conventions the validator enforces and interpreters rely on:
@@ -86,12 +92,15 @@ struct ReductionTripleSpec {
   ExprGraph combine;
   ExprGraph finalize;
   bool present = false;
+  KernelAccType accType = KernelAccType::IMPLICIT;
 };
 
 struct KernelSpec {
   std::string name;
-  std::vector<std::string> aliases;  // e.g. the CamelCase table variants
-  LongType descriptorHash = 0;       // resolved from the canonical registered op
+  std::vector<std::string> aliases;  // declared DECLARE_SYN spellings of `name` only (e.g. ClipByValue)
+  LongType descriptorHash = 0;       // canonical registered op only; zero for explicit legacy specs
+  int legacyFamily = graph::LEGACY_NOT_SET;  // LegacyOpTypeCodes.h, NOT generated OpType
+  int legacyOpNum = -1;
   KernelCategory category = KernelCategory::UNARY_ELEMENTWISE;
   uint64_t traits = 0;  // expected OP_TRAIT_* subset; op-local descriptor is authoritative
   uint32_t dtypes = KDT_F32;
@@ -114,16 +123,34 @@ class KernelSpecRegistry {
   static KernelSpecRegistry& getInstance();
 
   // Validates and inserts. Returns false (and fills *error when given) on
-  // validation failure or duplicate name/alias.
+  // validation failure or duplicate name/alias/hash/legacy key. Explicit legacy
+  // specs are checked against their wrapper descriptor, not a diagnostic name.
   bool add(const KernelSpec& spec, std::string* error = nullptr);
+
+  // Maps a non-canonical descriptor hash (a plan-owned legacy wrapper's
+  // legacyOpIdentityHash) to a registered spec whose op runs the same legacy
+  // kernel. Returns false on an unknown spec or an already-mapped hash.
+  bool addDescriptorAlias(LongType descriptorHash, const std::string& specName,
+                          std::string* error = nullptr);
 
   // Lookup by primary name or alias; nullptr when absent.
   const KernelSpec* find(const std::string& nameOrAlias) const;
   // Canonical lookup used by runtime emitters. Names are diagnostic/authoring only.
   const KernelSpec* find(LongType descriptorHash) const;
+  // Explicit legacy identities never create canonical descriptor/hash rows.
+  const KernelSpec* findLegacy(int legacyFamily, int legacyOpNum) const;
+  const KernelSpec* findFused(int code) const;
+  // Nonnegative codes are opaque keys, not a presumed contiguous enumeration.
+  // Resolves a primary name or exact alias before insertion; never replaces a binding.
+  bool bindFusedCode(int code, const std::string& nameOrAlias, std::string* error = nullptr);
 
   std::vector<const KernelSpec*> all() const;
   size_t size() const;
+  // Canonical spec descriptors only, excluding addDescriptorAlias entries.
+  size_t hashIndexedSize() const;
+  // Internal catalog-report suffix: a mutex-consistent index/lookup snapshot.
+  // When supplied, specCount receives the size from that same snapshot.
+  std::string indexReport(size_t* specCount = nullptr) const;
 
  private:
   KernelSpecRegistry() = default;
@@ -141,8 +168,8 @@ class KernelSpecRegistry {
 //       .scalar("alpha", 0, 1.0)
 //       .body([](ExprGraph& g) {
 //         auto x = g.input(0);
-//         auto alpha = g.scalarParam(0);
-//         return select(x > 0.0, x, alpha * (exp(x) - 1.0));
+//         auto alpha = storageRound(g.scalarParam(0));
+//         return select(x >= 0.0, x, alpha * storageRound(sdExpm1(x)));
 //       })
 //       .registerSpec();
 class KernelSpecBuilder {
@@ -155,6 +182,7 @@ class KernelSpecBuilder {
   KernelSpecBuilder& dtypes(uint32_t dtypeMask);
   KernelSpecBuilder& inputs(int n);
   KernelSpecBuilder& scalar(std::string name, int tArgIndex, double defaultValue);
+  KernelSpecBuilder& scalar(std::string name, int tArgIndex, double defaultValue, bool required);
   KernelSpecBuilder& body(const std::function<Expr(ExprGraph&)>& build);
   KernelSpecBuilder& reduction(const std::function<Expr(ExprGraph&)>& init,
                                const std::function<Expr(ExprGraph&)>& combine,

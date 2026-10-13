@@ -16,11 +16,17 @@
 #include <helpers/ConstantShapeHelper.h>
 #include <helpers/shape.h>
 #include <helpers/vulkan/VulkanRandomBuffer.h>
-#include <legacy/NativeOpExecutioner.h>
 #include <legacy/NativeOps.h>
+#include <legacy/vulkan/VulkanLegacyExecutor.h>
 
 #include <cstdint>
 #include <type_traits>
+
+// Operands go in as NDArrays: a Vulkan device pointer cannot carry a view's
+// offset, so the raw NativeOpExecutioner ABI would address element zero.
+using sd::graph::VulkanLegacyTensor;
+using sd::graph::executeVulkanLegacyRandom;
+using sd::graph::vulkanLegacyTensor;
 
 namespace sd {
 namespace random {
@@ -150,15 +156,8 @@ void execRandom(sd::Pointer *extraPointers, int opNum, sd::Pointer stateHost,
 
     auto lc = sd::LaunchContext::defaultContext();
 
-    NativeOpExecutioner::execRandom(
-        lc, opNum, stateHost,
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->buffer(),
-        z->shapeInfo(),
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->specialBuffer(),
-        sd::ConstantShapeHelper::getInstance()
-            .bufferForShapeInfo(z->shapeInfo())
-            ->special(),
-        extraArguments);
+    executeVulkanLegacyRandom(lc, opNum, stateHost, nullptr, 0, vulkanLegacyTensor(z),
+                              extraArguments);
 
     z->registerSpecialUse({z}, {});
   } catch (std::exception &e) {
@@ -175,21 +174,9 @@ void execRandom2(sd::Pointer *extraPointers, int opNum, sd::Pointer stateHost,
 
     auto lc = sd::LaunchContext::defaultContext();
 
-    NativeOpExecutioner::execRandom(
-        lc, opNum, stateHost,
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->buffer(),
-        x->shapeInfo(),
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->specialBuffer(),
-        sd::ConstantShapeHelper::getInstance()
-            .bufferForShapeInfo(x->shapeInfo())
-            ->special(),
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->buffer(),
-        z->shapeInfo(),
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->specialBuffer(),
-        sd::ConstantShapeHelper::getInstance()
-            .bufferForShapeInfo(z->shapeInfo())
-            ->special(),
-        extraArguments);
+    const VulkanLegacyTensor inputs[] = {vulkanLegacyTensor(x)};
+    executeVulkanLegacyRandom(lc, opNum, stateHost, inputs, 1, vulkanLegacyTensor(z),
+                              extraArguments);
 
     x->registerSpecialUse({z}, {x});
   } catch (std::exception &e) {
@@ -206,20 +193,9 @@ void execRandom3(sd::Pointer *extraPointers, int opNum, sd::Pointer stateHost,
     x->prepareSpecialUse({z}, {x, y});
 
     auto lc = sd::LaunchContext::defaultContext();
-    NativeOpExecutioner::execRandom(
-        lc, opNum, stateHost,
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->buffer(),
-        x->shapeInfo(),
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->specialBuffer(),
-        x->specialShapeInfo(),
-        shape::isEmptyConst(y->shapeInfo()) ? nullptr : y->buffer(),
-        y->shapeInfo(),
-        shape::isEmptyConst(y->shapeInfo()) ? nullptr : y->specialBuffer(),
-        y->specialShapeInfo(),
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->buffer(),
-        z->shapeInfo(),
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->specialBuffer(),
-        z->specialShapeInfo(), extraArguments);
+    const VulkanLegacyTensor inputs[] = {vulkanLegacyTensor(x), vulkanLegacyTensor(y)};
+    executeVulkanLegacyRandom(lc, opNum, stateHost, inputs, 2, vulkanLegacyTensor(z),
+                              extraArguments);
 
     x->registerSpecialUse({z}, {x, y});
   } catch (std::exception &e) {

@@ -28,7 +28,7 @@ namespace sd {
 namespace ops {
 namespace platforms {
 
-DEFINE_MKLDNN_ELTWISE_FWD(Sqrt, "SQRT", dnnl::algorithm::eltwise_sqrt, 0.f, 0.f)
+DEFINE_MKLDNN_LEGACY_ELTWISE_FWD(TRANSFORM_FLOAT, Sqrt, "SQRT", dnnl::algorithm::eltwise_sqrt, 0.f, 0.f)
 
 }  // namespace platforms
 }  // namespace ops

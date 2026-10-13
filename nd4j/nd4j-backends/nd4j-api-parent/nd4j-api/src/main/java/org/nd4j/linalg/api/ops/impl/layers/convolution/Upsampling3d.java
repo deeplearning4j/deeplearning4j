@@ -57,17 +57,15 @@ public class Upsampling3d extends DynamicCustomOp {
         this.scaleH = scaleH;
         this.scaleW = scaleW;
 
-        addIArgument(scaleD);
-        addIArgument(scaleH);
-        addIArgument(scaleW);
-        addIArgument(scaleD);
-        addIArgument(ncdhw ? 1 : 0);
+        addIArgument(scaleD, scaleH, scaleW, ncdhw ? 1 : 0);
     }
 
-
-
-
-    public Upsampling3d(INDArray input, boolean ncdhw, int scaleH, int scaleW, int scaleD) {
+    /**
+     * The native op reads INT_ARG(0..2) as the depth/height/width factors and INT_ARG(3) as isNCDHW
+     * (1 = NCDHW, 0 = NDHWC), the layout the DL4J Upsampling3D layer passes. The parameter order matches
+     * {@code NDCNN.upsampling3d(input, ncdhw, scaleD, scaleH, scaleW)}.
+     */
+    public Upsampling3d(INDArray input, boolean ncdhw, int scaleD, int scaleH, int scaleW) {
         super(new INDArray[]{input}, null);
         this.ncdhw = ncdhw;
 
@@ -75,11 +73,7 @@ public class Upsampling3d extends DynamicCustomOp {
         this.scaleH = scaleH;
         this.scaleW = scaleW;
 
-        addIArgument(scaleD);
-        addIArgument(scaleH);
-        addIArgument(scaleW);
-        addIArgument(scaleD);
-        addIArgument(ncdhw ? 0 : 1);
+        addIArgument(scaleD, scaleH, scaleW, ncdhw ? 1 : 0);
     }
 
 
@@ -93,13 +87,13 @@ public class Upsampling3d extends DynamicCustomOp {
     @Override
     public void configureFromArguments() {
         super.configureFromArguments();
-        if(!iArguments.isEmpty() && iArguments.size() >= 4) {
+        if(iArguments.size() >= 3) {
             this.scaleD = iArguments.get(0).intValue();
             this.scaleH = iArguments.get(1).intValue();
             this.scaleW = iArguments.get(2).intValue();
-            //note that scaleD is used twice so we skip an argument
-            this.ncdhw = iArguments.get(4) > 0;
         }
+        //the native op defaults a missing INT_ARG(3) to 0 (NDHWC)
+        this.ncdhw = iArguments.size() > 3 && iArguments.get(3) != 0;
     }
 
     @Override

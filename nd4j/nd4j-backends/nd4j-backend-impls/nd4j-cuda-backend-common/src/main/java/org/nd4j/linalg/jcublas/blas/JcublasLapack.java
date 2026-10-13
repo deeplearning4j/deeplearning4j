@@ -106,13 +106,17 @@ public class JcublasLapack extends BaseLapack {
 
             int worksize = worksizeBuffer.getInt(0);
             // Now allocate memory for the workspace, the permutation matrix and a return code
-            Pointer workspace = new Workspace(worksize * Nd4j.sizeOfDataType());
+            Pointer workspace = new Workspace(ctx, worksize, DataType.FLOAT);
 
             // Do the actual LU decomp
-            stat = cusolverDnSgetrf(solverDn, M, N, (FloatPointer) xAPointer.getDevicePointer(), M,
-                    new CudaPointer(workspace).asFloatPointer(),
-                    new CudaPointer(allocator.getPointer(IPIV, ctx)).asIntPointer(),
-                    new CudaPointer(allocator.getPointer(INFO, ctx)).asIntPointer());
+            try {
+                stat = cusolverDnSgetrf(solverDn, M, N, (FloatPointer) xAPointer.getDevicePointer(), M,
+                        new CudaPointer(workspace).asFloatPointer(),
+                        new CudaPointer(allocator.getPointer(IPIV, ctx)).asIntPointer(),
+                        new CudaPointer(allocator.getPointer(INFO, ctx)).asIntPointer());
+            } finally {
+                workspace.deallocate();
+            }
 
             if (stat != CUSOLVER_STATUS_SUCCESS) {
                 throw new BlasException("cusolverDnSgetrf failed", stat);
@@ -172,13 +176,17 @@ public class JcublasLapack extends BaseLapack {
             int worksize = worksizeBuffer.getInt(0);
 
             // Now allocate memory for the workspace, the permutation matrix and a return code
-            val workspace = new Workspace(worksize * Nd4j.sizeOfDataType());
+            val workspace = new Workspace(ctx, worksize, DataType.DOUBLE);
 
             // Do the actual LU decomp
-            stat = cusolverDnDgetrf(solverDn, M, N, (DoublePointer) xAPointer.getDevicePointer(), M,
-                    new CudaPointer(workspace).asDoublePointer(),
-                    new CudaPointer(allocator.getPointer(IPIV, ctx)).asIntPointer(),
-                    new CudaPointer(allocator.getPointer(INFO, ctx)).asIntPointer());
+            try {
+                stat = cusolverDnDgetrf(solverDn, M, N, (DoublePointer) xAPointer.getDevicePointer(), M,
+                        new CudaPointer(workspace).asDoublePointer(),
+                        new CudaPointer(allocator.getPointer(IPIV, ctx)).asIntPointer(),
+                        new CudaPointer(allocator.getPointer(INFO, ctx)).asIntPointer());
+            } finally {
+                workspace.deallocate();
+            }
 
             if (stat != CUSOLVER_STATUS_SUCCESS) {
                 throw new BlasException("cusolverDnDgetrf failed", stat);
@@ -248,16 +256,20 @@ public class JcublasLapack extends BaseLapack {
             }
             int worksize = worksizeBuffer.getInt(0);
             // Now allocate memory for the workspace, the permutation matrix and a return code
-            Pointer workspace = new Workspace(worksize * Nd4j.sizeOfDataType());
+            Pointer workspace = new Workspace(ctx, worksize, DataType.FLOAT);
 
             // Do the actual QR decomp
-            stat = cusolverDnSgeqrf(solverDn, M, N,
-                    (FloatPointer) xAPointer.getDevicePointer(), M,
-                    (FloatPointer) xTauPointer.getDevicePointer(),
-                    new CudaPointer(workspace).asFloatPointer(),
-                    worksize,
-                    new CudaPointer(allocator.getPointer(INFO, ctx)).asIntPointer()
-            );
+            try {
+                stat = cusolverDnSgeqrf(solverDn, M, N,
+                        (FloatPointer) xAPointer.getDevicePointer(), M,
+                        (FloatPointer) xTauPointer.getDevicePointer(),
+                        new CudaPointer(workspace).asFloatPointer(),
+                        worksize,
+                        new CudaPointer(allocator.getPointer(INFO, ctx)).asIntPointer()
+                );
+            } finally {
+                workspace.deallocate();
+            }
             if (stat != CUSOLVER_STATUS_SUCCESS) {
                 throw new BlasException("cusolverDnSgeqrf failed", stat);
             }
@@ -290,16 +302,23 @@ public class JcublasLapack extends BaseLapack {
                     (FloatPointer) xTauPointer.getDevicePointer(),
                     (IntPointer) worksizeBuffer.addressPointer()
             );
+            if (stat != CUSOLVER_STATUS_SUCCESS) {
+                throw new BlasException("cusolverDnSorgqr_bufferSize failed", stat);
+            }
             worksize = worksizeBuffer.getInt(0);
-            workspace = new Workspace(worksize * Nd4j.sizeOfDataType());
+            workspace = new Workspace(ctx, worksize, DataType.FLOAT);
 
-            stat = cusolverDnSorgqr(solverDn, M, N, N,
-                    (FloatPointer) xAPointer.getDevicePointer(), M,
-                    (FloatPointer) xTauPointer.getDevicePointer(),
-                    new CudaPointer(workspace).asFloatPointer(),
-                    worksize,
-                    new CudaPointer(allocator.getPointer(INFO, ctx)).asIntPointer()
-            );
+            try {
+                stat = cusolverDnSorgqr(solverDn, M, N, N,
+                        (FloatPointer) xAPointer.getDevicePointer(), M,
+                        (FloatPointer) xTauPointer.getDevicePointer(),
+                        new CudaPointer(workspace).asFloatPointer(),
+                        worksize,
+                        new CudaPointer(allocator.getPointer(INFO, ctx)).asIntPointer()
+                );
+            } finally {
+                workspace.deallocate();
+            }
             if (stat != CUSOLVER_STATUS_SUCCESS) {
                 throw new BlasException("cusolverDnSorgqr failed", stat);
             }
@@ -369,16 +388,20 @@ public class JcublasLapack extends BaseLapack {
             }
             int worksize = worksizeBuffer.getInt(0);
             // Now allocate memory for the workspace, the permutation matrix and a return code
-            Pointer workspace = new Workspace(worksize * Nd4j.sizeOfDataType());
+            Pointer workspace = new Workspace(ctx, worksize, DataType.DOUBLE);
 
             // Do the actual QR decomp
-            stat = cusolverDnDgeqrf(solverDn, M, N,
-                    (DoublePointer) xAPointer.getDevicePointer(), M,
-                    (DoublePointer) xTauPointer.getDevicePointer(),
-                    new CudaPointer(workspace).asDoublePointer(),
-                    worksize,
-                    new CudaPointer(allocator.getPointer(INFO, ctx)).asIntPointer()
-            );
+            try {
+                stat = cusolverDnDgeqrf(solverDn, M, N,
+                        (DoublePointer) xAPointer.getDevicePointer(), M,
+                        (DoublePointer) xTauPointer.getDevicePointer(),
+                        new CudaPointer(workspace).asDoublePointer(),
+                        worksize,
+                        new CudaPointer(allocator.getPointer(INFO, ctx)).asIntPointer()
+                );
+            } finally {
+                workspace.deallocate();
+            }
             if (stat != CUSOLVER_STATUS_SUCCESS) {
                 throw new BlasException("cusolverDnDgeqrf failed", stat);
             }
@@ -410,16 +433,23 @@ public class JcublasLapack extends BaseLapack {
                     (DoublePointer) xTauPointer.getDevicePointer(),
                     (IntPointer) worksizeBuffer.addressPointer()
             );
+            if (stat != CUSOLVER_STATUS_SUCCESS) {
+                throw new BlasException("cusolverDnDorgqr_bufferSize failed", stat);
+            }
             worksize = worksizeBuffer.getInt(0);
-            workspace = new Workspace(worksize * Nd4j.sizeOfDataType());
+            workspace = new Workspace(ctx, worksize, DataType.DOUBLE);
 
-            stat = cusolverDnDorgqr(solverDn, M, N, N,
-                    (DoublePointer) xAPointer.getDevicePointer(), M,
-                    (DoublePointer) xTauPointer.getDevicePointer(),
-                    new CudaPointer(workspace).asDoublePointer(),
-                    worksize,
-                    new CudaPointer(allocator.getPointer(INFO, ctx)).asIntPointer()
-            );
+            try {
+                stat = cusolverDnDorgqr(solverDn, M, N, N,
+                        (DoublePointer) xAPointer.getDevicePointer(), M,
+                        (DoublePointer) xTauPointer.getDevicePointer(),
+                        new CudaPointer(workspace).asDoublePointer(),
+                        worksize,
+                        new CudaPointer(allocator.getPointer(INFO, ctx)).asIntPointer()
+                );
+            } finally {
+                workspace.deallocate();
+            }
             if (stat != CUSOLVER_STATUS_SUCCESS) {
                 throw new BlasException("cusolverDnDorgqr failed", stat);
             }
@@ -486,15 +516,19 @@ public class JcublasLapack extends BaseLapack {
 
             int worksize = worksizeBuffer.getInt(0);
             // Now allocate memory for the workspace, the permutation matrix and a return code
-            Pointer workspace = new Workspace(worksize * Nd4j.sizeOfDataType());
+            Pointer workspace = new Workspace(ctx, worksize, DataType.FLOAT);
 
             // Do the actual decomp
-            stat = cusolverDnSpotrf(solverDn, uplo, N,
-                    (FloatPointer) xAPointer.getDevicePointer(), N,
-                    new CudaPointer(workspace).asFloatPointer(),
-                    worksize,
-                    new CudaPointer(allocator.getPointer(INFO, ctx)).asIntPointer()
-            );
+            try {
+                stat = cusolverDnSpotrf(solverDn, uplo, N,
+                        (FloatPointer) xAPointer.getDevicePointer(), N,
+                        new CudaPointer(workspace).asFloatPointer(),
+                        worksize,
+                        new CudaPointer(allocator.getPointer(INFO, ctx)).asIntPointer()
+                );
+            } finally {
+                workspace.deallocate();
+            }
 
             if (stat != CUSOLVER_STATUS_SUCCESS) {
                 throw new BlasException("cusolverDnSpotrf failed", stat);
@@ -574,15 +608,19 @@ public class JcublasLapack extends BaseLapack {
 
             int worksize = worksizeBuffer.getInt(0);
             // Now allocate memory for the workspace, the permutation matrix and a return code
-            Pointer workspace = new Workspace(worksize * Nd4j.sizeOfDataType(DataType.DOUBLE));
+            Pointer workspace = new Workspace(ctx, worksize, DataType.DOUBLE);
 
             // Do the actual decomp
-            stat = cusolverDnDpotrf(solverDn, uplo, N,
-                    (DoublePointer) xAPointer.getDevicePointer(), N,
-                    new CudaPointer(workspace).asDoublePointer(),
-                    worksize,
-                    new CudaPointer(allocator.getPointer(INFO, ctx)).asIntPointer()
-            );
+            try {
+                stat = cusolverDnDpotrf(solverDn, uplo, N,
+                        (DoublePointer) xAPointer.getDevicePointer(), N,
+                        new CudaPointer(workspace).asDoublePointer(),
+                        worksize,
+                        new CudaPointer(allocator.getPointer(INFO, ctx)).asIntPointer()
+                );
+            } finally {
+                workspace.deallocate();
+            }
 
             if (stat != CUSOLVER_STATUS_SUCCESS) {
                 throw new BlasException("cusolverDnDpotrf failed", stat);
@@ -618,10 +656,16 @@ public class JcublasLapack extends BaseLapack {
 
 
     /**
-     * Generate inverse ggiven LU decomp
+     * Generate inverse given LU decomp.
+     *
+     * cuSOLVER has no getri. The inverse is computed by solving A * X = I for X against the LU
+     * factors + pivots from a prior getrf call, via cusolverDn{S,D}getrs with an identity
+     * right-hand side -- the standard way to invert from an existing LU factorization when the
+     * solver only exposes getrf/getrs. getrs needs no extra workspace beyond its devInfo scalar.
      *
      * @param N
      * @param A
+     * @param lda
      * @param IPIV
      * @param WORK
      * @param lwork
@@ -629,7 +673,89 @@ public class JcublasLapack extends BaseLapack {
      */
     @Override
     public void getri(int N, INDArray A, int lda, int[] IPIV, INDArray WORK, int lwork, int INFO) {
+        if (A.dataType() != DataType.FLOAT && A.dataType() != DataType.DOUBLE)
+            throw new UnsupportedOperationException();
 
+        if (IPIV == null)
+            throw new NullPointerException("getri: IPIV must not be null");
+
+        INDArray a = A;
+        if (A.ordering() == 'c')
+            a = A.dup('f');
+
+        // getrs performs forward/back substitution but, unlike LAPACK's own getri, never checks
+        // the U diagonal for an exact zero. Reproduce that check here so a singular LU factor is
+        // rejected with the same exception type getrf failures use, instead of silently handing
+        // back garbage/NaN from the triangular solve.
+        for (int i = 0; i < N; i++) {
+            if (a.getDouble(i, i) == 0.0) {
+                throw new BlasException("getri: U(" + (i + 1) + "," + (i + 1)
+                        + ") is exactly zero; the matrix is singular and its inverse could not be computed.",
+                        i + 1);
+            }
+        }
+
+        INDArray identity = Nd4j.eye(N).castTo(A.dataType()).dup('f');
+
+        INDArray ipivArr = Nd4j.createArrayFromShapeBuffer(Nd4j.getDataBufferFactory().createInt(IPIV),
+                Nd4j.getShapeInfoProvider().createShapeInformation(new long[] {1, N}, DataType.INT).getFirst());
+
+        INDArray infoArr = Nd4j.createArrayFromShapeBuffer(Nd4j.getDataBufferFactory().createInt(1),
+                Nd4j.getShapeInfoProvider().createShapeInformation(new long[] {1, 1}, DataType.INT).getFirst());
+
+        if (Nd4j.getExecutioner() instanceof GridExecutioner)
+            ((GridExecutioner) Nd4j.getExecutioner()).flushQueue();
+
+        // Get context for current thread
+        val ctx = allocator.getDeviceContext();
+
+        // setup the solver handles for cuSolver calls
+        cusolverDnHandle_t handle = ctx.getSolverHandle();
+        cusolverDnContext solverDn = new cusolverDnContext(handle);
+
+        // synchronized on the solver
+        synchronized (handle) {
+            int result = cusolverDnSetStream(solverDn, new CUstream_st(ctx.getCublasStream()));
+            if (result != 0)
+                throw new BlasException("solverSetStream failed");
+
+            // transfer the LU factors and the identity right-hand side into GPU memory
+            CublasPointer xAPointer = new CublasPointer(a, ctx);
+            CublasPointer xBPointer = new CublasPointer(identity, ctx);
+
+            int stat;
+            if (A.dataType() == DataType.FLOAT) {
+                stat = cusolverDnSgetrs(solverDn, CUBLAS_OP_N, N, N,
+                        (FloatPointer) xAPointer.getDevicePointer(), lda,
+                        new CudaPointer(allocator.getPointer(ipivArr, ctx)).asIntPointer(),
+                        (FloatPointer) xBPointer.getDevicePointer(), N,
+                        new CudaPointer(allocator.getPointer(infoArr, ctx)).asIntPointer());
+            } else {
+                stat = cusolverDnDgetrs(solverDn, CUBLAS_OP_N, N, N,
+                        (DoublePointer) xAPointer.getDevicePointer(), lda,
+                        new CudaPointer(allocator.getPointer(ipivArr, ctx)).asIntPointer(),
+                        (DoublePointer) xBPointer.getDevicePointer(), N,
+                        new CudaPointer(allocator.getPointer(infoArr, ctx)).asIntPointer());
+            }
+
+            if (stat != CUSOLVER_STATUS_SUCCESS) {
+                throw new BlasException("cusolverDnGetrs failed", stat);
+            }
+
+            ctx.syncOldStream();
+        }
+        allocator.registerAction(ctx, a);
+        allocator.registerAction(ctx, identity);
+        allocator.registerAction(ctx, ipivArr);
+        allocator.registerAction(ctx, infoArr);
+
+        int infoValue = infoArr.getInt(0);
+        if (infoValue != 0) {
+            throw new BlasException("cusolverDnGetrs failed on INFO (parameter #" + (-infoValue)
+                    + " was invalid)", infoValue);
+        }
+
+        A.assign(identity);
     }
 
 
@@ -705,17 +831,23 @@ public class JcublasLapack extends BaseLapack {
             }
             int worksize = worksizeBuffer.getInt(0);
 
-            Pointer workspace = new Workspace(worksize * Nd4j.sizeOfDataType());
-            DataBuffer rwork = Nd4j.getDataBufferFactory().createFloat((M < N ? M : N) - 1);
+            // rwork holds min(M, N) - 1 superdiagonal entries; a single row or column needs none, but an
+            // empty buffer has no device pointer to pass
+            DataBuffer rwork = Nd4j.getDataBufferFactory().createFloat(Math.max(1, Math.min(M, N) - 1));
+            Pointer workspace = new Workspace(ctx, worksize, DataType.FLOAT);
 
             // Do the actual decomp
-            stat = cusolverDnSgesvd(solverDn, jobu, jobvt, M, N, (FloatPointer) xAPointer.getDevicePointer(), M,
-                    new CudaPointer(allocator.getPointer(S, ctx)).asFloatPointer(),
-                    u == null ? null : new CudaPointer(allocator.getPointer(u, ctx)).asFloatPointer(), M,
-                    vt == null ? null : new CudaPointer(allocator.getPointer(vt, ctx)).asFloatPointer(), N,
-                    new CudaPointer(workspace).asFloatPointer(), worksize,
-                    new CudaPointer(allocator.getPointer(rwork, ctx)).asFloatPointer(),
-                    new CudaPointer(allocator.getPointer(INFO, ctx)).asIntPointer());
+            try {
+                stat = cusolverDnSgesvd(solverDn, jobu, jobvt, M, N, (FloatPointer) xAPointer.getDevicePointer(), M,
+                        new CudaPointer(allocator.getPointer(S, ctx)).asFloatPointer(),
+                        u == null ? null : new CudaPointer(allocator.getPointer(u, ctx)).asFloatPointer(), M,
+                        vt == null ? null : new CudaPointer(allocator.getPointer(vt, ctx)).asFloatPointer(), N,
+                        new CudaPointer(workspace).asFloatPointer(), worksize,
+                        new CudaPointer(allocator.getPointer(rwork, ctx)).asFloatPointer(),
+                        new CudaPointer(allocator.getPointer(INFO, ctx)).asIntPointer());
+            } finally {
+                workspace.deallocate();
+            }
             if (stat != CUSOLVER_STATUS_SUCCESS) {
                 throw new BlasException("cusolverDnSgesvd failed", stat);
             }
@@ -810,29 +942,33 @@ public class JcublasLapack extends BaseLapack {
             val worksizeBuffer = (BaseCudaDataBuffer) Nd4j.getDataBufferFactory().createInt(1);
             worksizeBuffer.lazyAllocateHostPointer();
 
-            int stat = cusolverDnSgesvd_bufferSize(solverDn, M, N, (IntPointer) worksizeBuffer.addressPointer() // we intentionally use host pointer here
+            int stat = cusolverDnDgesvd_bufferSize(solverDn, M, N, (IntPointer) worksizeBuffer.addressPointer() // we intentionally use host pointer here
             );
 
             if (stat != CUSOLVER_STATUS_SUCCESS) {
-                throw new BlasException("cusolverDnSgesvd_bufferSize failed", stat);
+                throw new BlasException("cusolverDnDgesvd_bufferSize failed", stat);
             }
             int worksize = worksizeBuffer.getInt(0);
 
-            // Now allocate memory for the workspace, the non-converging row buffer and a return code
-            Pointer workspace = new Workspace(worksize * Nd4j.sizeOfDataType());
-            DataBuffer rwork = Nd4j.getDataBufferFactory().createDouble((M < N ? M : N) - 1);
+            // Now allocate memory for the non-converging row buffer and the workspace
+            DataBuffer rwork = Nd4j.getDataBufferFactory().createDouble(Math.max(1, Math.min(M, N) - 1));
+            Pointer workspace = new Workspace(ctx, worksize, DataType.DOUBLE);
 
             // Do the actual decomp
-            stat = cusolverDnDgesvd(solverDn, jobu, jobvt, M, N, (DoublePointer) xAPointer.getDevicePointer(), M,
-                    new CudaPointer(allocator.getPointer(S, ctx)).asDoublePointer(),
-                    u == null ? null : new CudaPointer(allocator.getPointer(u, ctx)).asDoublePointer(), M,
-                    vt == null ? null : new CudaPointer(allocator.getPointer(vt, ctx)).asDoublePointer(), N,
-                    new CudaPointer(workspace).asDoublePointer(), worksize,
-                    new CudaPointer(allocator.getPointer(rwork, ctx)).asDoublePointer(),
-                    new CudaPointer(allocator.getPointer(INFO, ctx)).asIntPointer());
+            try {
+                stat = cusolverDnDgesvd(solverDn, jobu, jobvt, M, N, (DoublePointer) xAPointer.getDevicePointer(), M,
+                        new CudaPointer(allocator.getPointer(S, ctx)).asDoublePointer(),
+                        u == null ? null : new CudaPointer(allocator.getPointer(u, ctx)).asDoublePointer(), M,
+                        vt == null ? null : new CudaPointer(allocator.getPointer(vt, ctx)).asDoublePointer(), N,
+                        new CudaPointer(workspace).asDoublePointer(), worksize,
+                        new CudaPointer(allocator.getPointer(rwork, ctx)).asDoublePointer(),
+                        new CudaPointer(allocator.getPointer(INFO, ctx)).asIntPointer());
+            } finally {
+                workspace.deallocate();
+            }
 
             if (stat != CUSOLVER_STATUS_SUCCESS) {
-                throw new BlasException("cusolverDnDgesvd failed" + stat);
+                throw new BlasException("cusolverDnDgesvd failed", stat);
             }
 
             ctx.syncOldStream();
@@ -909,19 +1045,21 @@ public class JcublasLapack extends BaseLapack {
                 if (status == CUSOLVER_STATUS_SUCCESS) {
                     int worksize = worksizeBuffer.getInt(0);
 
-                    // allocate memory for the workspace, the non-converging row buffer and a return code
-                    val workspace = new Workspace(worksize * 4);    //4 = float width
-
+                    // allocate memory for the return code and the workspace
                     INDArray INFO = Nd4j.createArrayFromShapeBuffer(Nd4j.getDataBufferFactory().createInt(1),
                             Nd4j.getShapeInfoProvider().createShapeInformation(new long[]{1, 1}, A.dataType()));
-
+                    val workspace = new Workspace(ctx, worksize, DataType.FLOAT);
 
                     // Do the actual decomp
-                    status = cusolverDnSsyevd(solverDn, jobz, uplo, M,
-                            (FloatPointer) xAPointer.getDevicePointer(), M,
-                            (FloatPointer) xRPointer.getDevicePointer(),
-                            new CudaPointer(workspace).asFloatPointer(), worksize,
-                            new CudaPointer(allocator.getPointer(INFO, ctx)).asIntPointer());
+                    try {
+                        status = cusolverDnSsyevd(solverDn, jobz, uplo, M,
+                                (FloatPointer) xAPointer.getDevicePointer(), M,
+                                (FloatPointer) xRPointer.getDevicePointer(),
+                                new CudaPointer(workspace).asFloatPointer(), worksize,
+                                new CudaPointer(allocator.getPointer(INFO, ctx)).asIntPointer());
+                    } finally {
+                        workspace.deallocate();
+                    }
 
                     allocator.registerAction(ctx, INFO);
                     if (status == 0) status = INFO.getInt(0);
@@ -989,19 +1127,21 @@ public class JcublasLapack extends BaseLapack {
                 if (status == CUSOLVER_STATUS_SUCCESS) {
                     int worksize = worksizeBuffer.getInt(0);
 
-                    // allocate memory for the workspace, the non-converging row buffer and a return code
-                    Pointer workspace = new Workspace(worksize * 8);        //8 = double width
-
+                    // allocate memory for the return code and the workspace
                     INDArray INFO = Nd4j.createArrayFromShapeBuffer(Nd4j.getDataBufferFactory().createInt(1),
                             Nd4j.getShapeInfoProvider().createShapeInformation(new long[]{1, 1}, A.dataType()));
-
+                    Pointer workspace = new Workspace(ctx, worksize, DataType.DOUBLE);
 
                     // Do the actual decomp
-                    status = cusolverDnDsyevd(solverDn, jobz, uplo, M,
-                            (DoublePointer) xAPointer.getDevicePointer(), M,
-                            (DoublePointer) xRPointer.getDevicePointer(),
-                            new CudaPointer(workspace).asDoublePointer(), worksize,
-                            new CudaPointer(allocator.getPointer(INFO, ctx)).asIntPointer());
+                    try {
+                        status = cusolverDnDsyevd(solverDn, jobz, uplo, M,
+                                (DoublePointer) xAPointer.getDevicePointer(), M,
+                                (DoublePointer) xRPointer.getDevicePointer(),
+                                new CudaPointer(workspace).asDoublePointer(), worksize,
+                                new CudaPointer(allocator.getPointer(INFO, ctx)).asIntPointer());
+                    } finally {
+                        workspace.deallocate();
+                    }
 
                     allocator.registerAction(ctx, INFO);
                     if (status == 0) status = INFO.getInt(0);
@@ -1020,15 +1160,49 @@ public class JcublasLapack extends BaseLapack {
         return status;
     }
 
+    /**
+     * cuSOLVER scratch memory on the device of the solver context. Call {@link #deallocate()} in a finally
+     * block around the solver call: the pool free is ordered on this thread's execution stream, the stream
+     * the solver runs on, so the memory is not reused while the solver still uses it.
+     */
     static class Workspace extends Pointer {
-        public Workspace(long size) {
-            super(NativeOpsHolder.getInstance().getDeviceNativeOps().mallocDevice(size, 0, 0));
-            deallocator(new Deallocator() {
-                @Override
-                public void deallocate() {
-                    NativeOpsHolder.getInstance().getDeviceNativeOps().freeDevice(Workspace.this, 0);
-                }
-            });
+        Workspace(CudaContext ctx, long elements, DataType type) {
+            super(allocateOnDevice(elements * Nd4j.sizeOfDataType(type), ctx.getDeviceId()));
+            deallocator(new WorkspaceDeallocator(address(), ctx.getDeviceId()));
+        }
+
+        private static Pointer allocateOnDevice(long bytes, int deviceId) {
+            NativeOps ops = NativeOpsHolder.getInstance().getDeviceNativeOps();
+            Pointer pointer = ops.mallocDevice(bytes, deviceId, 0);
+            if (pointer == null || pointer.isNull()) {
+                // read the code first: lastErrorMessage() resets it
+                int code = ops.lastErrorCode();
+                String message = ops.lastErrorMessage();
+                ops.clearLastError();
+                throw new BlasException("Failed to allocate a " + bytes + " byte cuSOLVER workspace on device "
+                        + deviceId + ": " + message, code);
+            }
+            return pointer;
+        }
+
+        /**
+         * Frees a workspace on the device it was allocated on. It holds only the address: JavaCPP keeps a
+         * deallocator strongly reachable until it runs, so one that referenced its pointer would keep that
+         * pointer reachable and the memory would never be freed.
+         */
+        private static class WorkspaceDeallocator implements Deallocator {
+            private final long address;
+            private final int deviceId;
+
+            WorkspaceDeallocator(long address, int deviceId) {
+                this.address = address;
+                this.deviceId = deviceId;
+            }
+
+            @Override
+            public void deallocate() {
+                NativeOpsHolder.getInstance().getDeviceNativeOps().freeDevice(new CudaPointer(address), deviceId);
+            }
         }
     }
 }

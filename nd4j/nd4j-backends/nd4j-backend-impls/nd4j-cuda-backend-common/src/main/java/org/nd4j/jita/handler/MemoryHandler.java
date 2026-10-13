@@ -322,4 +322,15 @@ public interface MemoryHandler {
     void relocateObject(DataBuffer buffer);
 
     void resetCachedContext();
+
+    /**
+     * Number of Java {@code cublasHandle_t} wrappers created for the given device. The native
+     * handle is re-fetched on every {@link #getDeviceContext()} call, but its wrapper must be
+     * reused while the native address is unchanged; the count only grows on a real handle
+     * change (first use, device/context switch, or {@link #resetCachedContext()}).
+     *
+     * @param deviceId device to query
+     * @return cumulative wrapper creations for {@code deviceId}; 0 if none were created yet
+     */
+    long getBlasHandleWrapperCreations(int deviceId);
 }

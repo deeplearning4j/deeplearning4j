@@ -33,10 +33,15 @@ void waitForVulkanDevice(int deviceId, const char* operation) {
 
   auto* context = graph::VulkanDeviceContext::getContext(deviceId);
   if (context == nullptr) {
+    if (graph::VulkanDeviceContext::isSuspended()) {
+      THROW_EXCEPTION("NDArray Vulkan synchronization: the Vulkan backend is suspended "
+                      "(vulkanSuspend); call vulkanResume() first");
+    }
     THROW_EXCEPTION("NDArray Vulkan synchronization could not acquire the device context");
   }
   if (context->isLost()) {
-    THROW_EXCEPTION("NDArray Vulkan synchronization attempted on a lost device");
+    THROW_EXCEPTION("NDArray Vulkan synchronization attempted on a lost device "
+                    "(VK_ERROR_DEVICE_LOST); call vulkanResume() to recover the backend");
   }
 
   const VkResult result = context->waitComputeIdle();
@@ -125,10 +130,6 @@ void NDArray::synchronize(const char* msg) {
   waitForVulkanDevice(deviceId, msg);
 }
 
-void NDArray::synchronizeExecStream(const char* msg) {
-  synchronize(msg);
-}
-
 void NDArray::syncShape() {
   // Vulkan lowering consumes shape/stride/offset metadata while recording
   // descriptors and push constants. Shape metadata is not a device pointer.
@@ -142,7 +143,10 @@ void* NDArray::specialBuffer() {
 
   if (allocationIdentity == nullptr || _buffer->deviceId() != currentDeviceId) {
     syncToDevice();
-    tickReadHost();
+    // Allocation, H2D readiness, and device migration do not refresh the host
+    // mirror. Marking a host read here would make a stale host copy look
+    // actual and hide later device writes from syncToHost() (CUDA's
+    // specialBuffer() omits the tick for the same reason).
     allocationIdentity = _buffer->special();
   }
 

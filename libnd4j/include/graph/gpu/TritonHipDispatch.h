@@ -11,7 +11,7 @@
 
 // Match the existing Triton AMD runtime admission without exposing HIP headers
 // to the CUDA-facing dispatcher.
-#if defined(ZLUDA_TARGET_AMD) || defined(HAVE_MIOPEN) || defined(SD_HIP)
+#if defined(ZLUDA_TARGET_AMD) || defined(HAVE_MIOPEN)
 #define TRITON_HAS_HIP 1
 
 #include <string>

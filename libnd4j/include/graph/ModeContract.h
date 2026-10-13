@@ -124,20 +124,13 @@ struct ModeContract {
         c.requiresDeterministicCublas = true;
         return c;
 
-      case 9: // GEM_HIP_GRAPHS
-        // HipGraphBackend participates in the same resolver and lowering
-        // lifecycle as TPU/Hexagon/Triton. It captures islands in its backend
-        // implementation, unlike
-        // GEM_CUDA_GRAPHS whose capture lives in the replay-handle machinery.
+      case 9: // GEM_HIP_GRAPHS (reserved)
+        // The HIP backend was removed; AMD GPUs run through the ZLUDA CUDA
+        // build. No graph backend registers for this ordinal, so strict
+        // compilation places every segment on the graph lane, where dispatch
+        // reports the missing lowering: the mode fails closed.
         c.requiresCompilation = true;
         c.needsJitBackend = true;
-        c.usesGraphCapture = true;
-        c.allowsFrozenFastPath = true;
-        c.forceSyncDuringCapture = true;
-        c.skipFrozenConstsDuringCapture = true;
-        // Gap ops between islands run through cuBLAS/hipBLAS while islands
-        // replay — same determinism reasoning as the NVRTC/PTX JIT modes.
-        c.requiresDeterministicCublas = true;
         return c;
 
       case 10: // GEM_LEVELZERO

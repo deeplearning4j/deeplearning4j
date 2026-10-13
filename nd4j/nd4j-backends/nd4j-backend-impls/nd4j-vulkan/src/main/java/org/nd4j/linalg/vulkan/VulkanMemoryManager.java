@@ -20,7 +20,6 @@
 
 package org.nd4j.linalg.vulkan;
 
-import org.bytedeco.javacpp.BytePointer;
 import org.bytedeco.javacpp.Pointer;
 import org.nd4j.linalg.api.memory.BasicMemoryManager;
 import org.nd4j.linalg.api.memory.AllocationsTracker;
@@ -210,8 +209,11 @@ public class VulkanMemoryManager extends BasicMemoryManager {
     }
 
     /**
-     * Zero-fills an array through the Vulkan execution path. This handles views
-     * and device-resident storage without treating a device token as a host pointer.
+     * Zero-fills an array. A view is zeroed through the Vulkan execution path,
+     * which addresses it through its shape; any other array covers its whole
+     * buffer, which is filled on the device from the start of its allocation.
+     * A device-local allocation is addressed through a registry token, so the
+     * fill never offsets that pointer.
      */
     @Override
     public void memset(INDArray array) {
@@ -223,7 +225,7 @@ public class VulkanMemoryManager extends BasicMemoryManager {
                     "Vulkan memset requires VulkanDataBuffer storage");
         }
 
-        if (array.elementWiseStride() != 1) {
+        if (array.isView()) {
             array.assign(0.0);
             executioner.commit();
             return;
@@ -241,12 +243,9 @@ public class VulkanMemoryManager extends BasicMemoryManager {
             throw new IllegalStateException("Vulkan memset target has no device allocation");
         }
 
-        long width = array.dataType().width();
-        long byteOffset = Math.multiplyExact(array.offset(), width);
-        long bytes = Math.multiplyExact(array.length(), width);
-        Pointer target = new BytePointer(special).position(byteOffset);
+        long bytes = Math.multiplyExact(buffer.length(), buffer.dataType().width());
         nativeOps.clearLastError();
-        int status = nativeOps.memsetSync(target, 0, bytes, 0, null);
+        int status = nativeOps.memsetSync(special, 0, bytes, 0, null);
         int errorCode = nativeOps.lastErrorCode();
         if (status != 1 || errorCode != 0) {
             String message = nativeOps.lastErrorMessage();

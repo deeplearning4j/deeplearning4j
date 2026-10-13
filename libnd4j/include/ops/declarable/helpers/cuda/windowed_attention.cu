@@ -24,6 +24,7 @@
 
 #include <cuda_runtime.h>
 #include <math/templatemath.h>
+#include <helpers/DebugHelper.h>
 #include <helpers/PointersManager.h>
 #include <ops/declarable/helpers/windowed_attention.h>
 #include <system/selective_rendering.h>
@@ -212,7 +213,12 @@ static void windowedAttentionCuda_(sd::LaunchContext* context,
     const int blockSize = 64;
     const size_t sharedMemSize = 2 * windowSize * sizeof(T);
 
-    PointersManager manager(context, "windowedAttention");
+    // Stream-ordered device-use registration (replaces the former trailing stream sync): inputs
+    // are made device-current before the launch, and the written outputs are marked device-newer
+    // afterwards so any host read goes through DataBuffer::syncToPrimary on the launch stream.
+    NDArray* writtenWeights = returnWeights ? attentionWeights : nullptr;
+    NDArray::prepareSpecialUse({output, writtenWeights},
+                               {query, key, value, relativePositionBias, attentionMask});
 
     const T* queryBuffer = query->specialBufferasT<T>();
     const T* keyBuffer = key->specialBufferasT<T>();
@@ -230,8 +236,10 @@ static void windowedAttentionCuda_(sd::LaunchContext* context,
         windowSize, shiftSize, scaleFactor, returnWeights,
         batchStride, seqStride, headStride, dimStride,
         outBatchStride, outSeqStride, outHeadStride, outDimStride);
+    sd::DebugHelper::checkErrorCode(context->getCudaStream(), "windowedAttentionKernel failed");
 
-    manager.synchronize();
+    NDArray::registerSpecialUse({output, writtenWeights},
+                                {query, key, value, relativePositionBias, attentionMask});
 }
 
 void windowedAttention(sd::LaunchContext* context,

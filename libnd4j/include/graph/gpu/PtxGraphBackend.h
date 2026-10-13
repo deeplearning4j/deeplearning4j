@@ -41,7 +41,9 @@ namespace graph {
  * directly via cuModuleLoadDataEx, which JIT-compiles PTX to SASS.
  *
  * This is the fastest "compilation" path (just string concatenation)
- * but produces less optimized code than NVRTC or Triton.
+ * but produces less optimized code than NVRTC or Triton. Only ops with an
+ * eager-exact PTX lowering are admitted; transcendental ops (PTX offers only
+ * .approx instructions for them) are not fused by this backend.
  *
  * Dispatch priority: Triton -> NVRTC -> PTX -> CUDA Graphs -> slot-by-slot
  */
@@ -58,6 +60,7 @@ class PtxGraphBackend : public GraphBackend {
       const GraphBackendRequest& request) const override {
     auto policy = GraphBackend::planningPolicy(request);
     policy.requiresPlatformReplayHandle = true;
+    policy.requiresCaptureSafeNativeRanges = true;
     policy.artifactKind = GraphBackendArtifactKind::PLATFORM_REPLAY_REQUIRED;
     return policy;
   }
@@ -87,10 +90,11 @@ class PtxGraphBackend : public GraphBackend {
   std::mutex cacheMtx_;
   std::vector<CompilationAuditEntry> lastCompilationAudit_;
 
-  // Generate PTX text for a fused chain
+  // Generate PTX text for a fused chain following the shared JIT kernel ABI
+  // (JitGraphBackendCommon.h). Fills result.argMap from the plan. Returns ""
+  // when an op has no eager-exact PTX lowering.
   std::string generatePtx(NativeSlot* slots, int startSlot, int endSlot,
-                           NDArray** externalInputs, int numExternalInputs,
-                           NDArray** outputSlots, int totalOutputSlots,
+                           const JitSegmentPlan& plan,
                            JitCompiledKernel& result);
 
   // Get SM version for PTX target directive

@@ -6785,7 +6785,31 @@
     "allPublicClasses": true
   },
   {
+    "name": "org.nd4j.linalg.api.ops.random.impl.AlphaDropOutBp",
+    "allDeclaredFields": true,
+    "allDeclaredMethods": true,
+    "allDeclaredConstructors": true,
+    "allDeclaredClasses": true,
+    "allPublicClasses": true
+  },
+  {
     "name": "org.nd4j.linalg.api.ops.random.impl.BernoulliDistribution",
+    "allDeclaredFields": true,
+    "allDeclaredMethods": true,
+    "allDeclaredConstructors": true,
+    "allDeclaredClasses": true,
+    "allPublicClasses": true
+  },
+  {
+    "name": "org.nd4j.linalg.api.ops.random.impl.GammaDistribution",
+    "allDeclaredFields": true,
+    "allDeclaredMethods": true,
+    "allDeclaredConstructors": true,
+    "allDeclaredClasses": true,
+    "allPublicClasses": true
+  },
+  {
+    "name": "org.nd4j.linalg.api.ops.random.impl.PoissonDistribution",
     "allDeclaredFields": true,
     "allDeclaredMethods": true,
     "allDeclaredConstructors": true,
@@ -6810,6 +6834,14 @@
   },
   {
     "name": "org.nd4j.linalg.api.ops.random.impl.Choice",
+    "allDeclaredFields": true,
+    "allDeclaredMethods": true,
+    "allDeclaredConstructors": true,
+    "allDeclaredClasses": true,
+    "allPublicClasses": true
+  },
+  {
+    "name": "org.nd4j.linalg.api.ops.random.impl.CustomAlphaDropOut",
     "allDeclaredFields": true,
     "allDeclaredMethods": true,
     "allDeclaredConstructors": true,

@@ -24,6 +24,7 @@
 #include <ops/declarable/OpRegistrator.h>
 #include <ops/declarable/PlatformHelper.h>
 #include <ops/declarable/helpers/convolutions.h>
+#include <ops/declarable/helpers/lrn.h>
 #include <system/platform_boilerplate.h>
 
 #include "mkldnnUtils.h"
@@ -86,8 +87,17 @@ PLATFORM_CHECK(lrn, ENGINE_ONEDNN) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 
+  // oneDNN lrn_across_channels takes one centred local_size = 2 * depth + 1; the asymmetric native window
+  // (INT_ARG(1) depthAfter != INT_ARG(0) depthBefore, e.g. an even ONNX LRN size) stays on the native helper.
+  // The primitive reads neighbouring channels after writing dst, so an output sharing storage with the input (lrn is
+  // inplaceable, and views can overlap) stays on the native helper, which handles both the exact alias and overlap.
   Requirements req("ONEDNN LRN OP");
-  req.expectTrue(sd::ONEDNNStream::isSupported({input, output}), ONEDNN_STREAM_NOT_SUPPORTED);
+  req.expectTrue(makeInfoVariable(block.getIArguments()->size() <= 2 && helpers::lrnWindowIsSymmetric(block),
+                                  "LRN_SYMMETRIC_WINDOW"),
+                 "oneDNN LRN has no asymmetric window (depthAfter != depthBefore)") &&
+      req.expectTrue(makeInfoVariable(!helpers::lrnSharesStorage(*output, *input), "LRN_OUTPUT_DISTINCT"),
+                     "output does not share storage with input") &&
+      req.expectTrue(sd::ONEDNNStream::isSupported({input, output}), ONEDNN_STREAM_NOT_SUPPORTED);
   req.logTheSuccess();
   return req;
 }

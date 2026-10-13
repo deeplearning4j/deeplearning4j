@@ -20,11 +20,13 @@
 package org.eclipse.deeplearning4j.nd4j.backends;
 
 import lombok.extern.slf4j.Slf4j;
+import org.bytedeco.javacpp.Pointer;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.nd4j.common.tests.tags.TagNames;
+import org.nd4j.nativeblas.NativeOps;
 
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -43,11 +45,16 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * (Vulkan 1.2) as the device's ordering spine, dedicated transfer queue when exposed by
  * the device family.</p>
  *
- * <p>Gaps G1/G2/G3 are now closed by the native phase additions in NativeOps.h:
+ * <p>Gaps G1/G2/G3 are closed by the native phase additions in NativeOps.h:
  * {@code vulkanGetThreadCommandPoolHandle(deviceId)},
  * {@code vulkanGetTimelineValue(deviceId)},
- * {@code vulkanHasDedicatedTransferQueue(deviceId)}.
- * The previously-gated device legs below now assert the real contracts.</p>
+ * {@code vulkanHasDedicatedTransferQueue(deviceId)}.</p>
+ *
+ * <p>The Vulkan NativeOps comes from the multi-backend registry through
+ * {@link VulkanTestDevices}. Single-device legs run on the selected device
+ * ({@value VulkanTestDevices#DEVICE_NAME_REGEX_PROPERTY}, or the first enumerated device);
+ * per-device contracts (command pool, timeline, transfer queue, same-device access,
+ * setDevice/getDevice) iterate every enumerated device.</p>
  *
  * <p>Run with:
  * <pre>
@@ -61,74 +68,42 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 @DisplayName("VulkanDeviceContext contract (ADR-0111 §2, ADR-0112 T2)")
 public class VulkanDeviceContextTest {
 
-    private static final String VULKAN_BINDINGS_CLASS = "org.nd4j.linalg.vulkan.bindings.Nd4jVulkan";
-
-    private static Object nativeOps;
-    private static boolean vulkanDevicePresent = false;
-    private static int deviceCount = 0;
-
-    // ── shared instance of Nd4jVulkan obtained reflectively ─────────────────
+    private static NativeOps nativeOps;
+    private static VulkanTestDevices.Selection selection;
 
     @BeforeAll
     static void initNativeOps() {
-        try {
-            Class<?> cls = Class.forName(VULKAN_BINDINGS_CLASS);
-            nativeOps = cls.getDeclaredConstructor().newInstance();
-            deviceCount = (int) cls.getMethod("getAvailableDevices").invoke(nativeOps);
-            vulkanDevicePresent = (deviceCount > 0);
-            log.info("VulkanDeviceContextTest: nativeOps loaded; deviceCount={}", deviceCount);
-        } catch (Exception e) {
-            log.warn("VulkanDeviceContextTest: Vulkan NativeOps unavailable ({}: {})",
-                    e.getClass().getSimpleName(), e.getMessage());
-            nativeOps = null;
-            vulkanDevicePresent = false;
+        nativeOps = VulkanTestDevices.vulkanOps();
+        if (nativeOps == null) {
+            log.warn("VulkanDeviceContextTest: Vulkan backend not loaded in this JVM");
+            return;
         }
+        selection = VulkanTestDevices.select(nativeOps);
+        log.info("VulkanDeviceContextTest: nativeOps={}; selected={}",
+                nativeOps.getClass().getName(), selection);
     }
 
     // ── skip helpers ─────────────────────────────────────────────────────────
 
-    /** Skip if the Vulkan bindings jar is absent (class not found). */
-    private static void requireVulkanClass() {
+    /** Skip if the Vulkan backend is not loaded in this JVM. */
+    private static void requireVulkanBackend() {
         assumeTrue(nativeOps != null,
-                "Vulkan NativeOps class (" + VULKAN_BINDINGS_CLASS + ") not available "
-                + "— nd4j-vulkan jar absent or native library failed to load.");
+                "Vulkan backend not loaded — nd4j-vulkan absent or native library failed to load.");
     }
 
     /** Skip if no physical Vulkan device is enumerated. */
     private static void requireVulkanDevice() {
-        requireVulkanClass();
-        assumeTrue(vulkanDevicePresent,
-                "getAvailableDevices() returned 0 — no Vulkan devices enumerated. "
+        requireVulkanBackend();
+        assumeTrue(selection != null,
+                "getAvailableDevices() returned 0 — no Vulkan device enumerated. "
                 + "Ensure a Vulkan ICD (NVIDIA driver or Mesa lavapipe) is installed.");
     }
 
-    // ── reflection helpers ────────────────────────────────────────────────────
-
-    private int invokeIntArg(String method, int arg) throws Exception {
-        return (int) nativeOps.getClass().getMethod(method, int.class).invoke(nativeOps, arg);
-    }
-
-    private int invokeInt(String method) throws Exception {
-        return (int) nativeOps.getClass().getMethod(method).invoke(nativeOps);
-    }
-
-    private Object invokeObj(String method) throws Exception {
-        return nativeOps.getClass().getMethod(method).invoke(nativeOps);
-    }
-
-    private int invokeStreamSync(Object stream) throws Exception {
-        Class<?> ptrCls = Class.forName("org.bytedeco.javacpp.Pointer");
-        return (int) nativeOps.getClass()
-                .getMethod("streamSynchronize", ptrCls)
-                .invoke(nativeOps, stream);
-    }
-
-    private long invokeLongIntArg(String method, int arg) throws Exception {
-        return (long) nativeOps.getClass().getMethod(method, int.class).invoke(nativeOps, arg);
-    }
-
-    private boolean invokeBoolIntArg(String method, int arg) throws Exception {
-        return (boolean) nativeOps.getClass().getMethod(method, int.class).invoke(nativeOps, arg);
+    /** Restore the calling thread's device recorded before a test changed it. */
+    private static void restoreDevice(int previousDevice) {
+        if (previousDevice >= 0) {
+            nativeOps.setDevice(previousDevice);
+        }
     }
 
     // =========================================================================
@@ -136,16 +111,15 @@ public class VulkanDeviceContextTest {
     // =========================================================================
 
     /**
-     * The Nd4jVulkan bindings class must be instantiable without throwing,
-     * even when no Vulkan ICD is installed. This is the base precondition
-     * for all subsequent contract tests.
+     * The Vulkan NativeOps must be registered and constructed without throwing, even when
+     * no Vulkan ICD is installed. This is the base precondition for all subsequent tests.
      */
     @Test
-    @DisplayName("(contract) Nd4jVulkan constructs without throwing on a 0-device box")
+    @DisplayName("(contract) Vulkan NativeOps constructs without throwing on a 0-device box")
     void testBindingsConstructorNoThrow() {
-        requireVulkanClass();
+        requireVulkanBackend();
         assertNotNull(nativeOps, "nativeOps must be non-null after @BeforeAll succeeded");
-        log.info("Nd4jVulkan instance class: {}", nativeOps.getClass().getName());
+        log.info("Vulkan NativeOps instance class: {}", nativeOps.getClass().getName());
     }
 
     /**
@@ -154,44 +128,44 @@ public class VulkanDeviceContextTest {
      */
     @Test
     @DisplayName("(contract) getAvailableDevices() >= 0 and does not throw")
-    void testAvailableDevicesNonNegative() throws Exception {
-        requireVulkanClass();
-        int count = invokeInt("getAvailableDevices");
+    void testAvailableDevicesNonNegative() {
+        requireVulkanBackend();
+        int count = nativeOps.getAvailableDevices();
         assertTrue(count >= 0, "getAvailableDevices() must be >= 0, got " + count);
         log.info("getAvailableDevices() = {}", count);
     }
 
     /**
-     * createStream() must not throw when called on a box with deviceCount >= 1.
-     * The returned Pointer must be non-null. On a 0-device box the method is
-     * expected to return null (or may throw a native error); this leg is skipped.
+     * createStream() on the selected device must return a non-null handle.
      *
      * <p>Note: createStream() maps to a Vulkan command-buffer-submission stream
-     * (wraps a VkQueue index or a per-thread submit ticket), NOT to a
-     * VkCommandPool. Per gap G1, command-pool identity is not yet observable.</p>
+     * (wraps a VkQueue index or a per-thread submit ticket), NOT to a VkCommandPool.
+     * Command-pool identity is checked by {@link #testG1TwoThreadsDistinctCommandPools}.</p>
      */
     @Test
-    @DisplayName("(device) createStream() returns a non-null handle on a device-capable host")
-    void testCreateStreamReturnsHandle() throws Exception {
+    @DisplayName("(device) createStream() returns a non-null handle on the selected device")
+    void testCreateStreamReturnsHandle() {
         requireVulkanDevice();
-        Object stream = invokeObj("createStream");
-        // The returned Pointer must be non-null and must not be a null Pointer.
-        assertNotNull(stream, "createStream() returned Java null");
-        // Reflectively check .isNull() — bytedeco Pointer contract.
-        boolean isNull = (boolean) stream.getClass().getMethod("isNull").invoke(stream);
-        assertFalse(isNull, "createStream() returned a null Pointer — stream creation failed");
-        log.info("createStream() returned handle: {}", stream);
+        int previous = nativeOps.getDevice();
+        try {
+            selection.activate();
+            Pointer stream = nativeOps.createStream();
+            assertNotNull(stream, "createStream() returned Java null on " + selection);
+            assertFalse(stream.isNull(),
+                    "createStream() returned a null Pointer on " + selection + ": "
+                    + nativeOps.lastErrorMessage());
+            log.info("createStream() on {} returned handle: {}", selection, stream);
+        } finally {
+            restoreDevice(previous);
+        }
     }
 
     /**
-     * Two threads calling createStream() must receive independent (non-null) handles.
-     * ADR-0111 §2: per-thread VkCommandPool — each thread gets its own pool, so stream
-     * handles created on different threads must be distinct objects.
-     *
-     * <p>Gap G1 CLOSED: vulkanGetThreadCommandPoolHandle(deviceId) now exposes the
-     * VkCommandPool handle directly. The per-thread pool identity is verified below via
-     * the dedicated G1 test {@link #testG1TwoThreadsDistinctCommandPools}. This test
-     * retains the stream-address proxy as an additional cross-check.</p>
+     * Two threads calling createStream() on the selected device must receive independent
+     * (non-null) handles. ADR-0111 §2: per-thread VkCommandPool — each thread gets its own
+     * pool, so stream handles created on different threads must be distinct objects.
+     * {@link #testG1TwoThreadsDistinctCommandPools} checks the pool handles directly; this
+     * test retains the stream-address proxy as an additional cross-check.
      */
     @Test
     @DisplayName("(device) two threads get distinct stream handles (pool-isolation proxy)")
@@ -205,11 +179,14 @@ public class VulkanDeviceContextTest {
         CountDownLatch go = new CountDownLatch(1);
 
         Runnable worker = () -> {
+            int previous = nativeOps.getDevice();
             try {
+                selection.activate();
                 ready.countDown();
                 go.await();
-                Object stream = nativeOps.getClass().getMethod("createStream").invoke(nativeOps);
-                long addr = (long) stream.getClass().getMethod("address").invoke(stream);
+                Pointer stream = nativeOps.createStream();
+                assertNotNull(stream, "createStream() returned Java null on " + selection);
+                long addr = stream.address();
                 if (ptr1.compareAndSet(-1, addr)) {
                     log.info("Thread {}: stream address = 0x{}", Thread.currentThread().getId(),
                             Long.toHexString(addr));
@@ -220,6 +197,9 @@ public class VulkanDeviceContextTest {
                 }
             } catch (Throwable t) {
                 err.set(t);
+                ready.countDown();
+            } finally {
+                restoreDevice(previous);
             }
         };
 
@@ -238,200 +218,228 @@ public class VulkanDeviceContextTest {
         // Pointer addresses must differ — same address would mean the same underlying
         // native object was returned, violating per-thread isolation.
         assertNotEquals(ptr1.get(), ptr2.get(),
-                "Both threads received the same stream address (0x" + Long.toHexString(ptr1.get()) + ") "
-                + "— per-thread pool isolation violated.");
-        log.info("Two-thread stream handles: 0x{} vs 0x{} — addresses differ",
-                Long.toHexString(ptr1.get()), Long.toHexString(ptr2.get()));
+                "Both threads received the same stream address (0x" + Long.toHexString(ptr1.get()) + ") on "
+                + selection + " — per-thread pool isolation violated.");
+        log.info("Two-thread stream handles on {}: 0x{} vs 0x{} — addresses differ",
+                selection, Long.toHexString(ptr1.get()), Long.toHexString(ptr2.get()));
     }
 
     /**
-     * G1 HARDENED: vulkanGetThreadCommandPoolHandle(deviceId) must return a non-zero
-     * value on a device-capable host, and two concurrent threads must get different values.
+     * G1: on every enumerated device, vulkanGetThreadCommandPoolHandle(deviceId) must return
+     * a non-zero value, and two concurrent threads must get different values.
      * ADR-0111 §2: per-thread VkCommandPool keyed by (thread, device) — pools may NOT be
      * shared across threads.
      */
     @Test
-    @DisplayName("(device, G1-closed) two threads receive distinct VkCommandPool handles")
+    @DisplayName("(device, G1-closed) two threads receive distinct VkCommandPool handles on every device")
     void testG1TwoThreadsDistinctCommandPools() throws Exception {
         requireVulkanDevice();
 
-        AtomicLong pool1 = new AtomicLong(-1);
-        AtomicLong pool2 = new AtomicLong(-1);
-        AtomicReference<Throwable> err = new AtomicReference<>();
-        CountDownLatch ready = new CountDownLatch(2);
-        CountDownLatch go = new CountDownLatch(1);
+        for (int deviceId : VulkanTestDevices.deviceIds(nativeOps)) {
+            String deviceName = nativeOps.getDeviceName(deviceId);
+            AtomicLong pool1 = new AtomicLong(-1);
+            AtomicLong pool2 = new AtomicLong(-1);
+            AtomicReference<Throwable> err = new AtomicReference<>();
+            CountDownLatch ready = new CountDownLatch(2);
+            CountDownLatch go = new CountDownLatch(1);
 
-        Runnable worker = () -> {
-            try {
-                ready.countDown();
-                go.await();
-                // Force the command pool to be lazily created for this thread.
-                nativeOps.getClass().getMethod("createStream").invoke(nativeOps);
-                long handle = invokeLongIntArg("vulkanGetThreadCommandPoolHandle", 0);
-                if (pool1.compareAndSet(-1, handle)) {
-                    log.info("Thread {}: commandPool handle = 0x{}", Thread.currentThread().getId(),
-                            Long.toHexString(handle));
-                } else {
-                    pool2.set(handle);
-                    log.info("Thread {}: commandPool handle = 0x{}", Thread.currentThread().getId(),
-                            Long.toHexString(handle));
+            Runnable worker = () -> {
+                int previous = nativeOps.getDevice();
+                try {
+                    assertEquals(1, nativeOps.setDevice(deviceId),
+                            () -> "setDevice(" + deviceId + ") must select Vulkan device '" + deviceName
+                                    + "': " + nativeOps.lastErrorMessage());
+                    ready.countDown();
+                    go.await();
+                    // Force the command pool to be lazily created for this thread.
+                    nativeOps.createStream();
+                    long handle = nativeOps.vulkanGetThreadCommandPoolHandle(deviceId);
+                    if (pool1.compareAndSet(-1, handle)) {
+                        log.info("Thread {}: device {} commandPool handle = 0x{}",
+                                Thread.currentThread().getId(), deviceId, Long.toHexString(handle));
+                    } else {
+                        pool2.set(handle);
+                        log.info("Thread {}: device {} commandPool handle = 0x{}",
+                                Thread.currentThread().getId(), deviceId, Long.toHexString(handle));
+                    }
+                } catch (Throwable t) {
+                    err.set(t);
+                    ready.countDown();
+                } finally {
+                    restoreDevice(previous);
                 }
-            } catch (Throwable t) {
-                err.set(t);
-            }
-        };
+            };
 
-        CompletableFuture<Void> f1 = CompletableFuture.runAsync(worker);
-        CompletableFuture<Void> f2 = CompletableFuture.runAsync(worker);
+            CompletableFuture<Void> f1 = CompletableFuture.runAsync(worker);
+            CompletableFuture<Void> f2 = CompletableFuture.runAsync(worker);
 
-        ready.await();
-        go.countDown();
-        CompletableFuture.allOf(f1, f2).join();
+            ready.await();
+            go.countDown();
+            CompletableFuture.allOf(f1, f2).join();
 
-        assertNull(err.get(), "Exception in worker: " + err.get());
-        assertNotEquals(-1L, pool1.get(), "Thread 1 did not set a pool handle");
-        assertNotEquals(-1L, pool2.get(), "Thread 2 did not set a pool handle");
+            String label = "device[" + deviceId + "]='" + deviceName + "'";
+            assertNull(err.get(), label + ": exception in worker: " + err.get());
+            assertNotEquals(-1L, pool1.get(), label + ": thread 1 did not set a pool handle");
+            assertNotEquals(-1L, pool2.get(), label + ": thread 2 did not set a pool handle");
 
-        // Per-thread command pools must be distinct non-null handles.
-        assertNotEquals(0L, pool1.get(), "Thread 1 received null command-pool handle — pool not created");
-        assertNotEquals(0L, pool2.get(), "Thread 2 received null command-pool handle — pool not created");
-        assertNotEquals(pool1.get(), pool2.get(),
-                "Both threads received the same VkCommandPool handle (0x" + Long.toHexString(pool1.get())
-                + ") — per-thread isolation violated (ADR-0111 §2)");
-        log.info("G1 PASS: thread pools 0x{} vs 0x{} — distinct",
-                Long.toHexString(pool1.get()), Long.toHexString(pool2.get()));
+            // Per-thread command pools must be distinct non-null handles.
+            assertNotEquals(0L, pool1.get(), label + ": thread 1 received null command-pool handle — pool not created");
+            assertNotEquals(0L, pool2.get(), label + ": thread 2 received null command-pool handle — pool not created");
+            assertNotEquals(pool1.get(), pool2.get(),
+                    label + ": both threads received the same VkCommandPool handle (0x"
+                    + Long.toHexString(pool1.get()) + ") — per-thread isolation violated (ADR-0111 §2)");
+            log.info("G1 PASS {}: thread pools 0x{} vs 0x{} — distinct",
+                    label, Long.toHexString(pool1.get()), Long.toHexString(pool2.get()));
+        }
     }
 
     /**
-     * streamSynchronize() on a freshly created stream must return a success code
-     * (typically 0 or 1) and not crash. This is the indirect observable for the
-     * timeline semaphore contract: syncing a stream that has had no work submitted
-     * must be a no-op that does not hang or fault.
-     *
-     * <p>Gap G2: we cannot read the actual timeline semaphore counter value (no
-     * getTimelineValue(deviceId) in the current NativeOps surface). Monotonicity
-     * verification requires the native phase to add getTimelineValue().</p>
+     * streamSynchronize() on a freshly created stream on the selected device must return a
+     * success code and not crash: syncing a stream that has had no work submitted must be a
+     * no-op that does not hang or fault.
      */
     @Test
     @DisplayName("(device) streamSynchronize on a fresh stream succeeds and does not hang")
-    void testStreamSynchronizeSucceeds() throws Exception {
+    void testStreamSynchronizeSucceeds() {
         requireVulkanDevice();
-        Object stream = invokeObj("createStream");
-        assertNotNull(stream, "createStream() returned null");
+        int previous = nativeOps.getDevice();
+        try {
+            selection.activate();
+            Pointer stream = nativeOps.createStream();
+            assertNotNull(stream, "createStream() returned null on " + selection);
 
-        int result = invokeStreamSync(stream);
-        // A return value of 0 (success) or 1 (also success in some impls) is acceptable.
-        // The key contract is: must not throw, must not return a clearly-error code.
-        // CUDA convention: non-zero = error. We check >= 0 and log the value.
-        assertTrue(result >= 0,
-                "streamSynchronize() returned negative error code " + result
-                + " — timeline drain failed or stream handle corrupted");
-        log.info("streamSynchronize() on fresh stream returned {}", result);
+            int result = nativeOps.streamSynchronize(stream);
+            // A return value of 0 (success) or 1 (also success in some impls) is acceptable.
+            // The key contract is: must not throw, must not return a clearly-error code.
+            assertTrue(result >= 0,
+                    "streamSynchronize() returned negative error code " + result + " on " + selection
+                    + " — timeline drain failed or stream handle corrupted: " + nativeOps.lastErrorMessage());
+            log.info("streamSynchronize() on fresh stream ({}) returned {}", selection, result);
+        } finally {
+            restoreDevice(previous);
+        }
     }
 
     /**
-     * Sequential streamSynchronize() calls on the same stream must all succeed.
-     * This tests that the timeline's done-state is idempotent (draining a stream
-     * that is already quiescent must not error or corrupt internal state).
-     *
-     * <p>Gap G2 CLOSED: after each sync we now also read vulkanGetTimelineValue(0)
-     * and assert that the value is non-decreasing across calls.</p>
+     * Sequential streamSynchronize() calls on the same stream must all succeed: the
+     * timeline's done-state is idempotent (draining a quiescent stream must not error or
+     * corrupt internal state). After each sync the selected device's
+     * vulkanGetTimelineValue must be non-decreasing (G2).
      */
     @Test
     @DisplayName("(device) sequential streamSynchronize() calls are idempotent")
-    void testStreamSynchronizeIdempotent() throws Exception {
+    void testStreamSynchronizeIdempotent() {
         requireVulkanDevice();
-        Object stream = invokeObj("createStream");
-        assertNotNull(stream, "createStream() returned null");
+        int previous = nativeOps.getDevice();
+        try {
+            int deviceId = selection.activate();
+            Pointer stream = nativeOps.createStream();
+            assertNotNull(stream, "createStream() returned null on " + selection);
 
-        long prevTimeline = -1;
-        for (int i = 0; i < 5; i++) {
-            int result = invokeStreamSync(stream);
-            assertTrue(result >= 0,
-                    "streamSynchronize() iteration " + i + " returned " + result + " (negative = error)");
-            // G2: timeline value must be monotonically non-decreasing.
-            long tl = invokeLongIntArg("vulkanGetTimelineValue", 0);
-            assertTrue(tl >= 0, "vulkanGetTimelineValue returned negative value " + tl);
-            if (prevTimeline >= 0) {
-                assertTrue(tl >= prevTimeline,
-                        "Timeline value decreased from " + prevTimeline + " to " + tl
-                        + " at iteration " + i + " — monotonicity violated (ADR-0111 §2)");
+            long prevTimeline = -1;
+            for (int i = 0; i < 5; i++) {
+                int result = nativeOps.streamSynchronize(stream);
+                assertTrue(result >= 0,
+                        "streamSynchronize() iteration " + i + " returned " + result
+                        + " (negative = error) on " + selection + ": " + nativeOps.lastErrorMessage());
+                // G2: timeline value must be monotonically non-decreasing.
+                long tl = nativeOps.vulkanGetTimelineValue(deviceId);
+                assertTrue(tl >= 0, "vulkanGetTimelineValue(" + deviceId + ") returned negative value " + tl);
+                if (prevTimeline >= 0) {
+                    assertTrue(tl >= prevTimeline,
+                            "Timeline value on " + selection + " decreased from " + prevTimeline + " to " + tl
+                            + " at iteration " + i + " — monotonicity violated (ADR-0111 §2)");
+                }
+                prevTimeline = tl;
             }
-            prevTimeline = tl;
+            log.info("G2: sequential streamSynchronize() x5 idempotent on {}; final timeline={}",
+                    selection, prevTimeline);
+        } finally {
+            restoreDevice(previous);
         }
-        log.info("G2: sequential streamSynchronize() x5 idempotent; final timeline={}", prevTimeline);
     }
 
     /**
-     * G2 HARDENED: vulkanGetTimelineValue(0) must return >= 0 and must be non-decreasing
-     * across back-to-back calls. Value of 0 is acceptable when the device does not support
-     * timeline semaphores (ADR-0111 §2 permits VK_NULL_HANDLE → 0 fallback).
+     * G2: on every enumerated device, vulkanGetTimelineValue(deviceId) must return >= 0 and
+     * be non-decreasing across back-to-back calls. Value 0 is acceptable when the device does
+     * not support timeline semaphores (ADR-0111 §2 permits VK_NULL_HANDLE → 0 fallback).
      */
     @Test
-    @DisplayName("(device, G2-closed) vulkanGetTimelineValue is non-negative and non-decreasing")
-    void testG2TimelineValueMonotonic() throws Exception {
+    @DisplayName("(device, G2-closed) vulkanGetTimelineValue is non-negative and non-decreasing on every device")
+    void testG2TimelineValueMonotonic() {
         requireVulkanDevice();
-        long v1 = invokeLongIntArg("vulkanGetTimelineValue", 0);
-        long v2 = invokeLongIntArg("vulkanGetTimelineValue", 0);
-        assertTrue(v1 >= 0, "vulkanGetTimelineValue call-1 returned negative: " + v1);
-        assertTrue(v2 >= 0, "vulkanGetTimelineValue call-2 returned negative: " + v2);
-        assertTrue(v2 >= v1,
-                "Timeline decreased from " + v1 + " to " + v2
-                + " — monotonicity violated (ADR-0111 §2)");
-        log.info("G2 PASS: timelineValue call1={} call2={} — non-decreasing", v1, v2);
+        for (int deviceId : VulkanTestDevices.deviceIds(nativeOps)) {
+            long v1 = nativeOps.vulkanGetTimelineValue(deviceId);
+            long v2 = nativeOps.vulkanGetTimelineValue(deviceId);
+            assertTrue(v1 >= 0, "vulkanGetTimelineValue(" + deviceId + ") call-1 returned negative: " + v1);
+            assertTrue(v2 >= 0, "vulkanGetTimelineValue(" + deviceId + ") call-2 returned negative: " + v2);
+            assertTrue(v2 >= v1,
+                    "Timeline of device " + deviceId + " decreased from " + v1 + " to " + v2
+                    + " — monotonicity violated (ADR-0111 §2)");
+            log.info("G2 PASS device {}: timelineValue call1={} call2={} — non-decreasing", deviceId, v1, v2);
+        }
     }
 
     /**
-     * Same-device access must follow the NativeOps contract established by CUDA:
-     * a device can always access its own allocations. Cross-device Vulkan access
-     * remains capability-driven and may be false for distinct physical devices.
-     *
-     * <p>Gap G3 CLOSED: vulkanHasDedicatedTransferQueue(deviceId) now exposes the
-     * transfer-queue presence directly. See {@link #testG3HasDedicatedTransferQueue}.</p>
+     * Same-device access must follow the NativeOps contract established by CUDA: every
+     * device can always access its own allocations. Cross-device Vulkan access remains
+     * capability-driven and may be false for distinct physical devices.
      */
     @Test
-    @DisplayName("(device) isPeerAccessSupported(0,0) follows the CUDA same-device contract")
-    void testPeerAccessSupportedNoThrow() throws Exception {
+    @DisplayName("(device) isPeerAccessSupported(d,d) follows the CUDA same-device contract on every device")
+    void testPeerAccessSupportedNoThrow() {
         requireVulkanDevice();
-        Class<?> cls = nativeOps.getClass();
-        boolean result = (boolean) cls
-                .getMethod("isPeerAccessSupported", int.class, int.class)
-                .invoke(nativeOps, 0, 0);
-        assertTrue(result,
-                "isPeerAccessSupported(0,0) must be true for same-device access");
-        log.info("isPeerAccessSupported(0,0) = true (CUDA-aligned same-device contract)");
+        for (int deviceId : VulkanTestDevices.deviceIds(nativeOps)) {
+            assertTrue(nativeOps.isPeerAccessSupported(deviceId, deviceId),
+                    "isPeerAccessSupported(" + deviceId + "," + deviceId + ") must be true for same-device access");
+            log.info("isPeerAccessSupported({},{}) = true (CUDA-aligned same-device contract)", deviceId, deviceId);
+        }
     }
 
     /**
-     * G3 HARDENED: vulkanHasDedicatedTransferQueue(0) must not throw. The return value
-     * is device-dependent — discrete GPUs typically expose a dedicated DMA queue; UMA and
-     * lavapipe software renderers usually do not. We assert no-throw and log the result.
-     * This replaces the isPeerAccessSupported proxy used before the native phase.
+     * G3: vulkanHasDedicatedTransferQueue(deviceId) must not throw on any enumerated device.
+     * The return value is device-dependent — discrete GPUs typically expose a dedicated DMA
+     * queue; UMA and lavapipe software renderers usually do not.
      */
     @Test
-    @DisplayName("(device, G3-closed) vulkanHasDedicatedTransferQueue does not throw")
-    void testG3HasDedicatedTransferQueue() throws Exception {
+    @DisplayName("(device, G3-closed) vulkanHasDedicatedTransferQueue does not throw on every device")
+    void testG3HasDedicatedTransferQueue() {
         requireVulkanDevice();
-        boolean hasDedicated = invokeBoolIntArg("vulkanHasDedicatedTransferQueue", 0);
-        // Value is device-dependent — we do not assert true or false since both are valid.
-        // The contract: must not throw.
-        log.info("G3: vulkanHasDedicatedTransferQueue(0) = {} "
-                + "(true = discrete GPU with DMA queue; false = UMA/lavapipe)", hasDedicated);
+        for (int deviceId : VulkanTestDevices.deviceIds(nativeOps)) {
+            boolean hasDedicated = nativeOps.vulkanHasDedicatedTransferQueue(deviceId);
+            // Value is device-dependent — we do not assert true or false since both are valid.
+            log.info("G3: vulkanHasDedicatedTransferQueue({}) ('{}') = {} "
+                    + "(true = discrete GPU with DMA queue; false = UMA/lavapipe)",
+                    deviceId, nativeOps.getDeviceName(deviceId), hasDedicated);
+        }
     }
 
     /**
-     * setDevice(0) and getDevice() must be consistent (thread-local device selection
-     * contract), mirroring VulkanDeviceManagementTest but from the context perspective:
-     * a thread that sets its device and then queries must observe the same value.
+     * setDevice(d) and getDevice() must be consistent (thread-local device selection
+     * contract), mirroring VulkanDeviceManagementTest from the context perspective: a thread
+     * that sets its device and then queries must observe the same value. Checked for the
+     * selected device first, then every enumerated device; the thread's previous device is
+     * restored afterwards.
      */
     @Test
-    @DisplayName("(device) setDevice(0)/getDevice() thread-local consistency")
-    void testSetGetDeviceConsistency() throws Exception {
+    @DisplayName("(device) setDevice(d)/getDevice() thread-local consistency")
+    void testSetGetDeviceConsistency() {
         requireVulkanDevice();
-        int setResult = invokeIntArg("setDevice", 0);
-        assertTrue(setResult >= 0, "setDevice(0) returned error code " + setResult);
-        int got = invokeInt("getDevice");
-        assertEquals(0, got, "getDevice() must return 0 after setDevice(0)");
-        log.info("setDevice(0) = {}, getDevice() = {}", setResult, got);
+        int previous = nativeOps.getDevice();
+        try {
+            int selectedId = selection.activate();
+            assertEquals(selectedId, nativeOps.getDevice(),
+                    "getDevice() must return " + selectedId + " after activating " + selection);
+            for (int deviceId : VulkanTestDevices.deviceIds(nativeOps)) {
+                int setResult = nativeOps.setDevice(deviceId);
+                assertEquals(1, setResult,
+                        () -> "setDevice(" + deviceId + ") failed: " + nativeOps.lastErrorMessage());
+                int got = nativeOps.getDevice();
+                assertEquals(deviceId, got, "getDevice() must return " + deviceId + " after setDevice(" + deviceId + ")");
+                log.info("setDevice({}) = {}, getDevice() = {}", deviceId, setResult, got);
+            }
+        } finally {
+            restoreDevice(previous);
+        }
     }
 }

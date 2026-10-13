@@ -19,7 +19,7 @@
 //
 // @author Adam Gibson
 //
-// Metal Performance Shaders - BLAS operations (matrix multiplication)
+// Metal Performance Shaders - BLAS operations (matmul, batched_gemm) via MPSMatrixMultiplication
 //
 
 #include <ops/declarable/OpRegistrator.h>
@@ -27,6 +27,9 @@
 #include <system/platform_boilerplate.h>
 #include <ConstMessages.h>
 #include "mpsUtils.h"
+
+#include <cstring>
+#include <vector>
 
 #ifdef HAVE_MPS
 #import <Metal/Metal.h>
@@ -39,253 +42,264 @@ namespace platforms {
 
 #ifdef HAVE_MPS
 
-/**
- * Matrix multiplication using MPS
- * C = alpha * op(A) * op(B) + beta * C
- */
-static void matmulMPS(NDArray* a, NDArray* b, NDArray* c,
-                       bool transA, bool transB, double alpha, double beta) {
-    @autoreleasepool {
-        auto& manager = mpsUtils::MPSDeviceManager::getInstance();
-        id<MTLDevice> device = manager.getDevice();
+// Every operand is staged through a shared MTLBuffer (copy in, copy out, synchronous wait), so the
+// GPU only beats the native CPU BLAS path once the product is compute-bound. Below this many
+// multiply-adds (~1024^3) the native path stays in charge.
+static constexpr LongType kMpsMinGemmWork = 1LL << 30;
 
-        if (device == nil) {
-            return;
-        }
+// Dense row-major view of `matrices` packed matrices (rowBytes = cols * 4, no padding: the host
+// buffers are packed, and padding would both overrun them and shift every row).
+static MPSMatrix* packedMatrices(id<MTLBuffer> buffer, NSUInteger rows, NSUInteger cols, NSUInteger matrices) {
+    const NSUInteger rowBytes = cols * sizeof(float);
+    MPSMatrixDescriptor* descriptor = [MPSMatrixDescriptor matrixDescriptorWithRows:rows
+                                                                            columns:cols
+                                                                           matrices:matrices
+                                                                           rowBytes:rowBytes
+                                                                        matrixBytes:rows * rowBytes
+                                                                           dataType:MPSDataTypeFloat32];
+    return [[MPSMatrix alloc] initWithBuffer:buffer descriptor:descriptor];
+}
 
-        // Get dimensions
-        NSUInteger M = transA ? a->sizeAt(1) : a->sizeAt(0);
-        NSUInteger K = transA ? a->sizeAt(0) : a->sizeAt(1);
-        NSUInteger N = transB ? b->sizeAt(0) : b->sizeAt(1);
+static id<MTLBuffer> sharedBuffer(id<MTLDevice> device, NSUInteger bytes) {
+    id<MTLBuffer> buffer = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    if (buffer == nil) THROW_EXCEPTION("MPS gemm: device buffer allocation failed");
+    return buffer;
+}
 
-        // Create Metal buffers
-        size_t aSize = a->lengthOf() * a->sizeOfT();
-        size_t bSize = b->lengthOf() * b->sizeOfT();
-        size_t cSize = c->lengthOf() * c->sizeOfT();
+static void encodeGemm(id<MTLDevice> device, id<MTLCommandBuffer> commandBuffer, MPSMatrix* left, bool transLeft,
+                       MPSMatrix* right, bool transRight, MPSMatrix* result, NSUInteger rows, NSUInteger cols,
+                       NSUInteger interior, double alpha, double beta, NSUInteger batchStart, NSUInteger batchCount) {
+    MPSMatrixMultiplication* kernel = [[MPSMatrixMultiplication alloc] initWithDevice:device
+                                                                        transposeLeft:transLeft
+                                                                       transposeRight:transRight
+                                                                           resultRows:rows
+                                                                        resultColumns:cols
+                                                                      interiorColumns:interior
+                                                                                alpha:alpha
+                                                                                 beta:beta];
+    kernel.batchStart = batchStart;
+    kernel.batchSize = batchCount;
+    [kernel encodeToCommandBuffer:commandBuffer leftMatrix:left rightMatrix:right resultMatrix:result];
+}
 
-        id<MTLBuffer> bufferA = [device newBufferWithBytes:a->buffer()
-                                                    length:aSize
-                                                   options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bufferB = [device newBufferWithBytes:b->buffer()
-                                                    length:bSize
-                                                   options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bufferC = [device newBufferWithBytes:c->buffer()
-                                                    length:cSize
-                                                   options:MTLResourceStorageModeShared];
-
-        // Row bytes (aligned to 16 bytes)
-        NSUInteger rowBytesA = ((transA ? M : K) * sizeof(float) + 15) & ~15;
-        NSUInteger rowBytesB = ((transB ? K : N) * sizeof(float) + 15) & ~15;
-        NSUInteger rowBytesC = (N * sizeof(float) + 15) & ~15;
-
-        // Create matrix descriptors
-        MPSMatrixDescriptor* descA = [MPSMatrixDescriptor
-            matrixDescriptorWithRows:(transA ? K : M)
-                             columns:(transA ? M : K)
-                            rowBytes:rowBytesA
-                            dataType:MPSDataTypeFloat32];
-
-        MPSMatrixDescriptor* descB = [MPSMatrixDescriptor
-            matrixDescriptorWithRows:(transB ? N : K)
-                             columns:(transB ? K : N)
-                            rowBytes:rowBytesB
-                            dataType:MPSDataTypeFloat32];
-
-        MPSMatrixDescriptor* descC = [MPSMatrixDescriptor
-            matrixDescriptorWithRows:M
-                             columns:N
-                            rowBytes:rowBytesC
-                            dataType:MPSDataTypeFloat32];
-
-        // Create MPS matrices
-        MPSMatrix* matrixA = [[MPSMatrix alloc] initWithBuffer:bufferA descriptor:descA];
-        MPSMatrix* matrixB = [[MPSMatrix alloc] initWithBuffer:bufferB descriptor:descB];
-        MPSMatrix* matrixC = [[MPSMatrix alloc] initWithBuffer:bufferC descriptor:descC];
-
-        // Create matrix multiplication kernel
-        MPSMatrixMultiplication* matmul = [[MPSMatrixMultiplication alloc]
-            initWithDevice:device
-               transposeLeft:transA
-              transposeRight:transB
-                  resultRows:M
-               resultColumns:N
-             interiorColumns:K
-                       alpha:alpha
-                        beta:beta];
-
-        // Create command buffer and encode
-        id<MTLCommandBuffer> commandBuffer = manager.createCommandBuffer();
-        [matmul encodeToCommandBuffer:commandBuffer
-                           leftMatrix:matrixA
-                          rightMatrix:matrixB
-                         resultMatrix:matrixC];
-
-        // Execute and wait
-        [commandBuffer commit];
-        [commandBuffer waitUntilCompleted];
-
-        // Copy result back to NDArray
-        memcpy(c->buffer(), [bufferC contents], cSize);
+static void commitAndWait(id<MTLCommandBuffer> commandBuffer) {
+    [commandBuffer commit];
+    [commandBuffer waitUntilCompleted];
+    if (commandBuffer.status != MTLCommandBufferStatusCompleted) {
+        NSString* reason = commandBuffer.error != nil ? [commandBuffer.error localizedDescription] : nil;
+        THROW_EXCEPTION(reason != nil ? [reason UTF8String] : "MPS gemm: command buffer did not complete");
     }
 }
+
+// ===========================================================================
+// matmul (generic/blas/matmul.cpp + MmulHelper::matmul)
+//   iargs transX, transY, transZ, arithmetic; targs alpha (1), beta (0)
+// Served: same-rank (r >= 2) products with equal batch dims and packed c-order operands, for every
+// batch z = alpha * op(x) op(y) + beta * z. As with the native CPU BLAS path, z is only read when
+// beta != 0. transZ, arithmetic mode 1, vectors and ONNX broadcast stay native (CHECK).
+// ===========================================================================
 
 PLATFORM_IMPL(matmul, ENGINE_MPS) {
     auto a = INPUT_VARIABLE(0);
     auto b = INPUT_VARIABLE(1);
     auto c = OUTPUT_VARIABLE(0);
+    const auto iSize = block.getIArguments()->size();
+    const bool transA = iSize > 0 && INT_ARG(0) != 0;
+    const bool transB = iSize > 1 && INT_ARG(1) != 0;
+    const auto tSize = block.getTArguments()->size();
+    const double alpha = tSize > 0 ? T_ARG(0) : 1.0;
+    const double beta = tSize > 1 ? T_ARG(1) : 0.0;
 
-    if (a->isEmpty() || b->isEmpty()) return sd::Status::OK;
+    @autoreleasepool {
+        auto& manager = mpsUtils::MPSDeviceManager::getInstance();
+        id<MTLDevice> device = manager.getDevice();
+        const NSUInteger M = static_cast<NSUInteger>(c->sizeAt(-2));
+        const NSUInteger N = static_cast<NSUInteger>(c->sizeAt(-1));
+        const NSUInteger K = static_cast<NSUInteger>(transA ? a->sizeAt(-2) : a->sizeAt(-1));
+        const NSUInteger batch = static_cast<NSUInteger>(c->lengthOf() / static_cast<LongType>(M * N));
 
-    // Get transpose flags
-    int transA = 0, transB = 0;
-    if (block.getIArguments()->size() > 0) transA = INT_ARG(0);
-    if (block.getIArguments()->size() > 1) transB = INT_ARG(1);
+        const NSUInteger aBytes = static_cast<NSUInteger>(a->lengthOf()) * sizeof(float);
+        const NSUInteger bBytes = static_cast<NSUInteger>(b->lengthOf()) * sizeof(float);
+        const NSUInteger cBytes = static_cast<NSUInteger>(c->lengthOf()) * sizeof(float);
+        id<MTLBuffer> aBuffer = sharedBuffer(device, aBytes);
+        id<MTLBuffer> bBuffer = sharedBuffer(device, bBytes);
+        id<MTLBuffer> cBuffer = sharedBuffer(device, cBytes);
+        std::memcpy([aBuffer contents], a->buffer(), aBytes);
+        std::memcpy([bBuffer contents], b->buffer(), bBytes);
+        if (beta != 0.0)
+            std::memcpy([cBuffer contents], c->buffer(), cBytes);
+        else
+            std::memset([cBuffer contents], 0, cBytes);
 
-    // Get alpha/beta
-    double alpha = 1.0, beta = 0.0;
-    if (block.getTArguments()->size() > 0) alpha = T_ARG(0);
-    if (block.getTArguments()->size() > 1) beta = T_ARG(1);
+        // Stored shapes: op() is applied by the kernel's transpose flags.
+        MPSMatrix* left = packedMatrices(aBuffer, static_cast<NSUInteger>(a->sizeAt(-2)),
+                                        static_cast<NSUInteger>(a->sizeAt(-1)), batch);
+        MPSMatrix* right = packedMatrices(bBuffer, static_cast<NSUInteger>(b->sizeAt(-2)),
+                                         static_cast<NSUInteger>(b->sizeAt(-1)), batch);
+        MPSMatrix* result = packedMatrices(cBuffer, M, N, batch);
 
-    // Flatten all leading dimensions into one batch dimension, then use the
-    // current pointer-returning NDArray view API for each rank-2 matrix.
-    if (a->rankOf() > 2) {
-        std::vector<LongType> aShape = {-1, a->sizeAt(-2), a->sizeAt(-1)};
-        std::vector<LongType> bShape = {-1, b->sizeAt(-2), b->sizeAt(-1)};
-        std::vector<LongType> cShape = {-1, c->sizeAt(-2), c->sizeAt(-1)};
-        NDArray* aReshape = a->reshape(a->ordering(), aShape);
-        NDArray* bReshape = b->reshape(b->ordering(), bShape);
-        NDArray* cReshape = c->reshape(c->ordering(), cShape, false);
-
-        try {
-            LongType batchSize = aReshape->sizeAt(0);
-            for (LongType i = 0; i < batchSize; i++) {
-                NDArray* aSub = (*aReshape)(i, {0});
-                NDArray* bSub = (*bReshape)(i, {0});
-                NDArray* cSub = (*cReshape)(i, {0});
-                try {
-                    matmulMPS(aSub, bSub, cSub, transA != 0, transB != 0, alpha, beta);
-                } catch (...) {
-                    delete aSub;
-                    delete bSub;
-                    delete cSub;
-                    throw;
-                }
-                delete aSub;
-                delete bSub;
-                delete cSub;
-            }
-        } catch (...) {
-            delete aReshape;
-            delete bReshape;
-            delete cReshape;
-            throw;
-        }
-
-        delete aReshape;
-        delete bReshape;
-        delete cReshape;
-    } else {
-        matmulMPS(a, b, c, transA != 0, transB != 0, alpha, beta);
+        id<MTLCommandBuffer> commandBuffer = manager.createCommandBuffer();
+        if (commandBuffer == nil) THROW_EXCEPTION("MPS matmul: no command buffer");
+        encodeGemm(device, commandBuffer, left, transA, right, transB, result, M, N, K, alpha, beta, 0, batch);
+        commitAndWait(commandBuffer);
+        std::memcpy(c->buffer(), [cBuffer contents], cBytes);
     }
-
-    return sd::Status::OK;
+    return Status::OK;
 }
 
 PLATFORM_CHECK(matmul, ENGINE_MPS) {
+    if (!block.isUseMPS() || !mpsUtils::MPSDeviceManager::getInstance().isAvailable()) return false;
+    const auto iSize = block.getIArguments()->size();
+    if (iSize > 2 && INT_ARG(2) != 0) return false;  // transZ: native operand swap
+    if (iSize > 3 && INT_ARG(3) != 0) return false;  // SERIAL_FMA arithmetic
+    const auto tSize = block.getTArguments()->size();
+    // alpha == 0: a GEMM may skip the product, while 0 * op(x) op(y) is NaN for non-finite inputs.
+    if (tSize > 0 && T_ARG(0) == 0.0) return false;
     auto a = INPUT_VARIABLE(0);
     auto b = INPUT_VARIABLE(1);
-
-    Requirements req("MPS MATMUL OP");
-
-    req.expectTrue(block.isUseMPS(), IS_USE_MPS_MSG);
-    req.expectTrue(mpsUtils::MPSDeviceManager::getInstance().isAvailable(),
-                   "MPS device must be available");
-    req.expectTrue(a->dataType() == DataType::FLOAT32,
-                   "Only float32 is currently supported by MPS matmul");
-    req.expectTrue(a->dataType() == b->dataType(),
-                   "Input arrays must have the same data type");
-    req.expectTrue(mpsUtils::isContiguous(*a), "Input A must be contiguous");
-    req.expectTrue(mpsUtils::isContiguous(*b), "Input B must be contiguous");
-    req.expectFalse(a->isEmpty(), "Input A must not be empty");
-    req.expectFalse(b->isEmpty(), "Input B must not be empty");
-
-    req.logTheSuccess();
-    return req;
+    auto c = OUTPUT_VARIABLE(0);
+    if (a->dataType() != DataType::FLOAT32 || b->dataType() != DataType::FLOAT32 ||
+        c->dataType() != DataType::FLOAT32) return false;
+    if (a->isEmpty() || b->isEmpty() || c->isEmpty()) return false;
+    const int rank = a->rankOf();
+    if (rank < 2 || b->rankOf() != rank || c->rankOf() != rank) return false;
+    const bool transA = iSize > 0 && INT_ARG(0) != 0;
+    const bool transB = iSize > 1 && INT_ARG(1) != 0;
+    const LongType M = transA ? a->sizeAt(-1) : a->sizeAt(-2);
+    const LongType K = transA ? a->sizeAt(-2) : a->sizeAt(-1);
+    const LongType kB = transB ? b->sizeAt(-1) : b->sizeAt(-2);
+    const LongType N = transB ? b->sizeAt(-2) : b->sizeAt(-1);
+    if (K != kB || c->sizeAt(-2) != M || c->sizeAt(-1) != N) return false;
+    LongType batch = 1;
+    for (int d = 0; d < rank - 2; d++) {
+        if (a->sizeAt(d) != c->sizeAt(d) || b->sizeAt(d) != c->sizeAt(d)) return false;
+        batch *= c->sizeAt(d);
+    }
+    if (!mpsUtils::isContiguous(*a) || !mpsUtils::isContiguous(*b) || !mpsUtils::isContiguous(*c)) return false;
+    return batch * M * N * K >= kMpsMinGemmWork;
 }
 
 // ===========================================================================
-// batched_gemm
-// Loop over the batch dimension, applying matmulMPS for each slice.
-// Input shapes: A[bS, M, K], B[bS, K, N], output C[bS, M, N].
-// iArgs: 0=transA, 1=transB
-// tArgs: 0=alpha,  1=beta
+// batched_gemm (generic/blas/batched_gemm.cpp + helpers/cpu/batched_gemm.cpp)
+//   inputs : alpha, beta (empty, one value, or one value per entry), A_0..A_{b-1}, B_0..B_{b-1}
+//   outputs: C_0..C_{b-1} [M, N], C_e = alpha_e * op(A_e) op(B_e) + beta_e * C_e; iargs transA, transB (0/1)
+// Every operand is its logical [rows, cols] matrix and, as in reference BLAS, C is not read when
+// beta == 0. Only 'f'-packed operands are admitted (raw column-major reading == logical shape).
+// A column-major M x N block is the row-major N x M block of C^T, and
+//   C^T = alpha * op(B)^T op(A)^T + beta * C^T,
+// so the kernel runs row-major with left = B's buffer (rows B.sizeAt(1), cols B.sizeAt(0),
+// transposeLeft = transB) and right = A's buffer (rows A.sizeAt(1), cols A.sizeAt(0),
+// transposeRight = transA), result N x M, interior K. beta * C is formed on the host while staging
+// C (zero, without reading C, when beta == 0), and the kernel adds the product with beta = 1, so
+// the beta-term is the native one exactly.
 // ===========================================================================
 
 PLATFORM_IMPL(batched_gemm, ENGINE_MPS) {
-    auto A = INPUT_VARIABLE(0);
-    auto B = INPUT_VARIABLE(1);
-    auto C = OUTPUT_VARIABLE(0);
+    const int batchSize = (block.width() - 2) / 2;
+    const bool transA = INT_ARG(0) != 0;
+    const bool transB = INT_ARG(1) != 0;
+    auto alphas = INPUT_VARIABLE(0);
+    auto betas = INPUT_VARIABLE(1);
+    auto firstA = INPUT_VARIABLE(2);
+    auto firstB = INPUT_VARIABLE(2 + batchSize);
+    const NSUInteger M = static_cast<NSUInteger>(transA ? firstA->sizeAt(1) : firstA->sizeAt(0));
+    const NSUInteger K = static_cast<NSUInteger>(transA ? firstA->sizeAt(0) : firstA->sizeAt(1));
+    const NSUInteger N = static_cast<NSUInteger>(transB ? firstB->sizeAt(0) : firstB->sizeAt(1));
+    const NSUInteger aLength = static_cast<NSUInteger>(firstA->lengthOf());
+    const NSUInteger bLength = static_cast<NSUInteger>(firstB->lengthOf());
+    const NSUInteger cLength = M * N;
 
-    if (A->isEmpty() || B->isEmpty()) return sd::Status::OK;
+    std::vector<NDArray*> outputs(batchSize);
+    for (int p = 0; p < batchSize; p++) outputs[p] = OUTPUT_VARIABLE(p);
 
-    bool transA = block.getIArguments()->size() > 0 ? (bool)INT_ARG(0) : false;
-    bool transB = block.getIArguments()->size() > 1 ? (bool)INT_ARG(1) : false;
-    double alpha = block.getTArguments()->size() > 0 ? T_ARG(0) : 1.0;
-    double beta  = block.getTArguments()->size() > 1 ? T_ARG(1) : 0.0;
-
-    sd::LongType rank = A->rankOf();
-    sd::LongType bS   = (rank >= 3) ? A->sizeAt(0) : 1;
-    sd::LongType M    = transA ? A->sizeAt(-1) : A->sizeAt(-2);
-    sd::LongType K    = transA ? A->sizeAt(-2) : A->sizeAt(-1);
-    sd::LongType N    = transB ? B->sizeAt(-2) : B->sizeAt(-1);
-
-    if (rank == 2) {
-        matmulMPS(A, B, C, transA, transB, alpha, beta);
-    } else {
-        for (sd::LongType i = 0; i < bS; i++) {
-            NDArray* aSlice = (*A)(i, {0});
-            NDArray* bSlice = (*B)(i, {0});
-            NDArray* cSlice = (*C)(i, {0});
-            try {
-                matmulMPS(aSlice, bSlice, cSlice, transA, transB, alpha, beta);
-            } catch (...) {
-                delete aSlice;
-                delete bSlice;
-                delete cSlice;
-                throw;
+    @autoreleasepool {
+        auto& manager = mpsUtils::MPSDeviceManager::getInstance();
+        id<MTLDevice> device = manager.getDevice();
+        const NSUInteger batch = static_cast<NSUInteger>(batchSize);
+        id<MTLBuffer> aBuffer = sharedBuffer(device, batch * aLength * sizeof(float));
+        id<MTLBuffer> bBuffer = sharedBuffer(device, batch * bLength * sizeof(float));
+        id<MTLBuffer> cBuffer = sharedBuffer(device, batch * cLength * sizeof(float));
+        auto* aDevice = static_cast<float*>([aBuffer contents]);
+        auto* bDevice = static_cast<float*>([bBuffer contents]);
+        auto* cDevice = static_cast<float*>([cBuffer contents]);
+        std::vector<float> alpha(batchSize);
+        for (int p = 0; p < batchSize; p++) {
+            std::memcpy(aDevice + p * aLength, INPUT_VARIABLE(2 + p)->buffer(), aLength * sizeof(float));
+            std::memcpy(bDevice + p * bLength, INPUT_VARIABLE(2 + batchSize + p)->buffer(), bLength * sizeof(float));
+            alpha[p] = alphas->lengthOf() == 1 ? alphas->e<float>(0) : alphas->e<float>(p);
+            const float beta = betas->lengthOf() == 1 ? betas->e<float>(0) : betas->e<float>(p);
+            float* staged = cDevice + p * cLength;
+            if (beta == 0.0f) {
+                std::memset(staged, 0, cLength * sizeof(float));
+            } else {
+                const float* c = outputs[p]->bufferAsT<float>();
+                for (NSUInteger i = 0; i < cLength; i++) staged[i] = beta * c[i];
             }
-            delete aSlice;
-            delete bSlice;
-            delete cSlice;
         }
-    }
 
-    return sd::Status::OK;
+        MPSMatrix* left = packedMatrices(bBuffer, static_cast<NSUInteger>(firstB->sizeAt(1)),
+                                        static_cast<NSUInteger>(firstB->sizeAt(0)), batch);
+        MPSMatrix* right = packedMatrices(aBuffer, static_cast<NSUInteger>(firstA->sizeAt(1)),
+                                         static_cast<NSUInteger>(firstA->sizeAt(0)), batch);
+        MPSMatrix* result = packedMatrices(cBuffer, N, M, batch);
+
+        id<MTLCommandBuffer> commandBuffer = manager.createCommandBuffer();
+        if (commandBuffer == nil) THROW_EXCEPTION("MPS batched_gemm: no command buffer");
+        // One kernel per run of equal alphas (a single run for the usual scalar alpha).
+        for (int start = 0; start < batchSize;) {
+            int end = start + 1;
+            while (end < batchSize && alpha[end] == alpha[start]) end++;
+            encodeGemm(device, commandBuffer, left, transB, right, transA, result, N, M, K, alpha[start], 1.0,
+                       static_cast<NSUInteger>(start), static_cast<NSUInteger>(end - start));
+            start = end;
+        }
+        commitAndWait(commandBuffer);
+        for (int p = 0; p < batchSize; p++)
+            std::memcpy(outputs[p]->buffer(), cDevice + p * cLength, cLength * sizeof(float));
+    }
+    return Status::OK;
 }
 
 PLATFORM_CHECK(batched_gemm, ENGINE_MPS) {
-    auto A = INPUT_VARIABLE(0);
-    auto B = INPUT_VARIABLE(1);
-    auto C = OUTPUT_VARIABLE(0);
+    if (!block.isUseMPS() || !mpsUtils::MPSDeviceManager::getInstance().isAvailable()) return false;
+    if (block.width() < 4 || (block.width() - 2) % 2 != 0) return false;
+    if (block.getIArguments()->size() < 2) return false;
+    const auto transAArg = INT_ARG(0), transBArg = INT_ARG(1);
+    if ((transAArg != 0 && transAArg != 1) || (transBArg != 0 && transBArg != 1)) return false;
+    const bool transA = transAArg == 1, transB = transBArg == 1;
+    const int batchSize = (block.width() - 2) / 2;
 
-    Requirements req("MPS BATCHED_GEMM OP");
+    auto alphas = INPUT_VARIABLE(0);
+    auto betas = INPUT_VARIABLE(1);
+    if (alphas->isEmpty() || betas->isEmpty() || !alphas->isR() || !betas->isR()) return false;
+    if ((alphas->lengthOf() != 1 && alphas->lengthOf() != batchSize) ||
+        (betas->lengthOf() != 1 && betas->lengthOf() != batchSize)) return false;
+    // alpha == 0: native does not form the product (reference BLAS), while this kernel would form
+    // 0 * (A.B) (NaN for non-finite A/B), so those entries stay with native.
+    for (LongType p = 0; p < alphas->lengthOf(); p++)
+        if (alphas->e<float>(p) == 0.0f) return false;
 
-    req.expectTrue(block.isUseMPS(), IS_USE_MPS_MSG);
-    req.expectTrue(mpsUtils::MPSDeviceManager::getInstance().isAvailable(),
-                   "MPS device must be available");
-    req.expectTrue(A->dataType() == DataType::FLOAT32,
-                   "Only float32 is currently supported by MPS batched_gemm");
-    req.expectTrue(A->dataType() == B->dataType(),
-                   "Input arrays must have the same data type");
-    req.expectTrue(mpsUtils::isContiguous(*A), "Input A must be contiguous");
-    req.expectTrue(mpsUtils::isContiguous(*B), "Input B must be contiguous");
-    req.expectFalse(A->isEmpty(), "Input A must not be empty");
-    req.expectFalse(B->isEmpty(), "Input B must not be empty");
-    req.expectTrue(A->rankOf() >= 2 && A->rankOf() <= 3,
-                   "batched_gemm expects rank 2 or 3 inputs");
+    auto firstA = INPUT_VARIABLE(2);
+    auto firstB = INPUT_VARIABLE(2 + batchSize);
+    if (firstA->rankOf() != 2 || firstB->rankOf() != 2) return false;
+    const LongType M = transA ? firstA->sizeAt(1) : firstA->sizeAt(0);
+    const LongType K = transA ? firstA->sizeAt(0) : firstA->sizeAt(1);
+    const LongType kB = transB ? firstB->sizeAt(1) : firstB->sizeAt(0);
+    const LongType N = transB ? firstB->sizeAt(0) : firstB->sizeAt(1);
+    if (M <= 0 || N <= 0 || K <= 0 || K != kB) return false;
 
-    req.logTheSuccess();
-    return req;
+    const auto packedF = [](NDArray* x) { return x->ordering() == 'f' && isPackedLegacyShape(x->shapeInfo()); };
+    for (int p = 0; p < batchSize; p++) {
+        auto a = INPUT_VARIABLE(2 + p);
+        auto b = INPUT_VARIABLE(2 + batchSize + p);
+        auto c = OUTPUT_VARIABLE(p);
+        if (a->dataType() != DataType::FLOAT32 || b->dataType() != DataType::FLOAT32 ||
+            c->dataType() != DataType::FLOAT32) return false;
+        if (!a->isSameShape(firstA) || !b->isSameShape(firstB) || c->rankOf() != 2 || c->sizeAt(0) != M ||
+            c->sizeAt(1) != N) return false;
+        if (!packedF(a) || !packedF(b) || !packedF(c)) return false;
+    }
+    return static_cast<LongType>(batchSize) * M * N * K >= kMpsMinGemmWork;
 }
 
 #endif  // HAVE_MPS

@@ -55,6 +55,7 @@
 //
 
 #include <cuda_runtime.h>
+#include <helpers/DebugHelper.h>
 #include <memory/cuda/CudaMemoryPool.h>
 #include <ops/declarable/helpers/sparse_add.h>
 #include <system/op_boilerplate.h>
@@ -289,37 +290,48 @@ static void csrAddCuda_(NDArray& aValues, NDArray& aColIdx, NDArray& aRowPtr,
       NDArray& srcRowPtr = (aNnz == 0) ? bRowPtr : aRowPtr;
       const sd::LongType srcNnz = (aNnz == 0) ? bNnz : aNnz;
 
+      // Pool-aware stream-ordered D2D copy on the launch stream.
+      auto copyD2D = [stream](void* dst, const void* src, size_t bytes, const char* what) {
+        const cudaError_t s = sd::memory::CudaMemoryPool::memcpyAsync(dst, src, bytes,
+                                                                     cudaMemcpyDeviceToDevice, *stream);
+        if (s != cudaSuccess)
+          THROW_EXCEPTION(("csr_add: " + std::string(what) + " device copy failed: " +
+                           std::string(cudaGetErrorString(s))).c_str());
+      };
+
       // Values: both dtype X, direct D2D copy.
-      cudaMemcpyAsync(cValues.specialBuffer(), srcValues.specialBuffer(),
-                      static_cast<size_t>(srcNnz) * sizeof(X),
-                      cudaMemcpyDeviceToDevice, *stream);
+      copyD2D(cValues.specialBuffer(), srcValues.specialBuffer(),
+              static_cast<size_t>(srcNnz) * sizeof(X), "values");
 
       // Index arrays: src dtype is I, output is always INT32 per op contract.
       if constexpr (sizeof(I) == 4) {
         // I == INT32: direct D2D copy for both colIdx and rowPtr.
-        cudaMemcpyAsync(cColIdx.specialBuffer(), srcColIdx.specialBuffer(),
-                        static_cast<size_t>(srcNnz) * sizeof(int),
-                        cudaMemcpyDeviceToDevice, *stream);
-        cudaMemcpyAsync(cRowPtr.specialBuffer(), srcRowPtr.specialBuffer(),
-                        static_cast<size_t>(m + 1) * sizeof(int),
-                        cudaMemcpyDeviceToDevice, *stream);
+        copyD2D(cColIdx.specialBuffer(), srcColIdx.specialBuffer(),
+                static_cast<size_t>(srcNnz) * sizeof(int), "column indices");
+        copyD2D(cRowPtr.specialBuffer(), srcRowPtr.specialBuffer(),
+                static_cast<size_t>(m + 1) * sizeof(int), "row pointers");
       } else {
         // I == INT64: cast on-device to INT32, then D2D copy (no host round-trip).
         std::unique_ptr<NDArray> srcColIdxI32(srcColIdx.cast(sd::DataType::INT32));
         std::unique_ptr<NDArray> srcRowPtrI32(srcRowPtr.cast(sd::DataType::INT32));
         // cast() ran a CUDA kernel; make the device buffers visible as reads.
         NDArray::prepareSpecialUse({}, {srcColIdxI32.get(), srcRowPtrI32.get()});
-        cudaMemcpyAsync(cColIdx.specialBuffer(), srcColIdxI32->specialBuffer(),
-                        static_cast<size_t>(srcNnz) * sizeof(int),
-                        cudaMemcpyDeviceToDevice, *stream);
-        cudaMemcpyAsync(cRowPtr.specialBuffer(), srcRowPtrI32->specialBuffer(),
-                        static_cast<size_t>(m + 1) * sizeof(int),
-                        cudaMemcpyDeviceToDevice, *stream);
+        copyD2D(cColIdx.specialBuffer(), srcColIdxI32->specialBuffer(),
+                static_cast<size_t>(srcNnz) * sizeof(int), "column indices");
+        copyD2D(cRowPtr.specialBuffer(), srcRowPtrI32->specialBuffer(),
+                static_cast<size_t>(m + 1) * sizeof(int), "row pointers");
+        NDArray::registerSpecialUse({}, {srcColIdxI32.get(), srcRowPtrI32.get()});
       }
     }
     // Both-empty: cRowPtr/cColIdx/cValues are pre-zeroed/length-0; nothing to do.
     return;
   }
+
+  // cusparseXcsrgeam2Nnz runs in HOST pointer mode below and returns nnzC to the host
+  // (a library-internal host readback used to validate the shape-function nnz). That
+  // readback is illegal inside CUDA stream capture, so reject capture explicitly.
+  if (sd::DebugHelper::inGraphCapture(stream))
+    THROW_EXCEPTION("csr_add: cuSPARSE csrgeam2 reads the output nnz back on the host and cannot run under CUDA graph capture");
 
   // Use host-side pointer mode so alpha/beta and nnzC are plain host values.
   checkGeam(cusparseSetPointerMode(*handle, CUSPARSE_POINTER_MODE_HOST),

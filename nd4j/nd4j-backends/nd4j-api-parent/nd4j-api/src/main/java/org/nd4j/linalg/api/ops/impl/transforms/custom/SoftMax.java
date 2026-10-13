@@ -42,7 +42,8 @@ public class SoftMax extends BaseDynamicTransformOp {
         super();
     }
 
-    private int dimension = 1;
+    //the native op defaults a missing INT_ARG(0) to the last axis; the gradient has to use the same axis
+    private int dimension = -1;
 
     public SoftMax(SameDiff sameDiff, SDVariable[] args) {
         super(sameDiff, args, false);
@@ -101,6 +102,15 @@ public class SoftMax extends BaseDynamicTransformOp {
         return "Softmax";
     }
 
+
+    @Override
+    public void configureFromArguments() {
+        super.configureFromArguments();
+        //imported and deserialized ops carry the axis only as INT_ARG(0)
+        if (!iArguments.isEmpty()) {
+            this.dimension = iArguments.get(0).intValue();
+        }
+    }
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> i_v) {

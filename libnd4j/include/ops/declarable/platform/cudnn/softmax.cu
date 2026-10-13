@@ -39,32 +39,12 @@ static void softmaxCUDNN(const LaunchContext* context, NDArray* input, NDArray* 
   auto stream = cudnnCaptureAwareStream(context->getCudaStream());
   CHECK_CUDNN_FAILURE(cudnnSetStream(*handle, stream));
 
-  const cudnnDataType_t dataType = cudnnDataType(input->dataType());
-
   const int rank = input->rankOf();
   const int dim = dimension < 0 ? rank + dimension : dimension;
 
-  // For cuDNN softmax, we need to reshape the tensor to 4D
-  // The dimension we want to apply softmax on should be the channel dimension (C)
-  // Shape should be: [N, C, H, W] where softmax is applied along C
-
-  // Calculate the dimensions for the 4D tensor
-  LongType N = 1;  // batch dimension (everything before the softmax dim)
-  LongType C = input->sizeAt(dim);  // the dimension to apply softmax on
-  LongType H = 1;  // height (everything after the softmax dim)
-  LongType W = 1;  // width (always 1 for this reshaping)
-
-  for (int i = 0; i < dim; i++) {
-    N *= input->sizeAt(i);
-  }
-  for (int i = dim + 1; i < rank; i++) {
-    H *= input->sizeAt(i);
-  }
-
-  // Set up tensor descriptors
+  // softmax axis in descriptor slot C; dense arrays collapse, others keep their real strides (setCudnnSoftmaxTensors)
   CudnnTensor x, z;
-  x.set4D(CUDNN_TENSOR_NCHW, dataType, static_cast<int>(N), static_cast<int>(C), static_cast<int>(H), static_cast<int>(W));
-  z.set4D(CUDNN_TENSOR_NCHW, dataType, static_cast<int>(N), static_cast<int>(C), static_cast<int>(H), static_cast<int>(W));
+  setCudnnSoftmaxTensors({input, output}, {&x, &z}, dim);
 
   // Scaling factors — MUST be static so their addresses persist for CUDA graph replay.
   // During graph capture, cuDNN records H2D memcpy nodes from these host addresses.
@@ -86,10 +66,6 @@ static void softmaxCUDNN(const LaunchContext* context, NDArray* input, NDArray* 
 
   // During CUDA graph capture, stream synchronization is illegal (error 900).
   // Operations are only being recorded, not executed — nothing to synchronize.
-  if (!tl_graphExecutionActive && !tl_dspReplayActive) {
-    auto cudaErr = cudaStreamSynchronize(stream);
-    if (cudaErr != 0) { std::string msg = "softmaxCUDNN: cudaStreamSynchronize failed!; Error code: [" + std::to_string(cudaErr) + "]"; THROW_EXCEPTION(msg.c_str()); }
-  }
 
   NDArray::registerSpecialUse({output}, {input});
 }
@@ -103,29 +79,11 @@ static void softmaxBpCUDNN(const LaunchContext* context, NDArray* input, NDArray
   auto stream = cudnnCaptureAwareStream(context->getCudaStream());
   CHECK_CUDNN_FAILURE(cudnnSetStream(*handle, stream));
 
-  const cudnnDataType_t dataType = cudnnDataType(input->dataType());
-
   const int rank = input->rankOf();
   const int dim = dimension < 0 ? rank + dimension : dimension;
 
-  // Calculate the dimensions for the 4D tensor (same as forward pass)
-  LongType N = 1;
-  LongType C = input->sizeAt(dim);
-  LongType H = 1;
-  LongType W = 1;
-
-  for (int i = 0; i < dim; i++) {
-    N *= input->sizeAt(i);
-  }
-  for (int i = dim + 1; i < rank; i++) {
-    H *= input->sizeAt(i);
-  }
-
-  // Set up tensor descriptors
   CudnnTensor y, dy, dx;
-  y.set4D(CUDNN_TENSOR_NCHW, dataType, static_cast<int>(N), static_cast<int>(C), static_cast<int>(H), static_cast<int>(W));
-  dy.set4D(CUDNN_TENSOR_NCHW, dataType, static_cast<int>(N), static_cast<int>(C), static_cast<int>(H), static_cast<int>(W));
-  dx.set4D(CUDNN_TENSOR_NCHW, dataType, static_cast<int>(N), static_cast<int>(C), static_cast<int>(H), static_cast<int>(W));
+  setCudnnSoftmaxTensors({softmaxOutput, gradO, gradI}, {&y, &dy, &dx}, dim);
 
   // Scaling factors — MUST be static for CUDA graph replay safety (see forward pass comment).
   static const float alpha32 = 1.0f, beta32 = 0.0f;
@@ -142,10 +100,6 @@ static void softmaxBpCUDNN(const LaunchContext* context, NDArray* input, NDArray
                            dy, gradO->specialBuffer(),
                            ptrBeta, dx, gradI->specialBuffer()));
 
-  if (!tl_graphExecutionActive && !tl_dspReplayActive) {
-    auto cudaErr = cudaStreamSynchronize(stream);
-    if (cudaErr != 0) { std::string msg = "softmaxBpCUDNN: cudaStreamSynchronize failed!; Error code: [" + std::to_string(cudaErr) + "]"; THROW_EXCEPTION(msg.c_str()); }
-  }
 
   NDArray::registerSpecialUse({gradI}, {softmaxOutput, gradO});
 }
@@ -177,15 +131,12 @@ PLATFORM_CHECK(softmax, ENGINE_CUDA) {
   const int dim = block.getIArguments()->size() > 0 ? INT_ARG(0) : rank - 1;
 
   Requirements req("CUDNN SOFTMAX OP");
-  // cuDNN softmax supports FLOAT16, FLOAT32, FLOAT64
+  // one dtype in {HALF, FLOAT32, DOUBLE} (descriptors and scaling factors follow it); a negative dim goes to native
   req.expectIn(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0), {HALF, FLOAT32, DOUBLE}) &&
-  req.expectIn(makeInfoVariable(output->dataType(), TYPE_MSG_OUTPUT0), {HALF, FLOAT32, DOUBLE}) &&
-  // Ensure the tensor can be reshaped to 4D for cuDNN
-  req.expectGreaterEq(makeInfoVariable(rank, RANK_MSG_INPUT0), 1) &&
-  req.expectLess(makeInfoVariable(dim, "dimension"), rank) &&
-  req.expectGreaterEq(makeInfoVariable(dim, "dimension"), 0) &&
-  // cuDNN has limits on tensor dimensions
-  req.expectLessEq(makeInfoVariable(input->lengthOf(), LENGTH_MSG_INPUT0), static_cast<LongType>(INT_MAX));
+      req.expectEq(makeInfoVariable(output->dataType(), TYPE_MSG_OUTPUT0),
+                   makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0)) &&
+      req.expectTrue(makeInfoVariable(cudnnSoftmaxDescribable({input, output}, dim), "SOFTMAX_LAYOUT"),
+                     "same shape; dense row-major (any rank) or rank <= 4 with representable strides; dim in range");
 
   req.logTheSuccess();
   return req;
@@ -222,15 +173,14 @@ PLATFORM_CHECK(softmax_bp, ENGINE_CUDA) {
   const int dim = block.getIArguments()->size() > 0 ? INT_ARG(0) : rank - 1;
 
   Requirements req("CUDNN SOFTMAX_BP OP");
-  // cuDNN softmax supports FLOAT16, FLOAT32, FLOAT64
-  req.expectIn(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0), {HALF, FLOAT32, DOUBLE}) &&
   req.expectIn(makeInfoVariable(gradO->dataType(), TYPE_MSG_INPUT1), {HALF, FLOAT32, DOUBLE}) &&
-  req.expectIn(makeInfoVariable(softmaxOutput->dataType(), TYPE_MSG_INPUT2), {HALF, FLOAT32, DOUBLE}) &&
-  req.expectIn(makeInfoVariable(gradI->dataType(), TYPE_MSG_OUTPUT0), {HALF, FLOAT32, DOUBLE}) &&
-  req.expectGreaterEq(makeInfoVariable(rank, RANK_MSG_INPUT0), 1) &&
-  req.expectLess(makeInfoVariable(dim, "dimension"), rank) &&
-  req.expectGreaterEq(makeInfoVariable(dim, "dimension"), 0) &&
-  req.expectLessEq(makeInfoVariable(input->lengthOf(), LENGTH_MSG_INPUT0), static_cast<LongType>(INT_MAX));
+      req.expectEq(makeInfoVariable(softmaxOutput->dataType(), TYPE_MSG_INPUT2),
+                   makeInfoVariable(gradO->dataType(), TYPE_MSG_INPUT1)) &&
+      req.expectEq(makeInfoVariable(gradI->dataType(), TYPE_MSG_OUTPUT0),
+                   makeInfoVariable(gradO->dataType(), TYPE_MSG_INPUT1)) &&
+      req.expectEq(makeInfoVariable(rank, RANK_MSG_INPUT0), makeInfoVariable(gradO->rankOf(), RANK_MSG_INPUT1)) &&
+      req.expectTrue(makeInfoVariable(cudnnSoftmaxDescribable({softmaxOutput, gradO, gradI}, dim), "SOFTMAX_LAYOUT"),
+                     "same shape; dense row-major (any rank) or rank <= 4 with representable strides; dim in range");
 
   req.logTheSuccess();
   return req;

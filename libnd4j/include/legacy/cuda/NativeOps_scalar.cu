@@ -104,7 +104,7 @@ void execScalarBoolTad(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x, O
     x->registerSpecialUse({z}, {x, scalar});
     dimension->registerSpecialUse({}, {dimension});
   } catch (std::exception &e) {
-    sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
+    safeSetErrorContext(1, e.what());
   }
 }
 

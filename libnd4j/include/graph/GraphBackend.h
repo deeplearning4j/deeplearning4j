@@ -46,10 +46,22 @@ enum class GraphExecutionMode : int;
 struct GraphCompilationPolicy {
   bool runtimeCompilationAllowed = true;
   std::string runtimeArtifactDirectory;
+  // Explicit offline-generation destination, NEVER inferred from a runtime
+  // bundle path: published provider artifacts must remain immutable even when
+  // a desktop runtime allows JIT. Empty for every ordinary plan/session.
+  std::string artifactOutputDirectory{};
 
   bool requiresPrecompiledArtifact() const {
     return !runtimeCompilationAllowed;
   }
+
+  /**
+   * Policy of an op invoked outside any plan/session (direct exec, NDArray and
+   * helper entry points): kernels lower on demand, no bundle is consulted and
+   * nothing is exported. Plans, decode sessions and bundle generation must
+   * pass their own policy instead.
+   */
+  static GraphCompilationPolicy standaloneEagerOp() { return {true, {}, {}}; }
 };
 
 /**
@@ -68,9 +80,13 @@ struct GraphBackendRequest {
   std::string deviceCompilationCacheDirectory;
   // Content-addressed model identity mixed into every persistent artifact key.
   std::string deviceCompilationCacheModelKey;
+  // Explicit offline bundle-generation destination (see
+  // GraphCompilationPolicy::artifactOutputDirectory). Empty for ordinary plans.
+  std::string artifactOutputDirectory{};
 
   GraphCompilationPolicy compilationPolicy() const {
-    return {runtimeCompilationAllowed, runtimeArtifactDirectory};
+    return {runtimeCompilationAllowed, runtimeArtifactDirectory,
+            artifactOutputDirectory};
   }
 };
 
@@ -115,6 +131,10 @@ struct GraphBackendPlanningPolicy {
   // plan may enter replay steady state. This is a backend property, not a CPU/GPU
   // distinction; direct graph runtimes leave it false.
   bool requiresPlatformReplayHandle = false;
+  // A single captured artifact cannot order live host work between its kernels.
+  // Backends without an ordered mixed-unit lifecycle require device-capture-safe
+  // segment boundaries; the plan retains host work as an explicit native unit.
+  bool requiresCaptureSafeNativeRanges = false;
   GraphBackendArtifactKind artifactKind =
       GraphBackendArtifactKind::UNSPECIFIED;
   // True when successful backend execution leaves every framework output slot

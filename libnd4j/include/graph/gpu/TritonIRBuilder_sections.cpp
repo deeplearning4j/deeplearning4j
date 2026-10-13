@@ -157,16 +157,48 @@ std::vector<KernelSection> TritonIRBuilder::identifySections(
     return KernelSectionType::STRIDED_SLICE;
   };
 
+  // emitScatterNdSection gives every output lane a scan over all U index rows
+  // (outLen * U tuple tests). The native helper (helpers/cuda/scatter.cu) groups
+  // the rows by target instead: seed outLen, keys U * D, bitonic sort
+  // ~U * ceil(log2 U)^2 compare-exchanges, ordered fold U * S. Both produce the
+  // same bits (row-order fold in the AccT carry, one rounding). The fused
+  // section is kept only while its scan costs no more than the grouped path;
+  // shapes that cannot be resolved yet go native, whose cost is bounded.
+  auto scatterSectionScanAffordable = [&](const NativeSlot& slot) -> bool {
+    ScatterNdOperands operands;
+    if (!scatterNdOperandsForSlot(slot, operands) || slot.wiring.inputSourceIndices == nullptr ||
+        slot.wiring.outputSlotIndices == nullptr) {
+      return false;
+    }
+    NDArray* indices = resolveArray(slot.wiring.inputSourceIndices[operands.indicesInput]);
+    NDArray* output = resolveArray(slot.wiring.outputSlotIndices[0]);
+    if (indices == nullptr || output == nullptr || indices->rankOf() < 1) return false;
+    const LongType depth = indices->sizeAt(-1);
+    if (depth < 1 || depth > output->rankOf()) return false;
+    const LongType rows = indices->lengthOf() / depth;
+    const LongType outLen = output->lengthOf();
+    if (rows <= 1) return true;
+    LongType slice = 1;
+    for (int d = static_cast<int>(depth); d < output->rankOf(); ++d) slice *= output->sizeAt(d);
+    LongType log2Rows = 0;
+    while ((LongType{1} << log2Rows) < rows) ++log2Rows;
+    const double scan = static_cast<double>(outLen) * static_cast<double>(rows);
+    const double grouped = static_cast<double>(outLen) +
+                           static_cast<double>(rows) *
+                               static_cast<double>(slice + depth + log2Rows * log2Rows);
+    return scan <= grouped;
+  };
+
   auto dataMovementSectionType = [&](const NativeSlot& slot) -> KernelSectionType {
-    const std::string op = normalizeOpToken(slot.ident.opName);
+    const std::string op = tritonOpKey(slot);
     KernelSectionType type = KernelSectionType::SHAPE_MANIPULATION;
-    if (op == "gathernd") {
+    if (op == "gather_nd") {
       type = KernelSectionType::GATHER_ND;
     } else if (op == "gather") {
       type = KernelSectionType::GATHER;
     } else if (op == "concat") {
       type = KernelSectionType::CONCAT;
-    } else if (op == "splitv") {
+    } else if (op == "split_v") {
       type = KernelSectionType::SPLIT_V;
     } else if (op == "split") {
       type = KernelSectionType::SPLIT;
@@ -174,11 +206,11 @@ std::vector<KernelSection> TritonIRBuilder::identifySections(
       type = KernelSectionType::STACK;
     } else if (op == "tile") {
       type = KernelSectionType::TILE;
-    } else if (op == "scatterndupdate") {
-      type = KernelSectionType::SCATTER_ND_UPDATE;
-    } else if (op == "scatternd") {
-      type = KernelSectionType::SCATTER_ND;
-    } else if (op == "slice" || op == "stridedslice") {
+    } else if (op == "scatter_nd_update") {
+      if (scatterSectionScanAffordable(slot)) type = KernelSectionType::SCATTER_ND_UPDATE;
+    } else if (op == "scatter_nd") {
+      if (scatterSectionScanAffordable(slot)) type = KernelSectionType::SCATTER_ND;
+    } else if (op == "slice" || op == "strided_slice") {
       type = sliceSectionType(slot);
     }
     // broadcast_to is handled via the op table as IDENTITY category, which maps to
@@ -291,20 +323,28 @@ std::vector<KernelSection> TritonIRBuilder::identifySections(
 
   auto isPlanOwnedOnnxMha = [](const NativeSlot& slot) {
     return slot.wiring.numInputs > 6
-        && slot.ident.opName.find("onnx_multi_head_attention") != std::string::npos;
+        && tritonOpKey(slot) == "onnx_multi_head_attention";
   };
 
-  auto firstCat = getOpCategory(slots[startSlot].ident.opName);
-  // Reclassify TERNARY ops with < 3 inputs (e.g., 1-input Where = coordinate
-  // extraction, not element-wise select).  These are data-dependent and cannot
-  // be compiled by Triton — they must stay in native ordered execution.
-  if (firstCat == TritonOpCategory::TERNARY && slots[startSlot].wiring.numInputs < 3) {
-    firstCat = TritonOpCategory::UNSUPPORTED;
-  }
-  if (isPlanOwnedOnnxMha(slots[startSlot])) {
-    firstCat = TritonOpCategory::UNSUPPORTED;
-  }
-  currentSection.type = categoryToSectionType(firstCat, slots[startSlot]);
+  // The category a slot is sectioned by. buildModule lowers a slot only through
+  // a mapping isTritonMappable admits; an op that OpCategoryTable.h merely
+  // categorizes (size_at, rank, ...) would otherwise land in a section its type
+  // admits for compilation and fail the module build. Frozen constant slots are
+  // loaded from their buffers, not lowered, so they keep their category.
+  auto sectionCategory = [&](const NativeSlot& slot) -> TritonOpCategory {
+    if (!slot.frozenConstantSlot() && !isTritonMappable(slot.ident.opName)) {
+      return TritonOpCategory::UNSUPPORTED;
+    }
+    if (isPlanOwnedOnnxMha(slot)) return TritonOpCategory::UNSUPPORTED;
+    const auto cat = getOpCategory(slot.ident.opName);
+    // TERNARY ops with < 3 inputs (e.g., 1-input Where = coordinate extraction,
+    // not element-wise select) are data-dependent and cannot be compiled by
+    // Triton — they must stay in native ordered execution.
+    if (cat == TritonOpCategory::TERNARY && slot.wiring.numInputs < 3) return TritonOpCategory::UNSUPPORTED;
+    return cat;
+  };
+
+  currentSection.type = categoryToSectionType(sectionCategory(slots[startSlot]), slots[startSlot]);
 
   // Track the element count for the current element-wise section.
   // All ops in the same section must have compatible element counts for
@@ -424,7 +464,7 @@ std::vector<KernelSection> TritonIRBuilder::identifySections(
     return true;
   };
 
-  auto getPermutationForSlot = [](const NativeSlot& slot, const std::string& opLower,
+  auto getPermutationForSlot = [](const NativeSlot& slot, const std::string& opKey,
                                   int rank) -> std::vector<int> {
     std::vector<int> permutation;
     if (slot.args.numIArgs > 0 && slot.args.iArgs != nullptr) {
@@ -433,7 +473,7 @@ std::vector<KernelSection> TritonIRBuilder::identifySections(
         permutation.push_back(static_cast<int>(slot.args.iArgs[d]));
       }
     }
-    if (permutation.empty() && opLower == "transpose") {
+    if (permutation.empty() && opKey == "transpose") {
       permutation.reserve(rank);
       for (int d = rank - 1; d >= 0; d--) {
         permutation.push_back(d);
@@ -487,15 +527,14 @@ std::vector<KernelSection> TritonIRBuilder::identifySections(
       return false;
     }
 
-    std::string opLower = slot.ident.opName;
-    std::transform(opLower.begin(), opLower.end(), opLower.begin(), ::tolower);
-    bool isPermuteLike = (opLower == "permute" || opLower == "transpose");
+    const std::string opKey = tritonOpKey(slot);
+    bool isPermuteLike = (opKey == "permute" || opKey == "transpose");
 
     if (!isPermuteLike) {
       return inputShape == outputShape;
     }
 
-    std::vector<int> permutation = getPermutationForSlot(slot, opLower,
+    std::vector<int> permutation = getPermutationForSlot(slot, opKey,
                                                          static_cast<int>(inputShape.size()));
     if (permutation.size() != inputShape.size()) return false;
 
@@ -521,15 +560,7 @@ std::vector<KernelSection> TritonIRBuilder::identifySections(
   }
 
   for (int i = startSlot; i <= endSlot; i++) {
-    auto cat = getOpCategory(slots[i].ident.opName);
-    // Reclassify TERNARY ops with < 3 inputs as non-compilable
-    if (cat == TritonOpCategory::TERNARY && slots[i].wiring.numInputs < 3) {
-      cat = TritonOpCategory::UNSUPPORTED;
-    }
-    if (isPlanOwnedOnnxMha(slots[i])) {
-      cat = TritonOpCategory::UNSUPPORTED;
-    }
-    auto sectionType = categoryToSectionType(cat, slots[i]);
+    auto sectionType = categoryToSectionType(sectionCategory(slots[i]), slots[i]);
 
     // Check if this is a shape manipulation op
     bool isShapeOp = (sectionType == KernelSectionType::SHAPE_MANIPULATION);
@@ -688,7 +719,7 @@ std::vector<KernelSection> TritonIRBuilder::identifySections(
     if (!startNewSection && currentSection.numOps > 0) {
       // Check if this is a gather/concat ladder pattern
       bool isGatherConcatLadder = false;
-      const auto prevType = categoryToSectionType(getOpCategory(slots[i - 1].ident.opName), slots[i - 1]);
+      const auto prevType = categoryToSectionType(sectionCategory(slots[i - 1]), slots[i - 1]);
       const auto curType = sectionType;
 
       if ((isGatherLikeSectionType(prevType) && isConcatLikeSectionType(curType)) ||
@@ -1003,6 +1034,34 @@ std::vector<KernelSection> TritonIRBuilder::identifySections(
       return true;
     };
 
+    // An absorbed epilogue runs in its producer output's lane space
+    // (buildSectionedModule): every epilogue output spans it and every operand
+    // broadcasts to it, or the module build fails. An epilogue that provably
+    // does not fit stays its own ELEMENTWISE section over its own output domain.
+    auto epilogueFitsProducer = [&](const KernelSection& producerSec, const KernelSection& ewSec) -> bool {
+      auto shapeOf = [](NDArray* array) {
+        std::vector<LongType> shape(array->rankOf());
+        for (int d = 0; d < array->rankOf(); d++) shape[d] = array->sizeAt(d);
+        return shape;
+      };
+      const auto& producer = slots[producerSec.endSlot];
+      NDArray* lanes = producer.wiring.numOutputs > 0 ? resolveArray(producer.wiring.outputSlotIndices[0]) : nullptr;
+      if (lanes == nullptr) return true;
+      const auto laneShape = shapeOf(lanes);
+      for (int s = ewSec.startSlot; s <= ewSec.endSlot; s++) {
+        for (int o = 0; o < slots[s].wiring.numOutputs; o++) {
+          NDArray* out = resolveArray(slots[s].wiring.outputSlotIndices[o]);
+          if (out != nullptr && out->lengthOf() != lanes->lengthOf()) return false;
+        }
+        for (int inp = 0; inp < slots[s].wiring.numInputs; inp++) {
+          if (inp == 1 && slots[s].ident.opName == "broadcast_to") continue;  // shape tensor
+          NDArray* in = resolveArray(slots[s].wiring.inputSourceIndices[inp]);
+          if (in != nullptr && !broadcastsTo(shapeOf(in), laneShape)) return false;
+        }
+      }
+      return true;
+    };
+
     static constexpr int MAX_EPILOGUE_OPS = 8;
 
     std::vector<KernelSection> absorbed;
@@ -1020,13 +1079,17 @@ std::vector<KernelSection> TritonIRBuilder::identifySections(
       // epilogue. Keep subsequent operations in their own sections.
       const bool serialMatmul = isMatmul &&
           dsp::hasNonLegacyMatmulArithmetic(slots, sec.startSlot, sec.endSlot);
-      if ((isMatmul || isNorm) && !serialMatmul && si + 1 < sections.size()) {
+      // A tiled GEMM's lanes do not own its output elements, so an absorbed
+      // epilogue would read tiles other programs have not stored yet.
+      const bool tiledMatmul = isMatmul && rangeHasTiledGemmOp(slots, sec.startSlot, sec.endSlot);
+      if ((isMatmul || isNorm) && !serialMatmul && !tiledMatmul && si + 1 < sections.size()) {
         auto& nextSec = sections[si + 1];
         if (nextSec.type == KernelSectionType::ELEMENTWISE &&
             nextSec.numOps <= MAX_EPILOGUE_OPS) {
           auto prodOutputs = sectionOutputSlots(sec);
           if (allInputsFromProducerOrExternal(nextSec, prodOutputs) &&
-              outputsOnlyConsumedByNext(sec, nextSec, prodOutputs)) {
+              outputsOnlyConsumedByNext(sec, nextSec, prodOutputs) &&
+              epilogueFitsProducer(sec, nextSec)) {
             // Absorb: extend the section to cover the epilogue ops
             KernelSection fused = sec;
             if (isMatmul) {
@@ -1228,7 +1291,9 @@ void TritonIRBuilder::emitThreadfenceBarrier(mlir::OpBuilder& builder, mlir::Loc
 //               idxPos = remaining / innerDim
 //               innerIdx = remaining % innerDim
 //
-//   dataOffset = outerIdx * (D_k * innerDim) + indices[idxPos] * innerDim + innerIdx
+//   dataOffset = outerIdx * (D_k * innerDim) + clamp(indices[idxPos], 0, D_k - 1) * innerDim + innerIdx
+//
+// gather_nd clamps each index-tuple coordinate d to [0, D_d - 1] the same way.
 
 void TritonIRBuilder::emitGatherSection(mlir::OpBuilder& builder, mlir::Location loc,
                                          mlir::Value pid, int blockSize,
@@ -1275,6 +1340,36 @@ void TritonIRBuilder::emitGatherSection(mlir::OpBuilder& builder, mlir::Location
     std::string msg = "emitGatherSection: " + why;
     THROW_EXCEPTION(msg.c_str());
   };
+
+  // Index contract of the native kernels this section replaces
+  // (helpers/cuda/gather.cu gatherCuda, helpers/cuda/gather_nd.cu gatherNDCuda,
+  // helpers/cpu/gatherTransforms.cpp): each index is clamped to [0, dim - 1] of
+  // the dimension it addresses, c = v < 0 ? 0 : (v >= dim ? dim - 1 : v).
+  // Negative indices are not wrapped and nothing is zero-filled, so every data
+  // load stays in bounds. The clamp runs before narrowing to the i32 offsets:
+  // indices wider than 32 bits clamp in i64 (truncating first would alias a
+  // large index onto an arbitrary in-range one), and float indices (which the
+  // native kernels never instantiate: SD_INDEXING_TYPES is INT32/INT64) truncate
+  // toward zero into i64. Narrower indices sign-extend and clamp in i32; the
+  // section admission rejects unsigned index dtypes, so sign extension is exact.
+  auto clampIndexToDim = [&](mlir::Value rawIndex, LongType dim) -> mlir::Value {
+    mlir::Type rawElem = mlir::cast<mlir::RankedTensorType>(rawIndex.getType()).getElementType();
+    const bool wide = mlir::isa<mlir::FloatType>(rawElem) || rawElem.getIntOrFloatBitWidth() > 32;
+    const unsigned width = wide ? 64 : 32;
+    mlir::Type clampElem = builder.getIntegerType(width);
+    auto clampTensorType = mlir::RankedTensorType::get({blockSize}, clampElem);
+    const LongType maxIndex = std::max<LongType>(0, dim - 1);
+    auto loScalar = builder.create<mlir::arith::ConstantIntOp>(loc, 0, width);
+    auto hiScalar = builder.create<mlir::arith::ConstantIntOp>(
+        loc, wide ? static_cast<int64_t>(maxIndex) : static_cast<int64_t>(clampI32(maxIndex)), width);
+    auto lo = builder.create<mlir::triton::SplatOp>(loc, clampTensorType, loScalar);
+    auto hi = builder.create<mlir::triton::SplatOp>(loc, clampTensorType, hiScalar);
+    mlir::Value index = castTo(builder, loc, rawIndex, clampElem);
+    index = builder.create<mlir::arith::MaxSIOp>(loc, index, lo);
+    index = builder.create<mlir::arith::MinSIOp>(loc, index, hi);
+    return castTo(builder, loc, index, i32Type);
+  };
+
   if (dataShape.empty()) fail("data must have rank >= 1");
   // Output layout, per generic/transforms/gather{,Nd}.cpp:
   //   gather:    data[:axis] ++ indices ++ data[axis+1:]
@@ -1328,6 +1423,8 @@ void TritonIRBuilder::emitGatherSection(mlir::OpBuilder& builder, mlir::Location
         loc, mlir::arith::CmpIPredicate::sge, tupleIdx, zeroI32);
     auto tupleLtCount = builder.create<mlir::arith::CmpIOp>(
         loc, mlir::arith::CmpIPredicate::slt, tupleIdx, tupleCountSplat);
+    // Lane bounds only: tupleMask/inBounds guard the tail lanes past nElements.
+    // Index values never mask a lane; they are clamped below.
     auto tupleMask = builder.create<mlir::arith::AndIOp>(loc, tupleGe0, tupleLtCount);
     auto inBounds = builder.create<mlir::arith::AndIOp>(loc, mask, tupleMask);
     auto safeTupleIdx = builder.create<mlir::arith::SelectOp>(loc, tupleMask, tupleIdx, zeroI32);
@@ -1345,25 +1442,10 @@ void TritonIRBuilder::emitGatherSection(mlir::OpBuilder& builder, mlir::Location
       auto rawCoord = builder.create<mlir::triton::LoadOp>(loc,
           idxPtrs.getResult(), mask.getResult(), mlir::Value(),
           mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
-      auto coord = castTo(builder, loc, rawCoord, i32Type);
-
-      int dim = clampI32(std::max<LongType>(1, dataShape[d]));
-      auto dimSplat = splatConstantI32(builder, loc, i32TensorType, dim);
-      auto coordNeg = builder.create<mlir::arith::CmpIOp>(
-          loc, mlir::arith::CmpIPredicate::slt, coord, zeroI32);
-      auto coordPlusDim = builder.create<mlir::arith::AddIOp>(loc, coord, dimSplat);
-      auto coordNorm = builder.create<mlir::arith::SelectOp>(loc, coordNeg, coordPlusDim, coord);
-
-      auto ge0 = builder.create<mlir::arith::CmpIOp>(
-          loc, mlir::arith::CmpIPredicate::sge, coordNorm, zeroI32);
-      auto ltDim = builder.create<mlir::arith::CmpIOp>(
-          loc, mlir::arith::CmpIPredicate::slt, coordNorm, dimSplat);
-      auto coordInRange = builder.create<mlir::arith::AndIOp>(loc, ge0, ltDim);
-      inBounds = builder.create<mlir::arith::AndIOp>(loc, inBounds, coordInRange);
-
-      auto safeCoord = builder.create<mlir::arith::SelectOp>(loc, coordInRange, coordNorm, zeroI32);
+      // Per coordinate, as gatherNDCuda: clamp to [0, dataShape[d] - 1].
+      auto coord = clampIndexToDim(rawCoord, dataShape[d]);
       auto strideSplat = splatConstantI32(builder, loc, i32TensorType, clampI32(dataAddress[d]));
-      auto coordContrib = builder.create<mlir::arith::MulIOp>(loc, safeCoord, strideSplat);
+      auto coordContrib = builder.create<mlir::arith::MulIOp>(loc, coord, strideSplat);
       baseOffset = builder.create<mlir::arith::AddIOp>(loc, baseOffset, coordContrib);
     }
     auto sliceOffset = emitOperandOffset(builder, loc, slicePos, sliceShape, sliceStrides);
@@ -1382,8 +1464,6 @@ void TritonIRBuilder::emitGatherSection(mlir::OpBuilder& builder, mlir::Location
     auto outAddr = emitOperandOffset(builder, loc, offsets, outputShape, outputStrides);
     auto outPtrs = builder.create<mlir::triton::AddPtrOp>(loc, outPtrTensorType, splatOutPtr, outAddr);
     mlir::Value storeVal = castTo(builder, loc, gathered, outElemType);
-    mlir::Value outZero = castTo(builder, loc, zeroI32, outElemType);
-    storeVal = builder.create<mlir::arith::SelectOp>(loc, inBounds, storeVal, outZero);
     builder.create<mlir::triton::StoreOp>(loc, outPtrs, storeVal, mask,
                                           mlir::triton::CacheModifier::NONE,
                                           mlir::triton::EvictionPolicy::NORMAL);
@@ -1418,7 +1498,6 @@ void TritonIRBuilder::emitGatherSection(mlir::OpBuilder& builder, mlir::Location
   int numIndices = clampI32(numIndices64);
 
   LongType axisDim64 = (axisNorm < dataRank) ? std::max<LongType>(1, dataShape[axisNorm]) : 1;
-  int axisDim = clampI32(axisDim64);
 
   LongType indexSliceSize64 = std::max<LongType>(1, numIndices64 * std::max<LongType>(1, innerDim64));
   int indexSliceSize = clampI32(indexSliceSize64);
@@ -1427,7 +1506,6 @@ void TritonIRBuilder::emitGatherSection(mlir::OpBuilder& builder, mlir::Location
   auto innerDimSplat = splatConstantI32(builder, loc, i32TensorType, innerDim);
   auto numIndicesSplat = splatConstantI32(builder, loc, i32TensorType, numIndices);
   auto indexSliceSizeSplat = splatConstantI32(builder, loc, i32TensorType, indexSliceSize);
-  auto axisDimSplat = splatConstantI32(builder, loc, i32TensorType, axisDim);
   auto axisStrideSplat = splatConstantI32(builder, loc, i32TensorType, axisStride);
 
   auto outerIdx = builder.create<mlir::arith::DivSIOp>(loc, offsets, indexSliceSizeSplat);
@@ -1440,6 +1518,8 @@ void TritonIRBuilder::emitGatherSection(mlir::OpBuilder& builder, mlir::Location
       loc, mlir::arith::CmpIPredicate::sge, idxPos, zeroI32);
   auto idxLtN = builder.create<mlir::arith::CmpIOp>(
       loc, mlir::arith::CmpIPredicate::slt, idxPos, numIndicesSplat);
+  // Lane bounds only: idxInRange/inBounds guard the tail lanes past nElements.
+  // Index values never mask a lane; they are clamped below.
   auto idxInRange = builder.create<mlir::arith::AndIOp>(loc, idxGe0, idxLtN);
   auto inBounds = builder.create<mlir::arith::AndIOp>(loc, mask, idxInRange);
   auto safeIdxPos = builder.create<mlir::arith::SelectOp>(loc, idxInRange, idxPos, zeroI32);
@@ -1451,20 +1531,8 @@ void TritonIRBuilder::emitGatherSection(mlir::OpBuilder& builder, mlir::Location
   auto rawIndices = builder.create<mlir::triton::LoadOp>(loc,
       idxPtrs.getResult(), mask.getResult(), mlir::Value(),
       mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
-  auto gatheredIdx = castTo(builder, loc, rawIndices, i32Type);
-
-  auto idxNeg = builder.create<mlir::arith::CmpIOp>(
-      loc, mlir::arith::CmpIPredicate::slt, gatheredIdx, zeroI32);
-  auto idxPlusDim = builder.create<mlir::arith::AddIOp>(loc, gatheredIdx, axisDimSplat);
-  auto idxNorm = builder.create<mlir::arith::SelectOp>(loc, idxNeg, idxPlusDim, gatheredIdx);
-
-  auto idxNormGe0 = builder.create<mlir::arith::CmpIOp>(
-      loc, mlir::arith::CmpIPredicate::sge, idxNorm, zeroI32);
-  auto idxNormLtDim = builder.create<mlir::arith::CmpIOp>(
-      loc, mlir::arith::CmpIPredicate::slt, idxNorm, axisDimSplat);
-  auto axisInRange = builder.create<mlir::arith::AndIOp>(loc, idxNormGe0, idxNormLtDim);
-  inBounds = builder.create<mlir::arith::AndIOp>(loc, inBounds, axisInRange);
-  auto safeAxisIdx = builder.create<mlir::arith::SelectOp>(loc, axisInRange, idxNorm, zeroI32);
+  // Per axis, as gatherCuda: clamp to [0, dataShape[axis] - 1].
+  auto safeAxisIdx = clampIndexToDim(rawIndices, axisDim64);
 
   auto scaledIdx = builder.create<mlir::arith::MulIOp>(loc, safeAxisIdx, innerDimSplat);
   auto partialOffset = builder.create<mlir::arith::AddIOp>(loc, outerContrib, scaledIdx);
@@ -1484,8 +1552,6 @@ void TritonIRBuilder::emitGatherSection(mlir::OpBuilder& builder, mlir::Location
   auto outAddr = emitOperandOffset(builder, loc, offsets, outputShape, outputStrides);
   auto outPtrs = builder.create<mlir::triton::AddPtrOp>(loc, outPtrTensorType, splatOutPtr, outAddr);
   mlir::Value storeVal = castTo(builder, loc, gathered, outElemType);
-  mlir::Value outZero = castTo(builder, loc, zeroI32, outElemType);
-  storeVal = builder.create<mlir::arith::SelectOp>(loc, inBounds, storeVal, outZero);
   builder.create<mlir::triton::StoreOp>(loc, outPtrs, storeVal, mask,
                                         mlir::triton::CacheModifier::NONE,
                                         mlir::triton::EvictionPolicy::NORMAL);
@@ -1964,10 +2030,9 @@ void TritonIRBuilder::emitShapeManipulationSection(mlir::OpBuilder& builder, mli
   auto inPtrTensorType = mlir::RankedTensorType::get({blockSize}, inPtrType);
   auto outPtrTensorType = mlir::RankedTensorType::get({blockSize}, outPtrType);
 
-  std::string opLower = opName;
-  std::transform(opLower.begin(), opLower.end(), opLower.begin(), ::tolower);
+  const std::string opKey = tritonOpKey(opName);
 
-  bool isPermute = (opLower == "permute" || opLower == "transpose");
+  bool isPermute = (opKey == "permute" || opKey == "transpose");
 
   if (isPermute && inputShape.size() >= 2) {
     // General ND permute: for each output flat offset, unravel to output coords,
@@ -2101,6 +2166,34 @@ void TritonIRBuilder::emitPerElementMatmul(mlir::OpBuilder& builder, mlir::Locat
   }
   // Layout belongs to every arithmetic mode, not just SERIAL_FMA. In
   // particular cast outputs may retain F-order from transposed weights.
+  if (!serial && hasLayout && !triton_matmul::supportsLayout(*serialSlot, aArray, bArray, cArray))
+    THROW_EXCEPTION("Triton matmul: unsupported concrete matmul layout");
+  if (!hasLayout) {
+    // Without every operand's metadata the K-loop reads dense C-order
+    // [M, K] @ [K, N] into [M, N]: nothing it cannot index that way may enter.
+    const bool transposed = serialSlot != nullptr &&
+        ((serialSlot->args.numIArgs > 0 && serialSlot->args.iArgs[0] != 0) ||
+         (serialSlot->args.numIArgs > 1 && serialSlot->args.iArgs[1] != 0) ||
+         (serialSlot->args.numIArgs > 2 && serialSlot->args.iArgs[2] != 0));
+    if (transposed) THROW_EXCEPTION("Triton matmul: transposed operands need resolved operand layouts");
+    const LongType indexLimit = std::numeric_limits<int>::max();
+    if (static_cast<LongType>(M) * K > indexLimit || static_cast<LongType>(K) * N > indexLimit ||
+        static_cast<LongType>(M) * N > indexLimit)
+      THROW_EXCEPTION("Triton matmul: dense operands exceed the int32 index range");
+    // Callers verify the operands they could not resolve from cached shape metadata.
+    auto denseMatrix = [](NDArray* array, LongType rows, LongType cols) {
+      return array == nullptr ||
+          (array->rankOf() == 2 && array->sizeAt(0) == rows && array->sizeAt(1) == cols &&
+           (rows == 1 || array->stridesOf()[0] == cols) && (cols == 1 || array->stridesOf()[1] == 1));
+    };
+    if (!denseMatrix(aArray, M, K) || !denseMatrix(bArray, K, N) || !denseMatrix(cArray, M, N))
+      THROW_EXCEPTION("Triton matmul: without resolved layouts every operand must be a dense C-order matrix");
+    auto shareBuffer = [](NDArray* x, NDArray* y) {
+      return x != nullptr && y != nullptr && x->getDataBuffer() == y->getDataBuffer();
+    };
+    if (shareBuffer(aArray, cArray) || shareBuffer(bArray, cArray))
+      THROW_EXCEPTION("Triton matmul: the output shares a buffer with an input");
+  }
   if (hasLayout) {
     tx = serialSlot->args.numIArgs > 0 && serialSlot->args.iArgs[0] != 0;
     ty = serialSlot->args.numIArgs > 1 && serialSlot->args.iArgs[1] != 0;
@@ -2116,9 +2209,16 @@ void TritonIRBuilder::emitPerElementMatmul(mlir::OpBuilder& builder, mlir::Locat
     K = static_cast<int>(aArray->sizeAt(aArray->rankOf() - (tx ? 2 : 1)));
   }
   auto i32Type = builder.getI32Type();
-  // The legacy branch retains its original FLOAT accumulation policy.
-  mlir::Type f32Type = serial && aArray->dataType() == DataType::DOUBLE
-      ? mlir::Type(builder.getF64Type()) : mlir::Type(builder.getF32Type());
+  // FLOAT accumulation, DOUBLE when an input is DOUBLE as native matmul's dgemm.
+  // Integer storage has no exact float accumulator; it stays with native.
+  auto pointeeOf = [](mlir::Value ptr) {
+    return mlir::cast<mlir::triton::PointerType>(ptr.getType()).getPointeeType();
+  };
+  if (!mlir::isa<mlir::FloatType>(pointeeOf(aPtr)) || !mlir::isa<mlir::FloatType>(pointeeOf(bPtr)) ||
+      !mlir::isa<mlir::FloatType>(pointeeOf(cPtr)))
+    THROW_EXCEPTION("Triton matmul: only floating-point storage lowers");
+  const bool doubleInput = pointeeOf(aPtr).isF64() || pointeeOf(bPtr).isF64();
+  mlir::Type f32Type = doubleInput ? mlir::Type(builder.getF64Type()) : mlir::Type(builder.getF32Type());
   auto i32TensorType = mlir::RankedTensorType::get({blockSize}, i32Type);
   auto f32TensorType = mlir::RankedTensorType::get({blockSize}, f32Type);
 
@@ -2145,7 +2245,7 @@ void TritonIRBuilder::emitPerElementMatmul(mlir::OpBuilder& builder, mlir::Locat
   // Match cuBLAS precision: when TF32 is enabled, truncate FP32 inputs to TF32
   // (10-bit mantissa) before multiplication, matching CUBLAS_TF32_TENSOR_OP_MATH.
   // Use simple acc += a*b so NVCC can fuse to FMA, matching cuBLAS reduction.
-  bool useTf32 = !serial && sd::Environment::getInstance().tritonTf32Enabled();
+  bool useTf32 = !serial && !doubleInput && sd::Environment::getInstance().tritonTf32Enabled();
   auto floatConstant = [&](double value) -> mlir::Value {
     auto scalar = builder.create<mlir::arith::ConstantOp>(loc, f32Type, builder.getFloatAttr(f32Type, value));
     return builder.create<mlir::triton::SplatOp>(loc, f32TensorType, scalar);
@@ -2276,6 +2376,25 @@ void TritonIRBuilder::emitPerElementMatmul(mlir::OpBuilder& builder, mlir::Locat
     }
   }
   auto cPtrs = builder.create<mlir::triton::AddPtrOp>(loc, cPtrTensorType, splatCPtr, cOffsets);
+  if (!serial && serialSlot != nullptr && serialSlot->args.tArgs != nullptr) {
+    // alpha * op(A) op(B) + beta * C as native matmul hands to GEMM: as in
+    // reference BLAS the product is not formed when alpha == 0 and C is not
+    // read when beta == 0.
+    const double alpha = serialSlot->args.numTArgs > 0 ? serialSlot->args.tArgs[0] : 1.0;
+    const double beta = serialSlot->args.numTArgs > 1 ? serialSlot->args.tArgs[1] : 0.0;
+    if (alpha == 0.0) {
+      finalAcc = floatConstant(0.0);
+    } else if (alpha != 1.0) {
+      finalAcc = builder.create<mlir::arith::MulFOp>(loc, floatConstant(alpha), finalAcc);
+    }
+    if (beta != 0.0) {
+      auto oldC = builder.create<mlir::triton::LoadOp>(loc, cPtrs.getResult(), mask.getResult(),
+          mlir::Value(), mlir::triton::CacheModifier::NONE, mlir::triton::EvictionPolicy::NORMAL, false);
+      auto scaledC = builder.create<mlir::arith::MulFOp>(loc, floatConstant(beta),
+          castTo(builder, loc, oldC, f32Type));
+      finalAcc = builder.create<mlir::arith::AddFOp>(loc, finalAcc, scaledC);
+    }
+  }
   if (serial) {
     const double alpha = serialSlot->args.numTArgs > 0 ? serialSlot->args.tArgs[0] : 1.0;
     const double beta = serialSlot->args.numTArgs > 1 ? serialSlot->args.tArgs[1] : 0.0;
@@ -2720,8 +2839,8 @@ TritonIRBuilder::RoPEEmission TritonIRBuilder::resolveRoPE(
 
   // rope_bp and fused_rope_bp apply the inverse rotation to a gradient; they
   // are not this op.
-  const std::string op = normalizeOpToken(slot.ident.opName);
-  const bool fused = op == "fusedrope";
+  const std::string op = tritonOpKey(slot);
+  const bool fused = op == "fused_rope";
   if (!fused && op != "rope") reject("is not a forward rope or fused_rope");
   if (slot.wiring.numInputs < 1 || slot.wiring.numOutputs != 1) {
     reject("has " + std::to_string(slot.wiring.numInputs) + " inputs and " +
@@ -3071,9 +3190,9 @@ void TritonIRBuilder::emitScatterNdSection(mlir::OpBuilder& builder, mlir::Locat
   }
   LongType numUpdates = 1;
   for (int d = 0; d < indRank - 1; d++) numUpdates *= indicesShape[d];
-  // helpers::scatterND is never reached for empty indices: native leaves the
-  // output untouched, which no kernel that writes the output reproduces.
-  if (numUpdates < 1) fail("has no index tuple");
+  // Empty indices: native writes zeros (scatter_nd) or a copy of the input
+  // (scatter_nd_update). The update loop below then runs zero times and every
+  // lane stores its initial value, which is exactly that.
   std::vector<LongType> expectedUpdates(indicesShape.begin(), indicesShape.end() - 1);
   expectedUpdates.insert(expectedUpdates.end(), outputShape.begin() + indexDepth, outputShape.end());
   if (updatesShape != expectedUpdates) fail("updates shape is not indices.shape[:-1] ++ output.shape[K:]");

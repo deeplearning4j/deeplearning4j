@@ -22,6 +22,7 @@
 
 #include <ops/declarable/OpRegistrator.h>
 #include <ops/declarable/PlatformHelper.h>
+#include <ops/declarable/helpers/lrn.h>
 #include <system/platform_boilerplate.h>
 
 #include "cudnnUtils.h"
@@ -47,34 +48,24 @@ struct LRNDesc {
 //////////////////////////////////////////////////////////////////////////
 static void lrnCUDNN(const LaunchContext* context, NDArray* input, NDArray* output,
                      const int depth, const double bias, const double alpha, const double beta) {
-  // cuDNN LRN expects 4D tensor in NCHW format
-  // Input shape should be [batch, channels, height, width]
+  // Native lrn (helpers/cuda/lrn.cu) normalises along the LAST axis (NHWC channels):
+  //   z_i = x_i / (bias + alpha * sum_{|s-i|<=depth} x_s^2)^beta
+  // cuDNN CROSS_CHANNEL_DIM1 normalises along descriptor slot 1 and computes
+  //   y_i = x_i / (k + (alpha_cudnn / n) * sum x_s^2)^beta  over the same window when n = 2*depth+1 (odd).
+  // So the last axis goes to slot 1 and alpha_cudnn = alpha * n.
 
   auto handle = reinterpret_cast<cudnnHandle_t*>(context->getCuDnnHandle());
   auto stream = cudnnCaptureAwareStream(context->getCudaStream());
   CHECK_CUDNN_FAILURE(cudnnSetStream(*handle, stream));
 
-  const cudnnDataType_t dataType = cudnnDataType(input->dataType());
-
-  // cuDNN LRN uses lrnN = 2 * depth + 1 (size of the normalization window)
-  // The formula is: y = x / (bias + (alpha/lrnN) * sum(x^2))^beta
-  // But cuDNN expects: y = x / (k + alpha * sum(x^2))^beta
-  // So we need to adjust alpha accordingly
   const unsigned int lrnN = 2 * depth + 1;
-  const double lrnAlpha = alpha;  // cuDNN handles the division by lrnN internally
+  const double lrnAlpha = alpha * static_cast<double>(lrnN);
   const double lrnBeta = beta;
   const double lrnK = bias;
 
-  // Get tensor dimensions
-  const int N = static_cast<int>(input->sizeAt(0));
-  const int C = static_cast<int>(input->sizeAt(1));
-  const int H = static_cast<int>(input->sizeAt(2));
-  const int W = static_cast<int>(input->sizeAt(3));
-
-  // Set up tensor descriptors
+  // normalised axis (rank-1) in slot C; dense arrays collapse, others keep their real strides
   CudnnTensor x, y;
-  x.set4D(CUDNN_TENSOR_NCHW, dataType, N, C, H, W);
-  y.set4D(CUDNN_TENSOR_NCHW, dataType, N, C, H, W);
+  setCudnnSoftmaxTensors({input, output}, {&x, &y}, input->rankOf() - 1);
 
   // Set up LRN descriptor
   LRNDesc lrnDesc;
@@ -94,10 +85,6 @@ static void lrnCUDNN(const LaunchContext* context, NDArray* input, NDArray* outp
                                   ptrAlpha, x, input->specialBuffer(),
                                   ptrBeta, y, output->specialBuffer()));
 
-  if (!tl_graphExecutionActive && !tl_dspReplayActive) {
-    auto cudaErr = cudaStreamSynchronize(stream);
-    if (cudaErr != 0) { std::string msg = "lrnCUDNN: cudaStreamSynchronize failed!; Error code: [" + std::to_string(cudaErr) + "]"; THROW_EXCEPTION(msg.c_str()); }
-  }
 
   NDArray::registerSpecialUse({output}, {input});
 }
@@ -112,25 +99,19 @@ static void lrnBpCUDNN(const LaunchContext* context, NDArray* input, NDArray* gr
   auto stream = cudnnCaptureAwareStream(context->getCudaStream());
   CHECK_CUDNN_FAILURE(cudnnSetStream(*handle, stream));
 
-  const cudnnDataType_t dataType = cudnnDataType(input->dataType());
-
+  // same axis mapping and alpha scaling as lrnCUDNN
   const unsigned int lrnN = 2 * depth + 1;
-  const double lrnAlpha = alpha;
+  const double lrnAlpha = alpha * static_cast<double>(lrnN);
   const double lrnBeta = beta;
   const double lrnK = bias;
 
-  // Get tensor dimensions
-  const int N = static_cast<int>(input->sizeAt(0));
-  const int C = static_cast<int>(input->sizeAt(1));
-  const int H = static_cast<int>(input->sizeAt(2));
-  const int W = static_cast<int>(input->sizeAt(3));
+  // cuDNN backward needs the forward output y; computed into a dense scratch on the same stream (no host sync)
+  std::vector<LongType> outShape(static_cast<size_t>(input->rankOf()));
+  for (int i = 0; i < input->rankOf(); ++i) outShape[i] = input->sizeAt(i);
+  NDArray lrnOutput('c', outShape, input->dataType(), const_cast<LaunchContext*>(context));
 
-  // Set up tensor descriptors
   CudnnTensor x, y, dy, dx;
-  x.set4D(CUDNN_TENSOR_NCHW, dataType, N, C, H, W);
-  y.set4D(CUDNN_TENSOR_NCHW, dataType, N, C, H, W);
-  dy.set4D(CUDNN_TENSOR_NCHW, dataType, N, C, H, W);
-  dx.set4D(CUDNN_TENSOR_NCHW, dataType, N, C, H, W);
+  setCudnnSoftmaxTensors({input, &lrnOutput, gradO, gradI}, {&x, &y, &dy, &dx}, input->rankOf() - 1);
 
   // Set up LRN descriptor
   LRNDesc lrnDesc;
@@ -141,10 +122,6 @@ static void lrnBpCUDNN(const LaunchContext* context, NDArray* input, NDArray* gr
   static const double alpha64 = 1.0, beta64 = 0.0;
   const void* ptrAlpha = gradI->sizeOfT() <= 4 ? reinterpret_cast<const void*>(&alpha32) : reinterpret_cast<const void*>(&alpha64);
   const void* ptrBeta = gradI->sizeOfT() <= 4 ? reinterpret_cast<const void*>(&beta32) : reinterpret_cast<const void*>(&beta64);
-
-  // We need the forward output for backward pass
-  // Create a temporary array to hold the forward pass result
-  NDArray lrnOutput(input->shapeInfo(), false, const_cast<LaunchContext*>(context), true);
 
   NDArray::prepareSpecialUse({&lrnOutput}, {input});
 
@@ -168,12 +145,21 @@ static void lrnBpCUDNN(const LaunchContext* context, NDArray* input, NDArray* gr
                                    x, input->specialBuffer(),
                                    ptrBeta, dx, gradI->specialBuffer()));
 
-  if (!tl_graphExecutionActive && !tl_dspReplayActive) {
-    auto cudaErr = cudaStreamSynchronize(stream);
-    if (cudaErr != 0) { std::string msg = "lrnBpCUDNN: cudaStreamSynchronize failed!; Error code: [" + std::to_string(cudaErr) + "]"; THROW_EXCEPTION(msg.c_str()); }
-  }
 
   NDArray::registerSpecialUse({gradI}, {input, gradO, &lrnOutput});
+}
+
+// cudnnSetLRNDescriptor limits (cudnn_ops.h): CUDNN_LRN_MIN_N 1 <= n <= CUDNN_LRN_MAX_N 16,
+// k >= CUDNN_LRN_MIN_K 1e-5, beta >= CUDNN_LRN_MIN_BETA 0.01. Anything else stays native.
+// cuDNN's window is the centred n = 2 * depth + 1; the asymmetric native window (INT_ARG(1) depthAfter !=
+// INT_ARG(0) depthBefore, e.g. an even ONNX LRN size) has no cuDNN form and is rejected by the CHECKs below.
+static bool lrnCudnnParamsUsable(sd::graph::Context& block) {
+  if (block.getTArguments()->size() < 3 || block.getIArguments()->size() < 1) return false;
+  if (block.getIArguments()->size() > 2) return false;
+  const LongType depth = block.getIArguments()->at(0);
+  const double bias = block.getTArguments()->at(0);
+  const double beta = block.getTArguments()->at(2);
+  return depth >= 0 && 2 * depth + 1 <= 16 && bias >= 1e-5 && beta >= 0.01;
 }
 
 // Op macros below open SD_NS themselves (platform_boilerplate.h) — the
@@ -203,16 +189,20 @@ PLATFORM_CHECK(lrn, ENGINE_CUDA) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 
-  const int depth = INT_ARG(0);
-
+  // cudnnLRNCrossChannelForward documents no in-place mode, so an output sharing storage with the input (lrn is
+  // inplaceable, and views can overlap) stays on native, which handles both the exact alias and overlap.
   Requirements req("CUDNN LRN OP");
-  // cuDNN LRN supports FLOAT16, FLOAT32, FLOAT64
-  req.expectIn(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0), {HALF, FLOAT32, DOUBLE}) &&
-  req.expectIn(makeInfoVariable(output->dataType(), TYPE_MSG_OUTPUT0), {HALF, FLOAT32, DOUBLE}) &&
-  req.expectEq(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT0), 4) &&
-  // cuDNN requires lrnN (2*depth+1) to be in range [1, 16]
-  req.expectGreaterEq(makeInfoVariable(depth, "depth"), 0) &&
-  req.expectLessEq(makeInfoVariable(2 * depth + 1, "lrnN"), 16);
+  req.expectTrue(makeInfoVariable(helpers::lrnWindowIsSymmetric(block), "LRN_SYMMETRIC_WINDOW"),
+                 "cuDNN LRN has no asymmetric window (depthAfter != depthBefore)") &&
+      req.expectTrue(makeInfoVariable(!helpers::lrnSharesStorage(*output, *input), "LRN_OUTPUT_DISTINCT"),
+                     "output does not share storage with input") &&
+      req.expectEq(makeInfoVariable(lrnCudnnParamsUsable(block), "LRN_PARAMS"), true) &&
+      req.expectIn(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0), {HALF, FLOAT32, DOUBLE}) &&
+      req.expectEq(makeInfoVariable(output->dataType(), TYPE_MSG_OUTPUT0),
+                   makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0)) &&
+      req.expectEq(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT0), 4) &&
+      req.expectTrue(makeInfoVariable(cudnnSoftmaxDescribable({input, output}, input->rankOf() - 1), "LRN_LAYOUT"),
+                     "same shape, representable strides");
 
   req.logTheSuccess();
   return req;
@@ -245,15 +235,25 @@ PLATFORM_CHECK(lrn_bp, ENGINE_CUDA) {
   auto gradO = INPUT_VARIABLE(1);
   auto gradI = OUTPUT_VARIABLE(0);
 
-  const int depth = INT_ARG(0);
+  // cudnnLRNCrossChannelBackward computes the true vector-Jacobian product, which is what native lrn_bp
+  // (helpers/cpu/lrn.cpp, helpers/cuda/lrn.cu) computes. It documents no in-place mode, so a gradI that shares
+  // storage with input (lrn_bp is inplaceable) or gradO stays on native, which handles the exact alias.
+  const bool gradIDistinct = !helpers::lrnSharesStorage(*gradI, *input) && !helpers::lrnSharesStorage(*gradI, *gradO);
 
   Requirements req("CUDNN LRN_BP OP");
-  req.expectIn(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0), {HALF, FLOAT32, DOUBLE}) &&
-  req.expectIn(makeInfoVariable(gradO->dataType(), TYPE_MSG_INPUT1), {HALF, FLOAT32, DOUBLE}) &&
-  req.expectIn(makeInfoVariable(gradI->dataType(), TYPE_MSG_OUTPUT0), {HALF, FLOAT32, DOUBLE}) &&
-  req.expectEq(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT0), 4) &&
-  req.expectGreaterEq(makeInfoVariable(depth, "depth"), 0) &&
-  req.expectLessEq(makeInfoVariable(2 * depth + 1, "lrnN"), 16);
+  req.expectTrue(makeInfoVariable(helpers::lrnWindowIsSymmetric(block), "LRN_SYMMETRIC_WINDOW"),
+                 "cuDNN LRN has no asymmetric window (depthAfter != depthBefore)") &&
+      req.expectTrue(makeInfoVariable(gradIDistinct, "GRADI_DISTINCT"), "gradI shares no storage with input or gradO") &&
+      req.expectEq(makeInfoVariable(lrnCudnnParamsUsable(block), "LRN_PARAMS"), true) &&
+      req.expectIn(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0), {HALF, FLOAT32, DOUBLE}) &&
+      req.expectEq(makeInfoVariable(gradO->dataType(), TYPE_MSG_INPUT1),
+                   makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0)) &&
+      req.expectEq(makeInfoVariable(gradI->dataType(), TYPE_MSG_OUTPUT0),
+                   makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0)) &&
+      req.expectEq(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT0), 4) &&
+      req.expectTrue(
+          makeInfoVariable(cudnnSoftmaxDescribable({input, gradO, gradI}, input->rankOf() - 1), "LRN_LAYOUT"),
+          "same shape, representable strides");
 
   req.logTheSuccess();
   return req;

@@ -16,7 +16,12 @@
  ******************************************************************************/
 
 //
-// MLIR-accelerated binary/elementwise operations
+// MLIR-accelerated binary/elementwise operations.
+//
+// The kernels apply the native pairwise op element by element over flat unit-stride views, so a
+// helper is admitted only for the non-broadcast case: x, y and z share one dtype and z's exact
+// dense shape/strides. Broadcasting shapes run natively. maximum/minimum lower to the native
+// sd_max/sd_min ternaries (a > b ? a : b), not arith.maximumf/minimumf (NaN/-0 differ).
 //
 
 #include <ops/declarable/PlatformHelper.h>
@@ -24,307 +29,58 @@
 #include <system/platform_boilerplate.h>
 #include <ops/declarable/platform/mlir/mlirUtils.h>
 
-#if defined(HAVE_MLIR)
+#if defined(HAVE_MLIR) && HAVE_MLIR
 
 namespace sd {
 namespace ops {
 namespace platforms {
 
-//////////////////////////////////////////////////////////////////////////
-// add MLIR implementation
-//////////////////////////////////////////////////////////////////////////
+static bool mlirBinaryUsable(const char* kernel, graph::Context& block, NDArray* z,
+                             std::initializer_list<DataType> dtypes) {
+    if (block.width() != 2) return false;
+    auto* x = block.array(0);
+    auto* y = block.array(1);
+    if (x == nullptr || y == nullptr || z == nullptr) return false;
+    if (x->lengthOf() < MLIR_MIN_TENSOR_SIZE) return false;
+    if (x->dataType() != y->dataType() || z->dataType() != x->dataType()) return false;
+    bool dtypeOk = false;
+    for (auto dt : dtypes) dtypeOk |= dt == x->dataType();
+    if (!dtypeOk) return false;
+    if (!mlirDenseSameLayout(z, x) || !mlirDenseSameLayout(z, y)) return false;
+    return mlirKernelCompiles(kernel, {x, y});
+}
 
-DECLARE_PLATFORM(add, ENGINE_CPU)
-
-PLATFORM_IMPL(add, ENGINE_CPU) {
-    auto* x = INPUT_VARIABLE(0);
-    auto* y = INPUT_VARIABLE(1);
-    auto* z = OUTPUT_VARIABLE(0);
-
-    std::vector<NDArray*> inputs = {x, y};
+static Status mlirRunBinary(const char* kernel, graph::Context& block, NDArray* z) {
+    std::vector<NDArray*> inputs = {block.array(0), block.array(1)};
     std::vector<NDArray*> outputs = {z};
+    return executeMlir(kernel, block, inputs, outputs) == Status::OK ? Status::OK : Status::BAD_ARGUMENTS;
+}
 
-    auto status = executeMlir("add", block, inputs, outputs);
-
-    if (status != Status::OK) {
-        return Status::BAD_ARGUMENTS;
+#define SD_MLIR_BINARY(OP, KERNEL, ...)                                                         \
+    DECLARE_PLATFORM(OP, ENGINE_MLIR)                                                           \
+    PLATFORM_IMPL(OP, ENGINE_MLIR) { return mlirRunBinary(KERNEL, block, OUTPUT_VARIABLE(0)); }  \
+    PLATFORM_CHECK(OP, ENGINE_MLIR) {                                                           \
+        Requirements req("MLIR " #OP);                                                          \
+        req.expectTrue(mlirEnabled(), "MLIR enabled") &&                                        \
+        req.expectTrue(mlirBinaryUsable(KERNEL, block, OUTPUT_VARIABLE(0), {__VA_ARGS__}),      \
+                       "same-dtype dense same-layout operands (no broadcast), kernel compiles"); \
+        return req;                                                                             \
     }
 
-    return Status::OK;
-}
-
-PLATFORM_CHECK(add, ENGINE_CPU) {
-    auto* x = INPUT_VARIABLE(0);
-    auto* y = INPUT_VARIABLE(1);
-
-    Requirements req("MLIR ADD");
-
-    req.expectTrue(mlirEnabled(), "MLIR enabled") &&
-    req.expectIn(x->dataType(), {FLOAT32, DOUBLE, HALF, BFLOAT16, INT32, INT64}) &&
-    req.expectTrue(x->dataType() == y->dataType(), "Same dtype") &&
-    req.expectTrue(x->lengthOf() >= MLIR_MIN_TENSOR_SIZE, "Size threshold") &&
-    req.expectTrue(shape::strideDescendingCAscendingF(x->shapeInfo()), "X contiguous") &&
-    req.expectTrue(shape::strideDescendingCAscendingF(y->shapeInfo()), "Y contiguous");
-
-    return req;
-}
-
-//////////////////////////////////////////////////////////////////////////
-// subtract MLIR implementation
-//////////////////////////////////////////////////////////////////////////
-
-DECLARE_PLATFORM(subtract, ENGINE_CPU)
-
-PLATFORM_IMPL(subtract, ENGINE_CPU) {
-    auto* x = INPUT_VARIABLE(0);
-    auto* y = INPUT_VARIABLE(1);
-    auto* z = OUTPUT_VARIABLE(0);
-
-    std::vector<NDArray*> inputs = {x, y};
-    std::vector<NDArray*> outputs = {z};
-
-    auto status = executeMlir("subtract", block, inputs, outputs);
-
-    if (status != Status::OK) {
-        return Status::BAD_ARGUMENTS;
-    }
-
-    return Status::OK;
-}
-
-PLATFORM_CHECK(subtract, ENGINE_CPU) {
-    auto* x = INPUT_VARIABLE(0);
-    auto* y = INPUT_VARIABLE(1);
-
-    Requirements req("MLIR SUBTRACT");
-
-    req.expectTrue(mlirEnabled(), "MLIR enabled") &&
-    req.expectIn(x->dataType(), {FLOAT32, DOUBLE, HALF, BFLOAT16, INT32, INT64}) &&
-    req.expectTrue(x->dataType() == y->dataType(), "Same dtype") &&
-    req.expectTrue(x->lengthOf() >= MLIR_MIN_TENSOR_SIZE, "Size threshold");
-
-    return req;
-}
-
-//////////////////////////////////////////////////////////////////////////
-// multiply MLIR implementation
-//////////////////////////////////////////////////////////////////////////
-
-DECLARE_PLATFORM(multiply, ENGINE_CPU)
-
-PLATFORM_IMPL(multiply, ENGINE_CPU) {
-    auto* x = INPUT_VARIABLE(0);
-    auto* y = INPUT_VARIABLE(1);
-    auto* z = OUTPUT_VARIABLE(0);
-
-    std::vector<NDArray*> inputs = {x, y};
-    std::vector<NDArray*> outputs = {z};
-
-    auto status = executeMlir("multiply", block, inputs, outputs);
-
-    if (status != Status::OK) {
-        return Status::BAD_ARGUMENTS;
-    }
-
-    return Status::OK;
-}
-
-PLATFORM_CHECK(multiply, ENGINE_CPU) {
-    auto* x = INPUT_VARIABLE(0);
-    auto* y = INPUT_VARIABLE(1);
-
-    Requirements req("MLIR MULTIPLY");
-
-    req.expectTrue(mlirEnabled(), "MLIR enabled") &&
-    req.expectIn(x->dataType(), {FLOAT32, DOUBLE, HALF, BFLOAT16, INT32, INT64}) &&
-    req.expectTrue(x->dataType() == y->dataType(), "Same dtype") &&
-    req.expectTrue(x->lengthOf() >= MLIR_MIN_TENSOR_SIZE, "Size threshold") &&
-    req.expectTrue(shape::strideDescendingCAscendingF(x->shapeInfo()), "X contiguous") &&
-    req.expectTrue(shape::strideDescendingCAscendingF(y->shapeInfo()), "Y contiguous");
-
-    return req;
-}
-
-//////////////////////////////////////////////////////////////////////////
-// divide MLIR implementation
-//////////////////////////////////////////////////////////////////////////
-
-DECLARE_PLATFORM(divide, ENGINE_CPU)
-
-PLATFORM_IMPL(divide, ENGINE_CPU) {
-    auto* x = INPUT_VARIABLE(0);
-    auto* y = INPUT_VARIABLE(1);
-    auto* z = OUTPUT_VARIABLE(0);
-
-    std::vector<NDArray*> inputs = {x, y};
-    std::vector<NDArray*> outputs = {z};
-
-    auto status = executeMlir("divide", block, inputs, outputs);
-
-    if (status != Status::OK) {
-        return Status::BAD_ARGUMENTS;
-    }
-
-    return Status::OK;
-}
-
-PLATFORM_CHECK(divide, ENGINE_CPU) {
-    auto* x = INPUT_VARIABLE(0);
-    auto* y = INPUT_VARIABLE(1);
-
-    Requirements req("MLIR DIVIDE");
-
-    req.expectTrue(mlirEnabled(), "MLIR enabled") &&
-    req.expectIn(x->dataType(), {FLOAT32, DOUBLE, HALF, BFLOAT16}) &&
-    req.expectTrue(x->dataType() == y->dataType(), "Same dtype") &&
-    req.expectTrue(x->lengthOf() >= MLIR_MIN_TENSOR_SIZE, "Size threshold");
-
-    return req;
-}
-
-//////////////////////////////////////////////////////////////////////////
-// maximum MLIR implementation
-//////////////////////////////////////////////////////////////////////////
-
-DECLARE_PLATFORM(maximum, ENGINE_CPU)
-
-PLATFORM_IMPL(maximum, ENGINE_CPU) {
-    auto* x = INPUT_VARIABLE(0);
-    auto* y = INPUT_VARIABLE(1);
-    auto* z = OUTPUT_VARIABLE(0);
-
-    std::vector<NDArray*> inputs = {x, y};
-    std::vector<NDArray*> outputs = {z};
-
-    auto status = executeMlir("maximum", block, inputs, outputs);
-
-    if (status != Status::OK) {
-        return Status::BAD_ARGUMENTS;
-    }
-
-    return Status::OK;
-}
-
-PLATFORM_CHECK(maximum, ENGINE_CPU) {
-    auto* x = INPUT_VARIABLE(0);
-    auto* y = INPUT_VARIABLE(1);
-
-    Requirements req("MLIR MAXIMUM");
-
-    req.expectTrue(mlirEnabled(), "MLIR enabled") &&
-    req.expectIn(x->dataType(), {FLOAT32, DOUBLE, HALF, BFLOAT16, INT32, INT64}) &&
-    req.expectTrue(x->dataType() == y->dataType(), "Same dtype") &&
-    req.expectTrue(x->lengthOf() >= MLIR_MIN_TENSOR_SIZE, "Size threshold");
-
-    return req;
-}
-
-//////////////////////////////////////////////////////////////////////////
-// minimum MLIR implementation
-//////////////////////////////////////////////////////////////////////////
-
-DECLARE_PLATFORM(minimum, ENGINE_CPU)
-
-PLATFORM_IMPL(minimum, ENGINE_CPU) {
-    auto* x = INPUT_VARIABLE(0);
-    auto* y = INPUT_VARIABLE(1);
-    auto* z = OUTPUT_VARIABLE(0);
-
-    std::vector<NDArray*> inputs = {x, y};
-    std::vector<NDArray*> outputs = {z};
-
-    auto status = executeMlir("minimum", block, inputs, outputs);
-
-    if (status != Status::OK) {
-        return Status::BAD_ARGUMENTS;
-    }
-
-    return Status::OK;
-}
-
-PLATFORM_CHECK(minimum, ENGINE_CPU) {
-    auto* x = INPUT_VARIABLE(0);
-    auto* y = INPUT_VARIABLE(1);
-
-    Requirements req("MLIR MINIMUM");
-
-    req.expectTrue(mlirEnabled(), "MLIR enabled") &&
-    req.expectIn(x->dataType(), {FLOAT32, DOUBLE, HALF, BFLOAT16, INT32, INT64}) &&
-    req.expectTrue(x->dataType() == y->dataType(), "Same dtype") &&
-    req.expectTrue(x->lengthOf() >= MLIR_MIN_TENSOR_SIZE, "Size threshold");
-
-    return req;
-}
-
-//////////////////////////////////////////////////////////////////////////
-// pow MLIR implementation
-//////////////////////////////////////////////////////////////////////////
-
-DECLARE_PLATFORM(Pow, ENGINE_CPU)
-
-PLATFORM_IMPL(Pow, ENGINE_CPU) {
-    auto* x = INPUT_VARIABLE(0);
-    auto* y = INPUT_VARIABLE(1);
-    auto* z = OUTPUT_VARIABLE(0);
-
-    std::vector<NDArray*> inputs = {x, y};
-    std::vector<NDArray*> outputs = {z};
-
-    auto status = executeMlir("pow", block, inputs, outputs);
-
-    if (status != Status::OK) {
-        return Status::BAD_ARGUMENTS;
-    }
-
-    return Status::OK;
-}
-
-PLATFORM_CHECK(Pow, ENGINE_CPU) {
-    auto* x = INPUT_VARIABLE(0);
-
-    Requirements req("MLIR POW");
-
-    req.expectTrue(mlirEnabled(), "MLIR enabled") &&
-    req.expectIn(x->dataType(), {FLOAT32, DOUBLE}) &&
-    req.expectTrue(x->lengthOf() >= MLIR_MIN_TENSOR_SIZE, "Size threshold");
-
-    return req;
-}
-
-//////////////////////////////////////////////////////////////////////////
-// squared_difference MLIR implementation
-//////////////////////////////////////////////////////////////////////////
-
-DECLARE_PLATFORM(squaredsubtract, ENGINE_CPU)
-
-PLATFORM_IMPL(squaredsubtract, ENGINE_CPU) {
-    auto* x = INPUT_VARIABLE(0);
-    auto* y = INPUT_VARIABLE(1);
-    auto* z = OUTPUT_VARIABLE(0);
-
-    std::vector<NDArray*> inputs = {x, y};
-    std::vector<NDArray*> outputs = {z};
-
-    auto status = executeMlir("squared_subtract", block, inputs, outputs);
-
-    if (status != Status::OK) {
-        return Status::BAD_ARGUMENTS;
-    }
-
-    return Status::OK;
-}
-
-PLATFORM_CHECK(squaredsubtract, ENGINE_CPU) {
-    auto* x = INPUT_VARIABLE(0);
-
-    Requirements req("MLIR SQUARED_SUBTRACT");
-
-    req.expectTrue(mlirEnabled(), "MLIR enabled") &&
-    req.expectIn(x->dataType(), {FLOAT32, DOUBLE, HALF, BFLOAT16}) &&
-    req.expectTrue(x->lengthOf() >= MLIR_MIN_TENSOR_SIZE, "Size threshold");
-
-    return req;
-}
+// Single IEEE operation per element: exact for every float width and for integers.
+SD_MLIR_BINARY(add, "add", FLOAT32, DOUBLE, HALF, BFLOAT16, INT32, INT64)
+SD_MLIR_BINARY(subtract, "subtract", FLOAT32, DOUBLE, HALF, BFLOAT16, INT32, INT64)
+SD_MLIR_BINARY(multiply, "multiply", FLOAT32, DOUBLE, HALF, BFLOAT16, INT32, INT64)
+SD_MLIR_BINARY(divide, "divide", FLOAT32, DOUBLE, HALF, BFLOAT16)
+SD_MLIR_BINARY(maximum, "maximum", FLOAT32, DOUBLE, HALF, BFLOAT16, INT32, INT64)
+SD_MLIR_BINARY(minimum, "minimum", FLOAT32, DOUBLE, HALF, BFLOAT16, INT32, INT64)
+// math.powf lowers to the libm pow call native sd_pow makes.
+SD_MLIR_BINARY(Pow, "Pow", FLOAT32, DOUBLE)
+// (x - y)^2. The former kernel name "squared_subtract" is not an OpCategoryTable key ("squaredsubtract"
+// is), so this registration never compiled.
+SD_MLIR_BINARY(squaredsubtract, "squaredsubtract", FLOAT32, DOUBLE)
+
+#undef SD_MLIR_BINARY
 
 } // namespace platforms
 } // namespace ops

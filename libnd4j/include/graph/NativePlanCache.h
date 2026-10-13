@@ -192,6 +192,21 @@ class SD_LIB_EXPORT NativePlanCache {
    */
   void clear();
 
+  /**
+   * Owner-gone teardown. The Java SameDiff that owns this cache is unreachable,
+   * so every borrower (session executors, parked plans, execution bindings) is
+   * unreachable with it and can never use or unpin its raw plan handles again.
+   * Drops every remaining lease, then runs clear() so each plan is released and
+   * deleted through the normal releaseGpuIntermediates() + destructor path
+   * (graphs, owned arrays, capture arenas, cuBLAS workspaces).
+   *
+   * Never call this while a live executor may still hold a lease: that is what
+   * clear() and unpinPlan() are for.
+   *
+   * @return number of leases that were dropped
+   */
+  size_t releaseOrphanedLeasesAndClear();
+
   /** Current number of cached entries. */
   size_t size() const;
 

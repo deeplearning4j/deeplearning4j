@@ -155,10 +155,18 @@ protected:
     std::atomic<sd::LongType> _totalDeallocations;
     std::atomic<sd::LongType> _totalTransfers;
 
+    // Test-only fault injection: when true, the next transferToLocked attempt throws right
+    // after the target is marked INVALID and before any byte moves, then clears itself. A
+    // single-device backend (CPU) never reaches the check because transferToLocked only
+    // ever sees a self-transfer there.
+    std::atomic<bool> _failNextTransfer{false};
+
     // Internal helpers
     void initDeviceWorkspace(const DeviceDescriptor& device, sd::LongType size);
     void freeDeviceWorkspace(const DeviceDescriptor& device);
     void invalidateOtherDevices(const DeviceDescriptor& exceptDevice);
+    // transferTo body; the caller holds _transferMutex and _mutex (in that order).
+    void transferToLocked(const DeviceDescriptor& source, const DeviceDescriptor& target);
 
 public:
     /**
@@ -198,9 +206,12 @@ public:
     // ========================
 
     /**
-     * Get the primary device
+     * Get the primary device. Returned by value: setPrimaryDevice may replace it.
      */
-    const DeviceDescriptor& getPrimaryDevice() const { return _primaryDevice; }
+    DeviceDescriptor getPrimaryDevice() const {
+        std::lock_guard<std::mutex> lock(_mutex);
+        return _primaryDevice;
+    }
 
     /**
      * Set the primary device
@@ -227,7 +238,16 @@ public:
     void* allocateBytes(sd::LongType numBytes);
 
     /**
-     * Allocate bytes on a specific device
+     * Allocate bytes on a specific device.
+     *
+     * Every allocation makes its device the only valid copy (EXCLUSIVE at a new version)
+     * and invalidates the others, unless crossDeviceMirroring is set. It does not fetch
+     * anything first: a caller that continues data held on another device must call
+     * ensureValidOn for this device before allocating.
+     *
+     * A region that holds allocations is never reallocated (reallocation does not copy): an
+     * allocation that does not fit spills, and the next scopeIn sizes the region for the
+     * whole cycle.
      */
     void* allocateBytes(const DeviceDescriptor& device, sd::LongType numBytes);
 
@@ -242,7 +262,11 @@ public:
     Workspace* getDeviceWorkspace(const DeviceDescriptor& device);
 
     /**
-     * Ensure workspace exists on device with minimum size
+     * Ensure workspace exists on device with minimum size.
+     *
+     * An empty region grows to minSize; a region that holds allocations is not
+     * reallocated (reallocation does not copy). A new workspace is INVALID while
+     * another device holds a valid copy, and EXCLUSIVE otherwise.
      */
     void ensureWorkspaceOnDevice(const DeviceDescriptor& device, sd::LongType minSize = 0);
 
@@ -285,6 +309,21 @@ public:
     void setCoherenceState(const DeviceDescriptor& device, CoherenceState state);
 
     /**
+     * Enable or disable crossDeviceMirroring after construction: when true, allocateBytes keeps
+     * every other device that already holds a valid copy SHARED instead of invalidating it (see
+     * the constructor docs). Every read of this flag (in allocateBytes) takes the same lock this
+     * setter takes, so there is no window where a reader observes a torn value. Takes effect on
+     * the next allocateBytes call; it does not retroactively change the coherence state of copies
+     * that already exist.
+     */
+    void setCrossDeviceMirroring(bool enabled);
+
+    /**
+     * Get the current crossDeviceMirroring flag.
+     */
+    bool isCrossDeviceMirroring() const;
+
+    /**
      * Mark data as modified on a device (invalidates others)
      */
     void markModified(const DeviceDescriptor& device);
@@ -314,14 +353,54 @@ public:
     // ========================
 
     /**
-     * Transfer data from source to target device (synchronous)
+     * Mirror the allocated prefix of the source workspace onto the target (synchronous).
+     *
+     * Offsets line up across devices: a CPU allocation at HOST offset k and a device
+     * allocation at DEVICE offset k are the same allocation (on Vulkan, DEVICE offset k is
+     * byte k of the DEVICE allocations concatenated in allocation order). A device target
+     * receives the source DEVICE bytes, or a CPU source's HOST bytes, in its DEVICE region,
+     * and a device source's HOST bytes in its HOST region. A CPU target receives a device
+     * source's DEVICE bytes in its HOST region; device HOST allocations have no CPU
+     * counterpart, so mirroring them onto a CPU workspace is refused.
+     *
+     * The source must hold a valid copy. A shorter target prefix is extended to the mirrored
+     * length so later allocations land after the mirrored data. A longer target prefix,
+     * spilled allocations on either side, a target region that would have to be reallocated
+     * while it holds allocations (reallocation does not copy), or two devices with no copy
+     * path between them (Vulkan devices that share no memory) is refused before anything
+     * changes. The target is INVALID while bytes move, so a failed copy leaves it INVALID;
+     * afterwards both devices are SHARED at the source version. A self-transfer is a no-op.
      */
     void transferTo(const DeviceDescriptor& source, const DeviceDescriptor& target);
 
     /**
-     * Ensure data is valid on target device (transfer if needed)
+     * Make the device hold a valid copy: nothing to do if it already does, otherwise mirror
+     * the newest valid copy onto it (see transferTo), preferring among copies of that version
+     * one with a copy path to the device. A workspace that holds nothing yet
+     * starts fresh on the device. When every copy has been invalidated this throws rather
+     * than pass an empty workspace off as the lost data.
      */
     void ensureValidOn(const DeviceDescriptor& device);
+
+    /**
+     * Make the workspace's data valid ahead of use on a device without disturbing the
+     * primary device or any coherence state beyond what ensureValidOn already defines: a
+     * no-op if the device already holds a valid copy, otherwise the same mirror that
+     * ensureValidOn performs. This is the public "prefetch" entry point; it exists so
+     * callers can warm a device before switching to it without naming ensureValidOn's
+     * restore-from-loss contract explicitly.
+     */
+    void prefetchTo(const DeviceDescriptor& device) { ensureValidOn(device); }
+
+    /**
+     * Test-only fault injection: make the next transferToLocked copy on this workspace
+     * throw after the target has been marked INVALID but before any byte moves. The source
+     * is left untouched (still whatever valid state it had), the target stays INVALID, and a
+     * following real transfer attempt is unaffected (the flag is consumed on first use). CPU
+     * is single-device and transferToLocked there only ever sees a self-transfer, so this
+     * flag has no observable effect on the CPU backend.
+     */
+    void setFailNextTransfer(bool fail) { _failNextTransfer.store(fail); }
 
     /**
      * Synchronize a device (wait for pending operations)
@@ -480,9 +559,33 @@ SD_LIB_EXPORT void mbwSetCoherenceState(
     int state);
 
 /**
+ * Enable or disable crossDeviceMirroring after construction. See
+ * MultiBackendWorkspace::setCrossDeviceMirroring for the safety contract.
+ */
+SD_LIB_EXPORT void mbwSetCrossDeviceMirroring(
+    MultiBackendWorkspaceHandle handle,
+    bool enabled);
+
+/**
  * Mark data as modified on a device
  */
 SD_LIB_EXPORT void mbwMarkModified(
+    MultiBackendWorkspaceHandle handle,
+    int deviceType,
+    int deviceIndex);
+
+/**
+ * Mark a device's copy stale
+ */
+SD_LIB_EXPORT void mbwInvalidateDevice(
+    MultiBackendWorkspaceHandle handle,
+    int deviceType,
+    int deviceIndex);
+
+/**
+ * Invalidate every device's copy except the one given.
+ */
+SD_LIB_EXPORT void mbwInvalidateAllExcept(
     MultiBackendWorkspaceHandle handle,
     int deviceType,
     int deviceIndex);
@@ -504,6 +607,28 @@ SD_LIB_EXPORT void mbwEnsureValidOn(
     int deviceIndex);
 
 /**
+ * Test-only fault injection: make the next transferTo on this workspace fail after the
+ * target is marked INVALID and before any byte moves. The source is left untouched, the
+ * target stays INVALID, and the flag is consumed (cleared) by the first transfer attempt
+ * that follows, whether or not that attempt was the one that failed. CPU is single-device
+ * and never reaches the check, so this is a documented no-op there.
+ */
+SD_LIB_EXPORT void mbwSetFailNextTransfer(
+    MultiBackendWorkspaceHandle handle,
+    bool fail);
+
+/**
+ * Ensure a workspace exists on a device with at least minSize bytes. A region
+ * that holds allocations is not reallocated; a new workspace is INVALID while
+ * another device holds a valid copy.
+ */
+SD_LIB_EXPORT void mbwEnsureWorkspaceOnDevice(
+    MultiBackendWorkspaceHandle handle,
+    int deviceType,
+    int deviceIndex,
+    sd::LongType minSize);
+
+/**
  * Get total allocated size
  */
 SD_LIB_EXPORT sd::LongType mbwGetTotalAllocatedSize(MultiBackendWorkspaceHandle handle);
@@ -520,6 +645,14 @@ SD_LIB_EXPORT sd::LongType mbwGetAllocatedSizeOnDevice(
  * Get current offset
  */
 SD_LIB_EXPORT sd::LongType mbwGetCurrentOffset(MultiBackendWorkspaceHandle handle);
+
+/**
+ * Get current offset on a specific device.
+ */
+SD_LIB_EXPORT sd::LongType mbwGetCurrentOffsetOnDevice(
+    MultiBackendWorkspaceHandle handle,
+    int deviceType,
+    int deviceIndex);
 
 /**
  * Release memory on a specific device

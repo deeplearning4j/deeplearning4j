@@ -84,22 +84,21 @@ int ConstantHelper::getNumberOfDevices() { return AffinityManager::numberOfDevic
 ConstantDataBuffer *ConstantHelper::constantBuffer(const ConstantDescriptor &descriptor, sd::DataType dataType) {
   const auto deviceId = getCurrentDevice();
 
-  // we're locking away cache modification
-  _mutexHolder.lock();
-
-  if (_cache[deviceId].count(descriptor) == 0) {
-    _cache[deviceId][descriptor] = new ConstantHolder();
+  ConstantHolder *holder = nullptr;
+  {
+    std::lock_guard<std::mutex> cacheLock(_mutexHolder);
+    auto &deviceCache = _cache[deviceId];
+    auto found = deviceCache.find(descriptor);
+    if (found == deviceCache.end()) {
+      found = deviceCache.emplace(descriptor, new ConstantHolder()).first;
+    }
+    holder = found->second;
   }
-
-  auto holder = _cache[deviceId][descriptor];
-
-  // releasing cache lock
-  _mutexHolder.unlock();
 
   ConstantDataBuffer *result;
 
   // access to this holder instance is synchronous
-  holder->mutex()->lock();
+  std::lock_guard<std::mutex> holderLock(*holder->mutex());
 
   if (holder->hasBuffer(dataType))
     result = holder->getConstantDataBuffer(dataType);
@@ -126,8 +125,6 @@ ConstantDataBuffer *ConstantHelper::constantBuffer(const ConstantDescriptor &des
 
     result = holder->getConstantDataBuffer(dataType);
   }
-  holder->mutex()->unlock();
-
   return result;
 }
 

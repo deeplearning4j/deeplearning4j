@@ -26,6 +26,7 @@
 #include <jni.h>
 #include <memory/MultiBackendWorkspace.h>
 #include <memory/DeviceWorkspaceManager.h>
+#include <system/common.h>
 #include <string>
 
 using namespace sd::memory;
@@ -74,6 +75,7 @@ Java_org_nd4j_linalg_api_memory_abstracts_NativeMultiBackendWorkspace_nativeCrea
 
         return reinterpret_cast<jlong>(workspace);
     } catch (const std::exception& e) {
+        safeSetErrorContext(1, e.what());
         env->ThrowNew(env->FindClass("java/lang/RuntimeException"), e.what());
         return 0;
     }
@@ -95,6 +97,7 @@ Java_org_nd4j_linalg_api_memory_abstracts_NativeMultiBackendWorkspace_nativeDest
         workspace->destroy();
         delete workspace;
     } catch (const std::exception& e) {
+        safeSetErrorContext(1, e.what());
         // Log but don't throw during destruction
     }
 }
@@ -116,6 +119,7 @@ Java_org_nd4j_linalg_api_memory_abstracts_NativeMultiBackendWorkspace_nativeAllo
         void* ptr = workspace->allocateBytes(static_cast<sd::LongType>(numBytes));
         return reinterpret_cast<jlong>(ptr);
     } catch (const std::exception& e) {
+        safeSetErrorContext(1, e.what());
         env->ThrowNew(env->FindClass("java/lang/RuntimeException"), e.what());
         return 0;
     }
@@ -141,6 +145,7 @@ Java_org_nd4j_linalg_api_memory_abstracts_NativeMultiBackendWorkspace_nativeAllo
         void* ptr = workspace->allocateBytes(device, static_cast<sd::LongType>(numBytes));
         return reinterpret_cast<jlong>(ptr);
     } catch (const std::exception& e) {
+        safeSetErrorContext(1, e.what());
         env->ThrowNew(env->FindClass("java/lang/RuntimeException"), e.what());
         return 0;
     }
@@ -161,6 +166,7 @@ Java_org_nd4j_linalg_api_memory_abstracts_NativeMultiBackendWorkspace_nativeScop
         MultiBackendWorkspace* workspace = reinterpret_cast<MultiBackendWorkspace*>(handle);
         workspace->scopeIn();
     } catch (const std::exception& e) {
+        safeSetErrorContext(1, e.what());
         env->ThrowNew(env->FindClass("java/lang/RuntimeException"), e.what());
     }
 }
@@ -180,6 +186,7 @@ Java_org_nd4j_linalg_api_memory_abstracts_NativeMultiBackendWorkspace_nativeScop
         MultiBackendWorkspace* workspace = reinterpret_cast<MultiBackendWorkspace*>(handle);
         workspace->scopeOut();
     } catch (const std::exception& e) {
+        safeSetErrorContext(1, e.what());
         env->ThrowNew(env->FindClass("java/lang/RuntimeException"), e.what());
     }
 }
@@ -199,6 +206,7 @@ Java_org_nd4j_linalg_api_memory_abstracts_NativeMultiBackendWorkspace_nativeIsSc
         MultiBackendWorkspace* workspace = reinterpret_cast<MultiBackendWorkspace*>(handle);
         return workspace->isScopeActive() ? JNI_TRUE : JNI_FALSE;
     } catch (const std::exception& e) {
+        safeSetErrorContext(1, e.what());
         return JNI_FALSE;
     }
 }
@@ -221,6 +229,7 @@ Java_org_nd4j_linalg_api_memory_abstracts_NativeMultiBackendWorkspace_nativeGetC
         DeviceDescriptor device(static_cast<DeviceType>(deviceType), deviceIndex);
         return static_cast<jint>(workspace->getCoherenceState(device));
     } catch (const std::exception& e) {
+        safeSetErrorContext(1, e.what());
         return 0;
     }
 }
@@ -244,6 +253,7 @@ Java_org_nd4j_linalg_api_memory_abstracts_NativeMultiBackendWorkspace_nativeSetC
         DeviceDescriptor device(static_cast<DeviceType>(deviceType), deviceIndex);
         workspace->setCoherenceState(device, static_cast<CoherenceState>(state));
     } catch (const std::exception& e) {
+        safeSetErrorContext(1, e.what());
         env->ThrowNew(env->FindClass("java/lang/RuntimeException"), e.what());
     }
 }
@@ -266,6 +276,7 @@ Java_org_nd4j_linalg_api_memory_abstracts_NativeMultiBackendWorkspace_nativeMark
         DeviceDescriptor device(static_cast<DeviceType>(deviceType), deviceIndex);
         workspace->markModified(device);
     } catch (const std::exception& e) {
+        safeSetErrorContext(1, e.what());
         env->ThrowNew(env->FindClass("java/lang/RuntimeException"), e.what());
     }
 }
@@ -291,6 +302,7 @@ Java_org_nd4j_linalg_api_memory_abstracts_NativeMultiBackendWorkspace_nativeTran
         DeviceDescriptor dst(static_cast<DeviceType>(dstDeviceType), dstDeviceIndex);
         workspace->transferTo(src, dst);
     } catch (const std::exception& e) {
+        safeSetErrorContext(1, e.what());
         env->ThrowNew(env->FindClass("java/lang/RuntimeException"), e.what());
     }
 }
@@ -313,6 +325,31 @@ Java_org_nd4j_linalg_api_memory_abstracts_NativeMultiBackendWorkspace_nativeEnsu
         DeviceDescriptor device(static_cast<DeviceType>(deviceType), deviceIndex);
         workspace->ensureValidOn(device);
     } catch (const std::exception& e) {
+        safeSetErrorContext(1, e.what());
+        env->ThrowNew(env->FindClass("java/lang/RuntimeException"), e.what());
+    }
+}
+
+/**
+ * Ensure a workspace exists on a device with a minimum size
+ */
+JNIEXPORT void JNICALL
+Java_org_nd4j_linalg_api_memory_abstracts_NativeMultiBackendWorkspace_nativeEnsureWorkspaceOnDevice(
+    JNIEnv* env,
+    jclass clazz,
+    jlong handle,
+    jint deviceType,
+    jint deviceIndex,
+    jlong minSize) {
+
+    if (handle == 0) return;
+
+    try {
+        MultiBackendWorkspace* workspace = reinterpret_cast<MultiBackendWorkspace*>(handle);
+        DeviceDescriptor device(static_cast<DeviceType>(deviceType), deviceIndex);
+        workspace->ensureWorkspaceOnDevice(device, static_cast<sd::LongType>(minSize));
+    } catch (const std::exception& e) {
+        safeSetErrorContext(1, e.what());
         env->ThrowNew(env->FindClass("java/lang/RuntimeException"), e.what());
     }
 }
@@ -332,6 +369,7 @@ Java_org_nd4j_linalg_api_memory_abstracts_NativeMultiBackendWorkspace_nativeGetT
         MultiBackendWorkspace* workspace = reinterpret_cast<MultiBackendWorkspace*>(handle);
         return static_cast<jlong>(workspace->getTotalAllocatedSize());
     } catch (const std::exception& e) {
+        safeSetErrorContext(1, e.what());
         return 0;
     }
 }
@@ -354,6 +392,7 @@ Java_org_nd4j_linalg_api_memory_abstracts_NativeMultiBackendWorkspace_nativeGetA
         DeviceDescriptor device(static_cast<DeviceType>(deviceType), deviceIndex);
         return static_cast<jlong>(workspace->getAllocatedSizeOnDevice(device));
     } catch (const std::exception& e) {
+        safeSetErrorContext(1, e.what());
         return 0;
     }
 }
@@ -373,6 +412,7 @@ Java_org_nd4j_linalg_api_memory_abstracts_NativeMultiBackendWorkspace_nativeGetC
         MultiBackendWorkspace* workspace = reinterpret_cast<MultiBackendWorkspace*>(handle);
         return static_cast<jlong>(workspace->getCurrentOffset());
     } catch (const std::exception& e) {
+        safeSetErrorContext(1, e.what());
         return 0;
     }
 }
@@ -395,6 +435,7 @@ Java_org_nd4j_linalg_api_memory_abstracts_NativeMultiBackendWorkspace_nativeRele
         DeviceDescriptor device(static_cast<DeviceType>(deviceType), deviceIndex);
         workspace->releaseOnDevice(device);
     } catch (const std::exception& e) {
+        safeSetErrorContext(1, e.what());
         env->ThrowNew(env->FindClass("java/lang/RuntimeException"), e.what());
     }
 }
@@ -417,6 +458,7 @@ Java_org_nd4j_linalg_api_memory_abstracts_NativeMultiBackendWorkspace_nativeSync
         DeviceDescriptor device(static_cast<DeviceType>(deviceType), deviceIndex);
         workspace->syncDevice(device);
     } catch (const std::exception& e) {
+        safeSetErrorContext(1, e.what());
         env->ThrowNew(env->FindClass("java/lang/RuntimeException"), e.what());
     }
 }
@@ -436,6 +478,7 @@ Java_org_nd4j_linalg_api_memory_abstracts_NativeMultiBackendWorkspace_nativeSync
         MultiBackendWorkspace* workspace = reinterpret_cast<MultiBackendWorkspace*>(handle);
         workspace->syncAllDevices();
     } catch (const std::exception& e) {
+        safeSetErrorContext(1, e.what());
         env->ThrowNew(env->FindClass("java/lang/RuntimeException"), e.what());
     }
 }
@@ -455,6 +498,7 @@ Java_org_nd4j_linalg_api_memory_abstracts_NativeMultiBackendWorkspace_nativeGetA
         MultiBackendWorkspace* workspace = reinterpret_cast<MultiBackendWorkspace*>(handle);
         return static_cast<jint>(workspace->getActiveDevices().size());
     } catch (const std::exception& e) {
+        safeSetErrorContext(1, e.what());
         return 0;
     }
 }
@@ -477,6 +521,7 @@ Java_org_nd4j_linalg_api_memory_abstracts_NativeMultiBackendWorkspace_nativeHasD
         DeviceDescriptor device(static_cast<DeviceType>(deviceType), deviceIndex);
         return workspace->hasDeviceAllocation(device) ? JNI_TRUE : JNI_FALSE;
     } catch (const std::exception& e) {
+        safeSetErrorContext(1, e.what());
         return JNI_FALSE;
     }
 }

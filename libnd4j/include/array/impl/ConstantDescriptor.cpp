@@ -22,9 +22,22 @@
 #include <array/ConstantDescriptor.h>
 #include <array/DataTypeUtils.h>
 #include <helpers/ModularHasher.h>
+#include <cstdint>
+#include <cstring>
 #include <stdexcept>
 
 namespace sd {
+namespace {
+// ModularHasher hashes double object representations, not numerical values.
+// Use the same key identity for NaN payloads and the two signed zeros.
+uint64_t constantValueBits(const double &value) {
+  static_assert(sizeof(double) == sizeof(uint64_t), "ConstantDescriptor requires 64-bit doubles");
+  uint64_t bits;
+  std::memcpy(&bits, &value, sizeof(bits));
+  return bits;
+}
+}  // namespace
+
 ConstantDescriptor::ConstantDescriptor(double *values, int length) {
   for (int e = 0; e < length; e++) _floatValues.emplace_back(values[e]);
 }
@@ -41,12 +54,24 @@ ConstantDescriptor::ConstantDescriptor(std::vector<double> &values) { _floatValu
 
 // equal to operator
 bool ConstantDescriptor::operator==(const ConstantDescriptor &other) const {
-  return std::tie(_floatValues, _integerValues) == std::tie(other._floatValues, other._integerValues);
+  if (_integerValues != other._integerValues || _floatValues.size() != other._floatValues.size()) return false;
+  for (std::size_t e = 0; e < _floatValues.size(); ++e) {
+    if (constantValueBits(_floatValues[e]) != constantValueBits(other._floatValues[e])) return false;
+  }
+  return true;
 }
 
 // less than operator
 bool ConstantDescriptor::operator<(const ConstantDescriptor &other) const {
-  return std::tie(_floatValues, _integerValues) < std::tie(other._floatValues, other._integerValues);
+  // Lexicographic bit ordering is a strict order even for NaNs. Cache-key
+  // equivalence must be identical for ordered and unordered map implementations.
+  for (std::size_t e = 0; e < _floatValues.size() && e < other._floatValues.size(); ++e) {
+    const auto left = constantValueBits(_floatValues[e]);
+    const auto right = constantValueBits(other._floatValues[e]);
+    if (left != right) return left < right;
+  }
+  if (_floatValues.size() != other._floatValues.size()) return _floatValues.size() < other._floatValues.size();
+  return _integerValues < other._integerValues;
 }
 
 bool ConstantDescriptor::isInteger() const { return !_integerValues.empty(); }

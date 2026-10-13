@@ -198,11 +198,7 @@ public class VulkanAffinityManager extends BasicAffinityManager {
         }
         VulkanDataBuffer vulkanBuffer = requireVulkanBuffer(buffer);
         int destinationDevice = getDeviceForCurrentThread();
-        if (!isPeerCopyAllowed(vulkanBuffer.targetDevice(), destinationDevice)) {
-            throw new UnsupportedOperationException(
-                    "Vulkan migration is unavailable from device "
-                            + vulkanBuffer.targetDevice() + " to device " + destinationDevice);
-        }
+        validateDeviceCopy(vulkanBuffer.targetDevice(), destinationDevice);
         vulkanBuffer.ensureAvailableOn(getDeviceDescriptor(destinationDevice));
     }
 
@@ -360,12 +356,18 @@ public class VulkanAffinityManager extends BasicAffinityManager {
         }
     }
 
-    boolean isPeerCopyAllowed(int sourceDevice, int destinationDevice) {
+    /**
+     * Copying a buffer between two valid Vulkan devices is always available,
+     * like CUDA's replicateToDevice: the native copy reads the source directly
+     * when the pair shares memory and otherwise stages it through host memory
+     * on the source device's copy queue. A lost or unavailable device is
+     * reported by the native copy itself with the exact reason. Peer access
+     * ({@link #isCrossDeviceAccessSupported()}) governs direct cross-device
+     * reads, not copies.
+     */
+    void validateDeviceCopy(int sourceDevice, int destinationDevice) {
         validateVulkanDevice(sourceDevice);
         validateVulkanDevice(destinationDevice);
-        return sourceDevice == destinationDevice
-                || (crossDeviceAccessAllowed.get()
-                        && nativeOps.isPeerAccessSupported(sourceDevice, destinationDevice));
     }
 
     VulkanDeviceContextProvider contextProvider() {

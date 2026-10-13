@@ -162,6 +162,12 @@ void TypeCast::convertToThreshold(Pointer *extras, void *dx, LongType N, void *d
       }
     }
   }
+
+  // Publish the number of entries actually written: the caller's limit is only a capacity, and
+  // cnt may overshoot flimit by the thread that tripped the flag. Decoders read z[0] as the count,
+  // so a stale capacity would make them consume unwritten slots.
+  const int written = static_cast<int>(cnt) - 4;
+  z[0] = written < limit ? written : limit;
 }
 
 template <typename T>
@@ -176,10 +182,15 @@ void TypeCast::convertFromThreshold(Pointer *extras, const void *dx, LongType N,
   // we use 3 as offset, since first 12 bytes are occupied with header
   int flimit = limit + 4;
 
+  if (limit <= 0) return;
+
   auto func = PRAGMA_THREADS_FOR {
     for (auto e = start; e < stop; e++) {
       int el = x[e];
       int ael = sd::math::sd_abs<int,int>(el) - 1;
+      // Entries are 1-based signed indices; anything outside [0, N) is a corrupt/foreign
+      // message and must never become an out-of-bounds write into the target.
+      if (ael < 0 || static_cast<LongType>(ael) >= N) continue;
       z[ael] += el > 0 ? static_cast<T>(threshold) : static_cast<T>(-threshold);
     }
   };

@@ -85,7 +85,7 @@ fi
 TRITON_FLAG=""
 case "$BACKEND" in
     cuda)
-        BACKEND_ARTIFACT="nd4j-cuda-13.1"
+        BACKEND_ARTIFACT="nd4j-cuda-12.9"
         TRITON_FLAG="-Dlibnd4j.triton=ON"
         ;;
     cpu)

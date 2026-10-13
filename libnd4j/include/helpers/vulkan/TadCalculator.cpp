@@ -108,7 +108,9 @@ ConstantOffsetsBuffer* createOffsets(
   }
 
   auto special = std::make_shared<PointerWrapper>(
-      specialPointer, std::make_shared<VulkanPointerDeallocator>());
+      specialPointer,
+      std::make_shared<VulkanPointerDeallocator>(
+          graph::VulkanMemoryPool::getInstance().allocationGeneration(specialPointer)));
   return new ConstantOffsetsBuffer(primary, special);
 }
 

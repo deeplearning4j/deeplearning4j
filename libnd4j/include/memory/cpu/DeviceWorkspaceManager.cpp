@@ -393,8 +393,9 @@ void DeviceWorkspaceManager::scopeOutOfAllWorkspaces() {
     ThreadWorkspaceEntry* entry = getThreadEntry();
     std::lock_guard<std::mutex> lock(entry->mutex);
 
+    // Leave every nested level: only the outermost scopeOut resets the offsets.
     for (auto& pair : entry->workspaces) {
-        if (pair.second != nullptr && pair.second->isScopeActive()) {
+        while (pair.second != nullptr && pair.second->isScopeActive()) {
             pair.second->scopeOut();
         }
     }

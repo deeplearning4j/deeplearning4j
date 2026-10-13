@@ -41,7 +41,17 @@ void svd(LaunchContext* context, NDArray* x, const std::vector<NDArray*>& outArr
 }
 #else
 
-//////////////////////////////////////////////////////////////////////////
+// cuSolver destroys A even when no singular vectors are requested. Layout compatibility
+// never permits borrowing a read-only op input as solver workspace.
+static NDArray* solverInputCopy(NDArray* input, const char order, std::vector<NDArray*>& owned) {
+  NDArray* work = input->dup(order);
+  owned.push_back(work);
+  return work;
+}
+
+static double solverTolerance(const DataType dtype) {
+  return dtype == DOUBLE ? 1.e-12 : 1.e-7;
+}
 
 //////////////////////////////////////////////////////////////////////////
 static void svdQR(LaunchContext* context, NDArray* A, NDArray* S, NDArray* U, NDArray* VT, const bool fullUV,
@@ -92,17 +102,14 @@ static void svdQR(LaunchContext* context, NDArray* A, NDArray* S, NDArray* U, ND
     }
   }
 
-  NDArray* pA = const_cast<NDArray*>(A);
+  NDArray* pA = nullptr;
   NDArray* pS = S;
   NDArray* pU = U;
   NDArray* pVT = VT;
 
   std::vector<NDArray*> toDelete;
 
-  if (pA->ordering() == 'c') {
-    pA = A->dup('f');
-    toDelete.push_back(pA);
-  }
+  pA = solverInputCopy(A, 'f', toDelete);
 
     pS =S->dup('f');
     toDelete.push_back(pS);
@@ -141,10 +148,9 @@ static void svdQR(LaunchContext* context, NDArray* A, NDArray* S, NDArray* U, ND
 
   if (status != CUSOLVER_STATUS_SUCCESS) { std::string msg = "svdQR: cuda failed !; Error code: [" + std::to_string(status) + "]"; THROW_EXCEPTION(msg.c_str()); }
 
-  // allocate memory for dWork
-  void* dWork = nullptr;
-  int svdDevId = 0; cudaGetDevice(&svdDevId);
-  dWork = sd::memory::CudaMemoryPool::getInstance().allocate(A->sizeOfT() * lwork, svdDevId, nullptr);
+  // Solver workspace and info word: launch-stream temporaries, freed stream-ordered at scope exit.
+  PointersManager manager(context, "svdQR");
+  void* dWork = manager.allocateDevMem(A->sizeOfT() * lwork);
   if (dWork == nullptr) THROW_EXCEPTION("svdQR: Cannot allocate memory for dWork");
 
   signed char jobu, jobvt;
@@ -158,7 +164,8 @@ static void svdQR(LaunchContext* context, NDArray* A, NDArray* S, NDArray* U, ND
     jobu = jobvt = 'N';
   }
 
-  int* devInfo = nullptr;
+  int* devInfo = reinterpret_cast<int*>(manager.allocateDevMem(sizeof(int)));
+  if (devInfo == nullptr) THROW_EXCEPTION("svdQR: Cannot allocate memory for devInfo");
   void* rWork = nullptr;
 
   int lda(m), ldu, ldvt;
@@ -168,9 +175,7 @@ static void svdQR(LaunchContext* context, NDArray* A, NDArray* S, NDArray* U, ND
     ldvt = pVT->sizeAt(0);
   }
 
-  PointersManager manager(context, "svdQR");
-
-  NDArray::prepareSpecialUse({pS, pU, pVT}, {pA});
+  NDArray::prepareSpecialUse({pA, pS, pU, pVT}, {pA});
 
   // choose appropriate cuda gemm api depending on data types
   if (A->dataType() == DOUBLE) {
@@ -190,9 +195,7 @@ static void svdQR(LaunchContext* context, NDArray* A, NDArray* S, NDArray* U, ND
 
   if (status != CUSOLVER_STATUS_SUCCESS) { std::string msg = "svdQR: cuda failed !; Error code: [" + std::to_string(status) + "]"; THROW_EXCEPTION(msg.c_str()); }
 
-  manager.synchronize();
-
-  NDArray::registerSpecialUse({pS, pU, pVT}, {pA});
+  NDArray::registerSpecialUse({pA, pS, pU, pVT}, {pA});
 
   S->assign(pS);
 
@@ -201,10 +204,9 @@ static void svdQR(LaunchContext* context, NDArray* A, NDArray* S, NDArray* U, ND
     VT->assign(pVT);
   }
 
-  //for (int i = toDelete.size() - 1; i >= 0; --i) delete toDelete[i];
-
-  if (dWork) sd::memory::CudaMemoryPool::getInstance().free(dWork, svdDevId, nullptr);
-
+  // The f-order copies' device frees are ordered after the solver and the assigns above
+  // (DataBuffer free ordering); dWork/devInfo are freed stream-ordered by the manager.
+  for (int i = toDelete.size() - 1; i >= 0; --i) delete toDelete[i];
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -249,20 +251,16 @@ static void svdJcb(LaunchContext* context, NDArray* A, NDArray* S, NDArray* U, N
     }
   }
 
-  NDArray* pA = const_cast<NDArray*>(A);
+  NDArray* pA = nullptr;
 
   const bool aForder = m == 1 || A->strideAt(0) == 1;
   const bool aCorder = n == 1 || A->strideAt(1) == 1;
 
   const bool transA = !aForder && aCorder;
-  const bool dupA = !aForder && !aCorder;
 
   std::vector<NDArray*> toDelete;
-
-  if (dupA) {
-    pA = A->dup('f');
-    toDelete.push_back(pA);
-  }
+  // A dense C-order copy is interpreted as column-major A^T when transA is set.
+  pA = solverInputCopy(A, transA ? 'c' : 'f', toDelete);
 
   NDArray* pS = S;
 
@@ -312,12 +310,15 @@ static void svdJcb(LaunchContext* context, NDArray* A, NDArray* S, NDArray* U, N
   gesvdjInfo_t gesvdjParams = nullptr;
   status = cusolverDnCreateGesvdjInfo(&gesvdjParams);
   if (status != CUSOLVER_STATUS_SUCCESS) { std::string msg = "svdJcb: cuda failed !; Error code: [" + std::to_string(status) + "]"; THROW_EXCEPTION(msg.c_str()); }
-  status = cusolverDnXgesvdjSetTolerance(gesvdjParams, 1.e-7);  // tolerance
+  status = cusolverDnXgesvdjSetTolerance(gesvdjParams, solverTolerance(A->dataType()));
   if (status != CUSOLVER_STATUS_SUCCESS) { std::string msg = "svdJcb: cuda failed !; Error code: [" + std::to_string(status) + "]"; THROW_EXCEPTION(msg.c_str()); }
   status = cusolverDnXgesvdjSetMaxSweeps(gesvdjParams, 15);  // max_sweeps
   if (status != CUSOLVER_STATUS_SUCCESS) { std::string msg = "svdJcb: cuda failed !; Error code: [" + std::to_string(status) + "]"; THROW_EXCEPTION(msg.c_str()); }
 
-  int* devInfo = nullptr;
+  // Solver workspace and info word: launch-stream temporaries, freed stream-ordered at scope exit.
+  PointersManager manager(context, "svdJcb");
+  int* devInfo = reinterpret_cast<int*>(manager.allocateDevMem(sizeof(int)));
+  if (devInfo == nullptr) THROW_EXCEPTION("svdJcb: Cannot allocate memory for devInfo");
   const cusolverEigMode_t jobz = calcUV ? CUSOLVER_EIG_MODE_VECTOR : CUSOLVER_EIG_MODE_NOVECTOR;
   const int econ = !fullUV;
 
@@ -334,7 +335,7 @@ static void svdJcb(LaunchContext* context, NDArray* A, NDArray* S, NDArray* U, N
   }
   // ******************
 
-  NDArray::prepareSpecialUse({pS, pU, pV}, {pA});
+  NDArray::prepareSpecialUse({pA, pS, pU, pV}, {pA});
 
   // query working space of SVD
   int lwork = 0;
@@ -358,12 +359,8 @@ static void svdJcb(LaunchContext* context, NDArray* A, NDArray* S, NDArray* U, N
   if (status != CUSOLVER_STATUS_SUCCESS) { std::string msg = "svdJcb: cuda failed !; Error code: [" + std::to_string(status) + "]"; THROW_EXCEPTION(msg.c_str()); }
 
   // allocate memory dWork
-  void* dWork = nullptr;
-  int svdDevId2 = 0; cudaGetDevice(&svdDevId2);
-  dWork = sd::memory::CudaMemoryPool::getInstance().allocate(A->sizeOfT() * lwork, svdDevId2, nullptr);
+  void* dWork = manager.allocateDevMem(A->sizeOfT() * lwork);
   if (dWork == nullptr) THROW_EXCEPTION("svdJcb: Cannot allocate memory for dWork");
-
-  PointersManager manager(context, "svdJcb");
 
   // choose appropriate cuda gemm api depending on data types
   if (A->dataType() == DOUBLE) {
@@ -385,26 +382,24 @@ static void svdJcb(LaunchContext* context, NDArray* A, NDArray* S, NDArray* U, N
 
   if (status != CUSOLVER_STATUS_SUCCESS) { std::string msg = "svdJcb: cuda failed !; Error code: [" + std::to_string(status) + "]"; THROW_EXCEPTION(msg.c_str()); }
 
-  manager.synchronize();
-
-  NDArray::registerSpecialUse({pS, pU, pV}, {pA});
+  NDArray::registerSpecialUse({pA, pS, pU, pV}, {pA});
 
    S->assign(pS);
 
   if (calcUV) {
-    if (!uForder) U->assign(transA ? pV : pU);
-    if (!vForder) V->assign(transA ? pU : pV);
+    NDArray* resultU = transA ? pV : pU;
+    NDArray* resultV = transA ? pU : pV;
+    if (resultU != U) U->assign(resultU);
+    if (resultV != V) V->assign(resultV);
   }
 
   if (!calcUV && m != n) delete arrToAvoidBugInAPI;
 
   for (int i = toDelete.size() - 1; i >= 0; --i) delete toDelete[i];
 
-  if (devInfo) sd::memory::CudaMemoryPool::getInstance().free(devInfo, svdDevId2, nullptr);
-  if (dWork) sd::memory::CudaMemoryPool::getInstance().free(dWork, svdDevId2, nullptr);
+  // dWork/devInfo are freed stream-ordered by the manager at scope exit; the gesvdj info
+  // object is host-side parameter state only.
   if (gesvdjParams) cusolverDnDestroyGesvdjInfo(gesvdjParams);
-
-
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -436,17 +431,14 @@ static void svdBatched(LaunchContext* context, NDArray* A, NDArray* S, NDArray* 
       THROW_EXCEPTION("svdBatched: wrong shape of V array !");
   }
 
-  NDArray* pA = const_cast<NDArray*>(A);
+  NDArray* pA = nullptr;
   NDArray* pS = S;
   NDArray* pU = U;
   NDArray* pV = V;
 
   std::vector<NDArray*> toDelete;
 
-  if (pA->ordering() == 'c') {
-    pA = A->dup('f');
-    toDelete.push_back(pA);
-  }
+  pA = solverInputCopy(A, 'f', toDelete);
 
     pS = S->dup('f');
     toDelete.push_back(pS);
@@ -464,33 +456,32 @@ static void svdBatched(LaunchContext* context, NDArray* A, NDArray* S, NDArray* 
     }
   }
 
-  // create cusolverDn handle
-  cusolverDnHandle_t handle = nullptr;
-  cusolverStatus_t status = cusolverDnCreate(&handle);
-  if (status != CUSOLVER_STATUS_SUCCESS) { std::string msg = "svdBatched: cuda failed !; Error code: [" + std::to_string(status) + "]"; THROW_EXCEPTION(msg.c_str()); }
+  std::lock_guard<std::mutex> lock(*LaunchContext::deviceMutex());
+
+  // Use the launch context's cusolverDn handle (bound to the context's device): a per-call
+  // cusolverDnCreate/cusolverDnDestroy pair is a device-wide implicit synchronization and is
+  // not legal under stream capture.
+  cusolverDnHandle_t* handlePtr = (cusolverDnHandle_t*)context->getCusolverHandle();
+  if (handlePtr == nullptr) THROW_EXCEPTION("svdBatched: cuda failed !; Error code: [-1]");
+  cusolverDnHandle_t handle = *handlePtr;
 
   // stream
-  status = cusolverDnSetStream(handle, *context->getCudaStream());
+  cusolverStatus_t status = cusolverDnSetStream(handle, *context->getCudaStream());
   if (status != CUSOLVER_STATUS_SUCCESS) { std::string msg = "svdBatched: cuda failed !; Error code: [" + std::to_string(status) + "]"; THROW_EXCEPTION(msg.c_str()); }
 
   // set parameters
   gesvdjInfo_t gesvdjParams = nullptr;
   status = cusolverDnCreateGesvdjInfo(&gesvdjParams);
   if (status != CUSOLVER_STATUS_SUCCESS) { std::string msg = "svdBatched: cuda failed !; Error code: [" + std::to_string(status) + "]"; THROW_EXCEPTION(msg.c_str()); }
-  status = cusolverDnXgesvdjSetTolerance(gesvdjParams, 1.e-7);  // tolerance
+  status = cusolverDnXgesvdjSetTolerance(gesvdjParams, solverTolerance(A->dataType()));
   if (status != CUSOLVER_STATUS_SUCCESS) { std::string msg = "svdBatched: cuda failed !; Error code: [" + std::to_string(status) + "]"; THROW_EXCEPTION(msg.c_str()); }
   status = cusolverDnXgesvdjSetMaxSweeps(gesvdjParams, 15);  // max_sweeps
   if (status != CUSOLVER_STATUS_SUCCESS) { std::string msg = "svdBatched: cuda failed !; Error code: [" + std::to_string(status) + "]"; THROW_EXCEPTION(msg.c_str()); }
 
-  // devInfo
-  int* devInfo = nullptr;
-  int svdDevId3 = 0; cudaGetDevice(&svdDevId3);
-  devInfo = reinterpret_cast<int*>(sd::memory::CudaMemoryPool::getInstance().allocate(sizeof(LongType) * bS, svdDevId3, nullptr));
+  // devInfo: one info word per batch entry; launch-stream temporary freed stream-ordered at scope exit.
+  PointersManager manager(context, "svdBatched");
+  int* devInfo = reinterpret_cast<int*>(manager.allocateDevMem(sizeof(LongType) * bS));
   if (devInfo == nullptr) THROW_EXCEPTION("svdBatched: Cannot allocate memory for devInfo");
-  // Sync the stream before proceeding (skip during CUDA graph capture)
-  cudaError_t status2 = cudaSuccess;
-  if (!tl_graphExecutionActive && !tl_dspReplayActive) { status2 = cudaStreamSynchronize(*context->getCudaStream()); }
-  if (status2 != cudaSuccess) { std::string msg = "svdJcb: cuda failed !; Error code: [" + std::to_string(status2) + "]"; THROW_EXCEPTION(msg.c_str()); }
 
   const cusolverEigMode_t jobz = calcUV ? CUSOLVER_EIG_MODE_VECTOR : CUSOLVER_EIG_MODE_NOVECTOR;
 
@@ -522,16 +513,10 @@ static void svdBatched(LaunchContext* context, NDArray* A, NDArray* S, NDArray* 
   if (status != CUSOLVER_STATUS_SUCCESS) { std::string msg = "svdBatched: cuda failed !; Error code: [" + std::to_string(status) + "]"; THROW_EXCEPTION(msg.c_str()); }
 
   // allocate memory dWork
-  void* dWork = nullptr;
-  dWork = sd::memory::CudaMemoryPool::getInstance().allocate(A->sizeOfT() * lwork, svdDevId3, nullptr);
+  void* dWork = manager.allocateDevMem(A->sizeOfT() * lwork);
   if (dWork == nullptr) THROW_EXCEPTION("svdBatched: Cannot allocate memory for dWork");
-  // Sync the stream before proceeding (skip during CUDA graph capture)
-  if (!tl_graphExecutionActive && !tl_dspReplayActive) { status2 = cudaStreamSynchronize(*context->getCudaStream()); }
-  if (status2 != cudaSuccess) { std::string msg = "svdBatched: cuda failed !; Error code: [" + std::to_string(status2) + "]"; THROW_EXCEPTION(msg.c_str()); }
 
-  PointersManager manager(context, "svdBatched");
-
-  NDArray::prepareSpecialUse({pS, pU, pV}, {pA});
+  NDArray::prepareSpecialUse({pA, pS, pU, pV}, {pA});
 
   // choose appropriate cuda gemm api depending on data types
   if (A->dataType() == DOUBLE) {
@@ -551,9 +536,7 @@ static void svdBatched(LaunchContext* context, NDArray* A, NDArray* S, NDArray* 
 
   if (status != CUSOLVER_STATUS_SUCCESS) { std::string msg = "svdBatched: cuda failed !; Error code: [" + std::to_string(status) + "]"; THROW_EXCEPTION(msg.c_str()); }
 
-  manager.synchronize();
-
-  NDArray::registerSpecialUse({pS, pU, pV}, {pA});
+  NDArray::registerSpecialUse({pA, pS, pU, pV}, {pA});
 
   S->assign(pS);
 
@@ -564,11 +547,9 @@ static void svdBatched(LaunchContext* context, NDArray* A, NDArray* S, NDArray* 
 
   for (int i = toDelete.size() - 1; i >= 0; --i) delete toDelete[i];
 
-  if (devInfo) sd::memory::CudaMemoryPool::getInstance().free(devInfo, svdDevId3, nullptr);
-  if (dWork) sd::memory::CudaMemoryPool::getInstance().free(dWork, svdDevId3, nullptr);
-  if (handle) cusolverDnDestroy(handle);
+  // dWork/devInfo are freed stream-ordered by the manager at scope exit; the handle is owned
+  // by the launch context.
   if (gesvdjParams) cusolverDnDestroyGesvdjInfo(gesvdjParams);
-
 }
 
 ////////////////////////////////////////////////////////////////////

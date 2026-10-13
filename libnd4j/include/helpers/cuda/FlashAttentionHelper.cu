@@ -53,7 +53,6 @@ constexpr int TILE_SIZE_KV = 64;  // Key/Value tile size (increased from 32)
 // block is fully occupied and the online-softmax loop needs 4x fewer barriers.
 constexpr int GQA_DECODE_TILE_SIZE_KV = 256;
 constexpr int WARP_SIZE = 32;
-constexpr int DEFAULT_BLOCK_SIZE = 512;  // Increased from 256 for better occupancy
 
 // Attention accumulators follow the same convention as other CUDA transformer
 // kernels: double inputs accumulate in double, all other floating types use FP32.
@@ -76,234 +75,204 @@ SD_DEVICE SD_INLINE float flashExp<float>(float x) {
 }
 
 //////////////////////////////////////////////////////////////////////////////
-// In-place causal mask kernel - sets scores[b, i, j] = -inf where j > i
-// This replaces: create mask array + nullify + fillAsTriangular + broadcast add
-//////////////////////////////////////////////////////////////////////////////
-template <typename T>
-SD_KERNEL __launch_bounds__(256, 4) void applyCausalMaskInPlaceKernel(
-   T* __restrict__ scores,  // [batch, seqQ, seqKV]
-   const LongType batch,
-   const LongType seqQ,
-   const LongType seqKV) {
-
- const LongType totalElements = batch * seqQ * seqKV;
- const LongType tid = blockIdx.x * blockDim.x + threadIdx.x;
- const LongType causalOffset = (seqKV > seqQ) ? (seqKV - seqQ) : 0;
-
- for (LongType idx = tid; idx < totalElements; idx += blockDim.x * gridDim.x) {
-   // Convert linear index to (b, i, j)
-   const LongType j = idx % seqKV;
-   const LongType i = (idx / seqKV) % seqQ;
-   // const LongType b = idx / (seqQ * seqKV);  // not needed
-
-   // Decode-aware causal mask:
-   // prefill (seqQ == seqKV): allow j <= i
-   // decode  (seqQ == 1): allow all past keys via offset.
-   if (j > (i + causalOffset)) {
-     scores[idx] = static_cast<T>(-1.0e9f);
-   }
- }
-}
-
-template <typename T>
-static void applyCausalMaskInPlaceLauncher(const int blocksPerGrid, const int threadsPerBlock,
-                                          const cudaStream_t* stream, void* vScores,
-                                          LongType batch, LongType seqQ, LongType seqKV) {
- auto scores = reinterpret_cast<T*>(vScores);
- applyCausalMaskInPlaceKernel<T><<<blocksPerGrid, threadsPerBlock, 0, *stream>>>(scores, batch, seqQ, seqKV);
- DebugHelper::checkGlobalErrorCode("applyCausalMaskInPlace failed");
-}
-
-BUILD_SINGLE_TEMPLATE(void applyCausalMaskInPlaceLauncher,
-                     (const int blocksPerGrid, const int threadsPerBlock, const cudaStream_t* stream,
-                      void* vScores, LongType batch, LongType seqQ, LongType seqKV),
-                     SD_FLOAT_TYPES);
-
-// Public interface
-void applyCausalMaskCuda(NDArray* scores, LaunchContext* context) {
- auto stream = context->getCudaStream();
- const auto batch = scores->sizeAt(0);
- const auto seqQ = scores->sizeAt(1);
- const auto seqKV = scores->sizeAt(2);
-
- const LongType totalElements = batch * seqQ * seqKV;
- const int blockSize = 256;
- const int numBlocks = (totalElements + blockSize - 1) / blockSize;
-
- NDArray::prepareSpecialUse({scores}, {scores});
-
- BUILD_SINGLE_SELECTOR(scores->dataType(), applyCausalMaskInPlaceLauncher,
-                       (numBlocks, blockSize, stream, scores->specialBuffer(), batch, seqQ, seqKV),
-                       SD_FLOAT_TYPES);
-
- NDArray::registerSpecialUse({scores}, {scores});
-}
-
-//////////////////////////////////////////////////////////////////////////////
 // Fused causal mask + softmax kernel
-// Each block handles one row (batch*seqQ rows total, each of length seqKV)
+// A block owns one row at a time (batch*seqQ rows total, each of length seqKV) and grid-strides
+// over the rows, so any row count runs within the named "fused_causal_softmax" grid cap.
 // Fuses: causal mask application + row-wise softmax
+// Every array is addressed through its own [batch, seqQ, seqKV] strides (specialBuffer()
+// already includes the array offset), so views, permutes and padded buffers are read and
+// written in place; no dense layout is assumed. In place (input == output) stays race free:
+// a thread reads and writes only its own key positions j.
 //////////////////////////////////////////////////////////////////////////////
+struct SoftmaxRowStrides3D {
+ LongType in[3];
+ LongType out[3];
+ LongType logits[3];
+};
+
+// input and output alias (the forward3D caller runs it in place), so none of the row pointers
+// is __restrict__.
 template <typename T>
 SD_KERNEL __launch_bounds__(1024, 2) void fusedCausalMaskSoftmaxKernel(
-   const T* __restrict__ input,   // [batch, seqQ, seqKV] - logits from Q@K^T
-   T* __restrict__ output,        // [batch, seqQ, seqKV] - softmax output
-   T* __restrict__ logitsOut,     // [batch, seqQ, seqKV] - masked logits (optional)
+   const T* input,      // [batch, seqQ, seqKV] - logits from Q@K^T
+   T* output,           // [batch, seqQ, seqKV] - softmax output (may be input)
+   T* logitsOut,        // [batch, seqQ, seqKV] - masked logits (optional)
    const LongType batch,
    const LongType seqQ,
    const LongType seqKV,
-   const bool isCausal) {
+   const bool isCausal,
+   const SoftmaxRowStrides3D strides) {
 
  using AccT = typename FlashAccType<T>::type;
- const LongType row = blockIdx.x;  // which row (batch*seqQ rows)
- if (row >= batch * seqQ) return;
 
- const LongType queryIdx = row % seqQ;
- const LongType rowStart = row * seqKV;
- const LongType causalOffset = (seqKV > seqQ) ? (seqKV - seqQ) : 0;
- const LongType queryPos = queryIdx + causalOffset;
-
- // Shared memory for warp reductions in accumulator precision.
+ // Shared memory for warp reductions in accumulator precision (numWarps AccT slots).
  extern __shared__ char sharedMem[];
  AccT* sdata = reinterpret_cast<AccT*>(sharedMem);
+ __shared__ AccT sharedMax;
+ __shared__ AccT sharedSum;
 
- // Pass 1: Apply causal mask and find max.
- AccT threadMax = -DataTypeUtils::infOrMax<AccT>();
- const LongType maxKV = isCausal ? min(queryPos + 1, seqKV) : seqKV;
-
- for (LongType j = threadIdx.x; j < seqKV; j += blockDim.x) {
-   AccT val;
-   if (isCausal && j > queryPos) {
-     val = -DataTypeUtils::infOrMax<AccT>();
-   } else {
-     val = static_cast<AccT>(input[rowStart + j]);
-   }
-   // Store masked logits if requested
-   if (logitsOut != nullptr) {
-     logitsOut[rowStart + j] = static_cast<T>(val);
-   }
-   threadMax = sd::math::sd_max<AccT>(threadMax, val);
- }
-
- // Warp reduce max.
- for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
-   threadMax = sd::math::sd_max<AccT>(threadMax, __shfl_down_sync(0xffffffff, threadMax, offset));
- }
-
+ const LongType numRows = batch * seqQ;
+ const LongType inStep = strides.in[2];
+ const LongType outStep = strides.out[2];
+ const LongType logitsStep = strides.logits[2];
+ const LongType causalOffset = (seqKV > seqQ) ? (seqKV - seqQ) : 0;
  const int lane = threadIdx.x % WARP_SIZE;
  const int wid = threadIdx.x / WARP_SIZE;
  const int numWarps = (blockDim.x + WARP_SIZE - 1) / WARP_SIZE;
 
- if (lane == 0) sdata[wid] = threadMax;
- __syncthreads();
+ // The row loop is block-uniform (every thread of a block walks the same rows), so each barrier
+ // below is reached by the whole block.
+ for (LongType row = blockIdx.x; row < numRows; row += gridDim.x) {
+   const LongType queryIdx = row % seqQ;
+   const LongType batchIdx = row / seqQ;
+   // Row bases through each array's own strides; key position j is at base + j * stride[2].
+   const T* rowIn = input + batchIdx * strides.in[0] + queryIdx * strides.in[1];
+   T* rowOut = output + batchIdx * strides.out[0] + queryIdx * strides.out[1];
+   T* rowLogits = logitsOut != nullptr
+       ? logitsOut + batchIdx * strides.logits[0] + queryIdx * strides.logits[1]
+       : nullptr;
+   const LongType queryPos = queryIdx + causalOffset;
 
- AccT rowMax = -DataTypeUtils::infOrMax<AccT>();
- if (threadIdx.x < numWarps) rowMax = sdata[threadIdx.x];
- for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
-   rowMax = sd::math::sd_max<AccT>(rowMax, __shfl_down_sync(0xffffffff, rowMax, offset));
- }
-
- __shared__ AccT sharedMax;
- if (threadIdx.x == 0) sharedMax = rowMax;
- __syncthreads();
- rowMax = sharedMax;
-
- // Pass 2: Compute sum of exp(x - max) — NO output writes.
- // This kernel is called with input == output (in-place). Writing exp values
- // to output here would clobber the original logits that later iterations
- // of the same loop (or other threads) still need to read. Instead, we only
- // accumulate the sum and defer all output writes to Pass 3.
- AccT threadSum = static_cast<AccT>(0);
- for (LongType j = threadIdx.x; j < seqKV; j += blockDim.x) {
-   AccT val;
-   if (logitsOut != nullptr) {
-     val = static_cast<AccT>(logitsOut[rowStart + j]);
-   } else if (isCausal && j > queryPos) {
-     val = -DataTypeUtils::infOrMax<AccT>();
-   } else {
-     val = static_cast<AccT>(input[rowStart + j]);
+   // Pass 1: Apply causal mask and find max.
+   AccT threadMax = -DataTypeUtils::infOrMax<AccT>();
+   for (LongType j = threadIdx.x; j < seqKV; j += blockDim.x) {
+     AccT val;
+     if (isCausal && j > queryPos) {
+       val = -DataTypeUtils::infOrMax<AccT>();
+     } else {
+       val = static_cast<AccT>(rowIn[j * inStep]);
+     }
+     // Store masked logits if requested
+     if (rowLogits != nullptr) {
+       rowLogits[j * logitsStep] = static_cast<T>(val);
+     }
+     threadMax = sd::math::sd_max<AccT>(threadMax, val);
    }
-   threadSum += flashExp<AccT>(val - rowMax);
- }
 
- // Warp reduce sum
- for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
-   threadSum += __shfl_down_sync(0xffffffff, threadSum, offset);
- }
- if (lane == 0) sdata[wid] = threadSum;
- __syncthreads();
-
- AccT rowSum = static_cast<AccT>(0);
- if (threadIdx.x < numWarps) rowSum = sdata[threadIdx.x];
- for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
-   rowSum += __shfl_down_sync(0xffffffff, rowSum, offset);
- }
-
- __shared__ AccT sharedSum;
- if (threadIdx.x == 0) sharedSum = rowSum;
- __syncthreads();
- AccT invSum = (sharedSum > static_cast<AccT>(0)) ? (static_cast<AccT>(1) / sharedSum) : static_cast<AccT>(0);
-
- // Pass 3: Compute exp and normalize in one pass, write to output.
- // Safe for in-place (input == output): each thread reads input[j] then writes
- // output[j] at the same index. Threads handle non-overlapping j values
- // (stride = blockDim.x), so no thread reads a location another thread has
- // already written in this pass.
- for (LongType j = threadIdx.x; j < seqKV; j += blockDim.x) {
-   AccT val;
-   if (logitsOut != nullptr) {
-     val = static_cast<AccT>(logitsOut[rowStart + j]);
-   } else if (isCausal && j > queryPos) {
-     val = -DataTypeUtils::infOrMax<AccT>();
-   } else {
-     val = static_cast<AccT>(input[rowStart + j]);
+   // Warp reduce max.
+   for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
+     threadMax = sd::math::sd_max<AccT>(threadMax, __shfl_down_sync(0xffffffff, threadMax, offset));
    }
-   AccT expVal = flashExp<AccT>(val - rowMax);
-   output[rowStart + j] = static_cast<T>(expVal * invSum);
+   if (lane == 0) sdata[wid] = threadMax;
+   __syncthreads();
+
+   AccT rowMax = -DataTypeUtils::infOrMax<AccT>();
+   if (threadIdx.x < numWarps) rowMax = sdata[threadIdx.x];
+   for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
+     rowMax = sd::math::sd_max<AccT>(rowMax, __shfl_down_sync(0xffffffff, rowMax, offset));
+   }
+   if (threadIdx.x == 0) sharedMax = rowMax;
+   __syncthreads();
+   rowMax = sharedMax;
+
+   // Pass 2: Compute sum of exp(x - max) — NO output writes.
+   // This kernel is called with input == output (in-place). Writing exp values
+   // to output here would clobber the original logits that later iterations
+   // of the same loop (or other threads) still need to read. Instead, we only
+   // accumulate the sum and defer all output writes to Pass 3.
+   AccT threadSum = static_cast<AccT>(0);
+   for (LongType j = threadIdx.x; j < seqKV; j += blockDim.x) {
+     AccT val;
+     if (rowLogits != nullptr) {
+       val = static_cast<AccT>(rowLogits[j * logitsStep]);
+     } else if (isCausal && j > queryPos) {
+       val = -DataTypeUtils::infOrMax<AccT>();
+     } else {
+       val = static_cast<AccT>(rowIn[j * inStep]);
+     }
+     // Excluded positions (causal or a -inf additive bias) contribute exactly 0; a fully
+     // excluded row therefore sums to 0 and Pass 3 writes zeros instead of exp(-inf - -inf) = NaN.
+     threadSum += (val == -DataTypeUtils::infOrMax<AccT>()) ? static_cast<AccT>(0) : flashExp<AccT>(val - rowMax);
+   }
+
+   // Warp reduce sum
+   for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
+     threadSum += __shfl_down_sync(0xffffffff, threadSum, offset);
+   }
+   if (lane == 0) sdata[wid] = threadSum;
+   __syncthreads();
+
+   AccT rowSum = static_cast<AccT>(0);
+   if (threadIdx.x < numWarps) rowSum = sdata[threadIdx.x];
+   for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
+     rowSum += __shfl_down_sync(0xffffffff, rowSum, offset);
+   }
+   if (threadIdx.x == 0) sharedSum = rowSum;
+   __syncthreads();
+   const AccT invSum = (sharedSum > static_cast<AccT>(0)) ? (static_cast<AccT>(1) / sharedSum) : static_cast<AccT>(0);
+
+   // Pass 3: Compute exp and normalize in one pass, write to output.
+   // Safe for in-place (input == output): each thread reads input[j] then writes
+   // output[j] at the same index. Threads handle non-overlapping j values
+   // (stride = blockDim.x), so no thread reads a location another thread has
+   // already written in this pass.
+   for (LongType j = threadIdx.x; j < seqKV; j += blockDim.x) {
+     AccT val;
+     if (rowLogits != nullptr) {
+       val = static_cast<AccT>(rowLogits[j * logitsStep]);
+     } else if (isCausal && j > queryPos) {
+       val = -DataTypeUtils::infOrMax<AccT>();
+     } else {
+       val = static_cast<AccT>(rowIn[j * inStep]);
+     }
+     AccT expVal = (val == -DataTypeUtils::infOrMax<AccT>()) ? static_cast<AccT>(0) : flashExp<AccT>(val - rowMax);
+     rowOut[j * outStep] = static_cast<T>(expVal * invSum);
+   }
+
+   // The next row rewrites sdata, sharedMax and sharedSum: every thread must have read this
+   // row's values first.
+   __syncthreads();
  }
 }
 
 template <typename T>
-static void fusedCausalMaskSoftmaxLauncher(const int blocksPerGrid, const int threadsPerBlock,
-                                          const int numWarps, const cudaStream_t* stream,
-                                          const void* vInput, void* vOutput, void* vLogitsOut,
-                                          LongType batch, LongType seqQ, LongType seqKV, bool isCausal) {
+static void fusedCausalMaskSoftmaxLauncher(cudaStream_t* stream, const void* vInput, void* vOutput,
+                                          void* vLogitsOut, LongType batch, LongType seqQ, LongType seqKV,
+                                          bool isCausal, SoftmaxRowStrides3D strides) {
  auto input = reinterpret_cast<const T*>(vInput);
  auto output = reinterpret_cast<T*>(vOutput);
  auto logitsOut = vLogitsOut != nullptr ? reinterpret_cast<T*>(vLogitsOut) : nullptr;
  using AccT = typename FlashAccType<T>::type;
- const size_t sharedMemSize = static_cast<size_t>(numWarps) * sizeof(AccT);
- fusedCausalMaskSoftmaxKernel<T><<<blocksPerGrid, threadsPerBlock, sharedMemSize, *stream>>>(
-     input, output, logitsOut, batch, seqQ, seqKV, isCausal);
- DebugHelper::checkGlobalErrorCode("fusedCausalMaskSoftmax failed");
+ // Named "fused_causal_softmax" dims: x = row-block cap, y = whole-warp block, z = the
+ // numWarps * sizeof(AccT) reduction scratch (or the larger SHARED floor).
+ const dim3 launchDims = getFusedCausalSoftmaxDims(batch * seqQ, seqKV, static_cast<int>(sizeof(AccT)));
+ fusedCausalMaskSoftmaxKernel<T><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
+     input, output, logitsOut, batch, seqQ, seqKV, isCausal, strides);
+ if (!DebugHelper::inGraphCapture(stream)) DebugHelper::checkGlobalErrorCode("fusedCausalMaskSoftmax failed");
 }
 
 BUILD_SINGLE_TEMPLATE(void fusedCausalMaskSoftmaxLauncher,
-                     (const int blocksPerGrid, const int threadsPerBlock, const int numWarps,
-                      const cudaStream_t* stream, const void* vInput, void* vOutput, void* vLogitsOut,
-                      LongType batch, LongType seqQ, LongType seqKV, bool isCausal),
+                     (cudaStream_t* stream, const void* vInput, void* vOutput, void* vLogitsOut,
+                      LongType batch, LongType seqQ, LongType seqKV, bool isCausal,
+                      SoftmaxRowStrides3D strides),
                      SD_FLOAT_TYPES);
 
-// Public interface for fused causal mask + softmax
+// Public interface for fused causal mask + softmax.
+// input/output/logitsOut are rank 3 [batch, seqQ, seqKV] of the same floating type, any
+// strides (each is read/written through its own strides).
 void fusedCausalMaskSoftmaxCuda(NDArray* input, NDArray* output, NDArray* logitsOut,
                                bool isCausal, LaunchContext* context) {
  auto stream = context->getCudaStream();
+ if (input->rankOf() != 3 || !output->isSameShape(input)
+     || (logitsOut != nullptr && !logitsOut->isSameShape(input))) {
+   THROW_EXCEPTION("fusedCausalMaskSoftmaxCuda: input, output and logits must all be rank 3 [batch, seqQ, seqKV]");
+ }
+ if (output->dataType() != input->dataType()
+     || (logitsOut != nullptr && logitsOut->dataType() != input->dataType())) {
+   THROW_EXCEPTION("fusedCausalMaskSoftmaxCuda: input, output and logits must share one floating-point type");
+ }
  const auto batch = input->sizeAt(0);
  const auto seqQ = input->sizeAt(1);
  const auto seqKV = input->sizeAt(2);
-
- const LongType numRows = batch * seqQ;
- int threadsPerBlock = 256;
- if (seqKV > 256) threadsPerBlock = 512;
- if (seqKV > 512) threadsPerBlock = 1024;
- if (seqKV < threadsPerBlock) {
-   threadsPerBlock = ((seqKV + WARP_SIZE - 1) / WARP_SIZE) * WARP_SIZE;
-   if (threadsPerBlock < WARP_SIZE) threadsPerBlock = WARP_SIZE;
+ SoftmaxRowStrides3D strides{};
+ for (int i = 0; i < 3; i++) {
+   strides.in[i] = input->strideAt(i);
+   strides.out[i] = output->strideAt(i);
+   strides.logits[i] = logitsOut != nullptr ? logitsOut->strideAt(i) : 0;
  }
 
- int numWarps = (threadsPerBlock + WARP_SIZE - 1) / WARP_SIZE;
- // Shared memory size is computed inside fusedCausalMaskSoftmaxLauncher using
- // the accumulator type: double for double inputs, FP32 otherwise.
+ // Zero work: nothing to read or write, and a zero-extent launch is invalid.
+ if (batch == 0 || seqQ == 0 || seqKV == 0) return;
 
  if (logitsOut != nullptr) {
    NDArray::prepareSpecialUse({output, logitsOut}, {input});
@@ -314,9 +283,8 @@ void fusedCausalMaskSoftmaxCuda(NDArray* input, NDArray* output, NDArray* logits
  void* logitsPtr = logitsOut != nullptr ? logitsOut->specialBuffer() : nullptr;
 
  BUILD_SINGLE_SELECTOR(input->dataType(), fusedCausalMaskSoftmaxLauncher,
-                       (numRows, threadsPerBlock, numWarps, stream,
-                        input->specialBuffer(), output->specialBuffer(), logitsPtr,
-                        batch, seqQ, seqKV, isCausal),
+                       (stream, input->specialBuffer(), output->specialBuffer(), logitsPtr,
+                        batch, seqQ, seqKV, isCausal, strides),
                        SD_FLOAT_TYPES);
 
  if (logitsOut != nullptr) {
@@ -331,24 +299,36 @@ void fusedCausalMaskSoftmaxCuda(NDArray* input, NDArray* output, NDArray* logits
 // Uses online softmax to avoid materializing full attention matrix
 // Each block handles one (batch, query_position) pair
 // Supports optional additive attention bias for ONNX compatibility
+// Q/K/V/output are addressed through their own [batch, seq, dim] strides (specialBuffer() already
+// carries each view's offset), so permuted, sliced and padded views are read and written in place.
+// Q.K runs over qkDim; V and the output have valueDim features.
 //////////////////////////////////////////////////////////////////////////////
+struct Attention3DStrides {
+ LongType q[3];
+ LongType k[3];
+ LongType v[3];
+ LongType o[3];
+};
+
 template <typename T>
 SD_KERNEL __launch_bounds__(512, 1) void fusedAttention3DKernel(
-   const T* __restrict__ query,    // [batch, seqQ, dim]
-   const T* __restrict__ key,      // [batch, seqKV, dim]
-   const T* __restrict__ value,    // [batch, seqKV, dim]
+   const T* __restrict__ query,    // [batch, seqQ, qkDim]
+   const T* __restrict__ key,      // [batch, seqKV, qkDim]
+   const T* __restrict__ value,    // [batch, seqKV, valueDim]
    const T* __restrict__ attnBias, // [batch, seqQ, seqKV] or [batch, 1, seqQ, seqKV] or nullptr
-   T* __restrict__ output,         // [batch, seqQ, dim]
+   T* __restrict__ output,         // [batch, seqQ, valueDim]
    const LongType batch,
    const LongType seqQ,
    const LongType seqKV,
-   const LongType dim,
+   const LongType qkDim,
+   const LongType valueDim,
    const double scale,
    const bool isCausal,
    const int biasRank,             // 0=no bias, 1=[seqKV], 2=[seqQ,seqKV], 3=[batch,seqQ,seqKV], 4=[batch,1,seqQ,seqKV]
    const LongType biasStride0,     // Stride for batch dimension
    const LongType biasStride1,     // Stride for seqQ (or heads) dimension
-   const LongType biasStride2) {   // Stride for seqKV dimension
+   const LongType biasStride2,     // Stride for seqKV dimension
+   const Attention3DStrides strides) {
 
  using AccT = typename FlashAccType<T>::type;
 
@@ -367,16 +347,16 @@ SD_KERNEL __launch_bounds__(512, 1) void fusedAttention3DKernel(
  __shared__ AccT warpSumsBuf[32];
 
  // Initialize output accumulator to zero
- for (int d = threadIdx.x; d < dim; d += blockDim.x) {
+ for (LongType d = threadIdx.x; d < valueDim; d += blockDim.x) {
    sharedOutput[d] = static_cast<AccT>(0);
  }
  __syncthreads();
 
- // Pointers to current batch
- const T* Q = query + batchIdx * seqQ * dim + queryIdx * dim;
- const T* K = key + batchIdx * seqKV * dim;
- const T* V = value + batchIdx * seqKV * dim;
- T* O = output + batchIdx * seqQ * dim + queryIdx * dim;
+ // Row/batch bases through each array's own strides.
+ const T* Q = query + batchIdx * strides.q[0] + queryIdx * strides.q[1];
+ const T* K = key + batchIdx * strides.k[0];
+ const T* V = value + batchIdx * strides.v[0];
+ T* O = output + batchIdx * strides.o[0] + queryIdx * strides.o[1];
 
  // Pointer to attention bias for this (batch, query) position
  const T* biasRow = nullptr;
@@ -389,7 +369,7 @@ SD_KERNEL __launch_bounds__(512, 1) void fusedAttention3DKernel(
  // Global max and sum for this query position in accumulator precision.
  __shared__ AccT globalMax;
  __shared__ AccT globalSum;
- __shared__ AccT newMax;
+ __shared__ AccT tileRescale;
  if (threadIdx.x == 0) {
    globalMax = -DataTypeUtils::infOrMax<AccT>();
    globalSum = static_cast<AccT>(0);
@@ -402,7 +382,7 @@ SD_KERNEL __launch_bounds__(512, 1) void fusedAttention3DKernel(
  const LongType maxKV = isCausal ? min(queryPos + 1, seqKV) : seqKV;
 
  // Defensive: ensure maxKV is valid
- if (maxKV <= 0 || dim <= 0) return;
+ if (maxKV <= 0 || valueDim <= 0) return;
 
  for (LongType kvStart = 0; kvStart < maxKV; kvStart += TILE_SIZE_KV) {
    const LongType kvEnd = min(kvStart + TILE_SIZE_KV, maxKV);
@@ -414,11 +394,11 @@ SD_KERNEL __launch_bounds__(512, 1) void fusedAttention3DKernel(
    // Step 1: Compute Q @ K^T for this tile + add attention bias.
    for (int k = threadIdx.x; k < tileSize; k += blockDim.x) {
      const LongType kvIdx = kvStart + k;
-     const T* Krow = K + kvIdx * dim;
+     const T* Krow = K + kvIdx * strides.k[1];
 
      AccT score = static_cast<AccT>(0);
-     for (LongType d = 0; d < dim; d++) {
-       score += static_cast<AccT>(Q[d]) * static_cast<AccT>(Krow[d]);
+     for (LongType d = 0; d < qkDim; d++) {
+       score += static_cast<AccT>(Q[d * strides.q[2]]) * static_cast<AccT>(Krow[d * strides.k[2]]);
      }
      score *= static_cast<AccT>(scale);
 
@@ -463,23 +443,26 @@ SD_KERNEL __launch_bounds__(512, 1) void fusedAttention3DKernel(
      tileMax = sd::math::sd_max<AccT>(tileMax, __shfl_down_sync(0xffffffff, tileMax, offset));
    }
 
+   // Step 3: only thread 0 updates the running max and sum; the other threads read the rescale
+   // factor after the barrier, so no thread compares against globalMax while it changes. Before
+   // any finite score there is nothing to rescale (the accumulator and sum are still 0).
    if (threadIdx.x == 0) {
-     newMax = sd::math::sd_max<AccT>(globalMax, tileMax);
+     const AccT newMax = sd::math::sd_max<AccT>(globalMax, tileMax);
+     tileRescale = (globalMax == -DataTypeUtils::infOrMax<AccT>() || newMax == globalMax)
+         ? static_cast<AccT>(1)
+         : flashExp<AccT>(globalMax - newMax);
+     globalSum *= tileRescale;
+     globalMax = newMax;
    }
    __syncthreads();
 
-   // Step 3: Rescale previous output if max changed
-   if (newMax > globalMax) {
-     AccT rescale = flashExp<AccT>(globalMax - newMax);
-     for (int d = threadIdx.x; d < dim; d += blockDim.x) {
-       sharedOutput[d] *= rescale;
-     }
-     if (threadIdx.x == 0) {
-       globalSum *= rescale;
-       globalMax = newMax;
+   // Rescale the previous output if the max changed. Each thread owns its d values, and
+   // Step 5 runs after the next barrier.
+   if (tileRescale != static_cast<AccT>(1)) {
+     for (LongType d = threadIdx.x; d < valueDim; d += blockDim.x) {
+       sharedOutput[d] *= tileRescale;
      }
    }
-   __syncthreads();
 
    // Step 4: Compute exp(score - max) and accumulate sum.
    AccT tileSum = static_cast<AccT>(0);
@@ -519,11 +502,11 @@ SD_KERNEL __launch_bounds__(512, 1) void fusedAttention3DKernel(
    __syncthreads();
 
    // Step 5: Accumulate weighted values: output += exp_scores @ V.
-   for (int d = threadIdx.x; d < dim; d += blockDim.x) {
+   for (LongType d = threadIdx.x; d < valueDim; d += blockDim.x) {
      AccT acc = static_cast<AccT>(0);
      for (int k = 0; k < tileSize; k++) {
        const LongType kvIdx = kvStart + k;
-       acc += sharedScores[k] * static_cast<AccT>(V[kvIdx * dim + d]);
+       acc += sharedScores[k] * static_cast<AccT>(V[kvIdx * strides.v[1] + d * strides.v[2]]);
      }
      sharedOutput[d] += acc;
    }
@@ -532,253 +515,10 @@ SD_KERNEL __launch_bounds__(512, 1) void fusedAttention3DKernel(
 
  // Step 6: Normalize by sum and write output.
  AccT invSum3d = (globalSum > static_cast<AccT>(0)) ? (static_cast<AccT>(1) / globalSum) : static_cast<AccT>(0);
- for (int d = threadIdx.x; d < dim; d += blockDim.x) {
-   O[d] = static_cast<T>(sharedOutput[d] * invSum3d);
+ for (LongType d = threadIdx.x; d < valueDim; d += blockDim.x) {
+   O[d * strides.o[2]] = static_cast<T>(sharedOutput[d] * invSum3d);
  }
 }
-
-//////////////////////////////////////////////////////////////////////////////
-// Fused attention kernel WITH scores output - for cases where we need
-// to return attention logits and/or attention scores
-// This version materializes the full attention row for each query position
-//////////////////////////////////////////////////////////////////////////////
-template <typename T>
-SD_KERNEL __launch_bounds__(256, 2) void fusedAttentionWithScores3DKernel(
-   const T* __restrict__ query,         // [batch, seqQ, dim]
-   const T* __restrict__ key,           // [batch, seqKV, dim]
-   const T* __restrict__ value,         // [batch, seqKV, dim]
-   T* __restrict__ output,              // [batch, seqQ, dim]
-   T* __restrict__ attentionLogits,     // [batch, seqQ, seqKV] or nullptr
-   T* __restrict__ attentionScores,     // [batch, seqQ, seqKV] or nullptr
-   const LongType batch,
-   const LongType seqQ,
-   const LongType seqKV,
-   const LongType dim,
-   const double scale,
-   const bool isCausal) {
-
- using AccT = typename FlashAccType<T>::type;
-
- // Each block handles one query position for one batch
- const LongType batchIdx = blockIdx.y;
- const LongType queryIdx = blockIdx.x;
-
- if (batchIdx >= batch || queryIdx >= seqQ) return;
-
- // Pointers to current batch
- const T* Q = query + batchIdx * seqQ * dim + queryIdx * dim;
- const T* K = key + batchIdx * seqKV * dim;
- const T* V = value + batchIdx * seqKV * dim;
- T* O = output + batchIdx * seqQ * dim + queryIdx * dim;
- T* logitsRow = attentionLogits != nullptr ?
-                                           attentionLogits + batchIdx * seqQ * seqKV + queryIdx * seqKV : nullptr;
- T* scoresRow = attentionScores != nullptr ?
-                                           attentionScores + batchIdx * seqQ * seqKV + queryIdx * seqKV : nullptr;
-
- // Shared memory for reductions in accumulator precision.
- extern __shared__ char sharedMem[];
- AccT* sharedMax = reinterpret_cast<AccT*>(sharedMem);   // [32] for warp maxes
- AccT* sharedSum = sharedMax + 32;                        // [32] for warp sums
-
- // Step 1: Compute all logits for this query row and find max.
- AccT threadMax = -DataTypeUtils::infOrMax<AccT>();
- const LongType causalOffset = (seqKV > seqQ) ? (seqKV - seqQ) : 0;
- const LongType queryPos = queryIdx + causalOffset;
- const LongType maxKV = isCausal ? min(queryPos + 1, seqKV) : seqKV;
-
- for (LongType k = threadIdx.x; k < seqKV; k += blockDim.x) {
-   AccT score;
-   if (k < maxKV) {
-     // Compute dot product Q[queryIdx] . K[k].
-     const T* Krow = K + k * dim;
-     score = static_cast<AccT>(0);
-     for (LongType d = 0; d < dim; d++) {
-       score += static_cast<AccT>(Q[d]) * static_cast<AccT>(Krow[d]);
-     }
-     score *= static_cast<AccT>(scale);
-   } else {
-     // Causal mask: future positions get -inf
-     score = -DataTypeUtils::infOrMax<AccT>();
-   }
-
-   // Write logits if requested
-   if (logitsRow != nullptr) {
-     logitsRow[k] = static_cast<T>(score);
-   }
-
-   threadMax = sd::math::sd_max<AccT>(threadMax, score);
- }
-
- // Reduce max across threads.
- for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
-   threadMax = sd::math::sd_max<AccT>(threadMax, __shfl_down_sync(0xffffffff, threadMax, offset));
- }
- if (threadIdx.x % WARP_SIZE == 0) {
-   sharedMax[threadIdx.x / WARP_SIZE] = threadMax;
- }
- __syncthreads();
-
- // First warp reduces across all warps
- AccT globalMax = -DataTypeUtils::infOrMax<AccT>();
- if (threadIdx.x < 32) {
-   AccT val = (threadIdx.x < blockDim.x / WARP_SIZE) ? sharedMax[threadIdx.x] : -DataTypeUtils::infOrMax<AccT>();
-   for (int offset = 16; offset > 0; offset /= 2) {
-     val = sd::math::sd_max<AccT>(val, __shfl_down_sync(0xffffffff, val, offset));
-   }
-   if (threadIdx.x == 0) {
-     sharedMax[0] = val;
-   }
- }
- __syncthreads();
- globalMax = sharedMax[0];
-
- // Step 2: Compute exp(score - max) and sum, also write scores.
- AccT threadSum = static_cast<AccT>(0);
- for (LongType k = threadIdx.x; k < seqKV; k += blockDim.x) {
-   AccT score;
-   if (logitsRow != nullptr) {
-     score = static_cast<AccT>(logitsRow[k]);
-   } else if (k < maxKV) {
-     // Recompute score if logits not stored
-     const T* Krow = K + k * dim;
-     score = static_cast<AccT>(0);
-     for (LongType d = 0; d < dim; d++) {
-       score += static_cast<AccT>(Q[d]) * static_cast<AccT>(Krow[d]);
-     }
-     score *= static_cast<AccT>(scale);
-   } else {
-     score = -DataTypeUtils::infOrMax<AccT>();
-   }
-
-   AccT expScore = flashExp<AccT>(score - globalMax);
-   threadSum += expScore;
-
-   // Temporarily store exp score (will normalize after we have sum)
-   if (scoresRow != nullptr) {
-     scoresRow[k] = static_cast<T>(expScore);
-   }
- }
-
- // Reduce sum across threads
- for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
-   threadSum += __shfl_down_sync(0xffffffff, threadSum, offset);
- }
- if (threadIdx.x % WARP_SIZE == 0) {
-   sharedSum[threadIdx.x / WARP_SIZE] = threadSum;
- }
- __syncthreads();
-
- AccT globalSum = static_cast<AccT>(0);
- if (threadIdx.x < 32) {
-   AccT val = (threadIdx.x < blockDim.x / WARP_SIZE) ? sharedSum[threadIdx.x] : static_cast<AccT>(0);
-   for (int offset = 16; offset > 0; offset /= 2) {
-     val += __shfl_down_sync(0xffffffff, val, offset);
-   }
-   if (threadIdx.x == 0) {
-     sharedSum[0] = val;
-   }
- }
- __syncthreads();
- globalSum = sharedSum[0];
- AccT invSum = (globalSum > static_cast<AccT>(0)) ? (static_cast<AccT>(1) / globalSum) : static_cast<AccT>(0);
-
- // Step 3: Normalize scores (write to scoresRow if needed).
- if (scoresRow != nullptr) {
-   for (LongType k = threadIdx.x; k < seqKV; k += blockDim.x) {
-     scoresRow[k] = static_cast<T>(static_cast<AccT>(scoresRow[k]) * invSum);
-   }
- }
- __syncthreads();
-
- // Step 4: Compute output - each thread handles a subset of output dimensions
- // This avoids atomicAdd contention by having each thread own its dimensions
- for (int d = threadIdx.x; d < dim; d += blockDim.x) {
-   AccT acc = static_cast<AccT>(0);
-   for (LongType k = 0; k < seqKV; k++) {
-     AccT attnWeight;
-     if (scoresRow != nullptr) {
-       attnWeight = static_cast<AccT>(scoresRow[k]);
-     } else if (logitsRow != nullptr) {
-       AccT score = static_cast<AccT>(logitsRow[k]);
-       attnWeight = flashExp<AccT>(score - globalMax) * invSum;
-     } else if (k < maxKV) {
-       // Recompute score
-       const T* Krow = K + k * dim;
-       AccT score = static_cast<AccT>(0);
-       for (LongType dd = 0; dd < dim; dd++) {
-         score += static_cast<AccT>(Q[dd]) * static_cast<AccT>(Krow[dd]);
-       }
-       score *= static_cast<AccT>(scale);
-       attnWeight = flashExp<AccT>(score - globalMax) * invSum;
-     } else {
-       attnWeight = static_cast<AccT>(0);
-     }
-     acc += attnWeight * static_cast<AccT>(V[k * dim + d]);
-   }
-   O[d] = static_cast<T>(acc);
- }
-}
-
-//////////////////////////////////////////////////////////////////////////////
-// Launcher for 3D fused attention with scores output
-//////////////////////////////////////////////////////////////////////////////
-template <typename T>
-void launchFusedAttention3DWithScores(
-   const T* query,
-   const T* key,
-   const T* value,
-   T* output,
-   T* attentionLogits,
-   T* attentionScores,
-   LongType batch,
-   LongType seqQ,
-   LongType seqKV,
-   LongType dim,
-   double scale,
-   bool isCausal,
-   cudaStream_t stream) {
-
- // Grid: one block per (query_position, batch) pair
- dim3 grid(seqQ, batch);
- dim3 block(256);
-
- using AccT = typename FlashAccType<T>::type;
- size_t sharedMem = 32 * sizeof(AccT) + 32 * sizeof(AccT);
-
- fusedAttentionWithScores3DKernel<T><<<grid, block, sharedMem, stream>>>(
-     query, key, value, output, attentionLogits, attentionScores,
-     batch, seqQ, seqKV, dim, scale, isCausal);
-
- DebugHelper::checkGlobalErrorCode("fusedAttention3DWithScores failed");
-}
-
-//////////////////////////////////////////////////////////////////////////////
-// Void*-based launcher wrapper for 3D fused attention with scores output
-// (follows applyCausalMaskInPlaceLauncher / fusedGQADecodeLauncher pattern)
-//////////////////////////////////////////////////////////////////////////////
-template <typename T>
-static void fusedAttention3DWithScoresLauncher(
-   const void* vQuery, const void* vKey, const void* vValue,
-   void* vOutput, void* vLogits, void* vScores,
-   LongType batch, LongType seqQ, LongType seqKV, LongType dim,
-   double scale, bool isCausal, cudaStream_t stream) {
-
- launchFusedAttention3DWithScores<T>(
-     reinterpret_cast<const T*>(vQuery),
-     reinterpret_cast<const T*>(vKey),
-     reinterpret_cast<const T*>(vValue),
-     reinterpret_cast<T*>(vOutput),
-     reinterpret_cast<T*>(vLogits),
-     reinterpret_cast<T*>(vScores),
-     batch, seqQ, seqKV, dim, scale, isCausal, stream);
-}
-
-BUILD_SINGLE_TEMPLATE(void fusedAttention3DWithScoresLauncher,
-                      (const void*, const void*, const void*,
-                       void*, void*, void*,
-                       LongType, LongType, LongType, LongType,
-                       double, bool, cudaStream_t),
-                      SD_FLOAT_TYPES);
 
 //////////////////////////////////////////////////////////////////////////////
 // Fused rank-4 GQA attention with materialized logits and scores.
@@ -788,6 +528,41 @@ BUILD_SINGLE_TEMPLATE(void fusedAttention3DWithScoresLauncher,
 // kvHead = qHead / headsPerKvHead. This removes the Q/K/V permute copies and
 // the headsPerKvHead-wide K/V materialization used by the workspace fallback.
 //////////////////////////////////////////////////////////////////////////////
+//////////////////////////////////////////////////////////////////////////////
+// Broadcast-safe logical [batch, head, query, key] strides for an additive attention
+// bias of rank 0-4 (rank 3 = [batch, query, key], rank 2 = [query, key], rank 1 = [key],
+// rank 0 = scalar). Size-one dimensions use stride zero. Every rank-4 GQA launcher
+// (decode and with-scores) maps the bias through this one function so both kernels
+// read the same bias element for the same (batch, head, query, key).
+//////////////////////////////////////////////////////////////////////////////
+static void gqaBiasStrides4D(NDArray* bias, LongType strides[4]) {
+  strides[0] = strides[1] = strides[2] = strides[3] = 0;
+  if (bias == nullptr || bias->isEmpty()) return;
+  auto broadcastStride = [bias](int dim) -> LongType {
+    return bias->sizeAt(dim) > 1 ? bias->strideAt(dim) : 0;
+  };
+  switch (bias->rankOf()) {
+    case 4:
+      for (int i = 0; i < 4; i++) strides[i] = broadcastStride(i);
+      break;
+    case 3:
+      strides[0] = broadcastStride(0);
+      strides[2] = broadcastStride(1);
+      strides[3] = broadcastStride(2);
+      break;
+    case 2:
+      strides[2] = broadcastStride(0);
+      strides[3] = broadcastStride(1);
+      break;
+    case 1:
+      strides[3] = broadcastStride(0);
+      break;
+    default:
+      // Rank 0: one value broadcast to every logit.
+      break;
+  }
+}
+
 struct GQAAttentionStrides4D {
   LongType q[4];
   LongType k[4];
@@ -863,19 +638,35 @@ SD_KERNEL __launch_bounds__(256, 2) void fusedGQAAttentionWithScores4DKernel(
       + batchIdx * strides.o[0]
       + queryIdx * strides.o[1]
       + qHead * strides.o[2];
-  T* logitsRow = attentionLogits
-      + batchIdx * strides.logits[0]
-      + qHead * strides.logits[1]
-      + queryIdx * strides.logits[2];
-  T* scoresRow = attentionScores
-      + batchIdx * strides.scores[0]
-      + qHead * strides.scores[1]
-      + queryIdx * strides.scores[2];
+  // Either aux output may be absent (null): the flags are uniform across the block, so every
+  // branch below is taken by all threads alike and the barriers stay uniform. With no logits
+  // output the T-rounded logit is staged in the scores row (the same thread owns the same kv in
+  // passes 1 and 2, so nothing races) and pass 2 overwrites it with the probability; with no
+  // scores output the probabilities for the V sum are rebuilt per tile from the logits row.
+  // Neither case needs workspace scratch or a second launch.
+  const bool hasLogits = attentionLogits != nullptr;
+  const bool hasScores = attentionScores != nullptr;
+  T* logitsRow = hasLogits
+      ? attentionLogits
+          + batchIdx * strides.logits[0]
+          + qHead * strides.logits[1]
+          + queryIdx * strides.logits[2]
+      : nullptr;
+  T* scoresRow = hasScores
+      ? attentionScores
+          + batchIdx * strides.scores[0]
+          + qHead * strides.scores[1]
+          + queryIdx * strides.scores[2]
+      : nullptr;
+  // Where pass 1 stages the T-rounded logit and pass 2 reads it back.
+  T* stagedLogits = hasLogits ? logitsRow : scoresRow;
+  const LongType stagedStride = hasLogits ? strides.logits[3] : strides.scores[3];
 
   __shared__ AccT warpMaxes[32];
   __shared__ AccT warpSums[32];
   __shared__ AccT globalMax;
   __shared__ AccT globalSum;
+  __shared__ AccT probabilityTile[GQA_DECODE_TILE_SIZE_KV];
 
   const LongType causalOffset = seqKV > seqQ ? seqKV - seqQ : 0;
   const LongType queryPosition = validCurrentWindow
@@ -913,7 +704,7 @@ SD_KERNEL __launch_bounds__(256, 2) void fusedGQAAttentionWithScores4DKernel(
         logit += static_cast<AccT>(attentionBias[biasOffset]);
       }
     }
-    logitsRow[kv * strides.logits[3]] = static_cast<T>(logit);
+    stagedLogits[kv * stagedStride] = static_cast<T>(logit);
     threadMax = sd::math::sd_max<AccT>(threadMax, logit);
   }
 
@@ -941,12 +732,14 @@ SD_KERNEL __launch_bounds__(256, 2) void fusedGQAAttentionWithScores4DKernel(
 
   AccT threadSum = static_cast<AccT>(0);
   for (LongType kv = threadIdx.x; kv < seqKV; kv += blockDim.x) {
-    const AccT logit = static_cast<AccT>(
-        logitsRow[kv * strides.logits[3]]);
-    const AccT probability = kv < maxKV
+    const AccT logit = static_cast<AccT>(stagedLogits[kv * stagedStride]);
+    // An excluded logit (-inf from the bias) weighs exactly 0 like a masked row, so a
+    // fully excluded row gives zero scores/output (decode-kernel semantics), never
+    // exp(-inf - -inf) = NaN.
+    const AccT probability = kv < maxKV && logit != -DataTypeUtils::infOrMax<AccT>()
         ? flashExp<AccT>(logit - globalMax)
         : static_cast<AccT>(0);
-    scoresRow[kv * strides.scores[3]] = static_cast<T>(probability);
+    if (hasScores) scoresRow[kv * strides.scores[3]] = static_cast<T>(probability);
     threadSum += probability;
   }
 
@@ -970,29 +763,73 @@ SD_KERNEL __launch_bounds__(256, 2) void fusedGQAAttentionWithScores4DKernel(
   const AccT invSum = globalSum > static_cast<AccT>(0)
       ? static_cast<AccT>(1) / globalSum
       : static_cast<AccT>(0);
-  for (LongType kv = threadIdx.x; kv < seqKV; kv += blockDim.x) {
-    const LongType scoreOffset = kv * strides.scores[3];
-    scoresRow[scoreOffset] = static_cast<T>(
-        static_cast<AccT>(scoresRow[scoreOffset]) * invSum);
+  if (hasScores) {
+    for (LongType kv = threadIdx.x; kv < seqKV; kv += blockDim.x) {
+      const LongType scoreOffset = kv * strides.scores[3];
+      scoresRow[scoreOffset] = static_cast<T>(
+          static_cast<AccT>(scoresRow[scoreOffset]) * invSum);
+    }
   }
   __syncthreads();
 
-  for (LongType d = threadIdx.x; d < headDim; d += blockDim.x) {
-    AccT accumulated = static_cast<AccT>(0);
-    for (LongType kv = 0; kv < seqKV; kv++) {
-      const AccT probability = static_cast<AccT>(
-          scoresRow[kv * strides.scores[3]]);
-      const LongType currentIndex = kv - currentStart;
-      const bool useCurrent =
-          validCurrentWindow && currentIndex >= 0 && currentIndex < currentSeq;
-      const T* vRow = useCurrent
-          ? currentVBase + currentIndex * strides.currentV[1]
-          : vBase + kv * strides.v[1];
-      const LongType vDimStride =
-          useCurrent ? strides.currentV[3] : strides.v[3];
-      accumulated += probability * static_cast<AccT>(vRow[d * vDimStride]);
+  if (hasScores) {
+    for (LongType d = threadIdx.x; d < headDim; d += blockDim.x) {
+      AccT accumulated = static_cast<AccT>(0);
+      // Rows >= maxKV carry probability 0 and are never read: unwritten cache rows may
+      // hold anything, and 0 * NaN would poison the output.
+      for (LongType kv = 0; kv < maxKV; kv++) {
+        const AccT probability = static_cast<AccT>(
+            scoresRow[kv * strides.scores[3]]);
+        const LongType currentIndex = kv - currentStart;
+        const bool useCurrent =
+            validCurrentWindow && currentIndex >= 0 && currentIndex < currentSeq;
+        const T* vRow = useCurrent
+            ? currentVBase + currentIndex * strides.currentV[1]
+            : vBase + kv * strides.v[1];
+        const LongType vDimStride =
+            useCurrent ? strides.currentV[3] : strides.v[3];
+        accumulated += probability * static_cast<AccT>(vRow[d * vDimStride]);
+      }
+      outRow[d * strides.o[3]] = static_cast<T>(accumulated);
     }
-    outRow[d * strides.o[3]] = static_cast<T>(accumulated);
+    return;
+  }
+
+  // Logits-only: rebuild each normalised probability once per tile into shared memory with the
+  // same two T roundings the scores row applies (T(exp) then T(p * invSum)), so the output is
+  // bit-identical to the scores path, and accumulate in the same ascending kv order. The d0 and
+  // tile loops are block-uniform, so every __syncthreads is reached by all threads.
+  for (LongType d0 = 0; d0 < headDim; d0 += blockDim.x) {
+    const LongType d = d0 + threadIdx.x;
+    AccT accumulated = static_cast<AccT>(0);
+    for (LongType tileStart = 0; tileStart < maxKV; tileStart += GQA_DECODE_TILE_SIZE_KV) {
+      const LongType tileLen = min(static_cast<LongType>(GQA_DECODE_TILE_SIZE_KV), maxKV - tileStart);
+      for (LongType t = threadIdx.x; t < tileLen; t += blockDim.x) {
+        const LongType kv = tileStart + t;
+        const AccT logit = static_cast<AccT>(logitsRow[kv * strides.logits[3]]);
+        const AccT unnormalised = logit != -DataTypeUtils::infOrMax<AccT>()
+            ? static_cast<AccT>(static_cast<T>(flashExp<AccT>(logit - globalMax)))
+            : static_cast<AccT>(0);
+        probabilityTile[t] = static_cast<AccT>(static_cast<T>(unnormalised * invSum));
+      }
+      __syncthreads();
+      if (d < headDim) {
+        for (LongType t = 0; t < tileLen; t++) {
+          const LongType kv = tileStart + t;
+          const LongType currentIndex = kv - currentStart;
+          const bool useCurrent =
+              validCurrentWindow && currentIndex >= 0 && currentIndex < currentSeq;
+          const T* vRow = useCurrent
+              ? currentVBase + currentIndex * strides.currentV[1]
+              : vBase + kv * strides.v[1];
+          const LongType vDimStride =
+              useCurrent ? strides.currentV[3] : strides.v[3];
+          accumulated += probabilityTile[t] * static_cast<AccT>(vRow[d * vDimStride]);
+        }
+      }
+      __syncthreads();
+    }
+    if (d < headDim) outRow[d * strides.o[3]] = static_cast<T>(accumulated);
   }
 }
 
@@ -1020,11 +857,13 @@ static void fusedGQAAttentionWithScores4DLauncher(
     double scale,
     bool isCausal,
     GQAAttentionStrides4D strides) {
-  dim3 grid(static_cast<unsigned int>(seqQ),
+  // Named "fused_gqa_scores" dims: structural grid (seqQ, qHeads, batch), checked against the
+  // per-axis limits; y = whole-warp block <= 256; z = dynamic shared memory (static only, 0).
+  const dim3 launchDims = getFusedGQAScoresDims(seqQ, numQHeads, batch);
+  dim3 grid(launchDims.x,
             static_cast<unsigned int>(numQHeads),
             static_cast<unsigned int>(batch));
-  dim3 block(256);
-  fusedGQAAttentionWithScores4DKernel<T><<<grid, block, 0, *stream>>>(
+  fusedGQAAttentionWithScores4DKernel<T><<<grid, launchDims.y, launchDims.z, *stream>>>(
       reinterpret_cast<const T*>(query),
       reinterpret_cast<const T*>(key),
       reinterpret_cast<const T*>(value),
@@ -1038,86 +877,52 @@ static void fusedGQAAttentionWithScores4DLauncher(
       reinterpret_cast<T*>(attentionScores),
       batch, seqQ, seqKV, numQHeads, numKvHeads, headDim,
       headsPerKvHead, scale, isCausal, strides);
-  DebugHelper::checkGlobalErrorCode("fusedGQAAttentionWithScores4D failed");
+  if (!DebugHelper::inGraphCapture(const_cast<cudaStream_t*>(stream))) {
+    DebugHelper::checkGlobalErrorCode("fusedGQAAttentionWithScores4D failed");
+  }
 }
 
 //////////////////////////////////////////////////////////////////////////////
-// Launcher for 3D fused attention with optional attention bias
-//////////////////////////////////////////////////////////////////////////////
-template <typename T>
-void launchFusedAttention3D(
-   const T* query,
-   const T* key,
-   const T* value,
-   const T* attnBias,
-   T* output,
-   LongType batch,
-   LongType seqQ,
-   LongType seqKV,
-   LongType dim,
-   double scale,
-   bool isCausal,
-   int biasRank,
-   LongType biasStride0,
-   LongType biasStride1,
-   LongType biasStride2,
-   cudaStream_t stream) {
-
- // Grid: one block per (query_position, batch) pair
- dim3 grid(seqQ, batch);
-
- // Optimize block size based on sequence length and dimension
- // Use larger blocks for better occupancy on modern GPUs
- int blockSize = DEFAULT_BLOCK_SIZE;  // 512 for RTX 4090
- // Cap at 512: fusedAttention3DKernel uses __launch_bounds__(512, 1)
- if (seqKV < 64 && dim < 128) blockSize = 256;  // Smaller blocks for tiny inputs
- dim3 block(blockSize);
-
- // Dynamic shared memory holds AccT tile scores/output; reduction staging is static
- // shared AccT inside the kernel.
- // [TILE_SIZE_KV * sizeof(AccT)] sharedScores
- // [dim * sizeof(AccT)]          sharedOutput
- using AccT = typename FlashAccType<T>::type;
- size_t sharedMem = (TILE_SIZE_KV + dim) * sizeof(AccT);
-
- fusedAttention3DKernel<T><<<grid, block, sharedMem, stream>>>(
-     query, key, value, attnBias, output,
-     batch, seqQ, seqKV, dim,
-     scale, isCausal,
-     biasRank, biasStride0, biasStride1, biasStride2);
-
- DebugHelper::checkGlobalErrorCode("fusedAttention3D failed");
-}
-
-//////////////////////////////////////////////////////////////////////////////
-// Void*-based launcher wrapper for 3D fused attention with bias
+// Void*-based launcher for 3D fused attention with optional attention bias
 //////////////////////////////////////////////////////////////////////////////
 template <typename T>
 static void fusedAttention3DLauncher(
    const void* vQuery, const void* vKey, const void* vValue,
    const void* vAttnBias, void* vOutput,
-   LongType batch, LongType seqQ, LongType seqKV, LongType dim,
+   LongType batch, LongType seqQ, LongType seqKV, LongType qkDim, LongType valueDim,
    double scale, bool isCausal,
    int biasRank, LongType biasStride0, LongType biasStride1, LongType biasStride2,
-   cudaStream_t stream) {
+   Attention3DStrides strides, cudaStream_t* stream) {
 
- launchFusedAttention3D<T>(
+ // Named "fused_attention_3d" dims: structural grid (seqQ, batch), checked against the per-axis
+ // limits; y = whole-warp block (512, or 256 for tiny inputs) <= 512 (the kernel's launch bound);
+ // z = the dynamic AccT layout [TILE_SIZE_KV] scores + [valueDim] output accumulator (or the
+ // larger SHARED floor). Reduction staging is static shared AccT inside the kernel.
+ using AccT = typename FlashAccType<T>::type;
+ const dim3 launchDims = getFusedAttention3DDims(seqQ, batch, seqKV, qkDim, valueDim, TILE_SIZE_KV,
+                                                 static_cast<int>(sizeof(AccT)));
+ dim3 grid(launchDims.x, static_cast<unsigned int>(batch));
+
+ fusedAttention3DKernel<T><<<grid, launchDims.y, launchDims.z, *stream>>>(
      reinterpret_cast<const T*>(vQuery),
      reinterpret_cast<const T*>(vKey),
      reinterpret_cast<const T*>(vValue),
      reinterpret_cast<const T*>(vAttnBias),
      reinterpret_cast<T*>(vOutput),
-     batch, seqQ, seqKV, dim, scale, isCausal,
-     biasRank, biasStride0, biasStride1, biasStride2, stream);
+     batch, seqQ, seqKV, qkDim, valueDim,
+     scale, isCausal,
+     biasRank, biasStride0, biasStride1, biasStride2, strides);
+
+ if (!DebugHelper::inGraphCapture(stream)) DebugHelper::checkGlobalErrorCode("fusedAttention3D failed");
 }
 
 BUILD_SINGLE_TEMPLATE(void fusedAttention3DLauncher,
                       (const void*, const void*, const void*,
                        const void*, void*,
-                       LongType, LongType, LongType, LongType,
+                       LongType, LongType, LongType, LongType, LongType,
                        double, bool,
                        int, LongType, LongType, LongType,
-                       cudaStream_t),
+                       Attention3DStrides, cudaStream_t*),
                       SD_FLOAT_TYPES);
 
 //////////////////////////////////////////////////////////////////////////////
@@ -1136,10 +941,41 @@ void fusedAttentionCuda(
 
  auto stream = context->getCudaStream();
 
+ const DataType dtype = query->dataType();
+ if (query->rankOf() != 3 || key->rankOf() != 3 || value->rankOf() != 3 || output->rankOf() != 3) {
+   THROW_EXCEPTION("fusedAttentionCuda: query, key, value and output must be rank 3 [batch, seq, dim]");
+ }
+ if (key->dataType() != dtype || value->dataType() != dtype || output->dataType() != dtype) {
+   THROW_EXCEPTION("fusedAttentionCuda: key, value and output must have the query dtype");
+ }
+
  const auto batch = query->sizeAt(0);
  const auto seqQ = query->sizeAt(1);
  const auto seqKV = key->sizeAt(1);
- const auto dim = query->sizeAt(2);
+ const auto qkDim = query->sizeAt(2);
+ const auto valueDim = value->sizeAt(2);
+ if (key->sizeAt(0) != batch || key->sizeAt(2) != qkDim || value->sizeAt(0) != batch || value->sizeAt(1) != seqKV
+     || output->sizeAt(0) != batch || output->sizeAt(1) != seqQ || output->sizeAt(2) != valueDim) {
+   THROW_EXCEPTION("fusedAttentionCuda: expected query [batch, seqQ, d], key [batch, seqKV, d], "
+                   "value [batch, seqKV, dv] and output [batch, seqQ, dv]");
+ }
+ // Zero work: an empty batch/query/output writes nothing, and a zero-extent launch is invalid.
+ if (batch == 0 || seqQ == 0 || valueDim == 0) return;
+ if (seqKV == 0) {
+   // No key attended: every row's weights are empty, so the output is zero (the fully masked
+   // row contract).
+   output->nullify();
+   return;
+ }
+
+ // Q/K/V/output strides: the kernel reads and writes each array in place, whatever its layout.
+ Attention3DStrides strides{};
+ for (int i = 0; i < 3; i++) {
+   strides.q[i] = query->strideAt(i);
+   strides.k[i] = key->strideAt(i);
+   strides.v[i] = value->strideAt(i);
+   strides.o[i] = output->strideAt(i);
+ }
 
  // Compute bias strides if bias is provided
  int biasRank = 0;
@@ -1147,6 +983,9 @@ void fusedAttentionCuda(
  const void* biasPtr = nullptr;
 
  if (attentionBias != nullptr && !attentionBias->isEmpty()) {
+   if (attentionBias->dataType() != dtype) {
+     THROW_EXCEPTION("fusedAttentionCuda: the attention bias must be cast to the query dtype");
+   }
    biasRank = attentionBias->rankOf();
 
    if (biasRank == 3) {
@@ -1167,6 +1006,13 @@ void fusedAttentionCuda(
      // [seqKV], shared by every batch and query
      biasStride2 = attentionBias->sizeAt(0) > 1 ? attentionBias->strideAt(0) : 0;
    }
+   // Some ONNX exports give the bias as [..., seqKV, seqQ] (source, target). The cuBLAS path in
+   // FlashAttentionHelper::forward3D permutes the trailing pair under this same condition; here
+   // that is a swap of the query and key strides, so the bias is read in place.
+   if (seqQ != seqKV && biasRank >= 2 && attentionBias->sizeAt(biasRank - 2) == seqKV
+       && attentionBias->sizeAt(biasRank - 1) == seqQ) {
+     std::swap(biasStride1, biasStride2);
+   }
    // IMPORTANT: prepareSpecialUse BEFORE reading specialBuffer().
    // attentionBias may be host-only when first created (specialBuffer() returns host ptr).
    // prepareSpecialUse calls syncToDevice(), which allocates the device buffer and copies
@@ -1177,12 +1023,12 @@ void fusedAttentionCuda(
    NDArray::prepareSpecialUse({output}, {query, key, value});
  }
 
- BUILD_SINGLE_SELECTOR(query->dataType(), fusedAttention3DLauncher,
+ BUILD_SINGLE_SELECTOR(dtype, fusedAttention3DLauncher,
                        (query->specialBuffer(), key->specialBuffer(),
                         value->specialBuffer(), biasPtr,
                         output->specialBuffer(),
-                        batch, seqQ, seqKV, dim, scale, isCausal,
-                        biasRank, biasStride0, biasStride1, biasStride2, *stream),
+                        batch, seqQ, seqKV, qkDim, valueDim, scale, isCausal,
+                        biasRank, biasStride0, biasStride1, biasStride2, strides, stream),
                        SD_FLOAT_TYPES);
 
  if (attentionBias != nullptr && !attentionBias->isEmpty()) {
@@ -1192,12 +1038,70 @@ void fusedAttentionCuda(
  }
 }
 
+// Bytes of V rows the direct GQA kernel stages in shared memory per weighted-V pass.
+constexpr LongType GQA_DECODE_VALUE_STAGE_BYTES = 16 * 1024;
+// Loads each thread issues before storing them while staging V rows.
+constexpr int GQA_DECODE_STAGE_BATCH = 4;
+
+// Row kvIdx of a K/V operand: the current producer window holds rows
+// [windowStart, windowStart + windowSeq) when windowBase is set, the cache every other row.
+template <typename T>
+SD_DEVICE SD_INLINE const T* gqaKvRow(const T* cacheBase, LongType cacheRowStride, LongType cacheDimStride,
+                                      const T* windowBase, LongType windowRowStride, LongType windowDimStride,
+                                      LongType windowStart, LongType windowSeq, LongType kvIdx,
+                                      LongType* dimStride) {
+  const LongType windowIndex = kvIdx - windowStart;
+  if (windowBase != nullptr && windowIndex >= 0 && windowIndex < windowSeq) {
+    *dimStride = windowDimStride;
+    return windowBase + windowIndex * windowRowStride;
+  }
+  *dimStride = cacheDimStride;
+  return cacheBase + kvIdx * cacheRowStride;
+}
+
+// V rows per staged pass: the stage budget in whole rows, at least one and at most one KV tile.
+template <typename T>
+SD_HOST_DEVICE SD_INLINE int gqaDecodeValueStageRows(LongType headDim) {
+  const LongType rows = GQA_DECODE_VALUE_STAGE_BYTES / (headDim * static_cast<LongType>(sizeof(T)));
+  if (rows < 1) return 1;
+  return rows > GQA_DECODE_TILE_SIZE_KV ? GQA_DECODE_TILE_SIZE_KV : static_cast<int>(rows);
+}
+
+// Byte offset of the staged V rows. They follow scores[TILE], output[headDim], query[headDim]
+// and the per-dim tile accumulator[headDim], all AccT, rounded up to a 16-byte vector.
+template <typename T>
+SD_HOST_DEVICE SD_INLINE size_t gqaDecodeValueStageOffset(LongType headDim) {
+  using AccT = typename FlashAccType<T>::type;
+  const size_t accBytes = static_cast<size_t>(GQA_DECODE_TILE_SIZE_KV + 3 * headDim) * sizeof(AccT);
+  return (accBytes + 15) & ~static_cast<size_t>(15);
+}
+
+// Whether every row of a [rows, headDim] operand can be read as 16-byte vectors: unit element
+// stride, a 16-byte aligned base, a row stride that keeps later rows aligned, and whole vectors
+// per row.
+template <typename T>
+SD_DEVICE SD_INLINE bool gqaRowsVectorizable(const T* base, LongType rowStride, LongType dimStride,
+                                             LongType headDim) {
+  constexpr LongType vecElems = 16 / sizeof(T);
+  return dimStride == 1 && headDim % vecElems == 0
+      && (reinterpret_cast<uintptr_t>(base) & 15) == 0
+      && ((rowStride * static_cast<LongType>(sizeof(T))) & 15) == 0;
+}
+
 //////////////////////////////////////////////////////////////////////////////
 // Direct GQA attention kernel — 4D BSHD inputs, tiled online softmax.
 // Each block handles one (batch, qHead, queryIdx) tuple.
 // K/V are indexed via kvHead = qHead / headsPerKvHead, so multi-row GQA
 // avoids both K/V head materialization and Q/K/V permutation round-trips.
 // NO atomicAdd — each thread owns output dimensions.
+//
+// The grid holds one block per query head and row (9 blocks for a single-row SmolDocling
+// decode), so the kernel is latency bound: the weighted-V pass stages V rows in shared memory
+// with every thread's loads in flight, the query sits in shared memory as AccT, and
+// vector-aligned K rows load 16 bytes at a time. The arithmetic is unchanged: every score is
+// one serial FMA chain over d, every output dim one serial FMA chain over the tile's keys, and
+// the tile max/sum keep their thread-tree order, so results match the unstaged kernel bit for
+// bit (OnnxGqaDecodeKernelBitsTest).
 //////////////////////////////////////////////////////////////////////////////
 template <typename T>
 SD_KERNEL __launch_bounds__(512, 1) void fusedGQADecodeKernel(
@@ -1256,11 +1160,16 @@ SD_KERNEL __launch_bounds__(512, 1) void fusedGQADecodeKernel(
  const LongType kvHead = qHead / headsPerKvHead;
  if (kvHead >= numKvHeads) return;
 
- // Shared memory layout: scores tile + output accumulator [headDim]
- // in accumulator precision.
+ // Shared memory layout: scores tile, output accumulator [headDim], query [headDim] and the
+ // weighted-V tile accumulator [headDim] in accumulator precision, then the staged V rows in T.
  extern __shared__ char sharedMem[];
  AccT* sharedScores = reinterpret_cast<AccT*>(sharedMem);
  AccT* sharedOutput = sharedScores + GQA_DECODE_TILE_SIZE_KV;
+ AccT* sharedQuery = sharedOutput + headDim;
+ AccT* sharedTileAcc = sharedQuery + headDim;
+ T* sharedValue = reinterpret_cast<T*>(sharedMem + gqaDecodeValueStageOffset<T>(headDim));
+ const int valueStageRows = gqaDecodeValueStageRows<T>(headDim);
+ constexpr int vecElems = 16 / sizeof(T);
 
  // Q pointer: query[batchIdx, queryIdx, qHead, :] — stride-based indexing
  const T* Q = query + batchIdx * qStride0 + queryIdx * qStride1 + qHead * qStride2;
@@ -1280,6 +1189,12 @@ SD_KERNEL __launch_bounds__(512, 1) void fusedGQADecodeKernel(
  const T* currentVBase = validCurrentWindow
      ? currentValueWindow + batchIdx * currentVStride0 + kvHead * currentVStride2
      : nullptr;
+ const bool vectorK = gqaRowsVectorizable(Kbase, kStride1, kStride3, headDim)
+     && (!validCurrentWindow
+         || gqaRowsVectorizable(currentKBase, currentKStride1, currentKStride3, headDim));
+ const bool vectorV = gqaRowsVectorizable(Vbase, vStride1, vStride3, headDim)
+     && (!validCurrentWindow
+         || gqaRowsVectorizable(currentVBase, currentVStride1, currentVStride3, headDim));
 
  // Output: output[batchIdx, queryIdx, qHead, :]
  T* O = output + batchIdx * oStride0 + queryIdx * oStride1 + qHead * oStride2;
@@ -1312,13 +1227,15 @@ SD_KERNEL __launch_bounds__(512, 1) void fusedGQADecodeKernel(
    globalSum = static_cast<AccT>(0);
  }
 
- // Initialize output accumulator
+ // Initialize the output accumulator and widen the query once; the conversion is exact.
  for (int d = threadIdx.x; d < headDim; d += blockDim.x) {
    sharedOutput[d] = static_cast<AccT>(0);
+   sharedQuery[d] = static_cast<AccT>(Q[d * qStride3]);
  }
  __syncthreads();
 
- if (headDim <= 0 || seqKV <= 0) return;
+ // An empty prefix (seqKV == 0 or nothing written yet) skips the tile loop, and Step 6 writes the
+ // zero output of a row with nothing attended.
 
  // Tile only over the device-resident logical prefix. The cache tensor remains max-sized
  // (and therefore capture-stable), while cache_position controls the actual work per replay.
@@ -1341,9 +1258,20 @@ SD_KERNEL __launch_bounds__(512, 1) void fusedGQADecodeKernel(
            : Kbase + kvIdx * kStride1;
        const LongType kDimStride = useCurrent ? currentKStride3 : kStride3;
        score = static_cast<AccT>(0);
-       for (LongType d = 0; d < headDim; d++) {
-         score += static_cast<AccT>(Q[d * qStride3])
-             * static_cast<AccT>(Krow[d * kDimStride]);
+       if (vectorK) {
+#pragma unroll 4
+         for (LongType d = 0; d < headDim; d += vecElems) {
+           const uint4 packed = *reinterpret_cast<const uint4*>(Krow + d);
+           const T* lanes = reinterpret_cast<const T*>(&packed);
+#pragma unroll
+           for (int j = 0; j < vecElems; j++) {
+             score += sharedQuery[d + j] * static_cast<AccT>(lanes[j]);
+           }
+         }
+       } else {
+         for (LongType d = 0; d < headDim; d++) {
+           score += sharedQuery[d] * static_cast<AccT>(Krow[d * kDimStride]);
+         }
        }
        score *= static_cast<AccT>(scale);
 
@@ -1382,24 +1310,29 @@ SD_KERNEL __launch_bounds__(512, 1) void fusedGQADecodeKernel(
      tileMax = sd::math::sd_max<AccT>(tileMax, __shfl_down_sync(0xffffffff, tileMax, offset));
    }
 
-   __shared__ AccT newMax;
+   // Step 3: only thread 0 updates the running max and sum; the other threads read the rescale
+   // factor after the barrier, so no thread compares against globalMax while it changes (the
+   // previous `newMax > globalMax` test raced with thread 0's globalMax write, and a thread that
+   // lost the race skipped rescaling its output dims). Before any finite score there is nothing
+   // to rescale (the accumulator and sum are still 0).
+   __shared__ AccT tileRescale;
    if (threadIdx.x == 0) {
-     newMax = sd::math::sd_max<AccT>(globalMax, tileMax);
+     const AccT newMax = sd::math::sd_max<AccT>(globalMax, tileMax);
+     tileRescale = (globalMax == -DataTypeUtils::infOrMax<AccT>() || newMax == globalMax)
+         ? static_cast<AccT>(1)
+         : flashExp<AccT>(globalMax - newMax);
+     globalSum *= tileRescale;
+     globalMax = newMax;
    }
    __syncthreads();
 
-   // Step 3: Rescale previous output accumulator if max changed
-   if (newMax > globalMax) {
-     AccT rescale = flashExp<AccT>(globalMax - newMax);
+   // Rescale the previous output accumulator if the max changed. Each thread owns its d values,
+   // and Step 5 runs after the next barrier.
+   if (tileRescale != static_cast<AccT>(1)) {
      for (int d = threadIdx.x; d < headDim; d += blockDim.x) {
-       sharedOutput[d] *= rescale;
-     }
-     if (threadIdx.x == 0) {
-       globalSum *= rescale;
-       globalMax = newMax;
+       sharedOutput[d] *= tileRescale;
      }
    }
-   __syncthreads();
 
    // Step 4: Compute exp(score - max) and accumulate sum
    AccT tileSum = static_cast<AccT>(0);
@@ -1439,23 +1372,76 @@ SD_KERNEL __launch_bounds__(512, 1) void fusedGQADecodeKernel(
    }
    __syncthreads();
 
-   // Step 5: Accumulate weighted V — each thread owns a subset of output dims
-   for (int d = threadIdx.x; d < headDim; d += blockDim.x) {
-     AccT acc = static_cast<AccT>(0);
-     for (int k = 0; k < tileSize; k++) {
-       const LongType kvIdx = kvStart + k;
-       const LongType currentIndex = kvIdx - currentStart;
-       const bool useCurrent =
-           validCurrentWindow && currentIndex >= 0 && currentIndex < currentSeq;
-       const T* Vrow = useCurrent
-           ? currentVBase + currentIndex * currentVStride1
-           : Vbase + kvIdx * vStride1;
-       const LongType vDimStride = useCurrent ? currentVStride3 : vStride3;
-       acc += sharedScores[k] * static_cast<AccT>(Vrow[d * vDimStride]);
+   // Step 5: Accumulate weighted V — each thread owns a subset of output dims. The whole block
+   // stages valueStageRows V rows at a time in shared memory with its loads in flight together;
+   // a dim's tile accumulator carries across passes in sharedTileAcc, so its FMA chain over the
+   // tile's keys runs in the same order as when every V row was read from global memory.
+   for (int chunkStart = 0; chunkStart < tileSize; chunkStart += valueStageRows) {
+     const int chunkRows = min(valueStageRows, tileSize - chunkStart);
+     const LongType chunkKv = kvStart + chunkStart;
+     if (vectorV) {
+       const int rowVectors = static_cast<int>(headDim / vecElems);
+       const int chunkVectors = chunkRows * rowVectors;
+       uint4* stagedVectors = reinterpret_cast<uint4*>(sharedValue);
+       for (int first = threadIdx.x; first < chunkVectors;
+            first += GQA_DECODE_STAGE_BATCH * blockDim.x) {
+         uint4 packed[GQA_DECODE_STAGE_BATCH];
+#pragma unroll
+         for (int j = 0; j < GQA_DECODE_STAGE_BATCH; j++) {
+           const int v = first + j * blockDim.x;
+           if (v < chunkVectors) {
+             const int row = v / rowVectors;
+             LongType dimStride;
+             const T* Vrow = gqaKvRow(Vbase, vStride1, vStride3, currentVBase, currentVStride1,
+                                      currentVStride3, currentStart, currentSeq, chunkKv + row, &dimStride);
+             packed[j] = *reinterpret_cast<const uint4*>(Vrow + (v - row * rowVectors) * vecElems);
+           }
+         }
+#pragma unroll
+         for (int j = 0; j < GQA_DECODE_STAGE_BATCH; j++) {
+           const int v = first + j * blockDim.x;
+           if (v < chunkVectors) stagedVectors[v] = packed[j];
+         }
+       }
+     } else {
+       const int chunkElements = chunkRows * static_cast<int>(headDim);
+       for (int first = threadIdx.x; first < chunkElements;
+            first += GQA_DECODE_STAGE_BATCH * blockDim.x) {
+         T values[GQA_DECODE_STAGE_BATCH];
+#pragma unroll
+         for (int j = 0; j < GQA_DECODE_STAGE_BATCH; j++) {
+           const int e = first + j * blockDim.x;
+           if (e < chunkElements) {
+             const int row = e / static_cast<int>(headDim);
+             LongType dimStride;
+             const T* Vrow = gqaKvRow(Vbase, vStride1, vStride3, currentVBase, currentVStride1,
+                                      currentVStride3, currentStart, currentSeq, chunkKv + row, &dimStride);
+             values[j] = Vrow[(e - row * static_cast<int>(headDim)) * dimStride];
+           }
+         }
+#pragma unroll
+         for (int j = 0; j < GQA_DECODE_STAGE_BATCH; j++) {
+           const int e = first + j * blockDim.x;
+           if (e < chunkElements) sharedValue[e] = values[j];
+         }
+       }
      }
-     sharedOutput[d] += acc;
+     __syncthreads();
+
+     for (int d = threadIdx.x; d < headDim; d += blockDim.x) {
+       AccT acc = chunkStart == 0 ? static_cast<AccT>(0) : sharedTileAcc[d];
+       for (int row = 0; row < chunkRows; row++) {
+         acc += sharedScores[chunkStart + row] * static_cast<AccT>(sharedValue[row * headDim + d]);
+       }
+       if (chunkStart + chunkRows < tileSize) {
+         sharedTileAcc[d] = acc;
+       } else {
+         sharedOutput[d] += acc;
+       }
+     }
+     // The next pass overwrites the staged rows, and the next tile the scores.
+     __syncthreads();
    }
-   __syncthreads();
  }
 
  // Step 6: Normalize by sum and write output
@@ -1513,6 +1499,7 @@ static void fusedGQADecodeLauncher(
  // every query row onto batch row 0. Decompose the product explicitly into
  // (qHead, batch, queryIdx) triples so every verification row gets its own
  // blockIdx.z while the seqQ == 1 decode path stays bit-identical.
+ validateFusedGQADecodeGrid(numQHeads, batch, seqQ);
  dim3 grid;
  if (seqQ <= 1) {
    grid = dim3(static_cast<unsigned int>(numQHeads * batch), 1u, 1u);
@@ -1523,10 +1510,19 @@ static void fusedGQADecodeLauncher(
  }
  dim3 block(threadsPerBlock);
 
- using AccT = typename FlashAccType<T>::type;
- size_t smem = sharedMem > 0
-     ? static_cast<size_t>(sharedMem)
-     : static_cast<size_t>(GQA_DECODE_TILE_SIZE_KV + headDim) * sizeof(AccT);
+ // The kernel's layout (AccT scores, output, query and tile accumulator, then the staged V rows)
+ // is the floor; a named SHARED override may only grow it.
+ const size_t required = gqaDecodeValueStageOffset<T>(headDim)
+     + static_cast<size_t>(gqaDecodeValueStageRows<T>(headDim)) * static_cast<size_t>(headDim) * sizeof(T);
+ const size_t smem = sharedMem > 0 && static_cast<size_t>(sharedMem) > required
+     ? static_cast<size_t>(sharedMem) : required;
+ // Past the 48KB default (only very wide heads), counting the kernel's static shared state of
+ // under 1KB, the launch needs the dynamic shared-memory opt-in.
+ if (smem + 1024 > 48 * 1024
+     && cudaFuncSetAttribute(fusedGQADecodeKernel<T>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             static_cast<int>(smem)) != cudaSuccess) {
+   THROW_EXCEPTION("fusedGQADecode: shared-memory opt-in failed for this head dimension");
+ }
 
  fusedGQADecodeKernel<T><<<grid, block, smem, *stream>>>(
      query, key, value,
@@ -1541,7 +1537,9 @@ static void fusedGQADecodeLauncher(
      currentVStride0, currentVStride1, currentVStride2, currentVStride3,
      oStride0, oStride1, oStride2, oStride3,
      biasStride0, biasStride1, biasStride2, biasStride3);
- DebugHelper::checkGlobalErrorCode("fusedGQADecode failed");
+ if (!DebugHelper::inGraphCapture(const_cast<cudaStream_t*>(stream))) {
+   DebugHelper::checkGlobalErrorCode("fusedGQADecode failed");
+ }
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -1563,6 +1561,11 @@ void fusedGQADecodeCuda(
  const auto headDim = query->sizeAt(3);
  const auto seqKV = key->sizeAt(1);
  const auto numKvHeads = key->sizeAt(2);
+ if (numKvHeads <= 0 || numQHeads % numKvHeads != 0) {
+   THROW_EXCEPTION("fusedGQADecodeCuda: qHeads must be a multiple of kvHeads");
+ }
+ // Zero work: an empty output writes nothing, and a zero-extent launch is invalid.
+ if (batch == 0 || seqQ == 0 || numQHeads == 0 || headDim == 0) return;
  const auto headsPerKvHead = numQHeads / numKvHeads;
  const bool useCurrentWindow =
      currentKeyWindow != nullptr && currentValueWindow != nullptr
@@ -1616,31 +1619,21 @@ void fusedGQADecodeCuda(
    inputs.push_back(currentValueWindow);
  }
 
- if (attentionBias != nullptr && !attentionBias->isEmpty()) {
+ const bool hasBias = attentionBias != nullptr && !attentionBias->isEmpty();
+ if (hasBias) {
    inputs.push_back(attentionBias);
-   biasPtr = attentionBias->specialBuffer();
-   // Normalize rank-1/2/3/4 masks to logical [batch, head, query, key]
+   // Normalize rank-0..4 masks to logical [batch, head, query, key]
    // broadcast-safe strides. Dimensions of size one intentionally use stride zero.
-   const int biasRank = attentionBias->rankOf();
-   if (biasRank == 4) {
-     biasStride0 = attentionBias->sizeAt(0) > 1 ? attentionBias->strideAt(0) : 0;
-     biasStride1 = attentionBias->sizeAt(1) > 1 ? attentionBias->strideAt(1) : 0;
-     biasStride2 = attentionBias->sizeAt(2) > 1 ? attentionBias->strideAt(2) : 0;
-     biasStride3 = attentionBias->sizeAt(3) > 1 ? attentionBias->strideAt(3) : 0;
-   } else if (biasRank == 3) {
-     biasStride0 = attentionBias->sizeAt(0) > 1 ? attentionBias->strideAt(0) : 0;
-     biasStride1 = 0;
-     biasStride2 = attentionBias->sizeAt(1) > 1 ? attentionBias->strideAt(1) : 0;
-     biasStride3 = attentionBias->sizeAt(2) > 1 ? attentionBias->strideAt(2) : 0;
-   } else if (biasRank == 2) {
-     biasStride2 = attentionBias->sizeAt(0) > 1 ? attentionBias->strideAt(0) : 0;
-     biasStride3 = attentionBias->sizeAt(1) > 1 ? attentionBias->strideAt(1) : 0;
-   } else {
-     // Rank 1: [seqKV], or a scalar
-     biasStride3 = attentionBias->lengthOf() > 1 ? attentionBias->strideAt(0) : 0;
-   }
+   LongType biasStrides[4];
+   gqaBiasStrides4D(attentionBias, biasStrides);
+   biasStride0 = biasStrides[0];
+   biasStride1 = biasStrides[1];
+   biasStride2 = biasStrides[2];
+   biasStride3 = biasStrides[3];
  }
  NDArray::prepareSpecialUse({output}, inputs);
+ // Read the device pointer only after prepareSpecialUse has synced a host-only bias.
+ if (hasBias) biasPtr = attentionBias->specialBuffer();
 
  // Centralized launch dimensions computation
  int dtypeSize = query->sizeOfT();
@@ -1946,7 +1939,9 @@ static void fusedGQADecodeQuantisedLauncher(
       biasStride0, biasStride1, biasStride3,
       scoresStride0, scoresStride1, scoresStride3,
       logitsStride0, logitsStride1, logitsStride3);
-  DebugHelper::checkGlobalErrorCode("fusedGQADecodeQuantised failed");
+  if (!DebugHelper::inGraphCapture(const_cast<cudaStream_t*>(stream))) {
+    DebugHelper::checkGlobalErrorCode("fusedGQADecodeQuantised failed");
+  }
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -2191,6 +2186,11 @@ void fusedGQAAttentionCudaWithScores(
   const LongType headDim = query->sizeAt(3);
   const LongType seqKV = key->sizeAt(1);
   const LongType numKvHeads = key->sizeAt(2);
+  if (numKvHeads <= 0 || numQHeads % numKvHeads != 0) {
+    THROW_EXCEPTION("fusedGQAAttentionCudaWithScores: qHeads must be a multiple of kvHeads");
+  }
+  // Zero work: no (batch, head, query) row to compute, and a zero-extent launch is invalid.
+  if (batch == 0 || seqQ == 0 || numQHeads == 0) return;
   const LongType headsPerKvHead = numQHeads / numKvHeads;
   const bool useCurrentWindow =
       currentKeyWindow != nullptr && currentValueWindow != nullptr
@@ -2204,8 +2204,8 @@ void fusedGQAAttentionCudaWithScores(
     strides.k[i] = key->strideAt(i);
     strides.v[i] = value->strideAt(i);
     strides.o[i] = output->strideAt(i);
-    strides.logits[i] = attentionLogits->strideAt(i);
-    strides.scores[i] = attentionScores->strideAt(i);
+    if (attentionLogits != nullptr) strides.logits[i] = attentionLogits->strideAt(i);
+    if (attentionScores != nullptr) strides.scores[i] = attentionScores->strideAt(i);
     if (useCurrentWindow) {
       strides.currentK[i] = currentKeyWindow->strideAt(i);
       strides.currentV[i] = currentValueWindow->strideAt(i);
@@ -2218,42 +2218,26 @@ void fusedGQAAttentionCudaWithScores(
     inputs.push_back(currentKeyWindow);
     inputs.push_back(currentValueWindow);
   }
-  if (attentionBias != nullptr && !attentionBias->isEmpty()) {
-    biasPtr = attentionBias->specialBuffer();
+  const bool hasBias = attentionBias != nullptr && !attentionBias->isEmpty();
+  if (hasBias) {
     inputs.push_back(attentionBias);
-    const int biasRank = attentionBias->rankOf();
-    if (biasRank == 4) {
-      for (int i = 0; i < 4; i++) {
-        strides.bias[i] = attentionBias->sizeAt(i) > 1
-            ? attentionBias->strideAt(i)
-            : 0;
-      }
-    } else if (biasRank == 3) {
-      strides.bias[0] = attentionBias->sizeAt(0) > 1
-          ? attentionBias->strideAt(0)
-          : 0;
-      strides.bias[1] = 0;
-      strides.bias[2] = attentionBias->sizeAt(1) > 1
-          ? attentionBias->strideAt(1)
-          : 0;
-      strides.bias[3] = attentionBias->sizeAt(2) > 1
-          ? attentionBias->strideAt(2)
-          : 0;
-    } else {
-      strides.bias[0] = 0;
-      strides.bias[1] = 0;
-      strides.bias[2] = attentionBias->sizeAt(0) > 1
-          ? attentionBias->strideAt(0)
-          : 0;
-      strides.bias[3] = attentionBias->sizeAt(1) > 1
-          ? attentionBias->strideAt(1)
-          : 0;
-    }
+    // Same rank-0..4 broadcast mapping as fusedGQADecodeCuda (a rank-1/0 bias must not
+    // be read through the rank-2 [query, key] branch).
+    gqaBiasStrides4D(attentionBias, strides.bias);
   }
 
-  std::vector<NDArray*> outputs = {
-      output, attentionLogits, attentionScores};
+  // Either aux output may be null (the kernel skips it on a uniform flag, no scratch); at least
+  // one must be present, since output-only calls take fusedGQADecodeCuda.
+  if (attentionLogits == nullptr && attentionScores == nullptr) {
+    THROW_EXCEPTION("fusedGQAAttentionCudaWithScores: needs attention logits or scores; "
+                    "output-only attention runs fusedGQADecodeCuda");
+  }
+  std::vector<NDArray*> outputs = {output};
+  if (attentionLogits != nullptr) outputs.push_back(attentionLogits);
+  if (attentionScores != nullptr) outputs.push_back(attentionScores);
   NDArray::prepareSpecialUse(outputs, inputs);
+  // Read the device pointer only after prepareSpecialUse has synced a host-only bias.
+  if (hasBias) biasPtr = attentionBias->specialBuffer();
 
   BUILD_SINGLE_SELECTOR(
       query->dataType(), fusedGQAAttentionWithScores4DLauncher,
@@ -2267,8 +2251,8 @@ void fusedGQAAttentionCudaWithScores(
        currentSeq,
        biasPtr,
        output->specialBuffer(),
-       attentionLogits->specialBuffer(),
-       attentionScores->specialBuffer(),
+       attentionLogits != nullptr ? attentionLogits->specialBuffer() : nullptr,
+       attentionScores != nullptr ? attentionScores->specialBuffer() : nullptr,
        batch, seqQ, seqKV, numQHeads, numKvHeads, headDim,
        headsPerKvHead, scale, isCausal, strides),
       SD_FLOAT_TYPES);
@@ -2277,44 +2261,176 @@ void fusedGQAAttentionCudaWithScores(
 }
 
 //////////////////////////////////////////////////////////////////////////////
-// Public interface for fused attention with scores output
+// Key mask -> additive exclusion bias, in place on a floating-point mask of ANY layout: a kept
+// key (non-zero mask) becomes 0, a masked key (zero) becomes -inf, which the direct GQA kernels
+// give weight exactly 0 (and a fully masked row zero scores/output).
+// The buffer is always addressed through the array's shapeInfo: `dense` is set by the host
+// only when shape::strideDescendingCAscendingF proves the buffer is one gap-free c- or f-run of
+// exactly length elements (the map is per-element, so walking buffer[0..length) in storage
+// order touches every element once whatever the order); every other layout (views,
+// permutes, broadcast/zero strides, padded strides) goes linear -> coords -> strided offset.
+// specialBuffer() already carries the array offset, so no offset() is added here.
 //////////////////////////////////////////////////////////////////////////////
-void fusedAttentionCudaWithScores(
-   NDArray* query,
-   NDArray* key,
-   NDArray* value,
-   NDArray* output,
-   NDArray* attentionLogits,
-   NDArray* attentionScores,
-   double scale,
-   bool isCausal,
-   LaunchContext* context) {
+template <typename T>
+SD_KERNEL void attentionMaskExclusionBiasKernel(T* __restrict__ buffer, const LongType* __restrict__ shapeInfo,
+                                                LongType length, bool dense) {
+  const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+  const T excluded = -DataTypeUtils::infOrMax<T>();
+  if (dense) {
+    for (LongType linear = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; linear < length;
+         linear += step) {
+      buffer[linear] = buffer[linear] != static_cast<T>(0) ? static_cast<T>(0) : excluded;
+    }
+    return;
+  }
+  const int rank = shape::rank(shapeInfo);
+  const LongType* shapeOf = shape::shapeOf(shapeInfo);
+  const LongType* strides = shape::stride(shapeInfo);
+  LongType coords[SD_MAX_RANK];
+  for (LongType linear = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; linear < length;
+       linear += step) {
+    LongType offset;
+    INDEX2COORDS(linear, rank, shapeOf, coords);
+    COORDS2INDEX(rank, strides, coords, offset);
+    buffer[offset] = buffer[offset] != static_cast<T>(0) ? static_cast<T>(0) : excluded;
+  }
+}
 
- auto stream = context->getCudaStream();
+template <typename T>
+static void attentionMaskExclusionBiasLauncher(cudaStream_t* stream, void* buffer, const LongType* shapeInfo,
+                                               LongType length, bool dense) {
+  // Named "attention_mask_bias" dims, validated with signed values: x = grid-stride grid shrunk to
+  // ceil(length / block) (a tiny mask launches one block), y = block in [1, 1024], z = dynamic
+  // shared memory (0).
+  const dim3 launchDims = getAttentionMaskBiasDims(length);
+  attentionMaskExclusionBiasKernel<T><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
+      reinterpret_cast<T*>(buffer), shapeInfo, length, dense);
+  if (!DebugHelper::inGraphCapture(stream)) DebugHelper::checkGlobalErrorCode("attentionMaskExclusionBias failed");
+}
 
- const auto batch = query->sizeAt(0);
- const auto seqQ = query->sizeAt(1);
- const auto seqKV = key->sizeAt(1);
- const auto dim = query->sizeAt(2);
+void attentionMaskExclusionBiasCuda(NDArray* maskInQueryType, LaunchContext* context) {
+  if (maskInQueryType == nullptr || maskInQueryType->isEmpty() || maskInQueryType->lengthOf() == 0) return;
+  if (!maskInQueryType->isR()) {
+    THROW_EXCEPTION("attentionMaskExclusionBiasCuda: the mask must already be cast to the floating-point query type");
+  }
+  // Contiguity proof, never ews(): only a gap-free c/f run may take the linear fast path.
+  const bool dense = shape::strideDescendingCAscendingF(maskInQueryType->shapeInfo());
+  NDArray::prepareSpecialUse({maskInQueryType}, {maskInQueryType});
+  BUILD_SINGLE_SELECTOR(maskInQueryType->dataType(), attentionMaskExclusionBiasLauncher,
+                        (context->getCudaStream(), maskInQueryType->specialBuffer(),
+                         maskInQueryType->specialShapeInfo(), maskInQueryType->lengthOf(), dense),
+                        SD_FLOAT_TYPES);
+  NDArray::registerSpecialUse({maskInQueryType}, {maskInQueryType});
+}
 
- // Prepare all arrays that will be used
- std::vector<NDArray*> outputs = {output};
- if (attentionLogits != nullptr) outputs.push_back(attentionLogits);
- if (attentionScores != nullptr) outputs.push_back(attentionScores);
- NDArray::prepareSpecialUse(outputs, {query, key, value});
+//////////////////////////////////////////////////////////////////////////////
+// out[b, q, h, :] = sum_{kv < maxKV} weights[b, h, q, kv] * V(kv), with the in-place KV bound of
+// fusedGQAAttentionWithScores4DKernel (written prefix min(cache_position + currentSeq, seqKV),
+// capped at cache_position + q + 1 when causal) and the window rows read from the current V
+// window. Rows past the bound are never read: unwritten cache rows may hold anything and
+// 0 * NaN would poison the output. Used after dropout rescales the kernel's weights.
+// grid (seqQ, numQHeads, batch); each thread owns output dims d, summing in ascending kv order.
+//////////////////////////////////////////////////////////////////////////////
+template <typename T>
+SD_KERNEL void boundedWeightedValueSum4DKernel(
+    const T* __restrict__ weights, const T* __restrict__ value, const T* __restrict__ currentValueWindow,
+    const LongType* __restrict__ currentKvPosition, LongType currentSeq, T* __restrict__ output,
+    LongType batch, LongType seqQ, LongType seqKV, LongType numQHeads, LongType numKvHeads, LongType headDim,
+    LongType headsPerKvHead, bool isCausal, GQAAttentionStrides4D strides) {
+  using AccT = typename FlashAccType<T>::type;
+  const LongType queryIdx = blockIdx.x;
+  const LongType qHead = blockIdx.y;
+  const LongType batchIdx = blockIdx.z;
+  if (batchIdx >= batch || qHead >= numQHeads || queryIdx >= seqQ) return;
+  const LongType kvHead = qHead / headsPerKvHead;
+  if (kvHead >= numKvHeads) return;
 
- // Get raw pointers (nullptr if array is null)
- void* logitsPtr = attentionLogits != nullptr ? attentionLogits->specialBuffer() : nullptr;
- void* scoresPtr = attentionScores != nullptr ? attentionScores->specialBuffer() : nullptr;
+  const bool hasCurrentWindow = currentValueWindow != nullptr && currentKvPosition != nullptr && currentSeq > 0;
+  const LongType currentStart = hasCurrentWindow ? currentKvPosition[0] : -1;
+  const bool validCurrentWindow = hasCurrentWindow && currentStart >= 0 && currentStart < seqKV;
+  const LongType causalOffset = seqKV > seqQ ? seqKV - seqQ : 0;
+  const LongType queryPosition = validCurrentWindow ? currentStart + queryIdx : queryIdx + causalOffset;
+  const LongType writtenKV = validCurrentWindow ? min(currentStart + currentSeq, seqKV) : seqKV;
+  const LongType maxKV = isCausal ? min(queryPosition + 1, writtenKV) : writtenKV;
 
- BUILD_SINGLE_SELECTOR(query->dataType(), fusedAttention3DWithScoresLauncher,
-                       (query->specialBuffer(), key->specialBuffer(),
-                        value->specialBuffer(),
-                        output->specialBuffer(), logitsPtr, scoresPtr,
-                        batch, seqQ, seqKV, dim, scale, isCausal, *stream),
-                       SD_FLOAT_TYPES);
+  // strides.scores carries the weights strides, [batch, head, query, key].
+  const T* wRow = weights + batchIdx * strides.scores[0] + qHead * strides.scores[1] + queryIdx * strides.scores[2];
+  const T* vBase = value + batchIdx * strides.v[0] + kvHead * strides.v[2];
+  const T* currentVBase = validCurrentWindow
+      ? currentValueWindow + batchIdx * strides.currentV[0] + kvHead * strides.currentV[2]
+      : nullptr;
+  T* outRow = output + batchIdx * strides.o[0] + queryIdx * strides.o[1] + qHead * strides.o[2];
 
- NDArray::registerSpecialUse(outputs, {query, key, value});
+  for (LongType d = threadIdx.x; d < headDim; d += blockDim.x) {
+    AccT accumulated = static_cast<AccT>(0);
+    for (LongType kv = 0; kv < maxKV; kv++) {
+      const AccT weight = static_cast<AccT>(wRow[kv * strides.scores[3]]);
+      const LongType currentIndex = kv - currentStart;
+      const bool useCurrent = validCurrentWindow && currentIndex >= 0 && currentIndex < currentSeq;
+      const T* vRow = useCurrent ? currentVBase + currentIndex * strides.currentV[1] : vBase + kv * strides.v[1];
+      const LongType vDimStride = useCurrent ? strides.currentV[3] : strides.v[3];
+      accumulated += weight * static_cast<AccT>(vRow[d * vDimStride]);
+    }
+    outRow[d * strides.o[3]] = static_cast<T>(accumulated);
+  }
+}
+
+template <typename T>
+static void boundedWeightedValueSum4DLauncher(
+    const cudaStream_t* stream, const void* weights, const void* value, const void* currentValueWindow,
+    const void* currentKvPosition, LongType currentSeq, void* output, LongType batch, LongType seqQ,
+    LongType seqKV, LongType numQHeads, LongType numKvHeads, LongType headDim, LongType headsPerKvHead,
+    bool isCausal, GQAAttentionStrides4D strides) {
+  // The grid is structural, one block per (query row, head, batch), checked against the per-axis
+  // limits by the named "attention_value_sum" validator; it also gives the block (headDim rounded
+  // up to whole warps, capped by BLOCK) and the dynamic shared memory (z, 0).
+  const dim3 launchDims = getAttentionValueSumDims(seqQ, numQHeads, batch, headDim);
+  dim3 grid(launchDims.x, static_cast<unsigned int>(numQHeads), static_cast<unsigned int>(batch));
+  boundedWeightedValueSum4DKernel<T><<<grid, launchDims.y, launchDims.z, *stream>>>(
+      reinterpret_cast<const T*>(weights), reinterpret_cast<const T*>(value),
+      reinterpret_cast<const T*>(currentValueWindow), reinterpret_cast<const LongType*>(currentKvPosition),
+      currentSeq, reinterpret_cast<T*>(output), batch, seqQ, seqKV, numQHeads, numKvHeads, headDim,
+      headsPerKvHead, isCausal, strides);
+  if (!DebugHelper::inGraphCapture(const_cast<cudaStream_t*>(stream))) {
+    DebugHelper::checkGlobalErrorCode("boundedWeightedValueSum4D failed");
+  }
+}
+
+void boundedWeightedValueSumCuda(NDArray* weights, NDArray* value, NDArray* output, bool isCausal,
+                                 LaunchContext* context, NDArray* currentValueWindow,
+                                 const void* currentKvPosition) {
+  const LongType batch = output->sizeAt(0);
+  const LongType seqQ = output->sizeAt(1);
+  const LongType numQHeads = output->sizeAt(2);
+  const LongType headDim = output->sizeAt(3);
+  const LongType seqKV = value->sizeAt(1);
+  const LongType numKvHeads = value->sizeAt(2);
+  const bool useCurrentWindow = currentValueWindow != nullptr && currentKvPosition != nullptr;
+  const LongType currentSeq = useCurrentWindow ? currentValueWindow->sizeAt(1) : 0;
+  if (numKvHeads <= 0 || numQHeads % numKvHeads != 0) {
+    THROW_EXCEPTION("boundedWeightedValueSumCuda: query heads must be a positive multiple of value heads");
+  }
+  // Zero-work: an empty batch, query axis, head axis or head dimension leaves nothing to write.
+  if (batch == 0 || seqQ == 0 || numQHeads == 0 || headDim == 0) return;
+
+  GQAAttentionStrides4D strides{};
+  for (int i = 0; i < 4; i++) {
+    strides.scores[i] = weights->strideAt(i);
+    strides.v[i] = value->strideAt(i);
+    strides.o[i] = output->strideAt(i);
+    if (useCurrentWindow) strides.currentV[i] = currentValueWindow->strideAt(i);
+  }
+  std::vector<NDArray*> inputs = {weights, value};
+  if (useCurrentWindow) inputs.push_back(currentValueWindow);
+  NDArray::prepareSpecialUse({output}, inputs);
+  BUILD_SINGLE_SELECTOR(
+      output->dataType(), boundedWeightedValueSum4DLauncher,
+      (context->getCudaStream(), weights->specialBuffer(), value->specialBuffer(),
+       useCurrentWindow ? currentValueWindow->specialBuffer() : nullptr,
+       useCurrentWindow ? currentKvPosition : nullptr, currentSeq, output->specialBuffer(),
+       batch, seqQ, seqKV, numQHeads, numKvHeads, headDim, numQHeads / numKvHeads, isCausal, strides),
+      SD_FLOAT_TYPES);
+  NDArray::registerSpecialUse({output}, inputs);
 }
 
 }  // namespace sd

@@ -606,7 +606,7 @@ public class TestMultiModelPipelineIntegration {
             
             // Calculate throughput
             double tokensPerSecond = (result.getTotalTokenCount() / (double) result.getTotalDurationMs()) * 1000;
-            log.info("Pipeline throughput: {:.2f} tokens/sec", tokensPerSecond);
+            log.info("Pipeline throughput: {} tokens/sec", String.format("%.2f", tokensPerSecond));
         }
 
         @Test

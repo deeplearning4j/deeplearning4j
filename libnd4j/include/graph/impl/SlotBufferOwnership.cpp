@@ -17,6 +17,7 @@
  ******************************************************************************/
 
 #include <graph/SlotBufferOwnership.h>
+#include <system/common.h>
 #include <graph/NativeDynamicShapePlan.h>
 #include <graph/DspSegmentOutputUtils.h>
 #include <graph/DspDiagnostics.h>
@@ -1165,11 +1166,13 @@ ArrayInvalidReason validateArrayForExecution(const NDArray* arr) {
   try {
     validShapeInfo = a->hasValidShapeInfo();
   } catch (const std::exception& e) {
+    safeSetErrorContext(1, e.what());
     DSP_DIAG(MEMORY,
              "ARRAY_INVALID_SHAPE_CHECK_EXCEPTION: arr=%p exception=%s",
              (void*)arr, e.what());
     return ArrayInvalidReason::NULL_SHAPE_INFO;
   } catch (...) {
+    safeSetErrorContext(1, "validateArrayForExecution: shape validation failed");
     DSP_DIAG(MEMORY,
              "ARRAY_INVALID_SHAPE_CHECK_EXCEPTION: arr=%p unknown exception",
              (void*)arr);

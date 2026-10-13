@@ -148,11 +148,14 @@ inline std::unordered_set<std::string> getDefaultSeedOpTypes() {
         // Activations
         "relu", "sigmoid", "tanh", "gelu", "silu", "softmax",
         // Elementwise
-        "add", "sub", "mul", "div", "neg", "exp", "log", "sqrt", "rsqrt",
+        // Exact declared op names (matched verbatim against the node's op name):
+        // "sub"/"mul"/"div", "batch_norm" and "rms_norm_swiglu" are not libnd4j
+        // ops; the declared names are subtract/multiply/divide and batchnorm.
+        "add", "subtract", "multiply", "divide", "neg", "exp", "log", "sqrt", "rsqrt",
         // Normalization
-        "layer_norm", "rms_norm", "batch_norm",
+        "layer_norm", "rms_norm", "batchnorm",
         // LLM specific
-        "rope", "rms_norm_swiglu",
+        "rope",
         // Reductions (can be fused if followed by elementwise)
         "sum", "mean"
     };

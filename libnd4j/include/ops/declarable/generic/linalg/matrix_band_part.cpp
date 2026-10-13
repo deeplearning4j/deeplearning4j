@@ -58,6 +58,10 @@ CONFIGURABLE_OP_IMPL(matrix_band_part, 1, 1, false, 0, 0) {
                static_cast<long long>(minLower), static_cast<long long>(N));
   REQUIRE_TRUE(maxUpper < 0 || maxUpper < M, 0, "matrix_band_part: upper diagonal count %lld should be negative (keep all) or less than %lld.",
                static_cast<long long>(maxUpper), static_cast<long long>(M));
+  // The helpers copy elements of one type T; a differently typed output would be reinterpreted.
+  REQUIRE_TRUE(output->dataType() == input->dataType(), 0,
+               "matrix_band_part: output data type %s should match input data type %s.",
+               DataTypeUtils::asString(output->dataType()).c_str(), DataTypeUtils::asString(input->dataType()).c_str());
 
   helpers::matrixBandPart(block.launchContext(), input, output, minLower, maxUpper);
   return Status::OK;

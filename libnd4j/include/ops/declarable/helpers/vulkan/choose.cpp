@@ -63,7 +63,8 @@ void executeChoose(LaunchContext* launchContext,
   sd::ops::choose descriptor;
   std::string error;
   const Status status = graph::VulkanEagerExecutor::execute(
-      descriptor.getOpHash(), opContext, *stream, &error);
+      descriptor.getOpHash(), opContext, *stream,
+      graph::GraphCompilationPolicy::standaloneEagerOp(), &error);
   if (status != Status::OK) {
     if (error.empty()) error = "Vulkan choose descriptor execution failed";
     THROW_EXCEPTION(error.c_str());

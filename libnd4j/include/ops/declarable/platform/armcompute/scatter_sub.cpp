@@ -30,7 +30,7 @@ namespace platforms {
 
 //////////////////////////////////////////////////////////////////////////
 // Scatter subtract - subtract updates from input at indices
-PLATFORM_IMPL(scatter_sub, ENGINE_CPU) {
+PLATFORM_IMPL(scatter_sub, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto indices = INPUT_VARIABLE(1);
   auto updates = INPUT_VARIABLE(2);
@@ -59,12 +59,18 @@ PLATFORM_IMPL(scatter_sub, ENGINE_CPU) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(scatter_sub, ENGINE_CPU) {
+PLATFORM_CHECK(scatter_sub, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 
+  auto indices = INPUT_VARIABLE(1);
+
+  // Empty operands belong to the generic op (EMPTY_EXECUTE: empty indices seed z with the
+  // input, an empty z is a no-op); this helper's slice arithmetic divides by input->sizeAt(0).
   Requirements req("ARMCOMPUTE SCATTER_SUB OP");
-  req.expectEq(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT), DataType::FLOAT32) &&
+  req.expectFalse(makeInfoVariable(input->isEmpty(), IS_EMPTY_MSG_INPUT0), EXPECTED_FALSE) &&
+      req.expectFalse(makeInfoVariable(indices->isEmpty(), IS_EMPTY_MSG_INPUT1), EXPECTED_FALSE) &&
+      req.expectEq(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT), DataType::FLOAT32) &&
       req.expectEq(makeInfoVariable(output->dataType(), TYPE_MSG_OUTPUT), DataType::FLOAT32) &&
       req.expectLessEq(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT), arm_compute::MAX_DIMS) &&
       req.expectGreater(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT), 0) &&

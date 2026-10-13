@@ -30,6 +30,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
+import org.nd4j.autodiff.samediff.execution.DspPlanAssertions;
 import org.nd4j.autodiff.samediff.internal.InferenceSession;
 import org.nd4j.common.config.ND4JSystemProperties;
 import org.nd4j.linalg.api.buffer.DataType;
@@ -45,6 +46,7 @@ import java.util.function.Supplier;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -363,6 +365,58 @@ public class DspViewOpFrozenReplayTest {
             if (reference != null && reference.closeable() && !reference.wasClosed()) {
                 reference.close();
             }
+        }
+    }
+
+    static Stream<Arguments> captureCoverageCases() {
+        return Stream.of(DataType.HALF, DataType.FLOAT, DataType.DOUBLE)
+                .flatMap(dtype -> Stream.of(false, true).flatMap(timing ->
+                        Stream.of(false, true).map(secondary -> Arguments.of(dtype, timing, secondary))));
+    }
+
+    @ParameterizedTest(name = "coverage dtype={0} timing={1} secondOutput={2}")
+    @MethodSource("captureCoverageCases")
+    public void testCapturedViewOutputCoverage(DataType dtype, boolean timing, boolean secondary) {
+        assumeTrue(Nd4j.backends().isCudaAvailable(), "requires real CUDA graph capture");
+        String previousTiming = System.getProperty(ND4JSystemProperties.DSP_EXECUTION_TIMING);
+        System.setProperty(ND4JSystemProperties.DSP_EXECUTION_TIMING, Boolean.toString(timing));
+        try {
+            sd = SameDiff.create();
+            SDVariable input = sd.placeHolder("input", dtype, 2, 4);
+            SDVariable producer = input.add("producer", 1.0);
+            // The second split output is output-slot 2, while its producer is step 1.
+            // The subsequent view must resolve output wiring rather than step indices.
+            SDVariable source = secondary ? sd.split(producer, 2, 1)[1] : producer;
+            int length = secondary ? 4 : 8;
+            sd.reshape("view", source, 1, length).mul("out", 3.0);
+            configureDsp(sd, GraphExecutionMode.CUDA_GRAPHS);
+            for (int step = 0; step < 8; ++step) {
+                try (INDArray current = Nd4j.create(dtype, 2, 4)) {
+                    for (int i = 0; i < 8; ++i) current.putScalar(i, i + step);
+                    INDArray actual = sd.outputSingle(Map.of("input", current), "out");
+                    assertEquals(dtype, actual.dataType());
+                    try (INDArray readable = actual.dup('c')) {
+                        double[] values = readable.data().asDouble();
+                        assertEquals(length, values.length);
+                        for (int i = 0; i < length; ++i) {
+                            int sourceIndex = secondary ? (i / 2) * 4 + i % 2 + 2 : i;
+                            double expected = (sourceIndex + step + 1.0) * 3.0;
+                            assertEquals(expected, values[i], 1e-5,
+                                    "capture coverage step=" + step + " index=" + i);
+                        }
+                    }
+                }
+            }
+            DspPlanAssertions.assertCapturedGraphSegmentsAtLeast(sd, 1);
+            assertTrue(DspPlanAssertions.getTotalGraphReplays(sd) > 0, "must actually replay");
+            DspPlanAssertions.assertNoCaptureFailures(sd);
+            DspPlanAssertions.assertNoHostOnlyOps(sd);
+            assertTrue(Nd4j.getNativeOps().validatePlanCapturedGraph(
+                    DspPlanAssertions.getPlanHandleForQuery(sd)),
+                    "timing and the validation API must agree about replay-stable outputs");
+        } finally {
+            if (previousTiming == null) System.clearProperty(ND4JSystemProperties.DSP_EXECUTION_TIMING);
+            else System.setProperty(ND4JSystemProperties.DSP_EXECUTION_TIMING, previousTiming);
         }
     }
 

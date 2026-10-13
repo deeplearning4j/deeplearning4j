@@ -26,9 +26,14 @@ import org.nd4j.common.config.ND4JEnvironmentVars;
 import org.nd4j.common.config.ND4JSystemProperties;
 import org.nd4j.context.Nd4jContext;
 import org.nd4j.common.io.Resource;
+import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.buffer.factory.DataBufferFactory;
+import org.nd4j.nativeblas.NativeOps;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
+import java.lang.reflect.InvocationTargetException;
 import java.net.URLClassLoader;
 import java.security.PrivilegedActionException;
 import java.util.*;
@@ -448,6 +453,110 @@ public abstract class Nd4jBackend {
      */
     public int getMaxDevices() {
         return -1;
+    }
+
+    // ============ Packaged component access ============
+
+    /** Configuration key naming this backend's {@link NativeOps} binding class. */
+    public static final String NATIVE_OPS_PROPERTY = "native.ops";
+    /** Configuration key naming this backend's {@link DataBufferFactory} class (same key Nd4j init reads). */
+    public static final String DATA_BUFFER_FACTORY_PROPERTY = "databufferfactory";
+    /** Configuration key naming this backend's {@link NDArrayFactory} class (same key Nd4j init reads). */
+    public static final String NDARRAY_FACTORY_PROPERTY = "ndarrayfactory.class";
+
+    /**
+     * Load this backend's own packaged configuration (the properties behind
+     * {@link #getConfigurationResource()}), independent of which backend Nd4j selected as primary.
+     *
+     * @return a fresh Properties instance holding this backend's configuration
+     * @throws IllegalStateException if the configuration resource cannot be read
+     */
+    public Properties loadConfiguration() {
+        Properties props = new Properties();
+        try (InputStream is = getConfigurationResource().getInputStream()) {
+            props.load(is);
+        } catch (IOException e) {
+            throw new IllegalStateException("Failed to read configuration resource of backend "
+                    + getClass().getName(), e);
+        }
+        return props;
+    }
+
+    /**
+     * Create a fresh instance of the {@link NativeOps} binding this backend packages (its
+     * {@value #NATIVE_OPS_PROPERTY} configuration key). The instance is NOT initialised
+     * ({@code initializeDevicesAndFunctions()} is not called) and is NOT the runtime-owned instance
+     * held by {@code MultiBackendNativeOpsHolder}; use it to probe the packaged binding.
+     *
+     * @throws UnsupportedOperationException if the backend declares no binding
+     * @throws IllegalStateException if the declared binding is missing, is not a NativeOps, or fails to construct
+     */
+    public NativeOps createNativeOps() {
+        return instantiateConfigured(NATIVE_OPS_PROPERTY, NativeOps.class, new Class<?>[0]);
+    }
+
+    /**
+     * Create a fresh instance of this backend's {@link DataBufferFactory} (its
+     * {@value #DATA_BUFFER_FACTORY_PROPERTY} configuration key), built through the same no-arg
+     * constructor Nd4j init uses.
+     *
+     * @throws UnsupportedOperationException if the backend declares no data buffer factory
+     * @throws IllegalStateException if the declared factory is missing or fails to construct
+     */
+    public DataBufferFactory createDataBufferFactory() {
+        return instantiateConfigured(DATA_BUFFER_FACTORY_PROPERTY, DataBufferFactory.class, new Class<?>[0]);
+    }
+
+    /**
+     * Create a fresh instance of this backend's {@link NDArrayFactory} (its
+     * {@value #NDARRAY_FACTORY_PROPERTY} configuration key), built through the same
+     * {@code (DataType, char)} constructor Nd4j init uses.
+     *
+     * @throws UnsupportedOperationException if the backend declares no NDArray factory
+     * @throws IllegalStateException if the declared factory is missing or fails to construct
+     */
+    public NDArrayFactory createNDArrayFactory(DataType dtype, char order) {
+        return instantiateConfigured(NDARRAY_FACTORY_PROPERTY, NDArrayFactory.class,
+                new Class<?>[]{DataType.class, char.class}, dtype, order);
+    }
+
+    /**
+     * Backend-specific, hardware-independent capability facts (e.g. vector width, on-chip memory
+     * size, whether a runtime library is present). Keys are backend-namespaced constants declared
+     * by the implementing backend. The default is an empty map.
+     *
+     * @return an unmodifiable capability map; never null
+     */
+    public Map<String, Object> getCapabilities() {
+        return Collections.emptyMap();
+    }
+
+    private <T> T instantiateConfigured(String key, Class<T> type, Class<?>[] parameterTypes, Object... args) {
+        String className = loadConfiguration().getProperty(key);
+        if (className == null || className.trim().isEmpty()) {
+            throw new UnsupportedOperationException("Backend " + getClass().getName()
+                    + " declares no '" + key + "' in its configuration resource");
+        }
+        className = className.trim();
+        Class<?> clazz = ND4JClassLoading.loadClassByName(className, true, getClass().getClassLoader());
+        if (clazz == null) {
+            throw new IllegalStateException("Class " + className + " declared by '" + key
+                    + "' of backend " + getClass().getName() + " is not on the classpath");
+        }
+        if (!type.isAssignableFrom(clazz)) {
+            throw new IllegalStateException("Class " + className + " declared by '" + key
+                    + "' of backend " + getClass().getName() + " is not a " + type.getName());
+        }
+        try {
+            return type.cast(clazz.getConstructor(parameterTypes).newInstance(args));
+        } catch (InvocationTargetException e) {
+            Throwable cause = e.getCause() != null ? e.getCause() : e;
+            throw new IllegalStateException("Constructing " + className + " for backend "
+                    + getClass().getName() + " failed: " + cause, cause);
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("Cannot construct " + className + " for backend "
+                    + getClass().getName() + ": " + e, e);
+        }
     }
 
     /**

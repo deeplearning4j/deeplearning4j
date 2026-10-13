@@ -57,7 +57,7 @@ class Gather : PreImportHook {
         var indicesVariable = sd.getVariable(op.inputsToOp[1])
 
         // Get axis attribute (default to 0 if not specified)
-        var axis = attributes["axis"]?.let { (it as Long).toInt() } ?: 0
+        val axis = attributes["axis"]?.let { (it as Long).toInt() } ?: 0
 
         // ONNX allows float indices but SameDiff requires integer indices
         // Cast to INT64 if indices are not already an integer type
@@ -69,17 +69,30 @@ class Gather : PreImportHook {
         // Indices are used exactly as imported: a [1] index keeps the gathered axis and a
         // 0-d index drops it, so single-element indices must not be squeezed.
 
-        // Handle negative axis per ONNX spec: axis can be negative,
-        // meaning it counts from the last dimension. We resolve it using
-        // the data variable's known rank when available.
-        if (axis < 0) {
-            val dataShape = dataVariable.shape
-            if (dataShape != null) {
-                axis = dataShape.size + axis
-            }
+        // A negative axis counts from the last dimension. The gather op (Java shape function,
+        // native forward and gather_bp) normalises it against the runtime rank, so it is passed
+        // through unchanged; only the graph-side dim lookup below needs the normalised index.
+        val prefix = outputNames[0]
+        val axisIndex = if (axis < 0) {
+            sd.rank("${prefix}_data_rank", dataVariable)
+                .add("${prefix}_axis_norm", sd.constant("${prefix}_axis_neg", axis.toLong()))
+        } else {
+            sd.constant("${prefix}_axis_const", axis.toLong())
         }
 
-        val outputVar = sd.gather(outputNames[0], dataVariable, indicesVariable, axis)
+        // ONNX: index i < 0 addresses i + dim(axis) (valid range [-dim, dim-1]). The native gather
+        // kernel never wraps negatives, so wrap here: idx' = idx + (idx < 0) * dim. The dim comes
+        // from the runtime shape, so this holds for shapes unknown at import time.
+        val indexType = indicesVariable.dataType()
+        val dataShape = sd.shape("${prefix}_data_shape", dataVariable)
+        val axisDim = sd.castTo("${prefix}_axis_dim",
+            sd.gather("${prefix}_axis_dim_raw", dataShape, axisIndex, 0), indexType)
+        val isNegative = sd.castTo("${prefix}_idx_negative",
+            sd.lt("${prefix}_idx_lt_zero", indicesVariable, 0.0), indexType)
+        val wrappedIndices = indicesVariable.add("${prefix}_idx_wrapped",
+            isNegative.mul("${prefix}_idx_offset", axisDim))
+
+        val outputVar = sd.gather(outputNames[0], dataVariable, wrappedIndices, axis)
 
         return mapOf(outputNames[0] to listOf(outputVar))
     }

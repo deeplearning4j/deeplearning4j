@@ -21,6 +21,7 @@
 //
 #include <array/DataTypeUtils.h>
 #include <helpers/ConstantTadHelper.h>
+#include <helpers/ShapeBuilders.h>
 #include <helpers/ShapeUtils.h>
 
 #include <ops/declarable/LegacyReduceLongOp.h>
@@ -42,6 +43,16 @@ LegacyReduceLongOp::LegacyReduceLongOp(int opNum) : LegacyOp(1, opNum) {
 }
 
 LegacyOp* LegacyReduceLongOp::clone() { return new LegacyReduceLongOp(this->_opNum); }
+
+// See LegacyReduceSameOp::emptyHandling() for the rationale: the dispatched
+// kernels (loops/{cpu,cuda}/reduce/reduce_long.{hpp,cu}) already guard every
+// empty-input case (identity write when z is non-empty, no-op when z is also
+// empty), so the default EMPTY_SKIP would only make a full (no-axis) reduction's
+// scalar output -- which is never empty -- keep stale data instead of the
+// correct identity (e.g. countNonZero(empty) -> 0).
+samediff::EmptyHandling LegacyReduceLongOp::emptyHandling() {
+  return samediff::EmptyHandling::EMPTY_EXECUTE;
+}
 
 void LegacyReduceLongOp::registerTypes() {
   // Reduce-long ops (countNonZero, countZero, matchConditionCount) produce
@@ -108,6 +119,38 @@ Status LegacyReduceLongOp::validateAndExecute(Context& block) {
     STORE_RESULT(*z);
   } else {
     auto indices = INPUT_VARIABLE(1);
+
+    // TF/ONNX noop_with_empty_axes identity: a wired axes input that is
+    // genuinely empty means "no axes to reduce over" -> return the input
+    // unchanged, computed by this op's OWN kernel rather than a dtype cast.
+    // z was already allocated with x's exact shape (dense) and forced
+    // INT64 dtype by the calculateOutputShape identity branch above. Do NOT
+    // fall through to the allAxes/TAD logic below: that treats an empty
+    // indices vector as "reduce all" (D7), which is the deliberately
+    // different contract for the width == 1 case (no axis input wired at
+    // all).
+    //
+    // A straight cast (z->assign(x)) is WRONG here: countNonZero(2.5) must
+    // be 1 (one nonzero element), not truncate-cast(2.5) == 2; countZero(0.0)
+    // must be 1 (the element IS zero), not cast(0.0) == 0; matchConditionCount
+    // needs its T-arg condition applied per element, which a cast ignores
+    // entirely. Reusing the op's own update()/postProcess() (with the same
+    // extraParams used by the TAD branch below) over a synthetic trailing
+    // unit axis (TAD length 1) gives the exact result a genuine singleton
+    // reduction would, uniformly for every reduce-long op.
+    if (indices->lengthOf() == 0) {
+      std::vector<LongType> viewShape(x->shapeOf(), x->shapeOf() + x->rankOf());
+      viewShape.push_back(1);
+      NDArray* xView = x->reshape(x->ordering(), viewShape, false);
+      std::vector<LongType> unitDims = {x->rankOf()};
+      std::vector<LongType>* dims2 = ShapeUtils::evalDimsForReduceOp(xView->rankOf(), &unitDims);
+      NativeOpExecutioner::execReduceLong(block.launchContext(), opNum, xView->buffer(), xView->shapeInfo(),
+                                          xView->specialBuffer(), xView->specialShapeInfo(),
+                                          extras.argumentsAsT(x->dataType()), z->buffer(), z->shapeInfo(),
+                                          z->specialBuffer(), z->specialShapeInfo(), dims2->data(), dims2->size());
+      delete dims2;
+      delete xView;
+    } else {
     if (indices->lengthOf() == x->rankOf()) allAxes = true;
 
 
@@ -144,6 +187,7 @@ Status LegacyReduceLongOp::validateAndExecute(Context& block) {
       delete  dims2;
 
     }
+    }
   }
 
   manager.synchronize();
@@ -163,6 +207,41 @@ ShapeList* LegacyReduceLongOp::calculateOutputShape(ShapeList* inputShape, Conte
   auto inShape = inputShape->at(0);
 
   LongType* newShape;
+
+  // A wired (width > 1) axes input that is genuinely empty means TF/ONNX
+  // noop_with_empty_axes identity: return the input's shape unchanged, not a
+  // reduction. This must stay in lockstep with
+  // InferenceSession.handleReduceOpAxis/executeStandardOp (the eager Java
+  // path). DTYPE, however, is NOT preserved from the input: this op family
+  // (countNonZero/countZero/matchConditionCount) ALWAYS declares INT64
+  // output (registerTypes() below, and BaseReduceLongOp.calculateOutputDataTypes()
+  // on the Java side) regardless of input dtype -- including in the normal,
+  // non-identity reduction branch just below, which forces INT64 via
+  // evalReduceShapeInfo's explicit-dtype overload. Preserving the raw input
+  // dtype here instead would make this one identity case the only path in
+  // the whole op where the SDVariable's actual runtime dtype disagrees with
+  // its own statically-declared dtype. A compile-time-only empty axis
+  // (width == 1, no axis input wired at all) is a different case -- "no
+  // axis argument was given" -- and must still reduce all dimensions per D7
+  // / evalReduceShapeInfo's own "empty dimsToExclude == reduce all"
+  // contract.
+  //
+  // The output shape is built FRESH via ShapeBuilders::createShapeInfo
+  // (dims + order only) rather than copying inShape's strides via
+  // copyShapeInfoWithNewType. If x is a non-dense view (permuted, F-order,
+  // or a stepped/offset slice), its strides can require addressing past
+  // shape::length(inShape) elements -- e.g. a stride-2 view of 10 elements
+  // reaches element index 18, but a freshly allocated 10-element output
+  // buffer only has valid indices 0-9. createShapeInfo recomputes dense
+  // strides via shape::updateStrides, so the output's packing never depends
+  // on how x happens to be laid out.
+  if (block.width() > 1 && INPUT_VARIABLE(1)->lengthOf() == 0) {
+    auto longShape = ShapeBuilders::createShapeInfo(DataType::INT64, shape::order(inShape), shape::rank(inShape),
+                                                     shape::shapeOf(inShape), block.workspace(), false);
+    auto result = CONSTANT(longShape);
+    delete[] longShape;
+    return SHAPELIST(result);
+  }
 
 
   auto keepDims = block.numB() > 0 ? B_ARG(0) : false;

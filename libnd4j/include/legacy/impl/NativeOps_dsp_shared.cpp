@@ -33,6 +33,8 @@
 #include <graph/NativeDynamicShapePlan.h>
 #include <graph/SdnbReader.h>
 #include <graph/SdzReader.h>
+#include <graph/kernelspec/KernelSpec.h>
+#include <graph/kernelspec/KernelSpecConsistency.h>
 
 #include <algorithm>
 #include <cctype>
@@ -67,6 +69,40 @@ void dspDiagFlushJson() {
   sd::graph::DspDiagnostics::getInstance().flushJsonReport();
 }
 
+namespace {
+
+// Runs the cross-check; a throw from builtin registration or the check is a
+// failed gate (-1) whose message becomes the report.
+int runKernelSpecCatalogCheck(std::string& report) {
+  try {
+    sd::kernelspec::registerBuiltinKernelSpecs();
+    auto issues = sd::kernelspec::crossCheckKernelSpecsWithOpCategoryTable();
+    report = sd::kernelspec::formatKernelSpecCatalogReport(issues);
+    return static_cast<int>(issues.size());
+  } catch (const std::exception& e) {
+    report = std::string("KernelSpec catalog cross-check failed: ") + e.what();
+    return -1;
+  }
+}
+
+}  // namespace
+
+int kernelSpecCatalogIssueCount() {
+  std::string report;
+  return runKernelSpecCatalogCheck(report);
+}
+
+const char* kernelSpecCatalogReport() {
+  static thread_local std::string report;
+  runKernelSpecCatalogCheck(report);
+  return report.c_str();
+}
+
+
+void setPlanRandomGenerator(sd::Pointer planHandle, OpaqueRandomGenerator* rng) {
+  if (planHandle == nullptr) return;
+  reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->bindRandomGenerator(rng);
+}
 
 int isPlanCompilationSealed(sd::Pointer planHandle) {
   if (planHandle == nullptr) return -1;

@@ -39,8 +39,10 @@ import org.nd4j.shade.protobuf.ProtocolMessageEnum
  * The indices tensor has shape [i_0, ..., i_{r-1}, Q] where Q is the number of dimensions to index.
  * Output has shape [i_0, ..., i_{r-1}, j_{Q+1}, ..., j_{m-1}] where m is data rank.
  *
- * For the common case where Q=1 (indices are 1D coordinates), this is equivalent to
- * gathering along axis 0 using the flattened indices.
+ * Mapped for any Q and batch_dims with dynamic shapes: negative coordinates are wrapped
+ * against their data dim, each index tuple is turned into a row-major (C-order) linear offset
+ * into the indexed dims, and the slices are gathered on axis 0 of data reshaped to
+ * [batch * prod(indexed dims), trailing dims...].
  *
  * @author Adam Gibson
  */
@@ -58,63 +60,90 @@ class GatherND : PreImportHook {
     ): Map<String, List<SDVariable>> {
         val opName = op.name
 
-        // Get inputs: data, indices
+        // Get inputs: data, indices. All index arithmetic below runs in INT64.
         val data = sd.getVariable(op.inputsToOp[0])
-        val indices = sd.getVariable(op.inputsToOp[1])
-
-        // Get batch_dims attribute (default is 0)
-        val batchDims = (attributes.getOrDefault("batch_dims", 0L) as Number).toInt()
-
-        // If shapes are not statically known, fall back to native gatherNd
-        // which handles dynamic shapes at execution time.
-        val indicesShape = indices.shape
-        val dataShape = data.shape
-
-        if (indicesShape == null || dataShape == null) {
-            val result = sd.gatherNd(outputNames[0], data, indices)
-            return mapOf(outputNames[0] to listOf(result))
+        var indices = sd.getVariable(op.inputsToOp[1])
+        if (indices.dataType() != DataType.INT64) {
+            indices = sd.castTo("${opName}_indices_i64", indices, DataType.INT64)
         }
 
-        val Q = indicesShape.last().toInt()
+        // Get batch_dims attribute (default is 0)
+        val batchDims = (attributes.getOrDefault("batch_dims", 0L) as Number).toLong()
 
-        val result = if (Q == 1 && batchDims == 0) {
-            // Simple case: 1D indices, no batch dims
-            // indices shape: [N, 1], squeeze to [N], gather along axis 0
-            val indicesSqueezed = sd.squeeze("${opName}_idx", indices, 1)
-            sd.gather(outputNames[0], data, indicesSqueezed.castTo(DataType.INT32), 0)
-        } else if (batchDims > 0) {
-            // Batch mode: first batch_dims dimensions are batch dimensions
-            sd.gatherNd(outputNames[0], data, indices)
+        // Every shape comes from runtime shape/rank ops, so the mapping holds for shapes
+        // unknown at import time. Indices have shape [batch..., inner..., Q]; each index tuple
+        // addresses data dims [b, b + Q).
+        val dataShape = sd.shape("${opName}_data_shape", data)
+        val indicesShape = sd.shape("${opName}_indices_shape", indices)
+        val dataRank = sd.rank("${opName}_data_rank", data)
+        val indicesRank = sd.rank("${opName}_indices_rank", indices)
+        val zero = sd.constant("${opName}_zero", 0L)
+        val one = sd.constant("${opName}_one", 1L)
+        val indicesLastAxis = indicesRank.sub("${opName}_indices_last_axis", one)
+        val q = sd.gather("${opName}_q", indicesShape, indicesLastAxis, 0)
+        val batch = sd.constant("${opName}_batch_dims", batchDims)
+        val indexedEnd = batch.add("${opName}_indexed_end", q)
+        // indexedDims[k] = data.shape[b + k], k in [0, Q)
+        val indexedDims = sd.gather("${opName}_indexed_dims", dataShape,
+            sd.range("${opName}_indexed_axes", batch, indexedEnd, one, DataType.INT64), 0)
+        // trailingDims = data.shape[b + Q:], the slice each index tuple selects (may be empty)
+        val trailingDims = sd.gather("${opName}_trailing_dims", dataShape,
+            sd.range("${opName}_trailing_axes", indexedEnd, dataRank, one, DataType.INT64), 0)
+
+        // ONNX: coordinate k of an index tuple may be negative and then addresses
+        // c + data.shape[b + k] (valid range [-dim, dim-1]). The native kernels never wrap
+        // negatives, so wrap here: c' = c + (c < 0) * dim, with dims broadcast along the last axis.
+        val isNegative = sd.castTo("${opName}_idx_negative",
+            sd.lt("${opName}_idx_lt_zero", indices, 0.0), DataType.INT64)
+        val wrapped = indices.add("${opName}_idx_wrapped",
+            isNegative.mul("${opName}_idx_offset", indexedDims))
+
+        // Row-major (C-order) strides over the indexed dims: stride[k] = prod(dims[k+1..Q-1]),
+        // i.e. the exclusive reverse cumulative product. Linear offset = sum_k c'_k * stride[k].
+        // The cumprod runs in DOUBLE (exact for any addressable size) and is cast back to INT64.
+        val strides = sd.castTo("${opName}_strides",
+            sd.cumprod("${opName}_strides_f64",
+                sd.castTo("${opName}_indexed_dims_f64", indexedDims, DataType.DOUBLE), true, true, 0L),
+            DataType.INT64)
+        val localLinear = sd.sum("${opName}_local_linear",
+            wrapped.mul("${opName}_idx_weighted", strides), -1L)
+
+        // Size of the indexed block as a [1] vector: prod(dims) = stride[0] * dims[0].
+        val firstAxis = intArrayOf(0)
+        val indexedSize = sd.gather("${opName}_stride0", strides, firstAxis, 0)
+            .mul("${opName}_indexed_size", sd.gather("${opName}_dim0", indexedDims, firstAxis, 0))
+
+        val result = if (batchDims == 0L) {
+            // data [d_0..d_{Q-1}, trailing...] -> [prod(d_0..d_{Q-1}), trailing...]; gathering the
+            // linear offsets on axis 0 yields [indices.shape[:-1], trailing...], the GatherND output.
+            val flatData = sd.reshape("${opName}_flat_data", data,
+                sd.concat("${opName}_flat_data_shape", 0, indexedSize, trailingDims))
+            sd.gather(outputNames[0], flatData, localLinear, 0)
         } else {
-            // Q > 1: Multi-dimensional indices
-            val strides = computeStrides(sd, data, Q)
-            val linearIndices = computeLinearIndices(sd, opName, indices, strides)
-            val gathered = sd.gather("${opName}_gathered", data, linearIndices.castTo(DataType.INT32), 0)
-            gathered.rename(outputNames[0])
+            // batch_dims b > 0: data.shape[:b] == indices.shape[:b]. Flatten the batch dims to B and
+            // the indexed dims to P: data -> [B * P, trailing...], local offsets -> [B, M], and
+            // offset batch row i by i * P.
+            val batchSize = sd.prod("${opName}_batch_size", sd.gather("${opName}_batch_shape",
+                dataShape, IntArray(batchDims.toInt()) { it }, 0), 0L)
+            val batchSizeVec = sd.reshape("${opName}_batch_size_vec", batchSize, 1L)
+            val minusOne = sd.reshape("${opName}_minus_one", sd.constant("${opName}_minus_one_scalar", -1L), 1L)
+            val localPerBatch = sd.reshape("${opName}_local_per_batch", localLinear,
+                sd.concat("${opName}_local_per_batch_shape", 0, batchSizeVec, minusOne))
+            val batchOffset = sd.reshape("${opName}_batch_rows",
+                sd.range("${opName}_batch_range", zero, batchSize, one, DataType.INT64), -1L, 1L)
+                .mul("${opName}_batch_offset", indexedSize)
+            val linear = localPerBatch.add("${opName}_linear", batchOffset)
+            val flatData = sd.reshape("${opName}_flat_data", data,
+                sd.concat("${opName}_flat_data_shape", 0,
+                    batchSizeVec.mul("${opName}_flat_rows", indexedSize), trailingDims))
+            val gathered = sd.gather("${opName}_gathered", flatData, linear, 0)
+            // Output shape: [indices.shape[:-1], trailing...]
+            val outerShape = sd.gather("${opName}_indices_outer_shape", indicesShape,
+                sd.range("${opName}_indices_outer_axes", zero, indicesLastAxis, one, DataType.INT64), 0)
+            sd.reshape(outputNames[0], gathered,
+                sd.concat("${opName}_output_shape", 0, outerShape, trailingDims))
         }
 
         return mapOf(outputNames[0] to listOf(result))
-    }
-
-    private fun computeStrides(sd: SameDiff, data: SDVariable, Q: Int): List<SDVariable> {
-        val dataShape = data.shape ?: throw IllegalStateException("GatherND requires static input shape")
-        val strides = mutableListOf<SDVariable>()
-        var stride = 1
-        for (i in 0 until Q) {
-            strides.add(sd.constant("${data.name()}_stride$i", stride.toLong()))
-            stride *= dataShape[i].toInt()
-        }
-        return strides
-    }
-
-    private fun computeLinearIndices(sd: SameDiff, opName: String, indices: SDVariable, strides: List<SDVariable>): SDVariable {
-        val Q = strides.size
-        var result: SDVariable? = null
-        for (i in 0 until Q) {
-            val idxI = sd.gather("${opName}_idx$i", indices, sd.constant(i.toLong()), -1)
-            val weighted = idxI.mul(strides[i])
-            result = if (result == null) weighted else result.add(weighted)
-        }
-        return result ?: throw IllegalStateException("Q must be > 0")
     }
 }

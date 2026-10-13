@@ -46,7 +46,7 @@ namespace graph {
  *
  * Supports ALL op categories: element-wise (binary, unary, comparison,
  * logical, ternary, identity, cast), matmul, reduction, normalization,
- * data movement (gather, concat, tile, scatter_nd, split), shape
+ * data movement (concat, tile; gather/scatter_nd/top_k decline to native), shape
  * manipulation (permute, reshape), constant generation, and convolution.
  *
  * Resolution priority in the shared backend catalog:
@@ -93,6 +93,13 @@ class MlirCpuGraphBackend : public GraphBackend {
 
     // ArgMapping from GraphBackendCommon.h
     std::vector<ArgMapping> argMappings;
+    // Exact metadata baked into the emitted addressing. View base pointers and
+    // offsets are supplied at invocation and are intentionally not cache keys.
+    std::vector<std::vector<LongType>> argLayouts;
+    int totalSlots = 0;
+
+    bool matchesLiveLayouts(NDArray** externalInputs, int numExternalInputs,
+                            NDArray** outputSlots, int totalOutputSlots) const;
 
     // Per-slot compilation audit
     std::vector<CompilationAuditEntry> compilationAudit;
@@ -101,9 +108,11 @@ class MlirCpuGraphBackend : public GraphBackend {
     ~CompiledSegment() = default;
   };
 
-  // Segment cache (SegmentCacheKey/Hash from GraphBackendCommon.h)
-  std::unordered_map<SegmentCacheKey, CompiledSegment, SegmentCacheHash> cache_;
-  std::mutex cacheMtx_;
+  // Keep exact-layout variants within the shared segment/shape key. Returning
+  // to a previously compiled C/F/stepped layout must not compile again.
+  std::unordered_map<SegmentCacheKey, std::vector<std::shared_ptr<CompiledSegment>>,
+                     SegmentCacheHash> cache_;
+  mutable std::mutex cacheMtx_;
 
   std::vector<CompilationAuditEntry> lastCompilationAudit_;
 };

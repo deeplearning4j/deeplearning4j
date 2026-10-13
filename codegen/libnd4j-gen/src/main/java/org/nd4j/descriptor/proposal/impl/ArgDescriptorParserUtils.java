@@ -76,6 +76,27 @@ public class ArgDescriptorParserUtils {
         add("char");
         add("class");
         add("uint");
+        //qualifiers and libnd4j/fixed width type aliases: a declaration such as
+        //"const LongType kH = INT_ARG(0);" must name the argument kH, not its type
+        add("const");
+        add("constexpr");
+        add("static");
+        add("unsigned");
+        add("signed");
+        add("long");
+        add("short");
+        add("LongType");
+        add("UnsignedLong");
+        add("Nd4jLong");
+        add("size_t");
+        add("int8_t");
+        add("int16_t");
+        add("int32_t");
+        add("int64_t");
+        add("uint8_t");
+        add("uint16_t");
+        add("uint32_t");
+        add("uint64_t");
     }};
 
     public final static Set<String> fieldNameFilters = new HashSet<String>() {{
@@ -517,6 +538,38 @@ public class ArgDescriptorParserUtils {
                 .build();
     }
 
+    /**
+     * Order used to break ties between equally weighted proposals: libnd4j (C++) proposals before Java ones,
+     * then by name, index and source line. {@link Counter#argMax()} returns the first maximum of a hash map
+     * keyed by {@link ArgDescriptorProposal}, whose hash code includes the protobuf descriptor's identity hash,
+     * so equally weighted proposals were resolved differently whenever unrelated code changed.
+     */
+    public static final Comparator<ArgDescriptorProposal> PROPOSAL_TIE_BREAK = Comparator
+            .comparing((ArgDescriptorProposal p) -> "cpp".equals(p.getSourceOfProposal()) ? 0
+                    : Libnd4jArgDescriptorSource.ELEMENT_READ_PROPOSAL_SOURCE.equals(p.getSourceOfProposal())
+                      || Libnd4jArgDescriptorSource.SHAPE_FUNCTION_PROPOSAL_SOURCE.equals(p.getSourceOfProposal()) ? 2
+                    : JavaSourceArgDescriptorSource.FIELD_PROPOSAL_SOURCE.equals(p.getSourceOfProposal()) ? 3 : 1)
+            .thenComparing(p -> p.getDescriptor().getName())
+            .thenComparingInt(p -> p.getDescriptor().getArgIndex())
+            .thenComparing(p -> p.getSourceLine() == null ? "" : p.getSourceLine())
+            .thenComparing(p -> p.getSourceOfProposal() == null ? "" : p.getSourceOfProposal());
+
+    /**
+     * Highest weighted proposal; ties are resolved with {@link #PROPOSAL_TIE_BREAK}.
+     */
+    public static ArgDescriptorProposal stableArgMax(Counter<ArgDescriptorProposal> counter) {
+        ArgDescriptorProposal best = null;
+        double bestWeight = -Double.MAX_VALUE;
+        for(ArgDescriptorProposal proposal : counter.keySet()) {
+            double weight = counter.getCount(proposal);
+            if(best == null || weight > bestWeight || (weight == bestWeight && PROPOSAL_TIE_BREAK.compare(proposal, best) < 0)) {
+                best = proposal;
+                bestWeight = weight;
+            }
+        }
+        return best;
+    }
+
     public static Map<Pair<Integer, OpNamespace.ArgDescriptor.ArgType>, OpNamespace.ArgDescriptor> standardizeNames
             (Map<String, List<ArgDescriptorProposal>> toStandardize, String opName) {
         Map<String,List<ArgDescriptorProposal>> ret = new HashMap<>();
@@ -540,7 +593,15 @@ public class ArgDescriptorParserUtils {
             }  else if(input2Names.contains(entry.getKey())) {
                 extractProposals(inputs2Proposals, entry);
             } else if(outputNames.contains(entry.getKey())) {
-                extractProposals(outputsProposals, entry);
+                //only an output is standardized to "outputs": legacy_shuffle reads its z arrays as inputs
+                //(auto* z = INPUT_VARIABLE(arrayCount + arrayIndex)), which must not be named after an output
+                Map<Boolean, List<ArgDescriptorProposal>> byOutput = entry.getValue().stream()
+                        .collect(Collectors.partitioningBy(proposal ->
+                                proposal.getDescriptor().getArgType() == OpNamespace.ArgDescriptor.ArgType.OUTPUT_TENSOR));
+                if(!byOutput.get(true).isEmpty())
+                    extractProposals(outputsProposals, new AbstractMap.SimpleEntry<>(entry.getKey(), byOutput.get(true)));
+                if(!byOutput.get(false).isEmpty())
+                    ret.computeIfAbsent(entry.getKey(), name -> new ArrayList<>()).addAll(byOutput.get(false));
             }
             else {
                 ret.put(entry.getKey(),entry.getValue());
@@ -597,7 +658,7 @@ public class ArgDescriptorParserUtils {
 
         ret.clear();
         proposalsByType.keySet().stream().forEach(argTypeIndexPair -> {
-            val proposal = proposalsByType.getCounter(argTypeIndexPair).argMax();
+            val proposal = stableArgMax(proposalsByType.getCounter(argTypeIndexPair));
             val name = proposal.getDescriptor().getName();
             List<ArgDescriptorProposal> proposalsForName;
             if(!ret.containsKey(name)) {
@@ -619,7 +680,7 @@ public class ArgDescriptorParserUtils {
                     proposalsCounter.incrementCount(proposalByType,proposalByType.getProposalWeight());
                 });
 
-                maxProposalsForEachType.add(proposalsCounter.argMax());
+                maxProposalsForEachType.add(stableArgMax(proposalsCounter));
             });
 
             proposals = maxProposalsForEachType;
@@ -837,7 +898,8 @@ public class ArgDescriptorParserUtils {
         return ret || testLine.contains("?") && argOnlyResult
                 || testLine.contains("static_cast") && argOnlyResult
                 || (testLine.contains("))") && argOnlyResult && !testLine.contains("if") && !testLine.contains("REQUIRE_TRUE")) && !testLine.contains("->rankOf()")
-                || (testLine.contains("==") && argOnlyResult && !testLine.contains("if") && !testLine.contains("REQUIRE_TRUE")) && !testLine.contains("->rankOf()")
+                //"auto flag = INT_ARG(2) != 0;" declares a flag just like "auto flag = INT_ARG(2) == 1;"
+                || ((testLine.contains("==") || testLine.contains("!=")) && argOnlyResult && !testLine.contains("if") && !testLine.contains("REQUIRE_TRUE")) && !testLine.contains("->rankOf()")
                 || (testLine.contains("(" + argType) && argOnlyResult &&  !testLine.contains("if") && !testLine.contains("REQUIRE_TRUE")) && !testLine.contains("->rankOf()")
                 ||  (testLine.contains("->") && argOnlyResult && !testLine.contains("if") && !testLine.contains("REQUIRE_TRUE")) && !testLine.contains("->rankOf()");
     }

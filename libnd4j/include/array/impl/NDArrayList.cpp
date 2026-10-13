@@ -26,6 +26,7 @@
 #include <ops/declarable/helpers/stack.h>
 
 #include <iterator>
+#include <limits>
 #if NOT_EXCLUDED(OP_stack)
 namespace sd {
 NDArrayList::NDArrayList(int height, bool expandable) {
@@ -156,7 +157,10 @@ void NDArrayList::unstack(NDArray* array, LongType axis) {
 NDArray* NDArrayList::stack() {
   int numElements = _elements.load();
   if(numElements < 1) {
-    return  new NDArray(NDArrayFactory::empty<double>());
+    // NDArrayFactory::empty<double>() already returns an NDArray*; return it directly.
+    // Wrapping it in `new NDArray(...)` invokes the other-pointer constructor, which
+    // allocates its own (independent) storage and leaks the factory's result.
+    return NDArrayFactory::empty<double>();
 
   }
   std::vector<NDArray*> inputs(numElements);
@@ -225,19 +229,34 @@ NDArray* NDArrayList::pick(std::initializer_list<LongType> indices) {
 }
 
 NDArray* NDArrayList::pick(std::vector<LongType>& indices) {
+  // Same rule as read/readRaw: every index must name a written chunk. Validate
+  // before allocating so a bad index neither leaks the result nor lets
+  // operator[] default-insert a null chunk.
+  if (indices.empty()) THROW_EXCEPTION("NDArrayList::pick requires at least one index");
+  for (auto v : indices) {
+    if (v < 0 || v > std::numeric_limits<int>::max() || !isWritten(static_cast<int>(v))) {
+      sd_debug("Non-existent chunk requested: [%lld]\n", (long long)v);
+      THROW_EXCEPTION("Bad index");
+    }
+  }
+
   std::vector<sd::LongType> shape(_shape);
 
   shape[_axis] = indices.size();
   // do we have to enforce C order here?
-  auto array = new NDArray('c', shape, _chunks[0]->dataType(), _context);
+  auto array = new NDArray('c', shape, readRaw(static_cast<int>(indices[0]))->dataType(), _context);
   const sd::LongType *axis2 = const_cast<sd::LongType *>(&_axis);
   std::vector<sd::LongType> *axis = ShapeUtils::evalDimsToExclude(shape.size(),1, axis2);
   auto tads = array->allTensorsAlongDimension(*axis);
   int indicesSize = indices.size();
 
-  if (tads.size() != indicesSize) THROW_EXCEPTION("Number of TADs should match number of indices");
+  if (tads.size() != indicesSize) {
+    delete axis;
+    delete array;
+    THROW_EXCEPTION("Number of TADs should match number of indices");
+  }
 
-  for (int e = 0; e < indicesSize; e++) tads.at(e)->assign(_chunks[indices[e]]);
+  for (int e = 0; e < indicesSize; e++) tads.at(e)->assign(readRaw(static_cast<int>(indices[e])));
 
   delete axis;
   return array;

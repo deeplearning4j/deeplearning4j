@@ -137,14 +137,16 @@ public class Col2Im extends DynamicCustomOp {
 
     @Override
     public void configureFromArguments() {
-        if(conv2DConfig == null && iArguments.size() >= 10) {
+        // Mirrors addArgs() and the native col2im IArg layout: sH, sW, pH, pW, imgH, imgW, dH, dW, isSameMode.
+        // Col2Im carries the image height/width in Conv2DConfig.kH/kW (see Convolution.col2im).
+        if(conv2DConfig == null && iArguments.size() >= 9) {
             conv2DConfig = Conv2DConfig.builder()
-                    .kH(iArguments.get(0))
-                    .kW(iArguments.get(1))
-                    .sH(iArguments.get(2))
-                    .sW(iArguments.get(3))
-                    .pH(iArguments.get(4))
-                    .pW(iArguments.get(5))
+                    .sH(iArguments.get(0))
+                    .sW(iArguments.get(1))
+                    .pH(iArguments.get(2))
+                    .pW(iArguments.get(3))
+                    .kH(iArguments.get(4))
+                    .kW(iArguments.get(5))
                     .dH(iArguments.get(6))
                     .dW(iArguments.get(7))
                     .paddingMode(PaddingMode.fromNumber(iArguments.get(8).intValue()))

@@ -230,7 +230,10 @@ DECLARE_CUSTOM_OP(listdiff, 2, 2, false, 0, 0);
  * updates: array containing elements to be interfered with input
  */
 #if NOT_EXCLUDED(OP_scatter_add)
-DECLARE_OP(scatter_add, 3, 1, true);
+// Every scatter-family op runs on empty inputs (DECLARE_*_EMPTY_EXECUTE): empty indices still
+// define the result -- z = the input (scatter_nd: zeros) -- which the default EMPTY_SKIP would
+// leave unwritten in a caller-provided output.
+DECLARE_OP_EMPTY_EXECUTE(scatter_add, 3, 1, true);
 #endif
 
 /**
@@ -241,7 +244,7 @@ DECLARE_OP(scatter_add, 3, 1, true);
  * updates: array containing elements to be interfered with input
  */
 #if NOT_EXCLUDED(OP_scatter_sub)
-DECLARE_OP(scatter_sub, 3, 1, true);
+DECLARE_OP_EMPTY_EXECUTE(scatter_sub, 3, 1, true);
 #endif
 
 /**
@@ -252,7 +255,7 @@ DECLARE_OP(scatter_sub, 3, 1, true);
  * updates: array containing elements to be interfered with input
  */
 #if NOT_EXCLUDED(OP_scatter_mul)
-DECLARE_OP(scatter_mul, 3, 1, true);
+DECLARE_OP_EMPTY_EXECUTE(scatter_mul, 3, 1, true);
 #endif
 
 /**
@@ -263,7 +266,7 @@ DECLARE_OP(scatter_mul, 3, 1, true);
  * updates: array containing elements to be interfered with input
  */
 #if NOT_EXCLUDED(OP_scatter_div)
-DECLARE_OP(scatter_div, 3, 1, true);
+DECLARE_OP_EMPTY_EXECUTE(scatter_div, 3, 1, true);
 #endif
 
 /**
@@ -274,7 +277,7 @@ DECLARE_OP(scatter_div, 3, 1, true);
  * updates: array containing elements to be interfered with input
  */
 #if NOT_EXCLUDED(OP_scatter_upd)
-DECLARE_OP(scatter_upd, 3, 1, true);
+DECLARE_OP_EMPTY_EXECUTE(scatter_upd, 3, 1, true);
 #endif
 
 /**
@@ -285,7 +288,7 @@ DECLARE_OP(scatter_upd, 3, 1, true);
  * updates: array containing elements to be interfered with input
  */
 #if NOT_EXCLUDED(OP_scatter_max)
-DECLARE_OP(scatter_max, 3, 1, true);
+DECLARE_OP_EMPTY_EXECUTE(scatter_max, 3, 1, true);
 #endif
 
 /**
@@ -296,7 +299,7 @@ DECLARE_OP(scatter_max, 3, 1, true);
  * updates: array containing elements to be interfered with input
  */
 #if NOT_EXCLUDED(OP_scatter_min)
-DECLARE_OP(scatter_min, 3, 1, true);
+DECLARE_OP_EMPTY_EXECUTE(scatter_min, 3, 1, true);
 #endif
 
 /**
@@ -307,7 +310,7 @@ DECLARE_OP(scatter_min, 3, 1, true);
  * output array
  */
 #if NOT_EXCLUDED(OP_scatter_nd)
-DECLARE_CUSTOM_OP(scatter_nd, 3, 1, false, 0, 0);
+DECLARE_CUSTOM_OP_EMPTY_EXECUTE(scatter_nd, 3, 1, false, 0, 0);
 #endif
 
 /**
@@ -318,7 +321,7 @@ DECLARE_CUSTOM_OP(scatter_nd, 3, 1, false, 0, 0);
  * updates: array containing elements to be inserted into input array
  */
 #if NOT_EXCLUDED(OP_scatter_nd_update)
-DECLARE_OP(scatter_nd_update, 3, 1, true);
+DECLARE_OP_EMPTY_EXECUTE(scatter_nd_update, 3, 1, true);
 #endif
 
 /**
@@ -328,8 +331,8 @@ DECLARE_OP(scatter_nd_update, 3, 1, true);
  * indices: array containing elements/slices indexes of input array to add "updates" elements to
  * updates: array containing elements to be interfered with input
  */
-#if NOT_EXCLUDED(OP_scatter_add)
-DECLARE_OP(scatter_nd_add, 3, 1, true);
+#if NOT_EXCLUDED(OP_scatter_nd_add)
+DECLARE_OP_EMPTY_EXECUTE(scatter_nd_add, 3, 1, true);
 #endif
 
 /**
@@ -339,8 +342,8 @@ DECLARE_OP(scatter_nd_add, 3, 1, true);
  * indices: array containing elements/slices indexes of input array to subtract "updates" elements from
  * updates: array containing elements to be interfered with input
  */
-#if NOT_EXCLUDED(OP_scatter_sub)
-DECLARE_OP(scatter_nd_sub, 3, 1, true);
+#if NOT_EXCLUDED(OP_scatter_nd_sub)
+DECLARE_OP_EMPTY_EXECUTE(scatter_nd_sub, 3, 1, true);
 #endif
 
 /**
@@ -1067,26 +1070,42 @@ DECLARE_OP(weighted_cross_entropy_with_logits, 3, 1, true);
 
 #if NOT_EXCLUDED(OP_dropout)
 /**
- * This op calculates dropout of input
+ * dropout: out = keep ? x : 0 (UNSCALED), mask = keep ? 1 : 0 (binary, output 1, same shape as input).
  * Input arguments
  *  0 - input tensor
- *  1 - noise_shape - (vector with shape to reduce) - optional
+ *  1 - noise_shape - optional vector of at most rank(input) entries, right-aligned against the input
+ *      shape; each entry is 1 (the mask is broadcast along that axis) or the input dimension
  *
- *  int parameter - seed for random numbers
- *  T parameter - probability (should be between 0 and 1)
- *  return value - a tensor with the same shape as target or input
+ *  int parameter 0 - seed for random numbers
+ *  T parameter 0   - KEEP probability p in [0, 1]
+ *  B parameter 0   - optional "inverted": keep probability = 1 - p
+ *  The mask is drawn as documented in helpers/dropout.h; CPU and CUDA draw identical masks.
+ *  Custom op (own shape function): output and mask both take the input shape even when the noise
+ *  shape is supplied as input 1.
  */
-DECLARE_CONFIGURABLE_OP(dropout, 1, 2, true, 1, 1);
+DECLARE_CUSTOM_OP(dropout, 1, 2, true, 1, 1);
+/**
+ * dropout_bp: gradIn = gradOut * mask (gradOut exactly when the keep probability is 1).
+ * Inputs: 0 - input, 1 - forward mask, 2 - gradOut, 3 - optional noise_shape. Same T/I/B args as dropout.
+ */
 DECLARE_CONFIGURABLE_OP(dropout_bp, 3, 1, false, 1, 1);
 
-/*  Calculates alpha weighted dropout
-    T params:
-        0 - drop probability
-        1 - alpha value
-        2 - alpha' value
-        3 - beta value
+/**
+ * alpha_dropout: out = keep ? a * x + b : a * alphaPrime + b, mask = keep ? 1 : 0 (output 1).
+ * Inputs: 0 - input, 1 - optional noise_shape (as for dropout).
+ * T params (same order as the legacy AlphaDropOut random op extra args):
+ *     0 - KEEP probability p in [0, 1]
+ *     1 - a (scale)
+ *     2 - b (shift)
+ *     3 - alphaPrime (value assigned to dropped elements before the affine map)
+ * int parameter 0 - seed
  */
-DECLARE_CONFIGURABLE_OP(alpha_dropout_bp, 2, 1, false, 4, 1);
+DECLARE_CUSTOM_OP(alpha_dropout, 1, 2, true, 4, 1);
+/**
+ * alpha_dropout_bp: gradIn = a * gradOut * mask (a * gradOut when the keep probability is 1).
+ * Inputs: 0 - input, 1 - forward mask, 2 - gradOut, 3 - optional noise_shape. Same T/I args as alpha_dropout.
+ */
+DECLARE_CONFIGURABLE_OP(alpha_dropout_bp, 3, 1, false, 4, 1);
 #endif
 
 /**
@@ -1581,8 +1600,16 @@ DECLARE_CUSTOM_OP(lin_space, 0, 1, false, 0, 0);
  *    0 - NDArray with reduces shape accordingly to axes (the scalar in default case).
  */
 #if NOT_EXCLUDED(OP_reduce_sum)
-DECLARE_CUSTOM_OP(reduce_sum, -1, 1, false, 0, 0);
-DECLARE_CUSTOM_OP(reduce_sum_bp, -1, 1, false, 0, 0);
+// EMPTY_EXECUTE: reduce_sum.cpp's exec()/shape-fn already special-case an empty
+// dimensions/axis input as a TF/ONNX no-op passthrough (output = input). The default
+// EMPTY_SKIP (DeclarableOp.cpp) would skip the kernel body entirely whenever ANY input
+// (including the axis tensor) is empty, making that already-correct no-op logic
+// unreachable. Verified safe for a genuinely empty primary input too: the
+// dimensions.empty() check is the first thing both exec() and the shape fn do, before any
+// other dereference, so assign()-ing an empty array to an empty array is a no-op. Mirrors
+// concat.cpp's precedent for the same EMPTY_SKIP-vs-no-op conflict.
+DECLARE_CUSTOM_OP_EMPTY_EXECUTE(reduce_sum, -1, 1, false, 0, 0);
+DECLARE_CUSTOM_OP_EMPTY_EXECUTE(reduce_sum_bp, -1, 1, false, 0, 0);
 #endif
 
 /**
@@ -1753,8 +1780,12 @@ DECLARE_CUSTOM_OP(reduce_norm_max_bp, -1, 1, false, 0, 0);
  *    reduced tensor with calculated means
  */
 #if NOT_EXCLUDED(OP_reduce_mean)
-DECLARE_CUSTOM_OP(reduce_mean, -1, 1, false, 0, 0);
-DECLARE_CUSTOM_OP(reduce_mean_bp, -1, 1, false, 0, 0)
+// EMPTY_EXECUTE: same rationale as reduce_sum above - reduceMean.cpp's exec()/shape-fn
+// already special-case an empty dimensions/axis input as a TF/ONNX no-op passthrough
+// (output = input), as the very first check before any other dereference, so the default
+// EMPTY_SKIP only hides already-correct logic without protecting anything.
+DECLARE_CUSTOM_OP_EMPTY_EXECUTE(reduce_mean, -1, 1, false, 0, 0);
+DECLARE_CUSTOM_OP_EMPTY_EXECUTE(reduce_mean_bp, -1, 1, false, 0, 0)
 #endif
 /**
  * This op calculates sample variance of elements along given dimensions

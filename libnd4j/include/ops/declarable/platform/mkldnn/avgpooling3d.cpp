@@ -72,7 +72,7 @@ PLATFORM_IMPL(avgpool3dnew, ENGINE_ONEDNN) {
 
   auto mode = (extraParam0 == 0) ? algorithm::pooling_avg_exclude_padding : algorithm::pooling_avg_include_padding;
 
-  onednnUtils::poolingONEDNN(input, output, kD, kH, kW, sD, sH, sW, pD, pH, pW, isNCDHW, mode);
+  onednnUtils::poolingONEDNN(input, output, kD, kH, kW, sD, sH, sW, pD, pH, pW, isNCDHW, mode, dD, dH, dW);
 
   return sd::Status::OK;
 }
@@ -133,7 +133,7 @@ PLATFORM_IMPL(avgpool3dnew_bp, ENGINE_ONEDNN) {
 
   auto mode = (extraParam0 == 0) ? algorithm::pooling_avg_exclude_padding : algorithm::pooling_avg_include_padding;
 
-  onednnUtils::poolingBpONEDNN(input, gradO, gradI, kD, kH, kW, sD, sH, sW, pD, pH, pW, isNCDHW, mode);
+  onednnUtils::poolingBpONEDNN(input, gradO, gradI, kD, kH, kW, sD, sH, sW, pD, pH, pW, isNCDHW, mode, dD, dH, dW);
 
   return sd::Status::OK;
 }

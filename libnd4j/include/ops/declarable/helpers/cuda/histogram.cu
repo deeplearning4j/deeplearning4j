@@ -126,16 +126,16 @@ static void histogram_(LaunchContext *context, void *xBuffer, const LongType *xS
       reinterpret_cast<X *>(min_val), reinterpret_cast<X *>(max_val));
   DebugHelper::checkErrorCode(context->getCudaStream(),"histogramKernel failed");
 
-  // During CUDA graph capture, stream sync is illegal. Stream ordering guarantees correctness.
-  if (!tl_graphExecutionActive && !tl_dspReplayActive) {
-    cudaStreamSynchronize(*context->getCudaStream());
-    delete tmp;
-  }
+  // Register the kernel's scratch write so the free below is ordered after it: DataBuffer frees
+  // are stream-ordered after the buffer's write event (and deferred under graph capture by
+  // DataBuffer::deleteSpecial), so no host barrier is needed here.
+  NDArray::registerSpecialUse({tmp}, {});
+  delete tmp;
 }
 
 void histogramHelper(LaunchContext *context, NDArray &input, NDArray &output) {
   LongType numBins = output.lengthOf();
-  NDArray::registerSpecialUse({&output}, {&input});
+  NDArray::prepareSpecialUse({&output}, {&input});
 
   NDArray* min_val = input.reduceNumber(reduce::SameOps::Min);
   NDArray* max_val = input.reduceNumber(reduce::SameOps::Max);

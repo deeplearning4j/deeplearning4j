@@ -418,8 +418,9 @@ void InteropDataBuffer::prepareSpecialUse(const std::vector<const InteropDataBuf
                                           const std::vector<const InteropDataBuffer*>& readList,
                                           bool synchronizeWritables) {
   auto currentDeviceId = AffinityManager::currentDeviceId();
-  memory::DeviceDescriptor gpuDevice(memory::DeviceType::CUDA_GPU, currentDeviceId);
 
+  // The DataBuffer's own counters decide every sync here. A multi-backend workspace's coherence
+  // state covers all of its allocations at once, so it cannot tell whether this buffer is current.
   for (const auto& v : readList) {
     if (v == nullptr || v->isClosed()) continue;
 
@@ -427,17 +428,6 @@ void InteropDataBuffer::prepareSpecialUse(const std::vector<const InteropDataBuf
     if(db == nullptr) continue;
 
     if (db->deviceId() != currentDeviceId) db->migrate();
-
-    // If multi-backend workspace coherence says GPU already has valid data,
-    // skip the potentially expensive H2D sync
-    if (v->_multiBackendWorkspace != nullptr) {
-      auto coherence = v->_multiBackendWorkspace->getCoherenceState(gpuDevice);
-      if (coherence == memory::CoherenceState::SHARED ||
-          coherence == memory::CoherenceState::EXCLUSIVE ||
-          coherence == memory::CoherenceState::MODIFIED) {
-        continue;  // GPU data is already valid
-      }
-    }
 
     db->syncToSpecial();
   }
@@ -451,17 +441,7 @@ void InteropDataBuffer::prepareSpecialUse(const std::vector<const InteropDataBuf
 
     // special case for legacy ops - views can be updated on host side, thus original array can be not updated
     if (!db->isSpecialActual()) {
-      // Check coherence before syncing
-      if (v->_multiBackendWorkspace != nullptr) {
-        auto coherence = v->_multiBackendWorkspace->getCoherenceState(gpuDevice);
-        if (coherence != memory::CoherenceState::SHARED &&
-            coherence != memory::CoherenceState::EXCLUSIVE &&
-            coherence != memory::CoherenceState::MODIFIED) {
-          db->syncToSpecial();
-        }
-      } else {
-        db->syncToSpecial();
-      }
+      db->syncToSpecial();
     }
 
     if (db->deviceId() != currentDeviceId) db->migrate();
@@ -498,25 +478,13 @@ void InteropDataBuffer::registerPrimaryUse(const std::vector<const InteropDataBu
 void InteropDataBuffer::preparePrimaryUse(const std::vector<const InteropDataBuffer*>& writeList,
                                           const std::vector<const InteropDataBuffer*>& readList,
                                           bool synchronizeWritables) {
-  memory::DeviceDescriptor cpuDevice(memory::DeviceType::CPU, 0);
-
+  // As in prepareSpecialUse, the DataBuffer's own counters decide every sync.
   // Sync read buffers from device to host
   for (const auto& v : readList) {
     if (v == nullptr || v->isClosed()) continue;
 
     auto db = v->getDataBuffer();
     if (db == nullptr) continue;
-
-    // If multi-backend workspace coherence says CPU already has valid data,
-    // skip the potentially expensive D2H sync
-    if (v->_multiBackendWorkspace != nullptr) {
-      auto coherence = v->_multiBackendWorkspace->getCoherenceState(cpuDevice);
-      if (coherence == memory::CoherenceState::SHARED ||
-          coherence == memory::CoherenceState::EXCLUSIVE ||
-          coherence == memory::CoherenceState::MODIFIED) {
-        continue;  // CPU data is already valid
-      }
-    }
 
     // Transfer metrics are tracked inside syncToPrimary
     db->syncToPrimary(LaunchContext::defaultContext(), false);
@@ -531,17 +499,7 @@ void InteropDataBuffer::preparePrimaryUse(const std::vector<const InteropDataBuf
 
     db->allocatePrimary();
     if (synchronizeWritables && !db->isPrimaryActual()) {
-      // Check coherence before syncing
-      if (v->_multiBackendWorkspace != nullptr) {
-        auto coherence = v->_multiBackendWorkspace->getCoherenceState(cpuDevice);
-        if (coherence != memory::CoherenceState::SHARED &&
-            coherence != memory::CoherenceState::EXCLUSIVE &&
-            coherence != memory::CoherenceState::MODIFIED) {
-          db->syncToPrimary(LaunchContext::defaultContext(), false);
-        }
-      } else {
-        db->syncToPrimary(LaunchContext::defaultContext(), false);
-      }
+      db->syncToPrimary(LaunchContext::defaultContext(), false);
     }
   }
 }

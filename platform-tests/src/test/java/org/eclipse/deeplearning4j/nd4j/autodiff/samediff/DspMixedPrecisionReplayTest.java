@@ -30,6 +30,7 @@ import org.junit.jupiter.params.provider.EnumSource;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.execution.DspPlanAssertions;
+import org.nd4j.autodiff.samediff.execution.DynamicShapePlan;
 import org.nd4j.autodiff.samediff.execution.ExecutionPhase;
 import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
 import org.nd4j.autodiff.samediff.execution.PlanPhase;
@@ -43,6 +44,7 @@ import org.nd4j.linalg.factory.Environment;
 import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -1196,6 +1198,12 @@ public class DspMixedPrecisionReplayTest {
                                         step, i, expectedBits, actualBits));
                     }
                 }
+
+                // Raw-bit parity only proves the epilogue when Triton actually ran it
+                DspPlanAssertions.assertOpCompiled(
+                        tritonGraph, "matmul", "matmul sigmoid epilogue exactness");
+                DspPlanAssertions.assertAllSegmentsCompiledWith(
+                        tritonGraph, "Triton GPU", "matmul sigmoid epilogue exactness");
             }
         } finally {
             environment.setTritonCompileAll(compileAllBefore);
@@ -1509,6 +1517,15 @@ public class DspMixedPrecisionReplayTest {
                         "q_rope", normalized, position,
                         0, frequencyBase, 1.0, rotaryDims);
                 tritonGraph.setGraphExecutionMode(GraphExecutionMode.TRITON);
+
+                // The handoff exists only inside one fused kernel, so both ops must share a
+                // device. Default placement splits even this 2-op plan across GPUs by the free
+                // memory each has left, which depends on what earlier tests in the fork hold.
+                int device = Nd4j.getAffinityManager().getDeviceForCurrentThread();
+                DynamicShapePlan plan = tritonGraph.compileDynamicShapePlan("q_rope");
+                plan.assignDevices(Collections.singletonMap(device, 1L));
+                assertEquals(1, plan.getNumDistinctDevices(),
+                        "RMSNorm and partial RoPE must be placed on one device");
 
                 float[] expected = reference.toFloatVector();
                 for (int step = 0; step < 4; step++) {

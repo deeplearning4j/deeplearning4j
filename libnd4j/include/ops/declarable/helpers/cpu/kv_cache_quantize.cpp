@@ -116,10 +116,14 @@ static void kvCacheQuantizeInt8Cpu_(NDArray* input, NDArray* quantized, NDArray*
 //////////////////////////////////////////////////////////////////////////////
 // INT8 dequantization: output = quantized * scale
 //////////////////////////////////////////////////////////////////////////////
+// ADR 0107 V2 ROW-INLINE: when `scales` is null the quantized rows are rowLen+4 int8 elements with
+// a unit stride and the row's float32 scale in the trailing 4 bytes (the layout
+// kvCacheQuantizeInt8Cpu_ writes); kvCacheDequantize validates that shape before dispatching.
 template <typename T>
 static void kvCacheDequantizeInt8Cpu_(NDArray* quantized, NDArray* scales, NDArray* output) {
     using AccT = typename simdOps::AggregateType<T>::type;
     const LongType rowLen = output->sizeAt(-1);
+    const bool inlineScale = (scales == nullptr);
 
     auto quantRows = kvRows(quantized);
     auto outRows = kvRows(output);
@@ -129,15 +133,22 @@ static void kvCacheDequantizeInt8Cpu_(NDArray* quantized, NDArray* scales, NDArr
     const LongType zStride = output->strideAt(-1);
 
     const int8_t* q = reinterpret_cast<const int8_t*>(quantized->buffer());
-    const float* s = scales->bufferAsT<float>();
-    const LongType* sShapeInfo = scales->shapeInfo();
+    const float* s = inlineScale ? nullptr : scales->bufferAsT<float>();
+    const LongType* sShapeInfo = inlineScale ? nullptr : scales->shapeInfo();
     T* z = output->bufferAsT<T>();
 
     auto func = PRAGMA_THREADS_FOR {
         for (auto row = start; row < stop; ++row) {
             const int8_t* qRow = q + qOffsets[row];
             T* zRow = z + zOffsets[row];
-            const AccT scale = static_cast<AccT>(s[kvRowScaleOffset(sShapeInfo, row)]);
+            float storedScale;
+            if (inlineScale) {
+                // The slot starts rowLen bytes into the row, which is not float-aligned in general.
+                std::memcpy(&storedScale, qRow + rowLen, sizeof(float));
+            } else {
+                storedScale = s[kvRowScaleOffset(sShapeInfo, row)];
+            }
+            const AccT scale = static_cast<AccT>(storedScale);
 
             for (LongType i = 0; i < rowLen; ++i) {
                 zRow[i * zStride] = static_cast<T>(static_cast<AccT>(qRow[i * qStride]) * scale);
@@ -313,6 +324,10 @@ void kvCacheQuantize(NDArray* input, NDArray* quantized, NDArray* scales, int qu
 void kvCacheDequantize(NDArray* quantized, NDArray* scales, NDArray* output, int quantFormat,
                        LaunchContext* /*context*/) {
     auto format = static_cast<KVQuantFormat>(quantFormat);
+
+    // ADR 0107 V2 ROW-INLINE: null scales = each quantized row carries its float32 scale in its
+    // trailing 4 bytes (read by kvCacheDequantizeInt8Cpu_, which FP8 shares).
+    if (scales == nullptr) kvValidateRowInlineDequantize(quantized, output, quantFormat);
 
     if (output->lengthOf() == 0) return;
 

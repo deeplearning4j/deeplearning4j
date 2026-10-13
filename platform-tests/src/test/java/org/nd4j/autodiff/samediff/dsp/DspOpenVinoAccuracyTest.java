@@ -31,13 +31,25 @@ import org.nd4j.autodiff.samediff.execution.DspHandle;
 import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
 import org.nd4j.autodiff.samediff.internal.InferenceSession;
 import org.nd4j.common.config.ND4JSystemProperties;
+import org.nd4j.enums.WeightsFormat;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.impl.layers.convolution.BatchNorm;
+import org.nd4j.linalg.api.ops.impl.layers.convolution.Pooling2D.Divisor;
+import org.nd4j.linalg.api.ops.impl.layers.convolution.Pooling2D.Pooling2DType;
+import org.nd4j.linalg.api.ops.impl.layers.convolution.config.Conv2DConfig;
+import org.nd4j.linalg.api.ops.impl.layers.convolution.config.Conv3DConfig;
+import org.nd4j.linalg.api.ops.impl.layers.convolution.config.DeConv2DConfig;
+import org.nd4j.linalg.api.ops.impl.layers.convolution.config.DeConv3DConfig;
+import org.nd4j.linalg.api.ops.impl.layers.convolution.config.PaddingMode;
+import org.nd4j.linalg.api.ops.impl.layers.convolution.config.Pooling2DConfig;
 import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
 
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
@@ -324,6 +336,9 @@ public class DspOpenVinoAccuracyTest {
         Map<String, INDArray> expected = runEager(sd, inputs, "y");
         Map<String, INDArray> actual = runDsp(sd, inputs, "y");
         assertOutputsMatch("testRmsNorm", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "rms_norm did not compile via OpenVINO: " + sd.dsp().segmentCompiledBackend(0));
     }
 
     // ── Test 3: RMSNorm + Matmul (transformer pre-attention block) ──────────
@@ -353,6 +368,9 @@ public class DspOpenVinoAccuracyTest {
         Map<String, INDArray> expected = runEager(sd, inputs, "y");
         Map<String, INDArray> actual = runDsp(sd, inputs, "y");
         assertOutputsMatch("testRmsNormMatmul", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "rms_norm -> matmul chain did not compile via OpenVINO: " + sd.dsp().segmentCompiledBackend(0));
     }
 
     // ── Test 4: Dot product attention V2 (4D flash) ─────────────────────────
@@ -383,6 +401,18 @@ public class DspOpenVinoAccuracyTest {
         Map<String, INDArray> expected = runEager(sd, inputs, "y");
         Map<String, INDArray> actual = runDsp(sd, inputs, "y");
         assertOutputsMatch("testDotProductAttentionV2", expected, actual);
+
+        // dot_product_attention_v2 is native-deferred (isNativeDeferredOp) and this graph is
+        // a single-op segment, so canFuseSegment's "need >=1 OV-compilable (non-deferred) op"
+        // rule correctly declines it -- there is nothing else in the segment to justify the
+        // OV compile/dispatch overhead. Assert the decline explicitly so this stays a
+        // meaningful (non-vacuous) check rather than silently depending on native fallback.
+        DspHandle attnHandle = sd.dsp();
+        if (attnHandle.numSegments() > 0) {
+            assertFalse(attnHandle.segmentCompiledBackend(0).contains("OpenVINO"),
+                    "a lone native-deferred dot_product_attention_v2 op must not be accepted as "
+                            + "an OpenVINO segment: " + attnHandle.segmentCompiledBackend(0));
+        }
     }
 
     // ── Test 5: Attention decode (seqQ=1) ───────────────────────────────────
@@ -412,6 +442,15 @@ public class DspOpenVinoAccuracyTest {
         Map<String, INDArray> expected = runEager(sd, inputs, "y");
         Map<String, INDArray> actual = runDsp(sd, inputs, "y");
         assertOutputsMatch("testAttentionDecode", expected, actual);
+
+        // Same reasoning as testDotProductAttentionV2: a lone native-deferred attention op
+        // has no companion op in the segment to justify OV compile overhead, so it must decline.
+        DspHandle attnHandle = sd.dsp();
+        if (attnHandle.numSegments() > 0) {
+            assertFalse(attnHandle.segmentCompiledBackend(0).contains("OpenVINO"),
+                    "a lone native-deferred dot_product_attention_v2 (decode) op must not be "
+                            + "accepted as an OpenVINO segment: " + attnHandle.segmentCompiledBackend(0));
+        }
     }
 
     // ── Test 6: Mini transformer layer (rmsNorm + QKV proj + attention + residual) ──
@@ -475,6 +514,13 @@ public class DspOpenVinoAccuracyTest {
         Map<String, INDArray> expected = runEager(sd, inputs, "y");
         Map<String, INDArray> actual = runDsp(sd, inputs, "y");
         assertOutputsMatch("testMiniTransformerLayer", expected, actual);
+
+        // Unlike the lone-attention tests above, this segment has non-deferred mappable ops
+        // (rms_norm, reshape, matmul, add) alongside the native-deferred attention op, so
+        // canFuseSegment's ovCompilableOps>=1 check is satisfied and the whole chain should
+        // fuse into one OpenVINO island with attention executing via the native callback.
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "mini transformer layer did not compile via OpenVINO: " + sd.dsp().segmentCompiledBackend(0));
     }
 
     // ── Test 7: Mini transformer decode (seqQ=1, frozen steady state) ───────
@@ -542,6 +588,12 @@ public class DspOpenVinoAccuracyTest {
         }
         // Check accuracy after many frozen iterations
         assertOutputsMatch("testMiniTransformerDecode[frozen_steady]", expected, actual);
+
+        // Same fusion reasoning as testMiniTransformerLayer: non-deferred ops (rms_norm,
+        // reshape, matmul, add) in the same segment justify compiling the whole decode
+        // chain -- including the native-deferred attention op -- as one OpenVINO island.
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "mini transformer decode did not compile via OpenVINO: " + sd.dsp().segmentCompiledBackend(0));
     }
 
     // ── Test 8: SiLU + multiply (swish_mul pattern) ─────────────────────────
@@ -577,6 +629,9 @@ public class DspOpenVinoAccuracyTest {
         Map<String, INDArray> expected = runEager(sd, inputs, "y");
         Map<String, INDArray> actual = runDsp(sd, inputs, "y");
         assertOutputsMatch("testSwishMulPattern", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "swish_mul pattern did not compile via OpenVINO: " + sd.dsp().segmentCompiledBackend(0));
     }
 
     // ── Test 9: Prefill → Decode shape transition ───────────────────────────
@@ -632,5 +687,1341 @@ public class DspOpenVinoAccuracyTest {
             actual = sd.output(decodeInputs, "y");
         }
         assertOutputsMatch("testPrefillToDecodeTransition", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "post-resegment decode shape did not compile via OpenVINO: " + sd.dsp().segmentCompiledBackend(0));
     }
+
+    // ── Test 10: Conv2D — layout / padding / weights-format matrix ─────────
+
+    /**
+     * NCHW conv2d with explicit bias, default (YXIO) weights format, VALID padding.
+     */
+    @Test
+    void testConv2dNchwValidWithBias() {
+        int batch = 1, iC = 3, oC = 4, iH = 8, iW = 8, kH = 3, kW = 3;
+
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, batch, iC, iH, iW);
+        SDVariable w = sd.var("w", Nd4j.randn(DataType.FLOAT, kH, kW, iC, oC).muli(0.1));
+        SDVariable b = sd.var("b", Nd4j.randn(DataType.FLOAT, oC).muli(0.1));
+        Conv2DConfig cfg = Conv2DConfig.builder()
+                .kH(kH).kW(kW).sH(1).sW(1).pH(0).pW(0).dH(1).dW(1)
+                .paddingMode(PaddingMode.VALID)
+                .dataFormat(Conv2DConfig.NCHW)
+                .weightsFormat(WeightsFormat.YXIO)
+                .build();
+        SDVariable y = sd.cnn.conv2d("y", x, w, b, cfg);
+        sd.setOutputs("y");
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.randn(DataType.FLOAT, batch, iC, iH, iW));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, "y");
+        Map<String, INDArray> actual = runDsp(sd, inputs, "y");
+        assertOutputsMatch("testConv2dNchwValidWithBias", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "conv2d (NCHW, VALID, bias) did not compile via OpenVINO: " + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    /**
+     * NCHW conv2d, stride 2 SAME padding with an odd total-pad (asymmetric
+     * begin/end padding: iH=iW=8, k=3, s=2 -> totalPad=1 -> pad_begin=0, pad_end=1).
+     */
+    @Test
+    void testConv2dNchwSameAsymmetricPadding() {
+        int batch = 1, iC = 3, oC = 4, iH = 8, iW = 8, kH = 3, kW = 3;
+
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, batch, iC, iH, iW);
+        SDVariable w = sd.var("w", Nd4j.randn(DataType.FLOAT, kH, kW, iC, oC).muli(0.1));
+        Conv2DConfig cfg = Conv2DConfig.builder()
+                .kH(kH).kW(kW).sH(2).sW(2).pH(0).pW(0).dH(1).dW(1)
+                .paddingMode(PaddingMode.SAME)
+                .dataFormat(Conv2DConfig.NCHW)
+                .weightsFormat(WeightsFormat.YXIO)
+                .build();
+        SDVariable y = sd.cnn.conv2d("y", x, w, cfg);
+        sd.setOutputs("y");
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.randn(DataType.FLOAT, batch, iC, iH, iW));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, "y");
+        Map<String, INDArray> actual = runDsp(sd, inputs, "y");
+        assertOutputsMatch("testConv2dNchwSameAsymmetricPadding", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "conv2d (NCHW, SAME, asymmetric pad) did not compile via OpenVINO: " + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    /** NHWC conv2d with explicit bias, VALID padding. */
+    @Test
+    void testConv2dNhwcValidWithBias() {
+        int batch = 1, iC = 3, oC = 4, iH = 8, iW = 8, kH = 3, kW = 3;
+
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, batch, iH, iW, iC);
+        SDVariable w = sd.var("w", Nd4j.randn(DataType.FLOAT, kH, kW, iC, oC).muli(0.1));
+        SDVariable b = sd.var("b", Nd4j.randn(DataType.FLOAT, oC).muli(0.1));
+        Conv2DConfig cfg = Conv2DConfig.builder()
+                .kH(kH).kW(kW).sH(1).sW(1).pH(0).pW(0).dH(1).dW(1)
+                .paddingMode(PaddingMode.VALID)
+                .dataFormat(Conv2DConfig.NHWC)
+                .weightsFormat(WeightsFormat.YXIO)
+                .build();
+        SDVariable y = sd.cnn.conv2d("y", x, w, b, cfg);
+        sd.setOutputs("y");
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.randn(DataType.FLOAT, batch, iH, iW, iC));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, "y");
+        Map<String, INDArray> actual = runDsp(sd, inputs, "y");
+        assertOutputsMatch("testConv2dNhwcValidWithBias", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "conv2d (NHWC, VALID, bias) did not compile via OpenVINO: " + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    /** NCHW conv2d with weights laid out OIYX ([oC, iC, kH, kW]) instead of the default YXIO. */
+    @Test
+    void testConv2dWeightsFormatOIYX() {
+        int batch = 1, iC = 3, oC = 4, iH = 8, iW = 8, kH = 3, kW = 3;
+
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, batch, iC, iH, iW);
+        SDVariable w = sd.var("w", Nd4j.randn(DataType.FLOAT, oC, iC, kH, kW).muli(0.1));
+        Conv2DConfig cfg = Conv2DConfig.builder()
+                .kH(kH).kW(kW).sH(1).sW(1).pH(0).pW(0).dH(1).dW(1)
+                .paddingMode(PaddingMode.VALID)
+                .dataFormat(Conv2DConfig.NCHW)
+                .weightsFormat(WeightsFormat.OIYX)
+                .build();
+        SDVariable y = sd.cnn.conv2d("y", x, w, cfg);
+        sd.setOutputs("y");
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.randn(DataType.FLOAT, batch, iC, iH, iW));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, "y");
+        Map<String, INDArray> actual = runDsp(sd, inputs, "y");
+        assertOutputsMatch("testConv2dWeightsFormatOIYX", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "conv2d (OIYX weights) did not compile via OpenVINO: " + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    /** NCHW conv2d with weights laid out OYXI ([oC, kH, kW, iC]). */
+    @Test
+    void testConv2dWeightsFormatOYXI() {
+        int batch = 1, iC = 3, oC = 4, iH = 8, iW = 8, kH = 3, kW = 3;
+
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, batch, iC, iH, iW);
+        SDVariable w = sd.var("w", Nd4j.randn(DataType.FLOAT, oC, kH, kW, iC).muli(0.1));
+        Conv2DConfig cfg = Conv2DConfig.builder()
+                .kH(kH).kW(kW).sH(1).sW(1).pH(0).pW(0).dH(1).dW(1)
+                .paddingMode(PaddingMode.VALID)
+                .dataFormat(Conv2DConfig.NCHW)
+                .weightsFormat(WeightsFormat.OYXI)
+                .build();
+        SDVariable y = sd.cnn.conv2d("y", x, w, cfg);
+        sd.setOutputs("y");
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.randn(DataType.FLOAT, batch, iC, iH, iW));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, "y");
+        Map<String, INDArray> actual = runDsp(sd, inputs, "y");
+        assertOutputsMatch("testConv2dWeightsFormatOYXI", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "conv2d (OYXI weights) did not compile via OpenVINO: " + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    // ── Test 11: Conv3D (dispatched internally as "conv3d") ────────────────
+
+    /** NDHWC conv3d with explicit bias, VALID padding. */
+    @Test
+    void testConv3dDefaultNdhwcValidWithBias() {
+        int batch = 1, iC = 2, oC = 3, iD = 6, iH = 6, iW = 6, kD = 3, kH = 3, kW = 3;
+
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, batch, iD, iH, iW, iC);
+        SDVariable w = sd.var("w", Nd4j.randn(DataType.FLOAT, kD, kH, kW, iC, oC).muli(0.1));
+        SDVariable b = sd.var("b", Nd4j.randn(DataType.FLOAT, oC).muli(0.1));
+        Conv3DConfig cfg = Conv3DConfig.builder()
+                .kD(kD).kH(kH).kW(kW).sD(1).sH(1).sW(1).pD(0).pH(0).pW(0).dD(1).dH(1).dW(1)
+                .biasUsed(true)
+                .paddingMode(PaddingMode.VALID)
+                .dataFormat(Conv3DConfig.NDHWC)
+                .build();
+        SDVariable y = sd.cnn.conv3d("y", x, w, b, cfg);
+        sd.setOutputs("y");
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.randn(DataType.FLOAT, batch, iD, iH, iW, iC));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, "y");
+        Map<String, INDArray> actual = runDsp(sd, inputs, "y");
+        assertOutputsMatch("testConv3dDefaultNdhwcValidWithBias", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "conv3d (NDHWC, VALID, bias) did not compile via OpenVINO: " + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    /** NDHWC conv3d, no bias, SAME padding. */
+    @Test
+    void testConv3dSamePadding() {
+        int batch = 1, iC = 2, oC = 3, iD = 6, iH = 6, iW = 6, kD = 3, kH = 3, kW = 3;
+
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, batch, iD, iH, iW, iC);
+        SDVariable w = sd.var("w", Nd4j.randn(DataType.FLOAT, kD, kH, kW, iC, oC).muli(0.1));
+        Conv3DConfig cfg = Conv3DConfig.builder()
+                .kD(kD).kH(kH).kW(kW).sD(1).sH(1).sW(1).pD(0).pH(0).pW(0).dD(1).dH(1).dW(1)
+                .biasUsed(false)
+                .paddingMode(PaddingMode.SAME)
+                .dataFormat(Conv3DConfig.NDHWC)
+                .build();
+        SDVariable y = sd.cnn.conv3d("y", x, w, cfg);
+        sd.setOutputs("y");
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.randn(DataType.FLOAT, batch, iD, iH, iW, iC));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, "y");
+        Map<String, INDArray> actual = runDsp(sd, inputs, "y");
+        assertOutputsMatch("testConv3dSamePadding", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "conv3d (NDHWC, SAME) did not compile via OpenVINO: " + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    // ── Test 12: DepthwiseConv2D (multiplier > 1) ───────────────────────────
+
+    @Test
+    void testDepthwiseConv2dMultiplierNchw() {
+        int batch = 1, iC = 2, multiplier = 3, iH = 6, iW = 6, kH = 3, kW = 3;
+
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, batch, iC, iH, iW);
+        SDVariable w = sd.var("w", Nd4j.randn(DataType.FLOAT, kH, kW, iC, multiplier).muli(0.1));
+        Conv2DConfig cfg = Conv2DConfig.builder()
+                .kH(kH).kW(kW).sH(1).sW(1).pH(0).pW(0).dH(1).dW(1)
+                .paddingMode(PaddingMode.VALID)
+                .dataFormat(Conv2DConfig.NCHW)
+                .build();
+        SDVariable y = sd.cnn.depthWiseConv2d("y", x, w, cfg);
+        sd.setOutputs("y");
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.randn(DataType.FLOAT, batch, iC, iH, iW));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, "y");
+        Map<String, INDArray> actual = runDsp(sd, inputs, "y");
+        assertOutputsMatch("testDepthwiseConv2dMultiplierNchw", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "depthwise_conv2d (NCHW) did not compile via OpenVINO: " + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    @Test
+    void testDepthwiseConv2dMultiplierNhwc() {
+        int batch = 1, iC = 2, multiplier = 3, iH = 6, iW = 6, kH = 3, kW = 3;
+
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, batch, iH, iW, iC);
+        SDVariable w = sd.var("w", Nd4j.randn(DataType.FLOAT, kH, kW, iC, multiplier).muli(0.1));
+        Conv2DConfig cfg = Conv2DConfig.builder()
+                .kH(kH).kW(kW).sH(1).sW(1).pH(0).pW(0).dH(1).dW(1)
+                .paddingMode(PaddingMode.VALID)
+                .dataFormat(Conv2DConfig.NHWC)
+                .build();
+        SDVariable y = sd.cnn.depthWiseConv2d("y", x, w, cfg);
+        sd.setOutputs("y");
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.randn(DataType.FLOAT, batch, iH, iW, iC));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, "y");
+        Map<String, INDArray> actual = runDsp(sd, inputs, "y");
+        assertOutputsMatch("testDepthwiseConv2dMultiplierNhwc", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "depthwise_conv2d (NHWC) did not compile via OpenVINO: " + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    // ── Test 13: MaxPool2D / AvgPool2D — padding / divisor / layout matrix ──
+
+    /** maxpool2d, stride 2 SAME padding with an asymmetric total pad (see Conv2D SAME test above). */
+    @Test
+    void testMaxPool2dSameAsymmetricPadding() {
+        int batch = 1, iC = 2, iH = 8, iW = 8, kH = 3, kW = 3;
+
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, batch, iC, iH, iW);
+        Pooling2DConfig cfg = Pooling2DConfig.builder()
+                .kH(kH).kW(kW).sH(2).sW(2).pH(0).pW(0).dH(1).dW(1)
+                .type(Pooling2DType.MAX)
+                .paddingMode(PaddingMode.SAME)
+                .isNHWC(false)
+                .build();
+        SDVariable y = sd.cnn.maxPooling2d("y", x, cfg);
+        sd.setOutputs("y");
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.randn(DataType.FLOAT, batch, iC, iH, iW));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, "y");
+        Map<String, INDArray> actual = runDsp(sd, inputs, "y");
+        assertOutputsMatch("testMaxPool2dSameAsymmetricPadding", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "maxpool2d (SAME, asymmetric pad) did not compile via OpenVINO: " + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    /** avgpool2d, SAME padding, extraParam0=0 (exclude padding from the divisor). */
+    @Test
+    void testAvgPool2dSameExcludePadding() {
+        int batch = 1, iC = 2, iH = 8, iW = 8, kH = 3, kW = 3;
+
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, batch, iC, iH, iW);
+        Pooling2DConfig cfg = Pooling2DConfig.builder()
+                .kH(kH).kW(kW).sH(2).sW(2).pH(0).pW(0).dH(1).dW(1)
+                .type(Pooling2DType.AVG)
+                .divisor(Divisor.EXCLUDE_PADDING)
+                .paddingMode(PaddingMode.SAME)
+                .isNHWC(false)
+                .build();
+        SDVariable y = sd.cnn.avgPooling2d("y", x, cfg);
+        sd.setOutputs("y");
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.randn(DataType.FLOAT, batch, iC, iH, iW));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, "y");
+        Map<String, INDArray> actual = runDsp(sd, inputs, "y");
+        assertOutputsMatch("testAvgPool2dSameExcludePadding", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "avgpool2d (SAME, exclude-pad) did not compile via OpenVINO: " + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    /** avgpool2d, SAME padding, extraParam0=1 (include padding in the divisor). */
+    @Test
+    void testAvgPool2dSameIncludePadding() {
+        int batch = 1, iC = 2, iH = 8, iW = 8, kH = 3, kW = 3;
+
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, batch, iC, iH, iW);
+        Pooling2DConfig cfg = Pooling2DConfig.builder()
+                .kH(kH).kW(kW).sH(2).sW(2).pH(0).pW(0).dH(1).dW(1)
+                .type(Pooling2DType.AVG)
+                .divisor(Divisor.INCLUDE_PADDING)
+                .paddingMode(PaddingMode.SAME)
+                .isNHWC(false)
+                .build();
+        SDVariable y = sd.cnn.avgPooling2d("y", x, cfg);
+        sd.setOutputs("y");
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.randn(DataType.FLOAT, batch, iC, iH, iW));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, "y");
+        Map<String, INDArray> actual = runDsp(sd, inputs, "y");
+        assertOutputsMatch("testAvgPool2dSameIncludePadding", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "avgpool2d (SAME, include-pad) did not compile via OpenVINO: " + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    /** maxpool2d, NHWC layout, VALID padding. */
+    @Test
+    void testMaxPool2dNhwc() {
+        int batch = 1, iC = 2, iH = 8, iW = 8, kH = 3, kW = 3;
+
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, batch, iH, iW, iC);
+        Pooling2DConfig cfg = Pooling2DConfig.builder()
+                .kH(kH).kW(kW).sH(1).sW(1).pH(0).pW(0).dH(1).dW(1)
+                .type(Pooling2DType.MAX)
+                .paddingMode(PaddingMode.VALID)
+                .isNHWC(true)
+                .build();
+        SDVariable y = sd.cnn.maxPooling2d("y", x, cfg);
+        sd.setOutputs("y");
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.randn(DataType.FLOAT, batch, iH, iW, iC));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, "y");
+        Map<String, INDArray> actual = runDsp(sd, inputs, "y");
+        assertOutputsMatch("testMaxPool2dNhwc", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "maxpool2d (NHWC, VALID) did not compile via OpenVINO: " + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    /** avgpool2d, NHWC layout, VALID padding, exclude-padding divisor. */
+    @Test
+    void testAvgPool2dNhwc() {
+        int batch = 1, iC = 2, iH = 8, iW = 8, kH = 3, kW = 3;
+
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, batch, iH, iW, iC);
+        Pooling2DConfig cfg = Pooling2DConfig.builder()
+                .kH(kH).kW(kW).sH(1).sW(1).pH(0).pW(0).dH(1).dW(1)
+                .type(Pooling2DType.AVG)
+                .divisor(Divisor.EXCLUDE_PADDING)
+                .paddingMode(PaddingMode.VALID)
+                .isNHWC(true)
+                .build();
+        SDVariable y = sd.cnn.avgPooling2d("y", x, cfg);
+        sd.setOutputs("y");
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.randn(DataType.FLOAT, batch, iH, iW, iC));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, "y");
+        Map<String, INDArray> actual = runDsp(sd, inputs, "y");
+        assertOutputsMatch("testAvgPool2dNhwc", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "avgpool2d (NHWC, VALID, exclude-pad) did not compile via OpenVINO: " + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    // ── Test 14: Deconv2D / Deconv3D — VALID+bias vs SAME ───────────────────
+
+    @Test
+    void testDeconv2dDefaultValidWithBias() {
+        int batch = 1, iC = 4, oC = 3, iH = 4, iW = 4, kH = 3, kW = 3;
+
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, batch, iC, iH, iW);
+        SDVariable w = sd.var("w", Nd4j.randn(DataType.FLOAT, iC, oC, kH, kW).muli(0.1));
+        SDVariable b = sd.var("b", Nd4j.randn(DataType.FLOAT, oC).muli(0.1));
+        DeConv2DConfig cfg = DeConv2DConfig.builder()
+                .kH(kH).kW(kW).sH(1).sW(1).pH(0).pW(0).dH(1).dW(1)
+                .isSameMode(false)
+                .dataFormat(DeConv2DConfig.NCHW)
+                .build();
+        SDVariable y = sd.cnn.deconv2d("y", x, w, b, cfg);
+        sd.setOutputs("y");
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.randn(DataType.FLOAT, batch, iC, iH, iW));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, "y");
+        Map<String, INDArray> actual = runDsp(sd, inputs, "y");
+        assertOutputsMatch("testDeconv2dDefaultValidWithBias", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "deconv2d (VALID, bias) did not compile via OpenVINO: " + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    @Test
+    void testDeconv2dSamePadding() {
+        int batch = 1, iC = 4, oC = 3, iH = 4, iW = 4, kH = 3, kW = 3;
+
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, batch, iC, iH, iW);
+        SDVariable w = sd.var("w", Nd4j.randn(DataType.FLOAT, iC, oC, kH, kW).muli(0.1));
+        DeConv2DConfig cfg = DeConv2DConfig.builder()
+                .kH(kH).kW(kW).sH(1).sW(1).pH(0).pW(0).dH(1).dW(1)
+                .isSameMode(true)
+                .dataFormat(DeConv2DConfig.NCHW)
+                .build();
+        SDVariable y = sd.cnn.deconv2d("y", x, w, cfg);
+        sd.setOutputs("y");
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.randn(DataType.FLOAT, batch, iC, iH, iW));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, "y");
+        Map<String, INDArray> actual = runDsp(sd, inputs, "y");
+        assertOutputsMatch("testDeconv2dSamePadding", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "deconv2d (SAME) did not compile via OpenVINO: " + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    @Test
+    void testDeconv3dDefaultValidWithBias() {
+        int batch = 1, iC = 4, oC = 3, iD = 4, iH = 4, iW = 4, kD = 3, kH = 3, kW = 3;
+
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, batch, iC, iD, iH, iW);
+        SDVariable w = sd.var("w", Nd4j.randn(DataType.FLOAT, kD, kH, kW, oC, iC).muli(0.1));
+        SDVariable b = sd.var("b", Nd4j.randn(DataType.FLOAT, oC).muli(0.1));
+        DeConv3DConfig cfg = DeConv3DConfig.builder()
+                .kD(kD).kH(kH).kW(kW).sD(1).sH(1).sW(1).pD(0).pH(0).pW(0).dD(1).dH(1).dW(1)
+                .isSameMode(false)
+                .dataFormat(DeConv3DConfig.NCDHW)
+                .build();
+        SDVariable y = sd.cnn.deconv3d("y", x, w, b, cfg);
+        sd.setOutputs("y");
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.randn(DataType.FLOAT, batch, iC, iD, iH, iW));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, "y");
+        Map<String, INDArray> actual = runDsp(sd, inputs, "y");
+        assertOutputsMatch("testDeconv3dDefaultValidWithBias", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "deconv3d (VALID, bias) did not compile via OpenVINO: " + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    @Test
+    void testDeconv3dSamePadding() {
+        int batch = 1, iC = 4, oC = 3, iD = 4, iH = 4, iW = 4, kD = 3, kH = 3, kW = 3;
+
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, batch, iC, iD, iH, iW);
+        SDVariable w = sd.var("w", Nd4j.randn(DataType.FLOAT, kD, kH, kW, oC, iC).muli(0.1));
+        DeConv3DConfig cfg = DeConv3DConfig.builder()
+                .kD(kD).kH(kH).kW(kW).sD(1).sH(1).sW(1).pD(0).pH(0).pW(0).dD(1).dH(1).dW(1)
+                .isSameMode(true)
+                .dataFormat(DeConv3DConfig.NCDHW)
+                .build();
+        SDVariable y = sd.cnn.deconv3d("y", x, w, cfg);
+        sd.setOutputs("y");
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.randn(DataType.FLOAT, batch, iC, iD, iH, iW));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, "y");
+        Map<String, INDArray> actual = runDsp(sd, inputs, "y");
+        assertOutputsMatch("testDeconv3dSamePadding", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "deconv3d (SAME) did not compile via OpenVINO: " + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    // ── Test 15: Reductions — sum/mean/max/min/prod/norm1/norm2/normmax ────
+
+    @Test
+    void testReduceSumFullReductionRank3() {
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, 2, 3, 4);
+        SDVariable y = sd.sum(x, false); // no axes -> full reduction
+        sd.setOutputs(y.name());
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.randn(DataType.FLOAT, 2, 3, 4));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, y.name());
+        Map<String, INDArray> actual = runDsp(sd, inputs, y.name());
+        assertOutputsMatch("testReduceSumFullReductionRank3", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "reduce_sum (full reduction) did not compile via OpenVINO: " + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    @Test
+    void testReduceMeanExplicitNegativeAxes() {
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, 2, 3, 4);
+        SDVariable y = sd.mean(x, false, -1);
+        sd.setOutputs(y.name());
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.randn(DataType.FLOAT, 2, 3, 4));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, y.name());
+        Map<String, INDArray> actual = runDsp(sd, inputs, y.name());
+        assertOutputsMatch("testReduceMeanExplicitNegativeAxes", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "reduce_mean (negative axis) did not compile via OpenVINO: " + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    @Test
+    void testReduceMaxKeepDimsTrue() {
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, 2, 3, 4);
+        SDVariable y = sd.max(x, true, 1);
+        sd.setOutputs(y.name());
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.randn(DataType.FLOAT, 2, 3, 4));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, y.name());
+        Map<String, INDArray> actual = runDsp(sd, inputs, y.name());
+        assertOutputsMatch("testReduceMaxKeepDimsTrue", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "reduce_max (keepDims) did not compile via OpenVINO: " + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    @Test
+    void testReduceMinFullReduction() {
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, 2, 3, 4);
+        SDVariable y = sd.min(x, false);
+        sd.setOutputs(y.name());
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.randn(DataType.FLOAT, 2, 3, 4));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, y.name());
+        Map<String, INDArray> actual = runDsp(sd, inputs, y.name());
+        assertOutputsMatch("testReduceMinFullReduction", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "reduce_min (full reduction) did not compile via OpenVINO: " + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    @Test
+    void testReduceProdExplicitAxes() {
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, 2, 3, 4);
+        SDVariable y = sd.prod(x, false, 0, 2);
+        sd.setOutputs(y.name());
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        // Keep values near 1.0 so products don't overflow/underflow float range.
+        inputs.put("x", Nd4j.rand(DataType.FLOAT, 2, 3, 4).muli(0.5).addi(0.75));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, y.name());
+        Map<String, INDArray> actual = runDsp(sd, inputs, y.name());
+        assertOutputsMatch("testReduceProdExplicitAxes", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "reduce_prod (explicit axes) did not compile via OpenVINO: " + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    @Test
+    void testReduceNorm1AxisKeepDims() {
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, 2, 3, 4);
+        SDVariable y = sd.norm1(x, true, -1);
+        sd.setOutputs(y.name());
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.randn(DataType.FLOAT, 2, 3, 4));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, y.name());
+        Map<String, INDArray> actual = runDsp(sd, inputs, y.name());
+        assertOutputsMatch("testReduceNorm1AxisKeepDims", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "reduce_norm1 (keepDims) did not compile via OpenVINO: " + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    @Test
+    void testReduceNorm2NegativeAxis() {
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, 2, 3, 4);
+        SDVariable y = sd.norm2(x, false, -2);
+        sd.setOutputs(y.name());
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.randn(DataType.FLOAT, 2, 3, 4));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, y.name());
+        Map<String, INDArray> actual = runDsp(sd, inputs, y.name());
+        assertOutputsMatch("testReduceNorm2NegativeAxis", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "reduce_norm2 (negative axis) did not compile via OpenVINO: " + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    @Test
+    void testReduceNormMaxFullReduction() {
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, 2, 3, 4);
+        SDVariable y = sd.normmax(x, false);
+        sd.setOutputs(y.name());
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.randn(DataType.FLOAT, 2, 3, 4));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, y.name());
+        Map<String, INDArray> actual = runDsp(sd, inputs, y.name());
+        assertOutputsMatch("testReduceNormMaxFullReduction", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "reduce_normmax (full reduction) did not compile via OpenVINO: " + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    @Test
+    void testReduceLogSumExpLargeInputs() {
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, 2, 3, 4);
+        SDVariable y = sd.math.logSumExp(x, -1);
+        sd.setOutputs(y.name());
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        // Large magnitude values force the numerically-stable max-shift path on both sides.
+        inputs.put("x", Nd4j.rand(DataType.FLOAT, 2, 3, 4).muli(60.0));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, y.name());
+        Map<String, INDArray> actual = runDsp(sd, inputs, y.name());
+        assertOutputsMatch("testReduceLogSumExpLargeInputs", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "reduce_logsumexp (large inputs) did not compile via OpenVINO: " + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    // ── Test 15b: zero-length reduced axis — sum/mean/max/min/prod, both keepDims ──
+    //
+    // ADR-0123 #22 gap: none of the reduce lowerings in OpenVinoGraphBackend special-case
+    // a statically zero-sized reduced axis (confirmed by reading reduce_sum.cpp, reduceMean.cpp,
+    // reduce_max.cpp, reduce_min.cpp, reduce_prod.cpp, and OpenVinoGraphBackend.cpp directly --
+    // no empty/zero-length-axis branch exists in the reduce lowering block or in
+    // ovOpContractNativeReason). Native itself is asymmetric here: reduce_sum/reduce_mean/
+    // reduce_min fall straight through to the generic reduceAlongDimension identity (0, NaN-from-
+    // 0/0, and the Min identity respectively), while reduce_max/reduce_prod explicitly short-circuit
+    // on input->lengthOf()==0 and assign(1) across the whole output -- a numpy-compat
+    // "prod-of-empty-is-1" quirk applied to max too, regardless of keepDims shape. These tests do
+    // not hardcode any of that -- they compare DSP-OpenVINO's output against runEager() directly,
+    // so whatever native actually produces is the correctness reference (AGENTS.md: native is the
+    // reference, lowerings must replicate its quirks exactly). Input shape [2, 0, 3] mirrors the
+    // established zero-length-axis convention in EmptyTests#testEmptyReduction_1/_2; axis 1 (the
+    // zero-length axis) is reduced in every case below.
+
+    @Test
+    void testReduceSumZeroLengthAxisKeepDimsTrue() {
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, 2, 0, 3);
+        SDVariable y = sd.sum(x, true, 1);
+        sd.setOutputs(y.name());
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.create(DataType.FLOAT, 2, 0, 3));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, y.name());
+        Map<String, INDArray> actual = runDsp(sd, inputs, y.name());
+        assertOutputsMatch("testReduceSumZeroLengthAxisKeepDimsTrue", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "reduce_sum (zero-length reduced axis, keepDims=true) did not compile via OpenVINO: "
+                        + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    @Test
+    void testReduceSumZeroLengthAxisKeepDimsFalse() {
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, 2, 0, 3);
+        SDVariable y = sd.sum(x, false, 1);
+        sd.setOutputs(y.name());
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.create(DataType.FLOAT, 2, 0, 3));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, y.name());
+        Map<String, INDArray> actual = runDsp(sd, inputs, y.name());
+        assertOutputsMatch("testReduceSumZeroLengthAxisKeepDimsFalse", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "reduce_sum (zero-length reduced axis, keepDims=false) did not compile via OpenVINO: "
+                        + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    @Test
+    void testReduceMeanZeroLengthAxisKeepDimsTrue() {
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, 2, 0, 3);
+        SDVariable y = sd.mean(x, true, 1);
+        sd.setOutputs(y.name());
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.create(DataType.FLOAT, 2, 0, 3));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, y.name());
+        Map<String, INDArray> actual = runDsp(sd, inputs, y.name());
+        assertOutputsMatch("testReduceMeanZeroLengthAxisKeepDimsTrue", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "reduce_mean (zero-length reduced axis, keepDims=true) did not compile via OpenVINO: "
+                        + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    @Test
+    void testReduceMeanZeroLengthAxisKeepDimsFalse() {
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, 2, 0, 3);
+        SDVariable y = sd.mean(x, false, 1);
+        sd.setOutputs(y.name());
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.create(DataType.FLOAT, 2, 0, 3));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, y.name());
+        Map<String, INDArray> actual = runDsp(sd, inputs, y.name());
+        assertOutputsMatch("testReduceMeanZeroLengthAxisKeepDimsFalse", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "reduce_mean (zero-length reduced axis, keepDims=false) did not compile via OpenVINO: "
+                        + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    @Test
+    void testReduceMaxZeroLengthAxisKeepDimsTrue() {
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, 2, 0, 3);
+        SDVariable y = sd.max(x, true, 1);
+        sd.setOutputs(y.name());
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.create(DataType.FLOAT, 2, 0, 3));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, y.name());
+        Map<String, INDArray> actual = runDsp(sd, inputs, y.name());
+        assertOutputsMatch("testReduceMaxZeroLengthAxisKeepDimsTrue", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "reduce_max (zero-length reduced axis, keepDims=true) did not compile via OpenVINO: "
+                        + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    @Test
+    void testReduceMaxZeroLengthAxisKeepDimsFalse() {
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, 2, 0, 3);
+        SDVariable y = sd.max(x, false, 1);
+        sd.setOutputs(y.name());
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.create(DataType.FLOAT, 2, 0, 3));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, y.name());
+        Map<String, INDArray> actual = runDsp(sd, inputs, y.name());
+        assertOutputsMatch("testReduceMaxZeroLengthAxisKeepDimsFalse", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "reduce_max (zero-length reduced axis, keepDims=false) did not compile via OpenVINO: "
+                        + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    @Test
+    void testReduceMinZeroLengthAxisKeepDimsTrue() {
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, 2, 0, 3);
+        SDVariable y = sd.min(x, true, 1);
+        sd.setOutputs(y.name());
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.create(DataType.FLOAT, 2, 0, 3));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, y.name());
+        Map<String, INDArray> actual = runDsp(sd, inputs, y.name());
+        assertOutputsMatch("testReduceMinZeroLengthAxisKeepDimsTrue", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "reduce_min (zero-length reduced axis, keepDims=true) did not compile via OpenVINO: "
+                        + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    @Test
+    void testReduceMinZeroLengthAxisKeepDimsFalse() {
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, 2, 0, 3);
+        SDVariable y = sd.min(x, false, 1);
+        sd.setOutputs(y.name());
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.create(DataType.FLOAT, 2, 0, 3));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, y.name());
+        Map<String, INDArray> actual = runDsp(sd, inputs, y.name());
+        assertOutputsMatch("testReduceMinZeroLengthAxisKeepDimsFalse", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "reduce_min (zero-length reduced axis, keepDims=false) did not compile via OpenVINO: "
+                        + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    @Test
+    void testReduceProdZeroLengthAxisKeepDimsTrue() {
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, 2, 0, 3);
+        SDVariable y = sd.prod(x, true, 1);
+        sd.setOutputs(y.name());
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.create(DataType.FLOAT, 2, 0, 3));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, y.name());
+        Map<String, INDArray> actual = runDsp(sd, inputs, y.name());
+        assertOutputsMatch("testReduceProdZeroLengthAxisKeepDimsTrue", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "reduce_prod (zero-length reduced axis, keepDims=true) did not compile via OpenVINO: "
+                        + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    @Test
+    void testReduceProdZeroLengthAxisKeepDimsFalse() {
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, 2, 0, 3);
+        SDVariable y = sd.prod(x, false, 1);
+        sd.setOutputs(y.name());
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.create(DataType.FLOAT, 2, 0, 3));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, y.name());
+        Map<String, INDArray> actual = runDsp(sd, inputs, y.name());
+        assertOutputsMatch("testReduceProdZeroLengthAxisKeepDimsFalse", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "reduce_prod (zero-length reduced axis, keepDims=false) did not compile via OpenVINO: "
+                        + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    // ── Test 16: reduce_variance / reduce_stdev — no high-level SDVariable wrapper ──
+    //
+    // sd.math().variance()/standardDeviation() map to the legacy "var"/"std" ops
+    // (impl.summarystats.Variance/StandardDeviation), NOT to the "reduce_variance"/
+    // "reduce_stdev" CUSTOM_OPs this backend lowers. There is no SDVariable-level
+    // wrapper for those two forward ops anywhere in nd4j-api, so they're built
+    // directly, mirroring the exact pattern BatchNorm/Variance/etc. use internally.
+
+    @Test
+    void testReduceVarianceBiasCorrectedViaBArgs() {
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, 2, 3, 4);
+        DynamicCustomOp op = new DynamicCustomOp("reduce_variance", sd, new SDVariable[]{x});
+        op.addIArgument(-1); // reduce along the last axis
+        op.addBArgument(false, true); // keepDims=false, biasCorrected=true
+        SDVariable y = op.outputVariable();
+        sd.setOutputs(y.name());
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.randn(DataType.FLOAT, 2, 3, 4));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, y.name());
+        Map<String, INDArray> actual = runDsp(sd, inputs, y.name());
+        assertOutputsMatch("testReduceVarianceBiasCorrectedViaBArgs", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "reduce_variance (bArgs biasCorrected) did not compile via OpenVINO: " + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    /**
+     * Regression test for the reduce_variance/reduce_stdev bArgs-vs-tArgs precedence fix:
+     * reduceVariance.cpp only reads biasCorrected from B_ARG(1) when bArgs.size() > 1, and
+     * ONLY falls back to tArgs when bArgs is completely empty. With exactly one bArg present
+     * (keepDims), biasCorrected must resolve to its default (false) even though the tArgs
+     * below look like they request biasCorrected=true. A lowering that incorrectly consulted
+     * tArgs whenever they were present (ignoring the "bArgs present but short" case) would
+     * silently compute the wrong divisor (N vs N-1) here.
+     */
+    @Test
+    @DisplayName("OpenVINO reduce_variance respects bArgs-present-but-short precedence over stale tArgs")
+    void testReduceVarianceBArgsPrecedenceOverStaleTArgs() {
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, 2, 3, 4);
+        DynamicCustomOp op = new DynamicCustomOp("reduce_variance", sd, new SDVariable[]{x});
+        op.addIArgument(-1);
+        op.addBArgument(false); // only keepDims; biasCorrected must stay at its default (false)
+        op.addTArgument(0.0, 1.0); // stale/misleading: would imply biasCorrected=true if read
+        SDVariable y = op.outputVariable();
+        sd.setOutputs(y.name());
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.randn(DataType.FLOAT, 2, 3, 4));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, y.name());
+        Map<String, INDArray> actual = runDsp(sd, inputs, y.name());
+        assertOutputsMatch("testReduceVarianceBArgsPrecedenceOverStaleTArgs", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "regression test requires OpenVINO to actually compile this slot, otherwise it "
+                        + "vacuously passes via native fallback: " + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    /** reduce_stdev with no bArgs at all: keepDims/biasCorrected must come from tArgs[0]/tArgs[1]. */
+    @Test
+    @DisplayName("OpenVINO reduce_stdev falls back to tArgs when no bArgs are present")
+    void testReduceStdevBiasCorrectedViaTArgsFallback() {
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, 2, 3, 4);
+        DynamicCustomOp op = new DynamicCustomOp("reduce_stdev", sd, new SDVariable[]{x});
+        op.addIArgument(-1);
+        op.addTArgument(0.0, 1.0); // keepDims=false, biasCorrected=true
+        SDVariable y = op.outputVariable();
+        sd.setOutputs(y.name());
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.randn(DataType.FLOAT, 2, 3, 4));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, y.name());
+        Map<String, INDArray> actual = runDsp(sd, inputs, y.name());
+        assertOutputsMatch("testReduceStdevBiasCorrectedViaTArgsFallback", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "regression test requires OpenVINO to actually compile this slot, otherwise it "
+                        + "vacuously passes via native fallback: " + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    // ── Test 17: BatchNorm — gamma/beta/axis matrix ─────────────────────────
+
+    @Test
+    void testBatchNormDistinctGammaBetaMeanVariance() {
+        int batch = 2, dim = 8;
+
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, batch, dim);
+        SDVariable mean = sd.var("mean", Nd4j.randn(DataType.FLOAT, dim).muli(0.1));
+        SDVariable variance = sd.var("variance", Nd4j.rand(DataType.FLOAT, dim).addi(0.5));
+        SDVariable gamma = sd.var("gamma", Nd4j.randn(DataType.FLOAT, dim).muli(0.1).addi(1.0));
+        SDVariable beta = sd.var("beta", Nd4j.randn(DataType.FLOAT, dim).muli(0.1));
+        SDVariable y = new BatchNorm(sd, x, mean, variance, gamma, beta, 1e-5, new int[]{1}).outputVariable();
+        sd.setOutputs(y.name());
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.randn(DataType.FLOAT, batch, dim));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, y.name());
+        Map<String, INDArray> actual = runDsp(sd, inputs, y.name());
+        assertOutputsMatch("testBatchNormDistinctGammaBetaMeanVariance", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "batchnorm (distinct gamma/beta/mean/variance) did not compile via OpenVINO: " + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    @Test
+    void testBatchNormDefaultLastAxis() {
+        int batch = 2, seq = 3, dim = 8;
+
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, batch, seq, dim);
+        SDVariable mean = sd.var("mean", Nd4j.randn(DataType.FLOAT, dim).muli(0.1));
+        SDVariable variance = sd.var("variance", Nd4j.rand(DataType.FLOAT, dim).addi(0.5));
+        SDVariable gamma = sd.var("gamma", Nd4j.randn(DataType.FLOAT, dim).muli(0.1).addi(1.0));
+        SDVariable beta = sd.var("beta", Nd4j.randn(DataType.FLOAT, dim).muli(0.1));
+        SDVariable y = new BatchNorm(sd, x, mean, variance, gamma, beta, 1e-5, new int[]{2}).outputVariable();
+        sd.setOutputs(y.name());
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.randn(DataType.FLOAT, batch, seq, dim));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, y.name());
+        Map<String, INDArray> actual = runDsp(sd, inputs, y.name());
+        assertOutputsMatch("testBatchNormDefaultLastAxis", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "batchnorm (default last axis) did not compile via OpenVINO: " + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    @Test
+    void testBatchNormAxis1Nchw() {
+        int batch = 2, channels = 4, h = 3, w = 3;
+
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, batch, channels, h, w);
+        SDVariable mean = sd.var("mean", Nd4j.randn(DataType.FLOAT, channels).muli(0.1));
+        SDVariable variance = sd.var("variance", Nd4j.rand(DataType.FLOAT, channels).addi(0.5));
+        SDVariable gamma = sd.var("gamma", Nd4j.randn(DataType.FLOAT, channels).muli(0.1).addi(1.0));
+        SDVariable beta = sd.var("beta", Nd4j.randn(DataType.FLOAT, channels).muli(0.1));
+        SDVariable y = new BatchNorm(sd, x, mean, variance, gamma, beta, 1e-5, new int[]{1}).outputVariable();
+        sd.setOutputs(y.name());
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.randn(DataType.FLOAT, batch, channels, h, w));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, y.name());
+        Map<String, INDArray> actual = runDsp(sd, inputs, y.name());
+        assertOutputsMatch("testBatchNormAxis1Nchw", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "batchnorm (axis=1, NCHW) did not compile via OpenVINO: " + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    /** gamma=null -> applyScale=false: only the mean/variance normalization + beta offset apply. */
+    @Test
+    void testBatchNormApplyScaleFalse() {
+        int batch = 2, dim = 8;
+
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, batch, dim);
+        SDVariable mean = sd.var("mean", Nd4j.randn(DataType.FLOAT, dim).muli(0.1));
+        SDVariable variance = sd.var("variance", Nd4j.rand(DataType.FLOAT, dim).addi(0.5));
+        SDVariable beta = sd.var("beta", Nd4j.randn(DataType.FLOAT, dim).muli(0.1));
+        SDVariable y = new BatchNorm(sd, x, mean, variance, null, beta, 1e-5, new int[]{1}).outputVariable();
+        sd.setOutputs(y.name());
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.randn(DataType.FLOAT, batch, dim));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, y.name());
+        Map<String, INDArray> actual = runDsp(sd, inputs, y.name());
+        assertOutputsMatch("testBatchNormApplyScaleFalse", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "batchnorm (applyScale=false) did not compile via OpenVINO: " + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    /** beta=null -> applyOffset=false: only the mean/variance normalization + gamma scale apply. */
+    @Test
+    void testBatchNormApplyOffsetFalse() {
+        int batch = 2, dim = 8;
+
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, batch, dim);
+        SDVariable mean = sd.var("mean", Nd4j.randn(DataType.FLOAT, dim).muli(0.1));
+        SDVariable variance = sd.var("variance", Nd4j.rand(DataType.FLOAT, dim).addi(0.5));
+        SDVariable gamma = sd.var("gamma", Nd4j.randn(DataType.FLOAT, dim).muli(0.1).addi(1.0));
+        SDVariable y = new BatchNorm(sd, x, mean, variance, gamma, null, 1e-5, new int[]{1}).outputVariable();
+        sd.setOutputs(y.name());
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.randn(DataType.FLOAT, batch, dim));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, y.name());
+        Map<String, INDArray> actual = runDsp(sd, inputs, y.name());
+        assertOutputsMatch("testBatchNormApplyOffsetFalse", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "batchnorm (applyOffset=false) did not compile via OpenVINO: " + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    // ── Test 18: Pre-compile decline assertions ─────────────────────────────
+    //
+    // Each of these exercises a combination ovOpContractNativeReason() must decline
+    // BEFORE island construction. assertOutputsMatch still must pass (the native/OneDNN
+    // fallback path must compute the correct result); the backend-name assertion then
+    // proves the decline actually fired instead of OpenVINO silently accepting and
+    // mis-computing the slot.
+
+    @Test
+    @DisplayName("OpenVINO declines reduce ops with a dynamic tensor-axes input")
+    void testReduceMeanDynamicAxesInputDeclined() {
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, 2, 3, 4);
+        SDVariable axes = sd.constant("axes", Nd4j.createFromArray(1));
+        SDVariable y = sd.mean(x, axes, false);
+        sd.setOutputs(y.name());
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.randn(DataType.FLOAT, 2, 3, 4));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, y.name());
+        Map<String, INDArray> actual = runDsp(sd, inputs, y.name());
+        assertOutputsMatch("testReduceMeanDynamicAxesInputDeclined", expected, actual);
+
+        DspHandle handle = sd.dsp();
+        if (handle.numSegments() > 0) {
+            assertFalse(handle.segmentCompiledBackend(0).contains("OpenVINO"),
+                    "dynamic tensor-axes reduce input must be declined pre-compile, not silently "
+                            + "accepted by OpenVINO: " + handle.segmentCompiledBackend(0));
+        }
+    }
+
+    @Test
+    @DisplayName("OpenVINO declines avgpool2d with dilation != 1 (AvgPool v1 has no dilation param)")
+    void testAvgPool2dDilationDeclined() {
+        int batch = 1, iC = 2, iH = 10, iW = 10, kH = 3, kW = 3;
+
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, batch, iC, iH, iW);
+        Pooling2DConfig cfg = Pooling2DConfig.builder()
+                .kH(kH).kW(kW).sH(1).sW(1).pH(0).pW(0).dH(2).dW(2)
+                .type(Pooling2DType.AVG)
+                .divisor(Divisor.EXCLUDE_PADDING)
+                .paddingMode(PaddingMode.VALID)
+                .isNHWC(false)
+                .build();
+        SDVariable y = sd.cnn.avgPooling2d("y", x, cfg);
+        sd.setOutputs("y");
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.randn(DataType.FLOAT, batch, iC, iH, iW));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, "y");
+        Map<String, INDArray> actual = runDsp(sd, inputs, "y");
+        assertOutputsMatch("testAvgPool2dDilationDeclined", expected, actual);
+
+        DspHandle handle = sd.dsp();
+        if (handle.numSegments() > 0) {
+            assertFalse(handle.segmentCompiledBackend(0).contains("OpenVINO"),
+                    "avgpool2d with dilation != 1 must be declined pre-compile: "
+                            + handle.segmentCompiledBackend(0));
+        }
+    }
+
+    @Test
+    @DisplayName("OpenVINO declines avgpool2d with an extraParam0 outside {0,1}")
+    void testAvgPool2dInvalidExtraParamDeclined() {
+        int batch = 1, iC = 2, iH = 8, iW = 8, kH = 3, kW = 3;
+
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, batch, iC, iH, iW);
+        DynamicCustomOp op = new DynamicCustomOp("avgpool2d", sd, new SDVariable[]{x});
+        // kH,kW,sH,sW,pH,pW,dH,dW,isSameMode,extraParam0,isNCHW — extraParam0=5 is invalid
+        // (the Divisor enum only ever emits 0 or 1 through the standard Java wrapper).
+        op.addIArgument(kH, kW, 1, 1, 0, 0, 1, 1, 0, 5, 0);
+        SDVariable y = op.outputVariable();
+        sd.setOutputs(y.name());
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.randn(DataType.FLOAT, batch, iC, iH, iW));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, y.name());
+        Map<String, INDArray> actual = runDsp(sd, inputs, y.name());
+        assertOutputsMatch("testAvgPool2dInvalidExtraParamDeclined", expected, actual);
+
+        DspHandle handle = sd.dsp();
+        if (handle.numSegments() > 0) {
+            assertFalse(handle.segmentCompiledBackend(0).contains("OpenVINO"),
+                    "avgpool2d with extraParam0 outside {0,1} must be declined pre-compile: "
+                            + handle.segmentCompiledBackend(0));
+        }
+    }
+
+    @Test
+    @DisplayName("OpenVINO declines depthwise_conv2d with CAUSAL padding")
+    void testDepthwiseConv2dCausalPaddingDeclined() {
+        int batch = 1, iC = 2, multiplier = 2, iH = 6, iW = 6, kH = 3, kW = 3;
+
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, batch, iC, iH, iW);
+        SDVariable w = sd.var("w", Nd4j.randn(DataType.FLOAT, kH, kW, iC, multiplier).muli(0.1));
+        Conv2DConfig cfg = Conv2DConfig.builder()
+                .kH(kH).kW(kW).sH(1).sW(1).pH(0).pW(0).dH(1).dW(1)
+                .paddingMode(PaddingMode.CAUSAL)
+                .dataFormat(Conv2DConfig.NCHW)
+                .build();
+        SDVariable y = sd.cnn.depthWiseConv2d("y", x, w, cfg);
+        sd.setOutputs("y");
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.randn(DataType.FLOAT, batch, iC, iH, iW));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, "y");
+        Map<String, INDArray> actual = runDsp(sd, inputs, "y");
+        assertOutputsMatch("testDepthwiseConv2dCausalPaddingDeclined", expected, actual);
+
+        DspHandle handle = sd.dsp();
+        if (handle.numSegments() > 0) {
+            assertFalse(handle.segmentCompiledBackend(0).contains("OpenVINO"),
+                    "depthwise_conv2d with CAUSAL padding must be declined pre-compile: "
+                            + handle.segmentCompiledBackend(0));
+        }
+    }
+
+    // ── Test 19: Kernel size derived from the weight tensor (iArgs kH/kW/kD<=0) ──
+    //
+    // conv2d/conv3d/depthwise_conv2d/deconv2d/deconv3d all fall back to deriving the
+    // kernel size from the weight tensor's static shape when the kH/kW(/kD) iArgs are
+    // <=0 (see e.g. conv2d.cpp:61-62, conv3d.cpp:47-49, depthwiseConv2d.cpp:47-48).
+    // OpenVinoGraphBackend previously only built a node when kH>0 && kW>0 with no
+    // else-branch, so this fallback silently produced a null island node (dropped
+    // output) instead of mirroring native. These three cases exercise the fix
+    // (ovResolveConvKernel2D/ovResolveConvKernel3D) directly on the OpenVINO path by
+    // reusing the exact weight-tensor layout ([kH,kW,...] / [kD,kH,kW,...], which the
+    // native raw-index fallback reads from position 0/1(/2)) from the already-passing
+    // explicit-kernel tests above, but with kH/kW/kD set to 0 in the config.
+
+    @Test
+    @DisplayName("OpenVINO conv2d derives kernel size from the weight tensor when kH/kW<=0")
+    void testConv2dKernelSizeDerivedFromWeights() {
+        int batch = 1, iC = 3, oC = 4, iH = 8, iW = 8, kH = 3, kW = 3;
+
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, batch, iC, iH, iW);
+        SDVariable w = sd.var("w", Nd4j.randn(DataType.FLOAT, kH, kW, iC, oC).muli(0.1));
+        SDVariable b = sd.var("b", Nd4j.randn(DataType.FLOAT, oC).muli(0.1));
+        Conv2DConfig cfg = Conv2DConfig.builder()
+                .kH(0).kW(0).sH(1).sW(1).pH(0).pW(0).dH(1).dW(1)
+                .paddingMode(PaddingMode.VALID)
+                .dataFormat(Conv2DConfig.NCHW)
+                .weightsFormat(WeightsFormat.YXIO)
+                .build();
+        SDVariable y = sd.cnn.conv2d("y", x, w, b, cfg);
+        sd.setOutputs("y");
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.randn(DataType.FLOAT, batch, iC, iH, iW));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, "y");
+        Map<String, INDArray> actual = runDsp(sd, inputs, "y");
+        assertOutputsMatch("testConv2dKernelSizeDerivedFromWeights", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "conv2d with kH=kW=0 (derive-from-weights) did not compile via OpenVINO -- "
+                        + "the F1 kernel-derivation fix is not being exercised on this path: "
+                        + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    @Test
+    @DisplayName("OpenVINO conv3d derives kernel size from the weight tensor when kD/kH/kW<=0")
+    void testConv3dKernelSizeDerivedFromWeights() {
+        int batch = 1, iC = 2, oC = 3, iD = 6, iH = 6, iW = 6, kD = 3, kH = 3, kW = 3;
+
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, batch, iD, iH, iW, iC);
+        SDVariable w = sd.var("w", Nd4j.randn(DataType.FLOAT, kD, kH, kW, iC, oC).muli(0.1));
+        SDVariable b = sd.var("b", Nd4j.randn(DataType.FLOAT, oC).muli(0.1));
+        Conv3DConfig cfg = Conv3DConfig.builder()
+                .kD(0).kH(0).kW(0).sD(1).sH(1).sW(1).pD(0).pH(0).pW(0).dD(1).dH(1).dW(1)
+                .biasUsed(true)
+                .paddingMode(PaddingMode.VALID)
+                .dataFormat(Conv3DConfig.NDHWC)
+                .build();
+        SDVariable y = sd.cnn.conv3d("y", x, w, b, cfg);
+        sd.setOutputs("y");
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.randn(DataType.FLOAT, batch, iD, iH, iW, iC));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, "y");
+        Map<String, INDArray> actual = runDsp(sd, inputs, "y");
+        assertOutputsMatch("testConv3dKernelSizeDerivedFromWeights", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "conv3d with kD=kH=kW=0 (derive-from-weights) did not compile via OpenVINO -- "
+                        + "the F1 kernel-derivation fix is not being exercised on this path: "
+                        + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    @Test
+    @DisplayName("OpenVINO depthwise_conv2d derives kernel size from the weight tensor when kH/kW<=0")
+    void testDepthwiseConv2dKernelSizeDerivedFromWeights() {
+        int batch = 1, iC = 2, multiplier = 3, iH = 6, iW = 6, kH = 3, kW = 3;
+
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, batch, iC, iH, iW);
+        SDVariable w = sd.var("w", Nd4j.randn(DataType.FLOAT, kH, kW, iC, multiplier).muli(0.1));
+        Conv2DConfig cfg = Conv2DConfig.builder()
+                .kH(0).kW(0).sH(1).sW(1).pH(0).pW(0).dH(1).dW(1)
+                .paddingMode(PaddingMode.VALID)
+                .dataFormat(Conv2DConfig.NCHW)
+                .build();
+        SDVariable y = sd.cnn.depthWiseConv2d("y", x, w, cfg);
+        sd.setOutputs("y");
+
+        Map<String, INDArray> inputs = new LinkedHashMap<>();
+        inputs.put("x", Nd4j.randn(DataType.FLOAT, batch, iC, iH, iW));
+
+        Map<String, INDArray> expected = runEager(sd, inputs, "y");
+        Map<String, INDArray> actual = runDsp(sd, inputs, "y");
+        assertOutputsMatch("testDepthwiseConv2dKernelSizeDerivedFromWeights", expected, actual);
+
+        assertTrue(sd.dsp().segmentCompiledBackend(0).contains("OpenVINO"),
+                "depthwise_conv2d with kH=kW=0 (derive-from-weights) did not compile via OpenVINO -- "
+                        + "the F1 kernel-derivation fix is not being exercised on this path: "
+                        + sd.dsp().segmentCompiledBackend(0));
+    }
+
+    // NOTE: deconv2d/deconv3d also received the same F1 kernel-derivation fix
+    // (ovResolveConvKernel2D/3D), but are deliberately NOT given an analogous
+    // kH=kW=0 (kD=kH=kW=0) test here. Their existing accuracy tests build the weight
+    // tensor in a [iC,oC,kH,kW]-shaped (not [kH,kW,...]-shaped) layout whose relationship
+    // to the native op's actual wFormat=0 raw-index fallback (weights->sizeAt(0/1),
+    // documented in deconv2d.cpp as expecting [kH,kW,oC,iC]) could not be confirmed
+    // from static review within this pass. Zeroing kH/kW on that tensor without
+    // confirming sizeAt(0)/sizeAt(1) actually resolve to the real kH/kW would risk a
+    // test that either crashes for an unrelated shape reason or silently validates the
+    // wrong thing. The fix itself mirrors the already-covered conv2d/conv3d/
+    // depthwise_conv2d pattern exactly (see ovResolveConvKernel2D/3D call sites for
+    // deconv2d/deconv3d), but a dedicated derive-from-weights regression test for these
+    // two ops remains a follow-up once the weight-layout contract is verified empirically.
 }

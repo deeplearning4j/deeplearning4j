@@ -31,19 +31,44 @@
 #include <system/op_boilerplate.h>
 
 
-#if NOT_EXCLUDED(OP_lstmLayer)
+#if NOT_EXCLUDED(OP_lstmLayer) || NOT_EXCLUDED(OP_gru)
 
 #include <execution/Threads.h>
 #include <helpers/MmulHelper.h>
 #include <helpers/ShapeUtils.h>
 #include <ops/declarable/helpers/activations.h>
 #include <ops/declarable/helpers/lstmLayer.h>
+#include <ops/op_types.h>
 #include <system/env_functions.h>
 
 
 namespace sd {
 namespace ops {
 namespace helpers {
+
+// Keep configurable HardSigmoid arithmetic in AggregateType until the final store.
+// Framework transforms/assign own layout mapping and CPU/CUDA memory state.
+template <typename T>
+static void lstmHardSigmoid_(NDArray* x, const float alpha, const float beta, NDArray* z,
+                             const bool derivative) {
+  using AccT = typename simdOps::AggregateType<T>::type;
+  NDArray* work = x->cast(DataTypeUtils::fromT<AccT>());
+  if (derivative) {
+    // Map alpha*x + beta in [0, 1] to [-1, 1]. HardTanhDerivative preserves
+    // the legacy inclusive endpoint convention and also handles negative alpha.
+    ExtraArguments args({2.0 * static_cast<double>(alpha), 2.0 * static_cast<double>(beta) - 1.0});
+    work->applyTransform(transform::Affine, work, &args);
+    work->applyTransform(transform::HardTanhDerivative, work);
+    work->applyScalar(scalar::Multiply, alpha, work);
+  } else {
+    ExtraArguments args({static_cast<double>(alpha), static_cast<double>(beta)});
+    work->applyTransform(transform::Affine, work, &args);
+    ExtraArguments bounds({0.0, 1.0});
+    work->applyTransform(transform::ClipByValue, work, &bounds);
+  }
+  z->assign(work);
+  delete work;
+}
 
 //////////////////////////////////////////////////////////////////////////
 static void applyActivation(NDArray *x, const int opId, const float alpha, const float beta, NDArray* z) {
@@ -74,7 +99,12 @@ static void applyActivation(NDArray *x, const int opId, const float alpha, const
       break;
     }
     case 7:
-      x->applyTransform(transform::HardSigmoid, z);
+      if (alpha == 0.2f && beta == 0.5f) {
+        // Retain the exact existing default arithmetic, including low-precision rounding.
+        x->applyTransform(transform::HardSigmoid, z);
+      } else {
+        BUILD_SINGLE_SELECTOR(x->dataType(), lstmHardSigmoid_, (x, alpha, beta, z, false), SD_FLOAT_TYPES);
+      }
       break;
     case 8:
       x->applyScalar(scalar::ELU, alpha, z);
@@ -110,7 +140,10 @@ static void activationDeriv(NDArray* x, const int opId, const float alpha, const
       x->applyScalar(scalar::LeakyRELUDerivative, alpha, z);
       break;
     case 5:
-      thresholdReluDerivative(x->getContext(), x, alpha, z, z);
+      // This is an activation slope, not a backprop op with an upstream epsilon:
+      // Step(x, alpha) = x > alpha ? 1 : 0, the thresholded-relu slope. It fully writes z
+      // without reading its uninitialized contents.
+      x->applyScalar(scalar::Step, alpha, z);
       break;
     case 6: {
       // Derivative of alpha * tanh(beta * x) = alpha * beta * (1 - tanh(beta*x)^2).
@@ -125,7 +158,12 @@ static void activationDeriv(NDArray* x, const int opId, const float alpha, const
       break;
     }
     case 7:
-      x->applyTransform(transform::HardSigmoidDerivative, z);
+      if (alpha == 0.2f && beta == 0.5f) {
+        // Preserve the legacy default's inclusive +/-2.5 boundary convention.
+        x->applyTransform(transform::HardSigmoidDerivative, z);
+      } else {
+        BUILD_SINGLE_SELECTOR(x->dataType(), lstmHardSigmoid_, (x, alpha, beta, z, true), SD_FLOAT_TYPES);
+      }
       break;
     case 8:
       x->applyScalar(scalar::ELUDerivative, alpha, z);
@@ -147,6 +185,15 @@ static void activationDeriv(NDArray* x, const int opId, const float alpha, const
 }
 
 //////////////////////////////////////////////////////////////////////////
+void lstmLayerActivation(NDArray* x, int opId, float alpha, float beta, NDArray* z) {
+  applyActivation(x, opId, alpha, beta, z);
+}
+
+void lstmLayerActivationDeriv(NDArray* x, int opId, float alpha, float beta, NDArray* z) {
+  activationDeriv(x, opId, alpha, beta, z);
+}
+
+#if NOT_EXCLUDED(OP_lstmLayer)
 static void clipDeriv(const float clipVal, NDArray& c, NDArray& z0, NDArray& z1, NDArray& z2, NDArray& z3) {
   if (clipVal == 0) return;
 
@@ -1435,6 +1482,7 @@ void lstmLayerTimeLoopBp(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b, NDArr
   if (!cI) delete dLdc0;
 }
 
+#endif  // NOT_EXCLUDED(OP_lstmLayer)
 }  // namespace helpers
 }  // namespace ops
 }  // namespace sd

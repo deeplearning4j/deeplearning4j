@@ -23,7 +23,8 @@ import CSdxRuntime
 /// - `mlx`:          Apple MLX (Apple Silicon).
 /// - `armHybrid`:    ARM CPU/GPU hybrid path.
 /// - `nnapi`:        Android NNAPI.
-/// - `hipGraphs`:    AMD ROCm HIP graph capture and replay.
+/// - `hipGraphs`:    Reserved; the HIP backend was removed and this fails closed
+///                   (AMD GPUs run through the ZLUDA CUDA build).
 /// - `levelZero`:    Intel Level Zero mutable command-list replay.
 /// - `vulkan`:       Vulkan compute command-buffer replay.
 /// - `metal`:        Apple Metal indirect command-buffer replay.

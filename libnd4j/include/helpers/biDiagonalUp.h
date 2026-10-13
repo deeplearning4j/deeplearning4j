@@ -33,7 +33,10 @@ class BiDiagonalUp {
  public:
   NDArray _HHmatrix;  // 2D Householder matrix
   NDArray _HHbidiag;  // vector which contains Householder coefficients
-  NDArray _hhCoeffs;  // vector of Householder coefficients
+  // Householder coefficients of the 'u' and 'v' sequences. Each HHsequence keeps a pointer to
+  // its own vector, so both sequences can be alive at once (SVD uses them together).
+  NDArray _hhCoeffsU;
+  NDArray _hhCoeffsV;
 
   /**
    *  constructor

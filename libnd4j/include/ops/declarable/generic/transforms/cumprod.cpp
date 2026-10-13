@@ -70,7 +70,8 @@ DECLARE_TYPES(cumprod) {
       ->setAllowedInputTypes(1, {ALL_INTS})
       ->setAllowedOutputTypes({ALL_FLOATS})
       ->setSameMode(true);
-  getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING);
+  getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING |
+                               OP_TRAIT_HOST_READBACK | OP_TRAIT_OPTIONAL_HOST_TENSOR);
 }
 
 DECLARE_TYPES(cumprod_bp) {
@@ -80,6 +81,7 @@ DECLARE_TYPES(cumprod_bp) {
       ->setAllowedInputTypes(2, {ALL_FLOATS})
       ->setAllowedOutputTypes({ALL_FLOATS})
       ->setSameMode(true);
+  getOpDescriptor()->addTraits(OP_TRAIT_HOST_READBACK | OP_TRAIT_OPTIONAL_HOST_TENSOR);
 }
 
 CUSTOM_OP_IMPL(cumprod_bp, 2, 1, false, 0, 2) {
@@ -95,41 +97,26 @@ CUSTOM_OP_IMPL(cumprod_bp, 2, 1, false, 0, 2) {
 
   if (block.width() > 2) {
     dims = axis->template asVectorT<sd::LongType>();
-    float one = 1.f;
-    OUTPUT_VARIABLE(1)->assign(one);
+    // The axis is a discrete argument: its gradient is zero.
+    OUTPUT_VARIABLE(1)->nullify();
   } else if (int newSize = (block.numI() - 2)) {
     dims.resize(newSize);
 
     for (int e = 0; e < newSize; e++) dims[e] = INT_ARG(e + 2);
   }
 
+  for (size_t e = 0; e < dims.size(); e++)
+    if (dims[e] < 0) dims[e] += input->rankOf();
+
+  // y = cumprod(x). Each y_i depends on x_k with dy_i/dx_k = y_i / x_k, for every i the forward scan
+  // reaches from k, so dL/dx_k = (1 / x_k) * sum of g_i * y_i over those i: a scan of g * y with the
+  // same exclusivity in the opposite direction, divided by x after the scan (as TF's cumprod gradient).
   sd::ops::helpers::prefix(block.launchContext(), scalar::Multiply, input, output, dims, exclusive, reverse);
   NDArray *val = output->dup();
 
   gradOut->applyPairwiseTransform(pairwise::Multiply, output, val);
-  val->applyPairwiseTransform(pairwise::Divide, input, val);
-  if (!exclusive && !reverse) {
-    if (dims.size())
-      sd::ops::helpers::prefix(block.launchContext(), scalar::Add, val, output, dims, true, false);
-    else
-      sd::ops::helpers::prefix(block.launchContext(), scalar::Add, val, output, false, true);
-
-  } else if (!exclusive && reverse) {
-    if (dims.size())
-      sd::ops::helpers::prefix(block.launchContext(), scalar::Add, val, output, dims, false, false);
-    else
-      sd::ops::helpers::prefix(block.launchContext(), scalar::Add, val, output, false, false);
-  } else if (exclusive && !reverse) {
-    if (dims.size())
-      sd::ops::helpers::prefix(block.launchContext(), scalar::Add, val, output, dims, true, true);
-    else
-      sd::ops::helpers::prefix(block.launchContext(), scalar::Add, val, output, true, true);
-  } else {
-    if (dims.size())
-      sd::ops::helpers::prefix(block.launchContext(), scalar::Add, val, output, dims, true, false);
-    else
-      sd::ops::helpers::prefix(block.launchContext(), scalar::Add, val, output, true, false);
-  }
+  sd::ops::helpers::prefix(block.launchContext(), scalar::Add, val, output, dims, exclusive, !reverse);
+  output->applyPairwiseTransform(pairwise::Divide, input, output);
 
   delete val;
 

@@ -8,6 +8,7 @@
  ******************************************************************************/
 
 #include <legacy/NativeOps.h>
+#include <system/common.h>
 #include <ops/declarable/OpRegistrator.h>
 
 #include <vector>

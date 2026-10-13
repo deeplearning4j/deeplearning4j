@@ -106,8 +106,6 @@ static void im2colCudaLauncher(const int blocksPerGrid, const int threadsPerBloc
 void im2col(LaunchContext &context, NDArray&image, NDArray &columns, const LongType kH, const LongType kW,
             const LongType sH, const LongType sW, const LongType pH, const LongType pW, const LongType dH, const LongType dW,
             NDArray&arrZeroPadVal) {
-  PointersManager manager(&context, "im2col");
-
   dim3 im2colDevs = getim2ColLaunchParams(columns);
   NDArray::prepareSpecialUse({&columns}, {&image});
   BUILD_SINGLE_SELECTOR(
@@ -116,8 +114,6 @@ void im2col(LaunchContext &context, NDArray&image, NDArray &columns, const LongT
           image.specialShapeInfo(), columns.specialShapeInfo(), sH, sW, pH, pW, dH, dW, arrZeroPadVal.e<double>(0)),
       SD_FLOAT_TYPES);
   NDArray::registerSpecialUse({&columns}, {&image});
-
-  manager.synchronize();
 }
 
 }  // namespace helpers

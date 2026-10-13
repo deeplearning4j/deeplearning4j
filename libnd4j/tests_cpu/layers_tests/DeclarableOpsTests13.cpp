@@ -1498,8 +1498,8 @@ TEST_F(DeclarableOpsTests13, lstmLayer_6) {
 
 ///////////////////////////////////////////////////////////////////
 TEST_F(DeclarableOpsTests13, lstmLayer_7) {
-#if !defined(HAVE_ONEDNN)
-
+  // Runs on every build: peephole weights (hasPH) make the ENGINE_ONEDNN lstmLayer
+  // PLATFORM_CHECK reject this call, so the native op is exercised with or without oneDNN.
   const int sL = 5;
   const int bS = 2;
   const int nIn = 4;
@@ -1570,13 +1570,10 @@ TEST_F(DeclarableOpsTests13, lstmLayer_7) {
 
   ASSERT_TRUE(expCL.isSameShape(cL));
   ASSERT_TRUE(expCL.equalsTo(cL));
-
-#endif
 }
 
 ///////////////////////////////////////////////////////////////////
 TEST_F(DeclarableOpsTests13, lstmLayer_8) {
-  //    #if !defined(HAVE_ONEDNN)
 
   const int sL = 5;
   const int bS = 2;
@@ -1650,12 +1647,10 @@ TEST_F(DeclarableOpsTests13, lstmLayer_8) {
   ASSERT_TRUE(expCL.isSameShape(cL));
   ASSERT_TRUE(expCL.equalsTo(cL));
 
-  //    #endif
 }
 
 ///////////////////////////////////////////////////////////////////
 TEST_F(DeclarableOpsTests13, lstmLayer_9) {
-  //    #if !defined(HAVE_ONEDNN)
 
   const int sL = 5;
   const int bS = 2;
@@ -1744,12 +1739,10 @@ TEST_F(DeclarableOpsTests13, lstmLayer_9) {
   ASSERT_TRUE(expCL.isSameShape(cL));
   ASSERT_TRUE(expCL.equalsTo(cL));
 
-  //    #endif
 }
 
 ///////////////////////////////////////////////////////////////////
 TEST_F(DeclarableOpsTests13, lstmLayer_10) {
-  //    #if !defined(HAVE_ONEDNN)
 
   const int sL = 6;
   const int bS = 5;
@@ -1835,12 +1828,10 @@ TEST_F(DeclarableOpsTests13, lstmLayer_10) {
   ASSERT_TRUE(expCL.isSameShape(cL));
   ASSERT_TRUE(expCL.equalsTo(cL));
 
-  //    #endif
 }
 
 ///////////////////////////////////////////////////////////////////
 TEST_F(DeclarableOpsTests13, lstmLayer_11) {
-  //    #if !defined(HAVE_ONEDNN)
 
   const int sL = 6;
   const int bS = 5;
@@ -1926,12 +1917,10 @@ TEST_F(DeclarableOpsTests13, lstmLayer_11) {
   ASSERT_TRUE(expCL.isSameShape(cL));
   ASSERT_TRUE(expCL.equalsTo(cL));
 
-  //    #endif
 }
 
 ///////////////////////////////////////////////////////////////////
 TEST_F(DeclarableOpsTests13, lstmLayer_12) {
-  //    #if !defined(HAVE_ONEDNN)
 
   const int sL = 6;
   const int bS = 5;
@@ -2036,7 +2025,6 @@ TEST_F(DeclarableOpsTests13, lstmLayer_12) {
   ASSERT_TRUE(expCL.isSameShape(cL));
   ASSERT_TRUE(expCL.equalsTo(cL));
 
-  //    #endif
 }
 
 ////////////////////////////////////////////////////////////////////
@@ -2647,9 +2635,6 @@ TEST_F(DeclarableOpsTests13, batchnorm_bp_test4) {
 
 ////////////////////////////////////////////////////////////////////
 TEST_F(DeclarableOpsTests13, batchnorm_bp_test5) {
-#if defined(HAVE_CUDNN)
-  return;
-#endif
   NDArray input('c', {2, 4, 2, 2}, FLOAT32);
   NDArray mean('c', {4}, {1.05, 1.15, 1.2, 1.3}, FLOAT32);
   NDArray variance('c', {4}, {0.5, 0.7, 0.9, 1.1}, FLOAT32);
@@ -2691,10 +2676,6 @@ TEST_F(DeclarableOpsTests13, batchnorm_bp_test5) {
 
 ////////////////////////////////////////////////////////////////////
 TEST_F(DeclarableOpsTests13, batchnorm_bp_test6) {
-#if defined(HAVE_CUDNN)
-  return;
-#endif
-
   NDArray input('c', {2, 2, 2, 4}, FLOAT32);
   NDArray mean('c', {4}, {1.05, 1.15, 1.2, 1.3}, FLOAT32);
   NDArray variance('c', {4}, {0.5, 0.7, 0.9, 1.1}, FLOAT32);
@@ -2736,10 +2717,6 @@ TEST_F(DeclarableOpsTests13, batchnorm_bp_test6) {
 
 ////////////////////////////////////////////////////////////////////
 TEST_F(DeclarableOpsTests13, batchnorm_bp_test7) {
-#if defined(HAVE_CUDNN)
-  return;
-#endif
-
   NDArray input('c', {2, 2, 2, 2, 4}, FLOAT32);
   NDArray mean('c', {4}, {1.05, 1.15, 1.2, 1.3}, FLOAT32);
   NDArray variance('c', {4}, {0.5, 0.7, 0.9, 1.1}, FLOAT32);
@@ -2786,10 +2763,6 @@ TEST_F(DeclarableOpsTests13, batchnorm_bp_test7) {
 
 ////////////////////////////////////////////////////////////////////
 TEST_F(DeclarableOpsTests13, batchnorm_bp_test8) {
-#if defined(HAVE_CUDNN)
-  return;
-#endif
-
   NDArray input('c', {2, 4, 2, 2, 2}, FLOAT32);
   NDArray mean('c', {4}, {1.05, 1.15, 1.2, 1.3}, FLOAT32);
   NDArray variance('c', {4}, {0.5, 0.7, 0.9, 1.1}, FLOAT32);

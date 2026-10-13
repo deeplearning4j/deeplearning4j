@@ -23,6 +23,7 @@
 #ifndef __NDARRAY__HPP__
 #define __NDARRAY__HPP__
 #include <cstring>
+#include <limits>
 #include <array/ShapeDescriptor.h>
 #include <helpers/ConstantShapeHelper.h>
 #include <helpers/StringUtils.h>
@@ -54,6 +55,11 @@
 
 #if defined(SD_GCC_FUNCTRACE)
 #include <array/NDArrayLifecycleTracker.h>
+#endif
+
+#if defined(SD_CUDA)
+#include <helpers/DebugHelper.h>
+#include <memory/cuda/CudaMemoryPool.h>
 #endif
 
 namespace sd {
@@ -494,6 +500,11 @@ NDArray::NDArray(char order, std::vector<LongType> &shape,  std::vector<double> 
 }
 
 ////////////////////////////////////////////////////////////////////////
+// Creates an array with other's shape and dtype on new, uninitialized storage; other's elements are not copied.
+// From 4608fae71b until this fix it wrapped other's primary/special pointers instead, which made every caller's
+// "new" array a view of other: batchnorm_bp's x - mean scratch overwrote the input x, cuDNN batchnorm's default
+// gamma and beta overwrote mean, and lstmLayer's backward hidden state overwrote the forward one. ulike() was
+// fixed for the same aliasing by moving off this constructor.
 NDArray::NDArray(NDArray *other, const bool copyStrides, sd::LaunchContext *context) {
   if(Environment::getInstance().isLogNativeNDArrayCreation()) {
     sd_print("NDArray::NDArray(NDArray *other, const bool copyStrides, sd::LaunchContext *context) - constructor 4\n");
@@ -509,12 +520,22 @@ NDArray::NDArray(NDArray *other, const bool copyStrides, sd::LaunchContext *cont
   _isAttached = getContext()->getWorkspace() != nullptr;
 
   if (copyStrides) {
-    auto desc2 = ConstantShapeHelper::getInstance().createFromExisting(other->_shapeInfo);
-    setShapeInfo(desc2);
+    // Keep other's strides but not its view or copy-offset flags: this array owns its storage, and the destructor
+    // does not free the buffer of an array flagged as a view.
+    auto desc = ShapeBuilders::copyShapeInfo(other->_shapeInfo, true, nullptr);
+    ArrayOptions::unsetPropertyBit(desc, ARRAY_IS_VIEW);
+    ArrayOptions::clearAllCopyOffsets(desc);
+    auto constDesc = ConstantShapeHelper::getInstance().bufferForShapeInfo(desc);
+    delete[] desc;
+    // bufferForShapeInfo()->getOrCreate() already called addRef() for the caller.
+    _shapeInfoBuffer = constDesc;
+    _shapeInfo = constDesc->primary();
+    _shapeInfoD = constDesc->special();
   } else {
     auto newDesc = ShapeBuilders::createShapeInfo(other->dataType(), other->ordering(), other->rankOf(),
                                                   other->shapeOf(), getContext()->getWorkspace(), false);
     auto constDesc = ConstantShapeHelper::getInstance().bufferForShapeInfo(newDesc);
+    delete[] newDesc;
     // bufferForShapeInfo()->getOrCreate() already called addRef() for the caller.
     // We take ownership of that reference - no need to addRef() again.
     // Session #223 incorrectly added addRef() here, causing reference leaks.
@@ -524,19 +545,20 @@ NDArray::NDArray(NDArray *other, const bool copyStrides, sd::LaunchContext *cont
 
   }
 
-  int len = isScalar() ? 1 : lengthOf();
   // Use shapeInfo-based emptiness check — do NOT call isEmpty() here.
   // isEmpty() has a fallback: "rank==0 && _buffer==nullptr => empty".
-  // At this point _buffer IS nullptr (not yet assigned from other), so a scalar
+  // At this point _buffer IS nullptr (not yet allocated), so a scalar
   // (rank-0) array would be mis-classified as empty and _buffer would stay null.
   // Use shape::isEmptyConst() (ARRAY_EMPTY flag) + length instead.
   bool shapeIsEmpty = shape::isEmptyConst(_shapeInfo) || shape::length(_shapeInfo) == 0;
   if (!shapeIsEmpty) {
-    _buffer = new DataBuffer(other->getDataBuffer()->primary(),
-                             other->getDataBuffer()->special(),
-                             len * DataTypeUtils::sizeOf(other->dataType()), other->dataType(),
-                             false, false,
-                             getContext()->getWorkspace());
+    // Size the buffer by the element span, not the length: copied strides can be wider than dense ones.
+    LongType span = 1;
+    const LongType rank = shape::rank(_shapeInfo);
+    const LongType *extents = shape::shapeOf(_shapeInfo);
+    const LongType *strides = shape::stride(_shapeInfo);
+    for (LongType i = 0; i < rank; i++) span += (extents[i] - 1) * strides[i];
+    _buffer = new DataBuffer(span * DataTypeUtils::sizeOf(dataType()), dataType(), getContext()->getWorkspace());
     _ownsBuffer = true;
   } else {
     _buffer = nullptr;
@@ -748,12 +770,17 @@ NDArray::NDArray(NDArray &&other) noexcept {
 
   _context = other._context;
   _length = other._length;
+  // A view's element offset into the shared buffer travels with the buffer; dropping it makes a
+  // moved view (for example one returned without NRVO) read from the start of the buffer.
+  _offset = other._offset;
+  _isAttached = other._isAttached;
 
   other._buffer = nullptr;  // Clear source
   other._ownsBuffer = false;  // Source no longer owns
   other._shapeInfoBuffer = nullptr;
   other._shapeInfo = other._shapeInfoD = nullptr;
   other._length = 0;
+  other._offset = 0;
 
 #if defined(SD_GCC_FUNCTRACE)
   creationTrace = StackTrace();
@@ -2067,6 +2094,9 @@ NDArray &NDArray::operator=(NDArray &other) {
       int len = other.isScalar() ? 1 : other.lengthOf();
       _buffer = new DataBuffer(other.getDataBuffer()->dup());
       _ownsBuffer = true;  // We created this buffer, we own it
+      // dup() copies the whole underlying buffer and the shape keeps other's strides, so the
+      // view's elements start at other's offset in the copy as well.
+      _offset = other._offset;
     } else {
       // Manually delete old buffer before assigning new one if we own it
       if (_ownsBuffer) {
@@ -2074,6 +2104,7 @@ NDArray &NDArray::operator=(NDArray &other) {
       }
       _buffer = new DataBuffer();
       _ownsBuffer = true;  // We created this buffer, we own it
+      _offset = 0;
     }
   }
   return *this;
@@ -2405,11 +2436,14 @@ NDArray &NDArray::operator=(NDArray &&other) noexcept {
 
   _context = other._context;
   _length = other._length;
+  _offset = other._offset;
+  _isAttached = other._isAttached;
 
   // Clear moved-from object
   other._shapeInfoBuffer = nullptr;
   other._shapeInfo = other._shapeInfoD = nullptr;
   other._length = 0;
+  other._offset = 0;
 
   return *this;
 }
@@ -2490,6 +2524,7 @@ void NDArray::assign(T &value, bool allowParallelism) {
                                   temp->buffer(), temp->shapeInfo(), temp->specialBuffer(), temp->specialShapeInfo(),
                                   nullptr, allowParallelism);
   registerUse(std::vector<NDArray *>{this}, std::vector<NDArray *>{temp});
+  delete temp;
 }
 
 
@@ -3333,10 +3368,10 @@ sd::LongType NDArray::argMax(std::initializer_list<LongType> dimensions) {
 
 // Validates whether the assignment operation can be performed
 void NDArray::validateAssign(NDArray *thisArray,  NDArray *other) {
-  if (&thisArray == &other) {
-    sd_print("NDArray::assign: this == &other\n");
-    return;
-  }
+  // The scalar assign(T&) needs an lvalue, so assign(0) resolves to assign(NDArray*) with a null source.
+  if (other == nullptr)
+    THROW_EXCEPTION("NDArray::assign: source array is null; a literal 0 binds to assign(NDArray*), zero with nullify()");
+  if (thisArray == other) return;
 
   if (other->isEmpty()) {
     if (!thisArray->isEmpty()) {
@@ -3390,18 +3425,27 @@ static bool isContiguousLayout(const sd::LongType* shapeInfo) {
 
 // Performs the data copy for assignment
 void NDArray::copyDataForAssign(NDArray *thisArray, NDArray *other, const sd::LongType* otherShapeInfo, bool allowParallelism) {
-  if (other->lengthOf() <= 1) {
-    // Simple fix for length <= 1 cases - just use p() which handles offsets correctly
-    if (thisArray->lengthOf() <= 1 && other->lengthOf() <= 1) {
+  if (thisArray->lengthOf() <= 1 && other->lengthOf() <= 1) {
+    // Single element on both sides - p() converts dtypes and handles view offsets
 #if defined(SD_CUDA)
-      // During CUDA graph capture, p() takes the host path: D2H is guarded (skipped),
-      // so scalar->buffer() contains zeros, which are then baked into an H2D graph node.
-      // On every replay that H2D node writes 0.0 to the output, overwriting the actual
-      // computed value (e.g. the SUM loss result written by reduceNumber).
-      // Fix: use the device scalar-copy path instead so the captured node reads the
-      // device value at replay time rather than a baked-in pinned-workspace zero.
-      if (tl_graphExecutionActive) {
-        NDArray::prepareSpecialUse({other}, {thisArray});
+    // During CUDA graph capture, p() takes the host path: D2H is guarded (skipped),
+    // so scalar->buffer() contains zeros, which are then baked into an H2D graph node.
+    // On every replay that H2D node writes 0.0 to the output, overwriting the actual
+    // computed value (e.g. the SUM loss result written by reduceNumber).
+    // Fix: use the device scalar-copy path instead so the captured node reads the
+    // device value at replay time rather than a baked-in pinned-workspace zero.
+    if (tl_graphExecutionActive) {
+      NDArray::prepareSpecialUse({other}, {thisArray});
+      if (thisArray->dataType() != other->dataType()) {
+        // The CUDA scalar kernel reads the scalar operand as the destination type, so a
+        // mixed-dtype CopyPws copies raw bytes; a cast copy converts on the device instead.
+        NativeOpExecutioner::execTransformAny(thisArray->getContext(), transform::AnyOps::Assign,
+                                              thisArray->buffer(), thisArray->shapeInfo(),
+                                              thisArray->specialBuffer(), thisArray->specialShapeInfo(),
+                                              other->buffer(), other->shapeInfo(),
+                                              other->specialBuffer(), other->specialShapeInfo(),
+                                              nullptr, false);
+      } else {
         NativeOpExecutioner::execScalar(thisArray->getContext(), scalar::CopyPws,
                                         other->buffer(), other->shapeInfo(),
                                         other->specialBuffer(), other->specialShapeInfo(),
@@ -3410,40 +3454,33 @@ void NDArray::copyDataForAssign(NDArray *thisArray, NDArray *other, const sd::Lo
                                         thisArray->buffer(), thisArray->shapeInfo(),
                                         thisArray->specialBuffer(), thisArray->specialShapeInfo(),
                                         nullptr, allowParallelism);
-        NDArray::registerSpecialUse({other}, {thisArray});
-        return;
       }
-#endif
-      other->p(0, thisArray);
+      NDArray::registerSpecialUse({other}, {thisArray});
       return;
     }
+#endif
+    other->p(0, thisArray);
+    return;
+  }
 
-    // FIX: prepareSpecialUse takes (writeList, readList)
-    // We are reading from thisArray (source) and writing to other (destination)
-    NDArray::prepareSpecialUse({other}, {thisArray});
+  if (other->lengthOf() <= 1 || thisArray->lengthOf() <= 1) {
+    // One side has a single element: CopyPws broadcasts the source's first element over the
+    // destination. The scalar executors read the scalar operand as the destination dtype, so a
+    // mixed-dtype source is converted first (the same contract as applyScalarArr).
+    NDArray *castedSource = thisArray->dataType() != other->dataType() ? thisArray->cast(other->dataType()) : nullptr;
+    NDArray *scalarSource = castedSource != nullptr ? castedSource : thisArray;
+    // prepare/registerSpecialUse take (writeList, readList): the source is read, the destination written.
+    NDArray::prepareSpecialUse({other}, {scalarSource});
     NativeOpExecutioner::execScalar(thisArray->getContext(), scalar::CopyPws,
                                     other->buffer(), other->shapeInfo(),
                                     other->specialBuffer(), other->specialShapeInfo(),
                                     other->buffer(), other->shapeInfo(),
                                     other->specialBuffer(), other->specialShapeInfo(),
-                                    thisArray->buffer(), thisArray->shapeInfo(),
-                                    thisArray->specialBuffer(), thisArray->specialShapeInfo(),
+                                    scalarSource->buffer(), scalarSource->shapeInfo(),
+                                    scalarSource->specialBuffer(), scalarSource->specialShapeInfo(),
                                     nullptr, allowParallelism);
-    // FIX: registerSpecialUse takes (writeList, readList)
-    NDArray::registerSpecialUse({other}, {thisArray});
-
-  } else if (thisArray->lengthOf() <= 1 && other->lengthOf() > 1) {
-    // Scalar source -> non-scalar destination: broadcast scalar to fill destination
-    NDArray::prepareSpecialUse({other}, {thisArray});
-    NativeOpExecutioner::execScalar(thisArray->getContext(), scalar::CopyPws,
-                                    other->buffer(), other->shapeInfo(),
-                                    other->specialBuffer(), other->specialShapeInfo(),
-                                    other->buffer(), other->shapeInfo(),
-                                    other->specialBuffer(), other->specialShapeInfo(),
-                                    thisArray->buffer(), thisArray->shapeInfo(),
-                                    thisArray->specialBuffer(), thisArray->specialShapeInfo(),
-                                    nullptr, allowParallelism);
-    NDArray::registerSpecialUse({other}, {thisArray});
+    NDArray::registerSpecialUse({other}, {scalarSource});
+    delete castedSource;
 
   } else {
     // Fast path: use memcpy when both arrays are contiguous with same type, length, and order
@@ -3465,7 +3502,9 @@ void NDArray::copyDataForAssign(NDArray *thisArray, NDArray *other, const sd::Lo
       if (srcSpecial != nullptr && dstSpecial != nullptr &&
           thisArray->isActualOnDeviceSide()) {
         size_t bytes = thisArray->lengthOf() * thisArray->sizeOfT();
-        // Use the capture stream during CUDA graph capture, else context stream
+        // The launch stream (the capture stream during CUDA graph capture: captureSafeStream is
+        // the authority), so the copy is ordered with the kernels producing and consuming both
+        // arrays. Through CudaMemoryPool so pool-backed buffers honour allocation readiness.
         cudaStream_t stream = nullptr;
         if (thisArray->getContext() != nullptr && thisArray->getContext()->getCudaStream() != nullptr) {
           stream = *(thisArray->getContext()->getCudaStream());
@@ -3473,13 +3512,36 @@ void NDArray::copyDataForAssign(NDArray *thisArray, NDArray *other, const sd::Lo
         if (stream == nullptr) {
           stream = cudaStreamPerThread;
         }
-        cudaMemcpyAsync(dstSpecial, srcSpecial, bytes, cudaMemcpyDeviceToDevice, stream);
-        other->tickWriteDevice();
+        stream = DebugHelper::captureSafeStream(stream);
+        cudaError_t copyStatus = memory::CudaMemoryPool::memcpyAsync(dstSpecial, srcSpecial, bytes,
+                                                                     cudaMemcpyDeviceToDevice, stream);
+        if (copyStatus != cudaSuccess) {
+          std::string message = std::string("NDArray::assign: device-to-device copy failed: ") +
+                                cudaGetErrorString(copyStatus);
+          THROW_EXCEPTION(message.c_str());
+        }
+        // Same bookkeeping as the kernel paths: dst written on device, src read on device.
+        NDArray::registerSpecialUse({other}, {thisArray});
         return;
       }
     }
 #endif
 
+#if defined(SD_VULKAN)
+    // Vulkan allocations are device-owned; primary storage need not exist even
+    // when the source is host-current. DataBuffer owns the stream/event and
+    // H2D/D2D choice. Its offsets are elements relative to allocation identities,
+    // not shifted specialBuffer pointers, so apply each view offset exactly once.
+    if (canUseFastCopy) {
+      NDArray::prepareSpecialUse({other}, {thisArray});
+      other->dataBuffer()->copyBufferFrom(
+          *thisArray->dataBuffer(),
+          static_cast<size_t>(thisArray->lengthOf()) * thisArray->sizeOfT(),
+          other->offset(), thisArray->offset());
+      NDArray::registerSpecialUse({other}, {thisArray});
+      return;
+    }
+#else
     // Host memcpy fast path (CPU or when device buffers unavailable)
     if (canUseFastCopy && thisArray->isActualOnHostSide() && !thisArray->isView() && !other->isView()) {
       std::memcpy(other->buffer(), thisArray->buffer(), thisArray->lengthOf() * thisArray->sizeOfT());
@@ -3487,6 +3549,7 @@ void NDArray::copyDataForAssign(NDArray *thisArray, NDArray *other, const sd::Lo
       other->syncToDevice();
       return;
     }
+#endif
 
     // General path: use Assign kernel (handles non-contiguous layouts, different strides)
     NDArray::prepareSpecialUse({other}, {thisArray});
@@ -3652,7 +3715,9 @@ NDArray *NDArray::reshape(char order, std::vector<sd::LongType>& shape, bool cop
   if (copyToNewBuff) {
     NDArray* ret = new NDArray(newShapeInfo, true, getContext(), false);
     if(this->isScalar() || this->lengthOf() <= 1) {
-      ret->p(0,this);
+      // copyDataForAssign copies on the device during CUDA graph execution; host p() would read
+      // a stale host value there and bake it into the captured graph. Empty: nothing to copy.
+      if (this->lengthOf() == 1) NDArray::copyDataForAssign(this, ret, ret->shapeInfo(), false);
     } else {
       this->applyTransform(transform::Assign, ret, nullptr);
     }
@@ -5082,7 +5147,10 @@ void NDArray::applyPairwiseTransform(pairwise::Ops op, NDArray *other, NDArray *
       extraParams != nullptr ? extraParams->argumentsAsT(target->dataType()) : nullptr);
 
   NDArray::registerSpecialUse({target}, {this, other});
+#if !defined(SD_CUDA)
+  // CUDA needs no wait: the extra-args device copy is freed stream-ordered on the launch stream.
   if (extraParams != nullptr) synchronize("NDArray::applyPairwiseTransform");
+#endif
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -5165,10 +5233,19 @@ void NDArray::varianceAlongDimension(sd::variance::Ops op, NDArray &target, cons
     NativeOpExecutioner::execSummaryStatsScalar(getContext(), op, buffer(), shapeInfo(), specialBuffer(),
                                                 specialShapeInfo(), nullptr, target.buffer(), target.shapeInfo(),
                                                 target.specialBuffer(), target.specialShapeInfo(), biasCorrected);
-  else {
-    std::vector<sd::LongType> *copy = new std::vector<sd::LongType>(*dimensions);
-    auto pDims = sd::Environment::getInstance().isCPU() ? copy->data() : nullptr;
-    auto packX = sd::ConstantTadHelper::getInstance().tadForDimensions(this->shapeInfo(), copy);
+  else if (this->isEmpty()) {
+    // ConstantTadHelper::tadForDimensions throws "Cannot create TADs for empty array"
+    // unconditionally -- that guard must stay intact. The n==0 identity for both
+    // variance and standard deviation is NaN regardless of biasCorrected (see
+    // SummaryStatsData::variance/varianceBiasCorrected), so write it directly to every
+    // output element instead of ever building a TAD pack. This is the direct-NDArray
+    // path behind Nd4j.std()/varianceAlongDimension with a non-scalar (partial) result.
+    double nanValue = std::numeric_limits<double>::quiet_NaN();
+    target.assign(nanValue);
+  } else {
+    std::vector<sd::LongType> copy(*dimensions);
+    auto pDims = sd::Environment::getInstance().isCPU() ? copy.data() : nullptr;
+    auto packX = sd::ConstantTadHelper::getInstance().tadForDimensions(this->shapeInfo(), &copy);
 
     // Strip keepDims unity dims from target shapeInfo before passing to the kernel,
     // mirroring the logic in reduceAlongDimension (which uses createShapeInfoWithNoUnitiesForReduce).
@@ -5180,7 +5257,7 @@ void NDArray::varianceAlongDimension(sd::variance::Ops op, NDArray &target, cons
     sd::LongType *zShapeInfoD = const_cast<sd::LongType *>(target.specialShapeInfo());
     if (static_cast<size_t>(rankOf()) - dimensions->size() != static_cast<size_t>(target.rankOf())) {
       auto zPack = ConstantShapeHelper::getInstance().createShapeInfoWithNoUnitiesForReduce(
-          target.shapeInfo(), copy, target.getContext()->getWorkspace());
+          target.shapeInfo(), &copy, target.getContext()->getWorkspace());
       zShapeInfoH = const_cast<sd::LongType *>(reinterpret_cast<const sd::LongType *>(zPack->primary()));
       zShapeInfoD = const_cast<sd::LongType *>(reinterpret_cast<const sd::LongType *>(zPack->special()));
     }
@@ -5189,8 +5266,11 @@ void NDArray::varianceAlongDimension(sd::variance::Ops op, NDArray &target, cons
                                           nullptr, target.buffer(), zShapeInfoH, target.specialBuffer(),
                                           zShapeInfoD, pDims, dimensions->size(),
                                           packX->platformShapeInfo(), packX->platformOffsets(), biasCorrected);
-    delete copy;
+#if !defined(SD_CUDA)
+    // CUDA needs no wait: the kernel reads only device TAD/shape buffers (pDims is null there)
+    // and the target is consumed in stream order.
     synchronize("NDArray::varianceAlongDimension");
+#endif
   }
 
   registerUse({&target}, {this});
@@ -5371,8 +5451,11 @@ bool NDArray::equalsTo(NDArray *other, double eps)  {
 #else
     NDArray::registerPrimaryUse({&tmp}, {this, other});
 #endif
+#if !defined(SD_CUDA)
     synchronize("NDArray::equalsTo");
-
+#endif
+    // On CUDA tmp.e() is the host readback: DataBuffer::syncToPrimary waits for the stream that
+    // wrote tmp, and the extra-args copy is freed stream-ordered, so no extra wait is needed.
     if (tmp.e<sd::LongType>(0) != 0) {
       return false;
     }
@@ -6051,7 +6134,10 @@ void NDArray::applyIndexReduce(sd::indexreduce::Ops op, NDArray *target, const s
                                          params, target->buffer(), target->shapeInfo(), target->specialBuffer(),
                                          target->specialShapeInfo(), pDims, copy->size(), packX->platformShapeInfo(),
                                          packX->platformOffsets());
+#if !defined(SD_CUDA)
+    // CUDA needs no wait: device-only inputs (pDims is null there), output consumed in stream order.
     synchronize("NDArray::applyIndexReduce");
+#endif
   }
 
   registerSpecialUse({target}, {this});
@@ -6231,7 +6317,11 @@ void NDArray::reduceAlongDimension(sd::reduce::FloatOps op, NDArray *target, con
                                          nullptr, target->buffer(), zShapeInfoH, target->specialBuffer(), zShapeInfoD,
                                          dims->data(), dims->size());
   }
+#if !defined(SD_CUDA)
+  // CUDA needs no wait: the dims are consumed on the host at launch and the target is consumed in
+  // stream order (host reads go through DataBuffer::syncToPrimary).
   synchronize("NDArray::reduceAlongDimension FloatOps");
+#endif
 
   NDArray::registerSpecialUse({target}, {this});
 }
@@ -6279,7 +6369,10 @@ void NDArray::reduceAlongDimension(sd::reduce::SameOps op, NDArray *target, cons
                                         nullptr, target->buffer(), zShapeInfoH, target->specialBuffer(), zShapeInfoD,
                                         dims->data(), dims->size());
   }
+#if !defined(SD_CUDA)
+  // CUDA needs no wait (see the FloatOps overload).
   synchronize("NDArray::reduceAlongDimension SameOps");
+#endif
 
   NDArray::registerSpecialUse({target}, {this});
 
@@ -6327,7 +6420,10 @@ void NDArray::reduceAlongDimension(sd::reduce::LongOps op, NDArray *target, cons
                                         nullptr, target->buffer(), zShapeInfoH, target->specialBuffer(), zShapeInfoD,
                                         dims->data(), dims->size());
   }
+#if !defined(SD_CUDA)
+  // CUDA needs no wait (see the FloatOps overload).
   synchronize("NDArray::reduceAlongDimension LongOps");
+#endif
 
   NDArray::registerSpecialUse({target}, {this});
 }
@@ -6373,7 +6469,10 @@ void NDArray::reduceAlongDimension(sd::reduce::BoolOps op, NDArray *target, cons
                                         dims->data(), dims->size());
     delete dims;
   }
-  synchronize("NDArray::reduceAlongDimension LongOps");
+#if !defined(SD_CUDA)
+  // CUDA needs no wait (see the FloatOps overload).
+  synchronize("NDArray::reduceAlongDimension BoolOps");
+#endif
 
   NDArray::registerSpecialUse({target}, {this});
 }
@@ -6524,6 +6623,15 @@ void NDArray::p(const sd::LongType i, NDArray *scalar) {
 
   NDArray::preparePrimaryUse({this}, {scalar}, true);
 
+  // Linear index i is logical; map it through this array's own strides so views write the right element.
+  sd::LongType xOffset = 0;
+  if (_length > 1) {
+    const int rank = shape::rank(shapeInfo());
+    sd::LongType coords[SD_MAX_RANK];
+    INDEX2COORDS(i, rank, shape::shapeOf(shapeInfo()), coords);
+    COORDS2INDEX(rank, shape::stride(shapeInfo()), coords, xOffset);
+  }
+
   if (scalar->isS()) {
     switch(scalar->dataType()) {
 #ifdef HAS_UTF8
@@ -6545,75 +6653,11 @@ void NDArray::p(const sd::LongType i, NDArray *scalar) {
         THROW_EXCEPTION("Unknown or unsupported string type");
     }
   } else {
-    switch(scalar->dataType()) {
-#ifdef HAS_FLOAT32
-      case FLOAT32:
-        templatedAssign<float>(buffer(),i,scalar->buffer(),0);
-        break;
-#endif
-#ifdef HAS_DOUBLE
-      case DOUBLE:
-        templatedAssign<double>(buffer(),i,scalar->buffer(),0);
-        break;
-#endif
-#ifdef HAS_FLOAT16
-      case HALF:
-        templatedAssign<float16>(buffer(),i,scalar->buffer(),0);
-        break;
-#endif
-#ifdef HAS_BFLOAT16
-      case BFLOAT16:
-        templatedAssign<bfloat16>(buffer(),i,scalar->buffer(),0);
-        break;
-#endif
-#ifdef HAS_BOOL
-      case BOOL:
-        templatedAssign<bool>(buffer(),i,scalar->buffer(),0);
-        break;
-#endif
-#ifdef HAS_INT8
-      case INT8:
-        templatedAssign<int8_t>(buffer(),i,scalar->buffer(),0);
-        break;
-#endif
-#ifdef HAS_INT16
-      case INT16:
-        templatedAssign<int16_t>(buffer(),i,scalar->buffer(),0);
-        break;
-#endif
-#ifdef HAS_INT32
-      case INT32:
-        templatedAssign<Int32Type>(buffer(),i,scalar->buffer(),0);
-        break;
-#endif
-#ifdef HAS_INT64
-      case INT64:
-        templatedAssign<LongType>(buffer(),i,scalar->buffer(),0);
-        break;
-#endif
-#ifdef HAS_UINT8
-      case UINT8:
-        templatedAssign<uint8_t>(buffer(),i,scalar->buffer(),0);
-        break;
-#endif
-#ifdef HAS_UINT16
-      case UINT16:
-        templatedAssign<uint16_t>(buffer(),i,scalar->buffer(),0);
-        break;
-#endif
-#ifdef HAS_UINT32
-      case UINT32:
-        templatedAssign<uint32_t>(buffer(),i,scalar->buffer(),0);
-        break;
-#endif
-#ifdef HAS_UNSIGNEDLONG
-      case UINT64:
-        templatedAssign<UnsignedLong>(buffer(),i,scalar->buffer(),0);
-        break;
-#endif
-      default:
-        THROW_EXCEPTION("Unsupported numeric type");
-    }
+    if (isS()) THROW_EXCEPTION("NDArray::p(i, NDArray_scalar): can't write a numeric scalar into a string array");
+    // Convert from the scalar's dtype to this array's dtype; a raw copy of the scalar's
+    // bytes would reinterpret them whenever the two dtypes differ.
+    BUILD_DOUBLE_SELECTOR(dataType(), scalar->dataType(), templatedDoubleAssign,
+                          (buffer(), xOffset, scalar->buffer(), 0), SD_COMMON_TYPES_ALL, SD_COMMON_TYPES_ALL);
   }
 
   tickWriteHost();
@@ -6651,10 +6695,16 @@ NDArray::p(const sd::LongType i, const T value) {  // Note: value not NDArray re
                                + std::to_string(i) + " length = " + std::to_string(_length);
     THROW_EXCEPTION(errorMessage.c_str());
   }
+  // Same contract the sibling p(i,j,...)/p(i,j,k,...) overloads below
+  // already use: ensures the primary buffer exists and is current before
+  // this read-modify-write. No-op on CPU and whenever already current.
+  NDArray::preparePrimaryUse({this}, {}, true);
+
   if(isScalar() || this->lengthOf() <= 1) {
     // Direct value assignment, no need for scalar.isS() check
     templatedSet<T, T>(buffer(), i, dataType(), (void*)&value);
     tickWriteHost();
+    NDArray::registerPrimaryUse({this}, {});
     syncToDevice();
     return;
   }
@@ -6681,6 +6731,7 @@ NDArray::p(const sd::LongType i, const T value) {  // Note: value not NDArray re
   }
 
   tickWriteHost();
+  NDArray::registerPrimaryUse({this}, {});
   syncToDevice();
 }
 
@@ -6791,23 +6842,10 @@ void NDArray::p(const sd::LongType i, const sd::LongType j, const sd::LongType k
         THROW_EXCEPTION("Unknown string type");
     }
   } else {
-    // Modified to use both template parameters and match the three-argument version
-    switch(scalar->dataType()) {
-      case FLOAT32:
-        templatedSet<float, float>(buffer(), rp, scalar->buffer());
-        break;
-      case DOUBLE:
-        templatedSet<double, double>(buffer(), rp, scalar->buffer());
-        break;
-      case INT32:
-        templatedSet<int, int>(buffer(), rp, scalar->buffer());
-        break;
-      case INT64:
-        templatedSet<sd::LongType, sd::LongType>(buffer(), rp, scalar->buffer());
-        break;
-      default:
-        THROW_EXCEPTION("Unsupported numeric type");
-    }
+    if (isS()) THROW_EXCEPTION("NDArray::p(i, j, k, l, NDArray_scalar): can't write a numeric scalar into a string array");
+    // Convert from the scalar's dtype to this array's dtype (see p(i, NDArray*)).
+    BUILD_DOUBLE_SELECTOR(dataType(), scalar->dataType(), templatedDoubleAssign,
+                          (buffer(), rp, scalar->buffer(), 0), SD_COMMON_TYPES_ALL, SD_COMMON_TYPES_ALL);
   }
   tickWriteHost();
   NDArray::registerPrimaryUse({this}, {scalar});

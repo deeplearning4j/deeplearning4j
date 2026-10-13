@@ -133,8 +133,6 @@ static void padCudaLauncher(const int blocksPerGrid, const int threadsPerBlock, 
 ///////////////////////////////////////////////////////////////////
 void pad(LaunchContext* context, const int mode, NDArray& input, NDArray& paddings, NDArray& output,
          NDArray& padValue) {
-  PointersManager manager(context, "pad");
-
   NDArray::prepareSpecialUse({&output}, {&input, &paddings, &padValue});
 
   dim3 padLaunch = padDims(output.lengthOf(),output.rankOf());
@@ -150,7 +148,6 @@ void pad(LaunchContext* context, const int mode, NDArray& input, NDArray& paddin
       SD_COMMON_TYPES, SD_INDEXING_TYPES);
 
   NDArray::registerSpecialUse({&output}, {&input, &paddings, &padValue});
-  manager.synchronize();
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////

@@ -24,6 +24,8 @@ import java.util.ArrayList;
 import java.util.List;
 import lombok.AllArgsConstructor;
 import lombok.Getter;
+import org.eclipse.deeplearning4j.llm.generation.sampling.SampledTokenContract;
+import org.nd4j.linalg.api.buffer.DataType;
 
 /**
  * N-gram based speculative token predictor for autoregressive decoding.
@@ -203,20 +205,22 @@ public class NgramSpeculator {
      *         model's correction).
      */
     public static int verifySpeculation(int[] speculativeTokens, float[][] logitsPerPosition) {
+        return verifySpeculation(speculativeTokens, logitsPerPosition, DataType.FLOAT);
+    }
+
+    /**
+     * {@link #verifySpeculation(int[], float[][])} for rows read from a {@code logitsType} buffer.
+     * Selection follows the native {@code token_sample} greedy contract
+     * ({@link SampledTokenContract#greedyArgmax}): a row whose columns are all masked yields the
+     * no-candidate id {@code V}, which never equals a proposed token, so acceptance stops there.
+     */
+    public static int verifySpeculation(int[] speculativeTokens, float[][] logitsPerPosition,
+                                        DataType logitsType) {
         // Position 0 logits predict what the model thinks the next token should be.
         // If it matches speculativeTokens[0], accept and check position 1, etc.
         int accepted = 0;
         for (int i = 0; i < speculativeTokens.length; i++) {
-            // Find argmax of logitsPerPosition[i]
-            float[] logits = logitsPerPosition[i];
-            int modelToken = 0;
-            float maxVal = logits[0];
-            for (int v = 1; v < logits.length; v++) {
-                if (logits[v] > maxVal) {
-                    maxVal = logits[v];
-                    modelToken = v;
-                }
-            }
+            int modelToken = SampledTokenContract.greedyArgmax(logitsPerPosition[i], logitsType);
 
             if (modelToken == speculativeTokens[i]) {
                 accepted++;
@@ -235,18 +239,20 @@ public class NgramSpeculator {
      * right after the last accepted token).</p>
      *
      * @param logitsAtPosition logits at the correction position
-     * @return the correct next token ID
+     * @return the correct next token ID, or {@code logitsAtPosition.length} (the no-candidate
+     *         id {@code V}) when every logit is masked - pass it through
+     *         {@link SampledTokenContract#requireCandidate} before use
      */
     public static int getCorrectionToken(float[] logitsAtPosition) {
-        int maxIdx = 0;
-        float maxVal = logitsAtPosition[0];
-        for (int v = 1; v < logitsAtPosition.length; v++) {
-            if (logitsAtPosition[v] > maxVal) {
-                maxVal = logitsAtPosition[v];
-                maxIdx = v;
-            }
-        }
-        return maxIdx;
+        return getCorrectionToken(logitsAtPosition, DataType.FLOAT);
+    }
+
+    /**
+     * {@link #getCorrectionToken(float[])} for a row read from a {@code logitsType} buffer
+     * (selects the dtype mask sentinel).
+     */
+    public static int getCorrectionToken(float[] logitsAtPosition, DataType logitsType) {
+        return SampledTokenContract.greedyArgmax(logitsAtPosition, logitsType);
     }
 
     /**

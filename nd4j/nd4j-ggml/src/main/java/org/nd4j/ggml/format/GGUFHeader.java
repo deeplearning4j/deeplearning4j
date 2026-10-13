@@ -103,6 +103,8 @@ public class GGUFHeader {
     public static final String KEY_TOKENIZER_EOS_ID = "tokenizer.ggml.eos_token_id";
     public static final String KEY_TOKENIZER_PAD_ID = "tokenizer.ggml.padding_token_id";
     public static final String KEY_TOKENIZER_CHAT_TEMPLATE = "tokenizer.chat_template";
+    public static final String KEY_TOKENIZER_ADD_BOS_TOKEN = "tokenizer.ggml.add_bos_token";
+    public static final String KEY_TOKENIZER_ADD_EOS_TOKEN = "tokenizer.ggml.add_eos_token";
 
     /**
      * Get the model architecture name (e.g., "llama", "bert", "gpt2")
@@ -330,6 +332,27 @@ public class GGUFHeader {
     }
 
     /**
+     * Get the declared {@code add_bos_token} tokenizer flag.
+     *
+     * @return {@code Boolean.TRUE}/{@code Boolean.FALSE} when the model declares the flag,
+     *         or {@code null} when the metadata key is absent (callers must fall back to
+     *         tokenizer-config/post-processor inspection rather than assuming a default)
+     */
+    public Boolean getAddBosToken() {
+        return getMetadataBooleanOrNull(KEY_TOKENIZER_ADD_BOS_TOKEN);
+    }
+
+    /**
+     * Get the declared {@code add_eos_token} tokenizer flag.
+     *
+     * @return {@code Boolean.TRUE}/{@code Boolean.FALSE} when the model declares the flag,
+     *         or {@code null} when the metadata key is absent
+     */
+    public Boolean getAddEosToken() {
+        return getMetadataBooleanOrNull(KEY_TOKENIZER_ADD_EOS_TOKEN);
+    }
+
+    /**
      * Get the explicit attention key dimension (head_dim for K projections).
      * Returns 0 if not specified in metadata.
      */
@@ -487,5 +510,19 @@ public class GGUFHeader {
             return (Boolean) value;
         }
         return defaultValue;
+    }
+
+    /**
+     * Three-state boolean lookup: {@code Boolean.TRUE}/{@code Boolean.FALSE} when the key is
+     * present, or {@code null} when the key is absent. Unlike {@link #getMetadataBoolean(String, boolean)}
+     * this never collapses "absent" into a default, so callers can distinguish "declared false"
+     * from "not declared" and apply their own fallback precedence.
+     */
+    public Boolean getMetadataBooleanOrNull(String key) {
+        Object value = metadata.get(key);
+        if (value instanceof Boolean) {
+            return (Boolean) value;
+        }
+        return null;
     }
 }

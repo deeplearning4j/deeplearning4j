@@ -28,74 +28,23 @@
 namespace sd {
 namespace ops {
 CUSTOM_OP_IMPL(non_max_suppression_overlaps, 2, 1, false, 0, 0) {
-  auto boxes = INPUT_VARIABLE(0);
-  auto scales = INPUT_VARIABLE(1);
-  auto output = OUTPUT_VARIABLE(0);
-  int maxOutputSize;  // = INT_ARG(0);
-  if (block.width() > 2)
-    maxOutputSize = INPUT_VARIABLE(2)->e<LongType>(0);
-  else if (block.getIArguments()->size() == 1)
-    maxOutputSize = INT_ARG(0);
-  else
-    REQUIRE_TRUE(false, 0, "image.non_max_suppression_overlaps: Max output size argument cannot be retrieved.");
-  REQUIRE_TRUE(boxes->rankOf() == 2, 0,
-               "image.non_max_suppression_overlaps: The rank of boxes array should be 2, but %i is given",
-               boxes->rankOf());
-  REQUIRE_TRUE(boxes->sizeAt(0) == boxes->sizeAt(1), 0,
-               "image.non_max_suppression_overlaps: The boxes array should be square, but {%lld, %lld} is given",
-               boxes->sizeAt(0), boxes->sizeAt(1));
-  REQUIRE_TRUE(scales->rankOf() == 1 && scales->lengthOf() == boxes->sizeAt(0), 0,
-               "image.non_max_suppression_overlaps: The rank of scales array should be 1, but %i is given",
-               boxes->rankOf());
-
-
-  double overlapThreshold = 0.5;
-  double scoreThreshold = -DataTypeUtils::infOrMax<double>();
-  if (block.getTArguments()->size() > 0) overlapThreshold = T_ARG(0);
-  if (block.getTArguments()->size() > 1) scoreThreshold = T_ARG(1);
-
-  helpers::nonMaxSuppressionGeneric(block.launchContext(), boxes, scales, maxOutputSize, overlapThreshold,
-                                    scoreThreshold, output);
-  return Status::OK;
+  return helpers::nonMaxSuppressionOp(block, helpers::NmsVariant::OVERLAPS, OUTPUT_VARIABLE(0),
+                                      "non_max_suppression_overlaps");
 }
 
 DECLARE_SHAPE_FN(non_max_suppression_overlaps) {
-  auto in = inputShape->at(0);
-
-  int maxOutputSize;
-  if (block.width() > 2)
-    maxOutputSize = INPUT_VARIABLE(2)->e<LongType>(0);
-  else if (block.getIArguments()->size() == 1)
-    maxOutputSize = INT_ARG(0);
-  else
-    REQUIRE_TRUE(false, 0, "image.non_max_suppression: Max output size argument cannot be retrieved.");
-
-  double overlapThreshold = 0.5;
-  double scoreThreshold = 0.;
-
-  LongType boxSize =
-      helpers::nonMaxSuppressionGeneric(block.launchContext(), INPUT_VARIABLE(0), INPUT_VARIABLE(1), maxOutputSize,
-                                        overlapThreshold, scoreThreshold, nullptr);
-  if (boxSize < maxOutputSize) {
-    maxOutputSize = boxSize;
-  }
-
-  if(shape::isEmptyConst(in)) {
-    std::vector<LongType> shape = {maxOutputSize};
-    return SHAPELIST(ConstantShapeHelper::getInstance().emptyShapeInfoWithShape(DataType::INT32,shape));
-  }
-
-  auto outputShape = ConstantShapeHelper::getInstance().vectorShapeInfo(maxOutputSize, INT64);
-
-  return SHAPELIST(outputShape);
+  return helpers::nonMaxSuppressionShape(inputShape, block, "non_max_suppression_overlaps");
 }
+
 DECLARE_TYPES(non_max_suppression_overlaps) {
-  getOpDescriptor()->addTraits(OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_DYNAMIC_OUTPUT_SIZE);
   getOpDescriptor()
       ->setAllowedInputTypes(0, {ALL_FLOATS})
       ->setAllowedInputTypes(1, {ALL_FLOATS})
       ->setAllowedInputTypes(2, {ALL_INTS})
-      ->setAllowedOutputTypes({ALL_INDICES});
+      ->setAllowedInputTypes(3, {ALL_FLOATS})
+      ->setAllowedInputTypes(4, {ALL_FLOATS})
+      ->setAllowedOutputTypes({INT32});
+  getOpDescriptor()->addTraits(OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_DYNAMIC_OUTPUT_SIZE);
 }
 
 }  // namespace ops

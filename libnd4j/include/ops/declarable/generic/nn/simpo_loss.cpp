@@ -58,12 +58,12 @@ CUSTOM_OP_IMPL(simpo_loss, 2, 1, false, 2, 0) {
     PRAGMA_OMP_PARALLEL_FOR_REDUCTION(+:lossSum)
     for (sd::LongType i = 0; i < batchSize; i++) {
         double diff = beta * (chosenLP->e<double>(i) - rejectedLP->e<double>(i) - gamma);
-        // -log(sigmoid(diff)) = log(1 + exp(-diff))  (numerically stable via softplus)
+        // -log(sigmoid(diff)) = log1p(exp(-diff))  (numerically stable via softplus)
         double val;
         if (diff >= 0.0) {
-            val = sd::math::sd_log<double, double>(1.0 + sd::math::sd_exp<double, double>(-diff));
+            val = sd::math::sd_log1p<double, double>(sd::math::sd_exp<double, double>(-diff));
         } else {
-            val = -diff + sd::math::sd_log<double, double>(1.0 + sd::math::sd_exp<double, double>(diff));
+            val = -diff + sd::math::sd_log1p<double, double>(sd::math::sd_exp<double, double>(diff));
         }
         lossSum += val;
     }

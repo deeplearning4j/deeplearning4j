@@ -288,6 +288,15 @@ public class DefaultMultiBackendWorkspace implements MultiBackendWorkspace {
 
     @Override
     public void prefetchTo(DeviceDescriptor device) {
+        // Honest minimal contract: this implementation has no real cross-device transport
+        // (transferTo/transferToAsync above always throw), so the only prefetch outcome it
+        // can honor is the no-op case already guaranteed by the interface contract — the
+        // device already holding the data, whether as the primary device or because a
+        // per-device layout was already materialized for it. Anything beyond that would
+        // require pretending to move data this class cannot move.
+        if (device.getDeviceId().equals(primaryDevice.getDeviceId()) || hasMemoryOnDevice(device)) {
+            return;
+        }
         if (configuration.isAsyncTransfers()) {
             transferToAsync(primaryDevice, device);
         } else {

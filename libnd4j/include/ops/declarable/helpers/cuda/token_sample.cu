@@ -18,14 +18,18 @@
 
 #include <ops/declarable/helpers/token_sample.h>
 #include <ops/declarable/helpers/sampling_penalties.h>
+#include <ops/declarable/helpers/token_sample_semantics.h>
 #include <array/NDArray.h>
 #include <array/NDArrayFactory.h>
 #include <array/DataTypeUtils.h>
 #include <math/templatemath.h>
 #include <helpers/DebugHelper.h>
+#include <helpers/PointersManager.h>
 #include <cuda_runtime.h>
-#include <curand_kernel.h>
+#include <algorithm>
 #include <cfloat>
+#include <string>
+#include <vector>
 
 #include "execution/cuda/LaunchDims.h"
 
@@ -40,71 +44,34 @@ struct AccType { using type = float; };
 template <>
 struct AccType<double> { using type = double; };
 
-/**
- * SHARED TIE + ABSENT-CANDIDATE CONTRACT (review rounds 6+7): the scalar
- * GREEDY selector must agree with the CPU argmax and the autoregressive
- * decode kernels — larger value wins, EXACT ties resolve to the SMALLER
- * vocabulary index, and a thread that saw NO element carries an ABSENT
- * candidate (index = vocabSize) that can never win. The old finite
- * -DataTypeUtils::max<AccT>() init at index 0 (a) beat very-negative real
- * logits, (b) let an unused thread's synthetic candidate win a masked /
- * extreme-value row ([-inf, -FLT_MAX] selected 0 instead of 1), and (c)
- * kept the left entry on ties. The value of an absent candidate is -inf:
- * the floating maximum-reduction identity (NVIDIA convention).
- */
-template <typename AccT>
-static SD_DEVICE inline bool greedyTakeOther(AccT currentVal, LongType currentIdx,
-                                             AccT otherVal, LongType otherIdx,
-                                             LongType vocabSize) {
-    const bool currentValid = currentIdx < vocabSize;
-    const bool otherValid = otherIdx < vocabSize;
-    if (!otherValid) return false;             // absent candidate never wins
-    if (!currentValid) return true;            // a real candidate beats absent
-    if (otherVal > currentVal) return true;
-    // Exact tie: smaller vocabulary index wins (CPU lowest-index contract).
-    return otherVal == currentVal && otherIdx < currentIdx;
+// The tie + absent-candidate contract (greedyTakeOther) is shared across CPU,
+// CUDA and Vulkan — see token_sample_semantics.h. It is SD_HOST_DEVICE so it
+// is directly callable from device code without a local redefinition here.
+
+// Order-preserving unsigned key for an IEEE-754 value: larger value -> larger
+// key, including across the negative/positive boundary. Used for an EXACT
+// top-k threshold (bit-pattern radix select), which replaces the earlier
+// float-weight bisection that only converged approximately after a fixed
+// number of rounds. Ties in tv produce identical keys, so the "keep iff
+// key(tv) >= thresholdKey" predicate keeps ties exactly as the contract
+// requires.
+static SD_DEVICE inline uint32_t orderedKeyOf(float f) {
+    uint32_t u = __float_as_uint(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+static SD_DEVICE inline uint64_t orderedKeyOf(double f) {
+    uint64_t u = __double_as_longlong(f);
+    return (u & 0x8000000000000000ULL) ? ~u : (u | 0x8000000000000000ULL);
 }
 
-// Kernel: greedy argmax — one block per batch element, threads cooperate via shared mem reduction
-template <typename T>
-static SD_KERNEL __launch_bounds__(256, 2) void greedyArgmaxKernel(const void* vlogits,
-                                          void* voutput,
-                                          const LongType vocabSize,
-                                          const LongType rowStride,
-                                          const LongType elemStride,
-                                          const LongType rowOffset) {
-    using AccT = typename AccType<T>::type;
-
-    extern __shared__ char sharedMem[];
-    auto sMaxVal = reinterpret_cast<AccT*>(sharedMem);
-    auto sMaxIdx = reinterpret_cast<LongType*>(sMaxVal + blockDim.x);
-
-    auto logits = reinterpret_cast<const T*>(vlogits);
-    auto output = reinterpret_cast<LongType*>(voutput);
-
-    LongType batchIdx = blockIdx.x;
-    LongType baseOffset = batchIdx * rowStride + rowOffset;
-
-    AccT localMax;
-    LongType localIdx;
-    if (threadIdx.x < vocabSize) {
-        localMax = static_cast<AccT>(logits[baseOffset + threadIdx.x * elemStride]);
-        localIdx = threadIdx.x;
-        for (LongType v = threadIdx.x + blockDim.x; v < vocabSize; v += blockDim.x) {
-            AccT val = static_cast<AccT>(logits[baseOffset + v * elemStride]);
-            // Strict > keeps the LOWEST index on ties (CPU parity).
-            if (val > localMax) {
-                localMax = val;
-                localIdx = v;
-            }
-        }
-    } else {
-        // ABSENT candidate (thread saw no element): -inf identity + invalid
-        // index = vocabSize; can never beat a real candidate (round 7).
-        localMax = -sd::DataTypeUtils::infOrMax<AccT>();
-        localIdx = vocabSize;
-    }
-
+// Greedy block reduction: every thread stores its (value, index) candidate, the
+// block folds them under greedyTakeOther (larger value, then LOWER index; an
+// absent candidate - index >= vocabSize - never wins), and slot 0 holds the
+// block winner. greedyTakeOther is order-independent, so any partition of a row
+// (threads, split blocks, merge) yields the serial-scan result.
+template <typename AccT>
+static SD_DEVICE void greedyBlockReduce(AccT* sMaxVal, LongType* sMaxIdx, AccT localMax, LongType localIdx,
+                                        const LongType vocabSize) {
     sMaxVal[threadIdx.x] = localMax;
     sMaxIdx[threadIdx.x] = localIdx;
     __syncthreads();
@@ -120,17 +87,158 @@ static SD_KERNEL __launch_bounds__(256, 2) void greedyArgmaxKernel(const void* v
         }
         __syncthreads();
     }
+}
+
+// Greedy scan of columns [begin, end) of one row. ABSENT candidate identity:
+// -inf + invalid index = vocabSize; it can never beat a real candidate. A masked
+// column (tokenSampleIsMasked) is never a candidate, so a thread that saw only
+// masked columns (or none) stays absent and an all-masked row returns vocabSize.
+// The optional token mask (maskWords != nullptr) is read in the same pass: a
+// cleared column reads as the dtype sentinel (tokenSampleMaskedRead), so it is
+// skipped exactly like a stored sentinel -- no masked copy, no extra launch.
+template <typename T, typename AccT>
+static SD_DEVICE void greedyScanColumns(const T* logits, const LongType baseOffset, const LongType elemStride,
+                                        const LongType begin, const LongType end, const LongType vocabSize,
+                                        const int32_t* maskWords, const LongType maskBase,
+                                        const LongType maskWordStride,
+                                        AccT& localMax, LongType& localIdx) {
+    localMax = -sd::DataTypeUtils::infOrMax<AccT>();
+    localIdx = vocabSize;
+    for (LongType v = begin + threadIdx.x; v < end; v += blockDim.x) {
+        AccT val = tokenSampleMaskedRead<T, AccT>(logits[baseOffset + v * elemStride],
+                                                  tokenSampleMaskAllows(maskWords, maskBase, maskWordStride, v));
+        // Ascending v: greedyTakeOther keeps the LOWEST index on ties (CPU parity).
+        if (!tokenSampleIsMasked<T>(val) && greedyTakeOther(localMax, localIdx, val, v, vocabSize)) {
+            localMax = val;
+            localIdx = v;
+        }
+    }
+}
+
+// Kernel: greedy argmax — one block per batch element, threads cooperate via shared mem reduction.
+// Used when the batch alone fills the grid (or the row is too short to split).
+template <typename T>
+static SD_KERNEL __launch_bounds__(256, 2) void greedyArgmaxKernel(const void* vlogits,
+                                          void* voutput,
+                                          const LongType vocabSize,
+                                          const LongType rowStride,
+                                          const LongType elemStride,
+                                          const LongType rowOffset,
+                                          const LongType outputStride,
+                                          const int32_t* maskWords,
+                                          const LongType maskRowStride,
+                                          const LongType maskWordStride) {
+    using AccT = typename AccType<T>::type;
+
+    extern __shared__ char sharedMem[];
+    auto sMaxVal = reinterpret_cast<AccT*>(sharedMem);
+    auto sMaxIdx = reinterpret_cast<LongType*>(sMaxVal + blockDim.x);
+
+    auto logits = reinterpret_cast<const T*>(vlogits);
+    auto output = reinterpret_cast<LongType*>(voutput);
+
+    LongType batchIdx = blockIdx.x;
+    LongType baseOffset = batchIdx * rowStride + rowOffset;
+
+    AccT localMax;
+    LongType localIdx;
+    greedyScanColumns<T, AccT>(logits, baseOffset, elemStride, 0, vocabSize, vocabSize,
+                               maskWords, batchIdx * maskRowStride, maskWordStride, localMax, localIdx);
+    greedyBlockReduce<AccT>(sMaxVal, sMaxIdx, localMax, localIdx, vocabSize);
 
     if (threadIdx.x == 0)
-        output[batchIdx] = sMaxIdx[0];
+        output[batchIdx * outputStride] = sMaxIdx[0];
 }
+
+// Split-row greedy, stage 1: block (c, b) reduces the contiguous column chunk
+// [c * chunkLen, min(V, (c + 1) * chunkLen)) of row b to one (value, index)
+// partial in partialVal/partialIdx[b * gridDim.x + c]. Lets a small batch (decode
+// batch 1 with a 50k-260k vocabulary) spread its row over many SMs instead of
+// streaming it through one block.
+template <typename T>
+static SD_KERNEL __launch_bounds__(256, 2) void greedyArgmaxSplitKernel(const void* vlogits,
+                                               typename AccType<T>::type* partialVal,
+                                               LongType* partialIdx,
+                                               const LongType vocabSize,
+                                               const LongType rowStride,
+                                               const LongType elemStride,
+                                               const LongType rowOffset,
+                                               const LongType chunkLen,
+                                               const int32_t* maskWords,
+                                               const LongType maskRowStride,
+                                               const LongType maskWordStride) {
+    using AccT = typename AccType<T>::type;
+
+    extern __shared__ char sharedMem[];
+    auto sMaxVal = reinterpret_cast<AccT*>(sharedMem);
+    auto sMaxIdx = reinterpret_cast<LongType*>(sMaxVal + blockDim.x);
+
+    auto logits = reinterpret_cast<const T*>(vlogits);
+    const LongType chunk = blockIdx.x;
+    const LongType batchIdx = blockIdx.y;
+    const LongType baseOffset = batchIdx * rowStride + rowOffset;
+    const LongType begin = chunk * chunkLen;
+    const LongType end = sd::math::sd_min<LongType>(vocabSize, begin + chunkLen);
+
+    AccT localMax;
+    LongType localIdx;
+    greedyScanColumns<T, AccT>(logits, baseOffset, elemStride, begin, end, vocabSize,
+                               maskWords, batchIdx * maskRowStride, maskWordStride, localMax, localIdx);
+    greedyBlockReduce<AccT>(sMaxVal, sMaxIdx, localMax, localIdx, vocabSize);
+
+    if (threadIdx.x == 0) {
+        const LongType slot = batchIdx * static_cast<LongType>(gridDim.x) + chunk;
+        partialVal[slot] = sMaxVal[0];
+        partialIdx[slot] = sMaxIdx[0];
+    }
+}
+
+// Split-row greedy, stage 2: block b folds the `splits` partials of row b under
+// the same greedyTakeOther rule and writes the token (vocabSize when every
+// partial is absent, i.e. the whole row is masked).
+template <typename AccT>
+static SD_KERNEL __launch_bounds__(256, 2) void greedyArgmaxMergeKernel(const AccT* partialVal,
+                                               const LongType* partialIdx,
+                                               void* voutput,
+                                               const LongType splits,
+                                               const LongType vocabSize,
+                                               const LongType outputStride) {
+    extern __shared__ char sharedMem[];
+    auto sMaxVal = reinterpret_cast<AccT*>(sharedMem);
+    auto sMaxIdx = reinterpret_cast<LongType*>(sMaxVal + blockDim.x);
+
+    auto output = reinterpret_cast<LongType*>(voutput);
+    const LongType batchIdx = blockIdx.x;
+
+    AccT localMax = -sd::DataTypeUtils::infOrMax<AccT>();
+    LongType localIdx = vocabSize;
+    for (LongType c = threadIdx.x; c < splits; c += blockDim.x) {
+        const AccT val = partialVal[batchIdx * splits + c];
+        const LongType idx = partialIdx[batchIdx * splits + c];
+        if (greedyTakeOther(localMax, localIdx, val, idx, vocabSize)) {
+            localMax = val;
+            localIdx = idx;
+        }
+    }
+    greedyBlockReduce<AccT>(sMaxVal, sMaxIdx, localMax, localIdx, vocabSize);
+
+    if (threadIdx.x == 0)
+        output[batchIdx * outputStride] = sMaxIdx[0];
+}
+
+// Cross-block staging region of the context reduction buffer: bytes [0, 65536),
+// below the legacy last-block ticket at tc[16384] (reduce_same.cu). Stream-ordered
+// like every legacy multi-block reduction that stages partials there.
+static constexpr LongType kGreedySplitStagingBytes = 65536;
+// A split block must scan at least this many columns per thread; below that the
+// merge launch costs more than the extra parallelism buys.
+static constexpr LongType kGreedySplitMinColumnsPerThread = 8;
 
 // Kernel: temperature + top-k + top-p (nucleus) filtered multinomial sampling.
 // One block per batch element. Mirrors the CPU pipeline in cpu/token_sample.cpp exactly:
-//   temp-scale -> top-k (keep k largest) -> softmax -> top-p (nucleus) -> renormalize -> sample.
-// Operates in unnormalized softmax-weight space w(v)=exp(tv-rowMax), tv=logit*invTemp (so max w=1);
-// the top-k and top-p thresholds are found by block-cooperative binary search, so no scratch
-// buffer is required. (top-k / top-p were previously ignored on the CUDA path.)
+//   temp-scale -> top-k (keep k largest, EXACT, ties kept) -> softmax -> top-p (nucleus,
+//   mass cutoff, ties kept) -> renormalize -> sample (shared uniform draw, index-order CDF scan).
+// Weight space is w(v)=exp(tv-rowMax), tv=saturate(logit*invTemp) (so max w=1).
 template <typename T>
 static SD_KERNEL __launch_bounds__(256, 2) void tempTopKTopPSampleKernel(const void* vlogits,
                                                void* voutput,
@@ -141,8 +249,12 @@ static SD_KERNEL __launch_bounds__(256, 2) void tempTopKTopPSampleKernel(const v
                                                const float invTemp,
                                                const int topK,
                                                const float topP,
-                                               const LongType seed) {
+                                               const LongType rootSeed,
+                                               const int32_t* maskWords,
+                                               const LongType maskRowStride,
+                                               const LongType maskWordStride) {
     using AccT = typename AccType<T>::type;
+    using KeyT = decltype(orderedKeyOf(AccT(0)));
 
     extern __shared__ char sharedMem[];
     AccT* sdata = reinterpret_cast<AccT*>(sharedMem);
@@ -153,15 +265,32 @@ static SD_KERNEL __launch_bounds__(256, 2) void tempTopKTopPSampleKernel(const v
 
     LongType b = blockIdx.x;
     LongType baseOffset = b * rowStride + rowOffset;
+    const LongType maskBase = b * maskRowStride;
 
     // Widen scalar params once
     AccT invTempAcc = static_cast<AccT>(invTemp);
     AccT topPAcc    = static_cast<AccT>(topP);
 
+    // The raw logit of column v, or the dtype sentinel where the optional token
+    // mask clears it (tokenSampleMaskedRead) -- bit-identical to sampling a copy
+    // holding that sentinel, without materializing it.
+    auto rawAt = [&](LongType v) {
+        return tokenSampleMaskedRead<T, AccT>(logits[baseOffset + v * elemStride],
+                                              tokenSampleMaskAllows(maskWords, maskBase, maskWordStride, v));
+    };
+
+    // tv = saturate((AccT)logit * invTemp) (tokenSampleTemperatureScale): the
+    // finite AccT range, so an unmasked FLOAT -FLT_MAX at temperature < 1 stays
+    // -FLT_MAX instead of -inf, rowMax stays finite and its weight is exp(0) = 1
+    // (no -inf - -inf = NaN, no V). The mask test stays on the raw logit.
+    auto tvAt = [&](LongType v) {
+        return tokenSampleTemperatureScale<AccT>(rawAt(v), invTempAcc);
+    };
+
     // Phase 1: rowMax of temperature-scaled logits (numerical stability)
     AccT localMax = -sd::DataTypeUtils::max<AccT>();
     for (LongType v = threadIdx.x; v < vocabSize; v += blockDim.x) {
-        AccT tv = static_cast<AccT>(logits[baseOffset + v * elemStride]) * invTempAcc;
+        AccT tv = tvAt(v);
         if (tv > localMax) localMax = tv;
     }
     sdata[threadIdx.x] = localMax;
@@ -174,17 +303,23 @@ static SD_KERNEL __launch_bounds__(256, 2) void tempTopKTopPSampleKernel(const v
     AccT rowMax = sdata[0];
     __syncthreads();
 
-    // Phase 2: top-k weight threshold wKthr (keep w >= wKthr) via binary search on count >= k.
-    // w(v) = exp(tv - rowMax) lies in (0, 1].
-    AccT wKthr = static_cast<AccT>(0.0);
-    if (topK > 0 && topK < vocabSize) {
-        AccT lo = static_cast<AccT>(0.0), hi = static_cast<AccT>(1.0);
-        for (int iter = 0; iter < 32; iter++) {
-            AccT mid = (lo + hi) * static_cast<AccT>(0.5);
+    // Phase 2: EXACT top-k key threshold. Build, bit by bit (MSB first), the
+    // largest key K such that count(elements whose key(tv) >= K) >= topK —
+    // a block-cooperative radix select over the order-preserving bit pattern
+    // of tv. Unlike a float-value bisection (which only converges
+    // approximately after a fixed round count), this is exact: it locks onto
+    // the real k-th-largest tv's key, and every tv tied with it shares that
+    // key, so ties are kept by construction.
+    const bool topKActive = (topK > 0 && topK < vocabSize);
+    KeyT kThrKey = static_cast<KeyT>(0);
+    if (topKActive) {
+        constexpr int kKeyBits = static_cast<int>(sizeof(KeyT) * 8);
+        for (int bit = kKeyBits - 1; bit >= 0; bit--) {
+            KeyT candidate = kThrKey | (static_cast<KeyT>(1) << bit);
             int localCount = 0;
             for (LongType v = threadIdx.x; v < vocabSize; v += blockDim.x) {
-                AccT w = sd::math::sd_exp<AccT, AccT>(static_cast<AccT>(logits[baseOffset + v * elemStride]) * invTempAcc - rowMax);
-                if (w >= mid) localCount++;
+                AccT tv = tvAt(v);
+                if (orderedKeyOf(tv) >= candidate) localCount++;
             }
             sidata[threadIdx.x] = localCount;
             __syncthreads();
@@ -195,15 +330,28 @@ static SD_KERNEL __launch_bounds__(256, 2) void tempTopKTopPSampleKernel(const v
             }
             int total = sidata[0];
             __syncthreads();
-            if (total >= topK) { wKthr = mid; lo = mid; } else { hi = mid; }
+            if (total >= topK) kThrKey = candidate;
         }
     }
+
+    // Masked columns (tokenSampleIsMasked on the raw logit) weigh EXACTLY 0 and
+    // are never kept; sd_exp's [-88, 88] input clamp would otherwise give them
+    // exp(-88). They cannot move rowMax or the top-k key threshold: a masked tv
+    // is below every unmasked tv, so both are the unmasked-only values.
+    auto maskedAt = [&](LongType v) {
+        return tokenSampleIsMasked<T>(rawAt(v));
+    };
+    auto weightOf = [&](bool masked, AccT tv) {
+        return masked ? static_cast<AccT>(0.0) : sd::math::sd_exp<AccT, AccT>(tv - rowMax);
+    };
 
     // sumK = total weight kept by top-k (renormalization base for top-p)
     AccT localSumK = static_cast<AccT>(0.0);
     for (LongType v = threadIdx.x; v < vocabSize; v += blockDim.x) {
-        AccT w = sd::math::sd_exp<AccT, AccT>(static_cast<AccT>(logits[baseOffset + v * elemStride]) * invTempAcc - rowMax);
-        if (w >= wKthr) localSumK += w;
+        AccT tv = tvAt(v);
+        if (!topKActive || orderedKeyOf(tv) >= kThrKey) {
+            localSumK += weightOf(maskedAt(v), tv);
+        }
     }
     sdata[threadIdx.x] = localSumK;
     __syncthreads();
@@ -215,17 +363,21 @@ static SD_KERNEL __launch_bounds__(256, 2) void tempTopKTopPSampleKernel(const v
     AccT sumK = sdata[0];
     __syncthreads();
 
-    // Phase 3: top-p (nucleus) weight threshold over the top-k-renormalized distribution.
+    // Phase 3: top-p (nucleus) weight threshold over the top-k survivors —
+    // smallest descending-mass prefix reaching topP*sumK; boundary weight is
+    // the cutoff (ties at that weight are kept via the >= test below).
     AccT pThr = static_cast<AccT>(0.0);
     if (topPAcc > static_cast<AccT>(0.0) && topPAcc < static_cast<AccT>(1.0) && sumK > static_cast<AccT>(0.0)) {
         AccT lo = static_cast<AccT>(0.0), hi = static_cast<AccT>(1.0);
         for (int iter = 0; iter < 32; iter++) {
             AccT mid = (lo + hi) * static_cast<AccT>(0.5);
-            AccT thr = sd::math::sd_max<AccT>(mid, wKthr);
             AccT localKept = static_cast<AccT>(0.0);
             for (LongType v = threadIdx.x; v < vocabSize; v += blockDim.x) {
-                AccT w = sd::math::sd_exp<AccT, AccT>(static_cast<AccT>(logits[baseOffset + v * elemStride]) * invTempAcc - rowMax);
-                if (w >= thr) localKept += w;
+                AccT tv = tvAt(v);
+                if (!topKActive || orderedKeyOf(tv) >= kThrKey) {
+                    AccT w = weightOf(maskedAt(v), tv);
+                    if (w >= mid) localKept += w;
+                }
             }
             sdata[threadIdx.x] = localKept;
             __syncthreads();
@@ -240,13 +392,21 @@ static SD_KERNEL __launch_bounds__(256, 2) void tempTopKTopPSampleKernel(const v
         }
     }
 
-    AccT finalThr = sd::math::sd_max<AccT>(wKthr, pThr);
+    // Combined "kept" predicate for sampling: unmasked AND top-k (exact key
+    // test) AND top-p (weight >= pThr; pThr stays 0 when top-p is inactive).
+    // The explicit !masked term matters: with pThr == 0 a 0-weight column
+    // would otherwise pass, and a u == 0 target would pick it.
+    auto isKept = [&](bool masked, AccT tv, AccT w) {
+        return !masked && (!topKActive || orderedKeyOf(tv) >= kThrKey) && w >= pThr;
+    };
 
     // sumFinal = renormalization mass over the kept (top-k ∩ top-p) set
     AccT localFinal = static_cast<AccT>(0.0);
     for (LongType v = threadIdx.x; v < vocabSize; v += blockDim.x) {
-        AccT w = sd::math::sd_exp<AccT, AccT>(static_cast<AccT>(logits[baseOffset + v * elemStride]) * invTempAcc - rowMax);
-        if (w >= finalThr) localFinal += w;
+        AccT tv = tvAt(v);
+        const bool masked = maskedAt(v);
+        AccT w = weightOf(masked, tv);
+        if (isKept(masked, tv, w)) localFinal += w;
     }
     sdata[threadIdx.x] = localFinal;
     __syncthreads();
@@ -258,37 +418,48 @@ static SD_KERNEL __launch_bounds__(256, 2) void tempTopKTopPSampleKernel(const v
     AccT sumFinal = sdata[0];
     __syncthreads();
 
-    // Phase 4: thread 0 samples from the kept, renormalized distribution via CDF scan.
+    // Phase 4: thread 0 samples from the kept, renormalized distribution via
+    // the shared uniform draw and an index-order CDF scan (bit-identical to
+    // CPU/Vulkan for the same rootSeed/row): target = u*keptMass; take the
+    // first kept token whose running mass reaches target; fallback is the
+    // kept argmax under greedyTakeOther.
     if (threadIdx.x == 0) {
-        curandState state;
-        curand_init(static_cast<unsigned long long>(seed + b), 0ULL, 0ULL, &state);
-        // curand_uniform returns float by API design; product widens to AccT
-        AccT target = static_cast<AccT>(curand_uniform(&state)) * sumFinal;
+        AccT target = static_cast<AccT>(tokenSampleUniform(rootSeed, b, kTokenSampleDrawTarget)) * sumFinal;
 
         AccT cumSum = static_cast<AccT>(0.0);
-        LongType sampled = -1;
+        LongType sampled = vocabSize;
         for (LongType v = 0; v < vocabSize; v++) {
-            AccT w = sd::math::sd_exp<AccT, AccT>(static_cast<AccT>(logits[baseOffset + v * elemStride]) * invTempAcc - rowMax);
-            if (w >= finalThr) {
+            AccT tv = tvAt(v);
+            const bool masked = maskedAt(v);
+            AccT w = weightOf(masked, tv);
+            if (isKept(masked, tv, w)) {
                 cumSum += w;
                 if (cumSum >= target) { sampled = v; break; }
             }
         }
-        if (sampled < 0) {
-            // Numerical guard: fall back to the argmax of the kept set.
-            AccT bestW = static_cast<AccT>(-1.0);
+        if (sampled >= vocabSize) {
+            // Numerical guard: fall back to the kept argmax under the shared
+            // greedy tie/absent-candidate rule. Nothing kept (an all-masked
+            // row) leaves vocabSize.
+            AccT bestW = -sd::DataTypeUtils::infOrMax<AccT>();
+            LongType bestIdx = vocabSize;
             for (LongType v = 0; v < vocabSize; v++) {
-                AccT w = sd::math::sd_exp<AccT, AccT>(static_cast<AccT>(logits[baseOffset + v * elemStride]) * invTempAcc - rowMax);
-                if (w >= finalThr && w > bestW) { bestW = w; sampled = v; }
+                AccT tv = tvAt(v);
+                const bool masked = maskedAt(v);
+                AccT w = weightOf(masked, tv);
+                if (isKept(masked, tv, w) && greedyTakeOther<AccT>(bestW, bestIdx, w, v, vocabSize)) {
+                    bestW = w;
+                    bestIdx = v;
+                }
             }
-            if (sampled < 0) sampled = 0;
+            sampled = bestIdx;
         }
         output[b] = sampled;
     }
 }
 
 template <typename T>
-static void tokenSampleLauncher(NDArray* logits, NDArray* output,
+static void tokenSampleLauncher(NDArray* logits, NDArray* output, NDArray* mask,
                                  double temperature, int topK, double topP,
                                  LongType seed, LaunchContext* context) {
     auto stream = context->getCudaStream();
@@ -327,25 +498,89 @@ static void tokenSampleLauncher(NDArray* logits, NDArray* output,
 
     bool greedy = (temperature <= 0.0 && topK <= 0 && topP <= 0.0);
 
+    // Zero rows: nothing to select and a zero-block launch is invalid.
+    if (batch <= 0) return;
+
+    // Optional token mask (device words; the caller's prepareSpecialUse made
+    // them current on this stream). nullptr allows every column.
+    TokenSampleMaskLayout maskLayout;
+    const char* maskError = "";
+    if (!resolveTokenSampleMask(mask, batch, vocabSize, maskLayout, &maskError)) THROW_EXCEPTION(maskError);
+    const int32_t* maskWords = mask == nullptr ? nullptr : reinterpret_cast<const int32_t*>(mask->specialBuffer());
+
     dim3 launchDims = getLaunchDims("token_sample");
-    size_t sharedSize = launchDims.y * (sizeof(typename AccType<T>::type) + sizeof(LongType));
+    // Both kernels below run blockDim-halving tree reductions (token_sample_semantics.h).
+    if (!tokenSampleBlockIsValid(static_cast<LongType>(launchDims.y))) {
+        std::string msg = "tokenSample: token_sample block size " + std::to_string(launchDims.y) +
+                          " must be a power of two in [1, 256]";
+        THROW_EXCEPTION(msg.c_str());
+    }
+    using AccT = typename AccType<T>::type;
+    size_t sharedSize = launchDims.y * (sizeof(AccT) + sizeof(LongType));
+    // Rank-0 output (rank-1 logits) has one element; otherwise honor the output's own stride.
+    const LongType outputStride = output->rankOf() > 0 ? output->stridesOf()[0] : 0;
 
     if (greedy) {
-        greedyArgmaxKernel<T><<<batch, launchDims.y, sharedSize, *stream>>>(
-            logits->specialBuffer(), output->specialBuffer(),
-            vocabSize, rowStride, elemStride, rowOffset);
-        DebugHelper::checkGlobalErrorCode("greedyArgmax failed");
+        // Split each row over several blocks when the batch alone cannot fill the
+        // token_sample grid cap (launchDims.x): decode batch 1 would otherwise stream
+        // its whole 50k-260k row through one block on one SM, which is slower than
+        // the multi-block argmax index reduction it replaces. The split count is
+        // bounded by the grid cap, by the minimum per-thread work, by the staging
+        // region, and by the CUDA grid-y limit for the batch dimension.
+        const LongType threads = static_cast<LongType>(launchDims.y);
+        const LongType gridCap = static_cast<LongType>(launchDims.x);
+        void* staging = context->getReductionPointer();
+        LongType splits = 1;
+        if (staging != nullptr && gridCap > 1 && batch <= 65535) {
+            const LongType minColumnsPerBlock = threads * kGreedySplitMinColumnsPerThread;
+            const LongType byWork = vocabSize / minColumnsPerBlock;
+            const LongType byGrid = gridCap / batch;
+            const LongType partialBytes = static_cast<LongType>(sizeof(AccT) + sizeof(LongType));
+            const LongType byStaging = kGreedySplitStagingBytes / (partialBytes * batch);
+            splits = sd::math::sd_max<LongType>(
+                1, sd::math::sd_min<LongType>(byWork, sd::math::sd_min<LongType>(byGrid, byStaging)));
+        }
+
+        if (splits <= 1) {
+            greedyArgmaxKernel<T><<<batch, launchDims.y, sharedSize, *stream>>>(
+                logits->specialBuffer(), output->specialBuffer(),
+                vocabSize, rowStride, elemStride, rowOffset, outputStride,
+                maskWords, maskLayout.rowStride, maskLayout.wordStride);
+            DebugHelper::checkGlobalErrorCode("greedyArgmax failed");
+        } else {
+            const LongType chunkLen = (vocabSize + splits - 1) / splits;
+            const LongType numPartials = batch * splits;
+            // Values first, then the 8-byte aligned index array; both inside the staging region.
+            auto partialVal = reinterpret_cast<AccT*>(staging);
+            const LongType idxByteOffset = ((numPartials * static_cast<LongType>(sizeof(AccT)) + 7) / 8) * 8;
+            auto partialIdx = reinterpret_cast<LongType*>(reinterpret_cast<int8_t*>(staging) + idxByteOffset);
+
+            dim3 splitGrid(static_cast<unsigned int>(splits), static_cast<unsigned int>(batch), 1);
+            greedyArgmaxSplitKernel<T><<<splitGrid, launchDims.y, sharedSize, *stream>>>(
+                logits->specialBuffer(), partialVal, partialIdx,
+                vocabSize, rowStride, elemStride, rowOffset, chunkLen,
+                maskWords, maskLayout.rowStride, maskLayout.wordStride);
+            DebugHelper::checkGlobalErrorCode("greedyArgmaxSplit failed");
+
+            greedyArgmaxMergeKernel<AccT><<<batch, launchDims.y, sharedSize, *stream>>>(
+                partialVal, partialIdx, output->specialBuffer(), splits, vocabSize, outputStride);
+            DebugHelper::checkGlobalErrorCode("greedyArgmaxMerge failed");
+        }
     } else {
-        float invTemp = (temperature > 0.0) ? static_cast<float>(1.0 / temperature) : 1.0f;
-        LongType actualSeed = (seed > 0) ? seed : static_cast<LongType>(clock());
+        // invTemp by multiply (never divide), and the seed resolved ONCE per
+        // call on the host — no more clock()-based seeding. Both rules are
+        // shared with CPU and Vulkan (token_sample_semantics.h).
+        float invTemp = tokenSampleInverseTemperature(temperature);
+        LongType rootSeed = resolveTokenSampleSeed(seed);
         size_t smShared = launchDims.y * sizeof(typename AccType<T>::type);
 
         // Full pipeline: temperature + top-k + top-p (nucleus) filtered multinomial sampling,
-        // matching CPU token_sample. (top-k / top-p were previously ignored on the CUDA path.)
+        // matching CPU token_sample.
         tempTopKTopPSampleKernel<T><<<batch, launchDims.y, smShared, *stream>>>(
             logits->specialBuffer(), output->specialBuffer(),
             vocabSize, rowStride, elemStride, rowOffset,
-            invTemp, topK, static_cast<float>(topP), actualSeed);
+            invTemp, topK, static_cast<float>(topP), rootSeed,
+            maskWords, maskLayout.rowStride, maskLayout.wordStride);
         DebugHelper::checkGlobalErrorCode("tempTopKTopPSample failed");
     }
 }
@@ -355,9 +590,125 @@ void tokenSample(NDArray* logits, NDArray* output,
                      LongType seed, LaunchContext* context) {
     NDArray::prepareSpecialUse({output}, {logits});
     BUILD_SINGLE_SELECTOR(logits->dataType(), tokenSampleLauncher,
-                          (logits, output, temperature, topK, topP, seed, context),
+                          (logits, output, nullptr, temperature, topK, topP, seed, context),
                           SD_FLOAT_TYPES);
     NDArray::registerSpecialUse({output}, {logits});
+}
+
+void tokenSampleMasked(NDArray* logits, NDArray* output, NDArray* mask,
+                       double temperature, int topK, double topP,
+                       LongType seed, LaunchContext* context) {
+    if (mask == nullptr) {
+        tokenSample(logits, output, temperature, topK, topP, seed, context);
+        return;
+    }
+    // The mask rides into the greedy / sampling kernels themselves: no masked
+    // copy of the logits and no extra launch.
+    NDArray::prepareSpecialUse({output}, {logits, mask});
+    BUILD_SINGLE_SELECTOR(logits->dataType(), tokenSampleLauncher,
+                          (logits, output, mask, temperature, topK, topP, seed, context),
+                          SD_FLOAT_TYPES);
+    NDArray::registerSpecialUse({output}, {logits, mask});
+}
+
+// Fused copy + token mask (token_sample.h applyTokenSampleMask), ONE grid-stride
+// launch. Out of place: one thread per element of the [batch, seqLen, vocab]
+// index space writes target = source, except the cleared columns of the last
+// sequence position, which get the sentinel (this replaces the filter ops'
+// assign, so the mask costs no extra launch). In place: one thread per
+// last-position element writes only the cleared columns.
+template <typename T>
+static SD_KERNEL void applyTokenSampleMaskKernel(const void* vsource, void* vtarget,
+                                                 const int32_t* maskWords,
+                                                 const LongType maskRowStride,
+                                                 const LongType maskWordStride,
+                                                 const LongType batch,
+                                                 const LongType seqLen,
+                                                 const LongType vocabSize,
+                                                 const LongType sBatch, const LongType sSeq, const LongType sElem,
+                                                 const LongType tBatch, const LongType tSeq, const LongType tElem,
+                                                 const bool inPlace) {
+    auto source = reinterpret_cast<const T*>(vsource);
+    auto target = reinterpret_cast<T*>(vtarget);
+    const T sentinel = static_cast<T>(-sd::DataTypeUtils::infOrMax<T>());
+    const LongType positions = inPlace ? 1 : seqLen;
+    const LongType work = batch * positions * vocabSize;
+    const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+    for (LongType linear = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; linear < work;
+         linear += step) {
+        const LongType v = linear % vocabSize;
+        const LongType rowIndex = linear / vocabSize;
+        const LongType b = rowIndex / positions;
+        const LongType s = inPlace ? seqLen - 1 : rowIndex % positions;
+        const bool allowed = s != seqLen - 1 ||
+                             tokenSampleMaskAllows(maskWords, b * maskRowStride, maskWordStride, v);
+        const LongType dst = b * tBatch + s * tSeq + v * tElem;
+        if (inPlace) {
+            if (!allowed) target[dst] = sentinel;
+        } else {
+            target[dst] = allowed ? source[b * sBatch + s * sSeq + v * sElem] : sentinel;
+        }
+    }
+}
+
+template <typename T>
+static void applyTokenSampleMaskLauncher(NDArray* source, NDArray* target, NDArray* mask,
+                                         LaunchContext* context) {
+    const int rank = source->rankOf();
+    const bool inPlace = source == target;
+    const LongType batch = rank == 1 ? 1 : source->sizeAt(0);
+    const LongType seqLen = rank == 3 ? source->sizeAt(1) : 1;
+    const LongType vocabSize = source->sizeAt(rank - 1);
+    if (batch <= 0 || seqLen <= 0 || vocabSize <= 0) return;  // zero work: nothing to launch.
+
+    TokenSampleMaskLayout layout;
+    const char* error = "";
+    if (!resolveTokenSampleMask(mask, batch, vocabSize, layout, &error)) THROW_EXCEPTION(error);
+
+    const LongType* ss = source->stridesOf();
+    const LongType* ts = target->stridesOf();
+    const LongType work = batch * (inPlace ? 1 : seqLen) * vocabSize;
+
+    auto stream = context->getCudaStream();
+    // The token_sample grid-stride geometry suppressStopTokensKernel uses.
+    dim3 launchDims = getLaunchDims("token_sample");
+    const int threads = static_cast<int>(launchDims.y);
+    const LongType maxBlocks = static_cast<LongType>(launchDims.x);
+    if (threads <= 0 || maxBlocks <= 0) {
+        THROW_EXCEPTION("applyTokenSampleMask: invalid token_sample launch dimensions");
+    }
+    const int blocks = static_cast<int>(std::min(maxBlocks, (work + threads - 1) / threads));
+    applyTokenSampleMaskKernel<T><<<blocks, threads, 0, *stream>>>(
+        source->specialBuffer(), target->specialBuffer(),
+        reinterpret_cast<const int32_t*>(mask->specialBuffer()), layout.rowStride, layout.wordStride,
+        batch, seqLen, vocabSize,
+        rank == 1 ? 0 : ss[0], rank == 3 ? ss[1] : 0, ss[rank - 1],
+        rank == 1 ? 0 : ts[0], rank == 3 ? ts[1] : 0, ts[rank - 1],
+        inPlace);
+    DebugHelper::checkGlobalErrorCode("applyTokenSampleMask failed");
+}
+
+void applyTokenSampleMask(NDArray* source, NDArray* target, NDArray* mask, LaunchContext* context) {
+    if (mask == nullptr) {
+        if (source != target) target->assign(source);
+        return;
+    }
+    const int rank = source->rankOf();
+    if (rank < 1 || rank > 3) THROW_EXCEPTION("applyTokenSampleMask: logits must be rank 1, 2 or 3");
+    if (source != target) {
+        bool sameShape = target->rankOf() == rank && target->dataType() == source->dataType();
+        for (int d = 0; sameShape && d < rank; d++) sameShape = target->sizeAt(d) == source->sizeAt(d);
+        if (!sameShape) {
+            THROW_EXCEPTION("applyTokenSampleMask: source and target must have the same shape and dtype");
+        }
+        NDArray::prepareSpecialUse({target}, {source, mask});
+    } else {
+        // In place only cleared columns are written; the rest must stay current.
+        NDArray::prepareSpecialUse({target}, {target, mask});
+    }
+    BUILD_SINGLE_SELECTOR(source->dataType(), applyTokenSampleMaskLauncher, (source, target, mask, context),
+                          SD_FLOAT_TYPES);
+    NDArray::registerSpecialUse({target}, {source, mask});
 }
 
 void tokenSampleWithPenalties(NDArray* logits, NDArray* output,
@@ -407,22 +758,39 @@ static bool shouldSuppressStopTokens(const TokenSampleConfig& config) {
         && config.stopTokenCount > 0;
 }
 
+// ONE launch for any stop-id count: the ids live in a device-resident table
+// uploaded by PointersManager::replicatePointer -- a stream-ordered
+// CudaMemoryPool allocation on the context stream (capture workspace plus
+// pinned host staging under CUDA graph capture, the LaunchContext workspace when
+// one is attached), copied on that same stream and released stream-ordered by
+// ~PointersManager. No per-call cudaMalloc, no synchronization, no chunking.
+//
+// One thread per (row, stop id) pair, grid-stride over batch x stopCount.
+// Ids outside [0, vocabSize) are skipped (the CPU loop's rule; the launcher
+// already drops them, the kernel keeps the guard). Several ids that name the
+// same column store the same sentinel, so duplicates are benign.
 template <typename T>
-static SD_KERNEL void suppressOneStopTokenKernel(void* vlogits,
-                                                 const int stopId,
-                                                 const LongType batch,
-                                                 const LongType vocabSize,
-                                                 const LongType rowStride,
-                                                 const LongType elemStride,
-                                                 const LongType rowOffset) {
-    if (stopId < 0 || stopId >= vocabSize) return;
+static SD_KERNEL void suppressStopTokensKernel(void* vlogits,
+                                               const int* stopIds,
+                                               const LongType stopCount,
+                                               const LongType batch,
+                                               const LongType vocabSize,
+                                               const LongType rowStride,
+                                               const LongType elemStride,
+                                               const LongType rowOffset) {
     auto logits = reinterpret_cast<T*>(vlogits);
-    LongType b = blockIdx.x * blockDim.x + threadIdx.x;
-    if (b >= batch) return;
-    LongType base = b * rowStride + rowOffset;
-    // -inf sentinel (infOrMax = +inf for float/double, +max for half/bf16) to match the
-    // generation subsystem's -infinity masking convention.
-    logits[base + static_cast<LongType>(stopId) * elemStride] = static_cast<T>(-sd::DataTypeUtils::infOrMax<T>());
+    const LongType work = batch * stopCount;
+    const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+    for (LongType linearIndex = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+         linearIndex < work; linearIndex += step) {
+        const LongType b = linearIndex / stopCount;
+        const int stopId = stopIds[linearIndex % stopCount];
+        if (stopId < 0 || stopId >= vocabSize) continue;
+        // -inf sentinel (infOrMax = +inf for float/double, +max for half/bf16) to match the
+        // generation subsystem's -infinity masking convention.
+        logits[b * rowStride + rowOffset + static_cast<LongType>(stopId) * elemStride] =
+            static_cast<T>(-sd::DataTypeUtils::infOrMax<T>());
+    }
 }
 
 template <typename T>
@@ -460,20 +828,40 @@ static void suppressStopTokensLauncher(NDArray* logits, const TokenSampleConfig&
         rowOffset = (seqLen - 1) * strides[1];
     }
 
+    if (batch <= 0 || vocabSize <= 0) return;  // zero work: nothing to launch.
+
+    // The ids the step masks: in [0, vocabSize), configured order (the Vulkan
+    // activeStopIds selection). Nothing in range: zero work, no upload, no launch.
+    std::vector<int> activeIds;
+    activeIds.reserve(static_cast<size_t>(config.stopTokenCount));
+    for (int i = 0; i < config.stopTokenCount; i++) {
+        const int id = config.stopTokenIds[i];
+        if (id >= 0 && static_cast<LongType>(id) < vocabSize) activeIds.push_back(id);
+    }
+    if (activeIds.empty()) return;
+
     auto stream = context->getCudaStream();
     dim3 launchDims = getLaunchDims("token_sample");
-    int threads = static_cast<int>(launchDims.y);
-    int blocks = static_cast<int>((batch + threads - 1) / threads);
-    for (int i = 0; i < config.stopTokenCount; i++) {
-        suppressOneStopTokenKernel<T><<<blocks, threads, 0, *stream>>>(
-            logits->specialBuffer(), config.stopTokenIds[i], batch, vocabSize,
-            rowStride, elemStride, rowOffset);
-        DebugHelper::checkGlobalErrorCode("suppressOneStopToken failed");
+    const int threads = static_cast<int>(launchDims.y);
+    const LongType maxBlocks = static_cast<LongType>(launchDims.x);
+    if (threads <= 0 || maxBlocks <= 0) {
+        THROW_EXCEPTION("suppressStopTokens: invalid token_sample launch dimensions");
     }
+
+    const LongType stopCount = static_cast<LongType>(activeIds.size());
+    PointersManager manager(context, "suppressStopTokens");
+    auto deviceIds = reinterpret_cast<const int*>(
+        manager.replicatePointer(activeIds.data(), activeIds.size() * sizeof(int)));
+
+    const LongType work = batch * stopCount;
+    const int blocks = static_cast<int>(std::min(maxBlocks, (work + threads - 1) / threads));
+    suppressStopTokensKernel<T><<<blocks, threads, 0, *stream>>>(
+        logits->specialBuffer(), deviceIds, stopCount, batch, vocabSize, rowStride, elemStride, rowOffset);
+    DebugHelper::checkGlobalErrorCode("suppressStopTokens failed");
 }
 
-static void suppressStopTokens(NDArray* logits, const TokenSampleConfig& config,
-                               LaunchContext* context) {
+void suppressStopTokens(NDArray* logits, const TokenSampleConfig& config,
+                        LaunchContext* context) {
     if (!shouldSuppressStopTokens(config)) return;
     NDArray::prepareSpecialUse({logits}, {logits});
     BUILD_SINGLE_SELECTOR(logits->dataType(), suppressStopTokensLauncher,
@@ -493,7 +881,8 @@ void tokenSamplePolicy(NDArray* logits, NDArray* output,
                        NDArray* inputIds,
                        const TokenSampleConfig& config,
                        TokenSampleResult* result,
-                       LaunchContext* context) {
+                       LaunchContext* context,
+                       const graph::GraphCompilationPolicy& /*compilationPolicy: source-built kernels*/) {
     const int strategy = resolveScalarStrategy(config);
     const bool scalar = config.batchMax == 1 && config.windowMax == 1
                         && config.activeBatch == 1 && config.activeWindow == 1;

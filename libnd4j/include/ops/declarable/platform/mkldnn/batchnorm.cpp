@@ -82,6 +82,18 @@ static void batchnormMKLDNN(NDArray* x, NDArray* mean, NDArray* variance, NDArra
   // Use actual input data type - OneDNN supports f32, bf16, f16 for batch normalization
   dnnl::memory::data_type type = getOneDnnDataType(x->dataType());
 
+  // oneDNN's batch_normalization primitive requires Mean/Variance/ScaleShift to be
+  // FLOAT32 regardless of src/dst dtype (oneDNN batch_normalization.md "Data Type
+  // Support": Source/Destination accept f32/bf16/f16, but Mean/Variance/ScaleShift
+  // are always f32). mean/variance/weights are BF16/HALF here whenever x is
+  // (PLATFORM_CHECK requires all inputs to match x's dtype), so when needed we
+  // build FLOAT32 shadow copies below for the dnnl::memory bindings only -- this
+  // is a contract conversion into the dtype oneDNN actually requires, not a
+  // fallback. They are deleted at the end of this function, after execute().
+  NDArray* meanF32 = nullptr;
+  NDArray* varianceF32 = nullptr;
+  NDArray* weightsF32 = nullptr;
+
   // indicate whether gamma or/and beta are given
   auto flags =
       dnnl::normalization_flags::use_global_stats;  // don't calculate the mean and variance for each mini-batch
@@ -146,17 +158,59 @@ static void batchnormMKLDNN(NDArray* x, NDArray* mean, NDArray* variance, NDArra
       onednnUtils::loadDataToMklStream(*z, engine, stream, z_user_md, op_ff_prim_desc.dst_desc(), args[DNNL_ARG_DST]);
 
   // mean
-  auto mean_mkl_mem = dnnl::memory(op_ff_prim_desc.mean_desc(), engine, const_cast<void*>(mean->buffer()));
+  if (mean->dataType() != DataType::FLOAT32) {
+    std::vector<sd::LongType> statsShape = {mean->lengthOf()};
+    meanF32 = new NDArray(mean->ordering(), statsShape, DataType::FLOAT32, mean->getContext());
+    meanF32->assign(mean);
+  }
+  auto mean_mkl_mem = dnnl::memory(op_ff_prim_desc.mean_desc(), engine,
+                                   const_cast<void*>(meanF32 != nullptr ? meanF32->buffer() : mean->buffer()));
   args[DNNL_ARG_MEAN] = mean_mkl_mem;
 
   // variance
-  auto var_mkl_mem = dnnl::memory(op_ff_prim_desc.variance_desc(), engine, const_cast<void*>(variance->buffer()));
+  if (variance->dataType() != DataType::FLOAT32) {
+    std::vector<sd::LongType> statsShape = {variance->lengthOf()};
+    varianceF32 = new NDArray(variance->ordering(), statsShape, DataType::FLOAT32, variance->getContext());
+    varianceF32->assign(variance);
+  }
+  auto var_mkl_mem =
+      dnnl::memory(op_ff_prim_desc.variance_desc(), engine,
+                   const_cast<void*>(varianceF32 != nullptr ? varianceF32->buffer() : variance->buffer()));
   args[DNNL_ARG_VARIANCE] = var_mkl_mem;
 
-  // gamma and beta (and their gradients) if they are present
+  // gamma and beta if they are present.
+  // OneDNN 3.x split the legacy combined use_scale_shift weights buffer into separate
+  // DNNL_ARG_SCALE / DNNL_ARG_SHIFT arguments (dnnl_types.h: "A special mnemonic for
+  // scale/shift argument of normalization primitives" -- this applies to ALL
+  // normalization primitives, not just layer_norm; see layer_norm.cpp's identical
+  // DNNL_ARG_SCALE/DNNL_ARG_SHIFT usage for the sibling primitive). `weights` here is
+  // the combined [2, iC] buffer built by PLATFORM_IMPL: row 0 is gamma (scale), row 1
+  // is beta (shift), contiguous in C order. Passing it as a single DNNL_ARG_WEIGHTS
+  // buffer (the old 2.x use_scale_shift contract) does not match what the
+  // use_scale|use_shift-flagged primitive expects at execute() time -- the primitive
+  // descriptor is created successfully (the flags are valid), but execute() then fails
+  // with "could not execute a primitive" because the args map is missing the args the
+  // primitive actually needs (DNNL_ARG_SCALE/DNNL_ARG_SHIFT) and has an extra one it
+  // doesn't (DNNL_ARG_WEIGHTS).
   if (weights != nullptr) {
-    auto w_mkl_mem = dnnl::memory(op_ff_prim_desc.weights_desc(), engine, const_cast<void*>(weights->buffer()));
-    args[DNNL_ARG_WEIGHTS] = w_mkl_mem;
+    dnnl::memory::desc scale_md = op_ff_prim_desc.query_md(dnnl::query::exec_arg_md, DNNL_ARG_SCALE);
+    dnnl::memory::desc shift_md = op_ff_prim_desc.query_md(dnnl::query::exec_arg_md, DNNL_ARG_SHIFT);
+
+    if (weights->dataType() != DataType::FLOAT32) {
+      std::vector<sd::LongType> wShape = {2, iC};
+      weightsF32 = new NDArray(weights->ordering(), wShape, DataType::FLOAT32, weights->getContext());
+      weightsF32->assign(weights);
+    }
+    NDArray* scaleShift = weightsF32 != nullptr ? weightsF32 : weights;
+
+    void* gammaPtr = const_cast<void*>(scaleShift->buffer());
+    void* betaPtr = scaleShift->bufferWithOffset(iC);
+
+    auto scale_mem = dnnl::memory(scale_md, engine, gammaPtr);
+    args[DNNL_ARG_SCALE] = scale_mem;
+
+    auto shift_mem = dnnl::memory(shift_md, engine, betaPtr);
+    args[DNNL_ARG_SHIFT] = shift_mem;
   }
 
   // run calculations
@@ -168,6 +222,9 @@ static void batchnormMKLDNN(NDArray* x, NDArray* mean, NDArray* variance, NDArra
 
   stream.wait();
 
+  delete meanF32;
+  delete varianceF32;
+  delete weightsF32;
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -188,6 +245,18 @@ static void batchnormBpMKLDNN(NDArray* x, NDArray* mean, NDArray* variance, NDAr
 
   // Use actual input data type - OneDNN supports f32, bf16, f16 for batch normalization backward
   dnnl::memory::data_type type = getOneDnnDataType(x->dataType());
+
+  // Same oneDNN f32-only Mean/Variance/ScaleShift contract as the forward pass
+  // (see batchnormMKLDNN() above). mean/variance/weights stay at x's dtype
+  // throughout this function because the manual second-order correction terms
+  // below broadcast them against x-dtype arrays (xMinusMean, dfdm, dfdv, ...);
+  // these FLOAT32 shadows exist only to satisfy the primitive's exec args and
+  // are deleted right after execute()/stream.wait(), before that manual math
+  // runs. dLdW is allocated FLOAT32 by the caller already (it is write-only
+  // here, so no shadow is needed for it).
+  NDArray* meanF32 = nullptr;
+  NDArray* varianceF32 = nullptr;
+  NDArray* weightsF32 = nullptr;
 
   // indicate whether gamma or/and beta are given
   auto flags =
@@ -263,24 +332,64 @@ static void batchnormBpMKLDNN(NDArray* x, NDArray* mean, NDArray* variance, NDAr
                                    args[DNNL_ARG_DIFF_DST]);
 
   // mean
-  auto mean_mkl_mem = dnnl::memory(op_bp_prim_desc.mean_desc(), engine, const_cast<void*>(mean->buffer()));
+  if (mean->dataType() != DataType::FLOAT32) {
+    std::vector<sd::LongType> statsShape = {mean->lengthOf()};
+    meanF32 = new NDArray(mean->ordering(), statsShape, DataType::FLOAT32, mean->getContext());
+    meanF32->assign(mean);
+  }
+  auto mean_mkl_mem = dnnl::memory(op_bp_prim_desc.mean_desc(), engine,
+                                   const_cast<void*>(meanF32 != nullptr ? meanF32->buffer() : mean->buffer()));
   args[DNNL_ARG_MEAN] = mean_mkl_mem;
 
   // variance
-  auto var_mkl_mem = dnnl::memory(op_bp_prim_desc.variance_desc(), engine, const_cast<void*>(variance->buffer()));
+  if (variance->dataType() != DataType::FLOAT32) {
+    std::vector<sd::LongType> statsShape = {variance->lengthOf()};
+    varianceF32 = new NDArray(variance->ordering(), statsShape, DataType::FLOAT32, variance->getContext());
+    varianceF32->assign(variance);
+  }
+  auto var_mkl_mem =
+      dnnl::memory(op_bp_prim_desc.variance_desc(), engine,
+                   const_cast<void*>(varianceF32 != nullptr ? varianceF32->buffer() : variance->buffer()));
   args[DNNL_ARG_VARIANCE] = var_mkl_mem;
 
   // dLdI
   auto dLdI_user_mem = onednnUtils::loadDataToMklStream(*dLdI, engine, stream, dLdI_user_md,
                                                         op_bp_prim_desc.diff_src_desc(), args[DNNL_ARG_DIFF_SRC]);
 
-  // gamma and beta (and their gradients) if they are present
+  // gamma and the gamma/beta gradients if they are present.
+  // Same OneDNN 3.x use_scale|use_shift split as the forward pass above: the combined
+  // DNNL_ARG_WEIGHTS/DNNL_ARG_DIFF_WEIGHTS contract is the old 2.x use_scale_shift
+  // convention and does not match this primitive's actual execute() args.
+  // Beta is not a backward input: batch_normalization_bwd_pd_t::n_inputs() is
+  // 4 + workspace + use_scale(), so passing DNNL_ARG_SHIFT makes execute() fail its
+  // input count check.
   if (weights != nullptr) {
-    auto w_mkl_mem = dnnl::memory(op_bp_prim_desc.weights_desc(), engine, const_cast<void*>(weights->buffer()));
-    args[DNNL_ARG_WEIGHTS] = w_mkl_mem;
+    dnnl::memory::desc scale_md = op_bp_prim_desc.query_md(dnnl::query::exec_arg_md, DNNL_ARG_SCALE);
+    dnnl::memory::desc diffScale_md = op_bp_prim_desc.query_md(dnnl::query::exec_arg_md, DNNL_ARG_DIFF_SCALE);
+    dnnl::memory::desc diffShift_md = op_bp_prim_desc.query_md(dnnl::query::exec_arg_md, DNNL_ARG_DIFF_SHIFT);
 
-    auto dLdW_mkl_mem = dnnl::memory(op_bp_prim_desc.weights_desc(), engine, dLdW->buffer());
-    args[DNNL_ARG_DIFF_WEIGHTS] = dLdW_mkl_mem;
+    // weights (gamma/beta) is read-only here; build an FLOAT32 shadow when it
+    // isn't already FLOAT32. dLdW is write-only and is already allocated
+    // FLOAT32 by the caller (PLATFORM_IMPL(batchnorm_bp)), so it needs no shadow.
+    if (weights->dataType() != DataType::FLOAT32) {
+      std::vector<sd::LongType> wShape = {2, iC};
+      weightsF32 = new NDArray(weights->ordering(), wShape, DataType::FLOAT32, weights->getContext());
+      weightsF32->assign(weights);
+    }
+    NDArray* scaleShift = weightsF32 != nullptr ? weightsF32 : weights;
+
+    void* gammaPtr = const_cast<void*>(scaleShift->buffer());
+    void* dLdGammaPtr = dLdW->buffer();
+    void* dLdBetaPtr = dLdW->bufferWithOffset(iC);
+
+    auto scale_mem = dnnl::memory(scale_md, engine, gammaPtr);
+    args[DNNL_ARG_SCALE] = scale_mem;
+
+    auto diffScale_mem = dnnl::memory(diffScale_md, engine, dLdGammaPtr);
+    args[DNNL_ARG_DIFF_SCALE] = diffScale_mem;
+
+    auto diffShift_mem = dnnl::memory(diffShift_md, engine, dLdBetaPtr);
+    args[DNNL_ARG_DIFF_SHIFT] = diffShift_mem;
   }
 
   // run calculations
@@ -292,6 +401,12 @@ static void batchnormBpMKLDNN(NDArray* x, NDArray* mean, NDArray* variance, NDAr
 
   stream.wait();
 
+  // The FLOAT32 shadows were only needed to satisfy the primitive's exec args
+  // above; the manual second-order correction math below uses the original
+  // (possibly BF16/HALF) mean/variance/weights parameters directly.
+  delete meanF32;
+  delete varianceF32;
+  delete weightsF32;
 
   // notations:
   // f = g * (gamma * ((x - m) / (v + eps)^0.5) + beta) -> means dLdO * ff_output
@@ -316,56 +431,66 @@ static void batchnormBpMKLDNN(NDArray* x, NDArray* mean, NDArray* variance, NDAr
   // dLdI = gamma * (  stdInv * -g_sum/N + (2/N) * dfdv * (dvdm/2  + (x - m))  )
 
   std::vector<sd::LongType> axes = isNCHW ? std::vector<sd::LongType>{1} : std::vector<sd::LongType>{xRank - 1};
-  const auto excludedAxes = ShapeUtils::evalDimsToExclude(x->rankOf(),axes.size(), axes.data());
+  std::vector<sd::LongType>* excludedAxes = ShapeUtils::evalDimsToExclude(x->rankOf(), axes.size(), axes.data());
 
   // inversed batch size 1 / N
   const auto Ninv = 1.f * mean->lengthOf() / x->lengthOf();
 
+  // Every temporary below is a fresh ulike() allocation: the NDArray copy constructor
+  // makes a non-owning view of its source, so building these from x/mean/variance would
+  // write the intermediate results into the op's inputs.
+
   // x - mean
-  NDArray xMinusMean(*x);  // empty array with same shape as x
-  const_cast<NDArray*>(x)->applyBroadcast(sd::broadcast::Subtract, &axes, mean, &xMinusMean);
+  NDArray* xMinusMean = x->ulike();
+  x->applyBroadcast(sd::broadcast::Subtract, &axes, mean, xMinusMean);
 
   // stdInv
-  NDArray* stdInvPtr = *variance + epsilon;
-  NDArray stdInv(*stdInvPtr);
-  delete stdInvPtr;
-  stdInv.applyTransform(transform::Reciprocal, &stdInv);  // 1 / (variance + epsilon)
-  stdInv.applyTransform(transform::Sqrt, &stdInv);        // 1 / (variance + epsilon)^0.5
+  NDArray* stdInv = *variance + epsilon;
+  stdInv->applyTransform(transform::Reciprocal, stdInv);  // 1 / (variance + epsilon)
+  stdInv->applyTransform(transform::Sqrt, stdInv);        // 1 / (variance + epsilon)^0.5
 
   // dfdm / N
   NDArray* dfdm = dLdO->reduceAlongDimension(sd::reduce::Sum, excludedAxes);
-  *dfdm *= stdInv;
+  *dfdm *= *stdInv;
   *dfdm *= -Ninv;
 
   // dvdm / 2
-  NDArray dvdm(*mean);  // empty array with same shape as mean
-  xMinusMean.reduceAlongDimension(sd::reduce::Sum, &dvdm, excludedAxes);
-  dvdm *= -Ninv;
+  NDArray* dvdm = mean->ulike();
+  xMinusMean->reduceAlongDimension(sd::reduce::Sum, dvdm, excludedAxes);
+  *dvdm *= -Ninv;
 
   // (2/N)*dfdv
-  NDArray dfdv(*variance);  // empty array with same shape as variance
-  NDArray* temp = xMinusMean * *dLdO;
-  temp->reduceAlongDimension(sd::reduce::Sum, &dfdv, excludedAxes);
+  NDArray* dfdv = variance->ulike();
+  NDArray* temp = *xMinusMean * *dLdO;
+  temp->reduceAlongDimension(sd::reduce::Sum, dfdv, excludedAxes);
   delete temp;
-  NDArray* stdInvCubed = stdInv * stdInv;
-  *stdInvCubed *= stdInv;
-  dfdv *= *stdInvCubed;
+  NDArray* stdInvCubed = *stdInv * *stdInv;
+  *stdInvCubed *= *stdInv;
+  *dfdv *= *stdInvCubed;
   delete stdInvCubed;
-  dfdv *= -Ninv;
+  *dfdv *= -Ninv;
 
   // dvdm/2  + (x - m)
-  xMinusMean.applyBroadcast(sd::broadcast::Add, &axes, &dvdm, &xMinusMean);
+  xMinusMean->applyBroadcast(sd::broadcast::Add, &axes, dvdm, xMinusMean);
   // dfdv * (dvdm/2  + (x - m))
-  xMinusMean.applyBroadcast(sd::broadcast::Multiply, &axes, &dfdv, &xMinusMean);
+  xMinusMean->applyBroadcast(sd::broadcast::Multiply, &axes, dfdv, xMinusMean);
   // add dfdm / N
-  xMinusMean.applyBroadcast(sd::broadcast::Add, &axes, dfdm, &xMinusMean);
-  // * gamma
-  NDArray *gamma = (*weights)({0, 1, 0, 0});
-  xMinusMean.applyBroadcast(sd::broadcast::Multiply, &axes, gamma, &xMinusMean);
+  xMinusMean->applyBroadcast(sd::broadcast::Add, &axes, dfdm, xMinusMean);
+  // * gamma; without gamma/beta (weights == nullptr) gamma is 1
+  if (weights != nullptr) {
+    NDArray* gamma = (*weights)({0, 1, 0, 0});
+    xMinusMean->applyBroadcast(sd::broadcast::Multiply, &axes, gamma, xMinusMean);
+    delete gamma;
+  }
 
-  *dLdI += xMinusMean;
-  delete gamma;
+  *dLdI += *xMinusMean;
+
+  delete xMinusMean;
+  delete stdInv;
   delete dfdm;
+  delete dvdm;
+  delete dfdv;
+  delete excludedAxes;
 }
 
 PLATFORM_IMPL(batchnorm, ENGINE_ONEDNN) {
@@ -426,7 +551,8 @@ PLATFORM_IMPL(batchnorm, ENGINE_ONEDNN) {
 
   if (applyScale || applyOffset) {
     std::vector<sd::LongType > shape = {2, input->sizeAt(axes[0])};
-    weights = new NDArray(input->ordering(),shape , input->dataType());
+    // Always 'c': batchnormMKLDNN reads gamma at buffer() and beta at bufferWithOffset(iC).
+    weights = new NDArray('c', shape, input->dataType());
 
     NDArray *weightsFirst = (*weights)({0, 1, 0, 0});
     NDArray *weightsSecond = (*weights)({1, 2, 0, 0});
@@ -437,10 +563,11 @@ PLATFORM_IMPL(batchnorm, ENGINE_ONEDNN) {
       sd::LongType scalarVal = 1;
       weightsFirst->assign(scalarVal);
     }
+    // Not assign(0): a literal 0 binds to assign(NDArray*) as a null source (see gather_bp.cpp).
     if (applyOffset)
       weightsSecond->assign(beta);
     else
-      weightsSecond->assign(0);
+      weightsSecond->nullify();
 
     delete weightsFirst;
     delete weightsSecond;
@@ -581,8 +708,24 @@ PLATFORM_IMPL(batchnorm_bp, ENGINE_ONEDNN) {
   if (applyScale || applyOffset) {
     sd::LongType scalar = 1;
     std::vector<sd::LongType> shape =  {2, input->sizeAt(axes[0])};
-    weights = new NDArray(input->ordering(),shape, input->dataType());
-    dLdW = new NDArray(input->ordering(), shape, input->dataType());
+    // `weights` (gamma/beta) keeps input->dataType(): batchnormBpMKLDNN's manual
+    // second-order correction terms below the primitive call broadcast a gamma
+    // sub-view of `weights` against `xMinusMean` (x's dtype), so `weights` must
+    // stay dtype-consistent with x/dLdO/dLdI -- promoting it to FLOAT32 here would
+    // just move the oneDNN scale/shift f32 contract violation into a mixed-dtype
+    // broadcast instead of fixing it. batchnormBpMKLDNN() builds its own local
+    // FLOAT32 shadow of the gamma/beta values for the dnnl::memory scale/shift
+    // wiring instead.
+    //
+    // `dLdW` (diff_scale/diff_shift) is write-only from the primitive's
+    // perspective -- nothing in batchnormBpMKLDNN's manual math reads it back --
+    // so it can be FLOAT32 directly here, matching oneDNN's diff_scale/diff_shift
+    // contract with no shadow temporary needed. dLdG/dLdB's assign() below casts
+    // it back down to their real (possibly BF16/HALF) dtype.
+    // Always 'c': batchnormBpMKLDNN reads gamma at buffer() and writes the gamma/beta
+    // gradients at buffer() and bufferWithOffset(iC).
+    weights = new NDArray('c', shape, input->dataType());
+    dLdW = new NDArray('c', shape, DataType::FLOAT32);
 
     NDArray *weightsFirst = (*weights)({0, 1, 0, 0});
     NDArray *weightsSecond = (*weights)({1, 2, 0, 0});
@@ -591,10 +734,11 @@ PLATFORM_IMPL(batchnorm_bp, ENGINE_ONEDNN) {
       weightsFirst->assign(gamma);
     else
       weightsFirst->assign(scalar);
+    // Not assign(0): a literal 0 binds to assign(NDArray*) as a null source (see gather_bp.cpp).
     if (applyOffset)
       weightsSecond->assign(beta);
     else
-      weightsSecond->assign(0);
+      weightsSecond->nullify();
 
     delete weightsFirst;
     delete weightsSecond;
@@ -633,12 +777,12 @@ PLATFORM_IMPL(batchnorm_bp, ENGINE_ONEDNN) {
 
 //////////////////////////////////////////////////////////////////////////
 PLATFORM_CHECK(batchnorm_bp, ENGINE_ONEDNN) {
-  NDArray* input = INPUT_VARIABLE(0);     // 2D:nc, 4D:nchw, 5D:ncdhw
-  NDArray* mean = INPUT_VARIABLE(1);      // [c]
-  NDArray* variance = INPUT_VARIABLE(2);  // [c]
-  NDArray* dLdO = INPUT_VARIABLE(3);      // same as input
-  NDArray* gamma = nullptr;               // [c]
-  NDArray* beta = nullptr;                // [c]
+  NDArray* input = INPUT_VARIABLE(0);                 // 2D:nc, 4D:nchw, 5D:ncdhw
+  NDArray* mean = INPUT_VARIABLE(1);                  // [c]
+  NDArray* variance = INPUT_VARIABLE(2);              // [c]
+  NDArray* dLdO = INPUT_VARIABLE(block.width() - 1);  // same as input, after the optional gamma/beta
+  NDArray* gamma = nullptr;                           // [c]
+  NDArray* beta = nullptr;                            // [c]
 
   NDArray* dLdI = OUTPUT_VARIABLE(0);  // same as input
   NDArray* dLdM = OUTPUT_VARIABLE(1);  // [c]
@@ -650,11 +794,11 @@ PLATFORM_CHECK(batchnorm_bp, ENGINE_ONEDNN) {
   const bool applyOffset = (bool)INT_ARG(1);
 
   if (applyScale) {
-    gamma = INPUT_VARIABLE(4);
+    gamma = INPUT_VARIABLE(3);
     dLdG = OUTPUT_VARIABLE(3);
   }
   if (applyOffset) {
-    beta = INPUT_VARIABLE(4 + (sd::LongType)applyScale);
+    beta = INPUT_VARIABLE(3 + (sd::LongType)applyScale);
     dLdB = OUTPUT_VARIABLE(3 + (sd::LongType)applyScale);
   }
 

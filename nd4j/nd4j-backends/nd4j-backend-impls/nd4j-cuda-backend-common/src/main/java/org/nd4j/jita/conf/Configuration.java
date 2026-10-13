@@ -613,6 +613,25 @@ public class Configuration implements Serializable {
     }
 
     /**
+     * Reverses {@link #banDevice(Integer)}: removes the device from the banned list and
+     * appends it back to the available devices. A device that is not currently banned is
+     * left untouched, so this never introduces a device that probing did not report.
+     *
+     * @param deviceId device to restore
+     * @return this configuration
+     */
+    public Configuration unbanDevice(@NonNull Integer deviceId) {
+        if (!bannedDevices.remove(deviceId))
+            return this;
+
+        if (!availableDevices.contains(deviceId)) {
+            availableDevices.add(deviceId);
+        }
+
+        return this;
+    }
+
+    /**
      * This method forces specific device to be used. All other devices present in system will be ignored.
      *
      * @param deviceId

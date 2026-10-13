@@ -51,7 +51,10 @@ CONFIGURABLE_OP_IMPL(elu_bp, 2, 1, true, -2, 0) {
 
   const auto alpha = block.numT() > 0 ? T_ARG(0) : 1.f;
 
-  helpers::eluDerivative(block.launchContext(), input, epsilon, output, alpha);
+  // The helpers take the gradient in the input's type, as lrelu_bp does.
+  auto epsilonCast = epsilon->dataType() != input->dataType() ? epsilon->cast(input->dataType()) : nullptr;
+  helpers::eluDerivative(block.launchContext(), input, epsilonCast != nullptr ? epsilonCast : epsilon, output, alpha);
+  delete epsilonCast;
 
   return Status::OK;
 }

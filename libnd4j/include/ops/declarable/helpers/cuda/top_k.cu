@@ -21,8 +21,11 @@
 //
 #include <helpers/ConstantTadHelper.h>
 #include <helpers/PointersManager.h>
-#include <memory/cuda/CudaMemoryPool.h>
+#include <ops/declarable/helpers/cuda/gather_index_cast.cuh>
 #include <ops/declarable/helpers/top_k.h>
+
+#include <cstdint>
+#include <type_traits>
 
 #include "execution/cuda/LaunchDims.h"
 #include "helpers/DebugHelper.h"
@@ -32,400 +35,464 @@ namespace sd {
 namespace ops {
 namespace helpers {
 
+// Offset of logical element `element` of a (view-aware) TAD / row shape.
+static SD_DEVICE SD_INLINE LongType topKOffset(const LongType element, const LongType rank, const LongType* shape,
+                                               const LongType* stride) {
+  if (rank == 1) return element * stride[0];
+  LongType coords[SD_MAX_RANK];
+  LongType offset;
+  INDEX2COORDS(element, rank, shape, coords);
+  COORDS2INDEX(rank, stride, coords, offset);
+  return offset;
+}
+
 //////////////////////////////////////////////////////////////////////////
+// in_top_k (contract: helpers/top_k.h): out[b] = (rank of (pred[b, t], t) under topKRanksBefore) < k,
+// where the rank is the number of row elements that rank before the target; a target outside
+// [0, width) is false. One block per row (grid-strided): every thread counts a strided subset,
+// then a block-sum reduction (valid for any blockDim) gives the rank.
 template <typename X, typename Y>
-SD_KERNEL static void inTopKCuda(const void* vx, const LongType* xShapeInfo, const void* vy,
-                                  const LongType* yShapeInfo, void* vz, const LongType* zShapeInfo,
-                                  const LongType* xTadShapeInfo, const LongType* xTadOffsets,
-                                  const LongType k) {
-  const auto y = reinterpret_cast<const Y*>(vy);
-  auto z = reinterpret_cast<bool*>(vz);
+SD_KERNEL static void inTopKCuda(const void* vx, const LongType* xTadShapeInfo, const LongType* xTadOffsets,
+                                 const void* vy, const LongType* yShapeInfo, void* vz, const LongType* zShapeInfo,
+                                 const LongType numRows, const LongType k) {
+  extern __shared__ unsigned char inTopKShmem[];
+  auto* partial = reinterpret_cast<LongType*>(inTopKShmem);
+  __shared__ LongType targetIndex;
+  __shared__ bool targetValid;
 
-  // Shared memory for caching shape information and per-thread reduction counts.
-  // Dynamic region (extern __shared__) holds one LongType slot per thread for the
-  // parallel-reduction counter.  Named __shared__ vars cache shape metadata.
-  __shared__ LongType shared_yRank;
-  __shared__ const LongType* shared_yShape;
-  __shared__ const LongType* shared_yStride;
+  const auto* y = reinterpret_cast<const Y*>(vy);
+  auto* z = reinterpret_cast<bool*>(vz);
+  const LongType xRank = shape::rank(xTadShapeInfo);
+  const LongType* xShape = shape::shapeOf(xTadShapeInfo);
+  const LongType* xStride = shape::stride(xTadShapeInfo);
+  const LongType width = shape::length(xTadShapeInfo);
+  const LongType yRank = shape::rank(yShapeInfo);
+  const LongType zRank = shape::rank(zShapeInfo);
 
-  __shared__ LongType shared_zRank;
-  __shared__ const LongType* shared_zShape;
-  __shared__ const LongType* shared_zStride;
-
-  __shared__ LongType shared_xTadRank;
-  __shared__ const LongType* shared_xTadShape;
-  __shared__ const LongType* shared_xTadStride;
-
-  __shared__ X elemToCompare;
-  __shared__ LongType xTadLen;
-
-  // ONE shared coords array reused for all per-thread-0 coordinate lookups,
-  // avoiding multiple SD_MAX_RANK-sized stack arrays that overflow CUDA per-thread
-  // local memory (32 × 8 bytes = 256 bytes each; four arrays = 1024 bytes ≥ limit).
-  __shared__ LongType shared_coords[SD_MAX_RANK];
-
-  // Initialize shared metadata (thread 0 only)
-  if (threadIdx.x == 0) {
-    shared_yRank = shape::rank(yShapeInfo);
-    shared_zRank = shape::rank(zShapeInfo);
-    shared_xTadRank = shape::rank(xTadShapeInfo);
-
-    shared_yShape  = shape::shapeOf(yShapeInfo);
-    shared_zShape  = shape::shapeOf(zShapeInfo);
-    shared_xTadShape = shape::shapeOf(xTadShapeInfo);
-
-    shared_yStride  = shape::stride(yShapeInfo);
-    shared_zStride  = shape::stride(zShapeInfo);
-    shared_xTadStride = shape::stride(xTadShapeInfo);
-
-    xTadLen = shape::length(xTadShapeInfo);
-
-    // Compute target index for this block: y[blockIdx.x].
-    // Targets (y) is always rank-1 for in_top_k; compute yOffset directly from the
-    // stride scalar.  The target column is stored as targetIdx (not 'idx') to avoid
-    // a name collision with the internal 'idx' variable inside the INDEX2COORDS macro.
-    // If the outer variable were named 'idx', the macro's `sd::LongType idx = (idx);`
-    // expansion would self-initialize from an uninitialized inner 'idx' (undefined
-    // behaviour), causing shared_coords[0] = 0 for every block → elemToCompare always
-    // reads xTad[0] → count is always off → all outputs wrong.
-    LongType yOffset = static_cast<LongType>(blockIdx.x) * shared_yStride[0];
-    LongType targetIdx = y[yOffset];
-
-    // Find element to compare: xTad[targetIdx]
-    const X* xTadPtr = reinterpret_cast<const X*>(vx) + xTadOffsets[blockIdx.x];
-    LongType xOffset;
-    INDEX2COORDS(targetIdx, shared_xTadRank, shared_xTadShape, shared_coords);
-    COORDS2INDEX(shared_xTadRank, shared_xTadStride, shared_coords, xOffset);
-    elemToCompare = xTadPtr[xOffset];
-  }
-
-  __syncthreads();
-
-  // Per-thread reduction counter in dynamic shared memory (one slot per thread).
-  extern __shared__ LongType sharedMem[];
-  sharedMem[threadIdx.x] = 0;
-  __syncthreads();
-
-  // Count how many elements in this TAD strictly exceed elemToCompare.
-  // Each thread handles a strided subset; coords are kept on the (small) stack
-  // because only one array is needed at a time here.
-  const X* xTad = reinterpret_cast<const X*>(vx) + xTadOffsets[blockIdx.x];
-  for (LongType i = threadIdx.x; i < xTadLen; i += blockDim.x) {
-    LongType coords[SD_MAX_RANK];
-    LongType xOffset;
-    INDEX2COORDS(i, shared_xTadRank, shared_xTadShape, coords);
-    COORDS2INDEX(shared_xTadRank, shared_xTadStride, coords, xOffset);
-    if (elemToCompare < xTad[xOffset]) {
-      sharedMem[threadIdx.x]++;
-    }
-  }
-
-  __syncthreads();
-
-  // Parallel reduction: sum counts across all threads in the block.
-  for (LongType activeThreads = blockDim.x / 2; activeThreads > 0; activeThreads /= 2) {
-    if (threadIdx.x < activeThreads) {
-      sharedMem[threadIdx.x] += sharedMem[threadIdx.x + activeThreads];
+  for (LongType row = blockIdx.x; row < numRows; row += gridDim.x) {
+    const X* x = reinterpret_cast<const X*>(vx) + xTadOffsets[row];
+    if (threadIdx.x == 0) {
+      const LongType target =
+          static_cast<LongType>(y[topKOffset(row, yRank, shape::shapeOf(yShapeInfo), shape::stride(yShapeInfo))]);
+      targetIndex = target;
+      targetValid = target >= 0 && target < width;
     }
     __syncthreads();
-  }
 
-  // Thread 0 writes the boolean result: true if fewer than k elements exceed the target.
-  // z (output) is always rank-1 for in_top_k; compute zOffset directly to avoid
-  // any residual shared_coords aliasing.
-  if (threadIdx.x == 0) {
-    LongType zOffset = static_cast<LongType>(blockIdx.x) * shared_zStride[0];
-    z[zOffset] = (sharedMem[0] < k);
+    LongType before = 0;
+    if (targetValid) {
+      // every thread reads the same target element (a broadcast load)
+      const X targetValue = x[topKOffset(targetIndex, xRank, xShape, xStride)];
+      for (LongType e = threadIdx.x; e < width; e += blockDim.x) {
+        if (topKRanksBefore<X>(x[topKOffset(e, xRank, xShape, xStride)], e, targetValue, targetIndex)) ++before;
+      }
+    }
+    partial[threadIdx.x] = before;
+    __syncthreads();
+    for (unsigned int step = 1; step < blockDim.x; step <<= 1) {
+      if ((threadIdx.x % (2 * step)) == 0 && threadIdx.x + step < blockDim.x)
+        partial[threadIdx.x] += partial[threadIdx.x + step];
+      __syncthreads();
+    }
+    if (threadIdx.x == 0)
+      z[topKOffset(row, zRank, shape::shapeOf(zShapeInfo), shape::stride(zShapeInfo))] = targetValid && partial[0] < k;
+    __syncthreads();
   }
 }
-//////////////////////////////////////////////////////////////
-template <typename X, typename Y>
-static void inTopKCudaLauncher(const int blocksPerGrid, const int threadsPerBlock, const int sharedMem,
-                               const cudaStream_t* stream, const void* vx, const LongType* xShapeInfo,
-                               const void* vy, const LongType* yShapeInfo, void* vz, const LongType* zShapeInfo,
-                               const LongType* xTadShapeInfo, const LongType* xTadOffsets,
-                               const LongType k) {
-  inTopKCuda<X, Y><<<blocksPerGrid, threadsPerBlock, sharedMem, *stream>>>(vx, xShapeInfo, vy, yShapeInfo, vz,
-                                                                           zShapeInfo, xTadShapeInfo, xTadOffsets, k);
-  sd::DebugHelper::checkErrorCode(const_cast<cudaStream_t *>(stream), "inTopKCudaLauncher failed");
 
+template <typename X, typename Y>
+static void inTopKCudaLauncher(const dim3& launchDims, cudaStream_t* stream, const void* vx,
+                               const LongType* xTadShapeInfo, const LongType* xTadOffsets, const void* vy,
+                               const LongType* yShapeInfo, void* vz, const LongType* zShapeInfo,
+                               const LongType numRows, const LongType k) {
+  inTopKCuda<X, Y><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(vx, xTadShapeInfo, xTadOffsets, vy,
+                                                                          yShapeInfo, vz, zShapeInfo, numRows, k);
 }
 
 ///////////////////////////////////////////////////////////////////
-Status inTopKFunctor(LaunchContext* context, NDArray* predictions, NDArray* targets,
-                         NDArray* output, const LongType k) {
+Status inTopKFunctor(LaunchContext* context, NDArray* predictions, NDArray* targets, NDArray* output,
+                     const LongType k) {
+  if (output->isEmpty() || output->lengthOf() == 0) return Status::OK;
+
   PointersManager manager(context, "in_top_k");
 
-  // TAD over the LAST dimension (the classes axis) → one TAD per batch row, so numberOfTads ==
-  // batch == targets.length(). This matches topKFunctor's {rankOf()-1} usage below. ({0} would
-  // create one scalar TAD per element — the OPPOSITE — overrunning the targets buffer.)
-  // rankOf()-1 is a runtime LongType expr (not the literal {0}), so it resolves unambiguously to
-  // the single-dimension tadForDimensions(LongType*, LongType) overload.
-  const auto packX = ConstantTadHelper::getInstance().tadForDimensions(predictions->shapeInfo(),
-                                                                       static_cast<sd::LongType>(predictions->rankOf() - 1));
+  // TAD over the LAST dimension (the classes axis): one TAD per batch row.
+  const auto packX = ConstantTadHelper::getInstance().tadForDimensions(
+      predictions->shapeInfo(), static_cast<sd::LongType>(predictions->rankOf() - 1));
+  const LongType numRows = packX->numberOfTads();
+  if (numRows <= 0) return Status::OK;
 
-  dim3 topkDims2 = topkDims(packX->numberOfTads());
-  const auto xType = predictions->dataType();
-  const auto yType = targets->dataType();
+  // topkDims: x = blocks, y = threads, z = dynamic shared (one LongType partial per thread).
+  const dim3 launchDims = topkDims(static_cast<int>(numRows));
+  if (launchDims.x < 1 || launchDims.y < 1 ||
+      static_cast<size_t>(launchDims.z) < static_cast<size_t>(launchDims.y) * sizeof(LongType))
+    THROW_EXCEPTION("in_top_k: top_k launch config must provide blockDim * 8 bytes of shared memory");
 
   NDArray::prepareSpecialUse({output}, {predictions, targets});
-  BUILD_DOUBLE_SELECTOR(
-      xType, yType, inTopKCudaLauncher,
-      (topkDims2.x, topkDims2.y, topkDims2.z, context->getCudaStream(), predictions->specialBuffer(),
-          predictions->specialShapeInfo(), targets->specialBuffer(), targets->specialShapeInfo(), output->specialBuffer(),
-          output->specialShapeInfo(), packX->specialShapeInfo(), packX->specialOffsets(), k),
-      SD_FLOAT_TYPES, SD_INDEXING_TYPES);
+
+  // Targets are declared ALL_INTS: INT32/INT64 are used in place, any other integer dtype is
+  // widened on-stream to a dense INT64 temporary owned by `manager`.
+  const void* yBuffer = nullptr;
+  const LongType* yShapeInfo = nullptr;
+  DataType yType = INT64;
+  gatherResolveDeviceIndices(context, manager, targets, yBuffer, yShapeInfo, yType, "in_top_k");
+
+  cudaStream_t* stream = context->getCudaStream();
+  BUILD_DOUBLE_SELECTOR(predictions->dataType(), yType, inTopKCudaLauncher,
+                        (launchDims, stream, predictions->specialBuffer(), packX->specialShapeInfo(),
+                         packX->specialOffsets(), yBuffer, yShapeInfo, output->specialBuffer(),
+                         output->specialShapeInfo(), numRows, k),
+                        SD_FLOAT_TYPES, SD_INDEXING_TYPES);
+  // Capture-aware launch-error check (cudaGetLastError only). Neither this nor checkErrorCode
+  // waits for the stream: checkErrorCode is non-blocking too (it adds a cudaStreamQuery).
+  if (!DebugHelper::inGraphCapture(stream)) {
+    DebugHelper::checkGlobalErrorCode("inTopKCuda failed");
+  }
+
   NDArray::registerSpecialUse({output}, {predictions, targets});
-
-  manager.synchronize();
-
   return Status::OK;
 }
 
-template <typename X, typename Y>
-static SD_KERNEL void topValuesMover(void const* vx, LongType const* xTadShapeInfo, LongType const* xTadOffsets,
-                                     void const* vi, LongType const* iTadShapeInfo, LongType const* iTadOffsets,
-                                     void* vz, LongType const* zTadShapeInfo, LongType const* zTadOffsets,
-                                     LongType tadLength, int numTads, int k) {
-  // Cache shape information in shared memory
-  __shared__ int xRank, iRank, zRank;
-  __shared__ LongType *xShape, *iShape, *zShape;
-  __shared__ LongType *xStride, *iStride, *zStride;
+//////////////////////////////////////////////////////////////////////////
+// top_k (contract: helpers/top_k.h — larger value first, ties by LOWER index, NaN above everything;
+// sorted = rank order, unsorted = the same set in ascending index order).
+//
+// One block per row (grid-strided over rows). Work per row is O(n) passes independent of k:
+//
+//  1. Radix select (MSB-first, 8-bit digits, shared-memory histogram) over an order-preserving
+//     unsigned key of the VALUE order of topKRanksBefore (topKKey below: NaN highest and all NaNs
+//     equal, -0 == +0). It yields the key `thr` of the k-th ranked element and `needEqual`, the
+//     number of elements with key == thr that belong to the top k. Because ties rank by LOWER
+//     index, those are exactly the first `needEqual` elements with key == thr in index order.
+//  2. One ordered compaction pass in index order (block-wide ballot scans): an element is selected
+//     iff key > thr, or key == thr and fewer than `needEqual` equal-key elements precede it. The
+//     compaction position is its exclusive prefix count, so the k picks come out in ascending
+//     index order — the sorted == false output, written directly.
+//  3. sorted == true: the k picks are sorted by topKRanksBefore with a block-level bitonic sort of
+//     (value, index) pairs in shared memory. When k exceeds one shared tile, every tile of a dense
+//     scratch row is bitonic-sorted in shared memory and the sorted tiles are merged pairwise across
+//     tiles (co-rank merge: each element's destination is its run position plus the number of
+//     elements of the partner run ranking before it — unique, as the order is total), ping-ponging
+//     between two stream-ordered scratch buffers.
+//
+// No existing libnd4j CUDA primitive fits: loops/cuda/specials bitonic*/oesTad sort whole buffers
+// with a plain value comparator (no NaN / index tie rule) via one host launch per step, and the
+// token_sample radix select is an inline float/double-only threshold.
 
+// Order-preserving key of the topKRanksBefore VALUE order: key(a) > key(b) iff a ranks above b by
+// value; key(a) == key(b) iff neither does (all NaNs share the top key, -0 and +0 share a key).
+template <typename X>
+static SD_DEVICE SD_INLINE uint64_t topKKey(const X v) {
+  // integer types: a signed b-bit value is biased by 2^(b-1) (modulo 2^64) into [0, 2^b), so only
+  // the low sizeof(X) bytes vary and the radix select needs sizeof(X) passes; unsigned values are
+  // their own key
+  if (std::is_signed<X>::value)
+    return static_cast<uint64_t>(static_cast<int64_t>(v)) + (1ULL << (8 * sizeof(X) - 1));
+  return static_cast<uint64_t>(v);
+}
+static SD_DEVICE SD_INLINE uint64_t topKKey(const bool v) { return v ? 1ULL : 0ULL; }
+static SD_DEVICE SD_INLINE uint64_t topKKey(const float v) {
+  if (!(v == v)) return 1ULL << 32;  // above every finite / infinite 32-bit key
+  const float canonical = v == 0.0f ? 0.0f : v;
+  const uint32_t u = __float_as_uint(canonical);
+  return static_cast<uint64_t>((u & 0x80000000u) ? ~u : (u | 0x80000000u));
+}
+static SD_DEVICE SD_INLINE uint64_t topKKey(const double v) {
+  if (!(v == v)) return ~0ULL;  // +inf maps to 0xFFF0..., strictly below
+  const double canonical = v == 0.0 ? 0.0 : v;
+  const uint64_t u = static_cast<uint64_t>(__double_as_longlong(canonical));
+  return (u & 0x8000000000000000ULL) ? ~u : (u | 0x8000000000000000ULL);
+}
+static SD_DEVICE SD_INLINE uint64_t topKKey(const float16 v) { return topKKey(static_cast<float>(v)); }
+static SD_DEVICE SD_INLINE uint64_t topKKey(const bfloat16 v) { return topKKey(static_cast<float>(v)); }
+
+// Number of low-order key bytes that can be non-zero (= radix-select passes).
+template <typename X>
+struct TopKKeyBytes {
+  static constexpr int value = static_cast<int>(sizeof(X));
+};
+template <>
+struct TopKKeyBytes<float> {
+  static constexpr int value = 5;
+};
+template <>
+struct TopKKeyBytes<float16> {
+  static constexpr int value = 5;
+};
+template <>
+struct TopKKeyBytes<bfloat16> {
+  static constexpr int value = 5;
+};
+template <>
+struct TopKKeyBytes<double> {
+  static constexpr int value = 8;
+};
+
+// Exclusive prefix count (threadIdx order) and block total of a 0/1 flag. Every thread of the
+// block must call it. warpTotals needs ceil(blockDim / 32) + 1 slots.
+static SD_DEVICE void topKBlockFlagScan(const bool flag, LongType* warpTotals, LongType& exclusive, LongType& total) {
+  const unsigned int lane = threadIdx.x & 31u;
+  const unsigned int warp = threadIdx.x >> 5;
+  const unsigned int numWarps = (blockDim.x + 31u) >> 5;
+  const unsigned int lanesHere = blockDim.x - warp * 32u < 32u ? blockDim.x - warp * 32u : 32u;
+  const unsigned int mask = lanesHere == 32u ? 0xffffffffu : ((1u << lanesHere) - 1u);
+  const unsigned int ballot = __ballot_sync(mask, flag);
+  const LongType inWarp = static_cast<LongType>(__popc(ballot & ((1u << lane) - 1u)));
+  if (lane == 0) warpTotals[warp] = static_cast<LongType>(__popc(ballot));
+  __syncthreads();
   if (threadIdx.x == 0) {
-    // Cache ranks
-    xRank = shape::rank(xTadShapeInfo);
-    iRank = shape::rank(iTadShapeInfo);
-    zRank = shape::rank(zTadShapeInfo);
-
-    // Cache shapes
-    xShape = shape::shapeOf(xTadShapeInfo);
-    iShape = shape::shapeOf(iTadShapeInfo);
-    zShape = shape::shapeOf(zTadShapeInfo);
-
-    // Cache strides
-    xStride = shape::stride(xTadShapeInfo);
-    iStride = shape::stride(iTadShapeInfo);
-    zStride = shape::stride(zTadShapeInfo);
+    LongType running = 0;
+    for (unsigned int w = 0; w < numWarps; ++w) {
+      const LongType count = warpTotals[w];
+      warpTotals[w] = running;
+      running += count;
+    }
+    warpTotals[numWarps] = running;
   }
   __syncthreads();
+  exclusive = warpTotals[warp] + inWarp;
+  total = warpTotals[numWarps];
+  __syncthreads();
+}
 
-  for (int t = blockIdx.x; t < numTads; t += gridDim.x) {
-    auto x = reinterpret_cast<X const*>(vx) + xTadOffsets[t];
-    auto i = reinterpret_cast<Y const*>(vi) + iTadOffsets[t];
-    auto z = reinterpret_cast<X*>(vz) + zTadOffsets[t];
+// Slot order for padded sort tiles: an absent slot (index < 0) ranks after every real element.
+template <typename X>
+static SD_DEVICE SD_INLINE bool topKSlotBefore(const X a, const LongType ia, const X b, const LongType ib) {
+  if (ia < 0) return false;
+  if (ib < 0) return true;
+  return topKRanksBefore<X>(a, ia, b, ib);
+}
 
-    LongType iCoords[SD_MAX_RANK];
-    LongType zCoords[SD_MAX_RANK];
-    LongType xCoords[SD_MAX_RANK];
-    LongType iOffset;
-    LongType zOffset;
-    LongType xOffset;
-
-    for (int e = threadIdx.x; e < k; e += blockDim.x) {
-      INDEX2COORDS(e, iRank, iShape, iCoords);
-      COORDS2INDEX(iRank, iStride, iCoords, iOffset);
-      auto srcIdx = i[iOffset];
-
-      INDEX2COORDS(e, zRank, zShape, zCoords);
-      COORDS2INDEX(zRank, zStride, zCoords, zOffset);
-
-      INDEX2COORDS(srcIdx, xRank, xShape, xCoords);
-      COORDS2INDEX(xRank, xStride, xCoords, xOffset);
-
-      z[zOffset] = x[xOffset];
+// Block-level bitonic sort of `size` (a power of two) (value, index) pairs in shared memory into
+// topKRanksBefore order, absent slots last.
+template <typename X>
+static SD_DEVICE void topKBitonicSortShared(X* values, LongType* indices, const LongType size) {
+  for (LongType width = 2; width <= size; width <<= 1) {
+    for (LongType stride = width >> 1; stride > 0; stride >>= 1) {
+      for (LongType i = threadIdx.x; i < size; i += blockDim.x) {
+        const LongType partner = i ^ stride;
+        if (partner > i) {
+          const bool rankOrder = (i & width) == 0;
+          const bool partnerFirst = topKSlotBefore<X>(values[partner], indices[partner], values[i], indices[i]);
+          if (partnerFirst == rankOrder) {
+            const X v = values[i];
+            values[i] = values[partner];
+            values[partner] = v;
+            const LongType ix = indices[i];
+            indices[i] = indices[partner];
+            indices[partner] = ix;
+          }
+        }
+      }
+      __syncthreads();
     }
   }
 }
 
-template <typename X, typename Y>
-static SD_KERNEL void indicesAlongDimension(void const* vx, LongType const* xTadShapeInfo, LongType const* xTadOffsets, void* vi, LongType const* iTadShapeInfo, LongType const* iTadOffsets,
-                                            void* vz, LongType const* zTadShapeInfo, LongType const* zTadOffsets,
-                                            LongType tadLength, int numTads, int k,
-                                            int scanWidth, bool needSort) {
-  extern __shared__ char _shmem[];
+static SD_DEVICE SD_INLINE LongType topKNextPow2(const LongType n) {
+  LongType p = 1;
+  while (p < n) p <<= 1;
+  return p;
+}
 
-  X* tempValues = reinterpret_cast<X*>(_shmem) + threadIdx.x * scanWidth;
-  Y* tempIndices =
-      reinterpret_cast<Y*>(reinterpret_cast<X*>(_shmem) + blockDim.x * scanWidth) + threadIdx.x * scanWidth;
-
-  // Cache shape information in shared memory
-  __shared__ int xRank, iRank, zRank;
-  __shared__ LongType *xShape, *iShape, *zShape;
-  __shared__ LongType *xStride, *iStride, *zStride;
-  __shared__ X localMaximum;
-
-  if (threadIdx.x == 0) {
-    localMaximum = -DataTypeUtils::max<X>();
-
-    // Cache ranks
-    xRank = shape::rank(xTadShapeInfo);
-    iRank = shape::rank(iTadShapeInfo);
-    zRank = shape::rank(zTadShapeInfo);
-
-    // Cache shapes
-    xShape = shape::shapeOf(xTadShapeInfo);
-    iShape = shape::shapeOf(iTadShapeInfo);
-    zShape = shape::shapeOf(zTadShapeInfo);
-
-    // Cache strides
-    xStride = shape::stride(xTadShapeInfo);
-    iStride = shape::stride(iTadShapeInfo);
-    zStride = shape::stride(zTadShapeInfo);
+// Number of entries of the sorted run [start, start + len) ranking before (v, iv).
+template <typename X>
+static SD_DEVICE SD_INLINE LongType topKCountBefore(const X* values, const LongType* indices, const LongType start,
+                                                    const LongType len, const X v, const LongType iv) {
+  LongType lo = 0;
+  LongType hi = len;
+  while (lo < hi) {
+    const LongType mid = lo + ((hi - lo) >> 1);
+    if (topKRanksBefore<X>(values[start + mid], indices[start + mid], v, iv))
+      lo = mid + 1;
+    else
+      hi = mid;
   }
-  __syncthreads();
+  return lo;
+}
 
-  for (int t = blockIdx.x; t < numTads; t += gridDim.x) {
-    auto x = reinterpret_cast<X const*>(vx) + xTadOffsets[t];
-    auto i = reinterpret_cast<Y*>(vi) + iTadOffsets[t];
-    auto z = reinterpret_cast<X*>(vz) + zTadOffsets[t];
+template <typename X, typename Y>
+SD_KERNEL static void topKRowsCuda(const void* vx, const LongType* xTadShapeInfo, const LongType* xTadOffsets,
+                                   void* vi, const LongType* iTadShapeInfo, const LongType* iTadOffsets, void* vz,
+                                   const LongType* zTadShapeInfo, const LongType* zTadOffsets,
+                                   const LongType tadLength, const LongType numTads, const LongType k,
+                                   const bool needSort, const LongType tile, X* scratchValuesA,
+                                   LongType* scratchIndicesA, X* scratchValuesB, LongType* scratchIndicesB) {
+  // dynamic shared: tile LongType indices, then tile X values (LongType first keeps X aligned)
+  extern __shared__ unsigned char topKShmem[];
+  LongType* tileIndices = reinterpret_cast<LongType*>(topKShmem);
+  X* tileValues = reinterpret_cast<X*>(tileIndices + tile);
 
-    // Reset localMaximum for each new TAD
-    if (threadIdx.x == 0) {
-      localMaximum = DataTypeUtils::max<X>();
-    }
-    __syncthreads();
+  __shared__ unsigned long long histogram[256];
+  __shared__ LongType warpTotals[33];
+  __shared__ int selectedDigit;
+  __shared__ LongType selectedRemaining;
 
-    // we'll do multiple reads here - find top k values one at a time
-    for (int kIdx = 0; kIdx < k; kIdx++) {
-      // resetting temporary storage for this thread
-      tempValues[0] = -DataTypeUtils::max<X>();
-      tempIndices[0] = -1;
+  const LongType xRank = shape::rank(xTadShapeInfo);
+  const LongType iRank = shape::rank(iTadShapeInfo);
+  const LongType zRank = shape::rank(zTadShapeInfo);
+  const LongType* xShape = shape::shapeOf(xTadShapeInfo);
+  const LongType* iShape = shape::shapeOf(iTadShapeInfo);
+  const LongType* zShape = shape::shapeOf(zTadShapeInfo);
+  const LongType* xStride = shape::stride(xTadShapeInfo);
+  const LongType* iStride = shape::stride(iTadShapeInfo);
+  const LongType* zStride = shape::stride(zTadShapeInfo);
+  const bool sharedSort = needSort && k <= tile;
+  const bool globalSort = needSort && k > tile;
 
-      // Each thread finds max value in its portion of the array
-      for (int e = threadIdx.x; e < tadLength; e += blockDim.x) {
-        LongType xCoords[SD_MAX_RANK];
-        LongType xOffset;
-        INDEX2COORDS(e, xRank, xShape, xCoords);
-        COORDS2INDEX(xRank, xStride, xCoords, xOffset);
-        auto value = x[xOffset];
+  for (LongType t = blockIdx.x; t < numTads; t += gridDim.x) {
+    const X* x = reinterpret_cast<const X*>(vx) + (xTadOffsets != nullptr ? xTadOffsets[t] : 0);
+    Y* outIndices = reinterpret_cast<Y*>(vi) + (iTadOffsets != nullptr ? iTadOffsets[t] : 0);
+    X* outValues = reinterpret_cast<X*>(vz) + (zTadOffsets != nullptr ? zTadOffsets[t] : 0);
 
-        // Only consider values smaller than current threshold (localMaximum)
-        // For the first iteration (kIdx==0), localMaximum is max<X>(), so all values pass
-        if (value < localMaximum && value > tempValues[0]) {
-          tempValues[0] = value;
-          tempIndices[0] = e;
-        }
+    // ---- 1. radix select of the k-th ranked key -------------------------------------------
+    uint64_t prefix = 0;
+    uint64_t prefixMask = 0;
+    LongType remaining = k;
+    for (int digit = TopKKeyBytes<X>::value - 1; digit >= 0; --digit) {
+      const int shift = digit * 8;
+      for (int b = threadIdx.x; b < 256; b += blockDim.x) histogram[b] = 0ULL;
+      __syncthreads();
+      for (LongType e = threadIdx.x; e < tadLength; e += blockDim.x) {
+        const uint64_t key = topKKey(x[topKOffset(e, xRank, xShape, xStride)]);
+        if ((key & prefixMask) == prefix) atomicAdd(&histogram[(key >> shift) & 0xFFULL], 1ULL);
       }
       __syncthreads();
-
-      // Parallel reduction to find global max across all threads
-      // Use shared memory layout: each thread's data is at index threadIdx.x * scanWidth
-      for (LongType activeThreads = blockDim.x / 2; activeThreads > 0; activeThreads /= 2) {
-        if (threadIdx.x < activeThreads) {
-          X* otherValues = reinterpret_cast<X*>(_shmem) + (threadIdx.x + activeThreads) * scanWidth;
-          Y* otherIndices = reinterpret_cast<Y*>(reinterpret_cast<X*>(_shmem) + blockDim.x * scanWidth) + (threadIdx.x + activeThreads) * scanWidth;
-
-          if (otherValues[0] > tempValues[0]) {
-            tempValues[0] = otherValues[0];
-            tempIndices[0] = otherIndices[0];
-          }
-        }
-        __syncthreads();
-      }
-
-      // Thread 0 writes the result for this k index
       if (threadIdx.x == 0) {
-        // Update localMaximum to be the value we just found (for next iteration)
-        localMaximum = tempValues[0];
-
-        LongType zCoords[SD_MAX_RANK];
-        LongType zOffset;
-        INDEX2COORDS(kIdx, zRank, zShape, zCoords);
-        COORDS2INDEX(zRank, zStride, zCoords, zOffset);
-        z[zOffset] = tempValues[0];
-
-        LongType iCoords[SD_MAX_RANK];
-        LongType iOffset;
-        INDEX2COORDS(kIdx, iRank, iShape, iCoords);
-        COORDS2INDEX(iRank, iStride, iCoords, iOffset);
-        i[iOffset] = tempIndices[0];
+        LongType above = 0;
+        int chosen = 0;
+        for (int b = 255; b >= 0; --b) {
+          const LongType count = static_cast<LongType>(histogram[b]);
+          if (above + count >= remaining) {
+            chosen = b;
+            break;
+          }
+          above += count;
+        }
+        selectedDigit = chosen;
+        selectedRemaining = remaining - above;
       }
       __syncthreads();
+      prefix |= static_cast<uint64_t>(selectedDigit) << shift;
+      prefixMask |= 0xFFULL << shift;
+      remaining = selectedRemaining;
     }
+    const uint64_t threshold = prefix;
+    const LongType needEqual = remaining;  // >= 1: elements with key == threshold in the top k
 
-    __syncthreads();
-    if (!needSort) {
-      // if we don't need sort, we need to return values based on their indices (ascending)
-      for (int m = 0; m < k; m++) {
-        if (m % 2 == 0) {
-          for (int tid = threadIdx.x; tid < k; tid += blockDim.x) {
-            auto top = 2 * tid + 1;
-            if (top < k) {
-              LongType t0Coords[SD_MAX_RANK], t1Coords[SD_MAX_RANK];
-              LongType t0Offset, t1Offset;
-
-              INDEX2COORDS(top - 1, iRank, iShape, t0Coords);
-              COORDS2INDEX(iRank, iStride, t0Coords, t0Offset);
-              INDEX2COORDS(top, iRank, iShape, t1Coords);
-              COORDS2INDEX(iRank, iStride, t1Coords, t1Offset);
-
-              if (i[t0Offset] > i[t1Offset]) {
-                // swap indices first
-                Y di0 = i[t0Offset];
-                i[t0Offset] = i[t1Offset];
-                i[t1Offset] = di0;
-
-                // swap values next
-                LongType zT0Coords[SD_MAX_RANK], zT1Coords[SD_MAX_RANK];
-                LongType zT0Offset, zT1Offset;
-
-                INDEX2COORDS(top - 1, zRank, zShape, zT0Coords);
-                COORDS2INDEX(zRank, zStride, zT0Coords, zT0Offset);
-                INDEX2COORDS(top, zRank, zShape, zT1Coords);
-                COORDS2INDEX(zRank, zStride, zT1Coords, zT1Offset);
-
-                X dz0 = z[zT0Offset];
-                z[zT0Offset] = z[zT1Offset];
-                z[zT1Offset] = dz0;
-              }
-            }
-          }
+    // ---- 2. ordered compaction (ascending index) -------------------------------------------
+    const LongType rowBase = t * k;
+    LongType equalBase = 0;
+    LongType selectedBase = 0;
+    for (LongType chunk = 0; chunk < tadLength && selectedBase < k; chunk += blockDim.x) {
+      const LongType e = chunk + threadIdx.x;
+      const bool present = e < tadLength;
+      X value = static_cast<X>(0);
+      uint64_t key = 0;
+      if (present) {
+        value = x[topKOffset(e, xRank, xShape, xStride)];
+        key = topKKey(value);
+      }
+      const bool greater = present && key > threshold;
+      const bool equal = present && key == threshold;
+      LongType equalBefore, equalTotal;
+      topKBlockFlagScan(equal, warpTotals, equalBefore, equalTotal);
+      const bool take = greater || (equal && equalBase + equalBefore < needEqual);
+      LongType position, selectedTotal;
+      topKBlockFlagScan(take, warpTotals, position, selectedTotal);
+      if (take) {
+        const LongType slot = selectedBase + position;
+        if (sharedSort) {
+          tileValues[slot] = value;
+          tileIndices[slot] = e;
+        } else if (globalSort) {
+          scratchValuesA[rowBase + slot] = value;
+          scratchIndicesA[rowBase + slot] = e;
         } else {
-          for (int tid = threadIdx.x; tid < k; tid += blockDim.x) {
-            auto top = 2 * tid + 2;
-            if (top < k) {
-              LongType t0Coords[SD_MAX_RANK], t1Coords[SD_MAX_RANK];
-              LongType t0Offset, t1Offset;
+          outValues[topKOffset(slot, zRank, zShape, zStride)] = value;
+          outIndices[topKOffset(slot, iRank, iShape, iStride)] = static_cast<Y>(e);
+        }
+      }
+      equalBase += equalTotal;
+      selectedBase += selectedTotal;
+    }
+    __syncthreads();
 
-              INDEX2COORDS(top - 1, iRank, iShape, t0Coords);
-              COORDS2INDEX(iRank, iStride, t0Coords, t0Offset);
-              INDEX2COORDS(top, iRank, iShape, t1Coords);
-              COORDS2INDEX(iRank, iStride, t1Coords, t1Offset);
-
-              if (i[t0Offset] > i[t1Offset]) {
-                // swap indices first
-                Y di0 = i[t0Offset];
-                i[t0Offset] = i[t1Offset];
-                i[t1Offset] = di0;
-
-                // swap values next
-                LongType zT0Coords[SD_MAX_RANK], zT1Coords[SD_MAX_RANK];
-                LongType zT0Offset, zT1Offset;
-
-                INDEX2COORDS(top - 1, zRank, zShape, zT0Coords);
-                COORDS2INDEX(zRank, zStride, zT0Coords, zT0Offset);
-                INDEX2COORDS(top, zRank, zShape, zT1Coords);
-                COORDS2INDEX(zRank, zStride, zT1Coords, zT1Offset);
-
-                X dz0 = z[zT0Offset];
-                z[zT0Offset] = z[zT1Offset];
-                z[zT1Offset] = dz0;
-              }
-            }
+    // ---- 3. rank order for sorted == true ---------------------------------------------------
+    if (sharedSort) {
+      const LongType sortSize = topKNextPow2(k);
+      for (LongType s = k + threadIdx.x; s < sortSize; s += blockDim.x) tileIndices[s] = -1;
+      __syncthreads();
+      topKBitonicSortShared<X>(tileValues, tileIndices, sortSize);
+      for (LongType s = threadIdx.x; s < k; s += blockDim.x) {
+        outValues[topKOffset(s, zRank, zShape, zStride)] = tileValues[s];
+        outIndices[topKOffset(s, iRank, iShape, iStride)] = static_cast<Y>(tileIndices[s]);
+      }
+    } else if (globalSort) {
+      // sort every tile of the dense scratch row in shared memory
+      for (LongType tileStart = 0; tileStart < k; tileStart += tile) {
+        const LongType len = k - tileStart < tile ? k - tileStart : tile;
+        const LongType sortSize = topKNextPow2(len);
+        for (LongType s = threadIdx.x; s < sortSize; s += blockDim.x) {
+          if (s < len) {
+            tileValues[s] = scratchValuesA[rowBase + tileStart + s];
+            tileIndices[s] = scratchIndicesA[rowBase + tileStart + s];
+          } else {
+            tileIndices[s] = -1;
           }
         }
         __syncthreads();
+        topKBitonicSortShared<X>(tileValues, tileIndices, sortSize);
+        for (LongType s = threadIdx.x; s < len; s += blockDim.x) {
+          scratchValuesA[rowBase + tileStart + s] = tileValues[s];
+          scratchIndicesA[rowBase + tileStart + s] = tileIndices[s];
+        }
+        __syncthreads();
+      }
+
+      // merge sorted runs pairwise across tiles, ping-ponging A <-> B
+      X* srcValues = scratchValuesA + rowBase;
+      LongType* srcIndices = scratchIndicesA + rowBase;
+      X* dstValues = scratchValuesB + rowBase;
+      LongType* dstIndices = scratchIndicesB + rowBase;
+      for (LongType run = tile; run < k; run <<= 1) {
+        for (LongType i = threadIdx.x; i < k; i += blockDim.x) {
+          const LongType pairStart = (i / (2 * run)) * (2 * run);
+          const LongType leftLen = k - pairStart < run ? k - pairStart : run;
+          const LongType rightStart = pairStart + run;
+          const LongType rightLen = k - rightStart <= 0 ? 0 : (k - rightStart < run ? k - rightStart : run);
+          const X v = srcValues[i];
+          const LongType iv = srcIndices[i];
+          LongType destination;
+          if (i < pairStart + leftLen) {
+            destination = i + topKCountBefore<X>(srcValues, srcIndices, rightStart, rightLen, v, iv);
+          } else {
+            destination = pairStart + (i - rightStart) +
+                          topKCountBefore<X>(srcValues, srcIndices, pairStart, leftLen, v, iv);
+          }
+          dstValues[destination] = v;
+          dstIndices[destination] = iv;
+        }
+        __syncthreads();
+        X* swapValues = srcValues;
+        srcValues = dstValues;
+        dstValues = swapValues;
+        LongType* swapIndices = srcIndices;
+        srcIndices = dstIndices;
+        dstIndices = swapIndices;
+      }
+      for (LongType s = threadIdx.x; s < k; s += blockDim.x) {
+        outValues[topKOffset(s, zRank, zShape, zStride)] = srcValues[s];
+        outIndices[topKOffset(s, iRank, iShape, iStride)] = static_cast<Y>(srcIndices[s]);
       }
     }
+    __syncthreads();
   }
 }
+
 template <typename X, typename Y>
 static Status topKFunctor_(LaunchContext* context, NDArray* input, NDArray* values, NDArray* indices,
                            const LongType k, bool needSort) {
-  // For 1D arrays, tadForDimensions({0}) creates N scalar TADs instead of 1 TAD of length N
-  // We need to handle 1D arrays specially by using the array's own shape info
-
   LongType tadLength;
   LongType numTads;
   const LongType* xTadShapeInfo;
@@ -435,34 +502,20 @@ static Status topKFunctor_(LaunchContext* context, NDArray* input, NDArray* valu
   const LongType* zTadShapeInfo;
   const LongType* zTadOffsets;
 
-  // Device memory for zero offset (needed for async kernel execution)
-  LongType* deviceZeroOffset = nullptr;
-  int topkDevId = context->getDeviceID();
-
   std::shared_ptr<TadPack> packX, packI, packZ;
 
   if (input->rankOf() == 1) {
-    // For 1D input, treat the entire array as one TAD
-    // Use the array's own shape info directly
+    // One row at offset 0 described by the arrays' own (view-aware) device shape infos; the
+    // kernel reads a null offsets table as offset 0 (no allocation, no synchronization).
     tadLength = input->lengthOf();
     numTads = 1;
-
-    // Use the arrays' own shape info (they represent the TAD shape for 1D case)
     xTadShapeInfo = input->specialShapeInfo();
     iTadShapeInfo = indices->specialShapeInfo();
     zTadShapeInfo = values->specialShapeInfo();
-
-    // Allocate device memory for the zero offset
-    deviceZeroOffset = reinterpret_cast<LongType*>(sd::memory::CudaMemoryPool::getInstance().allocate(sizeof(LongType), topkDevId, *context->getCudaStream()));
-    if (deviceZeroOffset == nullptr) THROW_EXCEPTION("Cannot allocate memory for top_k zero offset");
-    cudaMemsetAsync(deviceZeroOffset, 0, sizeof(LongType), *context->getCudaStream());
-
-    // Single TAD starting at offset 0
-    xTadOffsets = deviceZeroOffset;
-    iTadOffsets = deviceZeroOffset;
-    zTadOffsets = deviceZeroOffset;
+    xTadOffsets = nullptr;
+    iTadOffsets = nullptr;
+    zTadOffsets = nullptr;
   } else {
-    // For multi-dimensional arrays, use standard TAD along last dimension
     packX = ConstantTadHelper::getInstance().tadForDimensions(input->shapeInfo(), {input->rankOf() - 1});
     packI = ConstantTadHelper::getInstance().tadForDimensions(indices->shapeInfo(), {input->rankOf() - 1});
     packZ = ConstantTadHelper::getInstance().tadForDimensions(values->shapeInfo(), {input->rankOf() - 1});
@@ -477,41 +530,53 @@ static Status topKFunctor_(LaunchContext* context, NDArray* input, NDArray* valu
     zTadShapeInfo = packZ->platformShapeInfo();
     zTadOffsets = packZ->platformOffsets();
   }
+  if (numTads <= 0 || tadLength <= 0) return Status::OK;
+  if (k <= 0 || k > tadLength) THROW_EXCEPTION("top_k: k must be in [1, input.sizeAt(-1)]");
 
-  // we get top K values first
-  if (k == 1 && input->rankOf() > 1) {
-    // k==1 optimization using IndexMax — only for multi-dimensional input.
-    // For 1D input, applyIndexReduce with dims={0} produces a scalar result
-    // which doesn't match the [1]-shaped indices output, causing memory errors.
-    std::vector<LongType> dims = {input->rankOf() - 1};
-    input->applyIndexReduce(indexreduce::IndexMax, indices, &dims);
+  // Registered top_k_indices launch config (env-overridable): x = threads per block, y = block cap,
+  // z = dynamic shared bytes for the (value, index) sort tile. The tile is the largest power of two
+  // whose pairs fit; the static histogram / scan scratch is ~2.3 KiB on top.
+  constexpr int kTilePairsPerThread = 2;
+  const dim3 launchDims = topKIndices(kTilePairsPerThread, sizeof(X), sizeof(LongType));
+  const LongType threads = static_cast<LongType>(launchDims.x);
+  const LongType blockCap = static_cast<LongType>(launchDims.y);
+  const LongType sharedBytes = static_cast<LongType>(launchDims.z);
+  const LongType pairBytes = static_cast<LongType>(sizeof(X) + sizeof(LongType));
+  constexpr LongType kMaxDynamicShared = 48 * 1024 - 4 * 1024;
+  if (threads < 1 || threads > 1024 || blockCap < 1)
+    THROW_EXCEPTION("top_k: top_k_indices launch config needs 1..1024 threads and a block cap >= 1");
+  if (sharedBytes < 2 * pairBytes || sharedBytes > kMaxDynamicShared)
+    THROW_EXCEPTION("top_k: top_k_indices launch config must provide between 2 * (8 + sizeof(T)) bytes and 44 KiB "
+                    "of dynamic shared memory");
+  LongType tile = 2;
+  while (tile * 2 * pairBytes <= sharedBytes) tile *= 2;
 
-    dim3 launchDims = getLaunchDims("top_k_mover");
-    // copy values on specified indices
-    topValuesMover<X, Y><<<launchDims.y, launchDims.x, launchDims.z, *context->getCudaStream()>>>(
-        input->specialBuffer(), xTadShapeInfo, xTadOffsets, indices->specialBuffer(),
-        iTadShapeInfo, iTadOffsets, values->specialBuffer(), zTadShapeInfo,
-        zTadOffsets, tadLength, numTads, k);
-    sd::DebugHelper::checkErrorCode(context->getCudaStream(), "topValuesMover failed");
-
-  } else {
-    int scanWidth = 1;
-    dim3 topKIndices2 = topKIndices(scanWidth, sizeof(X), sizeof(Y));
-    indicesAlongDimension<X, Y><<<topKIndices2.y, topKIndices2.x, topKIndices2.z, *context->getCudaStream()>>>(
-        input->specialBuffer(), xTadShapeInfo, xTadOffsets, indices->specialBuffer(),
-        iTadShapeInfo, iTadOffsets, values->specialBuffer(), zTadShapeInfo,
-        zTadOffsets, tadLength, numTads, k, scanWidth, needSort);
-    sd::DebugHelper::checkErrorCode(context->getCudaStream(), "indicesAlongDimension failed");
-
+  PointersManager manager(context, "top_k");
+  X* scratchValuesA = nullptr;
+  X* scratchValuesB = nullptr;
+  LongType* scratchIndicesA = nullptr;
+  LongType* scratchIndicesB = nullptr;
+  if (needSort && k > tile) {
+    // dense per-row ping-pong buffers for the cross-tile merge (stream-ordered, released by
+    // `manager` after the launch)
+    const size_t pairs = static_cast<size_t>(numTads) * static_cast<size_t>(k);
+    scratchValuesA = reinterpret_cast<X*>(manager.allocateDevMem(pairs * sizeof(X)));
+    scratchValuesB = reinterpret_cast<X*>(manager.allocateDevMem(pairs * sizeof(X)));
+    scratchIndicesA = reinterpret_cast<LongType*>(manager.allocateDevMem(pairs * sizeof(LongType)));
+    scratchIndicesB = reinterpret_cast<LongType*>(manager.allocateDevMem(pairs * sizeof(LongType)));
   }
 
-  // Clean up device memory for 1D case (after kernel completes via stream sync in caller)
-  if (deviceZeroOffset != nullptr) {
-    // During CUDA graph capture, stream sync is illegal. Stream ordering guarantees correctness.
-    if (!tl_graphExecutionActive && !tl_dspReplayActive) {
-      cudaStreamSynchronize(*context->getCudaStream());
-      sd::memory::CudaMemoryPool::getInstance().free(deviceZeroOffset, topkDevId, *context->getCudaStream());
-    }
+  const LongType blocks = numTads < blockCap ? numTads : blockCap;
+  cudaStream_t* stream = context->getCudaStream();
+  topKRowsCuda<X, Y><<<static_cast<unsigned int>(blocks), static_cast<unsigned int>(threads),
+                       static_cast<size_t>(tile * pairBytes), *stream>>>(
+      input->specialBuffer(), xTadShapeInfo, xTadOffsets, indices->specialBuffer(), iTadShapeInfo, iTadOffsets,
+      values->specialBuffer(), zTadShapeInfo, zTadOffsets, tadLength, numTads, k, needSort, tile, scratchValuesA,
+      scratchIndicesA, scratchValuesB, scratchIndicesB);
+  // Capture-aware launch-error check (cudaGetLastError only). Neither this nor checkErrorCode
+  // waits for the stream: checkErrorCode is non-blocking too (it adds a cudaStreamQuery).
+  if (!DebugHelper::inGraphCapture(stream)) {
+    DebugHelper::checkGlobalErrorCode("topKRowsCuda failed");
   }
 
   return Status::OK;
@@ -519,7 +584,9 @@ static Status topKFunctor_(LaunchContext* context, NDArray* input, NDArray* valu
 
 Status topKFunctor(LaunchContext* context, NDArray* input, NDArray* values, NDArray* indices,
                        const LongType k, bool needSort) {
-  PointersManager manager(context, "top_k");
+  if (values->dataType() != input->dataType())
+    THROW_EXCEPTION("top_k: values output must have the input data type");
+  if (input->isEmpty()) return Status::OK;
 
   NDArray::prepareSpecialUse({values, indices}, {input});
 
@@ -527,8 +594,6 @@ Status topKFunctor(LaunchContext* context, NDArray* input, NDArray* values, NDAr
                         (context, input, values, indices, k, needSort), SD_COMMON_TYPES, SD_INDEXING_TYPES);
 
   NDArray::registerSpecialUse({values, indices}, {input});
-
-  manager.synchronize();
 
   return Status::OK;
 }

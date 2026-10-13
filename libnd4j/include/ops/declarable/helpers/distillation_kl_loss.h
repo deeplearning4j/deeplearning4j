@@ -31,12 +31,15 @@ namespace helpers {
 /**
  * Knowledge Distillation KL Divergence Loss.
  *
- * L = alpha * T^2 * KL(softmax(student/T) || softmax(teacher/T))
- *     + (1-alpha) * CE(student, hardLabels)
+ * Logits are [N, V] or [B, S, V], flattened to rows = N (or B*S) of V classes. Per row:
+ *   kl = KL(softmax(teacher/T) || softmax(student/T)) = sum_c pt * (log pt - log ps)
+ *   ce = -log_softmax(student)[label] when alpha < 1, labels are given and 0 <= trunc(label) < V
+ * L = alpha * T^2 * mean_rows(kl) + (1-alpha) * mean_rows(ce)
+ * The backward op returns dL/dStudent and dL/dTeacher (both nonzero in general).
  *
- * @param studentLogits [batch, classes]
- * @param teacherLogits [batch, classes]
- * @param hardLabels    [batch] (optional, may be nullptr if alpha=1.0)
+ * @param studentLogits [N, V] or [B, S, V]
+ * @param teacherLogits same length as studentLogits
+ * @param hardLabels    class indices, one per row ([N] or [B, S]); optional (nullptr), unused when alpha >= 1
  * @param output        scalar loss
  * @param temperature   softmax temperature (default 4.0)
  * @param alpha         interpolation weight (default 0.5)

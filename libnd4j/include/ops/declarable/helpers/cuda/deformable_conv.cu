@@ -23,6 +23,7 @@
 //
 
 #include <cuda_runtime.h>
+#include <helpers/DebugHelper.h>
 #include <helpers/PointersManager.h>
 #include <ops/declarable/helpers/deformable_conv.h>
 #include <system/selective_rendering.h>
@@ -250,7 +251,11 @@ static void deformableConv2dCuda_(sd::LaunchContext* context,
     const int blockSize = 256;
     const int numBlocks = (totalOutputs + blockSize - 1) / blockSize;
 
-    PointersManager manager(context, "deformableConv2d");
+    // Register the kernel's reads/writes so device copies are current before launch and the
+    // output's host copy is marked stale afterwards (host reads then go through the
+    // stream-scoped syncToPrimary path; no host sync is needed here).
+    NDArray* maskArr = hasMask ? mask : nullptr;
+    NDArray::prepareSpecialUse({output}, {input, weights, offset, bias, maskArr});
 
     const T* inputBuffer = input->specialBufferasT<T>();
     const T* weightsBuffer = weights->specialBufferasT<T>();
@@ -271,8 +276,9 @@ static void deformableConv2dCuda_(sd::LaunchContext* context,
         maskBatchStride, maskChannelStride, maskHeightStride, maskWidthStride,
         outputBatchStride, outputChannelStride, outputHeightStride, outputWidthStride,
         hasMask);
+    sd::DebugHelper::checkErrorCode(context->getCudaStream(), "deformableConv2dKernel failed");
 
-    manager.synchronize();
+    NDArray::registerSpecialUse({output}, {input, weights, offset, bias, maskArr});
 }
 
 void deformableConv2d(sd::LaunchContext* context,

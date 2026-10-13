@@ -73,8 +73,9 @@ bool MultiDeviceGraph::beginCaptureOnDevice(int deviceId, cudaStream_t stream) {
 
     auto it = _graphs.find(deviceId);
     if (it == _graphs.end()) {
-        addDevice(deviceId);
-        it = _graphs.find(deviceId);
+        // Added inline: addDevice locks _mutex, which this thread already holds.
+        _deviceIds.push_back(deviceId);
+        it = _graphs.emplace(deviceId, std::make_unique<CudaGraphHandle>(deviceId)).first;
     }
 
     return it->second->beginCapture(stream);
@@ -137,25 +138,92 @@ bool MultiDeviceGraph::instantiateAll() {
     return true;
 }
 
+// Launches every device's graph asynchronously on its stream. Cross-device dependencies
+// (addDependency / addP2PTransfer, (src, dst) pairs) are ordered ON THE GPU: the consumer's stream
+// waits on an event recorded after the producer's graph. Nothing waits on the host; callers that need
+// the results on the host synchronize their own streams (launchSequential is the blocking variant).
 bool MultiDeviceGraph::launchAll(const std::vector<cudaStream_t>& streams) {
+    std::lock_guard<std::mutex> lock(_mutex);
     if (streams.size() != _deviceIds.size()) return false;
 
-    // Launch all graphs asynchronously
-    for (size_t i = 0; i < _deviceIds.size(); i++) {
+    const size_t n = _deviceIds.size();
+    auto indexOf = [&](int deviceId) -> int {
+        for (size_t i = 0; i < n; i++) {
+            if (_deviceIds[i] == deviceId) return static_cast<int>(i);
+        }
+        return -1;
+    };
+
+    // Producers of each device, then a launch order in which every producer precedes its consumers
+    // (an event must be recorded before a wait on it is enqueued). A cycle cannot be ordered.
+    std::vector<std::vector<int>> producers(n);
+    std::vector<std::vector<int>> consumers(n);
+    for (const auto& dependency : _dependencies) {
+        const int src = indexOf(dependency.first);
+        const int dst = indexOf(dependency.second);
+        if (src < 0 || dst < 0 || src == dst) continue;
+        if (std::find(producers[dst].begin(), producers[dst].end(), src) != producers[dst].end()) continue;
+        producers[dst].push_back(src);
+        consumers[src].push_back(dst);
+    }
+    std::vector<int> order;
+    std::vector<size_t> pending(n);
+    for (size_t i = 0; i < n; i++) {
+        pending[i] = producers[i].size();
+        if (pending[i] == 0) order.push_back(static_cast<int>(i));
+    }
+    for (size_t k = 0; k < order.size(); k++) {
+        for (int consumer : consumers[order[k]]) {
+            if (--pending[consumer] == 0) order.push_back(consumer);
+        }
+    }
+    if (order.size() != n) {
+        sd_print("MultiDeviceGraph::launchAll - the device dependencies form a cycle\n");
+        return false;
+    }
+
+    int previousDevice = -1;
+    const bool restoreDevice = cudaGetDevice(&previousDevice) == cudaSuccess;
+    std::vector<cudaEvent_t> done(n, nullptr);
+    bool ok = true;
+    for (int i : order) {
+        if (cudaSetDevice(_deviceIds[i]) != cudaSuccess) {
+            ok = false;
+            break;
+        }
+        for (int producer : producers[i]) {
+            if (cudaStreamWaitEvent(streams[i], done[producer], 0) != cudaSuccess) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) break;
+
         auto it = _graphs.find(_deviceIds[i]);
-        if (it != _graphs.end()) {
-            if (!it->second->launchAsync(streams[i])) {
-                return false;
+        if (it != _graphs.end() && !it->second->launchAsync(streams[i])) {
+            ok = false;
+            break;
+        }
+        if (!consumers[i].empty()) {
+            // launchAsync restores the device it found, which is _deviceIds[i] here.
+            if (cudaEventCreateWithFlags(&done[i], cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventRecord(done[i], streams[i]) != cudaSuccess) {
+                ok = false;
+                break;
             }
         }
     }
-
-    // Synchronize all streams
-    for (auto& stream : streams) {
-        cudaStreamSynchronize(stream);
+    if (!ok) {
+        sd_printf("MultiDeviceGraph::launchAll failed: %s\n", cudaGetErrorString(cudaGetLastError()));
     }
 
-    return true;
+    // Destroying an event whose waits are already enqueued is legal; CUDA releases it once complete.
+    for (cudaEvent_t event : done) {
+        if (event != nullptr) cudaEventDestroy(event);
+    }
+    if (restoreDevice) cudaSetDevice(previousDevice);
+    cudaGetLastError();
+    return ok;
 }
 
 bool MultiDeviceGraph::launchSequential(const std::vector<cudaStream_t>& streams) {

@@ -43,6 +43,16 @@ LegacyReduceFloatOp::LegacyReduceFloatOp(int opNum) : LegacyOp(1, opNum) {
 
 LegacyOp* LegacyReduceFloatOp::clone() { return new LegacyReduceFloatOp(this->_opNum); }
 
+// See LegacyReduceSameOp::emptyHandling() for the rationale: the dispatched
+// kernels (loops/{cpu,cuda}/reduce/reduce_float.{hpp,cu}) already guard every
+// empty-input case (identity write when z is non-empty, including the Mean
+// NaN-or-zero convention; no-op when z is also empty), so the default
+// EMPTY_SKIP would only make a full (no-axis) reduction's scalar output -- which
+// is never empty -- keep stale data instead of the correct identity.
+samediff::EmptyHandling LegacyReduceFloatOp::emptyHandling() {
+  return samediff::EmptyHandling::EMPTY_EXECUTE;
+}
+
 Status LegacyReduceFloatOp::validateAndExecute(Context& block) {
   auto x = INPUT_VARIABLE(0);
 
@@ -100,6 +110,17 @@ Status LegacyReduceFloatOp::validateAndExecute(Context& block) {
     STORE_RESULT(*z);
   } else {
     auto indices = INPUT_VARIABLE(1);
+
+    // TF/ONNX noop_with_empty_axes identity: a wired axes input that is
+    // genuinely empty means "no axes to reduce over" -> return the input
+    // unchanged. z was already allocated with x's exact shape/dtype by the
+    // calculateOutputShape identity branch above. Do NOT fall through to the
+    // allAxes/TAD logic below: that treats an empty indices vector as
+    // "reduce all" (D7), which is the deliberately different contract for
+    // the width == 1 case (no axis input wired at all).
+    if (indices->lengthOf() == 0) {
+      z->assign(x);
+    } else {
     if (indices->lengthOf() == x->rankOf()) allAxes = true;
 
 
@@ -138,6 +159,7 @@ Status LegacyReduceFloatOp::validateAndExecute(Context& block) {
                                            z->specialBuffer(), zShapeInfoD, dims2->data(), dims2->size());
       delete dims2;
     }
+    }
   }
 
   manager.synchronize();
@@ -154,6 +176,22 @@ Status LegacyReduceFloatOp::validateAndExecute(Context& block) {
 ShapeList* LegacyReduceFloatOp::calculateOutputShape(ShapeList* inputShape, Context& block) {
   auto inShape = inputShape->at(0);
 
+  // A wired (width > 1) axes input that is genuinely empty means TF/ONNX
+  // noop_with_empty_axes identity: return the input's shape and dtype
+  // unchanged, not a reduction. This must stay in lockstep with
+  // InferenceSession.handleReduceOpAxis/executeStandardOp (the eager Java
+  // path), which bypasses this shape function entirely for the identical
+  // case and instead allocates the output with input.dataType()/input.shape()
+  // and does outputArray.assign(input) -- i.e. the identity output dtype is
+  // always the INPUT's dtype, even though this op family's normal
+  // non-identity output is promoted to a float type. A compile-time-only
+  // empty axis (width == 1, no axis input wired at all) is a different case
+  // -- "no axis argument was given" -- and must still reduce all dimensions
+  // per D7 / evalReduceShapeInfo's own "empty dimsToExclude == reduce all"
+  // contract.
+  if (block.width() > 1 && INPUT_VARIABLE(1)->lengthOf() == 0) {
+    return SHAPELIST(CONSTANT(inShape));
+  }
 
   auto keepDims = block.numB() > 0 ? B_ARG(0) : false;
   auto newFormat = block.numB() > 1 ? B_ARG(1) : true;

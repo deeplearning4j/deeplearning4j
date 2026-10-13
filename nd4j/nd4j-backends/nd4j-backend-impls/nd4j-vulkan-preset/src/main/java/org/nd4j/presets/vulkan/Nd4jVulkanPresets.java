@@ -213,7 +213,7 @@ public class Nd4jVulkanPresets implements LoadEnabled, BuildEnabled, InfoMapper 
         logger.info("==============================================");
         infoMap.put(new Info("thread_local", "SD_LIB_EXPORT", "SD_INLINE", "SD_TLS_EXPORT",
                         "SD_HOST", "SD_DEVICE", "SD_KERNEL", "SD_HOST_DEVICE", "SD_ALL_OPS", "NOT_EXCLUDED", "DEFAULT_ENGINE").cppTypes().annotations())
-                .put(new Info("NativeOps.h", "build_info.h").objectify())
+                .put(new Info("NativeOps.h", "NativeOpsVulkan.h", "build_info.h").objectify())
                 .put(new Info("OpaqueNDArray").pointerTypes("org.nd4j.nativeblas.OpaqueNDArray"))
                 .put(new Info("OpaqueNDArrayArr").pointerTypes("org.nd4j.nativeblas.OpaqueNDArrayArr"))
 
@@ -381,8 +381,14 @@ public class Nd4jVulkanPresets implements LoadEnabled, BuildEnabled, InfoMapper 
                         "sd::config::DspConfig::setCublasWorkspaceMb",
                         "sd::Environment::cublasTf32Enabled",
                         "sd::Environment::setCublasTf32Enabled",
-                        "sd::Environment::cublasCaptureWorkspace",
-                        "sd::Environment::setCublasCaptureWorkspace",
+                        // cublasCaptureWorkspace is NOT skipped: despite its name, the
+                        // field (Environment.h / DspConfig.h) carries no CUDA ifdef guard
+                        // and is compiled into every backend including Vulkan. Only its
+                        // READS are CUDA-specific (NativeDynamicShapePlan_cublas.cu,
+                        // NativeDynamicShapePlan_gpubackend.cu); generic DSP test/prod
+                        // code sets it unconditionally across all backends (e.g.
+                        // TestDspViewCaptureCorrectness), so VulkanEnvironment must be able
+                        // to delegate to a real native accessor instead of throwing.
                         "sd::Environment::dspCublasWorkspaceMb",
                         "sd::Environment::setDspCublasWorkspaceMb",
                         "sd::config::CoreConfig::blasFallback",

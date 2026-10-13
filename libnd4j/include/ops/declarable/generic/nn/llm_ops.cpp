@@ -116,133 +116,38 @@ CUSTOM_OP_IMPL(rms_norm_bp, 2, 1, false, 0, 0) {
     NDArray* gamma = block.width() > 2 ? INPUT_VARIABLE(2) : nullptr;
     auto gradIn = OUTPUT_VARIABLE(0);
     NDArray* gradGamma = (gamma != nullptr && block.outputWidth() > 1) ? OUTPUT_VARIABLE(1) : nullptr;
+    double eps = block.numT() > 0 ? T_ARG(0) : 1e-5;
 
-    float eps = block.getTArguments()->size() > 0 ? T_ARG(0) : 1e-5f;
-
-    // For HALF/BFLOAT16, rsqrt^3 can overflow even when the mathematically expected
-    // result is finite, and zero * inf then poisons gradients with NaN. Keep the
-    // backward intermediates in at least FLOAT32 and cast/assign at the outputs.
-    bool inputLowPrecision = input->dataType() == DataType::HALF || input->dataType() == DataType::BFLOAT16;
-    bool gradLowPrecision = gradOut->dataType() == DataType::HALF || gradOut->dataType() == DataType::BFLOAT16;
-    bool gammaLowPrecision = gamma != nullptr &&
-        (gamma->dataType() == DataType::HALF || gamma->dataType() == DataType::BFLOAT16);
-    DataType calcType = input->dataType() == DataType::DOUBLE ? DataType::DOUBLE : DataType::FLOAT32;
-    bool useCalcCast = inputLowPrecision || gradLowPrecision || gammaLowPrecision;
-
-    NDArray* inputCalc = input;
-    NDArray* gradOutCalc = gradOut;
-    NDArray* gammaCalc = gamma;
-    NDArray* inputCast = nullptr;
-    NDArray* gradOutCast = nullptr;
-    NDArray* gammaCast = nullptr;
-
-    if (useCalcCast) {
-        if (input->dataType() != calcType) {
-            inputCast = input->cast(calcType);
-            inputCalc = inputCast;
-        }
-        if (gradOut->dataType() != calcType) {
-            gradOutCast = gradOut->cast(calcType);
-            gradOutCalc = gradOutCast;
-        }
-        if (gamma != nullptr && gamma->dataType() != calcType) {
-            gammaCast = gamma->cast(calcType);
-            gammaCalc = gammaCast;
-        }
-    }
-
-    std::vector<LongType> axis = {inputCalc->rankOf() - 1};
-    auto n = inputCalc->sizeAt(axis[0]);
-
-    // Forward pass values
-    NDArray* squared = (*inputCalc) * (*inputCalc);
-    NDArray* meanSquared = squared->reduceAlongDimension(reduce::Mean, &axis, true);
-    delete squared;
-
-    NDArray* meanPlusEps = (*meanSquared) + eps;
-    delete meanSquared;
-    NDArray* rsqrt = meanPlusEps->transform(transform::RSqrt);
-    delete meanPlusEps;
-
-    // Effective upstream gradient: when gamma is present, gradOut is after the gamma scaling.
-    // We need to chain through gamma: effective_gradOut_for_norm = gradOut * gamma (broadcast).
-    NDArray* effectiveGradOut = nullptr;
-    bool ownedEffectiveGradOut = false;
-    if (gammaCalc != nullptr) {
-        // gradOut has the same shape as the normed output [batch..., features].
-        // gamma has shape [features]. Multiply element-wise via broadcast.
-        effectiveGradOut = (*gradOutCalc) * (*gammaCalc);
-        ownedEffectiveGradOut = true;
-    } else {
-        effectiveGradOut = gradOutCalc;
-    }
-
-    // Gradient computation for input
-    // dL/dx = effectiveGradOut * rsqrt - input * (dot(input, effectiveGradOut)/n) * rsqrt^3
-    NDArray* gradNorm = (*effectiveGradOut) * (*rsqrt);
-    NDArray* inputGrad = (*inputCalc) * (*effectiveGradOut);
-    NDArray* dotProduct = inputGrad->reduceAlongDimension(reduce::Sum, &axis, true);
-    delete inputGrad;
-
-    NDArray* rsqrt2 = (*rsqrt) * (*rsqrt);
-    NDArray* rsqrt3 = (*rsqrt2) * (*rsqrt);
-    delete rsqrt2;
-
-    NDArray* gradMean = (*dotProduct) * (*rsqrt3);
-    delete dotProduct;
-    delete rsqrt3;
-
-    NDArray* gradMeanScaled = (*gradMean) / static_cast<float>(n);
-    delete gradMean;
-
-    NDArray* inputScaled = (*inputCalc) * (*gradMeanScaled);
-    delete gradMeanScaled;
-
-    NDArray* result = (*gradNorm) - (*inputScaled);
-    delete gradNorm;
-    delete inputScaled;
-
-    gradIn->assign(result);
-    delete result;
-
-    if (ownedEffectiveGradOut) {
-        delete effectiveGradOut;
-    }
-
-    // Gradient for gamma: dL/dgamma = sum_over_batch_dims(gradOut * x_normed)
-    // x_normed = input * rsqrt (before gamma scaling). rsqrt is still alive here.
-    if (gradGamma != nullptr) {
-        // Compute x_normed = input * rsqrt
-        NDArray* xNormed = (*inputCalc) * (*rsqrt);
-        // dL/dgamma = sum(gradOut * x_normed) over all dims except the last (features) dim
-        NDArray* gammaGradFull = (*gradOutCalc) * (*xNormed);
-        delete xNormed;
-        // Sum over all leading dimensions (all except last)
-        std::vector<LongType> batchDims;
-        for (int d = 0; d < inputCalc->rankOf() - 1; d++) batchDims.push_back(d);
-        NDArray* gammaGradReduced = gammaGradFull->reduceAlongDimension(reduce::Sum, &batchDims, false);
-        delete gammaGradFull;
-        gradGamma->assign(gammaGradReduced);
-        delete gammaGradReduced;
-    }
-
-    delete rsqrt;
-    delete inputCast;
-    delete gradOutCast;
-    delete gammaCast;
-
+    REQUIRE_TRUE(block.width() <= 3, 0, "rms_norm_bp: expected input, gradOut and optional gamma");
+    validateRmsShapes(input->shapeInfo(), gamma != nullptr ? gamma->shapeInfo() : nullptr, eps);
+    REQUIRE_TRUE(gradOut->isR() && gradOut->isSameShape(input), 0, "rms_norm_bp: gradOut must match the input shape");
+    REQUIRE_TRUE(gradIn->isR() && gradIn->isSameShape(input), 0, "rms_norm_bp: gradIn must match the input shape");
+    REQUIRE_TRUE(gradGamma == nullptr || (gradGamma->isR() && gradGamma->isSameShape(gamma)), 0,
+                 "rms_norm_bp: gradGamma must match the gamma shape");
+    // The helper differentiates in FLOAT32 (DOUBLE with a DOUBLE operand):
+    // HALF/BFLOAT16 rsqrt^3 overflows where the true gradient is finite.
+    helpers::rmsNormBackward(block.launchContext(), input, gradOut, gamma, gradIn, gradGamma, eps);
     return Status::OK;
 }
 
 DECLARE_SHAPE_FN(rms_norm_bp) {
     auto inShape = inputShape->at(0);
-    auto gradInShape = ConstantShapeHelper::getInstance().bufferForShapeInfo(inShape)->primary();
-    if (inputShape->size() > 2) {
+    REQUIRE_TRUE(inputShape->size() == 2 || inputShape->size() == 3, 0,
+                 "rms_norm_bp: expected input, gradOut and optional gamma");
+    const bool hasGamma = inputShape->size() > 2;
+    validateRmsShapes(inShape, hasGamma ? inputShape->at(2) : nullptr, block.numT() > 0 ? T_ARG(0) : 1e-5);
+    // Fresh c-order gradients in each differentiated operand's dtype: a view
+    // operand's strides and offset must not shape the allocation.
+    auto gradShape = [](LongType* like) {
+        return ConstantShapeHelper::getInstance().createShapeInfo(
+            ArrayOptions::dataType(like), 'c', shape::rank(like), shape::shapeOf(like),
+            shape::isEmptyConst(like) ? ARRAY_EMPTY : 0);
+    };
+    if (hasGamma) {
         // gamma present at input 2: output both gradIn and gradGamma
-        auto gammaShape = ConstantShapeHelper::getInstance().bufferForShapeInfo(inputShape->at(2))->primary();
-        return SHAPELIST(gradInShape, gammaShape);
+        return SHAPELIST(gradShape(inShape), gradShape(inputShape->at(2)));
     }
-    return SHAPELIST(gradInShape);
+    return SHAPELIST(gradShape(inShape));
 }
 
 DECLARE_TYPES(rms_norm_bp) {
@@ -255,6 +160,13 @@ DECLARE_TYPES(rms_norm_bp) {
 //////////////////////////////////////////////////////////////////////////
 // skip_rms_norm - Fused Residual Add + RMS Normalization
 #if NOT_EXCLUDED(OP_skip_rms_norm)
+// Output 1 (the pre-norm hidden row) exists when B_ARG(0) requests it or the caller
+// bound a second output. The shape function cannot rely on bound outputs alone: a
+// planned slot infers its shapes before any output is bound.
+static bool skipRmsNormReturnsHidden(sd::graph::Context& block) {
+    return (block.numB() > 0 && B_ARG(0)) || block.outputWidth() > 1;
+}
+
 CUSTOM_OP_IMPL(skip_rms_norm, 3, 1, false, 0, 0) {
     auto input = INPUT_VARIABLE(0);
     auto skip = INPUT_VARIABLE(1);
@@ -262,6 +174,8 @@ CUSTOM_OP_IMPL(skip_rms_norm, 3, 1, false, 0, 0) {
     NDArray* bias = block.width() > 3 ? INPUT_VARIABLE(3) : nullptr;
 
     auto output = OUTPUT_VARIABLE(0);
+    REQUIRE_TRUE(!skipRmsNormReturnsHidden(block) || block.outputWidth() > 1, 0,
+                 "skip_rms_norm: B_ARG(0) requests the hidden output but no second output is bound");
     NDArray* hiddenOut = block.outputWidth() > 1 ? OUTPUT_VARIABLE(1) : nullptr;
 
     double eps = block.getTArguments()->size() > 0 ? T_ARG(0) : 1e-5f;
@@ -302,8 +216,8 @@ DECLARE_SHAPE_FN(skip_rms_norm) {
         shape::isEmptyConst(inShape) ? ARRAY_EMPTY : 0);
     auto outShapes = SHAPELIST(outShape);
 
-    // Second output (pre-norm hidden states) has same shape as input, only if graph requests it
-    if (block.outputWidth() > 1) {
+    // Second output (pre-norm hidden states) has the input's shape and dtype.
+    if (skipRmsNormReturnsHidden(block)) {
         outShapes->push_back(outShape);
     }
 
@@ -510,7 +424,7 @@ CUSTOM_OP_IMPL(grouped_query_attention, 3, 1, false, 0, 0) {
     config.scale = block.getTArguments()->size() > 0 ? T_ARG(0) : 0.0f;
     config.isCausal = block.numB() > 0 ? B_ARG(0) : true;
     config.numHeads = block.getIArguments()->size() > 0 ? INT_ARG(0) : query->sizeAt(2);
-    config.numKvHeads = block.getIArguments()->size() > 1 ? INT_ARG(1) : config.numHeads;
+    config.numKvHeads = block.getIArguments()->size() > 1 ? INT_ARG(1) : key->sizeAt(2);
 
     // Use FlashAttentionHelper which handles GQA automatically
     FlashAttentionHelper::forward(query, key, value, output, config, nullptr, nullptr, nullptr, block.launchContext());
@@ -550,26 +464,14 @@ CUSTOM_OP_IMPL(grouped_query_attention_bp, 4, 3, false, 0, 0) {
     config.scale = block.getTArguments()->size() > 0 ? T_ARG(0) : 0.0f;
     config.isCausal = block.numB() > 0 ? B_ARG(0) : true;
     config.numHeads = block.getIArguments()->size() > 0 ? INT_ARG(0) : query->sizeAt(2);
-    config.numKvHeads = block.getIArguments()->size() > 1 ? INT_ARG(1) : config.numHeads;
+    config.numKvHeads = block.getIArguments()->size() > 1 ? INT_ARG(1) : key->sizeAt(2);
 
-    // Compute forward pass to get output and LSE for backward
-    auto queryShape = query->getShapeAsVector();
-    auto computedOutput = NDArrayFactory::create_('c', *queryShape, query->dataType(), block.launchContext());
-    delete queryShape;
-    auto seqLen = query->sizeAt(1);
-    auto numHeads = query->sizeAt(2);
-    auto batch = query->sizeAt(0);
-    std::vector<sd::LongType> lseShape = {batch, numHeads, seqLen};
-    auto computedLse = NDArrayFactory::create_('c', lseShape, query->dataType(), block.launchContext());
-
-    FlashAttentionHelper::forward(query, key, value, computedOutput, config, computedLse, nullptr, nullptr, block.launchContext());
-
-    // Run backward pass
-    FlashAttentionHelper::backward(gradOutput, query, key, value, computedOutput, computedLse,
+    // The backward recomputes P = softmax(scale * Q K^T) with the forward's right-aligned causal
+    // mask (row r sees keys up to r + seqKV - seqQ; a fully excluded row has P = 0, so zero
+    // gradient and no NaN) from Q/K alone and takes the head counts from the K/V shapes, so it
+    // needs neither the forward output nor an LSE - no forward recompute here.
+    FlashAttentionHelper::backward(gradOutput, query, key, value, nullptr, nullptr,
                                    gradQ, gradK, gradV, config, block.launchContext());
-
-    delete computedOutput;
-    delete computedLse;
 
     return Status::OK;
 }
@@ -652,35 +554,12 @@ CUSTOM_OP_IMPL(flash_attention_bp, 4, 3, false, 0, 0) {
     config.numHeads = block.getIArguments()->size() > 0 ? INT_ARG(0) : query->sizeAt(2);
     config.numKvHeads = block.getIArguments()->size() > 1 ? INT_ARG(1) : key->sizeAt(2);
 
-    // If output and softmaxLse not provided, we need to recompute forward pass
-    NDArray* computedOutput = nullptr;
-    NDArray* computedLse = nullptr;
-
-    if (output == nullptr || softmaxLse == nullptr) {
-        // Allocate temporary arrays for forward pass results
-        auto queryShapeVec = query->getShapeAsVector();
-        computedOutput = NDArrayFactory::create_('c', *queryShapeVec, query->dataType(), block.launchContext());
-        delete queryShapeVec;
-        auto seqLen = query->sizeAt(1);
-        auto numHeads = query->sizeAt(2);
-        auto batch = query->sizeAt(0);
-        std::vector<sd::LongType> lseShapeVec = {batch, numHeads, seqLen};
-        computedLse = NDArrayFactory::create_('c', lseShapeVec, query->dataType(), block.launchContext());
-
-        // Run forward pass to get output and LSE
-        FlashAttentionHelper::forward(query, key, value, computedOutput, config, computedLse, nullptr, nullptr, block.launchContext());
-
-        output = computedOutput;
-        softmaxLse = computedLse;
-    }
-
-    // Run backward pass
+    // The backward recomputes P = softmax(scale * Q K^T) with the forward's right-aligned causal
+    // mask (row r sees keys up to r + seqKV - seqQ; a fully excluded row has P = 0, so zero
+    // gradient and no NaN) from Q/K alone, so the optional forward output / LSE inputs are
+    // accepted for graph compatibility and never needed - no forward recompute here.
     FlashAttentionHelper::backward(gradOutput, query, key, value, output, softmaxLse,
                                    gradQ, gradK, gradV, config, block.launchContext());
-
-    // Cleanup temporary arrays
-    if (computedOutput) delete computedOutput;
-    if (computedLse) delete computedLse;
 
     return Status::OK;
 }
@@ -763,7 +642,10 @@ DECLARE_SHAPE_FN(kv_cache_update) {
 DECLARE_TYPES(kv_cache_update) {
     getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS});
     getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
-    getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE);
+    // Not OP_TRAIT_VALUE_DEPENDENT_SHAPE: the shape fn returns the cache shapes
+    // unchanged (startPos only selects rows), so the output shape never depends on
+    // input values — same as paged_kv_append.
+    getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING);
 }
 #endif
 
@@ -1756,7 +1638,9 @@ DECLARE_SHAPE_FN(ggml_dequantize) {
 DECLARE_TYPES(ggml_dequantize) {
     getOpDescriptor()->setAllowedInputTypes({ALL_INTS, ALL_FLOATS});
     getOpDescriptor()->setAllowedOutputTypes({DataType::FLOAT32, DataType::HALF, DataType::BFLOAT16});
-    getOpDescriptor()->addTraits(OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
+    // HOST_READBACK: CUDA ggmlDequantize copies the raw blocks to the host for quant formats
+    // without a device kernel. Constant-weight dequantize slots freeze and stay capture glue.
+    getOpDescriptor()->addTraits(OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_HOST_READBACK);
 }
 
 // llama.cpp-compat name (same contract: iArg 0 = GGML quant type of the input bytes)

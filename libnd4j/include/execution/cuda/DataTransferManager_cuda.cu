@@ -22,35 +22,195 @@
 
 #ifdef SD_CUDA
 
+#include <array/DataBuffer.h>
+#include <execution/AffinityManager.h>
 #include <execution/DataTransferManager.h>
 #include <execution/DeviceManager.h>
 #include <execution/LaunchContext.h>
+#include <helpers/DebugHelper.h>
+#include <memory/cuda/CudaCopyRoute.h>
 #include <memory/cuda/CudaMemoryPool.h>
+#include <system/common.h>
 #include <cuda_runtime.h>
+
+#include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace sd {
 namespace modelparallel {
 
-RingBuffer::~RingBuffer() {
-    for (int i = 0; i < _numParticipants; ++i) {
-        if (_buffers[i] != nullptr) {
-            if (_deviceIds[i] >= 0) {
-                cudaSetDevice(_deviceIds[i]);
-                cudaFree(_buffers[i]);
-            } else {
-                free(_buffers[i]);
+namespace {
+
+std::string cudaErrorText(cudaError_t status) {
+    return std::string(cudaGetErrorString(status)) + " (" + std::to_string(static_cast<int>(status)) + ")";
+}
+
+std::string cudaFailure(const std::string& what, cudaError_t status) {
+    return what + " failed: " + cudaErrorText(status);
+}
+
+// The streams this thread issues work on for the current device: its launch and copy streams, once
+// its launch context is set up on this device, and its per-thread default stream. A null handle is
+// the legacy stream, which would also wait for other threads' streams, so it is never listed.
+std::vector<cudaStream_t> threadStreams() {
+    std::vector<cudaStream_t> streams;
+    if (LaunchContext::isInitialized()) {
+        auto* context = LaunchContext::defaultContext();
+        for (cudaStream_t* stream : {context->getCudaStream(), context->getCudaSpecialStream()}) {
+            if (stream != nullptr && *stream != nullptr &&
+                std::find(streams.begin(), streams.end(), *stream) == streams.end()) {
+                streams.push_back(*stream);
             }
+        }
+    }
+    streams.push_back(cudaStreamPerThread);
+    return streams;
+}
+
+// Waits for every stream threadStreams() lists. A device-wide synchronization is never used: it is
+// illegal while any stream on the device is capturing, so it would break another thread's capture.
+void syncThreadStreams() {
+    for (cudaStream_t stream : threadStreams()) {
+        if (DebugHelper::streamIsCapturing(&stream)) {
+            throw std::runtime_error("a stream of this thread is capturing a CUDA graph");
+        }
+        const cudaError_t status = cudaStreamSynchronize(stream);
+        if (status != cudaSuccess) {
+            cudaGetLastError();
+            throw std::runtime_error(cudaFailure("synchronizing the thread's streams", status));
         }
     }
 }
 
-void RingBuffer::synchronize() {
-    auto* stream = LaunchContext::defaultContext()->getCudaStream();
-    if (stream != nullptr) {
-        cudaStreamSynchronize(*stream);
+// Marks the work this thread has issued so far on its streams (threadStreams()), on any number of
+// devices, so a copy stream can be ordered after it ON THE GPU instead of the host draining those
+// streams first. An event may be waited on from a stream of another device. Destroying an event
+// whose wait is already enqueued is legal: CUDA releases it once the event has completed.
+class ThreadStreamMarks {
+public:
+    ThreadStreamMarks() = default;
+    ThreadStreamMarks(const ThreadStreamMarks&) = delete;
+    ThreadStreamMarks& operator=(const ThreadStreamMarks&) = delete;
+    ~ThreadStreamMarks() {
+        for (cudaEvent_t event : _events) {
+            if (cudaEventDestroy(event) != cudaSuccess) cudaGetLastError();
+        }
     }
+
+    // Records a mark on each of this thread's streams of the current device.
+    void record() {
+        for (cudaStream_t stream : threadStreams()) {
+            if (DebugHelper::streamIsCapturing(&stream)) {
+                throw std::runtime_error("a stream of this thread is capturing a CUDA graph");
+            }
+            cudaEvent_t event = nullptr;
+            cudaError_t status = cudaEventCreateWithFlags(&event, cudaEventDisableTiming);
+            if (status == cudaSuccess) {
+                _events.push_back(event);
+                status = cudaEventRecord(event, stream);
+            }
+            if (status != cudaSuccess) {
+                cudaGetLastError();
+                throw std::runtime_error(cudaFailure("marking the thread's streams", status));
+            }
+        }
+    }
+
+    // Makes `stream` (a stream of the current device) wait on the GPU for every recorded mark.
+    void orderBefore(cudaStream_t stream) const {
+        for (cudaEvent_t event : _events) {
+            const cudaError_t status = cudaStreamWaitEvent(stream, event, 0);
+            if (status != cudaSuccess) {
+                cudaGetLastError();
+                throw std::runtime_error(cudaFailure("ordering the copy after the thread's streams", status));
+            }
+        }
+    }
+
+private:
+    std::vector<cudaEvent_t> _events;
+};
+
+// Whether eager copies are illegal on this thread right now: inside a CUDA graph capture, where a
+// copy would be recorded into the graph or invalidate it, or a DSP replay, where it would race the
+// replay. The launch stream is queried only when it exists; creating it here would set up a launch
+// context as a side effect.
+bool copyingRefused() {
+    if (tl_dspReplayActive) return true;
+    cudaStream_t perThread = cudaStreamPerThread;
+    if (DebugHelper::inGraphCapture(&perThread)) return true;
+    return LaunchContext::isInitialized() &&
+           DebugHelper::streamIsCapturing(LaunchContext::defaultContext()->getCudaStream());
+}
+
+cudaPointerAttributes pointerAttributes(const void* ptr, const char* side) {
+    cudaPointerAttributes attrs{};
+    const cudaError_t status = cudaPointerGetAttributes(&attrs, ptr);
+    if (status != cudaSuccess) {
+        cudaGetLastError();
+        throw std::runtime_error(cudaFailure(std::string("querying the ") + side + " pointer", status));
+    }
+    return attrs;
+}
+
+// Device and managed memory may be in use by device work; pinned and plain host memory are copied
+// on the host.
+bool onDevice(const cudaPointerAttributes& attrs) {
+    return attrs.type == cudaMemoryTypeDevice || attrs.type == cudaMemoryTypeManaged;
+}
+
+// The device whose streams may still be using this memory; -1 for plain host memory.
+int involvedDevice(const cudaPointerAttributes& attrs) {
+    return attrs.type == cudaMemoryTypeUnregistered ? -1 : attrs.device;
+}
+
+std::string describe(const cudaPointerAttributes& attrs) {
+    switch (attrs.type) {
+        case cudaMemoryTypeDevice:
+            return "device " + std::to_string(attrs.device) + " memory";
+        case cudaMemoryTypeManaged:
+            return "managed memory of device " + std::to_string(attrs.device);
+        case cudaMemoryTypeHost:
+            return "pinned host memory";
+        default:
+            return "host memory";
+    }
+}
+
+}  // namespace
+
+RingBuffer::~RingBuffer() {
+    // A destructor must not throw: free each buffer on its device, then restore the caller's device
+    // and clear any error so it does not surface in an unrelated later call.
+    int previous = -1;
+    const bool havePrevious = cudaGetDevice(&previous) == cudaSuccess;
+    for (int i = 0; i < _numParticipants; ++i) {
+        if (_buffers[i] == nullptr) continue;
+        if (_deviceIds[i] >= 0) {
+            // Device memory of this subsystem comes from CudaMemoryPool (allocateDeviceMemory); its
+            // free is stream-ordered, where a raw cudaFree would wait for the whole device.
+            if (cudaSetDevice(_deviceIds[i]) == cudaSuccess) {
+                try {
+                    memory::CudaMemoryPool::getInstance().free(_buffers[i], _deviceIds[i]);
+                } catch (...) {
+                }
+            }
+        } else {
+            free(_buffers[i]);
+        }
+        _buffers[i] = nullptr;
+    }
+    if (havePrevious) cudaSetDevice(previous);
+    cudaGetLastError();
+}
+
+void RingBuffer::synchronize() {
+    DataTransferManager::getInstance().barrier(_deviceIds);
 }
 
 bool DataTransferManager::initialize(const ModelParallelConfig& config) {
@@ -68,11 +228,16 @@ bool DataTransferManager::initialize(const ModelParallelConfig& config) {
         initializeP2PConnections();
     }
 
-    // Allocate staging buffers
-    for (int i = 0; i < _maxConcurrentTransfers; ++i) {
-        void* buffer = nullptr;
-        cudaMallocHost(&buffer, _stagingBufferSize);
-        if (buffer) {
+    // Pre-allocate pinned staging buffers. If pinned memory runs out there are fewer of them, and
+    // getStagingBuffer allocates on demand.
+    {
+        std::lock_guard<std::mutex> stagingLock(_stagingMutex);
+        for (int i = 0; i < _maxConcurrentTransfers; ++i) {
+            void* buffer = nullptr;
+            if (cudaMallocHost(&buffer, _stagingBufferSize) != cudaSuccess || buffer == nullptr) {
+                cudaGetLastError();
+                break;
+            }
             _stagingBuffers.push_back({buffer, _stagingBufferSize});
             _stagingInUse.push_back(false);
         }
@@ -85,20 +250,21 @@ bool DataTransferManager::initialize(const ModelParallelConfig& config) {
 void DataTransferManager::shutdown() {
     _shutdownRequested.store(true);
 
-    // Wait for pending transfers
-    waitAll();
+    // Nothing to wait for: every transfer has finished when its call returns, and pending async
+    // NDArray copies belong to the threads that issued them (waitAll).
+    {
+        std::lock_guard<std::mutex> lock(_stagingMutex);
+        for (auto& [buffer, size] : _stagingBuffers) {
+            if (buffer != nullptr && cudaFreeHost(buffer) != cudaSuccess) {
+                cudaGetLastError();
+            }
+        }
+        _stagingBuffers.clear();
+        _stagingInUse.clear();
+    }
 
     std::lock_guard<std::mutex> lock(_queueMutex);
-
-    // Free staging buffers
-    for (auto& [buffer, size] : _stagingBuffers) {
-        if (buffer) {
-            cudaFreeHost(buffer);
-        }
-    }
-    _stagingBuffers.clear();
-    _stagingInUse.clear();
-
+    _activeTransfers.clear();
     _initialized.store(false);
 }
 
@@ -120,117 +286,81 @@ void DataTransferManager::initializeP2PConnections() {
 }
 
 TransferResult DataTransferManager::doSyncTransfer(TransferRequest& request) {
-    TransferResult result;
-    result.transferId = request.transferId;
-
-    auto startTime = std::chrono::high_resolution_clock::now();
-
-    cudaError_t err = cudaSuccess;
-
-    switch (request.direction) {
-        case TransferDirection::HOST_TO_DEVICE:
-            cudaSetDevice(request.dstDevice);
-            if (request.async) {
-                err = cudaMemcpyAsync(request.dstPtr, request.srcPtr, request.bytes,
-                                      cudaMemcpyHostToDevice);
-            } else {
-                err = cudaMemcpy(request.dstPtr, request.srcPtr, request.bytes,
-                                 cudaMemcpyHostToDevice);
-            }
-            break;
-
-        case TransferDirection::DEVICE_TO_HOST:
-            cudaSetDevice(request.srcDevice);
-            if (request.async) {
-                err = cudaMemcpyAsync(request.dstPtr, request.srcPtr, request.bytes,
-                                      cudaMemcpyDeviceToHost);
-            } else {
-                err = cudaMemcpy(request.dstPtr, request.srcPtr, request.bytes,
-                                 cudaMemcpyDeviceToHost);
-            }
-            break;
-
-        case TransferDirection::DEVICE_TO_DEVICE:
-            if (isP2PAvailable(request.srcDevice, request.dstDevice)) {
-                // Use P2P transfer
-                cudaSetDevice(request.srcDevice);
-                if (request.async) {
-                    err = cudaMemcpyPeerAsync(request.dstPtr, request.dstDevice,
-                                              request.srcPtr, request.srcDevice,
-                                              request.bytes);
-                } else {
-                    err = cudaMemcpyPeer(request.dstPtr, request.dstDevice,
-                                         request.srcPtr, request.srcDevice,
-                                         request.bytes);
-                }
-            } else {
-                // Fall back to staging through host
-                void* staging = getStagingBuffer(request.bytes);
-                if (staging) {
-                    cudaSetDevice(request.srcDevice);
-                    err = cudaMemcpy(staging, request.srcPtr, request.bytes, cudaMemcpyDeviceToHost);
-                    if (err == cudaSuccess) {
-                        cudaSetDevice(request.dstDevice);
-                        err = cudaMemcpy(request.dstPtr, staging, request.bytes, cudaMemcpyHostToDevice);
-                    }
-                    releaseStagingBuffer(staging);
-                } else {
-                    result.success = false;
-                    result.errorMessage = "Failed to get staging buffer for D2D transfer";
-                    return result;
-                }
-            }
-            break;
-
-        case TransferDirection::HOST_TO_HOST:
-            std::memcpy(request.dstPtr, request.srcPtr, request.bytes);
-            break;
+    beginTransfer(request);
+    if (request.bytes == 0) return finishTransfer(request, TransferStatus::COMPLETED);
+    if (request.srcPtr == nullptr || request.dstPtr == nullptr) {
+        return finishTransfer(request, TransferStatus::FAILED,
+                              "DataTransferManager: the source or destination pointer is null");
+    }
+    if (copyingRefused()) {
+        return finishTransfer(request, TransferStatus::FAILED,
+                              "DataTransferManager: transfers are refused during a CUDA graph capture or DSP replay");
     }
 
-    if (err != cudaSuccess) {
-        result.success = false;
-        result.errorMessage = cudaGetErrorString(err);
-        return result;
-    }
+    std::string error;
+    std::string sides;
+    try {
+        const cudaPointerAttributes srcAttrs = pointerAttributes(request.srcPtr, "source");
+        const cudaPointerAttributes dstAttrs = pointerAttributes(request.dstPtr, "destination");
+        sides = " from " + describe(srcAttrs) + " to " + describe(dstAttrs);
 
-    if (!request.async) {
-        auto* stream = LaunchContext::defaultContext()->getCudaStream();
-        if (stream != nullptr) {
-            cudaStreamSynchronize(*stream);
+        // The copy runs on its own stream, so it must come after this thread's work that may still
+        // write the source or use the destination, on every device involved.
+        const int current = AffinityManager::currentDeviceId();
+        std::vector<int> devices{current};
+        for (int device : {involvedDevice(srcAttrs), involvedDevice(dstAttrs)}) {
+            if (device >= 0 && std::find(devices.begin(), devices.end(), device) == devices.end()) {
+                devices.push_back(device);
+            }
         }
+
+        if (!onDevice(srcAttrs) && !onDevice(dstAttrs)) {
+            // Host-side copy (pinned or plain host memory): the HOST reads and writes the bytes, so it
+            // has to wait for device work that may still use them (host readback barrier).
+            for (int device : devices) {
+                const std::string syncError = runOnDevice(device, syncThreadStreams);
+                if (!syncError.empty()) throw std::runtime_error("on device " + std::to_string(device) + ": " + syncError);
+            }
+            std::memmove(request.dstPtr, request.srcPtr, request.bytes);
+        } else {
+            // Device-side copy: ordered after that work on the GPU (event waits), not by host drains.
+            ThreadStreamMarks marks;
+            for (int device : devices) {
+                const std::string markError = runOnDevice(device, [&] { marks.record(); });
+                if (!markError.empty()) throw std::runtime_error("on device " + std::to_string(device) + ": " + markError);
+            }
+            // Issue on the device both sides are addressable from (memory::routeCudaCopy); device
+            // memory on two devices takes the peer API, which works without peer access.
+            const memory::CudaCopyRoute route = memory::routeCudaCopy(dstAttrs, &srcAttrs, current);
+            const std::string copyError = runOnDevice(route.device, [&] {
+                marks.orderBefore(cudaStreamPerThread);
+                cudaError_t status =
+                    route.peer ? memory::CudaMemoryPool::memcpyPeerAsync(request.dstPtr, dstAttrs.device, request.srcPtr,
+                                                                         srcAttrs.device, request.bytes, cudaStreamPerThread)
+                               : memory::CudaMemoryPool::memcpyAsync(request.dstPtr, request.srcPtr, request.bytes,
+                                                                     cudaMemcpyDefault, cudaStreamPerThread);
+                // A transfer has finished when its call returns (the synchronous transfer contract
+                // callers rely on to reuse or free either side): stream-scoped wait on the copy
+                // stream only. Capture and DSP replay were refused above.
+                if (status == cudaSuccess) status = cudaStreamSynchronize(cudaStreamPerThread);
+                if (status != cudaSuccess) {
+                    cudaGetLastError();
+                    throw std::runtime_error(cudaErrorText(status));
+                }
+            });
+            if (!copyError.empty()) throw std::runtime_error(copyError);
+        }
+    } catch (const std::exception& e) {
+        safeSetErrorContext(1, e.what());
+        error = e.what();
     }
 
-    auto endTime = std::chrono::high_resolution_clock::now();
-    result.durationMs = std::chrono::duration<double, std::milli>(endTime - startTime).count();
-    result.bandwidthGBps = (request.bytes / 1e9) / (result.durationMs / 1000.0);
-    result.success = true;
-
-    // Update stats
-    updateStats(request, TransferStatus::COMPLETED);
-
-    return result;
-}
-
-TransferResult DataTransferManager::copyToHost(
-    const NDArray* src,
-    NDArray* dst,
-    bool async
-) {
-    auto srcNonConst = const_cast<NDArray*>(src);
-    int srcDevice = 0;  // Would need device tracking in NDArray
-    // Get device from CUDA pointer
-    cudaPointerAttributes attrs;
-    if (cudaPointerGetAttributes(&attrs, srcNonConst->buffer()) == cudaSuccess) {
-        srcDevice = attrs.device;
+    if (!error.empty()) {
+        return finishTransfer(request, TransferStatus::FAILED,
+                              "DataTransferManager: copying " + std::to_string(request.bytes) + " bytes" + sides +
+                                  " failed: " + error);
     }
-    return transfer(
-        srcNonConst->buffer(),
-        dst->buffer(),
-        srcNonConst->lengthOf() * DataTypeUtils::sizeOf(srcNonConst->dataType()),
-        srcDevice,
-        -1,  // Host
-        async
-    );
+    return finishTransfer(request, TransferStatus::COMPLETED);
 }
 
 TransferResult DataTransferManager::p2pTransfer(
@@ -241,137 +371,172 @@ TransferResult DataTransferManager::p2pTransfer(
     int dstDevice,
     bool async
 ) {
-    TransferResult result;
-    result.transferId = _nextTransferId.fetch_add(1);
+    TransferRequest request;
+    request.transferId = _nextTransferId.fetch_add(1);
+    request.srcPtr = srcPtr;
+    request.dstPtr = dstPtr;
+    request.bytes = bytes;
+    request.srcDevice = srcDevice;
+    request.dstDevice = dstDevice;
+    request.direction = TransferDirection::DEVICE_TO_DEVICE;
+    request.async = async;
 
-    if (!isP2PAvailable(srcDevice, dstDevice)) {
-        result.success = false;
-        result.errorMessage = "P2P not available between devices";
-        return result;
+    if (srcDevice < 0 || dstDevice < 0) {
+        beginTransfer(request);
+        return finishTransfer(request, TransferStatus::FAILED,
+                              "DataTransferManager: p2pTransfer needs two devices, got " + std::to_string(srcDevice) +
+                                  " and " + std::to_string(dstDevice));
     }
-
-    auto startTime = std::chrono::high_resolution_clock::now();
-
-    cudaError_t err;
-    if (async) {
-        err = cudaMemcpyPeerAsync(dstPtr, dstDevice, srcPtr, srcDevice, bytes);
-    } else {
-        err = cudaMemcpyPeer(dstPtr, dstDevice, srcPtr, srcDevice, bytes);
-    }
-
-    if (err != cudaSuccess) {
-        result.success = false;
-        result.errorMessage = cudaGetErrorString(err);
-        return result;
-    }
-
-    if (!async) {
-        auto* stream = LaunchContext::defaultContext()->getCudaStream();
-        if (stream != nullptr) {
-            cudaStreamSynchronize(*stream);
-        }
-    }
-
-    auto endTime = std::chrono::high_resolution_clock::now();
-    result.durationMs = std::chrono::duration<double, std::milli>(endTime - startTime).count();
-    result.bandwidthGBps = (bytes / 1e9) / (result.durationMs / 1000.0);
-    result.success = true;
-
-    return result;
-}
-
-void DataTransferManager::waitAll() {
-    auto* stream = LaunchContext::defaultContext()->getCudaStream();
-    if (stream != nullptr) {
-        cudaStreamSynchronize(*stream);
-    }
+    return doSyncTransfer(request);
 }
 
 void DataTransferManager::synchronizeDevice(int deviceId) {
-    auto* stream = LaunchContext::defaultContext()->getCudaStream();
-    if (stream != nullptr) {
-        cudaStreamSynchronize(*stream);
+    if (deviceId < 0) return;
+    if (copyingRefused()) {
+        const std::string message = "DataTransferManager: device " + std::to_string(deviceId) +
+                                    " cannot be synchronized during a CUDA graph capture or DSP replay";
+        THROW_EXCEPTION(message.c_str());
+    }
+    const std::string error = runOnDevice(deviceId, syncThreadStreams);
+    if (!error.empty()) {
+        const std::string message =
+            "DataTransferManager: synchronizing device " + std::to_string(deviceId) + " failed: " + error;
+        THROW_EXCEPTION(message.c_str());
     }
 }
 
-void DataTransferManager::barrier(const std::vector<int>& devices) {
-    auto* stream = LaunchContext::defaultContext()->getCudaStream();
-    if (stream != nullptr) {
-        cudaStreamSynchronize(*stream);
+void DataTransferManager::copyArrayStorage(DataBuffer& dst, DataBuffer& src, size_t bytes, LongType dstOffset,
+                                           LongType srcOffset, int deviceId, bool async) {
+    if (copyingRefused()) {
+        throw std::runtime_error("transfers are refused during a CUDA graph capture or DSP replay");
     }
+
+    // copyBufferFrom orders the copy after writes that published a write event, but this thread's
+    // launches publish none. The copy joins this device's launch stream, which orders a source on this
+    // device; a device-side source on another device is ordered ON THE GPU: this thread's streams of
+    // the source device are marked and this device's streams wait for the marks (no host drain).
+    // `marks` lives until after copyBufferFrom so its events outlive the enqueued waits' setup.
+    ThreadStreamMarks marks;
+    const bool readsSpecial = src.special() != nullptr && (src.primary() == nullptr || !src.isPrimaryActual());
+    if (readsSpecial && src.deviceId() >= 0 && src.deviceId() != deviceId) {
+        const std::string markError = runOnDevice(src.deviceId(), [&] { marks.record(); });
+        if (!markError.empty()) {
+            throw std::runtime_error("marking the source's device " + std::to_string(src.deviceId()) +
+                                     " failed: " + markError);
+        }
+        std::vector<int> copyDevices{AffinityManager::currentDeviceId()};
+        if (deviceId >= 0 && deviceId != copyDevices.front()) copyDevices.push_back(deviceId);
+        for (int device : copyDevices) {
+            const std::string orderError = runOnDevice(device, [&] {
+                for (cudaStream_t stream : threadStreams()) marks.orderBefore(stream);
+            });
+            if (!orderError.empty()) {
+                throw std::runtime_error("ordering device " + std::to_string(device) + " after the source's device " +
+                                         std::to_string(src.deviceId()) + " failed: " + orderError);
+            }
+        }
+    }
+
+    if (dst.special() == nullptr) {
+        // A partial copy keeps the rest of dst. When dst only has a host buffer, mark it newer than
+        // the fresh device buffer so copyBufferFrom carries the untouched bytes over.
+        const bool hostOnly = dst.primary() != nullptr;
+        dst.allocateSpecial();
+        const bool partial = dstOffset != 0 || bytes < dst.getLenInBytes();
+        if (partial && hostOnly) dst.writePrimary();
+    }
+    dst.copyBufferFrom(src, bytes, dstOffset, srcOffset);
+
+    if (!async) syncThreadStreams();
 }
 
 void* DataTransferManager::allocatePinnedMemory(size_t bytes) {
     void* ptr = nullptr;
-    cudaMallocHost(&ptr, bytes);
+    if (cudaMallocHost(&ptr, bytes) != cudaSuccess) {
+        cudaGetLastError();
+        return nullptr;
+    }
     return ptr;
 }
 
 void DataTransferManager::freePinnedMemory(void* ptr) {
-    if (ptr) {
-        cudaFreeHost(ptr);
+    if (ptr == nullptr) return;
+    const cudaError_t status = cudaFreeHost(ptr);
+    if (status != cudaSuccess) {
+        cudaGetLastError();
+        const std::string message = "DataTransferManager: " + cudaFailure("freeing pinned host memory", status);
+        THROW_EXCEPTION(message.c_str());
     }
 }
 
 void* DataTransferManager::allocateDeviceMemory(int deviceId, size_t bytes) {
-    cudaSetDevice(deviceId);
-    return memory::CudaMemoryPool::getInstance().allocate(bytes, deviceId);
+    void* ptr = nullptr;
+    const std::string error =
+        runOnDevice(deviceId, [&] { ptr = memory::CudaMemoryPool::getInstance().allocate(bytes, deviceId); });
+    if (!error.empty()) {
+        const std::string message = "DataTransferManager: allocating " + std::to_string(bytes) + " bytes on device " +
+                                    std::to_string(deviceId) + " failed: " + error;
+        THROW_EXCEPTION(message.c_str());
+    }
+    return ptr;
 }
 
 void DataTransferManager::freeDeviceMemory(int deviceId, void* ptr) {
-    if (ptr) {
-        cudaSetDevice(deviceId);
-        memory::CudaMemoryPool::getInstance().free(ptr, deviceId);
+    if (ptr == nullptr) return;
+    const std::string error = runOnDevice(deviceId, [&] { memory::CudaMemoryPool::getInstance().free(ptr, deviceId); });
+    if (!error.empty()) {
+        const std::string message =
+            "DataTransferManager: freeing memory on device " + std::to_string(deviceId) + " failed: " + error;
+        THROW_EXCEPTION(message.c_str());
     }
 }
 
 float DataTransferManager::benchmarkBandwidth(int srcDevice, int dstDevice, size_t bytes) {
-    // Allocate test buffers
+    if (bytes == 0) return 0.0f;
+
+    auto allocate = [this, bytes](int device) {
+        return device >= 0 ? allocateDeviceMemory(device, bytes) : allocatePinnedMemory(bytes);
+    };
+    auto release = [this](int device, void* ptr) {
+        if (ptr == nullptr) return;
+        if (device >= 0) {
+            freeDeviceMemory(device, ptr);
+        } else {
+            freePinnedMemory(ptr);
+        }
+    };
+
     void* srcPtr = nullptr;
     void* dstPtr = nullptr;
-
-    auto& pool = memory::CudaMemoryPool::getInstance();
-    if (srcDevice >= 0) {
-        cudaSetDevice(srcDevice);
-        srcPtr = pool.allocate(bytes, srcDevice);
-    } else {
-        cudaMallocHost(&srcPtr, bytes);
+    try {
+        srcPtr = allocate(srcDevice);
+        dstPtr = allocate(dstDevice);
+    } catch (...) {
+        release(srcDevice, srcPtr);
+        throw;
     }
-
-    if (dstDevice >= 0) {
-        cudaSetDevice(dstDevice);
-        dstPtr = pool.allocate(bytes, dstDevice);
-    } else {
-        cudaMallocHost(&dstPtr, bytes);
-    }
-
-    if (!srcPtr || !dstPtr) {
-        if (srcPtr) { if (srcDevice >= 0) pool.free(srcPtr, srcDevice); else cudaFreeHost(srcPtr); }
-        if (dstPtr) { if (dstDevice >= 0) pool.free(dstPtr, dstDevice); else cudaFreeHost(dstPtr); }
+    if (srcPtr == nullptr || dstPtr == nullptr) {
+        release(srcDevice, srcPtr);
+        release(dstDevice, dstPtr);
         return 0.0f;
     }
 
-    // Warm up
-    transfer(srcPtr, dstPtr, bytes, srcDevice, dstDevice, false);
-
-    // Benchmark
+    // Nothing is measured unless the warm-up and every timed transfer succeed.
     const int numIterations = 10;
-    auto startTime = std::chrono::high_resolution_clock::now();
-
-    for (int i = 0; i < numIterations; ++i) {
-        transfer(srcPtr, dstPtr, bytes, srcDevice, dstDevice, false);
+    bool succeeded = transfer(srcPtr, dstPtr, bytes, srcDevice, dstDevice, false).success;
+    const auto startTime = std::chrono::steady_clock::now();
+    for (int i = 0; succeeded && i < numIterations; ++i) {
+        succeeded = transfer(srcPtr, dstPtr, bytes, srcDevice, dstDevice, false).success;
     }
+    const double totalMs =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - startTime).count();
 
-    auto endTime = std::chrono::high_resolution_clock::now();
-    double totalMs = std::chrono::duration<double, std::milli>(endTime - startTime).count();
+    release(srcDevice, srcPtr);
+    release(dstDevice, dstPtr);
 
-    // Cleanup
-    if (srcDevice >= 0) pool.free(srcPtr, srcDevice); else cudaFreeHost(srcPtr);
-    if (dstDevice >= 0) pool.free(dstPtr, dstDevice); else cudaFreeHost(dstPtr);
-
-    // Calculate bandwidth
-    float bandwidth = static_cast<float>((bytes * numIterations) / 1e9) /
-                      static_cast<float>(totalMs / 1000.0);
+    if (!succeeded || totalMs <= 0.0) return 0.0f;
+    const float bandwidth =
+        static_cast<float>((static_cast<double>(bytes) * numIterations / 1e9) / (totalMs / 1000.0));
 
     // Cache the result
     {

@@ -16,6 +16,7 @@
 #include <helpers/logger.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -32,6 +33,7 @@ std::mutex VulkanExecutionStream::registryMutex_;
 std::unordered_set<VulkanExecutionStream*> VulkanExecutionStream::allStreams_;
 std::unordered_set<VulkanExecutionStream*> VulkanExecutionStream::activeStreams_;
 std::vector<VulkanExecutionStream*> VulkanExecutionStream::ownedStreams_;
+std::vector<VulkanExecutionStream*> VulkanExecutionStream::retiredStreams_;
 std::unordered_map<int, VulkanExecutionStream*> VulkanExecutionStream::defaultExecutionStreams_;
 std::unordered_map<int, VulkanExecutionStream*> VulkanExecutionStream::defaultCopyStreams_;
 
@@ -41,6 +43,40 @@ std::unordered_set<VulkanExecutionEvent*> VulkanExecutionEvent::events_;
 namespace {
 
 thread_local VulkanExecutionStream* currentExecutionStream = nullptr;
+
+uint64_t nextUniqueStreamId() {
+  static std::atomic<uint64_t> counter{0};
+  return counter.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+// Staging-pool sizing. DSP tiny-graph slot copies are typically a few bytes
+// to a few KiB, so bucketing keeps the common case to one allocation ever per
+// stream instead of one per transfer. Buffers above kMaxPoolableStagingBytes
+// are rare bulk transfers; pooling them would retain large host-visible
+// allocations for little reuse benefit, so they are allocated/destroyed
+// directly instead of through the pool.
+constexpr VkDeviceSize kMinStagingBytes = 4096;
+constexpr VkDeviceSize kMaxPoolableStagingBytes = 16ull << 20;
+constexpr VkDeviceSize kMaxPooledStagingBytes = 64ull << 20;
+constexpr VkDeviceSize kIdleRetainStagingBytes = 4ull << 20;
+// A pooled buffer is only an idle-trim candidate once it has gone unused this
+// long. Trimming on every idle synchronize released the buffers a chunked or
+// repeated transfer had just recycled, so every chunk paid vkAllocateMemory +
+// vkMapMemory (fresh, faulting host pages) + vkFreeMemory again.
+constexpr int64_t kStagingIdleTrimNanos = 2'000'000'000LL;
+
+int64_t steadyNowNanos() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+VkDeviceSize stagingBucketSize(VkDeviceSize bytes) {
+  VkDeviceSize size = std::max(bytes, kMinStagingBytes);
+  VkDeviceSize power = kMinStagingBytes;
+  while (power < size) power <<= 1;
+  return power;
+}
 
 VkDeviceSize allocationBufferSize(VkDeviceSize logicalSize) {
   if (logicalSize == 0 ||
@@ -53,9 +89,13 @@ VkDeviceSize allocationBufferSize(VkDeviceSize logicalSize) {
 void recordTransferBarriers(VkCommandBuffer commandBuffer, bool before) {
   VkMemoryBarrier barrier{};
   barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+  // Copies, fills and replays of one step share a deferred batch with no fence
+  // wait between them (CUDA same-stream order), so transfer->transfer chains
+  // (H2D upload then a staging D2D copy, fill then copy) need their transfer
+  // writes in the source scope and transfer accesses in the destination scope.
   if (before) {
     barrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
-                            VK_ACCESS_HOST_WRITE_BIT;
+                            VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT;
     barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
     vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier,
@@ -63,6 +103,7 @@ void recordTransferBarriers(VkCommandBuffer commandBuffer, bool before) {
   } else {
     barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
     barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                            VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
                             VK_ACCESS_HOST_READ_BIT;
     vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier,
@@ -72,6 +113,7 @@ void recordTransferBarriers(VkCommandBuffer commandBuffer, bool before) {
 
 #if !defined(_WIN32)
 struct ExternalCopyResources {
+  VulkanDeviceContext* sourceContext = nullptr;  // Same lifetime requirement as sourceDevice.
   VkDevice sourceDevice = VK_NULL_HANDLE;
   VkDevice targetDevice = VK_NULL_HANDLE;
   VkSemaphore sourceSemaphore = VK_NULL_HANDLE;
@@ -92,6 +134,7 @@ struct ExternalCopyResources {
     bool sourceCompletionProven = !sourceSubmitted;
     if (sourceSubmitted && sourceDevice != VK_NULL_HANDLE &&
         sourceFence != VK_NULL_HANDLE) {
+      if (sourceContext != nullptr) sourceContext->noteHostWait();
       sourceCompletionProven =
           vkWaitForFences(sourceDevice, 1, &sourceFence, VK_TRUE,
                           std::numeric_limits<uint64_t>::max()) == VK_SUCCESS;
@@ -119,9 +162,12 @@ struct ExternalCopyResources {
 }  // namespace
 
 VulkanExecutionStream::VulkanExecutionStream(int deviceId, bool backendOwned)
-    : deviceId_(deviceId), backendOwned_(backendOwned) {}
+    : deviceId_(deviceId), uniqueId_(nextUniqueStreamId()), backendOwned_(backendOwned) {}
 
 VulkanExecutionStream::~VulkanExecutionStream() {
+  // Destroying a stream is teardown: its synchronize (and the error-recovery
+  // device idle below) count as teardown host waits.
+  VulkanTeardownWaitScope teardownScope;
   bool destructionSafe = synchronize();
   if (!destructionSafe && context_ != nullptr && context_->isLost()) {
     // collectCompleted only marks the context lost for VK_ERROR_DEVICE_LOST.
@@ -137,6 +183,11 @@ VulkanExecutionStream::~VulkanExecutionStream() {
     // This is teardown-only error recovery, not a transfer fallback. A
     // non-device-loss fence error leaves submissions owned by pending_. Prove
     // the whole logical device idle before completing and destroying them.
+    // Deferred entries must reach the queue first or "idle" proves nothing.
+    if (context_ != nullptr) {
+      (void)context_->flushDeferredSubmission();
+      context_->noteHostWait();
+    }
     const VkResult idleResult = vkDeviceWaitIdle(device_);
     if (idleResult == VK_SUCCESS) {
       std::lock_guard<std::mutex> guard(mutex_);
@@ -154,6 +205,19 @@ VulkanExecutionStream::~VulkanExecutionStream() {
       }
       destructionSafe = true;
     }
+  }
+
+  // Pooled staging buffers are only ever placed here by completeAndDestroy,
+  // i.e. after their fence proved the GPU is done with them. That proof does
+  // not depend on destructionSafe (which concerns the still-pending queue
+  // above), so drain the pool unconditionally. Vulkan object destruction is
+  // valid even after VK_ERROR_DEVICE_LOST.
+  if (device_ != VK_NULL_HANDLE) {
+    trimStagingPool(0);
+    // Recycled fences/command buffers were proven complete before entering
+    // the pools, so they are retired regardless of destructionSafe.
+    std::lock_guard<std::mutex> guard(mutex_);
+    destroyRecycledHandles();
   }
 
   if (destructionSafe && device_ != VK_NULL_HANDLE &&
@@ -215,6 +279,11 @@ bool VulkanExecutionStream::initialize() {
 }
 
 VulkanExecutionStream* VulkanExecutionStream::create(int deviceId) {
+  // Reuse a stream an earlier owner retired once its queued work retired:
+  // its command pool, fences and staging pool are already built, and its
+  // sequence numbers keep increasing, so a position recorded against its old
+  // identity stays valid (the fresh uniqueId tells old holders it moved on).
+  if (auto* recycled = claimRetired(deviceId)) return recycled;
   auto* result = new VulkanExecutionStream(deviceId, false);
   if (!result->initialize()) {
     delete result;
@@ -267,6 +336,9 @@ bool VulkanExecutionStream::destroy(VulkanExecutionStream* stream) {
     stream->active_ = false;
     activeStreams_.erase(stream);
     allStreams_.erase(stream);
+    retiredStreams_.erase(
+        std::remove(retiredStreams_.begin(), retiredStreams_.end(), stream),
+        retiredStreams_.end());
     auto it = std::find(ownedStreams_.begin(), ownedStreams_.end(), stream);
     if (it == ownedStreams_.end()) return false;
     ownedStreams_.erase(it);
@@ -274,6 +346,68 @@ bool VulkanExecutionStream::destroy(VulkanExecutionStream* stream) {
   if (currentExecutionStream == stream) currentExecutionStream = nullptr;
   delete stream;
   return true;
+}
+
+bool VulkanExecutionStream::retire(VulkanExecutionStream* stream) {
+  if (stream == nullptr) return false;
+  {
+    std::lock_guard<std::mutex> guard(registryMutex_);
+    if (activeStreams_.find(stream) == activeStreams_.end() || stream->backendOwned_ ||
+        stream->retired_ ||
+        std::find(ownedStreams_.begin(), ownedStreams_.end(), stream) == ownedStreams_.end()) {
+      return false;
+    }
+  }
+  if (currentExecutionStream == stream) currentExecutionStream = nullptr;
+  // Retire whatever already completed (status queries only, no wait) and drop
+  // the idle staging pool of a stream nothing is using any more. A busy lock
+  // means another thread is collecting it right now; skip, never block.
+  {
+    std::unique_lock<std::mutex> lock(stream->mutex_, std::try_to_lock);
+    if (lock.owns_lock()) {
+      stream->collectCompleted(false, 0);
+      if (stream->pending_.empty()) stream->trimStagingPool(0);
+    }
+  }
+  std::lock_guard<std::mutex> guard(registryMutex_);
+  if (activeStreams_.find(stream) == activeStreams_.end() || stream->retired_) return false;
+  stream->retired_ = true;
+  retiredStreams_.push_back(stream);
+  return true;
+}
+
+VulkanExecutionStream* VulkanExecutionStream::claimRetired(int deviceId) {
+  std::vector<VulkanExecutionStream*> candidates;
+  {
+    std::lock_guard<std::mutex> guard(registryMutex_);
+    if (retiredStreams_.empty()) return nullptr;
+    for (auto* stream : retiredStreams_) {
+      if (stream->deviceId_ == deviceId) candidates.push_back(stream);
+    }
+  }
+  for (auto* stream : candidates) {
+    // Lock order is stream -> registry (completion callbacks query the
+    // registry), so the stream is examined outside the registry lock and the
+    // claim re-validated under it.
+    bool idle = false;
+    {
+      std::unique_lock<std::mutex> lock(stream->mutex_, std::try_to_lock);
+      if (!lock.owns_lock()) continue;
+      stream->collectCompleted(false, 0);
+      idle = stream->pending_.empty() && stream->context_ != nullptr &&
+             !stream->context_->isLost();
+    }
+    if (!idle) continue;
+    std::lock_guard<std::mutex> guard(registryMutex_);
+    auto it = std::find(retiredStreams_.begin(), retiredStreams_.end(), stream);
+    if (it == retiredStreams_.end()) continue;  // claimed meanwhile
+    if (activeStreams_.find(stream) == activeStreams_.end()) continue;
+    retiredStreams_.erase(it);
+    stream->retired_ = false;
+    stream->uniqueId_.store(nextUniqueStreamId(), std::memory_order_release);
+    return stream;
+  }
+  return nullptr;
 }
 
 VulkanExecutionStream* VulkanExecutionStream::lookup(void* opaque, bool includeDestroyed) {
@@ -350,6 +484,42 @@ bool VulkanExecutionStream::isCrossDeviceCopySupported(
 #endif
 }
 
+bool VulkanExecutionStream::isCrossDeviceTransferAvailable(
+    int srcDeviceId, int dstDeviceId, std::string* reason) {
+  auto fail = [&](const std::string& message) {
+    if (reason != nullptr) *reason = message;
+    return false;
+  };
+  if (srcDeviceId < 0 || dstDeviceId < 0) {
+    return fail("invalid Vulkan device id");
+  }
+  auto* source = VulkanDeviceContext::getContext(srcDeviceId);
+  auto* target = VulkanDeviceContext::getContext(dstDeviceId);
+  if (source == nullptr || target == nullptr) {
+    return fail("Vulkan logical device context is unavailable");
+  }
+  if (source->isLost() || target->isLost()) {
+    return fail("Vulkan logical device is lost");
+  }
+  if (reason != nullptr) reason->clear();
+  return true;
+}
+
+bool VulkanExecutionStream::canReadDirectly(const VulkanAllocRecord& source, int dstDeviceId) {
+  if (source.deviceId == dstDeviceId) return true;
+#if defined(_WIN32)
+  return false;
+#else
+  auto* target = VulkanDeviceContext::getContext(dstDeviceId);
+  return target != nullptr &&
+         isCrossDeviceCopySupported(source.deviceId, dstDeviceId) &&
+         source.externalShareable &&
+         source.backingMemory != VK_NULL_HANDLE &&
+         source.backingSize != 0 &&
+         !(target->caps().externalMemoryDedicatedOnly && !source.dedicated);
+#endif
+}
+
 VulkanExecutionStream* VulkanExecutionStream::defaultExecution(int deviceId) {
   std::lock_guard<std::mutex> guard(registryMutex_);
   auto it = defaultExecutionStreams_.find(deviceId);
@@ -385,6 +555,13 @@ VulkanExecutionStream* VulkanExecutionStream::defaultCopy(int deviceId) {
 }
 
 bool VulkanExecutionStream::synchronizeDevice(int deviceId) {
+  // A device that does not exist cannot be synchronized. After shutdown the
+  // manager is uninitialized and no streams remain, so there is nothing to
+  // check against and nothing to wait for.
+  auto& devices = VulkanDeviceManager::getInstance();
+  if (deviceId < 0 || (devices.isInitialized() && deviceId >= devices.deviceCount())) {
+    return false;
+  }
   std::vector<VulkanExecutionStream*> streams;
   {
     std::lock_guard<std::mutex> guard(registryMutex_);
@@ -422,6 +599,7 @@ void VulkanExecutionStream::destroyAll() {
     for (auto* stream : allStreams_) stream->active_ = false;
     activeStreams_.clear();
     allStreams_.clear();
+    retiredStreams_.clear();
     defaultExecutionStreams_.clear();
     defaultCopyStreams_.clear();
     owned.swap(ownedStreams_);
@@ -440,41 +618,111 @@ uint64_t VulkanExecutionStream::lastSequence() const {
   return nextSequence_ - 1;
 }
 
+bool VulkanExecutionStream::acquireStagingFromPool(VkDeviceSize bytes, StagingAllocation& staging) {
+  if (bytes == 0 || bytes > kMaxPoolableStagingBytes) return false;
+  // Smallest pooled buffer that already covers the request wins; a request
+  // larger than every pooled bucket falls through to a fresh allocation.
+  size_t bestIndex = stagingPool_.size();
+  VkDeviceSize bestCapacity = std::numeric_limits<VkDeviceSize>::max();
+  for (size_t i = 0; i < stagingPool_.size(); ++i) {
+    if (stagingPool_[i].capacity >= bytes && stagingPool_[i].capacity < bestCapacity) {
+      bestCapacity = stagingPool_[i].capacity;
+      bestIndex = i;
+    }
+  }
+  if (bestIndex == stagingPool_.size()) return false;
+  staging = std::move(stagingPool_[bestIndex]);
+  stagingPool_.erase(stagingPool_.begin() + static_cast<std::ptrdiff_t>(bestIndex));
+  stagingPoolBytes_ -= staging.capacity;
+  return true;
+}
+
+void VulkanExecutionStream::recycleStaging(StagingAllocation&& staging) {
+  if (staging.device == VK_NULL_HANDLE) return;
+  if (staging.capacity == 0 || staging.capacity > kMaxPoolableStagingBytes ||
+      stagingPoolBytes_ + staging.capacity > kMaxPooledStagingBytes) {
+    destroyStaging(staging);
+    return;
+  }
+  staging.pooledAtNanos = steadyNowNanos();
+  stagingPoolBytes_ += staging.capacity;
+  stagingPool_.emplace_back(std::move(staging));
+}
+
+void VulkanExecutionStream::trimStagingPool(VkDeviceSize retainBytes, int64_t minIdleNanos) {
+  const int64_t now = minIdleNanos > 0 ? steadyNowNanos() : 0;
+  // Oldest returns first: they are the least likely to be reused.
+  for (size_t i = 0; i < stagingPool_.size() && stagingPoolBytes_ > retainBytes;) {
+    if (minIdleNanos > 0 && now - stagingPool_[i].pooledAtNanos < minIdleNanos) {
+      ++i;
+      continue;
+    }
+    StagingAllocation victim = std::move(stagingPool_[i]);
+    stagingPool_.erase(stagingPool_.begin() + static_cast<std::ptrdiff_t>(i));
+    stagingPoolBytes_ -= victim.capacity;
+    destroyStaging(victim);
+  }
+}
+
 bool VulkanExecutionStream::createStaging(VkDeviceSize bytes, VkBufferUsageFlags usage,
                                           StagingAllocation& staging) {
   if (bytes == 0 || device_ == VK_NULL_HANDLE) return false;
+  if (acquireStagingFromPool(bytes, staging)) return true;
+
+  // Round up to a bucket so this allocation can satisfy a later request of
+  // any size up to its capacity instead of being a one-shot buffer.
+  const VkDeviceSize capacity =
+      bytes > kMaxPoolableStagingBytes ? bytes : stagingBucketSize(bytes);
+
   VkBufferCreateInfo bufferInfo{};
   bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-  bufferInfo.size = bytes;
-  bufferInfo.usage = usage;
+  bufferInfo.size = capacity;
+  // Every staging buffer supports both transfer directions so a pooled
+  // bucket can serve an upload now and a download later (or vice versa).
+  bufferInfo.usage =
+      VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | usage;
   bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-  if (vkCreateBuffer(device_, &bufferInfo, nullptr, &staging.buffer) != VK_SUCCESS) return false;
+  VkBuffer buffer = VK_NULL_HANDLE;
+  if (vkCreateBuffer(device_, &bufferInfo, nullptr, &buffer) != VK_SUCCESS) return false;
 
   VkMemoryRequirements requirements{};
-  vkGetBufferMemoryRequirements(device_, staging.buffer, &requirements);
-  VkPhysicalDeviceMemoryProperties properties{};
-  vkGetPhysicalDeviceMemoryProperties(context_->physicalDevice(), &properties);
+  vkGetBufferMemoryRequirements(device_, buffer, &requirements);
 
   int bestType = -1;
-  int bestScore = -1;
   bool coherent = false;
-  for (uint32_t i = 0; i < properties.memoryTypeCount; ++i) {
-    if ((requirements.memoryTypeBits & (1u << i)) == 0) continue;
-    const auto flags = properties.memoryTypes[i].propertyFlags;
-    if ((flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0) continue;
-    int score = 0;
-    if ((flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0) score += 4;
-    if ((flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0) score += 2;
-    if ((flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) score += 1;
-    if (score > bestScore) {
-      bestScore = score;
-      bestType = static_cast<int>(i);
-      coherent = (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+  // The memory-type scan only has to run once per device: cache the winning
+  // index and reuse it as long as it still satisfies this buffer's
+  // memoryTypeBits, instead of calling vkGetPhysicalDeviceMemoryProperties
+  // on every staging allocation.
+  if (cachedStagingMemoryType_ != UINT32_MAX &&
+      (requirements.memoryTypeBits & (1u << cachedStagingMemoryType_)) != 0) {
+    bestType = static_cast<int>(cachedStagingMemoryType_);
+    coherent = cachedStagingCoherent_;
+  } else {
+    VkPhysicalDeviceMemoryProperties properties{};
+    vkGetPhysicalDeviceMemoryProperties(context_->physicalDevice(), &properties);
+    int bestScore = -1;
+    for (uint32_t i = 0; i < properties.memoryTypeCount; ++i) {
+      if ((requirements.memoryTypeBits & (1u << i)) == 0) continue;
+      const auto flags = properties.memoryTypes[i].propertyFlags;
+      if ((flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0) continue;
+      int score = 0;
+      if ((flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0) score += 4;
+      if ((flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0) score += 2;
+      if ((flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) score += 1;
+      if (score > bestScore) {
+        bestScore = score;
+        bestType = static_cast<int>(i);
+        coherent = (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+      }
+    }
+    if (bestType >= 0) {
+      cachedStagingMemoryType_ = static_cast<uint32_t>(bestType);
+      cachedStagingCoherent_ = coherent;
     }
   }
   if (bestType < 0) {
-    vkDestroyBuffer(device_, staging.buffer, nullptr);
-    staging.buffer = VK_NULL_HANDLE;
+    vkDestroyBuffer(device_, buffer, nullptr);
     return false;
   }
 
@@ -482,17 +730,24 @@ bool VulkanExecutionStream::createStaging(VkDeviceSize bytes, VkBufferUsageFlags
   allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
   allocInfo.allocationSize = requirements.size;
   allocInfo.memoryTypeIndex = static_cast<uint32_t>(bestType);
-  if (vkAllocateMemory(device_, &allocInfo, nullptr, &staging.memory) != VK_SUCCESS ||
-      vkBindBufferMemory(device_, staging.buffer, staging.memory, 0) != VK_SUCCESS ||
-      vkMapMemory(device_, staging.memory, 0, VK_WHOLE_SIZE, 0, &staging.mapped) != VK_SUCCESS) {
-    if (staging.mapped != nullptr) vkUnmapMemory(device_, staging.memory);
-    if (staging.memory != VK_NULL_HANDLE) vkFreeMemory(device_, staging.memory, nullptr);
-    vkDestroyBuffer(device_, staging.buffer, nullptr);
-    staging = {};
+  VkDeviceMemory memory = VK_NULL_HANDLE;
+  void* mapped = nullptr;
+  if (vkAllocateMemory(device_, &allocInfo, nullptr, &memory) != VK_SUCCESS ||
+      vkBindBufferMemory(device_, buffer, memory, 0) != VK_SUCCESS ||
+      vkMapMemory(device_, memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS) {
+    if (mapped != nullptr) vkUnmapMemory(device_, memory);
+    if (memory != VK_NULL_HANDLE) vkFreeMemory(device_, memory, nullptr);
+    vkDestroyBuffer(device_, buffer, nullptr);
     return false;
   }
+
+  staging = {};
   staging.device = device_;
+  staging.buffer = buffer;
+  staging.memory = memory;
+  staging.mapped = mapped;
   staging.coherent = coherent;
+  staging.capacity = capacity;
   return true;
 }
 
@@ -524,15 +779,70 @@ void VulkanExecutionStream::destroyStaging(StagingAllocation& staging) {
   staging = {};
 }
 
-VkCommandBuffer VulkanExecutionStream::beginOneShot() {
-  VkCommandBufferAllocateInfo allocInfo{};
-  allocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-  allocInfo.commandPool = commandPool_;
-  allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-  allocInfo.commandBufferCount = 1;
-  VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
-  if (vkAllocateCommandBuffers(device_, &allocInfo, &commandBuffer) != VK_SUCCESS) {
+VkFence VulkanExecutionStream::acquireFence() {
+  if (!fencePool_.empty()) {
+    VkFence fence = fencePool_.back();
+    fencePool_.pop_back();
+    return fence;
+  }
+  VkFenceCreateInfo fenceInfo{};
+  fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+  VkFence fence = VK_NULL_HANDLE;
+  if (vkCreateFence(device_, &fenceInfo, nullptr, &fence) != VK_SUCCESS) {
     return VK_NULL_HANDLE;
+  }
+  return fence;
+}
+
+void VulkanExecutionStream::recycleFence(VkFence fence) {
+  if (fence == VK_NULL_HANDLE) return;
+  // Only signaled fences reach here (collectCompleted proved them); a reset
+  // fence is indistinguishable from a freshly created unsignaled one.
+  if (fencePool_.size() < kMaxRecycledHandles &&
+      vkResetFences(device_, 1, &fence) == VK_SUCCESS) {
+    fencePool_.push_back(fence);
+    return;
+  }
+  vkDestroyFence(device_, fence, nullptr);
+}
+
+void VulkanExecutionStream::recycleCommandBuffer(VkCommandBuffer commandBuffer) {
+  if (commandBuffer == VK_NULL_HANDLE) return;
+  // The pool is created with RESET_COMMAND_BUFFER_BIT, so the next
+  // vkBeginCommandBuffer implicitly resets an executed buffer.
+  if (commandBufferPool_.size() < kMaxRecycledHandles) {
+    commandBufferPool_.push_back(commandBuffer);
+    return;
+  }
+  vkFreeCommandBuffers(device_, commandPool_, 1, &commandBuffer);
+}
+
+void VulkanExecutionStream::destroyRecycledHandles() {
+  if (device_ == VK_NULL_HANDLE) return;
+  for (VkFence fence : fencePool_) vkDestroyFence(device_, fence, nullptr);
+  fencePool_.clear();
+  if (commandPool_ != VK_NULL_HANDLE && !commandBufferPool_.empty()) {
+    vkFreeCommandBuffers(device_, commandPool_,
+                         static_cast<uint32_t>(commandBufferPool_.size()),
+                         commandBufferPool_.data());
+  }
+  commandBufferPool_.clear();
+}
+
+VkCommandBuffer VulkanExecutionStream::beginOneShot() {
+  VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
+  if (!commandBufferPool_.empty()) {
+    commandBuffer = commandBufferPool_.back();
+    commandBufferPool_.pop_back();
+  } else {
+    VkCommandBufferAllocateInfo allocInfo{};
+    allocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    allocInfo.commandPool = commandPool_;
+    allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    allocInfo.commandBufferCount = 1;
+    if (vkAllocateCommandBuffers(device_, &allocInfo, &commandBuffer) != VK_SUCCESS) {
+      return VK_NULL_HANDLE;
+    }
   }
 
   VkCommandBufferBeginInfo beginInfo{};
@@ -555,10 +865,31 @@ uint64_t VulkanExecutionStream::submit(
     std::vector<std::function<void()>>&& callbacks,
     VkSemaphore waitSemaphore, VkPipelineStageFlags waitStage,
     std::vector<std::function<void()>>&& cleanupCallbacks) {
-  VkFenceCreateInfo fenceInfo{};
-  fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-  VkFence fence = VK_NULL_HANDLE;
-  if (vkCreateFence(device_, &fenceInfo, nullptr, &fence) != VK_SUCCESS) {
+  // CUDA in-order stream batching: inside the calling thread's deferred step
+  // window, work that needs no semaphore wait joins the device's pending
+  // batch (one vkQueueSubmit per step) and is proven complete by the batch's
+  // submission-timeline value instead of a fence of its own.
+  uint64_t deferredValue = 0;
+  uint64_t queueOrder = 0;
+  if (waitSemaphore == VK_NULL_HANDLE &&
+      context_->deferSubmission(commandBuffer, deferredValue, &queueOrder)) {
+    PendingSubmission pending;
+    pending.sequence = nextSequence_++;
+    pending.timelineValue = deferredValue;
+    pending.queueOrder = queueOrder;
+    pending.commandBuffer = commandBuffer;
+    pending.ownsCommandBuffer = ownsCommandBuffer;
+    pending.staging = std::move(staging);
+    pending.hostCopies = std::move(hostCopies);
+    pending.completionCallbacks = std::move(callbacks);
+    pending.cleanupCallbacks = std::move(cleanupCallbacks);
+    const uint64_t sequence = pending.sequence;
+    pending_.emplace_back(std::move(pending));
+    return collectCompleted(false, 0) ? sequence : 0;
+  }
+
+  VkFence fence = acquireFence();
+  if (fence == VK_NULL_HANDLE) {
     for (auto& allocation : staging) destroyStaging(allocation);
     if (ownsCommandBuffer && commandBuffer != VK_NULL_HANDLE) {
       vkFreeCommandBuffers(device_, commandPool_, 1, &commandBuffer);
@@ -577,7 +908,7 @@ uint64_t VulkanExecutionStream::submit(
       waitSemaphore == VK_NULL_HANDLE ? nullptr : &waitStage;
   submitInfo.commandBufferCount = commandBuffer == VK_NULL_HANDLE ? 0u : 1u;
   submitInfo.pCommandBuffers = commandBuffer == VK_NULL_HANDLE ? nullptr : &commandBuffer;
-  const VkResult result = context_->submitCompute(1, &submitInfo, fence);
+  const VkResult result = context_->submitCompute(1, &submitInfo, fence, &queueOrder);
   if (result != VK_SUCCESS) {
     vkDestroyFence(device_, fence, nullptr);
     for (auto& allocation : staging) destroyStaging(allocation);
@@ -592,6 +923,7 @@ uint64_t VulkanExecutionStream::submit(
   PendingSubmission pending;
   pending.sequence = nextSequence_++;
   pending.fence = fence;
+  pending.queueOrder = queueOrder;
   pending.commandBuffer = commandBuffer;
   pending.ownsCommandBuffer = ownsCommandBuffer;
   pending.staging = std::move(staging);
@@ -645,89 +977,122 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
   std::vector<HostCopy> hostCopies;
   std::vector<std::function<void()>> callbacks;
 
-  VkBuffer sourceBuffer = VK_NULL_HANDLE;
-  VkBuffer destinationBuffer = VK_NULL_HANDLE;
-  VkDeviceSize sourceOffset = srcOffset;
-  VkDeviceSize destinationOffset = dstOffset;
+  // One vkCmdCopyBuffer per entry, all recorded into the same submission.
+  struct CopyChunk {
+    VkBuffer source;
+    VkBuffer destination;
+    VkBufferCopy region;
+  };
+  std::vector<CopyChunk> chunks;
+  // dst/src may themselves be interior (view) pointers into a larger pool
+  // allocation; each branch below resolves them and folds the interior
+  // offset into each chunk's srcOffset/dstOffset so every VkBufferCopy
+  // region lands on the caller's real byte range, the same way a real CUDA
+  // device address already encodes it.
+  VkDeviceSize dstInterior = 0;
+  VkDeviceSize srcInterior = 0;
+
+  // The host side of a copy is read or written through its pointer, and a
+  // device-local allocation's pointer is a registry token, not memory.
+  const bool hostDestination = direction == 0 || direction == 2;
+  const bool hostSource = direction == 0 || direction == 1;
+  if ((hostDestination && !pool.isHostAddressable(dst)) ||
+      (hostSource && !pool.isHostAddressable(src))) {
+    return false;
+  }
 
   if (direction == 0) {
-    VkCommandBuffer commandBuffer = beginOneShot();
-    if (commandBuffer == VK_NULL_HANDLE) return false;
-    if (!endOneShot(commandBuffer)) {
-      vkFreeCommandBuffers(device_, commandPool_, 1, &commandBuffer);
-      return false;
-    }
+    // Host-to-host: ordered behind earlier queue work by the empty batch's
+    // fence (see enqueueHostCallback); no command buffer is needed.
     callbacks.emplace_back([dst, src, bytes, dstOffset, srcOffset]() {
       std::memmove(static_cast<uint8_t*>(dst) + dstOffset,
                    static_cast<const uint8_t*>(src) + srcOffset,
                    static_cast<size_t>(bytes));
     });
-    return submit(commandBuffer, true, {}, {}, std::move(callbacks)) != 0;
+    return submit(VK_NULL_HANDLE, false, {}, {}, std::move(callbacks)) != 0;
   }
 
   if (direction == 1) {
-    if (!pool.queryRecord(dst, dstRecord) ||
+    if (!pool.resolveRecord(dst, dstRecord, dstInterior) ||
         dstRecord.deviceId != deviceId_ ||
-        dstOffset > dstRecord.logicalSize ||
-        bytes > dstRecord.logicalSize - dstOffset) {
+        dstOffset > dstRecord.logicalSize - dstInterior ||
+        bytes > (dstRecord.logicalSize - dstInterior) - dstOffset) {
       return false;
     }
-    StagingAllocation upload;
-    if (!createStaging(commandBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, upload)) return false;
-    std::memcpy(upload.mapped,
-                static_cast<const uint8_t*>(src) + srcOffset,
-                static_cast<size_t>(bytes));
-    if (!flushStaging(upload)) {
-      destroyStaging(upload);
-      return false;
+    // Bulk uploads are staged in poolable chunks, so a repeated large upload
+    // reuses pooled staging instead of allocating and freeing a whole-size
+    // host-visible buffer each time.
+    for (VkDeviceSize done = 0; done < commandBytes;) {
+      const VkDeviceSize count = std::min(commandBytes - done, kMaxPoolableStagingBytes);
+      StagingAllocation upload;
+      if (!createStaging(count, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, upload)) {
+        for (auto& allocation : staging) destroyStaging(allocation);
+        return false;
+      }
+      std::memcpy(upload.mapped,
+                  static_cast<const uint8_t*>(src) + srcOffset + done,
+                  static_cast<size_t>(count));
+      if (!flushStaging(upload)) {
+        destroyStaging(upload);
+        for (auto& allocation : staging) destroyStaging(allocation);
+        return false;
+      }
+      VkBufferCopy region{};
+      region.srcOffset = 0;
+      region.dstOffset = dstInterior + dstOffset + done;
+      region.size = count;
+      chunks.push_back({upload.buffer, dstRecord.buffer, region});
+      staging.emplace_back(std::move(upload));
+      done += count;
     }
-    sourceBuffer = upload.buffer;
-    destinationBuffer = dstRecord.buffer;
-    sourceOffset = 0;
-    staging.emplace_back(std::move(upload));
   } else if (direction == 2) {
-    if (!pool.queryRecord(const_cast<void*>(src), srcRecord) ||
+    if (!pool.resolveRecord(const_cast<void*>(src), srcRecord, srcInterior) ||
         srcRecord.deviceId != deviceId_ ||
-        srcOffset > srcRecord.logicalSize ||
-        bytes > srcRecord.logicalSize - srcOffset) {
+        srcOffset > srcRecord.logicalSize - srcInterior ||
+        bytes > (srcRecord.logicalSize - srcInterior) - srcOffset) {
       return false;
     }
-    StagingAllocation download;
-    if (!createStaging(commandBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, download)) return false;
-    sourceBuffer = srcRecord.buffer;
-    destinationBuffer = download.buffer;
-    destinationOffset = 0;
-    hostCopies.push_back({static_cast<uint8_t*>(dst) + dstOffset,
-                          download.mapped, static_cast<size_t>(bytes)});
-    staging.emplace_back(std::move(download));
+    // Bulk downloads land in poolable chunks for the same reason as uploads;
+    // each chunk is copied out to its slice of dst once the fence signals.
+    for (VkDeviceSize done = 0; done < commandBytes;) {
+      const VkDeviceSize count = std::min(commandBytes - done, kMaxPoolableStagingBytes);
+      StagingAllocation download;
+      if (!createStaging(count, VK_BUFFER_USAGE_TRANSFER_DST_BIT, download)) {
+        for (auto& allocation : staging) destroyStaging(allocation);
+        return false;
+      }
+      VkBufferCopy region{};
+      region.srcOffset = srcInterior + srcOffset + done;
+      region.dstOffset = 0;
+      region.size = count;
+      chunks.push_back({srcRecord.buffer, download.buffer, region});
+      hostCopies.push_back({static_cast<uint8_t*>(dst) + dstOffset + done,
+                            download.mapped, static_cast<size_t>(count)});
+      staging.emplace_back(std::move(download));
+      done += count;
+    }
   } else {
-    if (!pool.queryRecord(dst, dstRecord) ||
-        !pool.queryRecord(const_cast<void*>(src), srcRecord) ||
+    if (!pool.resolveRecord(dst, dstRecord, dstInterior) ||
+        !pool.resolveRecord(const_cast<void*>(src), srcRecord, srcInterior) ||
         dstRecord.deviceId != deviceId_ ||
-        dstOffset > dstRecord.logicalSize ||
-        bytes > dstRecord.logicalSize - dstOffset ||
-        srcOffset > srcRecord.logicalSize ||
-        bytes > srcRecord.logicalSize - srcOffset) {
+        dstOffset > dstRecord.logicalSize - dstInterior ||
+        bytes > (dstRecord.logicalSize - dstInterior) - dstOffset ||
+        srcOffset > srcRecord.logicalSize - srcInterior ||
+        bytes > (srcRecord.logicalSize - srcInterior) - srcOffset) {
       return false;
     }
 
     if (srcRecord.deviceId == deviceId_) {
-      sourceBuffer = srcRecord.buffer;
-      destinationBuffer = dstRecord.buffer;
+      VkBufferCopy region{};
+      region.srcOffset = srcInterior + srcOffset;
+      region.dstOffset = dstInterior + dstOffset;
+      region.size = commandBytes;
+      chunks.push_back({srcRecord.buffer, dstRecord.buffer, region});
     } else {
 #if defined(_WIN32)
       return false;
 #else
-      std::string capabilityReason;
-      if (!isCrossDeviceCopySupported(
-              srcRecord.deviceId, dstRecord.deviceId, &capabilityReason) ||
-          !srcRecord.externalShareable ||
-          srcRecord.backingMemory == VK_NULL_HANDLE ||
-          srcRecord.backingSize == 0 ||
-          (context_->caps().externalMemoryDedicatedOnly &&
-           !srcRecord.dedicated)) {
-        return false;
-      }
+      if (!canReadDirectly(srcRecord, deviceId_)) return false;
 
       auto* sourceContext =
           VulkanDeviceContext::getContext(srcRecord.deviceId);
@@ -739,6 +1104,7 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
         resources = nullptr;
         return false;
       };
+      resources->sourceContext = sourceContext;
       resources->sourceDevice = sourceContext->device();
       resources->targetDevice = device_;
 
@@ -769,9 +1135,10 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
       aliasInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
       aliasInfo.pNext = &externalBufferInfo;
       aliasInfo.size = aliasSize;
-      aliasInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                        VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                        VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+      aliasInfo.usage = srcRecord.bufferUsage;
+      if (aliasInfo.usage == 0 ||
+          ((srcRecord.allocationFlags & VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT) != 0 &&
+           !context_->caps().bufferDeviceAddress)) return failExternal();
       aliasInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
       if (vkCreateBuffer(device_, &aliasInfo, nullptr,
                          &resources->targetAliasBuffer) != VK_SUCCESS) {
@@ -826,6 +1193,13 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
       importAllocateInfo.pNext = &importMemoryInfo;
       importAllocateInfo.allocationSize = srcRecord.backingSize;
       importAllocateInfo.memoryTypeIndex = targetMemoryType;
+      VkMemoryAllocateFlagsInfo importedFlags{};
+      importedFlags.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+      importedFlags.flags = srcRecord.allocationFlags;
+      if (importedFlags.flags != 0) {
+        importedFlags.pNext = importAllocateInfo.pNext;
+        importAllocateInfo.pNext = &importedFlags;
+      }
       if (vkAllocateMemory(
               device_, &importAllocateInfo, nullptr,
               &resources->targetAliasMemory) != VK_SUCCESS) {
@@ -917,8 +1291,8 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
       if (commandBuffer == VK_NULL_HANDLE) return failExternal();
       recordTransferBarriers(commandBuffer, true);
       VkBufferCopy region = {};
-      region.srcOffset = srcOffset;
-      region.dstOffset = dstOffset;
+      region.srcOffset = srcInterior + srcOffset;
+      region.dstOffset = dstInterior + dstOffset;
       region.size = commandBytes;
       vkCmdCopyBuffer(commandBuffer, resources->targetAliasBuffer,
                       dstRecord.buffer, 1, &region);
@@ -945,11 +1319,9 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
     return false;
   }
   recordTransferBarriers(commandBuffer, true);
-  VkBufferCopy region{};
-  region.srcOffset = sourceOffset;
-  region.dstOffset = destinationOffset;
-  region.size = commandBytes;
-  vkCmdCopyBuffer(commandBuffer, sourceBuffer, destinationBuffer, 1, &region);
+  for (const auto& chunk : chunks) {
+    vkCmdCopyBuffer(commandBuffer, chunk.source, chunk.destination, 1, &chunk.region);
+  }
   recordTransferBarriers(commandBuffer, false);
   if (!endOneShot(commandBuffer)) {
     vkFreeCommandBuffers(device_, commandPool_, 1, &commandBuffer);
@@ -959,28 +1331,86 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
   return submit(commandBuffer, true, std::move(staging), std::move(hostCopies), {}) != 0;
 }
 
+bool VulkanExecutionStream::enqueueDeviceCopyRegions(void* dst, const void* src,
+                                                     const std::vector<VkBufferCopy>& regions) {
+  if (!isActive() || dst == nullptr || src == nullptr) return false;
+  if (regions.empty()) return true;
+  // vkCmdCopyBuffer takes a uint32_t region count.
+  if (regions.size() > std::numeric_limits<uint32_t>::max()) return false;
+
+  std::lock_guard<std::mutex> guard(mutex_);
+  auto& pool = VulkanMemoryPool::getInstance();
+  VulkanAllocRecord dstRecord;
+  VulkanAllocRecord srcRecord;
+  VkDeviceSize dstInterior = 0;
+  VkDeviceSize srcInterior = 0;
+  if (!pool.resolveRecord(dst, dstRecord, dstInterior) ||
+      !pool.resolveRecord(const_cast<void*>(src), srcRecord, srcInterior) ||
+      dstRecord.deviceId != deviceId_ || srcRecord.deviceId != deviceId_ ||
+      dstInterior > dstRecord.logicalSize || srcInterior > srcRecord.logicalSize) {
+    return false;
+  }
+  // Every region inside its logical allocation, overflow-checked exactly like
+  // enqueueCopy's single-range bounds; the view interiors are folded in.
+  const auto fits = [](VkDeviceSize offset, VkDeviceSize size, VkDeviceSize available) {
+    return offset <= available && size <= available - offset;
+  };
+  std::vector<VkBufferCopy> resolved;
+  resolved.reserve(regions.size());
+  for (const VkBufferCopy& region : regions) {
+    if (region.size == 0) continue;
+    if (!fits(region.dstOffset, region.size, dstRecord.logicalSize - dstInterior) ||
+        !fits(region.srcOffset, region.size, srcRecord.logicalSize - srcInterior)) {
+      return false;
+    }
+    VkBufferCopy copy{};
+    copy.srcOffset = srcInterior + region.srcOffset;
+    copy.dstOffset = dstInterior + region.dstOffset;
+    copy.size = region.size;
+    resolved.push_back(copy);
+  }
+  if (resolved.empty()) return true;
+
+  VkCommandBuffer commandBuffer = beginOneShot();
+  if (commandBuffer == VK_NULL_HANDLE) return false;
+  recordTransferBarriers(commandBuffer, true);
+  vkCmdCopyBuffer(commandBuffer, srcRecord.buffer, dstRecord.buffer,
+                  static_cast<uint32_t>(resolved.size()), resolved.data());
+  recordTransferBarriers(commandBuffer, false);
+  if (!endOneShot(commandBuffer)) {
+    vkFreeCommandBuffers(device_, commandPool_, 1, &commandBuffer);
+    return false;
+  }
+  return submit(commandBuffer, true, {}, {}, {}) != 0;
+}
+
 bool VulkanExecutionStream::enqueueFill(void* dst, int value, VkDeviceSize bytes,
                                         VkDeviceSize dstOffset) {
   if (!isActive() || dst == nullptr) return false;
   if (bytes == 0) return true;
   auto& pool = VulkanMemoryPool::getInstance();
   VulkanAllocRecord record;
-  if (!pool.queryRecord(dst, record) || record.deviceId != deviceId_ ||
-      dstOffset > record.logicalSize ||
-      bytes > record.logicalSize - dstOffset) {
+  // dst may be an interior (view) pointer; fold its offset into every
+  // dstOffset-derived value below so the fill lands on the caller's real
+  // byte range within record's VkBuffer.
+  VkDeviceSize dstInterior = 0;
+  if (!pool.resolveRecord(dst, record, dstInterior) || record.deviceId != deviceId_ ||
+      dstOffset > record.logicalSize - dstInterior ||
+      bytes > (record.logicalSize - dstInterior) - dstOffset) {
     return false;
   }
+  const VkDeviceSize effectiveOffset = dstInterior + dstOffset;
 
-  const bool wholeBuffer = dstOffset == 0 && bytes == record.logicalSize;
-  const VkDeviceSize endOffset = dstOffset + bytes;
+  const bool wholeBuffer = effectiveOffset == 0 && bytes == record.logicalSize;
+  const VkDeviceSize endOffset = effectiveOffset + bytes;
   const VkDeviceSize maxOffset =
       std::numeric_limits<VkDeviceSize>::max();
   const VkDeviceSize alignedCandidate =
-      dstOffset > maxOffset - 3u
+      effectiveOffset > maxOffset - 3u
           ? endOffset
-          : (dstOffset + 3u) & ~VkDeviceSize(3u);
+          : (effectiveOffset + 3u) & ~VkDeviceSize(3u);
   const VkDeviceSize alignedBegin = std::min(endOffset, alignedCandidate);
-  const VkDeviceSize prefixBytes = wholeBuffer ? 0 : alignedBegin - dstOffset;
+  const VkDeviceSize prefixBytes = wholeBuffer ? 0 : alignedBegin - effectiveOffset;
   const VkDeviceSize middleBytes =
       wholeBuffer ? 0 : (endOffset - alignedBegin) & ~VkDeviceSize(3u);
   const VkDeviceSize suffixBytes =
@@ -1022,7 +1452,7 @@ bool VulkanExecutionStream::enqueueFill(void* dst, int value, VkDeviceSize bytes
     if (prefixBytes != 0) {
       VkBufferCopy prefix = {};
       prefix.srcOffset = 0;
-      prefix.dstOffset = dstOffset;
+      prefix.dstOffset = effectiveOffset;
       prefix.size = prefixBytes;
       vkCmdCopyBuffer(commandBuffer, edgeBuffer, record.buffer, 1, &prefix);
     }
@@ -1056,15 +1486,12 @@ uint64_t VulkanExecutionStream::submitExternal(VkCommandBuffer commandBuffer) {
 uint64_t VulkanExecutionStream::enqueueHostCallback(std::function<void()> callback) {
   if (!isActive() || !callback) return 0;
   std::lock_guard<std::mutex> guard(mutex_);
-  VkCommandBuffer commandBuffer = beginOneShot();
-  if (commandBuffer == VK_NULL_HANDLE) return 0;
-  if (!endOneShot(commandBuffer)) {
-    vkFreeCommandBuffers(device_, commandPool_, 1, &commandBuffer);
-    return 0;
-  }
+  // An empty batch is enough: a fence signal operation's first
+  // synchronization scope covers every command submitted earlier to the
+  // queue, so no (empty) command buffer has to be recorded per callback.
   std::vector<std::function<void()>> callbacks;
   callbacks.emplace_back(std::move(callback));
-  return submit(commandBuffer, true, {}, {}, std::move(callbacks));
+  return submit(VK_NULL_HANDLE, false, {}, {}, std::move(callbacks));
 }
 
 void VulkanExecutionStream::completeAndDestroy(PendingSubmission& pending) {
@@ -1075,12 +1502,14 @@ void VulkanExecutionStream::completeAndDestroy(PendingSubmission& pending) {
     }
   }
   for (auto& callback : pending.completionCallbacks) callback();
-  for (auto& allocation : pending.staging) destroyStaging(allocation);
+  for (auto& allocation : pending.staging) recycleStaging(std::move(allocation));
   if (pending.ownsCommandBuffer && pending.commandBuffer != VK_NULL_HANDLE) {
-    vkFreeCommandBuffers(device_, commandPool_, 1, &pending.commandBuffer);
+    recycleCommandBuffer(pending.commandBuffer);
+    pending.commandBuffer = VK_NULL_HANDLE;
   }
   if (pending.fence != VK_NULL_HANDLE) {
-    vkDestroyFence(device_, pending.fence, nullptr);
+    recycleFence(pending.fence);
+    pending.fence = VK_NULL_HANDLE;
   }
   for (auto& cleanup : pending.cleanupCallbacks) cleanup();
   completedSequence_ = std::max(completedSequence_, pending.sequence);
@@ -1100,14 +1529,79 @@ void VulkanExecutionStream::discardAndDestroy(PendingSubmission& pending) {
   for (auto& cleanup : pending.cleanupCallbacks) cleanup();
 }
 
+VkResult VulkanExecutionStream::pendingStatus(const PendingSubmission& pending) {
+  if (pending.timelineValue != 0) {
+    switch (context_->submissionStatus(pending.timelineValue)) {
+      case VulkanDeviceContext::SubmissionStatus::COMPLETE:
+        return VK_SUCCESS;
+      case VulkanDeviceContext::SubmissionStatus::PENDING:
+        return VK_NOT_READY;
+      case VulkanDeviceContext::SubmissionStatus::FAILED:
+        return context_->isLost() ? VK_ERROR_DEVICE_LOST : VK_ERROR_UNKNOWN;
+    }
+  }
+  return pending.fence != VK_NULL_HANDLE ? vkGetFenceStatus(device_, pending.fence)
+                                         : VK_ERROR_UNKNOWN;
+}
+
+VkResult VulkanExecutionStream::waitPending(const PendingSubmission& pending) {
+  if (pending.timelineValue != 0) {
+    const VkResult result = context_->waitSubmission(pending.timelineValue);
+    if (result != VK_SUCCESS && context_->isLost()) return VK_ERROR_DEVICE_LOST;
+    return result;
+  }
+  if (pending.fence == VK_NULL_HANDLE) return VK_ERROR_UNKNOWN;
+  context_->noteHostWait();
+  return vkWaitForFences(device_, 1, &pending.fence, VK_TRUE,
+                         std::numeric_limits<uint64_t>::max());
+}
+
 bool VulkanExecutionStream::collectCompleted(bool wait, uint64_t throughSequence) {
+  // CUDA stream semantics: the queue is in-order, so completion of the
+  // target position proves every earlier position. Block on the target entry
+  // only (one host wait per synchronize/waitThrough), then retire everything
+  // before it by status query. An earlier entry whose fence status has not
+  // been observed yet is waited on individually (its signal is already due).
+  if (wait && !pending_.empty()) {
+    const PendingSubmission* target = nullptr;
+    for (auto it = pending_.rbegin(); it != pending_.rend(); ++it) {
+      if (throughSequence == 0 || it->sequence <= throughSequence) {
+        target = &*it;
+        break;
+      }
+    }
+    if (target != nullptr && pendingStatus(*target) == VK_NOT_READY) {
+      const VkResult targetResult = waitPending(*target);
+      if (targetResult == VK_ERROR_DEVICE_LOST) {
+        context_->markLost();
+        while (!pending_.empty()) {
+          discardAndDestroy(pending_.front());
+          pending_.pop_front();
+        }
+        return false;
+      }
+      // Any other wait error is resolved entry-by-entry below: a failed
+      // deferred batch is discarded, an unproven fence keeps its ownership.
+    }
+  }
+
+  bool failed = false;
   while (!pending_.empty()) {
     PendingSubmission& pending = pending_.front();
-    const VkResult result =
-        wait ? vkWaitForFences(device_, 1, &pending.fence, VK_TRUE,
-                               std::numeric_limits<uint64_t>::max())
-             : vkGetFenceStatus(device_, pending.fence);
-    if (!wait && result == VK_NOT_READY) break;
+    VkResult result = pendingStatus(pending);
+    if (result == VK_NOT_READY) {
+      if (!wait || (throughSequence != 0 && pending.sequence > throughSequence)) break;
+      result = waitPending(pending);
+    }
+    if (result == VK_ERROR_UNKNOWN && pending.timelineValue != 0) {
+      // The deferred batch holding this entry never reached the queue
+      // (vkQueueSubmit failed). Its commands will never run: retire the
+      // handles without publishing host copies or completion callbacks.
+      discardAndDestroy(pending);
+      pending_.pop_front();
+      failed = true;
+      continue;
+    }
     if (result == VK_ERROR_DEVICE_LOST) {
       context_->markLost();
       while (!pending_.empty()) {
@@ -1126,6 +1620,12 @@ bool VulkanExecutionStream::collectCompleted(bool wait, uint64_t throughSequence
     pending_.pop_front();
     if (wait && throughSequence != 0 && completedSequence_ >= throughSequence) break;
   }
+  // The stream has nothing left in flight: an idle stream has no reason to
+  // keep holding onto more than a small floor of recycled staging memory that
+  // nothing has reused for a while. Buffers recycled moments ago stay pooled,
+  // since the next chunk or replay readback is about to ask for them again.
+  if (pending_.empty()) trimStagingPool(kIdleRetainStagingBytes, kStagingIdleTrimNanos);
+  if (failed) return false;
   return throughSequence == 0 || completedSequence_ >= throughSequence;
 }
 
@@ -1135,6 +1635,14 @@ bool VulkanExecutionStream::waitThrough(uint64_t sequence) {
   if (completedSequence_ >= sequence) return true;
   if (sequence >= nextSequence_) return false;
   return collectCompleted(true, sequence);
+}
+
+bool VulkanExecutionStream::isComplete(uint64_t sequence) {
+  if (sequence == 0) return true;
+  std::lock_guard<std::mutex> guard(mutex_);
+  if (completedSequence_ >= sequence) return true;
+  collectCompleted(false, 0);
+  return completedSequence_ >= sequence;
 }
 
 bool VulkanExecutionStream::synchronize() {
@@ -1155,18 +1663,95 @@ bool VulkanExecutionStream::waitEvent(const VulkanExecutionEvent& event) {
   return true;
 }
 
-bool VulkanExecutionStream::retireAllocation(void* ptr) {
+bool VulkanExecutionStream::releaseAfterQueuedWork(std::function<void()>& release) {
+  if (!release || !isActive()) return false;
+  std::lock_guard<std::mutex> guard(mutex_);
+  collectCompleted(false, 0);
+  if (pending_.empty()) return false;
+  // The newest entry completes after every earlier entry of this in-order
+  // stream. Cleanup callbacks run on both retirement paths (completeAndDestroy
+  // and discardAndDestroy), so the release is never lost on device loss.
+  pending_.back().cleanupCallbacks.emplace_back(std::move(release));
+  release = nullptr;
+  return true;
+}
+
+bool VulkanExecutionStream::retireAllocation(void* ptr, uint64_t generation) {
   if (!isActive() || ptr == nullptr) return false;
   auto& pool = VulkanMemoryPool::getInstance();
+  // A caller-recorded identity that is invalidated or no longer current is
+  // settled here without touching any live allocation.
+  if (generation != 0 && pool.consumeStaleOrInvalidated(ptr, generation)) return true;
   VulkanAllocRecord record;
   if (!pool.queryRecord(ptr, record) || record.deviceId != deviceId_) return false;
+  // Bind the deferred free to this identity: by the time it runs, the
+  // address can only belong to this allocation or to nothing.
+  const uint64_t identity = record.generation;
 
-  // Always submit a marker before releasing the allocation. Every stream on a
-  // logical device uses the canonical queue, so the marker is ordered after all
-  // earlier device work even when this stream had no local pending submission.
-  return enqueueHostCallback([ptr]() {
-           VulkanMemoryPool::getInstance().freeImmediate(ptr);
-         }) != 0;
+  auto freeCallback = [ptr, identity]() {
+    VulkanMemoryPool::getInstance().freeImmediateIfGeneration(ptr, identity);
+  };
+
+  // Fast path: piggyback the free on whatever this stream already has
+  // in flight. A single VkQueue per device completes submissions in the
+  // order they were submitted, so once this stream's own latest pending
+  // submission signals, every earlier submission on the device's canonical
+  // queue -- including whatever wrote ptr, on this stream or another one --
+  // has also completed. That only holds when the entry is the device's most
+  // recent submission (replays are enqueue-only, so a sibling stream may hold
+  // newer in-flight work that still reads ptr). This costs no new vkQueueSubmit.
+  {
+    std::lock_guard<std::mutex> guard(mutex_);
+    collectCompleted(false, 0);
+    if (!pending_.empty() &&
+        pending_.back().queueOrder == context_->latestQueueOrder()) {
+      pending_.back().completionCallbacks.emplace_back(freeCallback);
+      return true;
+    }
+  }
+
+  // This stream has nothing outstanding of its own, but ptr may have last
+  // been touched through a sibling stream on the same device (the
+  // DataBuffer cross-stream event path uses exactly that: a write recorded
+  // on one stream, waited on and later retired through another). Prove the
+  // whole device queue is idle -- every stream for this deviceId_ has
+  // nothing pending -- before trusting an immediate free.
+  std::vector<VulkanExecutionStream*> siblings;
+  {
+    std::lock_guard<std::mutex> registryGuard(registryMutex_);
+    siblings.reserve(activeStreams_.size());
+    for (auto* candidate : activeStreams_) {
+      if (candidate != this && candidate->deviceId_ == deviceId_) siblings.push_back(candidate);
+    }
+  }
+  bool deviceIdle = true;
+  for (auto* sibling : siblings) {
+    std::lock_guard<std::mutex> siblingGuard(sibling->mutex_);
+    sibling->collectCompleted(false, 0);
+    if (!sibling->pending_.empty()) {
+      deviceIdle = false;
+      break;
+    }
+  }
+  if (deviceIdle) {
+    std::lock_guard<std::mutex> guard(mutex_);
+    // Re-check: a concurrent submit on this stream could have landed while
+    // the sibling scan above ran without holding this stream's own lock.
+    collectCompleted(false, 0);
+    if (!pending_.empty()) {
+      pending_.back().completionCallbacks.emplace_back(freeCallback);
+      return true;
+    }
+    pool.freeImmediateIfGeneration(ptr, identity);
+    return true;
+  }
+
+  // A sibling stream still has work queued and this stream has nothing of
+  // its own to attach to: there is no already-pending fence on this stream
+  // whose completion is provably ordered after that sibling's in-flight
+  // submission. A fresh marker submission is the only way left to place a
+  // provable ordering point after it on the canonical queue.
+  return enqueueHostCallback(freeCallback) != 0;
 }
 
 VulkanExecutionEvent* VulkanExecutionEvent::create() {

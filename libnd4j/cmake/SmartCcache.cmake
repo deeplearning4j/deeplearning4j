@@ -374,16 +374,6 @@ trace_event() {
 }
 
 if [[ -n \"\$SOURCE_FILE\" && -f \"\$SOURCE_FILE\" ]]; then
-    # Force recache for files with known stale ccache direct-mode manifests.
-    # This ensures header-level renames (member variables) are picked up even when
-    # ccache's direct-mode manifest incorrectly matches on file stat data.
-    case \"\$SOURCE_FILE\" in
-        *NativeDynamicShapePlan.cpp|*NativeDynamicShapePlan_gpubackend.cu|*NativeDynamicShapePlan_slotexec.cpp|*NativeDynamicShapePlan_cuda_stubs.cpp|*VulkanPipelineCache.cpp|*VulkanReplayHandle.cpp)
-            export CCACHE_RECACHE=1
-            TRACE_FORCE_REASON=\"stale_manifest\"
-            ;;
-    esac
-
     IS_GENERATED=0
     case \"\$SOURCE_FILE\" in
         \"\$BUILD_DIR\"*)

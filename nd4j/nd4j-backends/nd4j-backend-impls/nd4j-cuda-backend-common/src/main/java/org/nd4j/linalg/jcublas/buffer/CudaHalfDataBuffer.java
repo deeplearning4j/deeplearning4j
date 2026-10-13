@@ -157,7 +157,7 @@ public class CudaHalfDataBuffer extends BaseCudaDataBuffer {
             return;
         // Fix: Use toHalfs() for FLOAT16, not toBfloats() which is for BFLOAT16
         val pointer = new ShortPointer(ArrayUtil.toHalfs(data));
-        copyDataFromSrc(pointer, data.length, 0, 0);
+        copyTemporaryDataFromSrc(pointer, data.length, 0, 0);
     }
 
     @Override
@@ -173,7 +173,7 @@ public class CudaHalfDataBuffer extends BaseCudaDataBuffer {
         if (data.length == 0)
             return;
         val pointer = new ShortPointer(ArrayUtil.toHalfs(data));
-        copyDataFromSrc(pointer, data.length, 0, 0);
+        copyTemporaryDataFromSrc(pointer, data.length, 0, 0);
     }
 
     @Override
@@ -200,7 +200,7 @@ public class CudaHalfDataBuffer extends BaseCudaDataBuffer {
         if (data.length == 0)
             return;
         val pointer = new ShortPointer(data);
-        copyDataFromSrc(pointer, data.length, 0, 0);
+        copyTemporaryDataFromSrc(pointer, data.length, 0, 0);
     }
 
     @Override

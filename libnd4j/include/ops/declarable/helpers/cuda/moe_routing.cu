@@ -26,9 +26,12 @@
 
 #include <cuda_runtime.h>
 #include <helpers/DebugHelper.h>
+#include <helpers/PointersManager.h>
 #include <array/NDArray.h>
 #include <array/NDArrayFactory.h>
+#include <memory/cuda/CudaMemoryPool.h>
 #include <types/float16.h>
+#include <math/templatemath.h>
 #include <ops/declarable/helpers/moe_routing.h>
 
 namespace sd {
@@ -69,8 +72,11 @@ SD_KERNEL __launch_bounds__(128, 4) void moeTopkSigmoidKernel(
         if (expertBias != nullptr) {
             logit += static_cast<float>(expertBias[e]);
         }
-        // sigmoid: 1 / (1 + exp(-x))
-        scores[e] = 1.0f / (1.0f + __expf(-logit));
+        // sigmoid: 1 / (1 + exp(-x)). The logit is unbounded, so this must be
+        // the clamped sd_exp the eager CPU helper uses (moe_routing.cpp), not
+        // the approximate __expf intrinsic: their results diverge for large |x|
+        // and the scores feed the top-K ordering.
+        scores[e] = 1.0f / (1.0f + sd::math::sd_exp<float, float>(-logit));
     }
     __syncthreads();
 
@@ -167,7 +173,11 @@ SD_KERNEL __launch_bounds__(128, 4) void moeTopkSoftmaxKernel(
             if (scores[e] > maxVal) maxVal = scores[e];
         }
 
-        // Softmax: exp and sum
+        // Softmax: exp and sum. The argument is scores[e] - maxVal <= 0 (maxVal
+        // is the row max computed just above), so every term is in (0, 1] and
+        // the max term is exactly 1. __expf's (2 + 1.16|x|) ulp error scales
+        // with exp(x), so the absolute error of a normalized probability stays
+        // within a few ulp of 1.0; sd_exp's upper clamp cannot bind.
         float sumExp = 0.0f;
         for (int e = 0; e < numExperts; e++) {
             scores[e] = __expf(scores[e] - maxVal);
@@ -396,14 +406,33 @@ void moeAlignBlockSize(LaunchContext* context,
     const int topK = static_cast<int>(expertIndices->sizeAt(1));
     const int totalPaddedTokens = static_cast<int>(sortedTokenIds->lengthOf());
 
-    NDArray::prepareSpecialUse({sortedTokenIds, expertIds, numTokensPerExpert}, {expertIndices});
-
     auto stream = context->getCudaStream();
 
+    // The padded expert offsets are a host prefix sum over device counts: a real readback that a
+    // captured graph cannot replay, so capture is rejected.
+    if (DebugHelper::inGraphCapture(stream))
+        THROW_EXCEPTION("moeAlignBlockSize: expert offsets are computed on the host from device token counts "
+                        "and cannot run under CUDA graph capture");
+
+    NDArray::prepareSpecialUse({sortedTokenIds, expertIds, numTokensPerExpert}, {expertIndices});
+
+    auto checkCopy = [](cudaError_t err, const char* what) {
+        if (err != cudaSuccess) {
+            std::string msg = std::string("moeAlignBlockSize: ") + what + " failed: " + cudaGetErrorString(err);
+            THROW_EXCEPTION(msg.c_str());
+        }
+    };
+
     // Initialize outputs
-    cudaMemsetAsync(numTokensPerExpert->specialBuffer(), 0, numExperts * sizeof(int32_t), *stream);
-    cudaMemsetAsync(sortedTokenIds->specialBuffer(), 0xFF, totalPaddedTokens * sizeof(int32_t), *stream);  // -1
-    cudaMemsetAsync(expertIds->specialBuffer(), 0xFF, totalPaddedTokens * sizeof(int32_t), *stream);
+    checkCopy(sd::memory::CudaMemoryPool::memsetAsync(numTokensPerExpert->specialBuffer(), 0,
+                                                      numExperts * sizeof(int32_t), *stream),
+              "zeroing numTokensPerExpert");
+    checkCopy(sd::memory::CudaMemoryPool::memsetAsync(sortedTokenIds->specialBuffer(), 0xFF,
+                                                      totalPaddedTokens * sizeof(int32_t), *stream),  // -1
+              "filling sortedTokenIds");
+    checkCopy(sd::memory::CudaMemoryPool::memsetAsync(expertIds->specialBuffer(), 0xFF,
+                                                      totalPaddedTokens * sizeof(int32_t), *stream),
+              "filling expertIds");
 
     // Phase 1: Count tokens per expert
     int threads1 = 256;
@@ -414,16 +443,15 @@ void moeAlignBlockSize(LaunchContext* context,
         reinterpret_cast<const int32_t*>(expertIndices->specialBuffer()),
         reinterpret_cast<int32_t*>(numTokensPerExpert->specialBuffer()),
         numTokens, topK);
+    DebugHelper::checkErrorCode(stream, "moeCountTokensKernel failed");
 
-    // Phase 2: Compute padded expert offsets (CPU-side prefix sum for simplicity)
-    // Sync to read counts
-    cudaStreamSynchronize(*stream);
-
+    // Phase 2: Compute padded expert offsets (CPU-side prefix sum). The copy is ordered after the
+    // count kernel on the same stream; one host wait before the counts are read.
     std::vector<int32_t> counts(numExperts);
-    cudaMemcpyAsync(counts.data(), numTokensPerExpert->specialBuffer(),
-               numExperts * sizeof(int32_t), cudaMemcpyDeviceToHost, *stream);
-    // Sync so CPU can read back counts before computing prefix sums
-    cudaStreamSynchronize(*stream);
+    checkCopy(sd::memory::CudaMemoryPool::memcpyAsync(counts.data(), numTokensPerExpert->specialBuffer(),
+                                                      numExperts * sizeof(int32_t), cudaMemcpyDeviceToHost, *stream),
+              "token count readback");
+    DebugHelper::syncForHostRead(stream, "moeAlignBlockSize: tokens per expert");
 
     std::vector<int32_t> offsets(numExperts);
     int32_t offset = 0;
@@ -433,27 +461,25 @@ void moeAlignBlockSize(LaunchContext* context,
         offset += paddedCount;
     }
 
-    // Upload offsets
-    std::vector<sd::LongType> expertOffsetsShape = {numExperts};
-    auto expertOffsets = NDArrayFactory::create_<int32_t>('c', expertOffsetsShape, context);
-    cudaMemcpyAsync(expertOffsets->specialBuffer(), offsets.data(),
-               numExperts * sizeof(int32_t), cudaMemcpyHostToDevice, *stream);
+    // Upload offsets and the per-expert write cursors as stream-ordered temporaries on the launch
+    // stream, released when the manager leaves scope (after the sort kernel in stream order).
+    PointersManager manager(context, "moeAlignBlockSize");
+    auto expertOffsets = reinterpret_cast<const int32_t*>(
+        manager.replicatePointer(offsets.data(), numExperts * sizeof(int32_t)));
 
     // Phase 3: Sort tokens into expert-major order
-    std::vector<sd::LongType> writePosShape = {numExperts};
-    auto writePos = NDArrayFactory::create_<int32_t>('c', writePosShape, context);
-    cudaMemsetAsync(writePos->specialBuffer(), 0, numExperts * sizeof(int32_t), *stream);
+    auto writePos = reinterpret_cast<int32_t*>(manager.allocateDevMem(numExperts * sizeof(int32_t)));
+    checkCopy(sd::memory::CudaMemoryPool::memsetAsync(writePos, 0, numExperts * sizeof(int32_t), *stream),
+              "zeroing write positions");
 
     moeSortTokensKernel<<<blocks1, threads1, 0, *stream>>>(
         reinterpret_cast<const int32_t*>(expertIndices->specialBuffer()),
-        reinterpret_cast<const int32_t*>(expertOffsets->specialBuffer()),
+        expertOffsets,
         reinterpret_cast<int32_t*>(sortedTokenIds->specialBuffer()),
         reinterpret_cast<int32_t*>(expertIds->specialBuffer()),
-        reinterpret_cast<int32_t*>(writePos->specialBuffer()),
+        writePos,
         numTokens, topK, totalPaddedTokens);
-
-    delete expertOffsets;
-    delete writePos;
+    DebugHelper::checkErrorCode(stream, "moeSortTokensKernel failed");
 
     DebugHelper::checkGlobalErrorCode("moeAlignBlockSize failed");
     NDArray::registerSpecialUse({sortedTokenIds, expertIds, numTokensPerExpert}, {expertIndices});

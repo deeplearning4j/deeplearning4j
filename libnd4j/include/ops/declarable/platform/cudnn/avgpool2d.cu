@@ -62,8 +62,7 @@ PLATFORM_IMPL(avgpool2d, ENGINE_CUDA) {
 
   if (paddingMode) ConvolutionUtils::calcPadding2D(pH, pW, oH, oW, iH, iW, kH, kW, sH, sW, dH, dW);
 
-  const cudnnPoolingMode_t mode =
-      (extraParam0 == 0) ? CUDNN_POOLING_AVERAGE_COUNT_EXCLUDE_PADDING : CUDNN_POOLING_AVERAGE_COUNT_INCLUDE_PADDING;
+  const cudnnPoolingMode_t mode = cudnnAvgPoolingMode(static_cast<int>(extraParam0));
 
   pooling2dCUDNN(block.launchContext(), input, output, kH, kW, sH, sW, pH, pW, dH, dW, isNCHW, mode);
 
@@ -72,16 +71,7 @@ PLATFORM_IMPL(avgpool2d, ENGINE_CUDA) {
 
 //////////////////////////////////////////////////////////////////////////
 PLATFORM_CHECK(avgpool2d, ENGINE_CUDA) {
-  auto input = INPUT_VARIABLE(0);
-  auto output = OUTPUT_VARIABLE(0);
-
-  Requirements req("CUDNN AVGPOOL2d OP");
-  req.expectEq(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT),
-               makeInfoVariable(output->dataType(), TYPE_MSG_OUTPUT)) &&
-      req.expectIn(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT),
-                   {INT32, HALF, FLOAT32, DOUBLE});
-  req.logTheSuccess();
-  return req;
+  return pooling2dCudnnUsable("CUDNN AVGPOOL2d OP", block, INPUT_VARIABLE(0), OUTPUT_VARIABLE(0), nullptr, true);
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -129,8 +119,7 @@ PLATFORM_IMPL(avgpool2d_bp, ENGINE_CUDA) {
   if (paddingMode)  // SAME
     ConvolutionUtils::calcPadding2D(pH, pW, oH, oW, iH, iW, kH, kW, sH, sW, dH, dW);
 
-  const cudnnPoolingMode_t mode =
-      (extraParam0 == 0) ? CUDNN_POOLING_AVERAGE_COUNT_EXCLUDE_PADDING : CUDNN_POOLING_AVERAGE_COUNT_INCLUDE_PADDING;
+  const cudnnPoolingMode_t mode = cudnnAvgPoolingMode(static_cast<int>(extraParam0));
 
   pooling2dBpCUDNN(block.launchContext(), input, gradO, gradI, kH, kW, sH, sW, pH, pW, dH, dW, isNCHW, mode);
 
@@ -142,21 +131,7 @@ PLATFORM_CHECK(avgpool2d_bp, ENGINE_CUDA) {
   auto gradO = INPUT_VARIABLE(1);   // [bS, oH, oW, oC] (NHWC) or [bS, oC, oH, oW] (NCHW), epsilon_next
   auto gradI = OUTPUT_VARIABLE(0);  // [bS, iH, iW, iC] (NHWC) or [bS, iC, iH, iW] (NCHW), epsilon
 
-  Requirements req("CUDNN AVGPOOL2d_BP OP");
-  req.expectEq(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0),
-               makeInfoVariable(gradO->dataType(), TYPE_MSG_INPUT1)) &&
-      req.expectEq(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT),
-                   makeInfoVariable(gradI->dataType(), TYPE_MSG_OUTPUT)) &&
-      req.expectIn(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT),
-                   {INT32, HALF, FLOAT32, DOUBLE}) &&
-      req.expect(
-          makeShapeInfoVariable(input, SHAPE_MSG_INPUT0), makeShapeInfoVariable(gradI, SHAPE_MSG_OUTPUT),
-          [](const decltype(input)& l, const decltype(gradI)& r) {
-            return shape::haveSameShapeAndStrides(l->shapeInfo(), r->shapeInfo());
-          },
-          EXPECTED_EQ_MSG);
-  req.logTheSuccess();
-  return req;
+  return pooling2dCudnnUsable("CUDNN AVGPOOL2d_BP OP", block, input, gradO, gradI, true);
 }
 
 }  // namespace platforms

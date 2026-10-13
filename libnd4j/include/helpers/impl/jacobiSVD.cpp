@@ -27,6 +27,125 @@ namespace sd {
 namespace ops {
 namespace helpers {
 
+namespace {
+
+// 2x2 plane rotation [r00 r01; r10 r11]. The Jacobi sweep applies one per off-diagonal pair, so
+// the rotations and their application work on scalars and strided host memory: building them as
+// NDArrays cost ~10 allocations and ~50 op dispatches per pair, minutes for a 70x70 sweep.
+template <typename T>
+struct PlaneRotation {
+  T r00, r01, r10, r11;
+
+  PlaneRotation<T> transposed() const { return {r00, r10, r01, r11}; }
+};
+
+template <typename T>
+PlaneRotation<T> readRotation(NDArray& rotation) {
+  return {rotation.t<T>(0, 0), rotation.t<T>(0, 1), rotation.t<T>(1, 0), rotation.t<T>(1, 1)};
+}
+
+template <typename T>
+void writeRotation(const PlaneRotation<T>& rot, NDArray& rotation) {
+  rotation.r<T>(0, 0) = rot.r00;
+  rotation.r<T>(0, 1) = rot.r01;
+  rotation.r<T>(1, 0) = rot.r10;
+  rotation.r<T>(1, 1) = rot.r11;
+}
+
+// [row_i; row_j] = rot * [row_i; row_j]
+template <typename T>
+void rotateRows(T* buffer, LongType rowStride, LongType colStride, LongType cols, int i, int j,
+                const PlaneRotation<T>& rot) {
+  T* rowI = buffer + i * rowStride;
+  T* rowJ = buffer + j * rowStride;
+  for (LongType k = 0; k < cols; ++k) {
+    const T a = rowI[k * colStride];
+    const T b = rowJ[k * colStride];
+    rowI[k * colStride] = rot.r00 * a + rot.r01 * b;
+    rowJ[k * colStride] = rot.r10 * a + rot.r11 * b;
+  }
+}
+
+// [col_i, col_j] = [col_i, col_j] * rot
+template <typename T>
+void rotateCols(T* buffer, LongType rowStride, LongType colStride, LongType rows, int i, int j,
+                const PlaneRotation<T>& rot) {
+  T* colI = buffer + i * colStride;
+  T* colJ = buffer + j * colStride;
+  for (LongType k = 0; k < rows; ++k) {
+    const T a = colI[k * rowStride];
+    const T b = colJ[k * rowStride];
+    colI[k * rowStride] = a * rot.r00 + b * rot.r10;
+    colJ[k * rowStride] = a * rot.r01 + b * rot.r11;
+  }
+}
+
+template <typename T>
+void checkRotationTarget(NDArray& block, const char* caller) {
+  if (block.rankOf() != 2)
+    THROW_EXCEPTION((std::string("ops::helpers::JacobiSVD ") + caller + ": block must be a 2D matrix !").c_str());
+  if (block.dataType() != DataTypeUtils::fromT<T>())
+    THROW_EXCEPTION((std::string("ops::helpers::JacobiSVD ") + caller +
+                     ": block data type does not match the rotation type !").c_str());
+}
+
+template <typename T>
+bool jacobiRotation(const T x, const T y, const T z, PlaneRotation<T>& rot) {
+  T denom = (T)(2.f) * math::sd_abs<T, T>(y);
+
+  if (denom < DataTypeUtils::min<T>()) {
+    rot = {(T)1.f, (T)0.f, (T)0.f, (T)1.f};
+    return false;
+  }
+
+  T tau = (x - z) / denom;
+  T w = math::sd_sqrt<T, T>(tau * tau + (T)1.f);
+  T t;
+
+  if (tau > (T)0.)
+    t = (T)1.f / (tau + w);
+  else
+    t = (T)1.f / (tau - w);
+
+  T sign = t > (T)0. ? (T)1.f : (T)-1.f;
+
+  T cos = (T)1.f / math::sd_sqrt<T, T>(t * t + (T)1.f);
+  T sin = -sign * (y / math::sd_abs<T, T>(y)) * math::sd_abs<T, T>(t) * cos;
+
+  rot = {cos, sin, -sin, cos};
+  return true;
+}
+
+// Left and right rotations that diagonalise [m00 m01; m10 m11].
+template <typename T>
+void svd2x2Rotations(const T m00, const T m01, const T m10, const T m11, PlaneRotation<T>& left,
+                     PlaneRotation<T>& right) {
+  PlaneRotation<T> rotation;
+  T t = m00 + m11;
+  T d = m10 - m01;
+
+  if (math::sd_abs<T, T>(d) < DataTypeUtils::min<T>()) {
+    rotation = {(T)1, (T)0, (T)0, (T)1};
+  } else {
+    T u = t / d;
+    T tmp = math::sd_sqrt<T, T>((T)1.f + u * u);
+    rotation = {u / tmp, (T)1.f / tmp, -((T)1.f / tmp), u / tmp};
+  }
+
+  // m = rotation * m
+  const T s00 = rotation.r00 * m00 + rotation.r01 * m10;
+  const T s01 = rotation.r00 * m01 + rotation.r01 * m11;
+  const T s11 = rotation.r10 * m01 + rotation.r11 * m11;
+
+  jacobiRotation<T>(s00, s01, s11, right);
+
+  // left = rotation * right^T
+  left = {rotation.r00 * right.r00 + rotation.r01 * right.r01, rotation.r00 * right.r10 + rotation.r01 * right.r11,
+          rotation.r10 * right.r00 + rotation.r11 * right.r01, rotation.r10 * right.r10 + rotation.r11 * right.r11};
+}
+
+}  // namespace
+
 //////////////////////////////////////////////////////////////////////////
 template <typename T>
 JacobiSVD<T>::JacobiSVD(NDArray& matrix, const bool calcU, const bool calcV, const bool fullUV)
@@ -84,37 +203,15 @@ template <typename T>
 void JacobiSVD<T>::mulRotationOnLeft(const int i, const int j, NDArray& block, NDArray& rotation) {
   if (i == j) return;
 
+  checkRotationTarget<T>(block, "mulRotationOnLeft");
   if (j + 1 > block.sizeAt(0) || i + 1 > block.sizeAt(0))
     THROW_EXCEPTION(
         "ops::helpers::JacobiSVD mulRotationOnLeft: some or both integer arguments are out of array row range !");
 
-  std::vector<LongType> tempShape = {2, block.sizeAt(1)};
-  NDArray temp(block.ordering(),tempShape, block.dataType(), block.getContext());
-  
-  NDArray *row1Ptr = block({i, i + 1, 0, 0}, true);
-  NDArray row1 = *row1Ptr;
-  
-  NDArray *row2Ptr = block({j, j + 1, 0, 0}, true);
-  NDArray row2 = *row2Ptr;
-  
-  NDArray *rowTemp1Ptr = temp({0, 1, 0, 0}, true);
-  NDArray rowTemp1 = *rowTemp1Ptr;
-  
-  NDArray *rowTemp2Ptr = temp({1, 2, 0, 0}, true);
-  NDArray rowTemp2 = *rowTemp2Ptr;
-  
-  rowTemp1.assign(&row1);
-  rowTemp2.assign(&row2);
-  NDArray *tempAssignResult = mmul(rotation, temp);
-  temp.assign(tempAssignResult);
-  delete tempAssignResult;
-  row1.assign(&rowTemp1);
-  row2.assign(&rowTemp2);
-  
-  delete row1Ptr;
-  delete row2Ptr;
-  delete rowTemp1Ptr;
-  delete rowTemp2Ptr;
+  const PlaneRotation<T> rot = readRotation<T>(rotation);
+  NDArray::preparePrimaryUse({&block}, {&block}, true);
+  rotateRows<T>(block.bufferAsT<T>(), block.strideAt(0), block.strideAt(1), block.sizeAt(1), i, j, rot);
+  NDArray::registerPrimaryUse({&block}, {&block});
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -122,37 +219,15 @@ template <typename T>
 void JacobiSVD<T>::mulRotationOnRight(const int i, const int j, NDArray& block, NDArray& rotation) {
   if (i == j) return;
 
+  checkRotationTarget<T>(block, "mulRotationOnRight");
   if (j + 1 > block.sizeAt(1) || i + 1 > block.sizeAt(1))
     THROW_EXCEPTION(
         "ops::helpers::JacobiSVD mulRotationOnRight: some or both integer arguments are out of array column range !");
 
-  std::vector<LongType> tempShape = {block.sizeAt(0), 2};
-  NDArray temp(block.ordering(), tempShape, block.dataType(), block.getContext());
-  
-  NDArray *col1Ptr = block({0, 0, i, i + 1}, true);
-  NDArray col1 = *col1Ptr;
-  
-  NDArray *col2Ptr = block({0, 0, j, j + 1}, true);
-  NDArray col2 = *col2Ptr;
-  
-  NDArray *colTemp1Ptr = temp({0, 0, 0, 1}, true);
-  NDArray colTemp1 = *colTemp1Ptr;
-  
-  NDArray *colTemp2Ptr = temp({0, 0, 1, 2}, true);
-  NDArray colTemp2 = *colTemp2Ptr;
-  
-  colTemp1.assign(&col1);
-  colTemp2.assign(&col2);
-  NDArray *tempAssignResult = mmul(temp, rotation);
-  temp.assign(tempAssignResult);
-  delete tempAssignResult;
-  col1.assign(&colTemp1);
-  col2.assign(&colTemp2);
-  
-  delete col1Ptr;
-  delete col2Ptr;
-  delete colTemp1Ptr;
-  delete colTemp2Ptr;
+  const PlaneRotation<T> rot = readRotation<T>(rotation);
+  NDArray::preparePrimaryUse({&block}, {&block}, true);
+  rotateCols<T>(block.bufferAsT<T>(), block.strideAt(0), block.strideAt(1), block.sizeAt(0), i, j, rot);
+  NDArray::registerPrimaryUse({&block}, {&block});
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -163,7 +238,7 @@ bool JacobiSVD<T>::isBlock2x2NotDiag(NDArray& block, int p, int q, T& maxElem) {
 
   T n = math::sd_sqrt<T, T>(block.t<T>(p, p) * block.t<T>(p, p) + block.t<T>(q, p) * block.t<T>(q, p));
 
-  const T almostZero = DataTypeUtils::min_positive<T>();
+  const T almostZero = DataTypeUtils::min<T>();
   const T precision = DataTypeUtils::eps<T>();
 
   if (n == (T)0.f) {
@@ -194,34 +269,10 @@ bool JacobiSVD<T>::isBlock2x2NotDiag(NDArray& block, int p, int q, T& maxElem) {
 //////////////////////////////////////////////////////////////////////////
 template <typename T>
 bool JacobiSVD<T>::createJacobiRotation(const T& x, const T& y, const T& z, NDArray& rotation) {
-  T denom = (T)(2.f) * math::sd_abs<T,T>(y);
-
-  if (denom < DataTypeUtils::min_positive<T>()) {
-    rotation.r<T>(0, 0) = rotation.r<T>(1, 1) = (T)1.f;
-    rotation.r<T>(0, 1) = rotation.r<T>(1, 0) = (T)0.f;
-
-    return false;
-  } else {
-    T tau = (x - z) / denom;
-    T w = math::sd_sqrt<T, T>(tau * tau + (T)1.f);
-    T t;
-
-    if (tau > (T)0.)
-      t = (T)1.f / (tau + w);
-    else
-      t = (T)1.f / (tau - w);
-
-    T sign = t > (T)0. ? (T)1.f : (T)-1.f;
-
-    T cos = (T)1.f / math::sd_sqrt<T, T>(t * t + (T)1.f);
-    T sin = -sign * (y / math::sd_abs<T,T>(y)) * math::sd_abs<T,T>(t) * cos;
-
-    rotation.r<T>(0, 1) = sin;
-    rotation.r<T>(1, 0) = -sin;
-    rotation.r<T>(0, 0) = rotation.r<T>(1, 1) = cos;
-
-    return true;
-  }
+  PlaneRotation<T> rot;
+  const bool rotated = jacobiRotation<T>(x, y, z, rot);
+  writeRotation<T>(rot, rotation);
+  return rotated;
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -257,44 +308,17 @@ void JacobiSVD<T>::createJacobiRotationGivens(const T& p, const T& q, NDArray& r
 //////////////////////////////////////////////////////////////////////////
 template <typename T>
 void JacobiSVD<T>::svd2x2(NDArray& block, int p, int q, NDArray& left, NDArray& right) {
-  std::vector<LongType> shape = {2, 2};
-  NDArray m(block.ordering(), shape, block.dataType(), block.getContext());
-  m.r<T>(0, 0) = block.t<T>(p, p);
-  m.r<T>(0, 1) = block.t<T>(p, q);
-  m.r<T>(1, 0) = block.t<T>(q, p);
-  m.r<T>(1, 1) = block.t<T>(q, q);
-
-  NDArray rotation(block.ordering(),shape, block.dataType(), block.getContext());
-  T t = m.t<T>(0, 0) + m.t<T>(1, 1);
-  T d = m.t<T>(1, 0) - m.t<T>(0, 1);
-
-  if (math::sd_abs<T,T>(d) < DataTypeUtils::min<T>()) {
-    rotation.r<T>(0, 0) = rotation.r<T>(1, 1) = (T)1;
-    rotation.r<T>(0, 1) = rotation.r<T>(1, 0) = (T)0;
-  } else {
-    T u = t / d;
-    T tmp = math::sd_sqrt<T, T>((T)1.f + u * u);
-    rotation.r<T>(0, 0) = rotation.r<T>(1, 1) = u / tmp;
-    rotation.r<T>(0, 1) = (T)1.f / tmp;
-    rotation.r<T>(1, 0) = -rotation.t<T>(0, 1);
-  }
-  NDArray *mAssignResult = mmul(rotation, m);
-  m.assign(mAssignResult);
-  delete mAssignResult;
-
-  createJacobiRotation(m.t<T>(0, 0), m.t<T>(0, 1), m.t<T>(1, 1), right);
-  NDArray *rightT = right.transpose();
-  NDArray *leftAssignResult = mmul(rotation, *rightT);
-  left.assign(leftAssignResult);
-  delete leftAssignResult;
-  delete rightT;
+  PlaneRotation<T> leftRot, rightRot;
+  svd2x2Rotations<T>(block.t<T>(p, p), block.t<T>(p, q), block.t<T>(q, p), block.t<T>(q, q), leftRot, rightRot);
+  writeRotation<T>(leftRot, left);
+  writeRotation<T>(rightRot, right);
 }
 
 //////////////////////////////////////////////////////////////////////////
 template <typename T>
 void JacobiSVD<T>::evalData(NDArray& matrix) {
   const T precision = (T)2.f * DataTypeUtils::eps<T>();
-  const T almostZero = DataTypeUtils::min_positive<T>();
+  const T almostZero = DataTypeUtils::min<T>();
 
   auto* scaleResult = matrix.reduceNumber(reduce::AMax);
   T scale = scaleResult->template t<T>(0);
@@ -366,9 +390,15 @@ void JacobiSVD<T>::evalData(NDArray& matrix) {
   }
 
 
+  NDArray::preparePrimaryUse({&_m, &_u, &_v}, {&_m, &_u, &_v}, true);
+  T* m = _m.bufferAsT<T>();
+  const LongType mRowStride = _m.strideAt(0);
+  const LongType mColStride = _m.strideAt(1);
+  auto mAt = [&](int r, int c) -> T { return m[r * mRowStride + c * mColStride]; };
+
   T maxDiagElem = static_cast<T>(0.);
   for (int i = 0; i < _diagSize; ++i) {
-    T current = math::sd_abs<T,T>(_m.t<T>(i, i));
+    T current = math::sd_abs<T,T>(mAt(i, i));
     if (maxDiagElem < current) maxDiagElem = current;
   }
 
@@ -381,30 +411,29 @@ void JacobiSVD<T>::evalData(NDArray& matrix) {
       for (int q = 0; q < p; ++q) {
         T threshold = math::sd_max(almostZero, precision * maxDiagElem);
 
-        if (math::sd_abs<T,T>(_m.t<T>(p, q)) > threshold || math::sd_abs<T,T>(_m.t<T>(q, p)) > threshold) {
+        if (math::sd_abs<T,T>(mAt(p, q)) > threshold || math::sd_abs<T,T>(mAt(q, p)) > threshold) {
           stop = false;
 
-          std::vector<LongType> shape = {2, 2};
-          NDArray rotLeft(_m.ordering(), shape, _m.dataType(), _m.getContext());
-          NDArray rotRight(_m.ordering(), shape, _m.dataType(), _m.getContext());
-          svd2x2(_m, p, q, rotLeft, rotRight);
+          PlaneRotation<T> rotLeft, rotRight;
+          svd2x2Rotations<T>(mAt(p, p), mAt(p, q), mAt(q, p), mAt(q, q), rotLeft, rotRight);
 
-          mulRotationOnLeft(p, q, _m, rotLeft);
-          NDArray *rotLeftTranspose = rotLeft.transpose();
-          if (_calcU) mulRotationOnRight(p, q, _u, *rotLeftTranspose);
+          rotateRows<T>(m, mRowStride, mColStride, _diagSize, p, q, rotLeft);
+          if (_calcU)
+            rotateCols<T>(_u.bufferAsT<T>(), _u.strideAt(0), _u.strideAt(1), _u.sizeAt(0), p, q,
+                          rotLeft.transposed());
 
-          mulRotationOnRight(p, q, _m, rotRight);
+          rotateCols<T>(m, mRowStride, mColStride, _diagSize, p, q, rotRight);
 
-          if (_calcV) mulRotationOnRight(p, q, _v, rotRight);
+          if (_calcV)
+            rotateCols<T>(_v.bufferAsT<T>(), _v.strideAt(0), _v.strideAt(1), _v.sizeAt(0), p, q, rotRight);
 
           maxDiagElem = math::sd_max(
-              maxDiagElem, math::sd_max(math::sd_abs<T,T>(_m.t<T>(p, p)), math::sd_abs<T,T>(_m.t<T>(q, q))));
-
-          delete rotLeftTranspose;
+              maxDiagElem, math::sd_max(math::sd_abs<T,T>(mAt(p, p)), math::sd_abs<T,T>(mAt(q, q))));
         }
       }
     }
   }
+  NDArray::registerPrimaryUse({&_m, &_u, &_v}, {&_m, &_u, &_v});
 
 
   for (int i = 0; i < _diagSize; ++i) {

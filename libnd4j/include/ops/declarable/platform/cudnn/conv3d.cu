@@ -34,7 +34,7 @@ static void conv3dCUDNN(const LaunchContext* context, NDArray* input, NDArray* w
                         NDArray* output, const LongType kD, const LongType kH, const LongType kW, const LongType sD, const LongType sH,
                         const LongType sW, const LongType pD, const LongType pH, const LongType pW, const LongType dD, const LongType dH,
                         const LongType dW, const int paddingMode, const bool isNCDHW, const int wFormat) {
-  // cudnn support only one format for weights {oC,iC,kD,kH,kW}
+  // weights arrive packed in the data layout: {oC,iC,kD,kH,kW} (NCDHW) or {oC,kD,kH,kW,iC} (NDHWC)
 
   const int numDims = 5;
 
@@ -52,51 +52,32 @@ static void conv3dCUDNN(const LaunchContext* context, NDArray* input, NDArray* w
   const std::vector<int> filtStrides = {static_cast<int>(sD), static_cast<int>(sH), static_cast<int>(sW)};
   const std::vector<int> dilations = {static_cast<int>(dD), static_cast<int>(dH), static_cast<int>(dW)};
 
-  const std::vector<int> xShape = {static_cast<int>(bS), static_cast<int>(iC), static_cast<int>(iD), static_cast<int>(iH), static_cast<int>(iW)};
-  const std::vector<int> zShape = {static_cast<int>(bS), static_cast<int>(oC), static_cast<int>(oD), static_cast<int>(oH), static_cast<int>(oW)};
   const std::vector<int> wShape = {static_cast<int>(oC), static_cast<int>(iC), static_cast<int>(kD), static_cast<int>(kH), static_cast<int>(kW)};
   const std::vector<int> bShape = {1, static_cast<int>(oC), 1, 1, 1};
 
-  const std::vector<int> xStrides = {static_cast<int>(input->strideAt(0)), static_cast<int>(input->strideAt(1)), static_cast<int>(input->strideAt(2)),
-                                     static_cast<int>(input->strideAt(3)), static_cast<int>(input->strideAt(4))};
-  const std::vector<int> zStrides = {static_cast<int>(output->strideAt(0)), static_cast<int>(output->strideAt(1)), static_cast<int>(output->strideAt(2)),
-                                     static_cast<int>(output->strideAt(3)), static_cast<int>(output->strideAt(4))};
-  cudnnTensorFormat_t format = isNCDHW ? CUDNN_TENSOR_NCHW : CUDNN_TENSOR_NHWC;
+  // the filter is packed in the data layout: the IMPL repacks wFormat 0, the CHECK admits wFormat 1/2 only when they
+  // already are ([oC, iC, kD, kH, kW] for NCDHW, [oC, kD, kH, kW, iC] for NDHWC)
+  const cudnnTensorFormat_t formatW = isNCDHW ? CUDNN_TENSOR_NCHW : CUDNN_TENSOR_NHWC;
   PointersManager manager(context, __func__);
-  // input descriptor
+  // input / output descriptors: real strides, cuDNN dimension order N, C, D, H, W
+  const std::vector<int> dataAxes = cudnnChannelFirstAxes(numDims, isNCDHW);
   CudnnTensor x;
-    x.set(cudnnDataType(input->dataType()), numDims, xShape.data(), xStrides.data());
+  setCudnnTensorFromArray(x, cudnnDataType(input->dataType()), *input, dataAxes);
 
   // weights descriptor
   FilterDesc w;
-  w.set(cudnnDataType(weights->dataType()), CUDNN_TENSOR_NCHW, numDims, wShape.data());
+  w.set(cudnnDataType(weights->dataType()), formatW, numDims, wShape.data());
 
-  // output descriptor
   CudnnTensor z;
-    z.set(cudnnDataType(output->dataType()), numDims, zShape.data(), zStrides.data());
+  setCudnnTensorFromArray(z, cudnnDataType(output->dataType()), *output, dataAxes);
 
   // description of convolution
   ConvolutionDesc conv;
   conv.set(numDims - 2, pads.data(), filtStrides.data(), dilations.data(), CUDNN_CROSS_CORRELATION,
-           cudnnDataType(output->dataType()));
+           cudnnConvComputeType(output->dataType()));
+  setCudnnConvMathType(conv);
 
-  // algorithm description
-  cudnnConvolutionFwdAlgo_t algo;
-  cudnnConvolutionFwdAlgoPerf_t algoPerf;
-  int count = 0;
-
-  // During CUDA graph capture, cudnnFindConvolutionForwardAlgorithm runs GPU benchmarks on internal
-  // cuDNN streams that escape from the capture graph, invalidating it. Use heuristic _v7 instead.
-  if (tl_graphExecutionActive) {
-    CHECK_CUDNN_FAILURE_MSG(STRINGIZE(cudnnGetConvolutionForwardAlgorithm_v7),
-                            cudnnGetConvolutionForwardAlgorithm_v7(*handle, x, w, conv, z, 1, &count, &algoPerf));
-  } else {
-    CHECK_CUDNN_FAILURE_MSG(STRINGIZE(cudnnFindConvolutionForwardAlgorithm),
-                            cudnnFindConvolutionForwardAlgorithm(*handle, x, w, conv, z, 1, &count, &algoPerf));
-  }
-  if (count == 0)
-    THROW_EXCEPTION("conv3dCUDNN: cudnnGetConvolutionForwardAlgorithm failed as the count is 0");
-  algo = algoPerf.algo;
+  const cudnnConvolutionFwdAlgo_t algo = cudnnConvForwardAlgo(*handle, x, w, conv, z);
 
   // allocate auxiliary device memory, abbreviation ws means workspace
   size_t wsSize;
@@ -156,27 +137,19 @@ static void conv3dBpCUDNN(const LaunchContext* context, NDArray* input, NDArray*
   const std::vector<int> filtStrides = {static_cast<int>(sD), static_cast<int>(sH), static_cast<int>(sW)};
   const std::vector<int> dilations = {static_cast<int>(dD), static_cast<int>(dH), static_cast<int>(dW)};
 
-  const std::vector<int> xShape = {static_cast<int>(bS), static_cast<int>(iC), static_cast<int>(iD), static_cast<int>(iH), static_cast<int>(iW)};
-  const std::vector<int> dzShape = {static_cast<int>(bS), static_cast<int>(oC), static_cast<int>(oD), static_cast<int>(oH), static_cast<int>(oW)};
   const std::vector<int> wShape = {static_cast<int>(oC), static_cast<int>(iC), static_cast<int>(kD), static_cast<int>(kH), static_cast<int>(kW)};
-  const std::vector<int> dbShape = {1, static_cast<int>(isNCDHW ? oC : 1), 1, 1, (int)(isNCDHW ? 1 : oC)};
+  // gradB is a dense [oC] buffer: a packed [1, oC, 1, 1, 1] tensor in the N, C, D, H, W order dz is described in
+  const std::vector<int> dbShape = {1, static_cast<int>(oC), 1, 1, 1};
 
-  const std::vector<int> xStrides = {static_cast<int>(input->strideAt(0)), static_cast<int>(input->strideAt(1)), static_cast<int>(input->strideAt(2)),
-                                     static_cast<int>(input->strideAt(3)), static_cast<int>(input->strideAt(4))};
-  const std::vector<int> dxStrides = {static_cast<int>(gradI->strideAt(0)), static_cast<int>(gradI->strideAt(1)), static_cast<int>(gradI->strideAt(2)),
-                                      static_cast<int>(gradI->strideAt(3)), static_cast<int>(gradI->strideAt(4))};
-  const std::vector<int> dzStrides = {static_cast<int>(gradO->strideAt(0)), static_cast<int>(gradO->strideAt(1)), static_cast<int>(gradO->strideAt(2)),
-                                      static_cast<int>(gradO->strideAt(3)), static_cast<int>(gradO->strideAt(4))};
-  cudnnTensorFormat_t format = isNCDHW ? CUDNN_TENSOR_NCHW : CUDNN_TENSOR_NHWC;
-  cudnnTensorFormat_t formatW = 0 == wFormat ? format : (1 == wFormat ? CUDNN_TENSOR_NCHW : CUDNN_TENSOR_NHWC);
+  // packed filters in the data layout (the IMPL repacks wFormat 0; the CHECK admits wFormat 1/2 only when they match)
+  const cudnnTensorFormat_t formatW = isNCDHW ? CUDNN_TENSOR_NCHW : CUDNN_TENSOR_NHWC;
   PointersManager manager(context, __func__);
-  // input descriptor, gradO descriptor, gradI descriptor
+  // input, gradO and gradI descriptors: real strides, cuDNN dimension order N, C, D, H, W
+  const std::vector<int> dataAxes = cudnnChannelFirstAxes(numDims, isNCDHW);
   CudnnTensor x, dz, dx;
-    x.set(cudnnDataType(input->dataType()), numDims, xShape.data(), xStrides.data());
-
-    dz.set(cudnnDataType(gradO->dataType()), numDims, dzShape.data(), dzStrides.data());
-
-    dx.set(cudnnDataType(gradI->dataType()), numDims, xShape.data(), dxStrides.data());
+  setCudnnTensorFromArray(x, cudnnDataType(input->dataType()), *input, dataAxes);
+  setCudnnTensorFromArray(dz, cudnnDataType(gradO->dataType()), *gradO, dataAxes);
+  setCudnnTensorFromArray(dx, cudnnDataType(gradI->dataType()), *gradI, dataAxes);
 
   // gradW descriptor
   FilterDesc dw;
@@ -185,40 +158,12 @@ static void conv3dBpCUDNN(const LaunchContext* context, NDArray* input, NDArray*
   // description of convolution
   ConvolutionDesc conv;
   conv.set(numDims - 2, pads.data(), filtStrides.data(), dilations.data(), CUDNN_CROSS_CORRELATION,
-           cudnnDataType(gradO->dataType()));
+           cudnnConvComputeType(gradO->dataType()));
+  setCudnnConvMathType(conv);
 
-  // gradW algorithm description
-  cudnnConvolutionBwdFilterAlgo_t algoGradW;
-  cudnnConvolutionBwdFilterAlgoPerf_t algoGradWPerf;
-  int count = 0;
-  if (tl_graphExecutionActive) {
-    CHECK_CUDNN_FAILURE_MSG(
-        STRINGIZE(cudnnGetConvolutionBackwardFilterAlgorithm_v7),
-        cudnnGetConvolutionBackwardFilterAlgorithm_v7(*handle, x, dz, conv, dw, 1, &count, &algoGradWPerf));
-  } else {
-    CHECK_CUDNN_FAILURE_MSG(
-        STRINGIZE(cudnnFindConvolutionBackwardFilterAlgorithm),
-        cudnnFindConvolutionBackwardFilterAlgorithm(*handle, x, dz, conv, dw, 1, &count, &algoGradWPerf));
-  }
-  if (count == 0)
-    THROW_EXCEPTION("conv3dBpCUDNN: cudnnGetConvolutionBackwardFilterAlgorithm failed as the count is 0");
-  algoGradW = algoGradWPerf.algo;
-
-  // gradI algorithm description
-  cudnnConvolutionBwdDataAlgo_t algoGradI;
-  cudnnConvolutionBwdDataAlgoPerf_t algoGradIPerf;
-  if (tl_graphExecutionActive) {
-    CHECK_CUDNN_FAILURE_MSG(
-        STRINGIZE(cudnnGetConvolutionBackwardDataAlgorithm_v7),
-        cudnnGetConvolutionBackwardDataAlgorithm_v7(*handle, dw, dz, conv, x, 1, &count, &algoGradIPerf));
-  } else {
-    CHECK_CUDNN_FAILURE_MSG(
-        STRINGIZE(cudnnFindConvolutionBackwardDataAlgorithm),
-        cudnnFindConvolutionBackwardDataAlgorithm(*handle, dw, dz, conv, x, 1, &count, &algoGradIPerf));
-  }
-  if (count == 0)
-    THROW_EXCEPTION("conv3dBpCUDNN: cudnnGetConvolutionBackwardDataAlgorithm failed  as the count is 0");
-  algoGradI = algoGradIPerf.algo;
+  // the gradI algorithm is chosen for the gradI descriptor it writes (dx), not the input's
+  const cudnnConvolutionBwdFilterAlgo_t algoGradW = cudnnConvBackwardFilterAlgo(*handle, x, dz, conv, dw);
+  const cudnnConvolutionBwdDataAlgo_t algoGradI = cudnnConvBackwardDataAlgo(*handle, dw, dz, conv, dx);
 
   // allocate auxiliary device memory for gradW calculation, abbreviation ws means workspace
   size_t wsGradWSize;
@@ -247,7 +192,7 @@ static void conv3dBpCUDNN(const LaunchContext* context, NDArray* input, NDArray*
   // run calculation for gradB (if not nullptr)
   if (gradB != nullptr) {
     CudnnTensor db;
-    db.setEx(format, cudnnDataType(gradB->dataType()), numDims, dbShape.data());
+    db.setEx(CUDNN_TENSOR_NCHW, cudnnDataType(gradB->dataType()), numDims, dbShape.data());
 
     CHECK_CUDNN_FAILURE_MSG(
         STRINGIZE(cudnnConvolutionBackwardBias),
@@ -322,25 +267,20 @@ PLATFORM_IMPL(conv3dnew, ENGINE_CUDA) {
         oC, bias->rankOf(), bias->lengthOf());
 
   std::unique_ptr<NDArray> tmpWeight = {}, tmpInput = {};
-  NDArray* newWeights = weights;  // cudnn support only one format {oC,iC,kD,kH,kW}
-  if (1 != wFormat) {
-    // Create the tmpWeight object - this syntax is already valid
-    std::vector<LongType> weightShape = {oC, iC, kD, kH, kW};
-
-    // Use the vector for the NDArray constructor
-    tmpWeight.reset(new NDArray(weights->ordering(), weightShape, weights->dataType(), weights->getContext()));
+  NDArray* newWeights = weights;  // packed filter in the data layout: {oC,iC,kD,kH,kW} (NCDHW) or {oC,kD,kH,kW,iC} (NDHWC)
+  if (0 == wFormat) {
+    std::vector<LongType> ncdhwShape = {oC, iC, kD, kH, kW};
+    std::vector<LongType> ndhwcShape = {oC, kD, kH, kW, iC};
+    tmpWeight.reset(new NDArray('c', isNCDHW ? ncdhwShape : ndhwcShape, weights->dataType(), weights->getContext()));
     newWeights = tmpWeight.get();
 
-    // Create named vectors as lvalues for the permute call
-    std::vector<LongType> format0Permute = {4, 3, 0, 1, 2};
-    std::vector<LongType> format1Permute = {0, 4, 1, 2, 3};
-
-    NDArray* assign = weights->permute(
-                                0 == wFormat ? format0Permute : format1Permute,
-                                true,   // copyToNewBuff
-                                true);
-    // Use the appropriate one in the permute call
-    newWeights->assign(assign); // resetStrides
+    // (kD, kH, kW, iC, oC --> oC, iC, kD, kH, kW) or (kD, kH, kW, iC, oC --> oC, kD, kH, kW, iC)
+    std::vector<LongType> ncdhwPermute = {4, 3, 0, 1, 2};
+    std::vector<LongType> ndhwcPermute = {4, 0, 1, 2, 3};
+    NDArray* assign = weights->permute(isNCDHW ? ncdhwPermute : ndhwcPermute,
+                                       true,   // copyToNewBuff
+                                       true);  // resetStrides
+    newWeights->assign(assign);
     delete assign;
   }
 
@@ -361,19 +301,25 @@ PLATFORM_CHECK(conv3dnew, ENGINE_CUDA) {
   auto input = INPUT_VARIABLE(0);    // [bS, iD, iH, iW, iC] (NDHWC) or [bS, iC, iD, iH, iW] (NCDHW)
   auto weights = INPUT_VARIABLE(1);  // [kD, kH, kW, iC, oC], [oC, iC, kD, kH, kW], [oC, kD, kH, kW, iC]
   auto bias = block.width() > 2 ? INPUT_VARIABLE(2) : nullptr;  // [oC]
+  auto output = OUTPUT_VARIABLE(0);
 
   int paddingMode = INT_ARG(12);  // 0-SAME,  1-VALID
+  const bool isNCDHW = block.getIArguments()->size() > 13 ? !INT_ARG(13) : true;
+  const int wFormat = block.getIArguments()->size() > 14 ? INT_ARG(14) : 0;
+  // wFormat 0 is repacked into a dense buffer in the data layout; wFormat 1 ([oC, iC, kD, kH, kW]) / 2
+  // ([oC, kD, kH, kW, iC]) are handed to cuDNN in place, so they must be dense and match the data layout
+  const bool filterLayoutMatches = wFormat == 0 || (wFormat == 1 && isNCDHW) || (wFormat == 2 && !isNCDHW);
 
   Requirements req("CUDNN CONV3d OP");
   req.expectNotEq(makeInfoVariable(paddingMode, "paddingMode"), 2) &&
-      req.expectIn(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0),
-                   {HALF, FLOAT32, DOUBLE}) &&
-      req.expectIn(makeInfoVariable(weights->dataType(), TYPE_MSG_INPUT1),
-                   {HALF, FLOAT32, DOUBLE});
-  if (bias) {
-    req.expectIn(makeInfoVariable(bias->dataType(), TYPE_MSG_INPUT_ "#bias"),
-                 {HALF, FLOAT32, DOUBLE});
-  }
+      req.expectEq(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT0), 5) &&
+      req.expectEq(makeInfoVariable(weights->rankOf(), RANK_MSG_INPUT1), 5) &&
+      req.expectTrue(makeInfoVariable(filterLayoutMatches, "FILTER_LAYOUT_MATCHES_DATA")) &&
+      req.expectTrue(makeInfoVariable(
+                         convCudnnOperandsUsable({input, output, wFormat == 0 ? weights : nullptr},
+                                                 {wFormat == 0 ? nullptr : weights, bias}),
+                         "CONV_OPERANDS"),
+                     "one HALF/FLOAT32/DOUBLE dtype; strided input/output; dense filter and bias");
   req.logTheSuccess();
   return req;
 }
@@ -457,18 +403,16 @@ PLATFORM_IMPL(conv3dnew_bp, ENGINE_CUDA) {
     std::vector<LongType> ncdhwGradShape = {oC, iC, kD, kH, kW};
     std::vector<LongType> ndhwcGradShape = {oC, kD, kH, kW, iC};
 
-    // Use the appropriate one for the gradW reset
+    // dense row-major buffers: the filter descriptors are packed
     tmpGradW.reset(new NDArray(
-        gradW->ordering(),
+        'c',
         isNCDHW ? ncdhwGradShape : ndhwcGradShape,
         gradW->dataType(), gradW->getContext()));
-    // Create named vectors as lvalues for the NDArray constructor
     std::vector<LongType> ncdhwShape = {oC, iC, kD, kH, kW};
     std::vector<LongType> ndhwcShape = {oC, kD, kH, kW, iC};
 
-    // Use the appropriate one for the weights reset
     tmpWeights.reset(new NDArray(
-        weights->ordering(),
+        'c',
         isNCDHW ? ncdhwShape : ndhwcShape,
         weights->dataType(), weights->getContext()));
 
@@ -508,9 +452,9 @@ PLATFORM_IMPL(conv3dnew_bp, ENGINE_CUDA) {
     std::vector<LongType> ncdhwPermutei = {2, 3, 4, 1, 0};
     std::vector<LongType> ndhwcPermutei = {1, 2, 3, 4, 0};
 
-    // Use the appropriate one in the permutei call
-    newGradW->permutei(
-        isNCDHW ? ncdhwPermutei : ndhwcPermutei,false,false);  // (oC, iC, kD, kH, kW --> kD, kH, kW, iC, oC) or (oC, kD, kH, kW, iC --> kD, kH, kW, iC, oC)    gradW->assign(newGradW);
+    // (oC, iC, kD, kH, kW --> kD, kH, kW, iC, oC) or (oC, kD, kH, kW, iC --> kD, kH, kW, iC, oC)
+    newGradW->permutei(isNCDHW ? ncdhwPermutei : ndhwcPermutei, false, false);
+    gradW->assign(newGradW);
   }
 
   if (newInput != input) {
@@ -533,25 +477,28 @@ PLATFORM_CHECK(conv3dnew_bp, ENGINE_CUDA) {
                    ? INPUT_VARIABLE(3)
                    : INPUT_VARIABLE(2);  // [bS, oD, oH, oW, oC] (NDHWC) or [bS, oC, oD, oH, oW] (NCDHW), epsilon_next
 
-  LongType paddingMode = INT_ARG(12);                                        // 1-SAME,  0-VALID
-  int isNCDHW = block.getIArguments()->size() > 13 ? !INT_ARG(13) : 1;  // INT_ARG(13): 1-NDHWC, 0-NCDHW
+  auto gradI = OUTPUT_VARIABLE(0);
+  auto gradW = OUTPUT_VARIABLE(1);
+  auto gradB = block.width() > 3 ? OUTPUT_VARIABLE(2) : nullptr;
+
+  LongType paddingMode = INT_ARG(12);                                             // 1-SAME,  0-VALID
+  const bool isNCDHW = block.getIArguments()->size() > 13 ? !INT_ARG(13) : true;  // INT_ARG(13): 1-NDHWC, 0-NCDHW
+  const int wFormat = block.getIArguments()->size() > 14 ? INT_ARG(14) : 0;
+  // see conv3dnew: wFormat 1/2 weights and gradW are used in place as a packed filter in the data layout
+  const bool filterLayoutMatches = wFormat == 0 || (wFormat == 1 && isNCDHW) || (wFormat == 2 && !isNCDHW);
 
   Requirements req("CUDNN CONV3d_BP OP");
   req.expectNotEq(makeInfoVariable(paddingMode, "paddingMode"), 2) &&
-      req.expectTrue(makeInfoVariable(isNCDHW, "isNCDHW")) &&
-      req.expectIn(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0),
-                   {HALF, FLOAT32, DOUBLE}) &&
-      req.expectIn(makeInfoVariable(weights->dataType(), TYPE_MSG_INPUT1),
-                   {HALF, FLOAT32, DOUBLE});
-  if (bias) {
-    req.expectIn(makeInfoVariable(bias->dataType(), TYPE_MSG_INPUT_ "#bias"),
-                 {HALF, FLOAT32, DOUBLE}) &&
-        req.expectIn(makeInfoVariable(gradO->dataType(), TYPE_MSG_INPUT3),
-                     {HALF, FLOAT32, DOUBLE});
-  } else {
-    req.expectIn(makeInfoVariable(gradO->dataType(), TYPE_MSG_INPUT2),
-                 {HALF, FLOAT32, DOUBLE});
-  }
+      req.expectEq(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT0), 5) &&
+      req.expectEq(makeInfoVariable(weights->rankOf(), RANK_MSG_INPUT1), 5) &&
+      req.expectTrue(makeInfoVariable(filterLayoutMatches, "FILTER_LAYOUT_MATCHES_DATA")) &&
+      req.expectTrue(
+          makeInfoVariable(convCudnnOperandsUsable({input, gradO, gradI, wFormat == 0 ? weights : nullptr,
+                                                    wFormat == 0 ? gradW : nullptr, bias},
+                                                   {wFormat == 0 ? nullptr : weights,
+                                                    wFormat == 0 ? nullptr : gradW, gradB}),
+                           "CONV_OPERANDS"),
+          "one HALF/FLOAT32/DOUBLE dtype; strided input/gradO/gradI; dense filters and gradB");
   req.logTheSuccess();
   return req;
 }

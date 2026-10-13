@@ -300,49 +300,20 @@ public class NativeOpExecutioner extends DefaultOpExecutioner {
         long st = profilingConfigurableHookIn(op, oc);
         op.validateDataTypes(oc);
 
-        // Handle empty input arrays: native code crashes on nullptr buffers
-        if (x.isEmpty()) {
-            if (z == null) {
-                // Compute the correct output shape for the reduction
-                long[] dims = op.dimensions() != null ? op.dimensions().toLongVector() : new long[0];
-                boolean keepDims = op.isKeepDims();
-                if (dims.length == 0) {
-                    // Full reduction: result is scalar
-                    z = Nd4j.scalar(x.dataType(), 0.0);
-                } else {
-                    // Partial reduction: compute output shape
-                    long[] xShape = x.shape();
-                    if (keepDims) {
-                        long[] outShape = xShape.clone();
-                        for (long d : dims) {
-                            int di = d < 0 ? (int)(d + xShape.length) : (int)d;
-                            outShape[di] = 1;
-                        }
-                        z = Nd4j.zeros(x.dataType(), outShape);
-                    } else {
-                        java.util.Set<Integer> dimSet = new java.util.HashSet<>();
-                        for (long d : dims) {
-                            dimSet.add(d < 0 ? (int)(d + xShape.length) : (int)d);
-                        }
-                        java.util.List<Long> outDims = new java.util.ArrayList<>();
-                        for (int i = 0; i < xShape.length; i++) {
-                            if (!dimSet.contains(i)) {
-                                outDims.add(xShape[i]);
-                            }
-                        }
-                        long[] outShape = outDims.stream().mapToLong(Long::longValue).toArray();
-                        z = Nd4j.zeros(x.dataType(), outShape);
-                    }
-                }
-                setZ(z, op, oc);
-            } else {
-                if (z.length() > 0) {
-                    z.assign(0.0);
-                }
-            }
-            profilingConfigurableHookOut(op, oc, st);
-            return z;
-        }
+        // Empty input arrays are NOT special-cased here. This used to allocate z and
+        // write 0.0 directly in Java without ever calling native - correct only for Sum,
+        // but wrong for Max (-inf), Min (+inf), Prod (1), and any other reduction with a
+        // non-zero identity. Native already knows the correct per-op identity for empty
+        // input and does not dereference x's buffer to compute it: see
+        // loops/cpu/reduce/{reduce_same,reduce_float,reduce_bool,reduce_long}.hpp, which
+        // check shape::isEmptyConst(xShapeInfo) / ArrayOptions::arrayType(xShapeInfo) ==
+        // EMPTY and write OpType::startingValue(x) (startingValue never reads x's data).
+        // OpaqueNDArray.fromINDArray() also already passes a null/empty buffer through
+        // safely whenever the EMPTY shape bit is set. So empty x flows through the normal
+        // shape-computation and native-dispatch path below, exactly as CudaExecutioner does
+        // for empty x (see CudaExecutioner#exec(ReduceOp,OpContext) around the
+        // BaseReduceBoolOp empty special case and the x.shapeInfoDataBuffer()/null-offsets
+        // TAD substitution) - it is not short-circuited to a hardcoded identity in Java.
 
         if(op instanceof BaseReduceOp && ((BaseReduceOp)op).isEmptyReduce()) {
             //Edge case for TF import compatibility: [x,y].reduce(empty) = [x,y]
@@ -1285,12 +1256,14 @@ public class NativeOpExecutioner extends DefaultOpExecutioner {
             long start = profilingConfigurableHookIn(op,context);
             initOpContext(op, shapeOverride, context);
 
-            val result = exec(op, context);
-            val states = context.getRngStates();
-
-
-            // pulling states back
-            Nd4j.getRandom().setStates(states.getFirst(), states.getSecond());
+            // Random ops advance Nd4j.getRandom() in place; other ops never touch it.
+            int rngBinding = bindRandomGenerator(op, context);
+            INDArray[] result;
+            try {
+                result = exec(op, context);
+            } finally {
+                releaseRandomGenerator(context, rngBinding);
+            }
             profilingConfigurableHookOut(op,context,start);
             // Periodic TAD cache cleanup to prevent memory leaks
             getNativeOps().checkAndCleanupCaches();
@@ -1370,6 +1343,7 @@ public class NativeOpExecutioner extends DefaultOpExecutioner {
                 errorMessage.append(getNativeOps().lastErrorMessage());
                 throw new RuntimeException(errorMessage.toString());
             }
+            publishRuntimeSizedOutputs(op, context);
             if (context.getOutputArrays().isEmpty())
                 return new INDArray[0];
             else

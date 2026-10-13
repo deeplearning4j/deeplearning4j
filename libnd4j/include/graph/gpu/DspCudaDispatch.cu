@@ -162,13 +162,6 @@ int dspMemcpyH2DAsync(void* dst, const void* src, size_t bytes, void* stream) {
                       reinterpret_cast<cudaStream_t>(stream)));
 }
 
-void dspMemcpyD2DDefaultStream(void* dst, const void* src, size_t bytes) {
-  if (dst != nullptr && src != nullptr && bytes > 0) {
-    auto stream = sd::LaunchContext::defaultContext()->getCudaStream();
-    cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, *stream);
-  }
-}
-
 // ═══════════════════════════════════════════════════════════════════════════════
 // Memory pool management
 // ═══════════════════════════════════════════════════════════════════════════════

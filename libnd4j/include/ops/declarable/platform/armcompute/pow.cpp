@@ -29,7 +29,7 @@ namespace ops {
 namespace platforms {
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_IMPL(pow, ENGINE_CPU) {
+PLATFORM_IMPL(Pow, ENGINE_ARM) {
   auto base = INPUT_VARIABLE(0);
   auto exponent = INPUT_VARIABLE(1);
   auto output = OUTPUT_VARIABLE(0);
@@ -85,10 +85,14 @@ PLATFORM_IMPL(pow, ENGINE_CPU) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(pow, ENGINE_CPU) {
+PLATFORM_CHECK(Pow, ENGINE_ARM) {
+  if (block.width() != 2) return false;
   auto base = INPUT_VARIABLE(0);
   auto exponent = INPUT_VARIABLE(1);
   auto output = OUTPUT_VARIABLE(0);
+
+  if (base->isEmpty() || exponent->isEmpty() || output->isEmpty() ||
+      base->rankOf() == 0 || exponent->rankOf() == 0 || output->rankOf() == 0) return false;
 
   Requirements req("ARMCOMPUTE POW OP");
   req.expectEq(makeInfoVariable(base->dataType(), TYPE_MSG_INPUT), DataType::FLOAT32) &&
@@ -102,6 +106,13 @@ PLATFORM_CHECK(pow, ENGINE_CPU) {
       req.expectEq(makeInfoVariable(exponent->stridesOf()[exponent->rankOf() - 1], "exp#lastStride"), 1) &&
       req.expectEq(makeInfoVariable(output->ordering(), ORDERING_MSG_OUTPUT), 'c') &&
       req.expectEq(makeInfoVariable(output->stridesOf()[output->rankOf() - 1], "output#lastStride"), 1);
+  if (req) {
+    auto baseInfo = getArmTensorInfo(*base, Arm_DataLayout::UNKNOWN);
+    auto expInfo = getArmTensorInfo(*exponent, Arm_DataLayout::UNKNOWN);
+    auto outInfo = getArmTensorInfo(*output, Arm_DataLayout::UNKNOWN);
+    req.expectTrue(static_cast<bool>(arm_compute::NEElementwisePower::validate(&baseInfo, &expInfo, &outInfo)),
+                   "NEElementwisePower::validate");
+  }
   req.logTheSuccess();
   return req;
 }

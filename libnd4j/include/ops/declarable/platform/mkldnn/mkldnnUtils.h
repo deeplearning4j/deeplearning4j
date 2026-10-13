@@ -30,6 +30,10 @@
 #include <legacy/NativeOps.h>
 #include <ops/declarable/PlatformHelper.h>
 #include <system/platform_boilerplate.h>
+#include "OnednnVersionProvider.h"
+static sd::ops::platforms::VersionProviderRegistrar legacyOnednnVersion(
+    sd::ops::platforms::HelperNames::ONEDNN,
+    sd::ops::platforms::onednn::OnednnVersionProvider::getInfo);
 
 #include <dnnl.hpp>
 
@@ -132,19 +136,10 @@ DECLARE_PLATFORM(softplus_bp, ENGINE_ONEDNN);
 
 DECLARE_PLATFORM(hardsigmoid, ENGINE_ONEDNN);
 
-DECLARE_PLATFORM(mish, ENGINE_ONEDNN);
-DECLARE_PLATFORM(mish_bp, ENGINE_ONEDNN);
-
-DECLARE_PLATFORM(Abs, ENGINE_ONEDNN);
+DECLARE_PLATFORM_TRANSFORM_SAME(Abs, ENGINE_ONEDNN);
 
 DECLARE_PLATFORM(log_softmax, ENGINE_ONEDNN);
 DECLARE_PLATFORM(log_softmax_bp, ENGINE_ONEDNN);
-
-DECLARE_PLATFORM(swish, ENGINE_ONEDNN);
-DECLARE_PLATFORM(swish_bp, ENGINE_ONEDNN);
-
-DECLARE_PLATFORM(gelu, ENGINE_ONEDNN);
-DECLARE_PLATFORM(gelu_bp, ENGINE_ONEDNN);
 
 DECLARE_PLATFORM(hardtanh, ENGINE_ONEDNN);
 DECLARE_PLATFORM(hardtanh_bp, ENGINE_ONEDNN);
@@ -152,49 +147,44 @@ DECLARE_PLATFORM(hardtanh_bp, ENGINE_ONEDNN);
 DECLARE_PLATFORM(selu, ENGINE_ONEDNN);
 DECLARE_PLATFORM(selu_bp, ENGINE_ONEDNN);
 
-DECLARE_PLATFORM(hardswish, ENGINE_ONEDNN);
-DECLARE_PLATFORM(hardswish_bp, ENGINE_ONEDNN);
-
-DECLARE_PLATFORM(logsigmoid, ENGINE_ONEDNN);
-
 // Math operations
 DECLARE_PLATFORM(square, ENGINE_ONEDNN);
 
-DECLARE_PLATFORM(Exp, ENGINE_ONEDNN);
+DECLARE_PLATFORM_TRANSFORM_FLOAT(Sqrt, ENGINE_ONEDNN);
 
-DECLARE_PLATFORM(Log, ENGINE_ONEDNN);
-
-DECLARE_PLATFORM(Sqrt, ENGINE_ONEDNN);
+// Typed legacy transforms. Exact over the whole admitted domain: Neg (linear -1, -0), Rint
+// (eltwise_round is ties-to-even), RSqrt (sqrt + 1/x), Reciprocal (1/x). The rest run the oneDNN
+// kernel and recompute the elements outside its trusted domain natively (legacy_transform_edges.h).
+DECLARE_PLATFORM_TRANSFORM_SAME(Neg, ENGINE_ONEDNN);
+DECLARE_PLATFORM_TRANSFORM_SAME(Reciprocal, ENGINE_ONEDNN);
+DECLARE_PLATFORM_TRANSFORM_FLOAT(RSqrt, ENGINE_ONEDNN);
+DECLARE_PLATFORM_TRANSFORM_STRICT(Rint, ENGINE_ONEDNN);
+DECLARE_PLATFORM_TRANSFORM_STRICT(Exp, ENGINE_ONEDNN);
+DECLARE_PLATFORM_TRANSFORM_STRICT(Log, ENGINE_ONEDNN);
+DECLARE_PLATFORM_TRANSFORM_STRICT(Expm1, ENGINE_ONEDNN);
+DECLARE_PLATFORM_TRANSFORM_STRICT(Log1p, ENGINE_ONEDNN);
+DECLARE_PLATFORM_TRANSFORM_STRICT(Cosh, ENGINE_ONEDNN);
+DECLARE_PLATFORM_TRANSFORM_STRICT(Swish, ENGINE_ONEDNN);
+DECLARE_PLATFORM_TRANSFORM_STRICT(GELU, ENGINE_ONEDNN);
+DECLARE_PLATFORM_TRANSFORM_STRICT(PreciseGELU, ENGINE_ONEDNN);
+DECLARE_PLATFORM_TRANSFORM_STRICT(Mish, ENGINE_ONEDNN);
+DECLARE_PLATFORM_TRANSFORM_STRICT(LogSigmoid, ENGINE_ONEDNN);
+#ifdef HAVE_MKL_VML
+// MKL VML (erf.cpp); registered only when VML is linked.
+DECLARE_PLATFORM_TRANSFORM_STRICT(Erf, ENGINE_ONEDNN);
+DECLARE_PLATFORM_TRANSFORM_STRICT(Erfc, ENGINE_ONEDNN);
+#endif
 
 DECLARE_PLATFORM(Pow, ENGINE_ONEDNN);
 
-DECLARE_PLATFORM(Round, ENGINE_ONEDNN);
-
-DECLARE_PLATFORM(Neg, ENGINE_ONEDNN);
-
-// Error functions (MKL VML accelerated)
-DECLARE_PLATFORM(Erf, ENGINE_ONEDNN);
-DECLARE_PLATFORM(Erfc, ENGINE_ONEDNN);
-
 DECLARE_PLATFORM(clipbyvalue, ENGINE_ONEDNN);
-DECLARE_PLATFORM(clipbyvalue_bp, ENGINE_ONEDNN);
 
-DECLARE_PLATFORM(thresholdedrelu, ENGINE_ONEDNN);
-DECLARE_PLATFORM(thresholdedrelu_bp, ENGINE_ONEDNN);
-
-// Binary operations
-DECLARE_PLATFORM(add, ENGINE_ONEDNN);
-DECLARE_PLATFORM(subtract, ENGINE_ONEDNN);
-DECLARE_PLATFORM(multiply, ENGINE_ONEDNN);
-DECLARE_PLATFORM(divide, ENGINE_ONEDNN);
-DECLARE_PLATFORM(maximum, ENGINE_ONEDNN);
-DECLARE_PLATFORM(minimum, ENGINE_ONEDNN);
+// No thresholdedrelu helper: oneDNN has no x > theta ? x : 0 algorithm (see thresholdedrelu.cpp).
 
 // Reduction operations
 DECLARE_PLATFORM(reduce_sum, ENGINE_ONEDNN);
 DECLARE_PLATFORM(reduce_mean, ENGINE_ONEDNN);
-DECLARE_PLATFORM(reduce_max, ENGINE_ONEDNN);
-DECLARE_PLATFORM(reduce_min, ENGINE_ONEDNN);
+// No reduce_max / reduce_min helpers: native skips NaN elements (see reductions.cpp).
 DECLARE_PLATFORM(reduce_prod, ENGINE_ONEDNN);
 
 // Normalization
@@ -211,33 +201,7 @@ DECLARE_PLATFORM(mergeadd, ENGINE_ONEDNN);
 DECLARE_PLATFORM(resize_bilinear, ENGINE_ONEDNN);
 DECLARE_PLATFORM(resize_nearest_neighbor, ENGINE_ONEDNN);
 
-// Dense/Inner product
-DECLARE_PLATFORM(dense, ENGINE_ONEDNN);
-
-// Extended eltwise operations
-DECLARE_PLATFORM(expm1, ENGINE_ONEDNN);
-DECLARE_PLATFORM(log1p, ENGINE_ONEDNN);
-DECLARE_PLATFORM(gelu_tanh, ENGINE_ONEDNN);
-
-// Global pooling
-DECLARE_PLATFORM(global_max_pooling_2d, ENGINE_ONEDNN);
-DECLARE_PLATFORM(global_avg_pooling_2d, ENGINE_ONEDNN);
-
-// Channel shuffle
-DECLARE_PLATFORM(shuffle_channel, ENGINE_ONEDNN);
-DECLARE_PLATFORM(shuffle_channel_bp, ENGINE_ONEDNN);
-
-// Backward passes for math operations
-DECLARE_PLATFORM(square_bp, ENGINE_ONEDNN);
-DECLARE_PLATFORM(Exp_bp, ENGINE_ONEDNN);
-DECLARE_PLATFORM(Log_bp, ENGINE_ONEDNN);
-DECLARE_PLATFORM(Sqrt_bp, ENGINE_ONEDNN);
-DECLARE_PLATFORM(Abs_bp, ENGINE_ONEDNN);
 DECLARE_PLATFORM(hardsigmoid_bp, ENGINE_ONEDNN);
-
-// Hyperbolic functions
-DECLARE_PLATFORM(cosh, ENGINE_ONEDNN);
-DECLARE_PLATFORM(sinh, ENGINE_ONEDNN);
 
 // Transpose/Permute
 DECLARE_PLATFORM(transpose, ENGINE_ONEDNN);
@@ -246,13 +210,6 @@ DECLARE_PLATFORM(permute, ENGINE_ONEDNN);
 // 1D Convolution
 DECLARE_PLATFORM(conv1d, ENGINE_ONEDNN);
 DECLARE_PLATFORM(conv1d_bp, ENGINE_ONEDNN);
-DECLARE_PLATFORM(deconv1d, ENGINE_ONEDNN);
-
-// 1D Pooling
-DECLARE_PLATFORM(maxpool1d, ENGINE_ONEDNN);
-DECLARE_PLATFORM(maxpool1d_bp, ENGINE_ONEDNN);
-DECLARE_PLATFORM(avgpool1d, ENGINE_ONEDNN);
-DECLARE_PLATFORM(avgpool1d_bp, ENGINE_ONEDNN);
 
 // Comparison operations
 DECLARE_PLATFORM(greater, ENGINE_ONEDNN);
@@ -262,9 +219,6 @@ DECLARE_PLATFORM(less_equal, ENGINE_ONEDNN);
 DECLARE_PLATFORM(equals, ENGINE_ONEDNN);
 DECLARE_PLATFORM(not_equals, ENGINE_ONEDNN);
 
-// Scale and add operations
-DECLARE_PLATFORM(add_scalar, ENGINE_ONEDNN);
-DECLARE_PLATFORM(multiply_scalar, ENGINE_ONEDNN);
 DECLARE_PLATFORM(axpy, ENGINE_ONEDNN);
 
 // GRU/RNN operations
@@ -272,8 +226,6 @@ DECLARE_PLATFORM(gruCell, ENGINE_ONEDNN);
 
 // Miscellaneous eltwise operations
 DECLARE_PLATFORM(squaredsubtract, ENGINE_ONEDNN);
-DECLARE_PLATFORM(rsqrt, ENGINE_ONEDNN);
-DECLARE_PLATFORM(Reciprocal, ENGINE_ONEDNN);
 DECLARE_PLATFORM(cube, ENGINE_ONEDNN);
 DECLARE_PLATFORM(identity, ENGINE_ONEDNN);
 
@@ -285,52 +237,6 @@ DECLARE_PLATFORM(reduce_stdev, ENGINE_ONEDNN);
 DECLARE_PLATFORM(split, ENGINE_ONEDNN);
 DECLARE_PLATFORM(split_v, ENGINE_ONEDNN);
 
-// Stack/unstack operations
-DECLARE_PLATFORM(stack, ENGINE_ONEDNN);
-DECLARE_PLATFORM(unstack, ENGINE_ONEDNN);
-
-// Reverse operations
-DECLARE_PLATFORM(reverse, ENGINE_ONEDNN);
-DECLARE_PLATFORM(reverse_sequence, ENGINE_ONEDNN);
-
-// Sign operation
-DECLARE_PLATFORM(Sign, ENGINE_ONEDNN);
-
-// Gather operations
-DECLARE_PLATFORM(gather, ENGINE_ONEDNN);
-DECLARE_PLATFORM(gather_nd, ENGINE_ONEDNN);
-
-// Tile operation
-DECLARE_PLATFORM(tile, ENGINE_ONEDNN);
-
-// Broadcast operations
-DECLARE_PLATFORM(broadcast_to, ENGINE_ONEDNN);
-
-// Pad operations
-DECLARE_PLATFORM(pad, ENGINE_ONEDNN);
-DECLARE_PLATFORM(mirror_pad, ENGINE_ONEDNN);
-
-// Scatter operations
-DECLARE_PLATFORM(scatter_update, ENGINE_ONEDNN);
-DECLARE_PLATFORM(scatter_add, ENGINE_ONEDNN);
-DECLARE_PLATFORM(scatter_nd, ENGINE_ONEDNN);
-
-// Embedding operations
-DECLARE_PLATFORM(embedding_lookup, ENGINE_ONEDNN);
-DECLARE_PLATFORM(segment_sum, ENGINE_ONEDNN);
-DECLARE_PLATFORM(segment_mean, ENGINE_ONEDNN);
-
-// One-hot encoding
-DECLARE_PLATFORM(onehot, ENGINE_ONEDNN);
-
-// ArgMax/ArgMin operations
-DECLARE_PLATFORM(argmax, ENGINE_ONEDNN);
-DECLARE_PLATFORM(argmin, ENGINE_ONEDNN);
-
-// Select/Where operations
-DECLARE_PLATFORM(select, ENGINE_ONEDNN);
-DECLARE_PLATFORM(choose, ENGINE_ONEDNN);
-
 // Reshape operations
 DECLARE_PLATFORM(reshape, ENGINE_ONEDNN);
 DECLARE_PLATFORM(squeeze, ENGINE_ONEDNN);
@@ -338,83 +244,11 @@ DECLARE_PLATFORM(expand_dims, ENGINE_ONEDNN);
 DECLARE_PLATFORM(flatten, ENGINE_ONEDNN);
 DECLARE_PLATFORM(flatten_2d, ENGINE_ONEDNN);
 
-// Slice operations
-DECLARE_PLATFORM(slice, ENGINE_ONEDNN);
-DECLARE_PLATFORM(strided_slice, ENGINE_ONEDNN);
-
-// Space transformation operations
-DECLARE_PLATFORM(depth_to_space, ENGINE_ONEDNN);
-DECLARE_PLATFORM(space_to_depth, ENGINE_ONEDNN);
-DECLARE_PLATFORM(batch_to_space, ENGINE_ONEDNN);
-DECLARE_PLATFORM(space_to_batch, ENGINE_ONEDNN);
-
-// Fill/Range operations
-DECLARE_PLATFORM(fill, ENGINE_ONEDNN);
-DECLARE_PLATFORM(zeros_like, ENGINE_ONEDNN);
-DECLARE_PLATFORM(ones_like, ENGINE_ONEDNN);
-DECLARE_PLATFORM(range, ENGINE_ONEDNN);
-DECLARE_PLATFORM(lin_space, ENGINE_ONEDNN);
-DECLARE_PLATFORM(eye, ENGINE_ONEDNN);
-
-// Norm operations
-DECLARE_PLATFORM(reduce_norm1, ENGINE_ONEDNN);
-DECLARE_PLATFORM(reduce_norm2, ENGINE_ONEDNN);
-DECLARE_PLATFORM(reduce_norm_max, ENGINE_ONEDNN);
-
-// Boolean operations
-DECLARE_PLATFORM(boolean_and, ENGINE_ONEDNN);
-DECLARE_PLATFORM(boolean_or, ENGINE_ONEDNN);
-DECLARE_PLATFORM(boolean_xor, ENGINE_ONEDNN);
-DECLARE_PLATFORM(boolean_not, ENGINE_ONEDNN);
-DECLARE_PLATFORM(isfinite, ENGINE_ONEDNN);
-DECLARE_PLATFORM(isinf, ENGINE_ONEDNN);
-DECLARE_PLATFORM(isnan, ENGINE_ONEDNN);
-
-// TopK and Sort operations
-DECLARE_PLATFORM(top_k, ENGINE_ONEDNN);
-DECLARE_PLATFORM(in_top_k, ENGINE_ONEDNN);
-DECLARE_PLATFORM(sort, ENGINE_ONEDNN);
-DECLARE_PLATFORM(argsort, ENGINE_ONEDNN);
-
-// Cumulative operations
-DECLARE_PLATFORM(cumsum, ENGINE_ONEDNN);
-DECLARE_PLATFORM(cumprod, ENGINE_ONEDNN);
-DECLARE_PLATFORM(cummax, ENGINE_ONEDNN);
-DECLARE_PLATFORM(cummin, ENGINE_ONEDNN);
-
-// Diagonal operations
-DECLARE_PLATFORM(diag, ENGINE_ONEDNN);
-DECLARE_PLATFORM(diag_part, ENGINE_ONEDNN);
-DECLARE_PLATFORM(trace, ENGINE_ONEDNN);
-DECLARE_PLATFORM(triu, ENGINE_ONEDNN);
-DECLARE_PLATFORM(tril, ENGINE_ONEDNN);
-
-// Loss operations
-DECLARE_PLATFORM(softmax_cross_entropy_loss_with_logits, ENGINE_ONEDNN);
-DECLARE_PLATFORM(sigmoid_cross_entropy_loss_with_logits, ENGINE_ONEDNN);
-DECLARE_PLATFORM(mean_sqerr_loss, ENGINE_ONEDNN);
-DECLARE_PLATFORM(huber_loss, ENGINE_ONEDNN);
-DECLARE_PLATFORM(log_loss, ENGINE_ONEDNN);
-
-// Dropout and random operations
-DECLARE_PLATFORM(dropout, ENGINE_ONEDNN);
-DECLARE_PLATFORM(alpha_dropout, ENGINE_ONEDNN);
-DECLARE_PLATFORM(random_normal, ENGINE_ONEDNN);
-DECLARE_PLATFORM(random_uniform, ENGINE_ONEDNN);
-DECLARE_PLATFORM(random_bernoulli, ENGINE_ONEDNN);
-
-// Grid operations
-DECLARE_PLATFORM(meshgrid, ENGINE_ONEDNN);
-DECLARE_PLATFORM(repeat, ENGINE_ONEDNN);
-DECLARE_PLATFORM(roll, ENGINE_ONEDNN);
-
 // Attention operations - Scaled Dot Product Attention (SDPA)
 DECLARE_PLATFORM(dot_product_attention_v2, ENGINE_ONEDNN);
-DECLARE_PLATFORM(dot_product_attention_v2_bp, ENGINE_ONEDNN);
 
 // Flash Attention - memory efficient attention with 3D/4D support
 DECLARE_PLATFORM(flash_attention, ENGINE_ONEDNN);
-DECLARE_PLATFORM(flash_attention_bp, ENGINE_ONEDNN);
 
 }  // namespace platforms
 }  // namespace ops
@@ -424,11 +258,11 @@ namespace onednnUtils {
 
 void poolingONEDNN(NDArray* input, NDArray* output, const sd::LongType kD, const sd::LongType kH, const sd::LongType kW, const sd::LongType sD,
                    const sd::LongType sH, const sd::LongType sW, const sd::LongType pD, const sd::LongType pH, const sd::LongType pW, const int isNCHW,
-                   const dnnl::algorithm mode);
+                   const dnnl::algorithm mode, const sd::LongType dD = 1, const sd::LongType dH = 1, const sd::LongType dW = 1);
 
 void poolingBpONEDNN(NDArray* input, NDArray* gradO, NDArray* gradI, const sd::LongType kD, const sd::LongType kH,
                      const sd::LongType kW, const sd::LongType sD, const sd::LongType sH, const sd::LongType sW, const sd::LongType pD, const sd::LongType pH, const sd::LongType pW,
-                     const int isNCHW, const dnnl::algorithm mode);
+                     const int isNCHW, const dnnl::algorithm mode, const sd::LongType dD = 1, const sd::LongType dH = 1, const sd::LongType dW = 1);
 
 void getONEDNNMemoryDescLrn(NDArray* src, NDArray* diff_src, NDArray* dst,
                             dnnl::memory::desc* lrn_src_md, dnnl::memory::desc* lrn_diff_src_md,
@@ -476,8 +310,6 @@ dnnl::memory loadDataToMklStream(NDArray& array, const dnnl::engine& engine, con
  * @param out out NDArray
  */
 void checkPoolingONEDNN(Requirements& reqs, sd::graph::Context& block, sd::NDArray* in, sd::NDArray* out);
-
-
 
 }  // namespace onednnUtils
 SD_BACKEND_ROOT_INLINE_NAMESPACE_END

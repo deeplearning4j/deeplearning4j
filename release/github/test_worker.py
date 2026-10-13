@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 
 import importlib.util
+import hashlib
 import os
 import subprocess
 import shutil
 import shlex
+import tarfile
 import textwrap
 import tempfile
 import unittest
@@ -20,11 +22,153 @@ assert SPEC.loader is not None
 SPEC.loader.exec_module(prepare_worker)
 
 
+class RetainedMavenPayloadTests(unittest.TestCase):
+    def run_retention(self, root, *, corrupt=False, reject_manifest=False):
+        """Execute the real action shell against a local fake R2 transport."""
+        workspace = root / "workspace"
+        merged = workspace / "merged"
+        temp = root / "runner"
+        for directory in (workspace / "release/central", workspace / "release/aws",
+                          merged / "maven-repository", temp):
+            directory.mkdir(parents=True, exist_ok=True)
+        (merged / "maven-repository/example.jar").write_bytes(b"repository payload")
+        manifest = merged / "repository-manifest.json"
+        manifest.write_text('{"commit": "' + "a" * 40 + '"}\n')
+        (merged / "repository-manifest.json.sha256").write_text(
+            hashlib.sha256(manifest.read_bytes()).hexdigest() + "  repository-manifest.json\n")
+        (workspace / "settings.xml").write_text("OUTSIDE_WORKSPACE_SECRET")
+        (workspace / "release/central/repository.py").write_text(
+            "import os,sys\nsys.exit(1 if os.getenv('REJECT_MANIFEST') == '1' else 0)\n")
+        (workspace / "release/aws/cloud-io.py").write_text(textwrap.dedent('''\
+            import argparse, os, shutil
+            from pathlib import Path
+            p = argparse.ArgumentParser()
+            p.add_argument('action')
+            p.add_argument('--bucket')
+            p.add_argument('--object')
+            p.add_argument('--file', type=Path)
+            args = p.parse_args()
+            assert args.bucket == 'dl4j-cache'
+            assert os.environ['DL4J_CACHE_BACKEND'] == 'r2'
+            target = Path(os.environ['FAKE_R2']) / args.object
+            if args.action == 'upload':
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(args.file, target)
+            else:
+                assert not (args.file.parent / 'maven-payload.tar').exists()
+                if os.getenv('CORRUPT_DOWNLOAD') == '1':
+                    args.file.write_bytes(b'corrupted')
+                else:
+                    shutil.copyfile(target, args.file)
+            '''))
+        action = (ROOT / ".github/actions/retain-maven-payload/action.yml").read_text()
+        script = textwrap.dedent(action.split("      run: |\n", 1)[1])
+        env = dict(os.environ, MERGED_ROOT=str(merged), RUNNER_TEMP=str(temp),
+                   RELEASE_VERSION="1.0.0-SNAPSHOT", SOURCE_COMMIT="a" * 40,
+                   GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="2", DL4J_CACHE_BACKEND="r2",
+                   FAKE_R2=str(root / "r2"), CORRUPT_DOWNLOAD=str(int(corrupt)),
+                   REJECT_MANIFEST=str(int(reject_manifest)))
+        return subprocess.run(["bash", "-c", script], cwd=workspace, env=env,
+                              text=True, capture_output=True)
+
+    def test_verified_payload_and_completion_marker_are_retained(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            result = self.run_retention(root)
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertEqual([], list((root / "runner").iterdir()))
+            prefix = root / "r2/deeplearning4j/releases/maven-payloads/1.0.0-SNAPSHOT" / ("a" * 40) / "github-123-2"
+            self.assertTrue((prefix / "repository-manifest.json").is_file())
+            self.assertTrue((prefix / "repository-manifest.json.sha256").is_file())
+            archive = prefix / "maven-payload.tar"
+            self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(),
+                             (prefix / "maven-payload.tar.sha256").read_text().split()[0])
+            with tarfile.open(archive) as payload:
+                self.assertEqual({"maven-repository", "maven-repository/example.jar",
+                                  "repository-manifest.json", "repository-manifest.json.sha256"},
+                                 set(payload.getnames()))
+
+    def test_corrupted_readback_never_uploads_completion_marker(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            result = self.run_retention(root, corrupt=True)
+            self.assertNotEqual(0, result.returncode)
+            self.assertEqual([], list((root / "runner").iterdir()))
+            objects = list((root / "r2").rglob("*"))
+            self.assertEqual(["maven-payload.tar"], [path.name for path in objects if path.is_file()])
+
+    def test_manifest_verification_failure_never_uploads(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            result = self.run_retention(root, reject_manifest=True)
+            self.assertNotEqual(0, result.returncode)
+            self.assertFalse((root / "r2").exists())
+
+    def test_publication_handoff_rechecks_identity_and_checksum(self):
+        for workflow_name, merged_name in (
+            ("_release-worker.yml", ".release-worker-merged"),
+            ("publish-release-worker-artifacts.yml", ".release-worker-recovery-merged"),
+        ):
+            workflow = (ROOT / ".github/workflows" / workflow_name).read_text()
+            step = workflow.split("      - name: Verify publication handoff\n", 1)[1].split("\n      - ", 1)[0]
+            script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+            for failure in ("none", "identity", "checksum"):
+                with self.subTest(workflow=workflow_name, failure=failure), tempfile.TemporaryDirectory() as temporary:
+                    root = Path(temporary)
+                    retained = self.run_retention(root)
+                    self.assertEqual(0, retained.returncode, retained.stderr)
+                    workspace = root / "workspace"
+                    (workspace / "merged").rename(workspace / merged_name)
+                    if failure == "checksum":
+                        (workspace / merged_name / "repository-manifest.json").write_text("tampered")
+                    output = root / "outputs"
+                    env = dict(os.environ, GITHUB_WORKSPACE=str(workspace), GITHUB_OUTPUT=str(output),
+                               RELEASE_VERSION="1.0.0-SNAPSHOT", SOURCE_COMMIT="a" * 40,
+                               PUBLICATION_MODE="snapshot", REJECT_MANIFEST=str(int(failure == "identity")))
+                    result = subprocess.run(["bash", "-c", script], cwd=workspace, env=env,
+                                            text=True, capture_output=True)
+                    if failure == "none":
+                        self.assertEqual(0, result.returncode, result.stderr)
+                        self.assertIn("publish=true", output.read_text())
+                    else:
+                        self.assertNotEqual(0, result.returncode)
+                        self.assertFalse(output.exists())
+
+
 class WorkflowMatrixTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.plan = prepare_worker.load_json(ROOT / "release/aws/release-plan.json")
         cls.matrix = prepare_worker.load_json(ROOT / "release/github/workflow-matrix.json")
+
+    def test_both_publishers_retain_verified_payloads_before_sonatype(self):
+        for name in ("_release-worker.yml", "publish-release-worker-artifacts.yml"):
+            with self.subTest(workflow=name):
+                workflow = (ROOT / ".github/workflows" / name).read_text()
+                preparation, deployment = workflow.split("\n  deploy:\n", 1)
+                preparation = preparation.split("\n  publish:\n", 1)[1]
+                self.assertNotIn("concurrency:", preparation)
+                self.assertNotIn("CENTRAL_SONATYPE_TOKEN_PASSWORD", preparation)
+                self.assertIn("needs.publish.outputs.publish == 'true'", deployment)
+                self.assertIn("group: ossrh-upload-${{ needs.publish.outputs['publication-mode'] == 'snapshot' && 'snapshots' || inputs.stagingRepositoryId }}", deployment)
+                self.assertIn("name: verified-maven-handoff", preparation)
+                self.assertIn("name: verified-maven-handoff", deployment)
+                self.assertIn("--commit \"$SOURCE_COMMIT\"", deployment)
+                self.assertIn("sha256sum --check repository-manifest.json.sha256", deployment)
+                self.assertIn("R2_ACCESS_KEY_ID:\n        required: true", workflow)
+                self.assertIn("R2_SECRET_ACCESS_KEY:\n        required: true", workflow)
+                retain = workflow.index("      - name: Retain verified Maven payload in R2 before publication")
+                configure = workflow.index("      - name: Configure Maven Central snapshots")
+                step = workflow[retain:workflow.index("      - name: Hand off verified Maven repository")]
+                self.assertIn("uses: ./.github/actions/retain-maven-payload", step)
+                self.assertNotIn("if:", step)  # Verified dry-run payloads are retained too.
+                self.assertLess(retain, workflow.index("      - name: Publish merged staged Maven snapshot"))
+                self.assertLess(retain, workflow.index("      - name: Upload merged Maven release to shared OPEN staging"))
+
+    def test_prebuilt_snapshot_publisher_uses_the_same_lock(self):
+        workflow = (ROOT / ".github/workflows/publish-central-from-release.yml").read_text()
+        self.assertIn("endsWith(inputs.releaseVersion, '-SNAPSHOT') && 'ossrh-upload-snapshots'", workflow)
+        self.assertIn("cancel-in-progress: false", workflow)
 
     def test_cross_platform_tokenizers_activate_their_reactor_profile(self):
         env = dict(os.environ, DL4J_PLATFORM="linux-x86_64", DL4J_OS="linux",
@@ -56,8 +200,8 @@ class WorkflowMatrixTests(unittest.TestCase):
             "this runner reports '${{ runner.environment }}'.\"\n"
             "          exit 1\n"
         )
-        self.assertEqual(4, workflow.count(guard))
-        for job in ("matrix", "linux", "host", "publish"):
+        self.assertEqual(5, workflow.count(guard))
+        for job in ("matrix", "linux", "host", "publish", "deploy"):
             with self.subTest(job=job):
                 body = workflow.split(f"\n  {job}:\n", 1)[1]
                 self.assertTrue(body.split("    steps:\n", 1)[1].startswith(guard))
@@ -356,6 +500,51 @@ class WorkflowMatrixTests(unittest.TestCase):
                 shard["artifactRules"]["artifactIds"],
             )
             self.assertIn(":nd4j-cuda-13.1-platform", shard["build"]["modules"])
+
+    def test_cuda_lane_identities_are_distinct_across_release_providers(self):
+        expected = {
+            f"{platform}-cuda-{version.replace('.', '-')}": version
+            for platform in ("linux-x86_64", "windows-x86_64")
+            for version in ("12.6", "12.9", "13.1")
+        }
+        expected["linux-arm64-cuda-13-1"] = "13.1"
+        for provider in ("aws", "azure", "gcp"):
+            plan = prepare_worker.load_json(ROOT / f"release/{provider}/release-plan.json")
+            shards = prepare_worker.plan_shards(plan)
+            cuda = {key: shard for key, shard in shards.items()
+                    if shard["build"]["backend"] == "cuda" and "zludaVersion" not in shard["build"]}
+            self.assertEqual(set(expected), set(cuda), provider)
+            for key, version in expected.items():
+                with self.subTest(provider=provider, shard=key):
+                    shard = cuda[key]
+                    build, rules = shard["build"], shard["artifactRules"]
+                    self.assertEqual(version, build["cudaVersion"])
+                    identity = f"nd4j-cuda-{version}"
+                    for artifact in rules["artifactIds"] + rules["unclassifiedArtifactIds"]:
+                        self.assertTrue(artifact == identity or artifact.startswith(identity + "-"), artifact)
+                    for module in build["modules"]:
+                        if module.startswith(":nd4j-cuda-"):
+                            self.assertTrue(module == ":" + identity or module.startswith(":" + identity + "-"), module)
+                    self.assertEqual(
+                        {"base": f"-cuda-{version}", "cudnn": f"-cuda-{version}-cudnn",
+                         "compile": f"-cuda-{version}-compile"},
+                        {variant["name"]: variant["classifierSuffix"] for variant in build["variants"]},
+                    )
+                    if shard["os"] == "linux":
+                        self.assertTrue(shard["containerImage"].startswith(f"nvidia/cuda:{version}."))
+            for key, shard in shards.items():
+                if "zludaVersion" in shard["build"]:
+                    self.assertEqual("12.9", shard["build"]["cudaVersion"], (provider, key))
+                    for variant in shard["build"]["variants"]:
+                        self.assertTrue(variant["classifierSuffix"].startswith("-cuda-12.9-zluda-"))
+
+    def test_cuda_updater_source_scope_excludes_release_matrices(self):
+        # Lightweight source contract; Java behavior tests live beside the updater.
+        source = (ROOT / "contrib/version-updater/src/main/java/org/nd4j/fileupdater/impl/CudaFileUpdater.java").read_text()
+        scope = source.split("public boolean pathMatches", 1)[1].split("@Override", 1)[0]
+        self.assertRegex(scope, r'return\s+name\.equals\("pom\.xml"\);')
+        for token in ("release-plan.json", ".yml", ".yaml"):
+            self.assertNotIn(token, scope)
 
     def test_android_arm64_workflow_includes_cpu_and_vulkan_shards(self):
         rows = prepare_worker.workflow_rows(

@@ -75,8 +75,6 @@ void NDArray::applyLambda(std::function<T(T)>& func, NDArray* target) {
   auto xShape = this->shapeOf();
   auto xStride = this->stridesOf();
   auto zStride = target->stridesOf();
-  const sd::LongType xBase = this->offset();
-  const sd::LongType zBase = target->offset();
   const sd::LongType len = this->lengthOf();
 
   for (sd::LongType e = 0; e < len; e++) {
@@ -85,7 +83,8 @@ void NDArray::applyLambda(std::function<T(T)>& func, NDArray* target) {
     sd::LongType xOffset, zOffset;
     COORDS2INDEX(rank, xStride, coords, xOffset);
     COORDS2INDEX(rank, zStride, coords, zOffset);
-    z[zBase + zOffset] = func(f[xBase + xOffset]);
+    // bufferAsT() already points at each view's logical origin.
+    z[zOffset] = func(f[xOffset]);
   }
 
   NDArray::registerPrimaryUse({target}, {this});
@@ -108,8 +107,6 @@ void NDArray::applyIndexedLambda(std::function<T(sd::LongType, T)>& func, NDArra
   auto xShape = this->shapeOf();
   auto xStride = this->stridesOf();
   auto zStride = target->stridesOf();
-  const sd::LongType xBase = this->offset();
-  const sd::LongType zBase = target->offset();
   const sd::LongType len = this->lengthOf();
 
   for (sd::LongType e = 0; e < len; e++) {
@@ -118,7 +115,8 @@ void NDArray::applyIndexedLambda(std::function<T(sd::LongType, T)>& func, NDArra
     sd::LongType xOffset, zOffset;
     COORDS2INDEX(rank, xStride, coords, xOffset);
     COORDS2INDEX(rank, zStride, coords, zOffset);
-    z[zBase + zOffset] = func(e, f[xBase + xOffset]);
+    // bufferAsT() already points at each view's logical origin.
+    z[zOffset] = func(e, f[xOffset]);
   }
 
   NDArray::registerPrimaryUse({target}, {this});
@@ -134,13 +132,17 @@ void NDArray::applyPairwiseLambda(NDArray* other, std::function<T(T, T)>& func, 
     THROW_EXCEPTION(
         "NDArray::applyPairwiseLambda<T> method: all three arrays (this, other, target) must have the same type!");
 
+  // A scalar `other` is broadcast. Every other pairing must cover the same elements: a scalar `this`
+  // with a longer `other` would iterate one element and leave the rest of target unwritten.
   const bool isScalar = other->isScalar();
-  if (this->lengthOf() != other->lengthOf() && !this->isScalar() && !isScalar) {
-    THROW_EXCEPTION("applyPairwiseLambda requires both operands to have the same shape or one to be a scalar");
+  if (!isScalar && this->lengthOf() != other->lengthOf()) {
+    THROW_EXCEPTION("applyPairwiseLambda requires both operands to have the same shape or `other` to be a scalar");
   }
 
   NDArray::preparePrimaryUse({target}, {this, other});
 
+  // bufferAsT() already points at each view's logical origin, so every offset below is relative:
+  // adding offset() would apply the origin twice.
   auto f = this->bufferAsT<T>();
   auto s = other->bufferAsT<T>();
   auto z = target->bufferAsT<T>();
@@ -149,22 +151,19 @@ void NDArray::applyPairwiseLambda(NDArray* other, std::function<T(T, T)>& func, 
   auto xStride = this->stridesOf();
   auto yStride = other->stridesOf();
   auto zStride = target->stridesOf();
-  const sd::LongType xBase = this->offset();
-  const sd::LongType yBase = other->offset();
-  const sd::LongType zBase = target->offset();
   const sd::LongType len = this->lengthOf();
 
   if (isScalar) {
-    const T otherVal = s[other->offset()];
+    const T otherVal = s[0];
     for (sd::LongType e = 0; e < len; e++) {
       sd::LongType coords[SD_MAX_RANK];
       INDEX2COORDS(e, rank, xShape, coords);
       sd::LongType xOffset, zOffset;
       COORDS2INDEX(rank, xStride, coords, xOffset);
       COORDS2INDEX(rank, zStride, coords, zOffset);
-      z[zBase + zOffset] = func(f[xBase + xOffset], otherVal);
+      z[zOffset] = func(f[xOffset], otherVal);
     }
-  } else {
+  } else if (this->isSameShape(other) && this->isSameShape(target)) {
     for (sd::LongType e = 0; e < len; e++) {
       sd::LongType coords[SD_MAX_RANK];
       INDEX2COORDS(e, rank, xShape, coords);
@@ -172,7 +171,26 @@ void NDArray::applyPairwiseLambda(NDArray* other, std::function<T(T, T)>& func, 
       COORDS2INDEX(rank, xStride, coords, xOffset);
       COORDS2INDEX(rank, yStride, coords, yOffset);
       COORDS2INDEX(rank, zStride, coords, zOffset);
-      z[zBase + zOffset] = func(f[xBase + xOffset], s[yBase + yOffset]);
+      z[zOffset] = func(f[xOffset], s[yOffset]);
+    }
+  } else {
+    // Equal lengths, different shapes: pair the e-th element of each operand in C order over its own
+    // shape (the CPU contract). Projecting this's coordinates onto another rank's strides would index
+    // out of the operand.
+    const sd::LongType yRank = other->rankOf();
+    const sd::LongType zRank = target->rankOf();
+    auto yShape = other->shapeOf();
+    auto zShape = target->shapeOf();
+    for (sd::LongType e = 0; e < len; e++) {
+      sd::LongType coords[SD_MAX_RANK];
+      sd::LongType xOffset, yOffset, zOffset;
+      INDEX2COORDS(e, rank, xShape, coords);
+      COORDS2INDEX(rank, xStride, coords, xOffset);
+      INDEX2COORDS(e, yRank, yShape, coords);
+      COORDS2INDEX(yRank, yStride, coords, yOffset);
+      INDEX2COORDS(e, zRank, zShape, coords);
+      COORDS2INDEX(zRank, zStride, coords, zOffset);
+      z[zOffset] = func(f[xOffset], s[yOffset]);
     }
   }
 
@@ -202,9 +220,6 @@ void NDArray::applyIndexedPairwiseLambda(NDArray* other, std::function<T(sd::Lon
   auto xStride = this->stridesOf();
   auto yStride = other->stridesOf();
   auto zStride = target->stridesOf();
-  const sd::LongType xBase = this->offset();
-  const sd::LongType yBase = other->offset();
-  const sd::LongType zBase = target->offset();
   const sd::LongType len = this->lengthOf();
 
   for (sd::LongType e = 0; e < len; e++) {
@@ -214,7 +229,8 @@ void NDArray::applyIndexedPairwiseLambda(NDArray* other, std::function<T(sd::Lon
     COORDS2INDEX(rank, xStride, coords, xOffset);
     COORDS2INDEX(rank, yStride, coords, yOffset);
     COORDS2INDEX(rank, zStride, coords, zOffset);
-    z[zBase + zOffset] = func((sd::LongType)e, f[xBase + xOffset], s[yBase + yOffset]);
+    // bufferAsT() already points at each view's logical origin.
+    z[zOffset] = func((sd::LongType)e, f[xOffset], s[yOffset]);
   }
 
   NDArray::registerPrimaryUse({target}, {this, other});
@@ -255,10 +271,6 @@ void NDArray::applyTriplewiseLambda(NDArray* second, NDArray* third, std::functi
   auto yStride = second->stridesOf();
   auto wStride = third->stridesOf();
   auto zStride = target->stridesOf();
-  const sd::LongType xBase = this->offset();
-  const sd::LongType yBase = second->offset();
-  const sd::LongType wBase = third->offset();
-  const sd::LongType zBase = target->offset();
   const sd::LongType len = this->lengthOf();
 
   for (sd::LongType e = 0; e < len; e++) {
@@ -269,7 +281,8 @@ void NDArray::applyTriplewiseLambda(NDArray* second, NDArray* third, std::functi
     COORDS2INDEX(rank, yStride, coords, yOffset);
     COORDS2INDEX(rank, wStride, coords, wOffset);
     COORDS2INDEX(rank, zStride, coords, zOffset);
-    z[zBase + zOffset] = func(f[xBase + xOffset], s[yBase + yOffset], t[wBase + wOffset]);
+    // bufferAsT() already points at each view's logical origin.
+    z[zOffset] = func(f[xOffset], s[yOffset], t[wOffset]);
   }
 
   NDArray::registerPrimaryUse({target}, {this, second, third});

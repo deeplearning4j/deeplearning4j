@@ -77,7 +77,7 @@ fun NN() = Namespace("NN") {
         Input(NUMERIC, "input") { description = "Input array" }
         Arg(BOOL, "inverted") { description = "Whether dropout should be inverted or not." }
         Arg(INT, "seed") { description = "the seed for dropout"; defaultValue = 0 }
-        Arg(NUMERIC,"probabilityValue") { description = "the chance of dropping a value to 0. Maybe interpreted as 1 - p if inverted is true."}
+        Arg(NUMERIC,"probabilityValue") { description = "the probability of KEEPING a value (dropped values become 0; kept values are not rescaled). If inverted is true the keep probability is 1 - probabilityValue."}
         Output(NUMERIC, "output") { description = "Output" }
 
         Doc(Language.ANY, DocScope.ALL) {
@@ -1399,7 +1399,7 @@ fun NN() = Namespace("NN") {
         javaOpClass = "KVCacheQuantize"
         Input(NUMERIC, "input") { description = "Key or value tensor to quantize" }
         Arg(INT, "quantType") { description = "Quantization type" }
-        Arg(INT, "groupSize") { description = "Group size for quantization" }
+        Arg(BOOL, "inlineScale") { description = "Row-inline layout: each output row holds its quantized values followed by its float32 scale (INT8/FP8 only)" }
         Output(NUMERIC, "output") { description = "Quantized tensor" }
         Doc(Language.ANY, DocScope.ALL) {
             """

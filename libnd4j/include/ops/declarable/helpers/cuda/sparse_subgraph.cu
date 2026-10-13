@@ -58,6 +58,7 @@
 
 #include <cuda_runtime.h>
 #include <math/templatemath.h>
+#include <memory/cuda/CudaMemoryPool.h>
 #include <ops/declarable/helpers/sparse_subgraph.h>
 #include <system/op_boilerplate.h>
 #include <types/bfloat16.h>
@@ -71,6 +72,14 @@
 namespace sd {
 namespace ops {
 namespace helpers {
+
+// Pool-aware stream-ordered byte-zero on the launch stream (waits for allocation readiness).
+static void subgraphZeroAsync(void* dst, size_t bytes, cudaStream_t stream, const char* what) {
+  const cudaError_t s = sd::memory::CudaMemoryPool::memsetAsync(dst, 0, bytes, stream);
+  if (s != cudaSuccess)
+    THROW_EXCEPTION(("csr_subgraph_extract: zeroing " + std::string(what) + " failed: " +
+                     std::string(cudaGetErrorString(s))).c_str());
+}
 
 // ────────────────────────────────────────────────────────────────────────────
 // Device: binary search of key in sorted buf[0..K-1] → rank or -1.
@@ -216,11 +225,10 @@ static SD_KERNEL void bpScatterKernel(const int* globalPos, const X* dnvPtr,
 // Shared helper: run steps 1-4 to fill keptFlag, remappedCol, newRowPtr,
 // globalPos on the device.
 //
-// Caller owns the temporary NDArray* allocations; they must remain live until
-// the kernels complete.  Since all kernels run on the same stream, the caller
-// can destroy them after stream synchronisation (or just let unique_ptr handle
-// it after the helper returns, which is safe because the helper is synchronous
-// from the perspective of kernel ordering on the same stream).
+// Caller owns the temporary NDArray* allocations and brackets them with
+// prepareSpecialUse/registerSpecialUse; their DataBuffer frees are ordered after
+// the recorded device use on the launch stream, so the unique_ptrs may release
+// them as soon as the helper returns — no host synchronisation is needed.
 // ────────────────────────────────────────────────────────────────────────────
 template <typename I>
 static void computeSubgraphStructure(
@@ -246,7 +254,7 @@ static void computeSubgraphStructure(
     subgraphRowPrefixKernel<<<1, blkScan, smemBytes, stream>>>(counts, nrpPtr, K);
   } else {
     // K==0: newRowPtr has one element; set it to 0
-    if (nrpPtr) cudaMemsetAsync(nrpPtr, 0, sizeof(int), stream);
+    if (nrpPtr) subgraphZeroAsync(nrpPtr, sizeof(int), stream, "newRowPtr");
   }
 
   if (nnz > 0) {
@@ -290,13 +298,15 @@ static void csrSubgraphExtractCuda_(LaunchContext* ctx,
   int* counts      = reinterpret_cast<int*>(countsArr->specialBuffer());
   int* globalPos   = reinterpret_cast<int*>(globalPosArr->specialBuffer());
 
+  NDArray::prepareSpecialUse({keptFlagArr.get(), remappedColArr.get(), countsArr.get(), globalPosArr.get()}, {});
+
   if (nnz > 0) {
-    cudaMemsetAsync(keptFlag,    0, sizeof(int) * nnz, *stream);
-    cudaMemsetAsync(remappedCol, 0, sizeof(int) * nnz, *stream);
-    cudaMemsetAsync(globalPos,   0, sizeof(int) * nnz, *stream);
+    subgraphZeroAsync(keptFlag,    sizeof(int) * nnz, *stream, "keptFlag");
+    subgraphZeroAsync(remappedCol, sizeof(int) * nnz, *stream, "remappedCol");
+    subgraphZeroAsync(globalPos,   sizeof(int) * nnz, *stream, "globalPos");
   }
   if (K > 0) {
-    cudaMemsetAsync(counts, 0, sizeof(int) * K, *stream);
+    subgraphZeroAsync(counts, sizeof(int) * K, *stream, "counts");
   }
 
   // Steps 1-4
@@ -308,6 +318,9 @@ static void csrSubgraphExtractCuda_(LaunchContext* ctx,
     int grid = static_cast<int>((nnz + 255) / 256);
     scatterKernel<X><<<grid, 256, 0, *stream>>>(valPtr, remappedCol, globalPos, nvPtr, nciPtr, nnz);
   }
+
+  // Record the launch-stream use of the temporaries so their frees are ordered after it.
+  NDArray::registerSpecialUse({keptFlagArr.get(), remappedColArr.get(), countsArr.get(), globalPosArr.get()}, {});
 }
 
 void csr_subgraph_extract(LaunchContext* ctx,
@@ -347,7 +360,7 @@ static void csrSubgraphExtractBpCuda_(LaunchContext* ctx,
 
   // Zero dValues on the context stream
   if (dValues.lengthOf() > 0)
-    cudaMemsetAsync(dvPtr, 0, sizeof(X) * static_cast<size_t>(dValues.lengthOf()), *stream);
+    subgraphZeroAsync(dvPtr, sizeof(X) * static_cast<size_t>(dValues.lengthOf()), *stream, "dValues");
 
   if (nnz == 0 || nnzP == 0) return;
 
@@ -366,12 +379,15 @@ static void csrSubgraphExtractBpCuda_(LaunchContext* ctx,
   int* nrpPtr    = reinterpret_cast<int*>(newRowPtrArr->specialBuffer());
   int* globalPos = reinterpret_cast<int*>(globalPosArr->specialBuffer());
 
+  NDArray::prepareSpecialUse(
+      {keptFlagArr.get(), remappedColArr.get(), countsArr.get(), newRowPtrArr.get(), globalPosArr.get()}, {});
+
   if (nnz > 0) {
-    cudaMemsetAsync(keptFlag, 0, sizeof(int) * nnz, *stream);
-    cudaMemsetAsync(remapped, 0, sizeof(int) * nnz, *stream);
-    cudaMemsetAsync(globalPos,0, sizeof(int) * nnz, *stream);
+    subgraphZeroAsync(keptFlag,  sizeof(int) * nnz, *stream, "keptFlag");
+    subgraphZeroAsync(remapped,  sizeof(int) * nnz, *stream, "remappedCol");
+    subgraphZeroAsync(globalPos, sizeof(int) * nnz, *stream, "globalPos");
   }
-  if (K > 0) cudaMemsetAsync(counts, 0, sizeof(int) * K, *stream);
+  if (K > 0) subgraphZeroAsync(counts, sizeof(int) * K, *stream, "counts");
 
   // Re-run the same deterministic structure to recover globalPos
   computeSubgraphStructure<I>(*stream, ciPtr, rpPtr, niPtr,
@@ -380,6 +396,10 @@ static void csrSubgraphExtractBpCuda_(LaunchContext* ctx,
   // Backward scatter
   int grid = static_cast<int>((nnz + 255) / 256);
   bpScatterKernel<X><<<grid, 256, 0, *stream>>>(globalPos, dnvPtr, dvPtr, nnz);
+
+  // Record the launch-stream use of the temporaries so their frees are ordered after it.
+  NDArray::registerSpecialUse(
+      {keptFlagArr.get(), remappedColArr.get(), countsArr.get(), newRowPtrArr.get(), globalPosArr.get()}, {});
 }
 
 void csr_subgraph_extract_bp(LaunchContext* ctx,

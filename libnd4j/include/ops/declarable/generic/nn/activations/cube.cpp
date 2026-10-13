@@ -46,7 +46,10 @@ CONFIGURABLE_OP_IMPL(cube_bp, 2, 1, true, 0, 0) {
   auto epsilon = INPUT_VARIABLE(1);
 
   auto z = OUTPUT_VARIABLE(0);
-  helpers::cubeDerivative(block.launchContext(), input, epsilon, z);
+  // The helpers take the gradient in the input's type, as lrelu_bp does.
+  auto epsilonCast = epsilon->dataType() != input->dataType() ? epsilon->cast(input->dataType()) : nullptr;
+  helpers::cubeDerivative(block.launchContext(), input, epsilonCast != nullptr ? epsilonCast : epsilon, z);
+  delete epsilonCast;
   return Status::OK;
 }
 

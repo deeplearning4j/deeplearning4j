@@ -29,7 +29,7 @@ import org.nd4j.autodiff.samediff.SameDiff;
  *
  * <p>Backends are tried in priority order when AUTO is selected.</p>
  * <p>CUDA builds: Triton → NVRTC → PTX → CUDA Graphs → slot-by-slot.</p>
- * <p>ROCm builds: HIP Graphs (mirror of CUDA graph capture/replay).</p>
+ * <p>AMD GPUs: the ZLUDA CUDA build (ROCm libraries fill the gaps).</p>
  * <p>Non-CUDA builds: Triton (if compiled) → MLX (Apple Silicon) → oneDNN → OpenVINO → ACL
  * → NNAPI → ARM_HYBRID → MLIR CPU JIT → slot-by-slot.</p>
  * <p>Cross-platform GPU: Level Zero (Intel), Vulkan (cross-vendor), Metal (Apple).</p>
@@ -106,11 +106,12 @@ public enum GraphExecutionMode {
     NNAPI(8),
 
     /**
-     * HIP graph capture and replay (AMD ROCm). Mirrors CUDA graph semantics
-     * using hipStreamBeginCapture/hipGraphLaunch. Near-identical API surface
-     * to CUDA graphs — records kernel launches into a hipGraph_t, instantiates
-     * into hipGraphExec_t, and replays with minimal launch overhead.
+     * @deprecated The HIP backend was removed; no build lowers this mode, so
+     * requesting it fails closed. AMD GPUs run through the ZLUDA CUDA build,
+     * with ROCm libraries filling the gaps.
+     * Kept so native code 9 stays reserved.
      */
+    @Deprecated
     HIP_GRAPHS(9),
 
     /**
@@ -212,7 +213,7 @@ public enum GraphExecutionMode {
      *   <li>CUDA: native CUDA graph capture/replay</li>
      *   <li>Vulkan: native compute command-buffer replay</li>
      *   <li>CPU: an available CPU graph backend, otherwise functional replay</li>
-     *   <li>HIP, Level Zero, Metal, TPU, and Hexagon: functional replay until
+     *   <li>Level Zero, Metal, TPU, and Hexagon: functional replay until
      *       replay-only plan recorders are wired end-to-end</li>
      * </ul>
      *

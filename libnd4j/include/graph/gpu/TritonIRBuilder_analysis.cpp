@@ -32,6 +32,7 @@
 #include <execution/cuda/LaunchDims.h>
 #include <helpers/shape.h>
 #include <system/Environment.h>
+#include <system/common.h>
 
 #include <algorithm>
 #include <array>
@@ -258,23 +259,21 @@ class FFNBlockDetector : public PatternDetector {
  public:
   const char* name() const override { return "FFNBlock"; }
 
-  // Check if an op name is a recognized activation function
+  // Check if an op name is a recognized activation function (exact declared
+  // spellings; "hard_sigmoid" is the legacy transform, "hardsigmoid" the custom op).
   static bool isActivationOp(const std::string& opName) {
-    std::string lower = opName;
-    std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
-    return lower == "relu" || lower == "sigmoid" || lower == "tanh" ||
-           lower == "gelu" || lower == "silu" || lower == "swish" ||
-           lower == "mish" || lower == "elu" || lower == "selu" ||
-           lower == "softplus" || lower == "hardtanh" || lower == "relu6" ||
-           lower == "hardsigmoid" || lower == "hardswish" || lower == "celu" ||
-           lower == "fused_gelu";
+    const std::string key = tritonOpKey(opName);
+    return key == "relu" || key == "sigmoid" || key == "tanh" ||
+           key == "gelu" || key == "silu" || key == "swish" ||
+           key == "mish" || key == "elu" || key == "selu" ||
+           key == "softplus" || key == "hardtanh" || key == "relu6" ||
+           key == "hard_sigmoid" || key == "hardsigmoid" || key == "fused_gelu";
   }
 
-  // Check if an op name is a bias add (add, biasadd, add_scalar)
+  // Check if an op name is a bias add (add, biasadd and its synonym bias_add, add_scalar)
   static bool isBiasAddOp(const std::string& opName) {
-    std::string lower = opName;
-    std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
-    return lower == "add" || lower == "biasadd" || lower == "bias_add" || lower == "add_scalar";
+    const std::string key = tritonOpKey(opName);
+    return key == "add" || key == "biasadd" || key == "add_scalar";
   }
 
   std::vector<PatternMatch> detect(const SegmentProfile& profile,
@@ -362,7 +361,7 @@ class DecomposedSoftmaxDetector : public PatternDetector {
 
     // Mirror FusionPass Pass 6: reduce_max → sub → exp → reduce_sum → div
     for (int i = 0; i < profile.totalOps; i++) {
-      if (profile.nodes[i].opName != "reduce_max" && profile.nodes[i].opName != "ReduceMax") continue;
+      if (profile.nodes[i].opName != "reduce_max") continue;
 
       int absI = startSlot + i;
       if (slots[absI].wiring.numOutputs != 1) continue;
@@ -371,8 +370,7 @@ class DecomposedSoftmaxDetector : public PatternDetector {
       // Find sub consuming reduce_max output
       int subLocal = -1;
       for (int j = i + 1; j < profile.totalOps; j++) {
-        auto& name = profile.nodes[j].opName;
-        if (name != "subtract" && name != "Sub") continue;
+        if (tritonOpKey(profile.nodes[j].opName) != "subtract") continue;
         int absJ = startSlot + j;
         for (int k = 0; k < slots[absJ].wiring.numInputs; k++) {
           if (slots[absJ].wiring.inputSourceIndices[k] == out0) { subLocal = j; break; }
@@ -385,8 +383,7 @@ class DecomposedSoftmaxDetector : public PatternDetector {
       // Find exp consuming sub output
       int expLocal = -1;
       for (int j = subLocal + 1; j < profile.totalOps; j++) {
-        auto& name = profile.nodes[j].opName;
-        if (name != "exp" && name != "Exp") continue;
+        if (profile.nodes[j].opName != "exp") continue;
         int absJ = startSlot + j;
         if (slots[absJ].wiring.numInputs >= 1 && slots[absJ].wiring.inputSourceIndices[0] == outSub) {
           expLocal = j; break;
@@ -398,8 +395,7 @@ class DecomposedSoftmaxDetector : public PatternDetector {
       // Find reduce_sum consuming exp output
       int sumLocal = -1;
       for (int j = expLocal + 1; j < profile.totalOps; j++) {
-        auto& name = profile.nodes[j].opName;
-        if (name != "reduce_sum" && name != "ReduceSum") continue;
+        if (profile.nodes[j].opName != "reduce_sum") continue;
         int absJ = startSlot + j;
         if (slots[absJ].wiring.numInputs >= 1 && slots[absJ].wiring.inputSourceIndices[0] == outExp) {
           sumLocal = j; break;
@@ -411,8 +407,8 @@ class DecomposedSoftmaxDetector : public PatternDetector {
       // Find div consuming exp and sum outputs
       int divLocal = -1;
       for (int j = sumLocal + 1; j < profile.totalOps; j++) {
-        auto& name = profile.nodes[j].opName;
-        if (name != "divide" && name != "Div" && name != "RealDiv") continue;
+        const std::string key = tritonOpKey(profile.nodes[j].opName);
+        if (key != "divide" && key != "realdiv") continue;
         int absJ = startSlot + j;
         bool hasExp = false, hasSum = false;
         for (int k = 0; k < slots[absJ].wiring.numInputs; k++) {
@@ -930,6 +926,7 @@ void TritonIRBuilder::selectTileConfig(const std::vector<TritonOpCategory>& cate
       blockSize = static_cast<int>(dims.y);
       numWarps = std::max(1, blockSize / 32);
     } catch (...) {
+      safeSetErrorContext(1, "TritonIRBuilder: failed to select launch dimensions");
       blockSize = 1024;
       numWarps = 4;
     }

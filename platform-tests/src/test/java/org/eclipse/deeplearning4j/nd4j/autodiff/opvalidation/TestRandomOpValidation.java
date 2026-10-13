@@ -39,6 +39,7 @@ import org.nd4j.linalg.api.ops.impl.reduce.bool.All;
 import org.nd4j.linalg.api.ops.random.custom.RandomBernoulli;
 import org.nd4j.linalg.api.ops.random.custom.RandomExponential;
 import org.nd4j.linalg.api.ops.random.impl.BinomialDistribution;
+import org.nd4j.linalg.api.ops.random.impl.RandomMultinomial;
 import org.nd4j.linalg.api.shape.LongShapeDescriptor;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.factory.Nd4jBackend;
@@ -324,5 +325,36 @@ public class TestRandomOpValidation extends BaseOpValidation {
 
         assertTrue(min > 0.0,String.valueOf(min));
         assertTrue( max > 1.0,String.valueOf(max));
+    }
+
+    /**
+     * random_multinomial samples argmax_i(logit_i + Gumbel_i). With log-probability logits every
+     * class's perturbed logit is non-positive for a large share of draws (for log(0.1), log(0.9)
+     * about exp(-0.1) * exp(-0.9) = 37%), so the argmax has to start from -inf; starting near
+     * zero left those draws at the nullified class 0. Gumbel-max is shift invariant, so the same
+     * logits shifted by a constant must sample the same distribution.
+     */
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testMultinomialMatchesProbabilitiesForNegativeLogits(Nd4jBackend backend) {
+        int numSamples = 20000;
+        double[] probabilities = {0.1, 0.9};
+        for (double shift : new double[] {0.0, 20.0}) {
+            Nd4j.getRandom().setSeed(12345);
+            INDArray logits = Nd4j.createFromArray(new float[][] {{
+                    (float) (Math.log(probabilities[0]) + shift),
+                    (float) (Math.log(probabilities[1]) + shift)}});
+            RandomMultinomial op = new RandomMultinomial();
+            op.addInputArgument(logits, Nd4j.scalar(numSamples));
+            // dimC = 0: the batch is dimension 0 and the classes are dimension 1.
+            op.addIArgument(0);
+            INDArray samples = Nd4j.exec(op)[0];
+            assertArrayEquals(new long[] {1, numSamples}, samples.shape());
+            assertEquals(0, samples.lt(0).castTo(DataType.INT32).sumNumber().intValue());
+            assertEquals(0, samples.gt(1).castTo(DataType.INT32).sumNumber().intValue());
+            double classOneFraction = samples.castTo(DataType.DOUBLE).meanNumber().doubleValue();
+            assertEquals(probabilities[1], classOneFraction, 0.02,
+                    "class 1 frequency for logits shifted by " + shift);
+        }
     }
 }

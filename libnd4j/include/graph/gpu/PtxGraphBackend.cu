@@ -27,10 +27,12 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <sstream>
-#include <unordered_set>
+#include <unordered_map>
 
 namespace sd {
 namespace graph {
@@ -79,15 +81,29 @@ int PtxGraphBackend::getSmVersion() {
   return props.major * 10 + props.minor;
 }
 
-// ---- Segment fusibility (delegates to shared logic) ----
-
-bool PtxGraphBackend::canFuseSegment(NativeSlot* slots, int start, int end) {
-  return jitCanFuseSegment(slots, start, end);
-}
-
 // ---- PTX instruction generation helpers ----
+//
+// Eager-parity contract. PTX has no correctly rounded transcendental
+// instructions (ex2/lg2/sin/cos/rsqrt/rcp exist only as .approx), so every op
+// whose eager kernel calls expf/logf/powf/sinf/cosf/erff/... (exp, log,
+// sigmoid, tanh, swish/silu, mish, gelu, softplus, elu, selu, sin, cos, log1p,
+// erf, erfc, pow, swish_mul, atan2, floormod) is DECLINED: canFuseSegment does
+// not admit a segment containing one, so those ops run native (or through
+// NVRTC, which calls the same libdevice functions as the eager kernels).
+// Everything that is lowered is bit-exact with the eager FLOAT32 kernels:
+//   * add/sub/mul carry .rn so ptxas cannot contract them into an fma (eager
+//     runs each op as its own kernel and rounds every result);
+//   * div.rn / sqrt.rn are IEEE (eager builds with prec-div/prec-sqrt);
+//   * the explicit fma.rn sites (hard_sigmoid, mod) are the contractions
+//     nvcc performs inside the eager op's own expression;
+//   * min/max/relu/hardtanh/hard_sigmoid/clip follow the eager comparison
+//     ternaries (sd_max(a, b) = a > b ? a : b), so NaN propagates exactly as
+//     eager does, unlike min.f32/max.f32 which drop a NaN operand;
+//   * comparisons follow C semantics: != is the unordered setp.neu (NaN != x
+//     is true), all other relations are ordered.
 
-// Register counter for PTX float register allocation
+namespace {
+
 struct PtxRegAlloc {
   int nextFloat = 0;
   int nextPred = 0;
@@ -96,734 +112,623 @@ struct PtxRegAlloc {
   std::string allocPred() { return "p" + std::to_string(nextPred++); }
 };
 
+// Bit-exact PTX f32 immediate: the value is narrowed to float exactly as the
+// eager kernels narrow a double tArg for FLOAT32 data.
+std::string ptxF32(double value) {
+  const float narrowed = static_cast<float>(value);
+  uint32_t bits = 0;
+  std::memcpy(&bits, &narrowed, sizeof(bits));
+  char buf[16];
+  std::snprintf(buf, sizeof(buf), "0f%08X", bits);
+  return std::string(buf);
+}
+
+const char* const kZero = "0f00000000";
+const char* const kOne = "0f3F800000";
+const char* const kMinusOne = "0fBF800000";
+const char* const kSix = "0f40C00000";
+
+std::string declinePtx(const std::string& opName, const char* why) {
+  DSP_DIAG(COMPILE, "PtxGraphBackend: op '%s' declined: %s", opName.c_str(), why);
+  return "";
+}
+
+// result = cond ? a : b
+void emitSelect(std::ostringstream& out, PtxRegAlloc& ra, const std::string& result,
+                const char* cmp, const std::string& lhs, const std::string& rhs,
+                const std::string& ifTrue, const std::string& ifFalse) {
+  const std::string p = ra.allocPred();
+  out << "    setp." << cmp << ".f32 " << p << ", " << lhs << ", " << rhs << ";\n";
+  out << "    selp.f32 " << result << ", " << ifTrue << ", " << ifFalse << ", " << p << ";\n";
+}
+
 /**
  * Emit PTX instructions for a binary element-wise op.
  */
-static std::string emitPtxBinaryOp(std::ostringstream& out, PtxRegAlloc& ra,
-                                     const std::string& opName,
-                                     const std::string& inReg,
-                                     const std::string& secReg) {
-  std::string result = ra.allocFloat();
-
-  if (opName == "add" || opName == "Add") {
-    out << "    add.f32 " << result << ", " << inReg << ", " << secReg << ";\n";
-  } else if (opName == "subtract" || opName == "Sub") {
-    out << "    sub.f32 " << result << ", " << inReg << ", " << secReg << ";\n";
-  } else if (opName == "multiply" || opName == "Mul") {
-    out << "    mul.f32 " << result << ", " << inReg << ", " << secReg << ";\n";
-  } else if (opName == "divide" || opName == "Div" || opName == "RealDiv") {
-    out << "    div.rn.f32 " << result << ", " << inReg << ", " << secReg << ";\n";
-  } else if (opName == "minimum" || opName == "Min" || opName == "min_pairwise" || opName == "MinPairwise") {
-    out << "    min.f32 " << result << ", " << inReg << ", " << secReg << ";\n";
-  } else if (opName == "maximum" || opName == "Max" || opName == "max_pairwise" || opName == "MaxPairwise") {
-    out << "    max.f32 " << result << ", " << inReg << ", " << secReg << ";\n";
-  } else if (opName == "pow" || opName == "Pow") {
-    // pow(a,b) = ex2(b * lg2(a))
-    std::string lgA = ra.allocFloat();
-    std::string bLg = ra.allocFloat();
-    out << "    lg2.approx.f32 " << lgA << ", " << inReg << ";\n";
-    out << "    mul.f32 " << bLg << ", " << secReg << ", " << lgA << ";\n";
-    out << "    ex2.approx.f32 " << result << ", " << bLg << ";\n";
-  } else if (opName == "reversesubtract" || opName == "ReverseSubtract") {
-    out << "    sub.f32 " << result << ", " << secReg << ", " << inReg << ";\n";
-  } else if (opName == "reversedivide" || opName == "ReverseDivide") {
-    out << "    div.rn.f32 " << result << ", " << secReg << ", " << inReg << ";\n";
-  } else if (opName == "squaredsubtract" || opName == "SquaredSubtract") {
-    std::string diff = ra.allocFloat();
-    out << "    sub.f32 " << diff << ", " << inReg << ", " << secReg << ";\n";
-    out << "    mul.f32 " << result << ", " << diff << ", " << diff << ";\n";
-  } else if (opName == "swish_mul" || opName == "SwishMul") {
-    // swish_mul(x,y) = x * sigmoid(x) * y
-    std::string neg = ra.allocFloat();
-    std::string scaled = ra.allocFloat();
-    std::string e2 = ra.allocFloat();
-    std::string sum = ra.allocFloat();
-    std::string sig = ra.allocFloat();
-    std::string swish = ra.allocFloat();
-    out << "    neg.f32 " << neg << ", " << inReg << ";\n";
-    out << "    mul.f32 " << scaled << ", " << neg << ", 0f3FB8AA3B;\n";
-    out << "    ex2.approx.f32 " << e2 << ", " << scaled << ";\n";
-    out << "    add.f32 " << sum << ", " << e2 << ", 0f3F800000;\n";
-    out << "    rcp.approx.f32 " << sig << ", " << sum << ";\n";
-    out << "    mul.f32 " << swish << ", " << inReg << ", " << sig << ";\n";
-    out << "    mul.f32 " << result << ", " << swish << ", " << secReg << ";\n";
-  } else {
-    // Unmappable op: FAIL the PTX generation loudly. Never emit an unrelated
-    // instruction (e.g. add.f32 for an unknown op) — that silently compiles
-    // wrong math. Returning an empty register name signals generation failure
-    // to the caller, which declines the segment so the resolver retries the
-    // next backend.
-    DSP_DIAG(COMPILE,
-             "PtxGraphBackend: no PTX lowering for op '%s' — failing segment "
-             "generation (backend must not silently substitute)",
-             opName.c_str());
-    return "";
+std::string emitPtxBinaryOp(std::ostringstream& out, PtxRegAlloc& ra,
+                            const std::string& opName,
+                            const std::string& a,
+                            const std::string& b) {
+  if (opName == "add") {
+    const std::string r = ra.allocFloat();
+    out << "    add.rn.f32 " << r << ", " << a << ", " << b << ";\n";
+    return r;
   }
-
-  return result;
+  if (opName == "subtract" || opName == "Sub") {
+    const std::string r = ra.allocFloat();
+    out << "    sub.rn.f32 " << r << ", " << a << ", " << b << ";\n";
+    return r;
+  }
+  if (opName == "multiply" || opName == "Mul") {
+    const std::string r = ra.allocFloat();
+    out << "    mul.rn.f32 " << r << ", " << a << ", " << b << ";\n";
+    return r;
+  }
+  if (opName == "divide" || opName == "Div" || opName == "RealDiv") {
+    const std::string r = ra.allocFloat();
+    out << "    div.rn.f32 " << r << ", " << a << ", " << b << ";\n";
+    return r;
+  }
+  if (opName == "reversesubtract") {
+    const std::string r = ra.allocFloat();
+    out << "    sub.rn.f32 " << r << ", " << b << ", " << a << ";\n";
+    return r;
+  }
+  if (opName == "reversedivide") {
+    const std::string r = ra.allocFloat();
+    out << "    div.rn.f32 " << r << ", " << b << ", " << a << ";\n";
+    return r;
+  }
+  if (opName == "minimum" || opName == "min_pairwise") {
+    // sd_min(a, b) = a < b ? a : b
+    const std::string r = ra.allocFloat();
+    emitSelect(out, ra, r, "lt", a, b, a, b);
+    return r;
+  }
+  if (opName == "maximum" || opName == "max_pairwise") {
+    // sd_max(a, b) = a > b ? a : b
+    const std::string r = ra.allocFloat();
+    emitSelect(out, ra, r, "gt", a, b, a, b);
+    return r;
+  }
+  if (opName == "squaredsubtract") {
+    const std::string d = ra.allocFloat();
+    const std::string r = ra.allocFloat();
+    out << "    sub.rn.f32 " << d << ", " << a << ", " << b << ";\n";
+    out << "    mul.rn.f32 " << r << ", " << d << ", " << d << ";\n";
+    return r;
+  }
+  if (opName == "mod") {
+    // ops.h Mod: f = floor(a / b); a - f * b, which nvcc contracts into
+    // fma(-f, b, a) in the eager kernel.
+    const std::string q = ra.allocFloat();
+    const std::string f = ra.allocFloat();
+    const std::string nf = ra.allocFloat();
+    const std::string r = ra.allocFloat();
+    out << "    div.rn.f32 " << q << ", " << a << ", " << b << ";\n";
+    out << "    cvt.rmi.f32.f32 " << f << ", " << q << ";\n";
+    out << "    neg.f32 " << nf << ", " << f << ";\n";
+    out << "    fma.rn.f32 " << r << ", " << nf << ", " << b << ", " << a << ";\n";
+    return r;
+  }
+  if (opName == "floordiv") {
+    // floor computed on the double quotient, narrowed once (ops.h FloorDiv);
+    // f64 division and conversions are exact-rounded, like the eager kernel.
+    const std::string r = ra.allocFloat();
+    out << "    {\n";
+    out << "    .reg .f64 fdA, fdB, fdQ;\n";
+    out << "    cvt.f64.f32 fdA, " << a << ";\n";
+    out << "    cvt.f64.f32 fdB, " << b << ";\n";
+    out << "    div.rn.f64 fdQ, fdA, fdB;\n";
+    out << "    cvt.rmi.f64.f64 fdQ, fdQ;\n";
+    out << "    cvt.rn.f32.f64 " << r << ", fdQ;\n";
+    out << "    }\n";
+    return r;
+  }
+  if (opName == "Pow" || opName == "tf_atan2" || opName == "swish_mul" || opName == "floormod") {
+    return declinePtx(opName, "eager calls a correctly rounded libm function; PTX has only "
+                              "approximate transcendentals (runs native / NVRTC)");
+  }
+  return declinePtx(opName, "no PTX lowering for this binary op");
 }
 
 /**
  * Emit PTX instructions for a unary element-wise op.
  */
-static std::string emitPtxUnaryOp(std::ostringstream& out, PtxRegAlloc& ra,
-                                    const std::string& opName,
-                                    const std::string& inReg,
-                                    const NativeSlot& slot) {
-  std::string result = ra.allocFloat();
+std::string emitPtxUnaryOp(std::ostringstream& out, PtxRegAlloc& ra,
+                           const std::string& opName,
+                           const std::string& x,
+                           const NativeSlot& slot) {
+  const int numT = slot.args.numTArgs;
+  const double* tArgs = slot.args.tArgs;
 
-  if (opName == "relu" || opName == "Relu") {
-    out << "    max.f32 " << result << ", " << inReg << ", 0f00000000;\n";
-  } else if (opName == "abs" || opName == "Abs") {
-    out << "    abs.f32 " << result << ", " << inReg << ";\n";
-  } else if (opName == "neg" || opName == "Neg") {
-    out << "    neg.f32 " << result << ", " << inReg << ";\n";
-  } else if (opName == "square" || opName == "Square") {
-    out << "    mul.f32 " << result << ", " << inReg << ", " << inReg << ";\n";
-  } else if (opName == "sqrt" || opName == "Sqrt") {
-    out << "    sqrt.approx.f32 " << result << ", " << inReg << ";\n";
-  } else if (opName == "rsqrt" || opName == "Rsqrt") {
-    out << "    rsqrt.approx.f32 " << result << ", " << inReg << ";\n";
-  } else if (opName == "reciprocal" || opName == "Reciprocal") {
-    out << "    rcp.approx.f32 " << result << ", " << inReg << ";\n";
-  } else if (opName == "exp" || opName == "Exp") {
-    // exp(x) = ex2(x * log2(e))
-    std::string t = ra.allocFloat();
-    out << "    mul.f32 " << t << ", " << inReg << ", 0f3FB8AA3B;\n";
-    out << "    ex2.approx.f32 " << result << ", " << t << ";\n";
-  } else if (opName == "log" || opName == "Log") {
-    // log(x) = lg2(x) * ln(2)
-    std::string t = ra.allocFloat();
-    out << "    lg2.approx.f32 " << t << ", " << inReg << ";\n";
-    out << "    mul.f32 " << result << ", " << t << ", 0f3F317218;\n";
-  } else if (opName == "sigmoid" || opName == "Sigmoid") {
-    std::string neg = ra.allocFloat();
-    std::string scaled = ra.allocFloat();
-    std::string e2 = ra.allocFloat();
-    std::string sum = ra.allocFloat();
-    out << "    neg.f32 " << neg << ", " << inReg << ";\n";
-    out << "    mul.f32 " << scaled << ", " << neg << ", 0f3FB8AA3B;\n";
-    out << "    ex2.approx.f32 " << e2 << ", " << scaled << ";\n";
-    out << "    add.f32 " << sum << ", " << e2 << ", 0f3F800000;\n";
-    out << "    rcp.approx.f32 " << result << ", " << sum << ";\n";
-  } else if (opName == "tanh" || opName == "Tanh") {
-    out << "    // tanh via compound: 2*sigmoid(2x)-1\n";
-    std::string x2 = ra.allocFloat();
-    std::string neg2x = ra.allocFloat();
-    std::string scaled = ra.allocFloat();
-    std::string e2 = ra.allocFloat();
-    std::string sum = ra.allocFloat();
-    std::string sig = ra.allocFloat();
-    std::string sig2 = ra.allocFloat();
-    out << "    add.f32 " << x2 << ", " << inReg << ", " << inReg << ";\n";
-    out << "    neg.f32 " << neg2x << ", " << x2 << ";\n";
-    out << "    mul.f32 " << scaled << ", " << neg2x << ", 0f3FB8AA3B;\n";
-    out << "    ex2.approx.f32 " << e2 << ", " << scaled << ";\n";
-    out << "    add.f32 " << sum << ", " << e2 << ", 0f3F800000;\n";
-    out << "    rcp.approx.f32 " << sig << ", " << sum << ";\n";
-    out << "    add.f32 " << sig2 << ", " << sig << ", " << sig << ";\n";
-    out << "    sub.f32 " << result << ", " << sig2 << ", 0f3F800000;\n";
-  } else if (opName == "swish" || opName == "Swish" || opName == "silu" || opName == "Silu") {
-    // swish(x) = x * sigmoid(x)
-    std::string neg = ra.allocFloat();
-    std::string scaled = ra.allocFloat();
-    std::string e2 = ra.allocFloat();
-    std::string sum = ra.allocFloat();
-    std::string sig = ra.allocFloat();
-    out << "    neg.f32 " << neg << ", " << inReg << ";\n";
-    out << "    mul.f32 " << scaled << ", " << neg << ", 0f3FB8AA3B;\n";
-    out << "    ex2.approx.f32 " << e2 << ", " << scaled << ";\n";
-    out << "    add.f32 " << sum << ", " << e2 << ", 0f3F800000;\n";
-    out << "    rcp.approx.f32 " << sig << ", " << sum << ";\n";
-    out << "    mul.f32 " << result << ", " << inReg << ", " << sig << ";\n";
-  } else if (opName == "mish" || opName == "Mish") {
-    // mish(x) = x * tanh(softplus(x))
-    std::string xScaled = ra.allocFloat();
-    std::string expX = ra.allocFloat();
-    std::string sp = ra.allocFloat();
-    std::string spLog = ra.allocFloat();
-    out << "    mul.f32 " << xScaled << ", " << inReg << ", 0f3FB8AA3B;\n";
-    out << "    ex2.approx.f32 " << expX << ", " << xScaled << ";\n";
-    out << "    add.f32 " << sp << ", " << expX << ", 0f3F800000;\n";
-    out << "    lg2.approx.f32 " << spLog << ", " << sp << ";\n";
-    std::string softplus = ra.allocFloat();
-    out << "    mul.f32 " << softplus << ", " << spLog << ", 0f3F317218;\n";
-    // tanh(softplus) via 2*sigmoid(2*softplus)-1
-    std::string sp2 = ra.allocFloat();
-    std::string negsp2 = ra.allocFloat();
-    std::string sc2 = ra.allocFloat();
-    std::string e2b = ra.allocFloat();
-    std::string sm = ra.allocFloat();
-    std::string sg = ra.allocFloat();
-    std::string sg2 = ra.allocFloat();
-    std::string th = ra.allocFloat();
-    out << "    add.f32 " << sp2 << ", " << softplus << ", " << softplus << ";\n";
-    out << "    neg.f32 " << negsp2 << ", " << sp2 << ";\n";
-    out << "    mul.f32 " << sc2 << ", " << negsp2 << ", 0f3FB8AA3B;\n";
-    out << "    ex2.approx.f32 " << e2b << ", " << sc2 << ";\n";
-    out << "    add.f32 " << sm << ", " << e2b << ", 0f3F800000;\n";
-    out << "    rcp.approx.f32 " << sg << ", " << sm << ";\n";
-    out << "    add.f32 " << sg2 << ", " << sg << ", " << sg << ";\n";
-    out << "    sub.f32 " << th << ", " << sg2 << ", 0f3F800000;\n";
-    out << "    mul.f32 " << result << ", " << inReg << ", " << th << ";\n";
-  } else if (opName == "gelu" || opName == "Gelu") {
-    // GELU approx: x * sigmoid(1.702 * x)
-    std::string scaled = ra.allocFloat();
-    std::string neg = ra.allocFloat();
-    std::string negScaled = ra.allocFloat();
-    std::string e2 = ra.allocFloat();
-    std::string sum = ra.allocFloat();
-    std::string sig = ra.allocFloat();
-    out << "    mul.f32 " << scaled << ", " << inReg << ", 0f3FD9999A;\n";
-    out << "    neg.f32 " << neg << ", " << scaled << ";\n";
-    out << "    mul.f32 " << negScaled << ", " << neg << ", 0f3FB8AA3B;\n";
-    out << "    ex2.approx.f32 " << e2 << ", " << negScaled << ";\n";
-    out << "    add.f32 " << sum << ", " << e2 << ", 0f3F800000;\n";
-    out << "    rcp.approx.f32 " << sig << ", " << sum << ";\n";
-    out << "    mul.f32 " << result << ", " << inReg << ", " << sig << ";\n";
-  } else if (opName == "sign" || opName == "Sign") {
-    // sign(x): compare with 0 using predicates
-    std::string pPos = ra.allocPred();
-    std::string pNeg = ra.allocPred();
-    out << "    mov.f32 " << result << ", 0f00000000;\n";
-    out << "    setp.gt.f32 " << pPos << ", " << inReg << ", 0f00000000;\n";
-    out << "    @" << pPos << " mov.f32 " << result << ", 0f3F800000;\n";
-    out << "    setp.lt.f32 " << pNeg << ", " << inReg << ", 0f00000000;\n";
-    out << "    @" << pNeg << " mov.f32 " << result << ", 0fBF800000;\n";
-  } else if (opName == "ceil" || opName == "Ceil") {
-    out << "    cvt.rpi.f32.f32 " << result << ", " << inReg << ";\n";
-  } else if (opName == "floor" || opName == "Floor") {
-    out << "    cvt.rmi.f32.f32 " << result << ", " << inReg << ";\n";
-  } else if (opName == "round" || opName == "Round") {
-    out << "    cvt.rni.f32.f32 " << result << ", " << inReg << ";\n";
-  } else if (opName == "sin" || opName == "Sin") {
-    out << "    sin.approx.f32 " << result << ", " << inReg << ";\n";
-  } else if (opName == "cos" || opName == "Cos") {
-    out << "    cos.approx.f32 " << result << ", " << inReg << ";\n";
-  } else if (opName == "log1p" || opName == "Log1p") {
-    // log1p(x) = log(1+x) = lg2(1+x) * ln(2)
-    std::string sum = ra.allocFloat();
-    std::string lg = ra.allocFloat();
-    out << "    add.f32 " << sum << ", " << inReg << ", 0f3F800000;\n";
-    out << "    lg2.approx.f32 " << lg << ", " << sum << ";\n";
-    out << "    mul.f32 " << result << ", " << lg << ", 0f3F317218;\n";
-  } else if (opName == "softplus" || opName == "Softplus") {
-    // softplus(x) = max(0, x) + log(1 + exp(-|x|))  [overflow-safe]
-    std::string absX = ra.allocFloat();
-    std::string negAbsX = ra.allocFloat();
-    std::string maxPart = ra.allocFloat();
-    std::string negScaled = ra.allocFloat();
-    std::string expNeg = ra.allocFloat();
-    std::string sp = ra.allocFloat();
-    std::string spLog = ra.allocFloat();
-    out << "    abs.f32 " << absX << ", " << inReg << ";\n";
-    out << "    neg.f32 " << negAbsX << ", " << absX << ";\n";
-    out << "    max.f32 " << maxPart << ", " << inReg << ", 0f00000000;\n";  // max(0, x)
-    out << "    mul.f32 " << negScaled << ", " << negAbsX << ", 0f3FB8AA3B;\n";  // -|x| * log2(e)
-    out << "    ex2.approx.f32 " << expNeg << ", " << negScaled << ";\n";  // exp(-|x|)
-    out << "    add.f32 " << sp << ", " << expNeg << ", 0f3F800000;\n";  // 1 + exp(-|x|)
-    out << "    lg2.approx.f32 " << spLog << ", " << sp << ";\n";
-    out << "    mul.f32 " << spLog << ", " << spLog << ", 0f3F317218;\n";  // log(1 + exp(-|x|))
-    out << "    add.f32 " << result << ", " << maxPart << ", " << spLog << ";\n";  // max(0,x) + log(1+exp(-|x|))
-  } else if (opName == "softsign" || opName == "Softsign") {
-    // softsign(x) = x / (1 + |x|)
-    std::string absX = ra.allocFloat();
-    std::string denom = ra.allocFloat();
-    out << "    abs.f32 " << absX << ", " << inReg << ";\n";
-    out << "    add.f32 " << denom << ", " << absX << ", 0f3F800000;\n";
-    out << "    div.rn.f32 " << result << ", " << inReg << ", " << denom << ";\n";
-  } else if (opName == "elu" || opName == "Elu") {
-    // elu(x) = x >= 0 ? x : exp(x)-1
-    std::string pGe = ra.allocPred();
-    std::string xScaled = ra.allocFloat();
-    std::string expX = ra.allocFloat();
-    out << "    setp.ge.f32 " << pGe << ", " << inReg << ", 0f00000000;\n";
-    out << "    mul.f32 " << xScaled << ", " << inReg << ", 0f3FB8AA3B;\n";
-    out << "    ex2.approx.f32 " << expX << ", " << xScaled << ";\n";
-    out << "    sub.f32 " << result << ", " << expX << ", 0f3F800000;\n";
-    out << "    @" << pGe << " mov.f32 " << result << ", " << inReg << ";\n";
-  } else if (opName == "relu6" || opName == "Relu6") {
-    // relu6(x) = min(max(x, 0), 6)
-    std::string t = ra.allocFloat();
-    out << "    max.f32 " << t << ", " << inReg << ", 0f00000000;\n";
-    out << "    min.f32 " << result << ", " << t << ", 0f40C00000;\n";  // 6.0f
-  } else if (opName == "hard_sigmoid" || opName == "HardSigmoid") {
-    // hard_sigmoid(x) = min(1, max(0, 0.2*x + 0.5))
-    std::string scaled = ra.allocFloat();
-    std::string shifted = ra.allocFloat();
-    std::string clamped = ra.allocFloat();
-    out << "    mul.f32 " << scaled << ", " << inReg << ", 0f3E4CCCCD;\n";  // 0.2f
-    out << "    add.f32 " << shifted << ", " << scaled << ", 0f3F000000;\n";  // 0.5f
-    out << "    max.f32 " << clamped << ", " << shifted << ", 0f00000000;\n";
-    out << "    min.f32 " << result << ", " << clamped << ", 0f3F800000;\n";
-  } else if (opName == "hardtanh" || opName == "HardTanh") {
-    // hardtanh(x) = min(1, max(-1, x))
-    std::string t = ra.allocFloat();
-    out << "    max.f32 " << t << ", " << inReg << ", 0fBF800000;\n";  // -1.0f
-    out << "    min.f32 " << result << ", " << t << ", 0f3F800000;\n";  // 1.0f
-  } else if (opName == "leakyrelu" || opName == "LeakyRelu") {
-    // leakyrelu(x) = x >= 0 ? x : alpha*x  (alpha default 0.01)
-    std::string pGe = ra.allocPred();
-    std::string scaled = ra.allocFloat();
-    // 0.01f = 0x3C23D70A
-    std::string alphaHex = "0f3C23D70A";
-    out << "    setp.ge.f32 " << pGe << ", " << inReg << ", 0f00000000;\n";
-    out << "    mul.f32 " << scaled << ", " << inReg << ", " << alphaHex << ";\n";
-    out << "    selp.f32 " << result << ", " << inReg << ", " << scaled << ", " << pGe << ";\n";
-  } else if (opName == "erf" || opName == "Erf") {
-    // Abramowitz & Stegun 7.1.26 rational approximation (|err| <= 1.5e-7),
-    // emitted with PTX primitives; exp(-x^2) via ex2.approx with a log2(e)
-    // prescale. Odd symmetry: erf(-x) = -erf(x). PTX float immediates use
-    // 0f-hex encoding, so constants are bit-encoded at codegen time.
-    auto fhex = [](float v) -> std::string {
-      unsigned int b = 0;
-      static_assert(sizeof(b) == sizeof(v), "float/uint32 size mismatch");
-      std::memcpy(&b, &v, sizeof(b));
-      const char* hx = "0123456789ABCDEF";
-      std::string s = "0f00000000";
-      for (int i = 0; i < 8; i++) s[2 + i] = hx[(b >> (28 - 4 * i)) & 0xF];
-      return s;
-    };
-    std::string pNeg = ra.allocPred();
-    std::string xAbs = ra.allocFloat();
-    std::string t = ra.allocFloat();
-    std::string denom = ra.allocFloat();
-    std::string xsq = ra.allocFloat();
-    std::string escale = ra.allocFloat();
-    std::string emx2 = ra.allocFloat();
-    std::string poly = ra.allocFloat();
-    std::string tmp = ra.allocFloat();
-    out << "    abs.f32 " << xAbs << ", " << inReg << ";\n";
-    out << "    mul.f32 " << denom << ", " << xAbs << ", " << fhex(0.3275911f) << ";\n";
-    out << "    add.f32 " << denom << ", " << denom << ", 0f3F800000;\n";
-    out << "    div.rn.f32 " << t << ", 0f3F800000, " << denom << ";\n";
-    // Horner: a1*t + a2*t^2 + a3*t^3 + a4*t^4 + a5*t^5
-    out << "    mul.f32 " << poly << ", " << t << ", " << fhex(1.061405429f) << ";\n";
-    out << "    add.f32 " << poly << ", " << poly << ", " << fhex(-1.453152027f) << ";\n";
-    out << "    mul.f32 " << poly << ", " << poly << ", " << t << ";\n";
-    out << "    add.f32 " << poly << ", " << poly << ", " << fhex(1.421413741f) << ";\n";
-    out << "    mul.f32 " << poly << ", " << poly << ", " << t << ";\n";
-    out << "    add.f32 " << poly << ", " << poly << ", " << fhex(-0.284496736f) << ";\n";
-    out << "    mul.f32 " << poly << ", " << poly << ", " << t << ";\n";
-    out << "    add.f32 " << poly << ", " << poly << ", " << fhex(0.254829592f) << ";\n";
-    out << "    mul.f32 " << poly << ", " << poly << ", " << t << ";\n";
-    out << "    mul.f32 " << xsq << ", " << xAbs << ", " << xAbs << ";\n";
-    out << "    mul.f32 " << escale << ", " << xsq << ", 0f3FB8AA3B;\n";  // x^2 * log2(e)
-    out << "    neg.f32 " << escale << ", " << escale << ";\n";
-    out << "    ex2.approx.f32 " << emx2 << ", " << escale << ";\n";
-    out << "    mul.f32 " << tmp << ", " << poly << ", " << emx2 << ";\n";
-    out << "    sub.f32 " << result << ", 0f3F800000, " << tmp << ";\n";
-    out << "    setp.lt.f32 " << pNeg << ", " << inReg << ", 0f00000000;\n";
-    out << "    neg.f32 " << tmp << ", " << result << ";\n";
-    out << "    selp.f32 " << result << ", " << tmp << ", " << result << ", " << pNeg << ";\n";
-  } else if (opName == "add_scalar" || opName == "subtract_scalar" ||
-             opName == "sub_scalar" || opName == "multiply_scalar" ||
-             opName == "mul_scalar" || opName == "divide_scalar" ||
-             opName == "div_scalar" || opName == "rsub_scalar" ||
-             opName == "rdiv_scalar") {
-    // Scalar ops: second operand is a compile-time constant from tArgs[0],
-    // bit-encoded as a PTX 0f-hex immediate (parity with the NVRTC backend's
-    // generateUnaryExpr scalar family).
-    if (slot.args.numTArgs < 1) {
-      DSP_DIAG(COMPILE,
-               "PtxGraphBackend: scalar op '%s' has no tArgs[0] — cannot "
-               "emit scalar immediate; declining",
-               opName.c_str());
-      return "";
-    }
-    auto fhexS = [](float v) -> std::string {
-      unsigned int b = 0;
-      static_assert(sizeof(b) == sizeof(v), "float/uint32 size mismatch");
-      std::memcpy(&b, &v, sizeof(b));
-      const char* hx = "0123456789ABCDEF";
-      std::string s = "0f00000000";
-      for (int i = 0; i < 8; i++) s[2 + i] = hx[(b >> (28 - 4 * i)) & 0xF];
-      return s;
-    };
-    std::string imm = fhexS(static_cast<float>(slot.args.tArgs[0]));
+  if (opName == "relu") {
+    // scalar::RELU with cutoff tArg (default 0): x < c ? c : x. As a legacy
+    // scalar op the cutoff is input 1 whenever there are two inputs.
+    if (slot.wiring.numInputs >= 2)
+      return declinePtx(opName, "relu cutoff is a tensor input; the fused kernel binds only input 0");
+    const std::string c = ptxF32(numT > 0 && tArgs ? tArgs[0] : 0.0);
+    const std::string r = ra.allocFloat();
+    emitSelect(out, ra, r, "lt", x, c, c, x);
+    return r;
+  }
+  if (opName == "relu6") {
+    if (slot.wiring.numInputs >= 2)
+      return declinePtx(opName, "relu6 cutoff is a tensor input; the fused kernel binds only input 0");
+    if (numT < 1 || !tArgs) return declinePtx(opName, "relu6 requires its cutoff tArg");
+    const std::string c = ptxF32(tArgs[0]);
+    const std::string t = ra.allocFloat();
+    const std::string r = ra.allocFloat();
+    emitSelect(out, ra, t, "lt", x, c, c, x);
+    emitSelect(out, ra, r, "lt", t, kSix, t, kSix);
+    return r;
+  }
+  if (opName == "abs") {
+    const std::string r = ra.allocFloat();
+    out << "    abs.f32 " << r << ", " << x << ";\n";
+    return r;
+  }
+  if (opName == "neg") {
+    const std::string r = ra.allocFloat();
+    out << "    neg.f32 " << r << ", " << x << ";\n";
+    return r;
+  }
+  if (opName == "square") {
+    const std::string r = ra.allocFloat();
+    out << "    mul.rn.f32 " << r << ", " << x << ", " << x << ";\n";
+    return r;
+  }
+  if (opName == "sqrt") {
+    const std::string r = ra.allocFloat();
+    out << "    sqrt.rn.f32 " << r << ", " << x << ";\n";
+    return r;
+  }
+  if (opName == "rsqrt") {
+    // RSqrt = 1 / sd_sqrt(x): two IEEE roundings, never rsqrt.approx.
+    const std::string s = ra.allocFloat();
+    const std::string r = ra.allocFloat();
+    out << "    sqrt.rn.f32 " << s << ", " << x << ";\n";
+    out << "    div.rn.f32 " << r << ", " << kOne << ", " << s << ";\n";
+    return r;
+  }
+  if (opName == "Reciprocal") {
+    const std::string r = ra.allocFloat();
+    out << "    div.rn.f32 " << r << ", " << kOne << ", " << x << ";\n";
+    return r;
+  }
+  if (opName == "sign") {
+    // (x > 0) - (x < 0); NaN -> 0
+    const std::string t = ra.allocFloat();
+    const std::string r = ra.allocFloat();
+    emitSelect(out, ra, t, "gt", x, kZero, kOne, kZero);
+    emitSelect(out, ra, r, "lt", x, kZero, kMinusOne, t);
+    return r;
+  }
+  if (opName == "ceil") {
+    const std::string r = ra.allocFloat();
+    out << "    cvt.rpi.f32.f32 " << r << ", " << x << ";\n";
+    return r;
+  }
+  if (opName == "floor" || opName == "Floor") {
+    const std::string r = ra.allocFloat();
+    out << "    cvt.rmi.f32.f32 " << r << ", " << x << ";\n";
+    return r;
+  }
+  if (opName == "round") {
+    // roundf: half away from zero. t = trunc(x); x - t is exact; step away
+    // from zero by one when |x - t| >= 0.5. NaN stays NaN, +-inf stays +-inf,
+    // and a zero result keeps x's sign, exactly like roundf.
+    const std::string t = ra.allocFloat();
+    const std::string fr = ra.allocFloat();
+    const std::string afr = ra.allocFloat();
+    const std::string unit = ra.allocFloat();
+    const std::string one = ra.allocFloat();
+    const std::string up = ra.allocFloat();
+    const std::string r = ra.allocFloat();
+    out << "    cvt.rzi.f32.f32 " << t << ", " << x << ";\n";
+    out << "    sub.rn.f32 " << fr << ", " << x << ", " << t << ";\n";
+    out << "    abs.f32 " << afr << ", " << fr << ";\n";
+    out << "    mov.f32 " << unit << ", " << kOne << ";\n";
+    // copysign.f32 d, a, b: d = b with the sign of a
+    out << "    copysign.f32 " << one << ", " << x << ", " << unit << ";\n";
+    out << "    add.rn.f32 " << up << ", " << t << ", " << one << ";\n";
+    emitSelect(out, ra, r, "ge", afr, "0f3F000000", up, t);
+    return r;
+  }
+  if (opName == "softsign") {
+    // x / (1 + |x|)
+    const std::string ax = ra.allocFloat();
+    const std::string d = ra.allocFloat();
+    const std::string r = ra.allocFloat();
+    out << "    abs.f32 " << ax << ", " << x << ";\n";
+    out << "    add.rn.f32 " << d << ", " << kOne << ", " << ax << ";\n";
+    out << "    div.rn.f32 " << r << ", " << x << ", " << d << ";\n";
+    return r;
+  }
+  if (opName == "hard_sigmoid") {
+    // sd_min(1, sd_max(0, 0.2f * x + 0.5f)); the affine part is one fma in
+    // the eager kernel. NaN propagates through both ternaries.
+    const std::string t = ra.allocFloat();
+    const std::string m = ra.allocFloat();
+    const std::string r = ra.allocFloat();
+    out << "    fma.rn.f32 " << t << ", " << x << ", " << ptxF32(0.2f) << ", 0f3F000000;\n";
+    emitSelect(out, ra, m, "lt", t, kZero, kZero, t);   // 0 > t ? 0 : t
+    emitSelect(out, ra, r, "gt", m, kOne, kOne, m);     // 1 < m ? 1 : m
+    return r;
+  }
+  if (opName == "hardtanh") {
+    // x < -1 ? -1 : (x > 1 ? 1 : x)
+    const std::string t = ra.allocFloat();
+    const std::string r = ra.allocFloat();
+    emitSelect(out, ra, t, "gt", x, kOne, kOne, x);
+    emitSelect(out, ra, r, "lt", x, kMinusOne, kMinusOne, t);
+    return r;
+  }
+  if (opName == "leakyrelu") {
+    // x < 0 ? alpha * x : x, alpha = tArg 0 (default 0.01). As a legacy scalar
+    // op alpha is input 1 whenever there are two inputs.
+    if (slot.wiring.numInputs >= 2)
+      return declinePtx(opName, "leakyrelu alpha is a tensor input; the fused kernel binds only input 0");
+    const std::string alpha = ptxF32(numT > 0 && tArgs ? tArgs[0] : 0.01);
+    const std::string s = ra.allocFloat();
+    const std::string r = ra.allocFloat();
+    out << "    mul.rn.f32 " << s << ", " << alpha << ", " << x << ";\n";
+    emitSelect(out, ra, r, "lt", x, kZero, s, x);
+    return r;
+  }
+  if (jitIsLegacyClipByValueSlot(slot)) {
+    // Legacy transform ops.h ClipByValue: params[i] = (float)tArg i, only input
+    // 0 is read and there is no lo < hi requirement.
+    if (slot.wiring.numInputs != 1)
+      return declinePtx(opName, "the legacy ClipByValue transform reads exactly one input");
+    if (numT < 2 || !tArgs) return declinePtx(opName, "legacy ClipByValue requires min/max tArgs");
+    const std::string lo = ptxF32(tArgs[0]);
+    const std::string hi = ptxF32(tArgs[1]);
+    const std::string t = ra.allocFloat();
+    const std::string r = ra.allocFloat();
+    emitSelect(out, ra, t, "lt", x, lo, lo, x);
+    emitSelect(out, ra, r, "gt", x, hi, hi, t);
+    return r;
+  }
+  if (jitIsDeclarableClipByValueSlot(slot)) {
+    if (slot.wiring.numInputs >= 3)
+      return declinePtx(opName, "clip_by_value with tensor bounds: the fused kernel binds only "
+                                "the clipped operand");
+    if (numT < 2 || !tArgs) return declinePtx(opName, "clip_by_value requires min/max tArgs");
+    if (!(tArgs[0] < tArgs[1]))
+      return declinePtx(opName, "clip_by_value left bound is not less than right bound");
+    // x > hi ? hi : (x < lo ? lo : x)
+    const std::string lo = ptxF32(tArgs[0]);
+    const std::string hi = ptxF32(tArgs[1]);
+    const std::string t = ra.allocFloat();
+    const std::string r = ra.allocFloat();
+    emitSelect(out, ra, t, "lt", x, lo, lo, x);
+    emitSelect(out, ra, r, "gt", x, hi, hi, t);
+    return r;
+  }
+  const bool isScalarOp = opName == "add_scalar" || opName == "sub_scalar" ||
+                          opName == "mul_scalar" || opName == "div_scalar" ||
+                          opName == "rsub_scalar" || opName == "rdiv_scalar";
+  if (isScalarOp) {
+    // Eager LegacyScalarOp reads the scalar from input 1 whenever the op has a
+    // second input; the fused kernel binds only input 0.
+    if (!jitScalarOperandIsTArg(slot))
+      return declinePtx(opName, "scalar operand is a tensor input (or missing); the fused kernel "
+                                "binds only input 0");
+    const std::string imm = ptxF32(tArgs[0]);
+    const std::string r = ra.allocFloat();
     if (opName == "add_scalar") {
-      out << "    add.f32 " << result << ", " << inReg << ", " << imm << ";\n";
-    } else if (opName == "subtract_scalar" || opName == "sub_scalar") {
-      out << "    sub.f32 " << result << ", " << inReg << ", " << imm << ";\n";
-    } else if (opName == "multiply_scalar" || opName == "mul_scalar") {
-      out << "    mul.f32 " << result << ", " << inReg << ", " << imm << ";\n";
-    } else if (opName == "divide_scalar" || opName == "div_scalar") {
-      out << "    div.rn.f32 " << result << ", " << inReg << ", " << imm << ";\n";
+      out << "    add.rn.f32 " << r << ", " << x << ", " << imm << ";\n";
+    } else if (opName == "sub_scalar") {
+      out << "    sub.rn.f32 " << r << ", " << x << ", " << imm << ";\n";
+    } else if (opName == "mul_scalar") {
+      out << "    mul.rn.f32 " << r << ", " << x << ", " << imm << ";\n";
+    } else if (opName == "div_scalar") {
+      out << "    div.rn.f32 " << r << ", " << x << ", " << imm << ";\n";
     } else if (opName == "rsub_scalar") {
-      out << "    sub.f32 " << result << ", " << imm << ", " << inReg << ";\n";
+      out << "    sub.rn.f32 " << r << ", " << imm << ", " << x << ";\n";
     } else {  // rdiv_scalar
-      out << "    div.rn.f32 " << result << ", " << imm << ", " << inReg << ";\n";
+      out << "    div.rn.f32 " << r << ", " << imm << ", " << x << ";\n";
     }
-  } else {
-    // Unmappable op: empty string = loud source-generation failure.
-    // generatePtx returns "" and compileSegment declines the segment, so the
-    // resolver retries the next backend instead of compiling silently wrong
-    // math (the former identity fallback violated that contract).
-    DSP_DIAG(COMPILE,
-             "PtxGraphBackend: no unary lowering for op '%s' — declining "
-             "source generation (must not silently substitute identity)",
-             opName.c_str());
-    return "";
+    return r;
   }
-
-  return result;
+  return declinePtx(opName, "no eager-exact PTX lowering (transcendental ops have only "
+                            ".approx PTX instructions; the op runs native / NVRTC)");
 }
 
 /**
- * Emit PTX instructions for a comparison op.
+ * Emit PTX instructions for a comparison op (C semantics, 1.0f / 0.0f).
  */
-static std::string emitPtxComparisonOp(std::ostringstream& out, PtxRegAlloc& ra,
-                                         const std::string& opName,
-                                         const std::string& inReg,
-                                         const std::string& secReg) {
-  std::string result = ra.allocFloat();
-  std::string pred = ra.allocPred();
+std::string emitPtxComparisonOp(std::ostringstream& out, PtxRegAlloc& ra,
+                                const std::string& opName,
+                                const std::string& a,
+                                const std::string& b) {
+  const char* cmp = nullptr;
+  // Exact declared names only. "Equals"/"NotEquals" are DECLARE_SYNs of the
+  // eq_scalar/neq_scalar BOOLEAN_OPs (a single reduced condition), not of the
+  // per-element equals/not_equals, so they must never select this lowering.
+  if (opName == "greater") cmp = "gt";
+  else if (opName == "greater_equal") cmp = "ge";
+  else if (opName == "less") cmp = "lt";
+  else if (opName == "less_equal") cmp = "le";
+  else if (opName == "equals") cmp = "eq";
+  else if (opName == "not_equals") cmp = "neu";  // NaN != x is true
+  else return declinePtx(opName, "no comparison lowering");
+  const std::string r = ra.allocFloat();
+  emitSelect(out, ra, r, cmp, a, b, kOne, kZero);
+  return r;
+}
 
-  if (opName == "greater" || opName == "Greater") {
-    out << "    setp.gt.f32 " << pred << ", " << inReg << ", " << secReg << ";\n";
-  } else if (opName == "greater_equal" || opName == "GreaterEqual") {
-    out << "    setp.ge.f32 " << pred << ", " << inReg << ", " << secReg << ";\n";
-  } else if (opName == "less" || opName == "Less") {
-    out << "    setp.lt.f32 " << pred << ", " << inReg << ", " << secReg << ";\n";
-  } else if (opName == "less_equal" || opName == "LessEqual") {
-    out << "    setp.le.f32 " << pred << ", " << inReg << ", " << secReg << ";\n";
-  } else if (opName == "equals" || opName == "Equals") {
-    out << "    setp.eq.f32 " << pred << ", " << inReg << ", " << secReg << ";\n";
-  } else if (opName == "not_equals" || opName == "NotEquals") {
-    out << "    setp.ne.f32 " << pred << ", " << inReg << ", " << secReg << ";\n";
-  } else {
-    // Unmapped comparison op: decline loudly rather than substituting 'greater'.
-    DSP_DIAG(COMPILE,
-             "PtxGraphBackend: no comparison lowering for op '%s' — declining "
-             "(must not silently substitute 'greater')",
-             opName.c_str());
-    return "";
+/**
+ * Emit PTX instructions for a logical op. Operands are truthy when != 0
+ * (C semantics: NaN is truthy).
+ */
+std::string emitPtxLogicalOp(std::ostringstream& out, PtxRegAlloc& ra,
+                             const std::string& opName,
+                             const std::string& a,
+                             const std::string& b) {
+  const std::string r = ra.allocFloat();
+  if (opName == "boolean_not") {
+    emitSelect(out, ra, r, "eq", a, kZero, kOne, kZero);
+    return r;
   }
-  out << "    selp.f32 " << result << ", 0f3F800000, 0f00000000, " << pred << ";\n";
-
-  return result;
+  const char* combine = nullptr;
+  if (opName == "boolean_and") combine = "and";
+  else if (opName == "boolean_or") combine = "or";
+  else if (opName == "boolean_xor") combine = "xor";
+  else return declinePtx(opName, "no logical lowering");
+  const std::string pA = ra.allocPred();
+  const std::string pB = ra.allocPred();
+  const std::string pR = ra.allocPred();
+  out << "    setp.neu.f32 " << pA << ", " << a << ", " << kZero << ";\n";
+  out << "    setp.neu.f32 " << pB << ", " << b << ", " << kZero << ";\n";
+  out << "    " << combine << ".pred " << pR << ", " << pA << ", " << pB << ";\n";
+  out << "    selp.f32 " << r << ", " << kOne << ", " << kZero << ", " << pR << ";\n";
+  return r;
 }
 
 /**
- * Emit PTX instructions for a logical op.
+ * Dispatch to the PTX emitter for the op category. "" = not expressible.
  */
-static std::string emitPtxLogicalOp(std::ostringstream& out, PtxRegAlloc& ra,
-                                      const std::string& opName,
-                                      const std::string& inReg,
-                                      const std::string& secReg) {
-  std::string result = ra.allocFloat();
-  std::string pA = ra.allocPred();
-  std::string pB = ra.allocPred();
-  std::string pR = ra.allocPred();
-
-  out << "    setp.ne.f32 " << pA << ", " << inReg << ", 0f00000000;\n";
-
-  if (opName == "boolean_not" || opName == "BooleanNot" ||
-      opName == "logical_not" || opName == "LogicalNot") {
-    // not(a): result = !a
-    std::string pNot = ra.allocPred();
-    out << "    not.pred " << pNot << ", " << pA << ";\n";
-    out << "    selp.f32 " << result << ", 0f3F800000, 0f00000000, " << pNot << ";\n";
-  } else {
-    out << "    setp.ne.f32 " << pB << ", " << secReg << ", 0f00000000;\n";
-    if (opName == "boolean_and" || opName == "BooleanAnd" ||
-        opName == "logical_and" || opName == "LogicalAnd") {
-      out << "    and.pred " << pR << ", " << pA << ", " << pB << ";\n";
-    } else if (opName == "boolean_or" || opName == "BooleanOr" ||
-               opName == "logical_or" || opName == "LogicalOr") {
-      out << "    or.pred " << pR << ", " << pA << ", " << pB << ";\n";
-    } else if (opName == "boolean_xor" || opName == "BooleanXor") {
-      out << "    xor.pred " << pR << ", " << pA << ", " << pB << ";\n";
-    } else {
-      // Unmapped logical op: decline loudly rather than substituting 'and'.
-      DSP_DIAG(COMPILE,
-               "PtxGraphBackend: no logical lowering for op '%s' — declining "
-               "(must not silently substitute 'and')",
-               opName.c_str());
-      return "";
-    }
-    out << "    selp.f32 " << result << ", 0f3F800000, 0f00000000, " << pR << ";\n";
-  }
-
-  return result;
-}
-
-/**
- * Emit PTX instructions for a ternary op (where/select).
- */
-static std::string emitPtxTernaryOp(std::ostringstream& out, PtxRegAlloc& ra,
-                                      const std::string& condReg,
-                                      const std::string& trueReg,
-                                      const std::string& falseReg) {
-  std::string result = ra.allocFloat();
-  std::string pred = ra.allocPred();
-  out << "    setp.ne.f32 " << pred << ", " << condReg << ", 0f00000000;\n";
-  out << "    selp.f32 " << result << ", " << trueReg << ", " << falseReg << ", " << pred << ";\n";
-  return result;
-}
-
-/**
- * Dispatch to appropriate PTX emitter based on op category.
- */
-static std::string emitPtxOpByCategory(std::ostringstream& out, PtxRegAlloc& ra,
-                                         TritonOpCategory cat, const std::string& opName,
-                                         const std::string& inReg,
-                                         const std::string& secReg,
-                                         const std::string& terReg,
-                                         const NativeSlot& slot) {
+std::string emitPtxOpByCategory(std::ostringstream& out, PtxRegAlloc& ra,
+                                TritonOpCategory cat, const std::string& opName,
+                                const std::string& a,
+                                const std::string& b,
+                                const std::string& c,
+                                const NativeSlot& slot) {
   switch (cat) {
     case TritonOpCategory::BINARY_ELEMENTWISE:
-      return emitPtxBinaryOp(out, ra, opName, inReg, secReg);
+      return emitPtxBinaryOp(out, ra, opName, a, b);
     case TritonOpCategory::UNARY_ELEMENTWISE:
-      return emitPtxUnaryOp(out, ra, opName, inReg, slot);
+      return emitPtxUnaryOp(out, ra, opName, a, slot);
     case TritonOpCategory::COMPARISON:
-      return emitPtxComparisonOp(out, ra, opName, inReg, secReg);
+      return emitPtxComparisonOp(out, ra, opName, a, b);
     case TritonOpCategory::LOGICAL:
-      return emitPtxLogicalOp(out, ra, opName, inReg, secReg);
-    case TritonOpCategory::TERNARY:
-      return emitPtxTernaryOp(out, ra, inReg, secReg, terReg);
+      return emitPtxLogicalOp(out, ra, opName, a, b);
+    case TritonOpCategory::TERNARY: {
+      // cond != 0 ? t : f (NaN condition is truthy, as in C)
+      const std::string r = ra.allocFloat();
+      emitSelect(out, ra, r, "neu", a, kZero, b, c);
+      return r;
+    }
     case TritonOpCategory::CAST:
     case TritonOpCategory::IDENTITY: {
-      // Pass-through
-      std::string result = ra.allocFloat();
-      out << "    mov.f32 " << result << ", " << inReg << ";\n";
-      return result;
+      const std::string r = ra.allocFloat();
+      out << "    mov.f32 " << r << ", " << a << ";\n";
+      return r;
     }
-    default: {
-      // Unmapped category: decline loudly. The former identity fallback made
-      // the caller's empty-string decline check unreachable dead code.
-      DSP_DIAG(COMPILE,
-               "PtxGraphBackend: no lowering for op '%s' (category %d) — "
-               "declining source generation",
-               opName.c_str(), static_cast<int>(cat));
-      return "";
+    default:
+      return declinePtx(opName, "category has no PTX lowering");
+  }
+}
+
+// PTX ISA version compatible with the target SM architecture.
+// Mapping sourced from LLVM NVPTX getMinPTXVersionForSM() (2026).
+// NOTE: Blackwell numbering is non-monotonic in PTX requirements:
+//   sm_110 (11.0 family, Jetson Thor) needs PTX 9.0
+//   sm_120/121 (12.x family, RTX 50xx) needs PTX 8.7/8.8
+//   sm_100/103 (10.x family, B100/B200/B300) needs PTX 8.6/8.8
+// So we switch on the major version first, then the minor.
+const char* ptxVersionForSm(int smVersion) {
+  const int smMajor = smVersion / 10;
+  const int smMinor = smVersion % 10;
+  switch (smMajor) {
+    case 12:  // Blackwell consumer (RTX 50xx): sm_120->8.7, sm_121->8.8
+      return (smMinor >= 1) ? "8.8" : "8.7";
+    case 11:  // Jetson Thor: sm_110->9.0
+      return "9.0";
+    case 10:  // Blackwell datacenter (B100/B200/B300): sm_100/101->8.6, sm_103->8.8
+      return (smMinor >= 3) ? "8.8" : "8.6";
+    case 9:   // Hopper: sm_90->7.8 (sm_90a needs 8.0 but we emit base sm_90)
+      return "7.8";
+    case 8:   // Ampere/Ada: sm_80->7.0, sm_86->7.1, sm_87->7.4, sm_88->9.0, sm_89->7.8
+      if (smMinor >= 9) return "7.8";
+      if (smMinor == 8) return "9.0";  // sm_88 (future arch, per LLVM)
+      if (smMinor >= 7) return "7.4";
+      if (smMinor >= 6) return "7.1";
+      return "7.0";
+    case 7:   // Volta/Turing: sm_70->6.0, sm_72->6.1, sm_75->6.3
+      if (smMinor >= 5) return "6.3";
+      if (smMinor >= 2) return "6.1";
+      return "6.0";
+    case 6:   // Pascal: sm_60/61/62->5.0
+      return "5.0";
+    default:  // Maxwell and older: sm_53->4.2, sm_50/52->4.1
+      return (smMinor >= 3) ? "4.2" : "4.1";
+  }
+}
+
+}  // namespace
+
+// ---- Segment fusibility ----
+
+bool PtxGraphBackend::canFuseSegment(NativeSlot* slots, int start, int end) {
+  if (!jitCanFuseSegment(slots, start, end)) return false;
+  // Admit only segments whose every op has an eager-exact PTX lowering, so an
+  // approximate-only op (exp, log, sigmoid, ...) runs native rather than
+  // failing the compile of an admitted segment.
+  for (int si = start; si <= end; ++si) {
+    const auto& slot = slots[si];
+    std::ostringstream scratch;
+    PtxRegAlloc ra;
+    const auto cat = jitOpCategory(slot);
+    if (emitPtxOpByCategory(scratch, ra, cat, slot.ident.opName, "fa", "fb", "fc", slot).empty()) {
+      DSP_DIAG(JIT,
+               "PtxGraphBackend::canFuseSegment: op '%s' at slot %d has no eager-exact PTX "
+               "lowering — segment [%d-%d] not admitted",
+               slot.ident.opName.c_str(), si, start, end);
+      return false;
     }
   }
+  return true;
 }
 
 // ---- PTX generation ----
 
 std::string PtxGraphBackend::generatePtx(
     NativeSlot* slots, int startSlot, int endSlot,
-    NDArray** externalInputs, int numExternalInputs,
-    NDArray** outputSlots, int totalOutputSlots,
+    const JitSegmentPlan& plan,
     JitCompiledKernel& result) {
+  // Shared JIT ABI (JitGraphBackendCommon.h): one .u64 pointer per argMap
+  // entry, then n (.s64), rank (.s32), flat (.s32), the innermost-first shape
+  // table and one stride table per pointer (each .b8[64] = 8 x s64). The
+  // kernel grid-strides over [0, n) with 64-bit indices and addresses every
+  // operand through its own strides, so broadcast operands and strided views
+  // are handled; every planned output is stored.
+  result.argMap.clear();
+  jitAppendArgMap(plan, result);
+  const int numIn = static_cast<int>(plan.inputBindings.size());
+  const int numOut = static_cast<int>(plan.outputSlotIndices.size());
+  const int numArgs = numIn + numOut;
 
-  int smVersion = getSmVersion();
-
-  // Collect external inputs and outputs (same logic as NVRTC backend)
-  std::unordered_map<int, int> externalInputMap;  // extIdx -> paramIdx
-  std::vector<int> outputSlotIndices;
-  int paramIdx = 0;
-
-  for (int si = startSlot; si <= endSlot; si++) {
-    auto& slot = slots[si];
-    for (int inp = 0; inp < slot.wiring.numInputs; inp++) {
-      int srcIdx = slot.wiring.inputSourceIndices[inp];
-      if (srcIdx < 0) {
-        int extIdx = -(srcIdx + 1);
-        if (externalInputMap.find(extIdx) == externalInputMap.end()) {
-          externalInputMap[extIdx] = paramIdx++;
-        }
-      }
-    }
-  }
-
-  auto& lastSlot = slots[endSlot];
-  for (int o = 0; o < lastSlot.wiring.numOutputs; o++) {
-    outputSlotIndices.push_back(lastSlot.wiring.outputSlotIndices[o]);
-  }
-
-  int numInputParams = static_cast<int>(externalInputMap.size());
-  int numOutputParams = static_cast<int>(outputSlotIndices.size());
-
-  // Build arg mappings
-  for (auto& [extIdx, pIdx] : externalInputMap) {
-    JitCompiledKernel::ArgMapping am;
-    am.slotIndex = -(extIdx + 1);
-    am.isOutput = false;
-    result.argMap.push_back(am);
-  }
-  for (int outSlotIdx : outputSlotIndices) {
-    JitCompiledKernel::ArgMapping am;
-    am.slotIndex = outSlotIdx;
-    am.isOutput = true;
-    result.argMap.push_back(am);
-  }
-
-  // Build kernel body first so register declarations match what was emitted.
   std::ostringstream body;
-
-  // Load external inputs
   PtxRegAlloc ra;
-  std::unordered_map<int, std::string> extRegMap;  // extParamIdx -> float register
+  std::unordered_map<int, std::string> values;  // binding / output slot -> register
 
-  for (int i = 0; i < numInputParams; i++) {
-    int rdBase = i + 1;
-    std::string fReg = ra.allocFloat();
-    body << "    ld.param.u64 rd" << rdBase << ", [in" << i << "];\n";
-    body << "    add.u64 rd" << rdBase << ", rd" << rdBase << ", rd0;\n";
-    body << "    ld.global.f32 " << fReg << ", [rd" << rdBase << "];\n";
-    extRegMap[i] = fReg;
+  for (int p = 0; p < numIn; ++p) {
+    const std::string reg = ra.allocFloat();
+    body << "    shl.b64 adr0, off" << p << ", 2;\n";
+    body << "    add.s64 adr0, base" << p << ", adr0;\n";
+    body << "    ld.global.f32 " << reg << ", [adr0];\n";
+    values[plan.inputBindings[p]] = reg;
   }
-  body << "\n";
-
-  // Walk slots and emit ops
-  std::unordered_map<int, std::string> slotOutputRegs;  // outputSlotIdx -> float register
 
   for (int si = startSlot; si <= endSlot; si++) {
     auto& slot = slots[si];
-    auto cat = getOpCategoryFromName(slot.ident.opName);
-    int inputCount = categoryInputCount(cat);
-
-    // Helper to resolve an input source index to a register name
-    auto resolveInput = [&](int inputIdx) -> std::string {
-      if (inputIdx < slot.wiring.numInputs) {
-        int srcIdx = slot.wiring.inputSourceIndices[inputIdx];
-        if (srcIdx < 0) {
-          int extIdx = -(srcIdx + 1);
-          return extRegMap[externalInputMap[extIdx]];
-        } else {
-          auto it = slotOutputRegs.find(srcIdx);
-          if (it != slotOutputRegs.end()) {
-            return it->second;
-          }
-        }
+    const auto cat = jitOpCategory(slot);
+    const int readCount = jitSlotReadCount(slot);
+    std::string operands[3] = {kZero, kZero, kZero};
+    for (int i = 0; i < readCount && i < 3; ++i) {
+      auto it = values.find(slot.wiring.inputSourceIndices[i]);
+      if (it == values.end()) {
+        DSP_DIAG(COMPILE,
+                 "PtxGraphBackend: slot %d ('%s') operand %d (binding %d) is not bound in "
+                 "segment [%d-%d]; declining",
+                 si, slot.ident.opName.c_str(), i, slot.wiring.inputSourceIndices[i],
+                 startSlot, endSlot);
+        return "";
       }
-      // Missing input: allocate a zero register
-      std::string zReg = ra.allocFloat();
-      body << "    mov.f32 " << zReg << ", 0f00000000; // missing input\n";
-      return zReg;
-    };
-
-    // Resolve inputs based on category input count
-    std::string inReg = (slot.wiring.numInputs > 0) ? resolveInput(0) : "0f00000000";
-    std::string secReg = (inputCount >= 2 && slot.wiring.numInputs > 1) ? resolveInput(1) : "0f00000000";
-    std::string terReg = (inputCount >= 3 && slot.wiring.numInputs > 2) ? resolveInput(2) : "0f00000000";
-
+      operands[i] = it->second;
+    }
     body << "    // slot " << si << ": " << slot.ident.opName << "\n";
-
-    std::string resultReg = emitPtxOpByCategory(body, ra, cat, slot.ident.opName, inReg, secReg, terReg, slot);
-    if (resultReg.empty()) {
-      // Unmappable op: fail this backend's PTX generation loudly. generatePtx
-      // returns "" and compileSegment declines the segment, so the resolver
-      // retries the next backend instead of executing silently wrong math.
-      DSP_DIAG(
-          COMPILE,
-          "PtxGraphBackend: PTX generation failed at slot %d — no lowering "
-          "for op '%s' (category %d). Backend declines; resolver retries with "
-          "the next backend.",
-          si, slot.ident.opName.c_str(), static_cast<int>(cat));
-      // Signal generation failure: generatePtx returns "" and the compileSegment
-      // caller declines the segment (resolver retries the next backend).
+    const std::string reg = emitPtxOpByCategory(body, ra, cat, slot.ident.opName, operands[0],
+                                                operands[1], operands[2], slot);
+    if (reg.empty()) {
+      DSP_DIAG(COMPILE,
+               "PtxGraphBackend: PTX generation failed at slot %d — no eager-exact lowering "
+               "for op '%s' (category %d); backend declines",
+               si, slot.ident.opName.c_str(), static_cast<int>(cat));
       return "";
     }
+    values[slot.wiring.outputSlotIndices[0]] = reg;
+  }
 
-    for (int o = 0; o < slot.wiring.numOutputs; o++) {
-      slotOutputRegs[slot.wiring.outputSlotIndices[o]] = resultReg;
+  for (int o = 0; o < numOut; ++o) {
+    auto it = values.find(plan.outputSlotIndices[o]);
+    if (it == values.end()) {
+      DSP_DIAG(COMPILE, "PtxGraphBackend: planned output slot %d has no value; declining",
+               plan.outputSlotIndices[o]);
+      return "";
     }
+    const int j = numIn + o;
+    body << "    shl.b64 adr0, off" << j << ", 2;\n";
+    body << "    add.s64 adr0, base" << j << ", adr0;\n";
+    body << "    st.global.f32 [adr0], " << it->second << ";\n";
   }
 
-  // Store outputs
-  body << "\n";
-  for (int i = 0; i < numOutputParams; i++) {
-    int rdIdx = numInputParams + i + 1;
-    int outSlotIdx = outputSlotIndices[i];
-    auto it = slotOutputRegs.find(outSlotIdx);
-    if (it != slotOutputRegs.end()) {
-      body << "    ld.param.u64 rd" << rdIdx << ", [out" << i << "];\n";
-      body << "    add.u64 rd" << rdIdx << ", rd" << rdIdx << ", rd0;\n";
-      body << "    st.global.f32 [rd" << rdIdx << "], " << it->second << ";\n";
-    }
-  }
-
-  int maxFloatRegs = std::max(8, ra.nextFloat + 1);
-  int maxPredRegs = std::max(2, ra.nextPred + 1);
-
-  // PTX ISA version must be compatible with the target SM architecture.
-  // Mapping sourced from LLVM NVPTX getMinPTXVersionForSM() (2026).
-  // NOTE: Blackwell numbering is non-monotonic in PTX requirements:
-  //   sm_110 (11.0 family, Jetson Thor) needs PTX 9.0
-  //   sm_120/121 (12.x family, RTX 50xx) needs PTX 8.7/8.8
-  //   sm_100/103 (10.x family, B100/B200/B300) needs PTX 8.6/8.8
-  // So we use a switch on major version first, then minor.
-  const char* ptxVersion;
-  int smMajor = smVersion / 10;
-  int smMinor = smVersion % 10;
-  switch (smMajor) {
-    case 12:  // Blackwell consumer (RTX 50xx): sm_120->8.7, sm_121->8.8
-      ptxVersion = (smMinor >= 1) ? "8.8" : "8.7";
-      break;
-    case 11:  // Jetson Thor: sm_110->9.0
-      ptxVersion = "9.0";
-      break;
-    case 10:  // Blackwell datacenter (B100/B200/B300): sm_100/101->8.6, sm_103->8.8
-      ptxVersion = (smMinor >= 3) ? "8.8" : "8.6";
-      break;
-    case 9:   // Hopper: sm_90->7.8 (sm_90a needs 8.0 but we emit base sm_90)
-      ptxVersion = "7.8";
-      break;
-    case 8:   // Ampere/Ada: sm_80->7.0, sm_86->7.1, sm_87->7.4, sm_88->9.0, sm_89->7.8
-      if      (smMinor >= 9) ptxVersion = "7.8";
-      else if (smMinor == 8) ptxVersion = "9.0";  // sm_88 (future arch, per LLVM)
-      else if (smMinor >= 7) ptxVersion = "7.4";
-      else if (smMinor >= 6) ptxVersion = "7.1";
-      else                   ptxVersion = "7.0";
-      break;
-    case 7:   // Volta/Turing: sm_70->6.0, sm_72->6.1, sm_75->6.3
-      if      (smMinor >= 5) ptxVersion = "6.3";
-      else if (smMinor >= 2) ptxVersion = "6.1";
-      else                   ptxVersion = "6.0";
-      break;
-    case 6:   // Pascal: sm_60/61/62->5.0
-      ptxVersion = "5.0";
-      break;
-    default:  // Maxwell and older: sm_53->4.2, sm_50/52->4.1
-      ptxVersion = (smMinor >= 3) ? "4.2" : "4.1";
-      break;
-  }
-
+  const int smVersion = getSmVersion();
   std::ostringstream ptx;
-  ptx << ".version " << ptxVersion << "\n";
+  ptx << ".version " << ptxVersionForSm(smVersion) << "\n";
   ptx << ".target sm_" << smVersion << "\n";
   ptx << ".address_size 64\n\n";
 
-  // Kernel entry
   ptx << ".visible .entry ptx_fused_kernel(\n";
-  for (int i = 0; i < numInputParams; i++) {
-    ptx << "    .param .u64 in" << i << ",\n";
+  for (int j = 0; j < numArgs; ++j) ptx << "    .param .u64 a" << j << ",\n";
+  ptx << "    .param .s64 n,\n";
+  ptx << "    .param .s32 rank,\n";
+  ptx << "    .param .s32 flat,\n";
+  ptx << "    .param .align 8 .b8 shape[" << 8 * JIT_MAX_RANK << "]";
+  for (int j = 0; j < numArgs; ++j) {
+    ptx << ",\n    .param .align 8 .b8 st" << j << "[" << 8 * JIT_MAX_RANK << "]";
   }
-  for (int i = 0; i < numOutputParams; i++) {
-    ptx << "    .param .u64 out" << i << ",\n";
+  ptx << "\n) {\n";
+
+  ptx << "    .reg .pred ctl<3>;\n";
+  ptx << "    .reg .b32 cr<4>;\n";
+  ptx << "    .reg .b64 ix<8>;\n";
+  ptx << "    .reg .b64 adr<1>;\n";
+  ptx << "    .reg .b64 base<" << numArgs << ">;\n";
+  ptx << "    .reg .b64 off<" << numArgs << ">;\n";
+  ptx << "    .reg .f32 f<" << std::max(1, ra.nextFloat) << ">;\n";
+  ptx << "    .reg .pred p<" << std::max(1, ra.nextPred) << ">;\n\n";
+
+  // ix0 = linear index, ix1 = grid stride, ix2 = n
+  ptx << "    ld.param.s64 ix2, [n];\n";
+  ptx << "    ld.param.s32 cr0, [rank];\n";
+  ptx << "    ld.param.s32 cr1, [flat];\n";
+  ptx << "    setp.ne.s32 ctl0, cr1, 0;\n";
+  for (int j = 0; j < numArgs; ++j) {
+    ptx << "    ld.param.u64 base" << j << ", [a" << j << "];\n";
+    ptx << "    cvta.to.global.u64 base" << j << ", base" << j << ";\n";
   }
-  ptx << "    .param .s32 n\n";
-  ptx << ") {\n";
-
-  // Register declarations
-  ptx << "    .reg .pred p<" << maxPredRegs << ">;\n";
-  ptx << "    .reg .f32 f<" << maxFloatRegs << ">;\n";
-  ptx << "    .reg .b32 r<16>;\n";
-  ptx << "    .reg .b64 rd<" << (numInputParams + numOutputParams + 8) << ">;\n\n";
-
-  // Thread index computation: idx = blockIdx.x * blockDim.x + threadIdx.x
-  ptx << "    mov.u32 r0, %ctaid.x;\n";
-  ptx << "    mov.u32 r1, %ntid.x;\n";
-  ptx << "    mov.u32 r2, %tid.x;\n";
-  ptx << "    mad.lo.s32 r3, r0, r1, r2;\n";
-
-  // Bounds check
-  ptx << "    ld.param.s32 r4, [n];\n";
-  ptx << "    setp.ge.s32 p0, r3, r4;\n";
-  ptx << "    @p0 bra EXIT;\n\n";
-
-  // Compute byte offset: r3 * 4 (sizeof float)
-  ptx << "    cvt.u64.u32 rd0, r3;\n";
-  ptx << "    shl.b64 rd0, rd0, 2;\n\n";
+  ptx << "    mov.u32 cr2, %ctaid.x;\n";
+  ptx << "    mov.u32 cr3, %ntid.x;\n";
+  ptx << "    mul.wide.u32 ix0, cr2, cr3;\n";
+  ptx << "    mov.u32 cr2, %tid.x;\n";
+  ptx << "    cvt.u64.u32 ix7, cr2;\n";
+  ptx << "    add.s64 ix0, ix0, ix7;\n";
+  ptx << "    mov.u32 cr2, %nctaid.x;\n";
+  ptx << "    mul.wide.u32 ix1, cr3, cr2;\n";
+  ptx << "LOOP:\n";
+  ptx << "    setp.ge.s64 ctl1, ix0, ix2;\n";
+  ptx << "    @ctl1 bra EXIT;\n";
+  ptx << "    @ctl0 bra FLAT;\n";
+  // Innermost-first decomposition of the linear index over rank dimensions.
+  ptx << "    mov.b64 ix3, ix0;\n";
+  for (int j = 0; j < numArgs; ++j) ptx << "    mov.b64 off" << j << ", 0;\n";
+  for (int k = 0; k < JIT_MAX_RANK; ++k) {
+    ptx << "    setp.le.s32 ctl2, cr0, " << k << ";\n";
+    ptx << "    @ctl2 bra OFFS;\n";
+    ptx << "    ld.param.s64 ix4, [shape+" << 8 * k << "];\n";
+    ptx << "    rem.s64 ix5, ix3, ix4;\n";
+    ptx << "    div.s64 ix3, ix3, ix4;\n";
+    for (int j = 0; j < numArgs; ++j) {
+      ptx << "    ld.param.s64 ix6, [st" << j << "+" << 8 * k << "];\n";
+      ptx << "    mad.lo.s64 off" << j << ", ix5, ix6, off" << j << ";\n";
+    }
+  }
+  ptx << "    bra OFFS;\n";
+  ptx << "FLAT:\n";
+  for (int j = 0; j < numArgs; ++j) ptx << "    mov.b64 off" << j << ", ix0;\n";
+  ptx << "OFFS:\n";
   ptx << body.str();
-  ptx << "\nEXIT:\n";
+  ptx << "    add.s64 ix0, ix0, ix1;\n";
+  ptx << "    bra LOOP;\n";
+  ptx << "EXIT:\n";
   ptx << "    ret;\n";
   ptx << "}\n";
 
+  result.numArgs = 2 * numArgs + 4;
   return ptx.str();
 }
 
@@ -836,18 +741,48 @@ bool PtxGraphBackend::compileSegment(GraphSegment& seg, NativeSlot* slots,
                                       int totalSlots,
                                       int* requestedOutputSlotIndices,
                                       int numRequestedOutputs) {
+  auto decline = [&](const std::string& reason) {
+    CompilationAuditEntry entry;
+    entry.slotIndex = seg.def.startSlot;
+    entry.wasCompiled = false;
+    entry.reason = reason;
+    lastCompilationAudit_ = {entry};
+    DSP_DIAG(COMPILE, "PtxGraphBackend: segment [%d-%d] declined: %s",
+             seg.def.startSlot, seg.def.endSlot, reason.c_str());
+    return false;
+  };
+
   // Admission precedes cache hits, code generation, and module loading.
   std::string dtypeReason;
   if (!jitValidateFloatTensorBindings(slots, seg.def.startSlot, seg.def.endSlot,
                                      externalInputs, numExternalInputs,
                                      outputSlots, totalOutputSlots, dtypeReason)) {
-    CompilationAuditEntry entry;
-    entry.slotIndex = seg.def.startSlot;
-    entry.wasCompiled = false;
-    entry.reason = dtypeReason;
-    lastCompilationAudit_ = {entry};
-    DSP_DIAG(COMPILE, "PtxGraphBackend: %s", dtypeReason.c_str());
-    return false;
+    return decline(dtypeReason);
+  }
+
+  JitSegmentPlan plan;
+  std::string planReason;
+  if (!jitPlanSegment(slots, seg.def.startSlot, seg.def.endSlot, totalSlots,
+                      requestedOutputSlotIndices, numRequestedOutputs, plan, planReason)) {
+    return decline(planReason);
+  }
+  JitCompiledKernel compiled;
+  jitAppendArgMap(plan, compiled);
+  // Large fused segments can exceed kernel parameter space; the driver would
+  // reject the module at load time.
+  if (jitKernelParamBytes(compiled.argMap.size()) > JIT_MAX_KERNEL_PARAM_BYTES) {
+    return decline("kernel needs " + std::to_string(jitKernelParamBytes(compiled.argMap.size())) +
+                   " parameter bytes for " + std::to_string(compiled.argMap.size()) +
+                   " tensors; limit is " + std::to_string(JIT_MAX_KERNEL_PARAM_BYTES));
+  }
+  {
+    JitLaunchLayout layout;
+    std::string layoutReason;
+    if (!jitBuildLaunchLayout(slots, seg.def.startSlot, seg.def.endSlot, compiled.argMap,
+                              externalInputs, numExternalInputs, outputSlots, totalOutputSlots,
+                              layout, layoutReason)) {
+      return decline(layoutReason);
+    }
   }
 
   // ── Device management (mirrors TritonGraphBackend::compileSegment) ─────────
@@ -872,41 +807,17 @@ bool PtxGraphBackend::compileSegment(GraphSegment& seg, NativeSlot* slots,
     }
   }
 
-  JitCompiledKernel compiled;
-
-  std::string ptxSrc = generatePtx(slots, seg.def.startSlot, seg.def.endSlot,
-                                     externalInputs, numExternalInputs,
-                                     outputSlots, totalOutputSlots, compiled);
-
+  std::string ptxSrc = generatePtx(slots, seg.def.startSlot, seg.def.endSlot, plan, compiled);
   if (ptxSrc.empty()) {
-    DSP_DIAG(COMPILE, "PtxGraphBackend: PTX generation failed for segment [%d-%d]",
-             seg.def.startSlot, seg.def.endSlot);
-    return false;
+    return decline("PTX generation failed (an op has no eager-exact PTX lowering)");
   }
 
-  // Guard against kernel argument list sizes that exceed device limits.
-  // PTX backend currently passes each external/input pointer as a distinct
-  // kernel parameter. Large fused segments can exceed kernel param space
-  // (commonly 4KB), causing driver-side PTX JIT failures at module load.
-  {
-    constexpr size_t kConservativeMaxKernelParamBytes = 4096;
-    size_t paramBytes = compiled.argMap.size() * sizeof(void*) + sizeof(int);
-    if (paramBytes > kConservativeMaxKernelParamBytes) {
-      DSP_DIAG(COMPILE, "PtxGraphBackend: segment [%d-%d] requires %zu kernel-arg bytes, exceeds limit %zu, skipping",
-                seg.def.startSlot, seg.def.endSlot, paramBytes, kConservativeMaxKernelParamBytes);
-      return false;
-    }
-  }
-
-  // Build audit
+  // Build audit: generation succeeded, so every slot was lowered.
   for (int i = seg.def.startSlot; i <= seg.def.endSlot; i++) {
     CompilationAuditEntry entry;
     entry.slotIndex = i;
     entry.opName = slots[i].ident.opName;
-    entry.wasCompiled = isNvrtcJittable(getOpCategoryFromName(slots[i].ident.opName));
-    if (!entry.wasCompiled) {
-      entry.reason = "unmappable op (not in OpCategoryTable or not NVRTC-jittable)";
-    }
+    entry.wasCompiled = true;
     compiled.audit.push_back(entry);
   }
 
@@ -970,4 +881,3 @@ std::vector<CompilationAuditEntry> PtxGraphBackend::getLastCompilationAudit() co
 
 }  // namespace graph
 }  // namespace sd
-

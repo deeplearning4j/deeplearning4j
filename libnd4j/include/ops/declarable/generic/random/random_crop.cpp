@@ -68,7 +68,10 @@ DECLARE_TYPES(random_crop) {
 
   getOpDescriptor()->setAllowedInputTypes(ANY)->setAllowedOutputTypes({ALL_FLOATS});
 
-  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_DATA_DEPENDENT);
+  // STATEFUL: the crop offset is drawn from the context generator (helpers' context.getRng()),
+  // so executioners bind the framework generator and DSP plans treat it as a random slot.
+  getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_DATA_DEPENDENT |
+                               OP_TRAIT_STATEFUL);
 }
 }  // namespace ops
 }  // namespace sd

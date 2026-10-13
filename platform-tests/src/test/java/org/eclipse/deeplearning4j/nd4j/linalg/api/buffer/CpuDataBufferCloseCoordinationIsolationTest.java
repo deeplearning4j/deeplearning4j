@@ -30,20 +30,17 @@ import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.factory.Nd4jBackend;
 import org.nd4j.nativeblas.OpaqueDataBuffer;
 
-import java.lang.reflect.Method;
-
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class CpuDataBufferCloseCoordinationIsolationTest extends BaseNd4jTestWithBackends {
 
     private static OpaqueDataBuffer getOpaqueDataBuffer(DataBuffer buffer) {
-        try {
-            Method method = buffer.getClass().getMethod("getOpaqueDataBuffer");
-            return (OpaqueDataBuffer) method.invoke(buffer);
-        } catch (Exception e) {
-            throw new RuntimeException("Unable to access OpaqueDataBuffer for " + buffer.getClass().getName(), e);
+        OpaqueDataBuffer opaque = buffer.opaqueBuffer();
+        if (opaque == null) {
+            throw new IllegalStateException("No OpaqueDataBuffer attached to " + buffer.getClass().getName());
         }
+        return opaque;
     }
 
     @ParameterizedTest

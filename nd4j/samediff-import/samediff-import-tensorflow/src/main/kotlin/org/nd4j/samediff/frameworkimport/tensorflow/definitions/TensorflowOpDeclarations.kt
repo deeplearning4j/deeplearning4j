@@ -94,13 +94,16 @@ val elementWiseTransformOps = mapOf(
 )
 
 
+// Sum/Prod/Min/Max are intentionally NOT in this map: TensorflowReduceOps.kt's
+// PreImportHooks (TFReduceSum/TFReduceMax/TFReduceMin/TFReduceProd) handle them so that
+// an explicit-but-empty TF "reduction_indices" tensor can be resolved to sd.identity()
+// (TF noop semantics) at the import layer, instead of leaking that framework-specific
+// convention into the native reduce_sum/max/min/prod ops (whose contract is: empty
+// dimensions always means "reduce all", matching the no-axis-arg-at-all case). Leaving
+// these op names registered here would also build an unused generic mapping before the
+// hook even runs. "Mean" has no such hook (out of scope here) and keeps the generic path.
 val reduceOps = mapOf(
-        "Mean" to "reduce_mean",
-        "Prod" to "reduce_prod",
-        "Sum" to "reduce_sum",
-        "Min" to "reduce_min",
-        "Max" to "reduce_max",
-
+        "Mean" to "reduce_mean"
         )
 
 
@@ -528,7 +531,7 @@ val tensorArrayV3 = TensorflowMappingProcess(
         //due to this adding variables from attributes that aren't in the original op we need to override the behavior
         variableResolutionType = MapperNamespace.VariableResolutionType.OVERRIDE,
         inputFrameworkOpName = "TensorArrayV3",
-        tensorMappingRules = listOf(mappingListNDArrays(mutableMapOf("input" to "size"))),
+        tensorMappingRules = listOf(mappingListNDArrays(mutableMapOf("height" to "size"))),
         attributeMappingRules = listOf(valueMapping(mutableMapOf("importDataType" to "dtype")),
         )
 )
@@ -540,7 +543,7 @@ val mergeadd = TensorflowMappingProcess(
         opName = "mergeadd",
         inputFrameworkOpName = "AccumulateNV2",
         variableResolutionType = MapperNamespace.VariableResolutionType.DIRECT,
-        tensorMappingRules = listOf(mappingListNDArrays(mutableMapOf("i" to "inputs"))),
+        tensorMappingRules = listOf(mappingListNDArrays(mutableMapOf("input" to "inputs"))),
         attributeMappingRules = listOf( booleanConstant(inputName = "inPlace",constantValue = false,argumentIndex = 0)[0]))
 
 /**
@@ -1074,7 +1077,7 @@ val fill = TensorflowMappingProcess(
         opMappingRegistry = tensorflowOpRegistry,
         attributeMappingRules = listOf(convertNDArrayInputToNumericalAttr(mutableMapOf("value" to "value")),
                 valueMapping(mutableMapOf("dtype" to "T"))),
-        tensorMappingRules = listOf(mappingNDArrayInputs(mutableMapOf("shape" to "dims","outputs" to "value")))
+        tensorMappingRules = listOf(mappingNDArrayInputs(mutableMapOf("shape" to "dims","fillValue" to "value")))
 )
 
 
@@ -1786,7 +1789,7 @@ val resizeArea = multipleNameMapping(inputFrameworkOpNames = listOf("ResizeArea"
 
 val resizeBiCubic = multipleNameMapping(inputFrameworkOpNames = listOf("ResizeBicubic"),opName = "resize_bicubic",
         attributeMappingRules = listOf(valueMapping(mutableMapOf("alignCorners" to "align_corners","alignPixelCenters" to "half_pixel_centers"))),
-        tensorNames = mutableMapOf("image" to "images","newImageSize" to "size"),tensorflowOpRegistry = tensorflowOpRegistry)
+        tensorNames = mutableMapOf("image" to "images","size" to "size"),tensorflowOpRegistry = tensorflowOpRegistry)
 
 val resizeBiLinear = multipleNameMapping(inputFrameworkOpNames = listOf("ResizeBilinear"),opName = "resize_bilinear",
         attributeMappingRules = listOf(valueMapping(mutableMapOf("alignCorners" to "align_corners","halfPixelCenter" to "half_pixel_centers"))),
@@ -1813,7 +1816,7 @@ val reverseSequence = multipleNameMapping(inputFrameworkOpNames = listOf("Revers
 
 val roll = multipleNameMapping(inputFrameworkOpNames = listOf("Roll"),opName = "roll",
         attributeMappingRules = listOf(ndarrayToIntList(mutableMapOf("shift" to "shift"))),
-        tensorNames = mutableMapOf("input" to "input","dimensions" to "axis","shiftsI" to "shift")
+        tensorNames = mutableMapOf("input" to "input","axesInput" to "axis","shiftsInput" to "shift")
         ,tensorflowOpRegistry = tensorflowOpRegistry)
 
 //TODO: verify usingLocking property, it's not showing up in descriptors
@@ -1918,7 +1921,7 @@ val selectV2 = mapTensorNamesWithOp(inputFrameworkOpName = "SelectV2",opName = "
         ,tensorflowOpRegistry = tensorflowOpRegistry)
 
 val segmentMean = multipleNameMapping(inputFrameworkOpNames = listOf("SegmentMean"),opName = "segment_mean",
-        tensorNames = mutableMapOf("input" to "data","idxSegments" to "segment_ids"),tensorflowOpRegistry = tensorflowOpRegistry)
+        tensorNames = mutableMapOf("input" to "data","indices" to "segment_ids"),tensorflowOpRegistry = tensorflowOpRegistry)
 
 val segmentMin = multipleNameMapping(inputFrameworkOpNames = listOf("SegmentMin"),opName = "segment_min",
         tensorNames = mutableMapOf("input" to "data","idxSegments" to "segment_ids"),tensorflowOpRegistry = tensorflowOpRegistry)
@@ -1967,12 +1970,13 @@ val shapeN = TensorflowMappingProcess(inputFrameworkOpName = "ShapeN",opName = "
         passThroughNDArrayInputs()),
         attributeMappingRules = booleanConstant(inputName = "inPlace",constantValue = false,argumentIndex =  0),opMappingRegistry = tensorflowOpRegistry)
 
+//TF Softmax normalizes over the last axis of logits of any rank: INT_ARG(0) = -1 (the op wraps negative axes)
 val softMax = mapTensorNamesWithOp(inputFrameworkOpName = "Softmax",opName = "softmax",tensorNames = mutableMapOf("input" to "logits"),attributeMappingRules =
 listOf(argDescriptorConstant(
         listOf(
                 ArgDescriptor {
-                        name = "dimension"
-                        int64Value = 1
+                        name = "dimensions"
+                        int64Value = -1
                         argType = OpNamespace.ArgDescriptor.ArgType.INT64
                         argIndex = 0
                 },
@@ -2126,8 +2130,9 @@ val svd = TensorflowMappingProcess(
         inputFrameworkOpName = "Svd",
         opMappingRegistry = tensorflowOpRegistry,
         tensorMappingRules = listOf(mappingNDArrayInputs(mutableMapOf("input" to "input"))),
-        attributeMappingRules = listOf(valueMapping(mutableMapOf("computeUv" to "compute_uv","fullUV" to "full_matrices")),
-                invertBooleanNumber(mutableMapOf("calcUV" to "compute_uv","fullUV" to "full_matrices")),
+        //svd reads INT_ARG(0) fullUV, INT_ARG(1) calcUV, INT_ARG(2) switchNum and no B_ARG: the boolean
+        //attributes become the integer flags (a bool attribute converts to the INT64 descriptor of that name)
+        attributeMappingRules = listOf(invertBooleanNumber(mutableMapOf("fullUV" to "full_matrices","calcUV" to "compute_uv")),
                 intConstant(inputName = "switchNum",constantValue = 16,argumentIndex = 2)[0])
 )
 
@@ -2296,7 +2301,7 @@ val topkV2 = multipleNameMapping(inputFrameworkOpNames = listOf("TopKV2"),opName
 val transpose = mapTensorNamesWithOp(
         inputFrameworkOpName = "Transpose",
         opName = "transpose",
-        tensorNames = mutableMapOf("input" to "x","permuteDims" to "perm"),
+        tensorNames = mutableMapOf("input" to "x","permutationVector" to "perm"),
         attributeMappingRules = listOf(valueMapping(mutableMapOf("dtype" to "T")))
         ,tensorflowOpRegistry = tensorflowOpRegistry)
 
@@ -2444,6 +2449,97 @@ object TensorflowOpDeclarations {
 }
 
 
+//x-prefixed binary math: x -> input, y -> y like the pairwise transforms; the C++ ops read no B_ARG and declare no inPlace
+val xdivy = mapTensorNamesWithOp(inputFrameworkOpName = "Xdivy",opName = "xdivy",
+        tensorNames = mutableMapOf("input" to "x","y" to "y"),
+        tensorflowOpRegistry = tensorflowOpRegistry)
+
+val xlogy = mapTensorNamesWithOp(inputFrameworkOpName = "Xlogy",opName = "xlogy",
+        tensorNames = mutableMapOf("input" to "x","y" to "y"),
+        tensorflowOpRegistry = tensorflowOpRegistry)
+
+val xlog1py = mapTensorNamesWithOp(inputFrameworkOpName = "Xlog1py",opName = "xlog1py",
+        tensorNames = mutableMapOf("input" to "x","y" to "y"),
+        tensorflowOpRegistry = tensorflowOpRegistry)
+
+//activation gradients: the forward value/features feed input, the incoming gradient feeds epsilon (gradO for relu6_bp)
+val sigmoidGrad = mapTensorNamesWithOp(inputFrameworkOpName = "SigmoidGrad",opName = "sigmoid_bp",
+        tensorNames = mutableMapOf("input" to "y","epsilon" to "dy"),
+        tensorflowOpRegistry = tensorflowOpRegistry)
+
+val tanhGrad = mapTensorNamesWithOp(inputFrameworkOpName = "TanhGrad",opName = "tanh_bp",
+        tensorNames = mutableMapOf("input" to "y","epsilon" to "dy"),
+        tensorflowOpRegistry = tensorflowOpRegistry)
+
+val softplusGrad = mapTensorNamesWithOp(inputFrameworkOpName = "SoftplusGrad",opName = "softplus_bp",
+        tensorNames = mutableMapOf("input" to "features","epsilon" to "gradients"),
+        tensorflowOpRegistry = tensorflowOpRegistry)
+
+val softsignGrad = mapTensorNamesWithOp(inputFrameworkOpName = "SoftsignGrad",opName = "softsign_bp",
+        tensorNames = mutableMapOf("input" to "features","epsilon" to "gradients"),
+        tensorflowOpRegistry = tensorflowOpRegistry)
+
+val leakyReluGrad = mapTensorNamesWithOp(inputFrameworkOpName = "LeakyReluGrad",opName = "lrelu_bp",
+        tensorNames = mutableMapOf("input" to "features","epsilon" to "gradients"),
+        attributeMappingRules = listOf(valueMapping(mutableMapOf("alpha" to "alpha"))),
+        tensorflowOpRegistry = tensorflowOpRegistry)
+
+val lrnGrad = mapTensorNamesWithOp(inputFrameworkOpName = "LRNGrad",opName = "lrn_bp",
+        tensorNames = mutableMapOf("input" to "input_image","gradO" to "input_grads"),
+        attributeMappingRules = listOf(valueMapping(mutableMapOf("depth" to "depth_radius")),
+                valueMapping(mutableMapOf("bias" to "bias")),
+                valueMapping(mutableMapOf("alpha" to "alpha")),
+                valueMapping(mutableMapOf("beta" to "beta"))),
+        tensorflowOpRegistry = tensorflowOpRegistry)
+
+val reluGrad = mapTensorNamesWithOp(inputFrameworkOpName = "ReluGrad",opName = "relu_bp",
+        tensorNames = mutableMapOf("input" to "features","epsilon" to "gradients"),
+        attributeMappingRules = doubleConstant(inputName = "scalar",constantValue = 0.0,argumentIndex = 0),
+        tensorflowOpRegistry = tensorflowOpRegistry)
+
+val eluGrad = mapTensorNamesWithOp(inputFrameworkOpName = "EluGrad",opName = "elu_bp",
+        tensorNames = mutableMapOf("input" to "outputs","epsilon" to "gradients"),
+        attributeMappingRules = doubleConstant(inputName = "alpha",constantValue = 1.0,argumentIndex = 0),
+        tensorflowOpRegistry = tensorflowOpRegistry)
+
+val relu6Grad = mapTensorNamesWithOp(inputFrameworkOpName = "Relu6Grad",opName = "relu6_bp",
+        tensorNames = mutableMapOf("input" to "features","gradO" to "gradients"),
+        attributeMappingRules = doubleConstant(inputName = "cutoff",constantValue = 6.0,argumentIndex = 0),
+        tensorflowOpRegistry = tensorflowOpRegistry)
+
+val seluGrad = mapTensorNamesWithOp(inputFrameworkOpName = "SeluGrad",opName = "selu_bp",
+        tensorNames = mutableMapOf("input" to "outputs","epsilon" to "gradients"),
+        tensorflowOpRegistry = tensorflowOpRegistry)
+
+val einsum = mapTensorNamesWithOp(inputFrameworkOpName = "Einsum",opName = "einsum",
+        tensorNames = mutableMapOf("input" to "inputs"),
+        attributeMappingRules = listOf(valueMapping(mutableMapOf("equation" to "equation"))),
+        tensorflowOpRegistry = tensorflowOpRegistry)
+
+val qr = mapTensorNamesWithOp(inputFrameworkOpName = "Qr",opName = "qr",
+        tensorNames = mutableMapOf("input" to "input"),
+        attributeMappingRules = listOf(valueMapping(mutableMapOf("fullMatrices" to "full_matrices"))),
+        tensorflowOpRegistry = tensorflowOpRegistry)
+
+val eig = mapTensorNamesWithOp(inputFrameworkOpName = "Eig",opName = "eig",
+        tensorNames = mutableMapOf("input" to "input"),
+        tensorflowOpRegistry = tensorflowOpRegistry)
+
+//Snapshot and PreventGradient pass their input through like Identity / StopGradient
+val snapshot = mapTensorNamesWithOp(inputFrameworkOpName = "Snapshot",opName = "identity",
+        tensorNames = mutableMapOf("input" to "input"),
+        attributeMappingRules = booleanConstant(inputName = "inPlace",constantValue = false,argumentIndex = 0),
+        tensorflowOpRegistry = tensorflowOpRegistry)
+
+val preventGradient = mapTensorNamesWithOp(inputFrameworkOpName = "PreventGradient",opName = "stop_gradient",
+        tensorNames = mutableMapOf("input" to "input"),
+        attributeMappingRules = booleanConstant(inputName = "inPlace",constantValue = false,argumentIndex = 0),
+        tensorflowOpRegistry = tensorflowOpRegistry)
+
+val reverseV2Legacy = mapTensorNamesWithOp(inputFrameworkOpName = "ReverseV2",opName = "reverse_v2",
+        tensorNames = mutableMapOf("input" to "tensor","dimensions" to "axis"),
+        attributeMappingRules = booleanConstant(inputName = "isLegacy",constantValue = false,argumentIndex = 0),
+        tensorflowOpRegistry = tensorflowOpRegistry)
 
 val declarations = TensorflowOpDeclarations
 

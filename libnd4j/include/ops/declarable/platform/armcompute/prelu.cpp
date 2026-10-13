@@ -29,7 +29,7 @@ namespace ops {
 namespace platforms {
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_IMPL(prelu, ENGINE_CPU) {
+PLATFORM_IMPL(prelu, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto alpha = INPUT_VARIABLE(1);  // PReLU alpha parameters
   auto output = OUTPUT_VARIABLE(0);
@@ -85,7 +85,7 @@ PLATFORM_IMPL(prelu, ENGINE_CPU) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(prelu, ENGINE_CPU) {
+PLATFORM_CHECK(prelu, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto alpha = INPUT_VARIABLE(1);
   auto output = OUTPUT_VARIABLE(0);

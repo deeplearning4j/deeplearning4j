@@ -270,6 +270,22 @@ public class DynamicShapePlan implements Closeable {
      * targetDeviceId=-1, meaning "use current thread's device").</p>
      */
     public void assignDevices() {
+        assignDevices(false);
+    }
+
+    /**
+     * Auto-assign target devices, as {@link #assignDevices()}, with the fit-aware
+     * single-device shortcut optionally disabled.
+     *
+     * @param forceShard when true, skip the "whole plan fits one device" check (see
+     *                   {@link #assignDevices(Map, boolean)}) and always run the
+     *                   proportional band-fill across every discovered device. Exists
+     *                   for callers (e.g. {@code SameDiff#setForceMultiGpuSharding})
+     *                   that must exercise the real cross-device split/migrate/replay
+     *                   path on a plan that would otherwise comfortably fit one GPU.
+     *                   Default (via {@link #assignDevices()}) is false: fit-aware.
+     */
+    public void assignDevices(boolean forceShard) {
         int numDevices;
         try {
             numDevices = NativeOpsHolder.getInstance().getDeviceNativeOps().getAvailableDevices();
@@ -323,7 +339,7 @@ public class DynamicShapePlan implements Closeable {
         if (freeMemory.isEmpty()) return;
         MultiGpuTracer.traceParallelExec("device-discovery",
                 "found " + numDevices + " devices, " + freeMemory.size() + " usable");
-        assignDevices(freeMemory);
+        assignDevices(freeMemory, forceShard);
     }
 
     /**
@@ -335,6 +351,27 @@ public class DynamicShapePlan implements Closeable {
      * @param deviceMemoryBudgets map of deviceId to available bytes for computation
      */
     public void assignDevices(Map<Integer, Long> deviceMemoryBudgets) {
+        assignDevices(deviceMemoryBudgets, false);
+    }
+
+    /**
+     * Assign target devices using provided memory budgets per device, as
+     * {@link #assignDevices(Map)}, with the fit-aware single-device shortcut
+     * optionally disabled.
+     *
+     * <p>Explicit per-device budgets (as already passed by every direct caller of
+     * {@link #assignDevices(Map)}, including tests forcing a split via tiny budgets
+     * like {@code Map.of(0, 1L, 1, 1L)}) are unaffected by {@code forceShard=false}:
+     * a genuinely tiny budget already fails the fit check on its own. {@code
+     * forceShard=true} exists for the no-arg/automatic path (see {@link
+     * #assignDevices(boolean)}), which discovers real, multi-gigabyte free memory —
+     * there, skipping the fit check is the only way to force the proportional split
+     * on a plan that actually fits.</p>
+     *
+     * @param deviceMemoryBudgets map of deviceId to available bytes for computation
+     * @param forceShard          when true, skip the "whole plan fits one device" check
+     */
+    public void assignDevices(Map<Integer, Long> deviceMemoryBudgets, boolean forceShard) {
         if (deviceMemoryBudgets == null || deviceMemoryBudgets.isEmpty()
                 || slots == null || slots.length == 0) return;
 
@@ -540,6 +577,72 @@ public class DynamicShapePlan implements Closeable {
             effectiveTotalBytes += Math.max(slotBytes[s], avgUnpinnedBytes);
         }
 
+        // WHOLE-PLAN-FITS-THE-FIRST-BAND short-circuit (byte-aware only — this must
+        // never engage for the count-proportional fallback below, which legitimately
+        // spreads small symbolic-weight budgets like {0:1,1:8} across every device).
+        // The proportional loop below sizes each non-last device's band as a SHARE of
+        // the plan's total bytes (cumulativeMem/totalMem * effectiveTotalBytes), which
+        // is always strictly less than the plan's full size whenever more than one
+        // device is present. A plan that cannot be subdivided below one slot (most
+        // obviously a single-slot plan, where effectiveTotalBytes IS that one slot's
+        // cost) therefore always overflows every non-last device's band on its very
+        // first slot and free-falls, device after device, until it lands on whichever
+        // device happens to be LAST — even when the first (resident/largest) device
+        // could hold the entire plan many times over. Fix: if the whole byte-known,
+        // unpinned plan fits within the first sorted device's own real budget, place
+        // it there in full and leave every other device's band empty — bands still
+        // fill in device order, but a plan that fits the first band must stay there.
+        long firstDeviceBudget = sorted.get(0).getValue();
+        // CAPTURE-HEADROOM MARGIN for the single-device fit decision: native graph
+        // capture (cudagraph.cu pre-capture check, see the capture-capacity gate note
+        // above) requires ~20% of a device's budget free at capture time. A plan judged
+        // to "fit" must leave that margin, not exactly fill the budget, or it stays on
+        // one device only to fail capture there. This margin applies ONLY to the
+        // single-device fit check below — it must never feed into the proportional
+        // band-fill, which already has its own (reverted, see the NOTE below) history
+        // with margins computed from unknown pre-warmup shapes.
+        final double CAPTURE_HEADROOM_FACTOR = 1.2;
+        long firstDeviceBudgetWithHeadroom = (long) (firstDeviceBudget / CAPTURE_HEADROOM_FACTOR);
+
+        // KNOWN-FOOTPRINT FIT CHECK (byte-aware AND pre-warmup unknown-shape cases
+        // alike): the plan's resident constants/variables are known at compile time via
+        // getExternalInputBytes(), independent of warmup, and effectiveTotalBytes adds
+        // whatever slot-output sizes ARE known (zero pre-warmup, real after a
+        // reassignDevices() warmup pass). Their sum is the plan's entire known memory
+        // requirement. If that fits the anchor device's own budget (minus headroom),
+        // auto-sharding buys nothing but cross-device migrations for a model that was
+        // always going to live on one GPU — place every slot there and leave every
+        // other device's band empty. A plan that has NEITHER known external-input bytes
+        // NOR known slot bytes has a known footprint of exactly zero, which trivially
+        // "fits" too: there is nothing yet to prove it needs more than one device, and
+        // the real limiter — resident weight size once materialized — is still caught
+        // by this same check the moment externalInputBytes is non-trivial (the fpna and
+        // Gemma-prefill production cases this guards: large resident weights that
+        // exceed the anchor device's own budget correctly fall through to the
+        // proportional band logic below, same as before this check existed).
+        long knownExternalInputBytes = 0L;
+        for (long bytes : externalInputBytes) {
+            if (bytes > 0) knownExternalInputBytes += bytes;
+        }
+        long knownFootprintBytes = knownExternalInputBytes + effectiveTotalBytes;
+        if (!forceShard && knownFootprintBytes <= firstDeviceBudgetWithHeadroom) {
+            int firstDeviceId = sorted.get(0).getKey();
+            for (int s = 0; s < slots.length; s++) {
+                slots[s].setTargetDeviceId(firstDeviceId);
+            }
+            computeNumDistinctDevices();
+            log.debug("Device placement: whole plan ({} known footprint bytes = {} external-input + "
+                            + "{} slot-output) fits device {}'s {} MB budget (20% capture headroom "
+                            + "reserved) — staying there, {} trailing device(s) left empty",
+                    knownFootprintBytes, knownExternalInputBytes, effectiveTotalBytes, firstDeviceId,
+                    firstDeviceBudget / (1024 * 1024), sorted.size() - 1);
+            return;
+        } else if (forceShard && knownFootprintBytes <= firstDeviceBudgetWithHeadroom) {
+            log.debug("Device placement: whole plan ({} known footprint bytes) fits device {}'s {} MB "
+                            + "budget, but forceShard=true — proportionally sharding anyway",
+                    knownFootprintBytes, sorted.get(0).getKey(), firstDeviceBudget / (1024 * 1024));
+        }
+
         long cumulativeMem = 0L;
         long assignedBytes = 0L;
         long unpinnedAssignedTotal = 0L;
@@ -727,12 +830,23 @@ public class DynamicShapePlan implements Closeable {
      * Resets all slot assignments to default (-1) before re-running assignDevices().
      */
     public void reassignDevices() {
+        reassignDevices(false);
+    }
+
+    /**
+     * Re-run device assignment with fresh memory budgets, as {@link #reassignDevices()},
+     * with the fit-aware single-device shortcut optionally disabled.
+     *
+     * @param forceShard when true, skip the "whole plan fits one device" check (see
+     *                   {@link #assignDevices(boolean)}) on the re-run
+     */
+    public void reassignDevices(boolean forceShard) {
         if (slots == null || slots.length == 0) return;
         // Reset all slots to default device
         for (DynamicShapeSlot slot : slots) {
             slot.setTargetDeviceId(-1);
         }
-        assignDevices(); // Re-runs with fresh memory budgets
+        assignDevices(forceShard); // Re-runs with fresh memory budgets
     }
 
     /**

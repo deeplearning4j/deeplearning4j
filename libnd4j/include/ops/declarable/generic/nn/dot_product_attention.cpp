@@ -98,7 +98,9 @@ CUSTOM_OP_IMPL(dot_product_attention, 3, -1, false, 0, 2) {
     // which become ~0 after softmax. Keep positions are unchanged.
     // Using 3.4028235e+38f (-FLT_MAX when subtracted) instead of 1e9 because with many
     // padding positions, 1e9 is insufficient and leaks residual signal through softmax.
-    auto* maskComplement = new NDArray(1.0 - *reshapedMask);
+    // operator-(scalar, NDArray&) returns a new owned array: take it as is. NDArray(NDArray*) would make an
+    // uninitialized array of the same shape instead, and the mask would read garbage.
+    NDArray* maskComplement = 1.0 - *reshapedMask;
     *maskComplement *= 3.4028235e+38f;
     weights->applyTrueBroadcast(sd::BroadcastOpsTuple::Subtract(), maskComplement, weights, false);
     delete reshapedMask;
@@ -211,7 +213,8 @@ CUSTOM_OP_IMPL(dot_product_attention_bp, 4, 3, false, 0, 1) {
     // We subtract (1 - mask) * 3.4028235e+38f to push skipped positions to -FLT_MAX
     // Using 3.4028235e+38f instead of 1e9 because with many padding positions,
     // 1e9 is insufficient and leaks residual signal through softmax.
-    auto* maskComplement = new NDArray(1.0 - *reshapedMask);
+    // operator-(scalar, NDArray&) returns a new owned array (see the forward op)
+    NDArray* maskComplement = 1.0 - *reshapedMask;
     *maskComplement *= 3.4028235e+38f;
     preSoftmax.applyTrueBroadcast(sd::BroadcastOpsTuple::Subtract(), maskComplement, &preSoftmax, false);
     delete maskComplement;

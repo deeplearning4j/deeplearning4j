@@ -50,9 +50,17 @@ SD_HOST void tearKernelGeneric(dim3 &launchDims, cudaStream_t *stream, void *vx,
                                Pointer *targets, LongType  *zShapeInfo, LongType  *tadShapeInfo,
                                LongType  *tadOffsets);
 
+// Applies a precomputed shuffle permutation as two parallel passes: every moved slot is packed into
+// scratch from its source slot, then unpacked into its destination slot, so no slot is read after it
+// is written. A slot is one TAD, or one element when the TAD offsets are null (shape info is then the
+// whole rank-1 array). Slot ids below xSlots address x; the rest address z at (slot - xSlots).
+// sourceSlots/destinationSlots/scratch are device memory; no launch when moveCount * slotLength is 0.
 template <typename T>
-SD_HOST void shuffleKernelGeneric(dim3 &launchDims, cudaStream_t *stream, void **vdX, LongType **xShapeInfo,
-                                  void **vdZ, int N, int *shuffleMap, LongType **tadOnlyShapeInfo, LongType **tadOffsets);
+SD_HOST void shuffleKernelGeneric(dim3 &launchDims, cudaStream_t *stream, void *vx, const LongType *xSlotShapeInfo,
+                                  const LongType *xTadOffsets, void *vz, const LongType *zSlotShapeInfo,
+                                  const LongType *zTadOffsets, LongType xSlots, const LongType *sourceSlots,
+                                  const LongType *destinationSlots, LongType moveCount, LongType slotLength,
+                                  void *scratch);
 
 template <typename T>
 SD_HOST void convertHalfsToGeneric(dim3 &launchDims, cudaStream_t *stream, half *dx, LongType n, void *dz);
@@ -75,10 +83,14 @@ SD_HOST void concatKernelGeneric(dim3 &launchDims, cudaStream_t *stream, int num
                                  Pointer *tadPointers, Pointer *offsetPointers, LongType  *zTadShape,
                                  LongType  *zOffsets);
 
+// indexes: INT64 pull ids (any view; indexShapeInfo is the device shape info), clamped on device
+// into [0, numInputTads - 1] (gather-family contract, same as the CPU legacy pullRowsGeneric).
+// No launch when n <= 0 or numInputTads <= 0.
 template <typename T>
 SD_HOST void pullRowsKernelGeneric(dim3 &launchDims, cudaStream_t *stream, void *vx, void *vz, LongType n,
-                                   LongType *indexes, LongType  *tadShapeInfo, LongType  *tadOffsets,
-                                   LongType  *zTadShapeInfo, LongType  *zTadOffsets);
+                                   LongType *indexes, const LongType *indexShapeInfo, LongType numInputTads,
+                                   LongType  *tadShapeInfo, LongType  *tadOffsets, LongType  *zTadShapeInfo,
+                                   LongType  *zTadOffsets);
 
 template <typename T>
 SD_HOST void averagingKernelGeneric(dim3 &launchDims, cudaStream_t *stream, void **vdx, void *vdz, int n,

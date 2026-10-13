@@ -17,8 +17,12 @@
 #include <array/NDArrayFactory.h>
 #include <execution/LaunchContext.h>
 #include <graph/DspDiagnostics.h>
+#include <graph/GraphBackend.h>
+#include <graph/NativeDynamicShapePlan.h>
 #include <ops/declarable/helpers/autoregressive_decode.h>
+#include <ops/declarable/helpers/decode_token_step.h>
 #include <ops/declarable/helpers/token_sample.h>
+#include <system/common.h>
 
 #include <algorithm>
 #include <atomic>
@@ -408,6 +412,7 @@ bool sampleFromLogits(
     const GenerationPolicy& policy,
     const TextGenerationMetadata& metadata,
     int generatedOffset,
+    const sd::graph::GraphCompilationPolicy& compilationPolicy,
     LongType* outToken,
     std::string* error) {
   if (logits == nullptr || outToken == nullptr) {
@@ -435,10 +440,27 @@ bool sampleFromLogits(
       }
       return false;
     }
+#if defined(SD_VULKAN)
+    // Vulkan's token-sampler catalog ops (helpers/vulkan/token_sample.cpp)
+    // are registered rank-2-only [rows, vocab] (VulkanKernelEmitterCatalog.cpp's
+    // minimumRank/maximumRank=2,2); asRank2 there only promotes a rank-1
+    // [vocab] view to rank-2 [1, vocab] and does not squeeze a rank-3 one.
+    // Both sliced dims here are already unit extents (batch=1, exactly one
+    // sequence position), so passing keepUnitiesInShape=false squeezes this
+    // down to a rank-1 [vocab] view instead of the rank-3 [1,1,vocab] view
+    // CPU/CUDA keep below -- asRank2 then promotes it right back to
+    // [1, vocab], so the effective logical shape sampled from is identical
+    // on every backend; only the intermediate NDArray's rank differs.
+    slice.reset((*logits)(
+        std::vector<LongType>{
+            0, 1, position, position + 1, 0, logits->sizeAt(2)},
+        false));
+#else
     slice.reset((*logits)(
         std::vector<LongType>{
             0, 1, position, position + 1, 0, logits->sizeAt(2)},
         true));
+#endif
     logitsForSample = slice.get();
   } else if (rank == 2) {
     if (logits->sizeAt(0) != 1 || logits->sizeAt(1) <= 0) {
@@ -457,21 +479,50 @@ bool sampleFromLogits(
     return false;
   }
 
-  logitsForSample->syncToHost();
+  // No logits-row host sync: every backend's tokenSamplePolicy reads the
+  // buffer it owns (CPU host memory; CUDA and Vulkan sample on the device via
+  // prepareSpecialUse), so the full [vocab] row never leaves the device. The
+  // only per-step host transfer is readSampledTokenId's 8-byte readback.
   auto sampled = createArray({1}, DataType::INT64);
   auto prior = historyArray(history);
   TokenSampleConfig config =
       sampleConfig(policy, metadata, generatedOffset);
   TokenSampleResult result;
+  sd::LaunchContext* launchContext = sd::LaunchContext::defaultContext();
+  // One step submission, as in the native decode loop: the sampler stages and
+  // the readback join one queue submit, flushed by the readback's single wait.
+  sd::ops::helpers::DecodeSubmissionScope submissionScope(launchContext);
   sd::ops::helpers::tokenSamplePolicy(
       logitsForSample,
       sampled.get(),
       prior.get(),
       config,
       &result,
-      sd::LaunchContext::defaultContext());
-  sampled->syncToHost();
-  *outToken = sampled->e<LongType>(0);
+      launchContext,
+      compilationPolicy);
+  // The one unavoidable per-call host readback: 8 bytes, not a logits row.
+  // Routed through decode_token_step.h so CPU/CUDA/Vulkan share one call
+  // site instead of each needing their own syncToHost()-shaped idiom here.
+  const LongType token = sd::ops::helpers::readSampledTokenId(sampled.get(), launchContext);
+  // NO-CANDIDATE TERMINAL (token_sample_semantics.h), same contract as the
+  // native autoregressive_decode readback check: token_sample yields V (the
+  // vocabulary size) when every logit of the row is masked. Fail the step with
+  // an explicit error before the id reaches commitToken (output, history,
+  // callback) or the next fixed step's input_ids -> in-graph embedding gather,
+  // which does not range-check under DSP.
+  const LongType vocabulary = logits->sizeAt(rank - 1);
+  if (token < 0 || token >= vocabulary) {
+    if (error != nullptr) {
+      *error = "token_sample returned token " + std::to_string(token) +
+               ", outside [0," + std::to_string(vocabulary) + "). " +
+               (token == vocabulary
+                    ? "Every logit in the row is masked (stop suppression or filters "
+                      "left no valid candidate); generation cannot continue."
+                    : "The sampler produced an invalid token id.");
+    }
+    return false;
+  }
+  *outToken = token;
   return true;
 }
 
@@ -696,6 +747,11 @@ struct sdx_generation_session {
   uint64_t lastPrefillNanos = 0;
   bool hasExecutionReport = false;
   sdx_execution_report_t lastExecutionReport{};
+
+  // Artifact policy of the decode plan, captured once the plan is compiled and
+  // threaded into every step's sampler. Fail-closed (precompiled-only, no
+  // bundle) until then.
+  sd::graph::GraphCompilationPolicy samplerCompilationPolicy{false, {}, {}};
 };
 
 namespace {
@@ -722,6 +778,7 @@ void captureExecutionReport(
 void destroyExecutionState(sdx_generation_session_t* session) {
   if (session == nullptr) return;
   destroyContext(&session->decodeContext);
+  session->samplerCompilationPolicy = {false, {}, {}};
   session->decodeKvPlanArrays.clear();
   session->decodeKvPlanIndices.clear();
   session->decodeGdnStatePlanIndices.clear();
@@ -933,7 +990,8 @@ sdx_status_t executeFixedStep(
         session->decodeContext, session->decodeLogitsOutputIndex);
     if (!sampleFromLogits(
             logits, 0, session->history, *policy, session->metadata,
-            session->totalGenerated, sampledToken, error)) {
+            session->totalGenerated, session->samplerCompilationPolicy,
+            sampledToken, error)) {
       return SDX_STATUS_EXECUTION_FAILED;
     }
   }
@@ -1346,6 +1404,17 @@ sdx_status_t initializeFixedPlan(sdx_generation_session_t* session) {
   if (status != SDX_STATUS_OK) {
     return fail(session, status, "fixed generation plan precompile failed");
   }
+  {
+    const auto* plan =
+        sd::dsp::runtime::detail::contextPlan(session->decodeContext);
+    if (plan == nullptr) {
+      return fail(session, SDX_STATUS_EXECUTION_FAILED,
+                  "fixed generation plan is unavailable after precompile");
+    }
+    session->samplerCompilationPolicy = {plan->isRuntimeCompilationAllowed(),
+                                         plan->getRuntimeArtifactDirectory(),
+                                         {}};
+  }
   int convergencePasses = 0;
   while ((!session->hasExecutionReport ||
           session->lastExecutionReport.plan_phase != 2) &&
@@ -1585,12 +1654,14 @@ sdx_status_t runNativeDecode(
         sd::LaunchContext::defaultContext(),
         &config);
   } catch (const std::exception& e) {
+    safeSetErrorContext(1, e.what());
     session->cachePosition += *count - before;
     return fail(
         session,
         SDX_STATUS_EXECUTION_FAILED,
         std::string("native autoregressive decode failed: ") + e.what());
   } catch (...) {
+    safeSetErrorContext(1, "native autoregressive decode failed");
     session->cachePosition += *count - before;
     return fail(
         session,

@@ -27,6 +27,7 @@
 #include <helpers/DebugHelper.h>
 #include <array/NDArray.h>
 #include <execution/cuda/LaunchDims.h>
+#include <helpers/PointersManager.h>
 #include <memory/cuda/CudaMemoryPool.h>
 #include <ops/declarable/helpers/ggml_dequantize.h>
 #include <types/float16.h>
@@ -301,11 +302,11 @@ void ggmlDequantize(
     // For non-F32 output we dequantize to a temp F32 buffer on device, then convert
     float* f32Buf = nullptr;
     bool needsConvert = (outputDtype != DataType::FLOAT32);
+    // Stream-ordered scratch on the launch stream, released when the manager leaves scope.
+    PointersManager manager(context, "helpers::ggmlDequantize");
 
     if (needsConvert) {
-        int deviceId = sd::AffinityManager::currentDeviceId();
-        f32Buf = reinterpret_cast<float*>(
-            memory::CudaMemoryPool::getInstance().allocate(numElements * sizeof(float), deviceId, *stream));
+        f32Buf = reinterpret_cast<float*>(manager.allocateDevMem(numElements * sizeof(float)));
     } else {
         f32Buf = reinterpret_cast<float*>(output->specialBuffer());
     }
@@ -345,9 +346,20 @@ void ggmlDequantize(
             // For types without dedicated CUDA kernels, fall back to CPU-side dequant
             // Copy raw bytes to host, dequantize on CPU, copy result back
             {
+                // The host dequantizer needs the raw bytes on the host: a real readback that a
+                // captured graph cannot replay, so capture is rejected for these formats.
+                if (DebugHelper::inGraphCapture(stream))
+                    THROW_EXCEPTION("helpers::ggmlDequantize: formats without a CUDA kernel are dequantized on the host "
+                                    "and cannot run under CUDA graph capture");
                 std::vector<uint8_t> hostRaw(input->lengthOf());
-                cudaMemcpyAsync(hostRaw.data(), rawBytes, input->lengthOf(), cudaMemcpyDeviceToHost, *stream);
-                cudaStreamSynchronize(*stream);
+                auto readStatus = memory::CudaMemoryPool::memcpyAsync(hostRaw.data(), rawBytes, input->lengthOf(),
+                                                                      cudaMemcpyDeviceToHost, *stream);
+                if (readStatus != cudaSuccess) {
+                    std::string msg = std::string("helpers::ggmlDequantize: raw block readback failed: ") +
+                                      cudaGetErrorString(readStatus);
+                    THROW_EXCEPTION(msg.c_str());
+                }
+                DebugHelper::syncForHostRead(stream, "helpers::ggmlDequantize: raw quantized blocks");
 
                 std::vector<float> hostOut(numElements);
                 // Use CPU dequantization for unsupported GPU types
@@ -435,8 +447,15 @@ void ggmlDequantize(
                         break;
                 }
 
-                cudaMemcpyAsync(f32Buf, hostOut.data(), numElements * sizeof(float), cudaMemcpyHostToDevice, *stream);
-                cudaStreamSynchronize(*stream);
+                // A pageable H2D copy consumes hostOut before returning (this path never runs
+                // under capture), so the vector may die without a host wait.
+                auto writeStatus = memory::CudaMemoryPool::memcpyAsync(f32Buf, hostOut.data(), numElements * sizeof(float),
+                                                                       cudaMemcpyHostToDevice, *stream);
+                if (writeStatus != cudaSuccess) {
+                    std::string msg = std::string("helpers::ggmlDequantize: dequantized upload failed: ") +
+                                      cudaGetErrorString(writeStatus);
+                    THROW_EXCEPTION(msg.c_str());
+                }
             }
             break;
     }
@@ -457,8 +476,6 @@ void ggmlDequantize(
         }
 
         DebugHelper::checkGlobalErrorCode("ggml_dequantize type conversion failed");
-        int deviceId = sd::AffinityManager::currentDeviceId();
-        memory::CudaMemoryPool::getInstance().free(f32Buf, deviceId, *stream);
     }
 
     NDArray::registerSpecialUse({output}, {input});

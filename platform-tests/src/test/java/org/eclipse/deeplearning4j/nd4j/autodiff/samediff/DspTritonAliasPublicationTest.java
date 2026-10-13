@@ -12,7 +12,9 @@ import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
 import org.nd4j.autodiff.samediff.internal.InferenceSession;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
 import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.nativeblas.NativeOpsHolder;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -23,20 +25,41 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
-/** Bounded native AUTO replay gate: arithmetic alone cannot prove alias publication. */
+/**
+ * Bounded native AUTO replay gate: arithmetic alone cannot prove alias publication.
+ *
+ * <p>Output delivery, alias publication and same-shape variable rebinding are plan-level
+ * contracts, so both tests run on every backend that replays DSP plans: CUDA (AUTO resolves to
+ * Triton graph capture when Triton is present) and Vulkan (AUTO resolves to VULKAN_REPLAY). The
+ * Triton knobs set below are inert on Vulkan. Only the Triton consolidated-argument-table
+ * diagnostics are Triton-specific and are asserted only where Triton compiles the segment.</p>
+ */
 class DspTritonAliasPublicationTest {
     private static final Pattern ALIASED_CONSOLIDATION = Pattern.compile(
             "TRITON_CONSOLIDATED_SUBMISSION:[^\"\\n]*aliases=[1-9][0-9]*");
 
+    private static boolean isVulkanBackend() {
+        return Nd4j.getExecutioner().type() == OpExecutioner.ExecutionerType.VULKAN;
+    }
+
+    private static boolean isTritonBackend() {
+        return Nd4j.backends().isCudaAvailable()
+                && NativeOpsHolder.getInstance().getDeviceNativeOps().isTritonAvailable();
+    }
+
+    private static void assumeDeviceReplayBackend() {
+        assumeTrue(Nd4j.backends().isCudaAvailable() || isVulkanBackend(),
+                "requires a backend that replays DSP plans (CUDA or Vulkan)");
+    }
+
     @Test
     void requestedViewDeliveryDoesNotReplaceCapturedProducer() {
-        assumeTrue(Nd4j.backends().isCudaAvailable(), "Requires CUDA with Triton");
+        assumeDeviceReplayBackend();
         var environment = Nd4j.getEnvironment();
         boolean enabled = InferenceSession.isDynamicShapePlanEnabled();
         boolean capture = environment.tritonGraphCapture();
         boolean compileAll = environment.tritonCompileAll();
         List<INDArray> delivered = new ArrayList<>();
-        List<INDArray> callerCopies = new ArrayList<>();
         try {
             InferenceSession.setDynamicShapePlanEnabled(true);
             environment.setTritonGraphCapture(true);
@@ -84,22 +107,14 @@ class DspTritonAliasPublicationTest {
                 DspPlanAssertions.assertTotalGraphReplaysAtLeast(sd, 1, "requested-view replay required");
                 DspPlanAssertions.assertFullyReplaying(sd, "delivery must not invalidate capture");
                 assertEquals(replayPlan, DspPlanAssertions.getPlanHandleForQuery(sd).address());
-                // These are independent delivery buffers, not exclusive caller ownership:
-                // InferenceSession.output retains the same SDValues in latestRequestedOutputs;
-                // closePooledResources -> closeLatestRequestedOutputBuffers closes their
-                // DataBuffers during SameDiff.close/resetSession. SameDiff.output only unwraps
-                // them (no extra dup), despite the executor's "duped by caller" comment.
-                // Check actual retained results before that documented cleanup boundary.
-                assertRequestedViewValues(delivered);
-                // Explicit caller-owned copies have a separate, longer lifetime contract.
-                // Copy only after testing every actual result across all 32 deliveries.
-                for (INDArray result : delivered) callerCopies.add(result.dup());
             }
-            assertEquals(32, callerCopies.size());
-            assertRequestedViewValues(callerCopies);
+            // output() returns copies that belong to the caller. Closing the SameDiff tears
+            // down the session and its replay plan and must leave all 32 deliveries intact,
+            // including the last one, which the session still referenced at close.
+            assertEquals(32, delivered.size());
+            assertRequestedViewValues(delivered);
         } finally {
             for (INDArray result : delivered) result.close();
-            for (INDArray result : callerCopies) result.close();
             environment.setTritonCompileAll(compileAll);
             environment.setTritonGraphCapture(capture);
             InferenceSession.setDynamicShapePlanEnabled(enabled);
@@ -120,7 +135,10 @@ class DspTritonAliasPublicationTest {
 
     @Test
     void aliasConsolidationSurvivesStableReplayAndRebinding() {
-        assumeTrue(Nd4j.backends().isCudaAvailable(), "Requires CUDA with Triton");
+        assumeDeviceReplayBackend();
+        // Values, replay and plan reuse across the rebind are checked on every replay backend;
+        // the consolidated-argument-table events exist only where Triton compiles the segment.
+        boolean triton = isTritonBackend();
         var environment = Nd4j.getEnvironment();
         boolean enabled = InferenceSession.isDynamicShapePlanEnabled();
         boolean capture = environment.tritonGraphCapture();
@@ -198,9 +216,11 @@ class DspTritonAliasPublicationTest {
                     if (phase == 0) planAddress = currentPlan;
                     else assertEquals(planAddress, currentPlan, "same-shape rebind must reuse the plan");
                 }
-                assertTrue(aliasPrepared, "fixture must exercise a real input/output alias");
-                assertTrue(aliasConsolidated, "an aliased scratch binding must be submitted via consolidation");
-                assertTrue(capturedSubmission, "replay owner must record captured H2D source consumption");
+                if (triton) {
+                    assertTrue(aliasPrepared, "fixture must exercise a real input/output alias");
+                    assertTrue(aliasConsolidated, "an aliased scratch binding must be submitted via consolidation");
+                    assertTrue(capturedSubmission, "replay owner must record captured H2D source consumption");
+                }
                 assertEquals(GraphExecutionMode.AUTO, sd.getGraphExecutionMode());
             }
         } finally {

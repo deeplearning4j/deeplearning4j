@@ -50,6 +50,7 @@ import org.nd4j.autodiff.samediff.execution.PlanPhase;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.device.DeviceMemoryManager;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.NDArrayIndex;
 
@@ -336,17 +337,13 @@ public class TestSmolDoclingOptimizedPipeline {
         Nd4j.getEnvironment().setTritonBuildThreads(4);
         boolean captureExternalWorkspaceGaps = Boolean.getBoolean("vlm.test.dspCaptureExternalWorkspaceGaps");
         if (captureExternalWorkspaceGaps) {
-            try {
-                Class<?> cudaEnvironment = Class.forName("org.nd4j.linalg.jcublas.bindings.Nd4jCuda$Environment");
-                Object environment = cudaEnvironment.getMethod("getInstance").invoke(null);
-                Object dsp = cudaEnvironment.getMethod("dsp").invoke(environment);
-                dsp.getClass().getMethod("setGapCaptureBlockExternalWorkspace", boolean.class)
-                        .invoke(dsp, false);
+            if (Nd4j.getExecutioner().type() == OpExecutioner.ExecutionerType.CUDA) {
+                Nd4j.getEnvironment().setDspGapCaptureBlockExternalWorkspace(false);
+                assertFalse(Nd4j.getEnvironment().dspGapCaptureBlockExternalWorkspace(),
+                        "external-workspace gap capture flag must reach the native DSP config");
                 log.info("Enabled isolated external-workspace gap capture for this CUDA benchmark process");
-            } catch (ClassNotFoundException e) {
+            } else {
                 log.info("Ignoring CUDA external-workspace gap capture option on a non-CUDA backend");
-            } catch (ReflectiveOperationException e) {
-                throw new IllegalStateException("Failed to configure CUDA external-workspace gap capture", e);
             }
         }
 

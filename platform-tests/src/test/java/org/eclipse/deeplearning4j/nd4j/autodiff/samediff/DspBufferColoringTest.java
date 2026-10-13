@@ -19,6 +19,9 @@
  */
 package org.eclipse.deeplearning4j.nd4j.autodiff.samediff;
 
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import lombok.extern.slf4j.Slf4j;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -28,14 +31,30 @@ import org.junit.jupiter.api.Test;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.execution.DspHandle;
+import org.nd4j.autodiff.samediff.execution.DynamicShapeSlot;
+import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
+import org.nd4j.linalg.factory.Environment;
 import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.nativeblas.NativeOpsHolder;
 
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Deque;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Random;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * Tests for DSP buffer coloring (compile-time buffer sharing) and the
@@ -66,6 +85,28 @@ public class DspBufferColoringTest {
         }
     }
 
+    private static boolean isVulkanBackend() {
+        return Nd4j.getExecutioner().type() == OpExecutioner.ExecutionerType.VULKAN;
+    }
+
+    /**
+     * Buffer coloring is a device-plan feature: CUDA and Vulkan compile DSP plans whose
+     * first slot-by-slot pass and replayed segments share colored storage. The CPU
+     * backend has no execution stream, so warmup coloring declines every slot there.
+     */
+    private static void assumeDspPlanBackend() {
+        assumeTrue(Nd4j.backends().isCudaAvailable() || isVulkanBackend(),
+                "requires a backend that compiles DSP plans (CUDA or Vulkan)");
+    }
+
+    /**
+     * The backend's compiled replay mode: Triton kernels inside CUDA-graph capture on CUDA,
+     * MLIR-to-SPIR-V command-buffer replay on Vulkan. Both run the backend shape pre-pass.
+     */
+    private static GraphExecutionMode compiledReplayMode() {
+        return isVulkanBackend() ? GraphExecutionMode.VULKAN : GraphExecutionMode.TRITON;
+    }
+
     @Test
     void testFirstWarmupSharesDeadIntermediates() {
         firstWarmupSharesDeadIntermediates(false);
@@ -88,9 +129,9 @@ public class DspBufferColoringTest {
     }
 
     private void firstWarmupReusesLargerDeadBuffers(DataType dtype, float factor) {
-        org.junit.jupiter.api.Assumptions.assumeTrue(Nd4j.backends().isCudaAvailable(), "requires CUDA");
+        assumeDspPlanBackend();
         sd = SameDiff.create();
-        sd.setGraphExecutionMode(org.nd4j.autodiff.samediff.execution.GraphExecutionMode.TRITON);
+        sd.setGraphExecutionMode(compiledReplayMode());
         SDVariable x = sd.placeHolder("input", dtype, 64, 256);
         int width = 256;
         for (int layer = 0; layer < 16; layer++) {
@@ -132,13 +173,158 @@ public class DspBufferColoringTest {
                 "capacity sharing must also survive captured execution, not only warmup");
     }
 
+    /**
+     * Regression for the SmolVLM image-chat failure (t1g): Triton's constant-generation
+     * lowering read shape_of's value from the slot's own output storage when it built the
+     * kernel. A warmup color lends that storage to later slots, so at build time it held
+     * a later slot's bytes, and every compiled execution emitted that stale shape.
+     *
+     * The shape pre-pass gives a tiny integral output such as shape_of real storage, and
+     * storage it allocates is never colored. SmolVLM's shape_of followed the one-input
+     * Where that drops padding images, and the pre-pass skips every slot after a
+     * dynamic-size output, so this fixture keeps that structure: shapeA = shape(kept).
+     * Constant-generation sections compile only when Triton compiles every listed section
+     * type and CONST_GEN is listed, as in serving's LLM profile. onesA has no consumers, so
+     * the scheduler runs it right before shapeA and both lower into one kernel, as in
+     * SmolVLM. shapeA is dead once its cast has run; argA, the INT64 argmax of that cast,
+     * then takes shapeA's color. Storage read on another device is never lent, so the
+     * dependent tail keeps a multi-GPU placement split away from those slots.
+     */
+    @Test
+    void testTritonShapeOfReadsMetadataNotColoredStorage() {
+        // Triton-specific: the regression is Triton's CONST_GEN lowering of shape_of reading
+        // slot storage at kernel build time; the fixture asserts the slot compiled into a
+        // Triton kernel. Vulkan lowers shape_of from shape metadata and has no CONST_GEN section.
+        assumeTrue(Nd4j.backends().isCudaAvailable()
+                        && NativeOpsHolder.getInstance().getDeviceNativeOps().isTritonAvailable(),
+                "requires CUDA with Triton (CONST_GEN shape_of lowering)");
+        final int tailLength = 24;
+        Environment environment = Nd4j.getEnvironment();
+        boolean compileAllBefore = environment.tritonCompileAll();
+        String includeTypesBefore = environment.tritonIncludeTypes();
+        try {
+            environment.setTritonCompileAll(true);
+            environment.setTritonIncludeTypes("CONST_GEN");
+            sd = SameDiff.create();
+            sd.setGraphExecutionMode(GraphExecutionMode.TRITON);
+            SDVariable x = sd.placeHolder("x", DataType.FLOAT, -1, 8, 6);
+            SDVariable real = sd.placeHolder("real", DataType.BOOL, -1);
+            SDVariable y = sd.placeHolder("y", DataType.FLOAT, -1, 3, 5);
+            SDVariable kept = sd.gatherNd("kept", x, sd.where("realIdx", real));
+            sd.onesLike("onesA", kept);
+            SDVariable dimsAf = sd.shape("shapeA", kept).castTo("dimsAf", DataType.FLOAT);
+            dimsAf.add("dimsA", 0.5);
+            // argmax([2, 8, 6]) = 1, so a stale shape read from shapeA's color is [1, 8, 6].
+            SDVariable tail = y.add("z", sd.argmax("argA", dimsAf).castTo("argAf", DataType.FLOAT));
+            for (int i = 0; i < tailLength; i++) tail = tail.add(i == tailLength - 1 ? "tail" : "tail" + i, 1.0);
+            String[] outputs = {"dimsA", "onesA", "tail"};
+            sd.compileNativeDynamicShapePlan(outputs);
+
+            for (int iteration = 0; iteration < 8; iteration++) {
+                float[] yv = new float[4 * 3 * 5];
+                for (int i = 0; i < yv.length; i++) yv[i] = (i % 7 - 3) / 2.0f - iteration;
+                float[] expectedTail = new float[yv.length];
+                for (int i = 0; i < yv.length; i++) expectedTail[i] = yv[i] + 1.0f + tailLength;
+                float[] ones = new float[2 * 8 * 6];
+                Arrays.fill(ones, 1.0f);
+                // Images 0 and 2 are real, as in SmolVLM's padded image batch.
+                try (INDArray xa = Nd4j.ones(DataType.FLOAT, 4, 8, 6);
+                     INDArray realA = Nd4j.createFromArray(true, false, true, false);
+                     INDArray ya = Nd4j.create(yv, new long[]{4, 3, 5}, DataType.FLOAT)) {
+                    Map<String, INDArray> results = sd.output(Map.of("x", xa, "real", realA, "y", ya), outputs);
+                    try {
+                        String at = "iteration " + iteration + ": ";
+                        assertArrayEquals(new float[]{2.5f, 8.5f, 6.5f}, values(results.get("dimsA")), 0.0f,
+                                at + "dimsA must be shape(kept) + 0.5");
+                        assertArrayEquals(new long[]{2, 8, 6}, results.get("onesA").shape(), at + "onesA shape");
+                        assertArrayEquals(ones, values(results.get("onesA")), 0.0f, at + "onesA");
+                        assertArrayEquals(expectedTail, values(results.get("tail")), 0.0f,
+                                at + "tail must be y + argmax(shape(kept)) + " + tailLength);
+                        if (iteration == 0) {
+                            DspHandle handle = new DspHandle(sd);
+                            DynamicShapeSlot[] steps = sd.getOrCreateSession().getDynamicShapePlanExecutor()
+                                    .getCurrentPlan().getSlots();
+                            Set<Integer> coreDevices = storageDevices("shapeA", steps);
+                            coreDevices.addAll(storageDevices("argA", steps));
+                            assertEquals(1, coreDevices.size(),
+                                    "placement split shapeA from argA, so no color can pass between them: "
+                                            + coreDevices);
+                            Map<String, Integer> colors = colorsByOutputName(steps, handle);
+                            int colorA = colors.getOrDefault("shapeA", -1);
+                            assertTrue(colorA >= 0, "shapeA must take a warmup color: " + colors);
+                            assertEquals(colorA, colors.getOrDefault("argA", -1),
+                                    "argA must reuse shapeA's storage, or the hazard is not exercised: " + colors);
+                            int shapeStep = stepProducing(steps, "shapeA");
+                            int onesStep = stepProducing(steps, "onesA");
+                            assertEquals(onesStep + 1, shapeStep,
+                                    "shapeA must share a constant-generation section with onesA: steps "
+                                            + shapeStep + " and " + onesStep);
+                        }
+                    } finally {
+                        Set<INDArray> uniqueOutputs = Collections.newSetFromMap(new IdentityHashMap<>());
+                        uniqueOutputs.addAll(results.values());
+                        uniqueOutputs.forEach(INDArray::close);
+                    }
+                }
+            }
+            DspHandle handle = new DspHandle(sd);
+            DynamicShapeSlot[] steps = sd.getOrCreateSession().getDynamicShapePlanExecutor()
+                    .getCurrentPlan().getSlots();
+            int shapeSlot = stepProducing(steps, "shapeA");
+            assertTrue(String.valueOf(handle.slotOpName(shapeSlot)).contains("shape"),
+                    "plan step " + shapeSlot + " must be the native shape_of slot: " + handle.slotOpName(shapeSlot));
+            // Only a shape_of compiled into a Triton kernel took the lowering that read colored storage.
+            JsonObject audit = segmentAuditHolding(handle, shapeSlot);
+            assertNotNull(audit, "no plan segment holds slot " + shapeSlot);
+            int entries = 0;
+            boolean lowered = audit.get("compiledByBackend").getAsString().contains("Triton");
+            for (JsonElement operation : audit.getAsJsonArray("operations")) {
+                JsonObject entry = operation.getAsJsonObject();
+                if (entry.get("slotIndex").getAsInt() != shapeSlot) continue;
+                entries++;
+                lowered &= entry.get("wasCompiled").getAsBoolean() && !entry.get("isNativeHandled").getAsBoolean();
+            }
+            assertTrue(lowered && entries == 1,
+                    "shapeA must compile into a Triton kernel, or its lowering is not exercised: " + audit);
+        } finally {
+            environment.setTritonCompileAll(compileAllBefore);
+            environment.setTritonIncludeTypes(includeTypesBefore);
+        }
+    }
+
+    private static float[] values(INDArray array) {
+        try (INDArray copy = array.dup('c')) {
+            return copy.data().asFloat();
+        }
+    }
+
+    private static int stepProducing(DynamicShapeSlot[] steps, String variable) {
+        for (int i = 0; i < steps.length; i++) {
+            String[] names = steps[i].getOutputVarNames();
+            if (names != null && Arrays.asList(names).contains(variable)) return i;
+        }
+        return -1;
+    }
+
+    /** The compilation audit of the plan segment whose slot range holds {@code slot}, or null. */
+    private static JsonObject segmentAuditHolding(DspHandle handle, int slot) {
+        for (int s = 0; s < handle.numSegments(); s++) {
+            JsonObject audit = new JsonParser().parse(handle.segmentCompilationAudit(s)).getAsJsonObject();
+            if (audit.has("startSlot") && audit.get("startSlot").getAsInt() <= slot
+                    && slot <= audit.get("endSlot").getAsInt()) {
+                return audit;
+            }
+        }
+        return null;
+    }
+
     @Test
     void testOrdinaryReleasePreservesBorrowedOutputStorage() {
-        org.junit.jupiter.api.Assumptions.assumeTrue(Nd4j.backends().isCudaAvailable(), "requires CUDA");
+        assumeDspPlanBackend();
         sd = SameDiff.create();
         sd.placeHolder("input", DataType.FLOAT, 32, 32).add("output", 0.25);
         sd.compileNativeDynamicShapePlan("output");
-        var ops = org.nd4j.nativeblas.NativeOpsHolder.getInstance().getDeviceNativeOps();
+        var ops = NativeOpsHolder.getInstance().getDeviceNativeOps();
         try (INDArray input = Nd4j.ones(DataType.FLOAT, 32, 32);
              INDArray first = sd.outputSingle(Map.of("input", input), "output");
              INDArray readback = Nd4j.create(DataType.FLOAT, 32, 32)) {
@@ -178,13 +364,13 @@ public class DspBufferColoringTest {
     }
 
     private void ordinaryReleasePreservesRequestedStaging(boolean view) {
-        org.junit.jupiter.api.Assumptions.assumeTrue(Nd4j.backends().isCudaAvailable(), "requires CUDA");
+        assumeDspPlanBackend();
         sd = SameDiff.create();
         SDVariable x = sd.placeHolder("input", DataType.FLOAT, 4, 16);
         SDVariable alias = view ? x.permute(1, 0).rename("borrowed") : sd.identity("borrowed", x);
         sd.nn.relu(alias.add(1.0).mul(2.0), 0).add("output", 1.0);
         sd.compileNativeDynamicShapePlan("borrowed", "output");
-        var ops = org.nd4j.nativeblas.NativeOpsHolder.getInstance().getDeviceNativeOps();
+        var ops = NativeOpsHolder.getInstance().getDeviceNativeOps();
         try (INDArray input = Nd4j.ones(DataType.FLOAT, 4, 16);
              INDArray readback = Nd4j.create(DataType.FLOAT, 4, 16)) {
             Map<String, INDArray> warmup = sd.output(Map.of("input", input), "borrowed", "output");
@@ -210,8 +396,12 @@ public class DspBufferColoringTest {
             assertNotNull(opaque);
             opaque.attachOwner(org.nd4j.nativeblas.OpaqueDataBuffer.primaryOwner());
             var pointer = ops.getOpaqueNDArraySpecialBuffer(opaque);
-            assertNotEquals(0L, dsp.stagingBufferAddress(ext), "fixture must allocate real staging");
-            assertEquals(dsp.stagingBufferAddress(ext), pointer.address(),
+            // A multi-device plan keeps one staging table per device: ask about the device of
+            // the slot that borrows the input.
+            int device = dsp.slotTargetDevice(slot);
+            long staging = dsp.stagingBufferAddressOnDevice(ext, device);
+            assertNotEquals(0L, staging, "fixture must allocate real staging on device " + device);
+            assertEquals(staging, pointer.address(),
                     "requested output must borrow staging, not an independent output allocation");
             var borrowed = ops.dbCreateExternalDataBuffer(64, DataType.FLOAT.toInt(), null, pointer);
             try {
@@ -249,7 +439,7 @@ public class DspBufferColoringTest {
     }
 
     private void copiedOutputsSurviveRelease(boolean viewOutput) {
-        org.junit.jupiter.api.Assumptions.assumeTrue(Nd4j.backends().isCudaAvailable(), "requires CUDA");
+        assumeDspPlanBackend();
         sd = SameDiff.create();
         SDVariable input = sd.placeHolder("input", DataType.FLOAT, 1024, 1024);
         if (viewOutput) input.add("producer", 0.25).permute(1, 0).rename("output");
@@ -298,12 +488,11 @@ public class DspBufferColoringTest {
     }
 
     private void firstWarmupSharesDeadIntermediates(boolean shapePrepass, boolean releaseAndRewarm) {
-        org.junit.jupiter.api.Assumptions.assumeTrue(Nd4j.backends().isCudaAvailable(), "requires CUDA");
+        assumeDspPlanBackend();
         sd = SameDiff.create();
         sd.setDspAutoCompileEnabled(true);
         sd.setDspNativeAutoCompileEnabled(true);
-        if (shapePrepass) sd.setGraphExecutionMode(
-                org.nd4j.autodiff.samediff.execution.GraphExecutionMode.TRITON);
+        if (shapePrepass) sd.setGraphExecutionMode(compiledReplayMode());
         SDVariable input = sd.placeHolder("input", DataType.FLOAT, 256, 128);
         final float factor = 1.015625f;
         SDVariable weight = sd.constant("weight", Nd4j.eye(128).castTo(DataType.FLOAT).muli(factor));
@@ -317,7 +506,7 @@ public class DspBufferColoringTest {
             for (int iteration = 0; iteration < 8; iteration++) {
                 if (releaseAndRewarm && iteration == 4) {
                     var executor = sd.getOrCreateSession().getDynamicShapePlanExecutor();
-                    var nativeOps = org.nd4j.nativeblas.NativeOpsHolder.getInstance().getDeviceNativeOps();
+                    var nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
                     nativeOps.releaseGpuIntermediates(executor.getNativePlanHandle());
                     nativeOps.setPlanShapesFrozen(executor.getNativePlanHandle(), true);
                     assertFalse(new DspHandle(sd).bufferColoringApplied(), "release must retire the old colors");
@@ -356,13 +545,15 @@ public class DspBufferColoringTest {
     }
 
     /**
-     * Regression for the freeze-time coloring narrowing of view-capable op outputs.
+     * Regression for coloring both sides of a view-capable op.
      *
      * A view-capable op (reshape) whose warmup input is NOT C-contiguous cannot
      * mint a zero-copy view, so the functional warmup publishes a DEDICATED array
      * for its output. That dedicated storage was previously excluded from coloring
-     * on both sides of every potential alias; the narrowing keeps the aliased
-     * INPUT side protected and makes the dedicated OUTPUT storage colorable.
+     * on both sides of every potential alias. The dedicated OUTPUT storage is
+     * colorable, and so is the aliased INPUT: warmup coloring charges every reader
+     * of a view to the storage it views, so that storage is lent only after the
+     * last of them has run.
      * Republished-as-view executions themselves stay covered by
      * DspBufferAliasAccuracyTest's view fixtures (accuracy/stability/varying-input
      * across all execution modes); this test pins the coloring-side invariants.
@@ -386,16 +577,17 @@ public class DspBufferColoringTest {
      *      different values between warmup and frozen replays (a republished view
      *      or a wrongly shared color buffer must read current values, never stale
      *      data from any sharing partner);
-     *  (b) the republish-capable side remains protected where it must be: r1 (the
-     *      aliased source of rB) is never colored while the unaliased same-shape
-     *      h2 is — the exclusion is alias-specific, not a blanket producer ban;
+     *  (b) the view source is colorable: r1 (the storage rB views) carries rB's
+     *      and cB's reads as its own, so it takes a color like the unaliased
+     *      same-shape h2 does, and (a) proves nothing reuses it while the view
+     *      is still read;
      *  (c) the never-republishing dedicated counterpart rA DOES participate in
-     *      coloring (slotColor(rA) >= 0 — uncolorable before the narrowing) and
-     *      actual sharing is applied (bytesSaved > 0).
+     *      coloring (slotColor(rA) >= 0) and actual sharing is applied
+     *      (bytesSaved > 0).
      */
     @Test
-    void testViewCapableDedicatedOutputsAreColorableWhileAliasedInputsStayProtected() {
-        org.junit.jupiter.api.Assumptions.assumeTrue(Nd4j.backends().isCudaAvailable(), "requires CUDA");
+    void testViewCapableOutputsAndViewSourcesAreColorable() {
+        assumeDspPlanBackend();
         sd = SameDiff.create();
         sd.setDspAutoCompileEnabled(true);
         sd.setDspNativeAutoCompileEnabled(true);
@@ -472,19 +664,17 @@ public class DspBufferColoringTest {
                                 handle.bufferColoringApplied(), handle.bufferColoringNumColors(),
                                 handle.bufferColoringBytesSaved());
 
-                        // (c) narrowing: the warmup-dedicated view-capable output participates
-                        // in coloring (it was structurally excluded before the narrowing).
-                        // rB's warmup array is a zero-copy view of r1 and stays uncolored by
-                        // the pre-existing views-never-color invariant.
+                        // (c) the warmup-dedicated view-capable output participates in
+                        // coloring. rB's warmup array is a zero-copy view of r1 and stays
+                        // uncolored: a view never owns the storage a color describes.
                         assertTrue(handle.slotColor(rAIdx) >= 0,
-                                "warmup-dedicated reshape output rA must be colorable under the narrowing");
-                        // (b) input-side protection is unchanged: r1 aliases rB's view and stays
-                        // dedicated even though the unaliased h2 (same shape) does get colored —
-                        // the exclusion is alias-specific, not a blanket producer ban.
-                        assertEquals(-1, handle.slotColor(r1Idx),
-                                "aliased reshape INPUT r1 must never be colored");
+                                "warmup-dedicated reshape output rA must be colorable");
+                        // (b) r1 is the storage rB views. Its color carries rB's and cB's
+                        // reads, so it is colorable exactly like the unaliased h2.
+                        assertTrue(handle.slotColor(r1Idx) >= 0,
+                                "view source r1 must be colorable with the view's readers charged to it");
                         assertTrue(handle.slotColor(h2Idx) >= 0,
-                                "unaliased h2 proves the protected-input assertion is not vacuous");
+                                "unaliased same-shape h2 must stay colorable");
                         // Greedy interval coloring packs each 3-slot chain into 2 colors:
                         // the [64] group alone must retire one 256-byte float buffer.
                         assertTrue(handle.bufferColoringBytesSaved() >= 64L * Float.BYTES,
@@ -506,8 +696,268 @@ public class DspBufferColoringTest {
     }
 
     @Test
+    void testDecoderPrefillColorsNormFanOutAndViewSources() {
+        decoderPrefillColoring(false);
+    }
+
+    @Test
+    void testDecoderPrefillColoringSurvivesRuntimeValidation() {
+        // Debug mode validates the color map after every execution and ejects the
+        // coloring on drift, so coloring that is still applied after the last
+        // iteration passed the alias check for every colored view source.
+        decoderPrefillColoring(true);
+    }
+
+    /**
+     * A prefill-shaped decoder stack: the pattern whose uncolored per-layer
+     * intermediates dominated SmolVLM prefill memory. Per layer:
+     *   n1 = rmsNorm(x)                        // read by q, k and v
+     *   q, k, v = mmul(n1, W)                  // [S, H*Dh], each viewed by reshape + permute
+     *   ctx = mmul(softmax(mmul(q4, k4^T) / sqrt(Dh)), v4)   // [H, S, Dh], viewed by permute
+     *   h = x + mmul(reshape(permute(ctx)), Wo)
+     *   n2 = rmsNorm(h)                        // read by gate and up
+     *   out = h + mmul(tanh(mmul(n2, Wg)) * mmul(n2, Wu), Wd)
+     * Warmup coloring used to exclude the norms (several readers) and q, k, v and
+     * ctx (the storage of views read by later ops). They must take colors now,
+     * and the output must match a double-precision host reference while the
+     * same input array is reassigned every iteration.
+     */
+    private void decoderPrefillColoring(boolean validateEachExecution) {
+        assumeDspPlanBackend();
+        final int layers = 4, seq = 64, hidden = 128, heads = 4, headDim = 24, ffn = 160;
+        final int inner = heads * headDim;
+        final double eps = 1e-5;
+        sd = SameDiff.create();
+        sd.setDspAutoCompileEnabled(true);
+        sd.setDspNativeAutoCompileEnabled(true);
+        Random random = new Random(0x5EED);
+        // Per layer: wq, wk, wv, wo, wg, wu, wd, gamma1, gamma2.
+        float[][][] weights = new float[layers][][];
+        SDVariable x = sd.placeHolder("input", DataType.FLOAT, seq, hidden);
+        for (int l = 0; l < layers; l++) {
+            String p = "l" + l + "_";
+            float[][] lw = weights[l] = new float[][]{
+                    randomWeights(random, hidden, inner), randomWeights(random, hidden, inner),
+                    randomWeights(random, hidden, inner), randomWeights(random, inner, hidden),
+                    randomWeights(random, hidden, ffn), randomWeights(random, hidden, ffn),
+                    randomWeights(random, ffn, hidden), randomGains(random, hidden), randomGains(random, hidden)};
+            SDVariable n1 = sd.nn.rmsNorm(p + "n1", x, sd.constant(p + "g1", Nd4j.createFromArray(lw[7])), eps);
+            SDVariable q = sd.mmul(p + "q", n1, matrixConstant(p + "wq", lw[0], hidden, inner));
+            SDVariable k = sd.mmul(p + "k", n1, matrixConstant(p + "wk", lw[1], hidden, inner));
+            SDVariable v = sd.mmul(p + "v", n1, matrixConstant(p + "wv", lw[2], hidden, inner));
+            SDVariable q4 = sd.permute(p + "q4", sd.reshape(p + "q3", q, seq, heads, headDim), 1, 0, 2);
+            SDVariable k4 = sd.permute(p + "k4", sd.reshape(p + "k3", k, seq, heads, headDim), 1, 0, 2);
+            SDVariable v4 = sd.permute(p + "v4", sd.reshape(p + "v3", v, seq, heads, headDim), 1, 0, 2);
+            SDVariable scores = sd.mmul(p + "scores", q4, k4, false, true, false);
+            SDVariable probs = sd.nn.softmax(p + "probs", scores.mul(1.0 / Math.sqrt(headDim)), 2);
+            SDVariable ctx = sd.mmul(p + "ctx", probs, v4);
+            SDVariable merged = sd.reshape(p + "merged", sd.permute(p + "ctxT", ctx, 1, 0, 2), seq, inner);
+            SDVariable h = x.add(p + "h", sd.mmul(p + "o", merged, matrixConstant(p + "wo", lw[3], inner, hidden)));
+            SDVariable n2 = sd.nn.rmsNorm(p + "n2", h, sd.constant(p + "g2", Nd4j.createFromArray(lw[8])), eps);
+            SDVariable gate = sd.mmul(p + "gate", n2, matrixConstant(p + "wg", lw[4], hidden, ffn));
+            SDVariable up = sd.mmul(p + "up", n2, matrixConstant(p + "wu", lw[5], hidden, ffn));
+            SDVariable down = sd.mmul(p + "down", sd.nn.tanh(p + "gateAct", gate).mul(up),
+                    matrixConstant(p + "wd", lw[6], ffn, hidden));
+            x = h.add(l == layers - 1 ? "output" : p + "out", down);
+        }
+        sd.compileNativeDynamicShapePlan("output");
+
+        boolean previousDebug = Nd4j.getEnvironment().isDebug();
+        Nd4j.getEnvironment().setDebug(validateEachExecution);
+        try (INDArray values = Nd4j.create(DataType.FLOAT, seq, hidden)) {
+            for (int iteration = 0; iteration < 8; iteration++) {
+                float[] input = new float[seq * hidden];
+                for (int i = 0; i < input.length; i++) input[i] = (float) Math.sin(0.37 * i + iteration);
+                try (INDArray fresh = Nd4j.create(input, new long[]{seq, hidden}, DataType.FLOAT)) {
+                    values.assign(fresh);
+                }
+                double[] expected = decoderReference(input, weights, seq, hidden, heads, headDim, ffn, eps);
+                try (INDArray output = sd.outputSingle(Map.of("input", values), "output");
+                     INDArray snapshot = output.dup('c')) {
+                    assertArrayEquals(new long[]{seq, hidden}, output.shape());
+                    float[] actual = snapshot.data().asFloat();
+                    for (int i = 0; i < actual.length; i++) {
+                        assertEquals(expected[i], actual[i], 5e-2,
+                                "iteration=" + iteration + " element=" + i);
+                    }
+                }
+                DspHandle handle = new DspHandle(sd);
+                assertTrue(handle.bufferColoringApplied(), "iteration " + iteration
+                        + ": decoder prefill coloring must stay applied (validate=" + validateEachExecution + ")");
+                if (iteration == 0) {
+                    DynamicShapeSlot[] steps = sd.getOrCreateSession().getDynamicShapePlanExecutor()
+                            .getCurrentPlan().getSlots();
+                    Map<String, Integer> colors = colorsByOutputName(steps, handle);
+                    long devices = Arrays.stream(steps)
+                            .mapToInt(DynamicShapeSlot::getTargetDeviceId).distinct().count();
+                    List<String> boundary = new ArrayList<>();
+                    int asserted = 0;
+                    for (int l = 0; l < layers; l++) {
+                        for (String name : new String[]{"n1", "q", "k", "v", "ctx", "h", "n2"}) {
+                            String variable = "l" + l + "_" + name;
+                            Integer color = colors.get(variable);
+                            assertNotNull(color, "no plan slot produces " + variable);
+                            // Multi-GPU placement may split the stack. Storage read on
+                            // another device is migrated there and never lent, so only
+                            // single-device storage is held to the coloring contract.
+                            if (storageDevices(variable, steps).size() > 1) {
+                                boundary.add(variable);
+                                continue;
+                            }
+                            assertTrue(color >= 0, variable + " must take a warmup color");
+                            asserted++;
+                        }
+                    }
+                    log.info("decoder prefill colors={} devices={} boundary={} numColors={} saved={}", colors,
+                            devices, boundary, handle.bufferColoringNumColors(), handle.bufferColoringBytesSaved());
+                    // Each placement boundary may cut through at most one layer.
+                    assertTrue(asserted >= (layers - (devices - 1)) * 7,
+                            "too few single-device intermediates to check: boundary=" + boundary);
+                    // From the second layer on, at least q, k and v reuse dead storage.
+                    assertTrue(handle.bufferColoringBytesSaved() >= (long) (layers - 1) * 3 * seq * inner * Float.BYTES,
+                            "colored decoder intermediates must actually share storage, saved="
+                                    + handle.bufferColoringBytesSaved());
+                }
+            }
+        } finally {
+            Nd4j.getEnvironment().setDebug(previousDebug);
+        }
+        assertTrue(new DspHandle(sd).numCapturedGraphSegments() > 0,
+                "decoder coloring must also survive captured execution, not only warmup");
+    }
+
+    private SDVariable matrixConstant(String name, float[] data, int rows, int cols) {
+        return sd.constant(name, Nd4j.create(data, new long[]{rows, cols}, DataType.FLOAT));
+    }
+
+    private static float[] randomWeights(Random random, int rows, int cols) {
+        float[] data = new float[rows * cols];
+        double scale = 1.0 / Math.sqrt(rows);
+        for (int i = 0; i < data.length; i++) data[i] = (float) (random.nextGaussian() * scale);
+        return data;
+    }
+
+    private static float[] randomGains(Random random, int length) {
+        float[] data = new float[length];
+        for (int i = 0; i < length; i++) data[i] = (float) (1.0 + 0.1 * random.nextGaussian());
+        return data;
+    }
+
+    /** Output-variable name to the color of the plan slot that produces it. */
+    private static Map<String, Integer> colorsByOutputName(DynamicShapeSlot[] steps, DspHandle handle) {
+        Map<String, Integer> colors = new LinkedHashMap<>();
+        for (DynamicShapeSlot step : steps) {
+            String[] names = step.getOutputVarNames();
+            int[] indices = step.getOutputSlotIndices();
+            if (names == null || indices == null) continue;
+            for (int i = 0; i < Math.min(names.length, indices.length); i++) {
+                colors.put(names[i], handle.slotColor(indices[i]));
+            }
+        }
+        return colors;
+    }
+
+    /**
+     * Devices of the steps that produce or read a variable's storage, following
+     * the zero-copy reshape/permute views cut from it to the steps that read them.
+     */
+    private static Set<Integer> storageDevices(String variable, DynamicShapeSlot[] steps) {
+        Set<Integer> devices = new HashSet<>();
+        Deque<String> pending = new ArrayDeque<>();
+        pending.add(variable);
+        while (!pending.isEmpty()) {
+            String current = pending.pop();
+            for (DynamicShapeSlot step : steps) {
+                String[] outputs = step.getOutputVarNames();
+                String[] inputs = step.getInputVarNames();
+                if (variable.equals(current) && outputs != null && Arrays.asList(outputs).contains(current)) {
+                    devices.add(step.getTargetDeviceId());
+                }
+                if (inputs == null || inputs.length == 0) continue;
+                for (int i = 0; i < inputs.length; i++) {
+                    if (!current.equals(inputs[i])) continue;
+                    devices.add(step.getTargetDeviceId());
+                    boolean view = "reshape".equals(step.getOpName()) || "permute".equals(step.getOpName());
+                    if (i == 0 && view && outputs != null) pending.addAll(Arrays.asList(outputs));
+                }
+            }
+        }
+        return devices;
+    }
+
+    /** Double-precision host evaluation of the decoder stack built by {@link #decoderPrefillColoring}. */
+    private static double[] decoderReference(float[] input, float[][][] weights, int seq, int hidden,
+                                             int heads, int headDim, int ffn, double eps) {
+        final int inner = heads * headDim;
+        final double scale = 1.0 / Math.sqrt(headDim);
+        double[] x = new double[input.length];
+        for (int i = 0; i < input.length; i++) x[i] = input[i];
+        double[] row = new double[seq];
+        for (float[][] lw : weights) {
+            double[] n1 = rmsNormReference(x, lw[7], seq, hidden, eps);
+            double[] q = matmulReference(n1, lw[0], seq, hidden, inner);
+            double[] k = matmulReference(n1, lw[1], seq, hidden, inner);
+            double[] v = matmulReference(n1, lw[2], seq, hidden, inner);
+            double[] merged = new double[seq * inner];
+            for (int head = 0; head < heads; head++) {
+                int base = head * headDim;
+                for (int i = 0; i < seq; i++) {
+                    double max = Double.NEGATIVE_INFINITY;
+                    for (int j = 0; j < seq; j++) {
+                        double dot = 0;
+                        for (int d = 0; d < headDim; d++) dot += q[i * inner + base + d] * k[j * inner + base + d];
+                        row[j] = dot * scale;
+                        max = Math.max(max, row[j]);
+                    }
+                    double sum = 0;
+                    for (int j = 0; j < seq; j++) {
+                        row[j] = Math.exp(row[j] - max);
+                        sum += row[j];
+                    }
+                    for (int d = 0; d < headDim; d++) {
+                        double acc = 0;
+                        for (int j = 0; j < seq; j++) acc += row[j] * v[j * inner + base + d];
+                        merged[i * inner + base + d] = acc / sum;
+                    }
+                }
+            }
+            double[] h = matmulReference(merged, lw[3], seq, inner, hidden);
+            for (int i = 0; i < h.length; i++) h[i] += x[i];
+            double[] n2 = rmsNormReference(h, lw[8], seq, hidden, eps);
+            double[] gate = matmulReference(n2, lw[4], seq, hidden, ffn);
+            double[] up = matmulReference(n2, lw[5], seq, hidden, ffn);
+            for (int i = 0; i < gate.length; i++) gate[i] = Math.tanh(gate[i]) * up[i];
+            double[] down = matmulReference(gate, lw[6], seq, ffn, hidden);
+            for (int i = 0; i < x.length; i++) x[i] = h[i] + down[i];
+        }
+        return x;
+    }
+
+    private static double[] rmsNormReference(double[] x, float[] gamma, int rows, int cols, double eps) {
+        double[] out = new double[x.length];
+        for (int r = 0; r < rows; r++) {
+            double squares = 0;
+            for (int c = 0; c < cols; c++) squares += x[r * cols + c] * x[r * cols + c];
+            double inverseRms = 1.0 / Math.sqrt(squares / cols + eps);
+            for (int c = 0; c < cols; c++) out[r * cols + c] = x[r * cols + c] * inverseRms * gamma[c];
+        }
+        return out;
+    }
+
+    private static double[] matmulReference(double[] a, float[] b, int rows, int depth, int cols) {
+        double[] out = new double[rows * cols];
+        for (int r = 0; r < rows; r++) {
+            for (int i = 0; i < depth; i++) {
+                double value = a[r * depth + i];
+                for (int c = 0; c < cols; c++) out[r * cols + c] += value * b[i * cols + c];
+            }
+        }
+        return out;
+    }
+
+    @Test
     void testWarmupSharingPreservesBranchesViewsAndShapeLeases() {
-        org.junit.jupiter.api.Assumptions.assumeTrue(Nd4j.backends().isCudaAvailable(), "requires CUDA");
+        assumeDspPlanBackend();
         sd = SameDiff.create();
         sd.setDspAutoCompileEnabled(true);
         sd.setDspNativeAutoCompileEnabled(true);

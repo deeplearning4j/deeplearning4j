@@ -28,6 +28,7 @@
 #include <helpers/DebugHelper.h>
 #include <legacy/NativeOpExecutioner.h>
 #include <legacy/NativeOps.h>
+#include <memory/cuda/CudaMemoryPool.h>
 #include <system/common.h>
 #include <helpers/shape.h>
 
@@ -118,7 +119,8 @@ sd::Pointer initRandom(sd::Pointer *extraPointers, long seed, long bufferSize, s
   sd::random::Xoroshiro128 generator(buffer);
   generator.refreshBuffer();
 
-  cudaMemcpyAsync(ptrDev, ptrHost, bufferSize * 8, cudaMemcpyHostToDevice, *stream);
+  // ptrDev is pool memory handed in by Java: readiness-aware pool copy on the caller stream.
+  sd::memory::CudaMemoryPool::memcpyAsync(ptrDev, ptrHost, bufferSize * 8, cudaMemcpyHostToDevice, *stream);
   sd::DebugHelper::checkErrorCode(stream, "initRandom(...) failed B");
 
   return buffer;
@@ -126,10 +128,44 @@ sd::Pointer initRandom(sd::Pointer *extraPointers, long seed, long bufferSize, s
 
 void destroyRandom(sd::Pointer ptrBuffer) {
   sd::random::RandomBuffer *buffer = reinterpret_cast<sd::random::RandomBuffer *>(ptrBuffer);
+  if (buffer == nullptr) return;
+  // No host wait. The RandomBuffer object is PINNED host memory (CudaManaged::operator new =
+  // cudaHostAlloc) that in-flight propagateToDevice() H2D copies may still be reading, and its
+  // devHolder is read by in-flight random kernels. Both releases are ordered on the GPU instead:
+  //  - the destructor frees devHolder through the pool, stream-ordered on the exec stream;
+  //  - the pinned object itself is handed to the pool's event-deferred cudaFreeHost, reaped only
+  //    once the exec stream's work queued up to this point has completed.
   auto stream = sd::LaunchContext::defaultContext()->getCudaStream();
-  if (stream != nullptr)
-    cudaStreamSynchronize(*stream);
-  delete buffer;
+  cudaStream_t orderStream = stream != nullptr ? *stream : nullptr;
+  int deviceId = 0;
+  cudaGetDevice(&deviceId);
+  buffer->~RandomBuffer();
+  auto &pool = sd::memory::CudaMemoryPool::getInstance();
+  pool.registerHostAllocation(buffer, sizeof(sd::random::RandomBuffer));
+  pool.free(buffer, deviceId, orderStream);
+}
+
+// refreshBuffer / reSeedBuffer rewrite PINNED host memory (the RandomBuffer object and the
+// Java-owned ptrHost table) that earlier asynchronous H2D copies on the caller stream may still
+// be DMA-reading. The host must not overwrite it until those copies drained: a stream-scoped
+// barrier on the caller's stream only (class c, host access to GPU-visible memory). These are
+// host-side reseed APIs that cannot be recorded into a CUDA graph (the host-generated table
+// would be baked into the capture), so capture is rejected explicitly instead of skipping the wait.
+// Returns false (error reported through the context error reference, as every NativeOps entry
+// point does — nothing may throw across the JNI boundary) when the reseed must not proceed.
+static bool waitForPinnedRandomStateReuse(cudaStream_t *stream, const char *what) {
+  if (stream == nullptr) return true;
+  try {
+    if (sd::DebugHelper::inGraphCapture(stream)) {
+      THROW_EXCEPTION((std::string(what) + ": cannot reseed the device RNG buffer during CUDA graph capture").c_str());
+    }
+    sd::DebugHelper::syncForHostRead(stream, what);
+    return true;
+  } catch (std::exception &e) {
+    sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
+    sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
+    return false;
+  }
 }
 
 void refreshBuffer(sd::Pointer *extraPointers, long seed, sd::Pointer ptrRandom) {
@@ -137,7 +173,7 @@ void refreshBuffer(sd::Pointer *extraPointers, long seed, sd::Pointer ptrRandom)
 
   unsigned long long *ptrHost = reinterpret_cast<unsigned long long *>(extraPointers[0]);
   cudaStream_t *stream = reinterpret_cast<cudaStream_t *>(extraPointers[1]);
-  cudaStreamSynchronize(*stream);
+  if (!waitForPinnedRandomStateReuse(stream, "refreshBuffer")) return;
 
   uint64_t *ptrDev = buffer->getDeviceBuffer();
 
@@ -148,14 +184,15 @@ void refreshBuffer(sd::Pointer *extraPointers, long seed, sd::Pointer ptrRandom)
   sd::random::Xoroshiro128 generator(buffer);
   generator.refreshBuffer();
 
-  cudaMemcpyAsync(ptrDev, ptrHost, buffer->getSize() * 8, cudaMemcpyHostToDevice, *stream);
+  // ptrDev is pool memory handed in by Java: readiness-aware pool copy on the caller stream.
+  sd::memory::CudaMemoryPool::memcpyAsync(ptrDev, ptrHost, buffer->getSize() * 8, cudaMemcpyHostToDevice, *stream);
 }
 
 void reSeedBuffer(sd::Pointer *extraPointers, long seed, sd::Pointer ptrRandom) {
   sd::random::RandomBuffer *buffer = reinterpret_cast<sd::random::RandomBuffer *>(ptrRandom);
 
   cudaStream_t *stream = reinterpret_cast<cudaStream_t *>(extraPointers[1]);
-  cudaStreamSynchronize(*stream);
+  if (!waitForPinnedRandomStateReuse(stream, "reSeedBuffer")) return;
 
   buffer->reSeed(seed);
   buffer->setOffset(0);

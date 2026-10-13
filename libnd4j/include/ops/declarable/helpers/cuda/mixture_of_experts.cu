@@ -218,7 +218,7 @@ static void mixtureOfExpertsSimpleCuda_(sd::LaunchContext* context,
     // Shared memory: routerLogits + selectedExperts + expertScores
     size_t sharedMemSize = numExperts * sizeof(T) + topK * sizeof(int) + topK * sizeof(T);
 
-    PointersManager manager(context, "mixtureOfExperts");
+    NDArray::prepareSpecialUse({output}, {input, gatingWeights, expertWeights, expertBias});
 
     const T* inputBuffer = input->specialBufferasT<T>();
     const T* gatingBuffer = gatingWeights->specialBufferasT<T>();
@@ -235,7 +235,9 @@ static void mixtureOfExpertsSimpleCuda_(sd::LaunchContext* context,
         expExpStride, expInStride, expOutStride,
         outBatchStride, outSeqStride, outDimStride);
 
-    manager.synchronize();
+    // Output written on the launch stream: tick the device write so a later host read goes
+    // through DataBuffer::syncToPrimary (stream-scoped) instead of a barrier here.
+    NDArray::registerSpecialUse({output}, {input, gatingWeights, expertWeights, expertBias});
 }
 
 void mixtureOfExpertsSimple(sd::LaunchContext* context,

@@ -28,6 +28,7 @@
 #include <legacy/NativeOps.h>
 #include <ops/declarable/OpRegistrator.h>
 #include <system/env_functions.h>
+#include <system/common.h>
 
 #include <vector>
 
@@ -244,6 +245,7 @@ Graph::~Graph() {
       }
     }
   } catch (...) {
+    safeSetErrorContext(1, "Graph destructor: failed to clean up mapped variables");
     sd_debug("Graph::~Graph: Exception cleaning up _mapped\n", "");
   }
 
@@ -252,6 +254,7 @@ Graph::~Graph() {
       if (v.second != nullptr) delete v.second;
     }
   } catch (...) {
+    safeSetErrorContext(1, "Graph destructor: failed to clean up unmapped variables");
     sd_debug("Graph::~Graph: Exception cleaning up _unmapped\n", "");
   }
 
@@ -262,6 +265,7 @@ Graph::~Graph() {
       }
     }
   } catch (...) {
+    safeSetErrorContext(1, "Graph destructor: failed to clean up layers");
     sd_debug("Graph::~Graph: Exception cleaning up _onion\n", "");
   }
 
@@ -270,6 +274,7 @@ Graph::~Graph() {
       if (v != nullptr) delete v;
     }
   } catch (...) {
+    safeSetErrorContext(1, "Graph destructor: failed to clean up scopes");
     sd_debug("Graph::~Graph: Exception cleaning up _scopes\n", "");
   }
 
@@ -277,30 +282,35 @@ Graph::~Graph() {
   try {
     delete _mapped;
   } catch (...) {
+    safeSetErrorContext(1, "Graph destructor: failed to delete mapped container");
     sd_debug("Graph::~Graph: Exception deleting _mapped\n", "");
   }
 
   try {
     delete _nodes;
   } catch (...) {
+    safeSetErrorContext(1, "Graph destructor: failed to delete nodes");
     sd_debug("Graph::~Graph: Exception deleting _nodes\n", "");
   }
 
   try {
     delete _variableSpace;
   } catch (...) {
+    safeSetErrorContext(1, "Graph destructor: failed to delete variable space");
     sd_debug("Graph::~Graph: Exception deleting _variableSpace\n", "");
   }
 
   try {
     delete _onion;
   } catch (...) {
+    safeSetErrorContext(1, "Graph destructor: failed to delete layer container");
     sd_debug("Graph::~Graph: Exception deleting _onion\n", "");
   }
 
   try {
     delete _configuration;
   } catch (...) {
+    safeSetErrorContext(1, "Graph destructor: failed to delete configuration");
     sd_debug("Graph::~Graph: Exception deleting _configuration\n", "");
   }
 }

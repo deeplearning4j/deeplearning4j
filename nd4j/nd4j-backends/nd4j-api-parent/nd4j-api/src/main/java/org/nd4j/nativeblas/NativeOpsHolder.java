@@ -34,6 +34,7 @@ import org.nd4j.common.io.ReflectionUtils;
 import org.nd4j.context.Nd4jContext;
 import org.nd4j.linalg.api.device.DeviceType;
 import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.linalg.factory.Nd4jBackend;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -93,6 +94,38 @@ public class NativeOpsHolder {
            if(getDeviceNativeOps() == null && Boolean.parseBoolean(System.getProperty(ND4JSystemProperties.INIT_NATIVEOPS_HOLDER,"true")) ){
                Properties props = Nd4jContext.getInstance().getConf();
                Object nativeOpsDefault = props.get(Nd4j.NATIVE_OPS);
+               if(!System.getProperties().containsKey(Nd4j.NATIVE_OPS) && nativeOpsDefault == null) {
+                   // NativeOpsHolder can be the very first nd4j class touched on a thread
+                   // (e.g. a caller that invokes NativeOpsHolder.getInstance() directly,
+                   // bypassing Nd4j entirely). Nd4jContext's conf is normally populated as a
+                   // side effect of Nd4j.<clinit> -> initContext() -> initWithBackend(), so on
+                   // that first-touch path it is still empty here and native.ops can't be
+                   // resolved yet.
+                   //
+                   // Resolve forward by loading the backend directly through
+                   // Nd4jBackend.load() - NEVER through Nd4j.* and never by calling back into
+                   // NativeOpsHolder.getInstance(). Nd4j.<clinit> -> initContext() ->
+                   // initWithBackend() -> CudaConstantHandler -> ConstantProtector ->
+                   // Nd4j.getAffinityManager() -> CudaAffinityManager ->
+                   // Configuration.detectAvailableDevices() calls back into
+                   // NativeOpsHolder.getInstance() on the SAME thread; per JLS 12.4.2 that
+                   // recursive re-entry would observe INSTANCE == null (the `new
+                   // NativeOpsHolder()` assignment below hasn't completed yet) instead of
+                   // re-running this initializer, poisoning the class for the rest of the JVM.
+                   // Nd4jBackend.load() cannot trigger that cycle: it only does ServiceLoader
+                   // discovery, calls each candidate backend's own isAvailable()/canRun()
+                   // (self-contained for every backend - e.g. JCublasBackend.canRun() calls
+                   // cudaGetDeviceCount() directly and never touches NativeOpsHolder or Nd4j;
+                   // CpuBackend.canRun() just returns true), and then
+                   // Nd4jContext.updateProperties(). It is also exactly what
+                   // Nd4j.initContext() itself calls, and it keeps its own static
+                   // isLoaded/loadedBackend fast-path cache independent of Nd4j.backend, so
+                   // whichever of the two (this holder or Nd4j's own init) runs first "wins"
+                   // and the other sees a cheap cache hit with the identical backend.
+                   Nd4jBackend.load();
+                   props = Nd4jContext.getInstance().getConf();
+                   nativeOpsDefault = props.get(Nd4j.NATIVE_OPS);
+               }
                if(!System.getProperties().containsKey(Nd4j.NATIVE_OPS) && nativeOpsDefault == null) {
                    throw new IllegalStateException("No native operations class found. Please either define native.ops as a system property or fix your relevant backend properties file.");
                }

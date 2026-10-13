@@ -98,9 +98,6 @@ static void upsampling3dCudaLauncher(const int blocksPerGrid, const int threadsP
 //////////////////////////////////////////////////////////////////////////
 void ConvolutionUtils::upsampling3d(graph::Context& block, NDArray& input, NDArray& output, const LongType factorD,
                                     const LongType factorH, const LongType factorW, const bool isNCDHW) {
-  PointersManager manager(block.launchContext(), "upsampling3d");
-
-
   dim3 getUpSampling = getUpsamplingDims(output.lengthOf(),output.rankOf());
 
   NDArray::prepareSpecialUse({&output}, {&input});
@@ -110,8 +107,6 @@ void ConvolutionUtils::upsampling3d(graph::Context& block, NDArray& input, NDArr
        input.specialShapeInfo(), output.specialBuffer(), output.specialShapeInfo(), factorD, factorH, factorW, isNCDHW),
       SD_FLOAT_TYPES);
   NDArray::registerSpecialUse({&output}, {&input});
-
-  manager.synchronize();
 }
 
 }  // namespace ops

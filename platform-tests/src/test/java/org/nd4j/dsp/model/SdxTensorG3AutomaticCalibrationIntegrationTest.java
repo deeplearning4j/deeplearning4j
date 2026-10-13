@@ -4,6 +4,7 @@
  */
 package org.nd4j.dsp.model;
 
+import org.eclipse.deeplearning4j.sdx.aot.SdxGgufModelPreparerTestBridge;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.nd4j.autodiff.samediff.SameDiff;
@@ -18,8 +19,6 @@ import org.nd4j.shade.jackson.databind.JsonNode;
 import org.nd4j.shade.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
-import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Locale;
@@ -133,28 +132,13 @@ class SdxTensorG3AutomaticCalibrationIntegrationTest {
     }
 
     private static String prepare(
-            Path model, Path tokenizer, Path cache, String options) throws Exception {
-        Class<?> type = Class.forName(
-                "org.eclipse.deeplearning4j.sdx.aot.SdxGgufModelPreparer");
-        Method method = type.getDeclaredMethod(
-                "prepare", String.class, String.class, String.class,
-                String.class, String.class);
-        method.setAccessible(true);
-        try {
-            return (String) method.invoke(
-                    null,
-                    model.toString(),
-                    tokenizer.toString(),
-                    SdxTargetProfile.ANDROID_ARM64_NNAPI_ACCELERATOR.id(),
-                    cache.toString(),
-                    options);
-        } catch (InvocationTargetException wrapped) {
-            Throwable cause = wrapped.getCause();
-            if (cause instanceof Exception) {
-                throw (Exception) cause;
-            }
-            throw wrapped;
-        }
+            Path model, Path tokenizer, Path cache, String options) throws IOException {
+        return SdxGgufModelPreparerTestBridge.prepare(
+                model.toString(),
+                tokenizer.toString(),
+                SdxTargetProfile.ANDROID_ARM64_NNAPI_ACCELERATOR.id(),
+                cache.toString(),
+                options);
     }
 
     private static Path configuredPath(String property) {

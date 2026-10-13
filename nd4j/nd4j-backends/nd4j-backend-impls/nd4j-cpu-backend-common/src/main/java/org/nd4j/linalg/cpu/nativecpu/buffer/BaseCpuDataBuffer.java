@@ -167,61 +167,17 @@ public abstract class BaseCpuDataBuffer extends BaseDataBuffer implements Deallo
     protected BaseCpuDataBuffer(ByteBuffer buffer, DataType dtype, long length) {
         this(length, Nd4j.sizeOfDataType(dtype));
 
-        Pointer temp = null;
-
-        switch (dataType()) {
-            case DOUBLE:
-                temp = new DoublePointer(buffer.asDoubleBuffer());
-                break;
-            case FLOAT:
-                temp = new FloatPointer(buffer.asFloatBuffer());
-                break;
-            case HALF:
-                temp = new ShortPointer(buffer.asShortBuffer());
-                break;
-            case LONG:
-                temp = new LongPointer(buffer.asLongBuffer());
-                break;
-            case INT:
-                temp = new IntPointer(buffer.asIntBuffer());
-                break;
-            case SHORT:
-                temp = new ShortPointer(buffer.asShortBuffer());
-                break;
-            case UBYTE: //Fall through
-            case BYTE:
-            case FLOAT8:
-            case FLOAT8_E5M2:
-                temp = new BytePointer(buffer);
-                break;
-            case BOOL:
-                // Boolean values are stored as single bytes (0 or 1).
-                // Read the bytes directly from the ByteBuffer using BytePointer,
-                // exactly like UBYTE/BYTE, so the data is not discarded.
-                temp = new BytePointer(buffer);
-                break;
-            case UTF8:
-                temp = new BytePointer(length());
-                break;
-            case BFLOAT16:
-                temp = new ShortPointer(length());
-                break;
-            case UINT16:
-                temp = new ShortPointer(length());
-                break;
-            case UINT32:
-                temp = new IntPointer(length());
-                break;
-            case UINT64:
-                temp = new LongPointer(length());
-                break;
+        // Every type copies the buffer's own bytes from its position; BFLOAT16 and the unsigned
+        // types used to copy an empty pointer. UTF8 still does: these constructors never restore
+        // its word count, so a UTF8 buffer built from a ByteBuffer is not usable either way.
+        Pointer temp = dataType() == DataType.UTF8 ? new BytePointer(length())
+                : stagingBytes(buffer, length * Nd4j.sizeOfDataType(dtype));
+        try {
+            val ptr = ptrDataBuffer.primaryBuffer();
+            Pointer.memcpy(ptr, temp, length * Nd4j.sizeOfDataType(dtype));
+        } finally {
+            temp.close();
         }
-
-        val ptr = ptrDataBuffer.primaryBuffer();
-
-        Pointer.memcpy(ptr, temp, length * Nd4j.sizeOfDataType(dtype));
-        temp.deallocate();
-        temp.releaseReference();
     }
 
     @Override
@@ -490,8 +446,9 @@ public abstract class BaseCpuDataBuffer extends BaseDataBuffer implements Deallo
     }
 
     protected BaseCpuDataBuffer(long length, boolean initialize, MemoryWorkspace workspace) {
-        if (length < 1)
-            throw new IllegalArgumentException("Length must be >= 1");
+        // An empty array's buffer has length 0, as in the heap constructor and the CUDA workspace constructor
+        if (length < 0)
+            throw new IllegalArgumentException("Length must be >= 0");
         initTypeAndSize();
         this.length = length;
         this.underlyingLength = length;
@@ -619,99 +576,95 @@ public abstract class BaseCpuDataBuffer extends BaseDataBuffer implements Deallo
      * @param copy
      */
     public BaseCpuDataBuffer(float[] data, boolean copy) {
-        allocationMode = AllocUtil.getAllocationModeFromContext();
-        initTypeAndSize();
-
-        pointer = new FloatPointer(data);
-
-        // creating & registering native DataBuffer
-        ptrDataBuffer = OpaqueDataBuffer.allocateDataBuffer(data.length, DataType.FLOAT, false);
-        ptrDataBuffer.setPrimaryBuffer(pointer, data.length);
-        this.deallocationId = ptrDataBuffer.getDeallocator() != null ?
-            ptrDataBuffer.getDeallocator().getUniqueId() : -1;
-
-        setIndexer(FloatIndexer.create((FloatPointer) pointer));
-
-        length = data.length;
-        underlyingLength = data.length;
+        // Copy into a native buffer this DataBuffer owns, typed by the subclass. Wrapping new FloatPointer(data)
+        // instead left that copy to JavaCPP's GC deallocator (never run under nopointergc) and typed the native
+        // buffer and indexer FLOAT even for DoubleBuffer(float[]) and the other subclasses that chain here.
+        this(data.length, false);
+        putArray(data);
     }
 
     public BaseCpuDataBuffer(float[] data, boolean copy, MemoryWorkspace workspace) {
-        allocationMode = AllocUtil.getAllocationModeFromContext();
-        length = data.length;
-        underlyingLength = data.length;
-        attached = true;
-        parentWorkspace = workspace;
-
-        initTypeAndSize();
-
-
-        pointer = workspace.alloc(data.length * getElementSize(), dataType(), false).asFloatPointer().put(data);
-        //note: data buffer is owned externally no deallocator added
-
-        ptrDataBuffer = OpaqueDataBuffer.externalizedDataBuffer(length, dataType(), this.pointer, null);
-        this.deallocationId = ptrDataBuffer.getDeallocator() != null ?
-            ptrDataBuffer.getDeallocator().getUniqueId() : -1;
-
-        workspaceGenerationId = workspace.getGenerationId();
-        setIndexer(FloatIndexer.create((FloatPointer) pointer));
+        allocateInWorkspace(data.length, workspace);
+        putArray(data);
     }
 
     public BaseCpuDataBuffer(double[] data, boolean copy, MemoryWorkspace workspace) {
-        allocationMode = AllocUtil.getAllocationModeFromContext();
-        length = data.length;
-        underlyingLength = data.length;
-        attached = true;
-        parentWorkspace = workspace;
-
-        initTypeAndSize();
-
-        //note: data buffer is owned externally no deallocator added
-
-        pointer = workspace.alloc(data.length * getElementSize(), dataType(), false).asDoublePointer().put(data);
-
-        ptrDataBuffer = OpaqueDataBuffer.externalizedDataBuffer(length, dataType(), this.pointer, null);
-
-        workspaceGenerationId = workspace.getGenerationId();
-        indexer = DoubleIndexer.create((DoublePointer) pointer);
+        allocateInWorkspace(data.length, workspace);
+        putArray(data);
     }
 
 
     public BaseCpuDataBuffer(int[] data, boolean copy, MemoryWorkspace workspace) {
-        allocationMode = AllocUtil.getAllocationModeFromContext();
-        length = data.length;
-        underlyingLength = data.length;
-        attached = true;
-        parentWorkspace = workspace;
-
-        initTypeAndSize();
-
-
-        pointer = workspace.alloc(data.length * getElementSize(), dataType(), false).asIntPointer().put(data);
-
-        ptrDataBuffer = OpaqueDataBuffer.externalizedDataBuffer(length, dataType(), this.pointer, null);
-        //note: data buffer is owned externally no deallocator added
-        workspaceGenerationId = workspace.getGenerationId();
-        indexer = IntIndexer.create((IntPointer) pointer);
+        allocateInWorkspace(data.length, workspace);
+        putArray(data);
     }
 
     public BaseCpuDataBuffer(long[] data, boolean copy, MemoryWorkspace workspace) {
+        allocateInWorkspace(data.length, workspace);
+        putArray(data);
+    }
+
+    /**
+     * Shared body of the workspace array constructors. The allocation, pointer and indexer follow this buffer's
+     * own data type: sizing by the subclass but writing the source array's raw elements overran the allocation
+     * for a narrower element (HalfBuffer(float[], copy, workspace) wrote 4 bytes per 2-byte slot) and left an
+     * indexer of the source array's type.
+     */
+    private void allocateInWorkspace(long length, MemoryWorkspace workspace) {
         allocationMode = AllocUtil.getAllocationModeFromContext();
-        length = data.length;
-        underlyingLength = data.length;
+        this.length = length;
+        this.underlyingLength = length;
         attached = true;
         parentWorkspace = workspace;
 
         initTypeAndSize();
 
-
-        pointer = workspace.alloc(data.length * getElementSize(), dataType(), false).asLongPointer().put(data);
         //note: data buffer is owned externally no deallocator added
-
-        ptrDataBuffer = OpaqueDataBuffer.externalizedDataBuffer(length, dataType(), this.pointer, null);
+        ptrDataBuffer = OpaqueDataBuffer.externalizedDataBuffer(length, dataType(),
+            workspace.alloc(length * getElementSize(), dataType(), false), null);
+        this.deallocationId = ptrDataBuffer.getDeallocator() != null ?
+            ptrDataBuffer.getDeallocator().getUniqueId() : -1;
 
         workspaceGenerationId = workspace.getGenerationId();
-        indexer = LongIndexer.create((LongPointer) pointer);
+        actualizePointerAndIndexer();
+    }
+
+    // Fill a freshly allocated buffer from a Java array: a bulk copy when the types match, else setData converts
+    // each element to this buffer's type. Empty arrays write nothing (a JavaCPP put on a null address throws).
+    private void putArray(float[] data) {
+        if (data.length == 0)
+            return;
+        if (dataType() == DataType.FLOAT)
+            ((FloatPointer) pointer).put(data);
+        else
+            setData(data);
+    }
+
+    private void putArray(double[] data) {
+        if (data.length == 0)
+            return;
+        if (dataType() == DataType.DOUBLE)
+            ((DoublePointer) pointer).put(data);
+        else
+            setData(data);
+    }
+
+    private void putArray(int[] data) {
+        if (data.length == 0)
+            return;
+        if (dataType() == DataType.INT)
+            ((IntPointer) pointer).put(data);
+        else
+            setData(data);
+    }
+
+    private void putArray(long[] data) {
+        if (data.length == 0)
+            return;
+        if (dataType() == DataType.LONG)
+            ((LongPointer) pointer).put(data);
+        else
+            setData(data);
     }
 
 
@@ -723,20 +676,9 @@ public abstract class BaseCpuDataBuffer extends BaseDataBuffer implements Deallo
      * @param copy
      */
     public BaseCpuDataBuffer(double[] data, boolean copy) {
-        allocationMode = AllocUtil.getAllocationModeFromContext();
-        initTypeAndSize();
-
-        pointer = new DoublePointer(data);
-        indexer = DoubleIndexer.create((DoublePointer) pointer);
-
-        // creating & registering native DataBuffer
-        ptrDataBuffer = OpaqueDataBuffer.allocateDataBuffer(data.length, DataType.DOUBLE, false);
-        ptrDataBuffer.setPrimaryBuffer(pointer, data.length);
-        this.deallocationId = ptrDataBuffer.getDeallocator() != null ?
-            ptrDataBuffer.getDeallocator().getUniqueId() : -1;
-
-        length = data.length;
-        underlyingLength = data.length;
+        // see BaseCpuDataBuffer(float[], boolean)
+        this(data.length, false);
+        putArray(data);
     }
 
 
@@ -747,20 +689,9 @@ public abstract class BaseCpuDataBuffer extends BaseDataBuffer implements Deallo
      * @param copy
      */
     public BaseCpuDataBuffer(int[] data, boolean copy) {
-        allocationMode = AllocUtil.getAllocationModeFromContext();
-        initTypeAndSize();
-
-        pointer = new IntPointer(data);
-        setIndexer(IntIndexer.create((IntPointer) pointer));
-
-        // creating & registering native DataBuffer
-        ptrDataBuffer = OpaqueDataBuffer.allocateDataBuffer(data.length, DataType.INT32, false);
-        ptrDataBuffer.setPrimaryBuffer(pointer, data.length);
-        this.deallocationId = ptrDataBuffer.getDeallocator() != null ?
-            ptrDataBuffer.getDeallocator().getUniqueId() : -1;
-
-        length = data.length;
-        underlyingLength = data.length;
+        // see BaseCpuDataBuffer(float[], boolean)
+        this(data.length, false);
+        putArray(data);
     }
 
     /**
@@ -769,20 +700,9 @@ public abstract class BaseCpuDataBuffer extends BaseDataBuffer implements Deallo
      * @param copy
      */
     public BaseCpuDataBuffer(long[] data, boolean copy) {
-        allocationMode = AllocUtil.getAllocationModeFromContext();
-        initTypeAndSize();
-
-        pointer = new LongPointer(data);
-        setIndexer(LongIndexer.create((LongPointer) pointer));
-
-        // creating & registering native DataBuffer
-        ptrDataBuffer = OpaqueDataBuffer.allocateDataBuffer(data.length, DataType.INT64, false);
-        ptrDataBuffer.setPrimaryBuffer(pointer, data.length);
-        this.deallocationId = ptrDataBuffer.getDeallocator() != null ?
-            ptrDataBuffer.getDeallocator().getUniqueId() : -1;
-
-        length = data.length;
-        underlyingLength = data.length;
+        // see BaseCpuDataBuffer(float[], boolean)
+        this(data.length, false);
+        putArray(data);
     }
 
 
@@ -829,123 +749,36 @@ public abstract class BaseCpuDataBuffer extends BaseDataBuffer implements Deallo
      * */
     @Override
     public DataBuffer reallocate(long length) {
-        val oldPointer = ptrDataBuffer.primaryBuffer();
+        val oldLength = this.length;
+        // Elements both sizes share carry over; every element past them reads as zero.
+        val keptBytes = Math.min(oldLength, length) * getElementSize();
+        val capacity = length * getElementSize();
 
         if (isAttached()) {
-            val capacity = length * getElementSize();
-            val nPtr = getParentWorkspace().alloc(capacity, dataType(), false);
+            val oldPointer = ptrDataBuffer.primaryBuffer();
+            // initialize=true zeroes the block, so a grown tail never shows recycled workspace bytes
+            val nPtr = getParentWorkspace().alloc(capacity, dataType(), true);
+            if (keptBytes > 0 && oldPointer != null && oldPointer.address() != 0)
+                Pointer.memcpy(nPtr, oldPointer, keptBytes);
             this.ptrDataBuffer.setPrimaryBuffer(nPtr, length);
-
-            switch (dataType()) {
-                case BOOL:
-                    pointer = nPtr.asBoolPointer();
-                    indexer = BooleanIndexer.create((BooleanPointer) pointer);
-                    break;
-                case UTF8:
-                case BYTE:
-                case UBYTE:
-                case FLOAT8:
-                case FLOAT8_E5M2:
-                    pointer = nPtr.asBytePointer();
-                    indexer = ByteIndexer.create((BytePointer) pointer);
-                    break;
-                case UINT16:
-                case SHORT:
-                    pointer = nPtr.asShortPointer();
-                    indexer = ShortIndexer.create((ShortPointer) pointer);
-                    break;
-                case UINT32:
-                    pointer = nPtr.asIntPointer();
-                    indexer = UIntIndexer.create((IntPointer) pointer);
-                    break;
-                case INT:
-                    pointer = nPtr.asIntPointer();
-                    indexer = IntIndexer.create((IntPointer) pointer);
-                    break;
-                case DOUBLE:
-                    pointer = nPtr.asDoublePointer();
-                    indexer = DoubleIndexer.create((DoublePointer) pointer);
-                    break;
-                case FLOAT:
-                    pointer = nPtr.asFloatPointer();
-                    indexer = FloatIndexer.create((FloatPointer) pointer);
-                    break;
-                case HALF:
-                    pointer = nPtr.asShortPointer();
-                    indexer = HalfIndexer.create((ShortPointer) pointer);
-                    break;
-                case BFLOAT16:
-                    pointer = nPtr.asShortPointer();
-                    indexer = Bfloat16Indexer.create((ShortPointer) pointer);
-                    break;
-                case UINT64:
-                    pointer = nPtr.asLongPointer();
-                    indexer = ULongIndexer.create((LongPointer) pointer);
-                    break;
-                case LONG:
-                    pointer = nPtr.asLongPointer();
-                    indexer = LongIndexer.create((LongPointer) pointer);
-                    break;
-            }
-
-            Pointer.memcpy(pointer, oldPointer, this.length() * getElementSize());
             workspaceGenerationId = getParentWorkspace().getGenerationId();
         } else {
+            // Native expand copies the old bytes but leaves a grown tail uninitialized, and a shrink keeps
+            // the old allocation, so growing back would resurface dropped values. Zero the tail.
             this.ptrDataBuffer.expand(length);
-            val nPtr = new PagedPointer(this.ptrDataBuffer.primaryBuffer(), length);
 
-            switch (dataType()) {
-                case BOOL:
-                    pointer = nPtr.asBoolPointer();
-                    indexer = BooleanIndexer.create((BooleanPointer) pointer);
-                    break;
-                case UTF8:
-                case BYTE:
-                case UBYTE:
-                case FLOAT8:
-                case FLOAT8_E5M2:
-                    pointer = nPtr.asBytePointer();
-                    indexer = ByteIndexer.create((BytePointer) pointer);
-                    break;
-                case UINT16:
-                case SHORT:
-                    pointer = nPtr.asShortPointer();
-                    indexer = ShortIndexer.create((ShortPointer) pointer);
-                    break;
-                case UINT32:
-                    pointer = nPtr.asIntPointer();
-                    indexer = UIntIndexer.create((IntPointer) pointer);
-                    break;
-                case INT:
-                    pointer = nPtr.asIntPointer();
-                    indexer = IntIndexer.create((IntPointer) pointer);
-                    break;
-                case DOUBLE:
-                    pointer = nPtr.asDoublePointer();
-                    indexer = DoubleIndexer.create((DoublePointer) pointer);
-                    break;
-                case FLOAT:
-                    pointer = nPtr.asFloatPointer();
-                    indexer = FloatIndexer.create((FloatPointer) pointer);
-                    break;
-                case HALF:
-                    pointer = nPtr.asShortPointer();
-                    indexer = HalfIndexer.create((ShortPointer) pointer);
-                    break;
-                case BFLOAT16:
-                    pointer = nPtr.asShortPointer();
-                    indexer = Bfloat16Indexer.create((ShortPointer) pointer);
-                    break;
-                case UINT64:
-                case LONG:
-                    pointer = nPtr.asLongPointer();
-                    indexer = LongIndexer.create((LongPointer) pointer);
-                    break;
-            }
+            if (length > oldLength)
+                Pointer.memset(new PagedPointer(this.ptrDataBuffer.primaryBuffer(), capacity - keptBytes, keptBytes), 0, capacity - keptBytes);
         }
 
         this.underlyingLength = length;
         this.length = length;
+
+        // A shrink keeps the primary's address, and actualizePointerAndIndexer() skips an unchanged address,
+        // so drop the old views first; the cached addressPointer would otherwise keep naming the old memory.
+        this.pointer = null;
+        this.addressPointer = null;
+        actualizePointerAndIndexer();
         return this;
     }
 

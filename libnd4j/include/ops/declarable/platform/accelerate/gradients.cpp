@@ -37,7 +37,7 @@ namespace platforms {
 // RELU_BP - ReLU backward: grad_input = grad_output * (input > 0)
 //==============================================================================
 
-PLATFORM_IMPL(relu_bp, ENGINE_CPU) {
+PLATFORM_IMPL(relu_bp, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto gradOutput = INPUT_VARIABLE(1);
     auto gradInput = OUTPUT_VARIABLE(0);
@@ -66,10 +66,16 @@ PLATFORM_IMPL(relu_bp, ENGINE_CPU) {
     return Status::OK;
 }
 
-PLATFORM_CHECK(relu_bp, ENGINE_CPU) {
+PLATFORM_CHECK(relu_bp, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto gradOutput = INPUT_VARIABLE(1);
     auto gradInput = OUTPUT_VARIABLE(0);
+
+    // checkAccelerateRequirements below only validates input/gradInput; the platform IMPL completely
+    // replaces the generic op's execute(), which otherwise casts gradOutput to input's dtype before
+    // calling the native helper (relu.cpp's relu_bp) -- this helper must re-verify that precondition
+    // itself, since it reads gradOutBuf directly as input's type with no cast and no length check.
+    if (gradOutput->dataType() != input->dataType() || !gradOutput->isSameShape(input)) return false;
 
     Requirements reqs("RELU_BP ACCELERATE");
     accelerateUtils::checkAccelerateRequirements(reqs, block, input, gradInput);
@@ -78,14 +84,15 @@ PLATFORM_CHECK(relu_bp, ENGINE_CPU) {
     reqs.expectTrue(accelerateUtils::isContiguous(*gradInput), EWS_MSG_OUTPUT0);
     reqs.expectTrue(accelerateUtils::isAccelerateSupported(input->dataType()), TYPE_MSG_INPUT0);
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 //==============================================================================
 // SIGMOID_BP - Sigmoid backward: grad_input = grad_output * sigmoid * (1 - sigmoid)
 //==============================================================================
 
-PLATFORM_IMPL(sigmoid_bp, ENGINE_CPU) {
+PLATFORM_IMPL(sigmoid_bp, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto gradOutput = INPUT_VARIABLE(1);
     auto gradInput = OUTPUT_VARIABLE(0);
@@ -139,7 +146,7 @@ PLATFORM_IMPL(sigmoid_bp, ENGINE_CPU) {
     return Status::OK;
 }
 
-PLATFORM_CHECK(sigmoid_bp, ENGINE_CPU) {
+PLATFORM_CHECK(sigmoid_bp, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto gradOutput = INPUT_VARIABLE(1);
     auto gradInput = OUTPUT_VARIABLE(0);
@@ -151,14 +158,15 @@ PLATFORM_CHECK(sigmoid_bp, ENGINE_CPU) {
     reqs.expectTrue(accelerateUtils::isContiguous(*gradInput), EWS_MSG_OUTPUT0);
     reqs.expectTrue(accelerateUtils::isAccelerateSupported(input->dataType()), TYPE_MSG_INPUT0);
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 //==============================================================================
 // TANH_BP - Tanh backward: grad_input = grad_output * (1 - tanh^2)
 //==============================================================================
 
-PLATFORM_IMPL(tanh_bp, ENGINE_CPU) {
+PLATFORM_IMPL(tanh_bp, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto gradOutput = INPUT_VARIABLE(1);
     auto gradInput = OUTPUT_VARIABLE(0);
@@ -206,7 +214,7 @@ PLATFORM_IMPL(tanh_bp, ENGINE_CPU) {
     return Status::OK;
 }
 
-PLATFORM_CHECK(tanh_bp, ENGINE_CPU) {
+PLATFORM_CHECK(tanh_bp, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto gradOutput = INPUT_VARIABLE(1);
     auto gradInput = OUTPUT_VARIABLE(0);
@@ -218,14 +226,15 @@ PLATFORM_CHECK(tanh_bp, ENGINE_CPU) {
     reqs.expectTrue(accelerateUtils::isContiguous(*gradInput), EWS_MSG_OUTPUT0);
     reqs.expectTrue(accelerateUtils::isAccelerateSupported(input->dataType()), TYPE_MSG_INPUT0);
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 //==============================================================================
 // ELU_BP - ELU backward: grad_input = grad_output * (1 if x > 0, else alpha * exp(x))
 //==============================================================================
 
-PLATFORM_IMPL(elu_bp, ENGINE_CPU) {
+PLATFORM_IMPL(elu_bp, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto gradOutput = INPUT_VARIABLE(1);
     auto gradInput = OUTPUT_VARIABLE(0);
@@ -267,7 +276,7 @@ PLATFORM_IMPL(elu_bp, ENGINE_CPU) {
     return Status::OK;
 }
 
-PLATFORM_CHECK(elu_bp, ENGINE_CPU) {
+PLATFORM_CHECK(elu_bp, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto gradOutput = INPUT_VARIABLE(1);
     auto gradInput = OUTPUT_VARIABLE(0);
@@ -279,14 +288,15 @@ PLATFORM_CHECK(elu_bp, ENGINE_CPU) {
     reqs.expectTrue(accelerateUtils::isContiguous(*gradInput), EWS_MSG_OUTPUT0);
     reqs.expectTrue(accelerateUtils::isAccelerateSupported(input->dataType()), TYPE_MSG_INPUT0);
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 //==============================================================================
 // SOFTPLUS_BP - Softplus backward: grad_input = grad_output * sigmoid(x)
 //==============================================================================
 
-PLATFORM_IMPL(softplus_bp, ENGINE_CPU) {
+PLATFORM_IMPL(softplus_bp, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto gradOutput = INPUT_VARIABLE(1);
     auto gradInput = OUTPUT_VARIABLE(0);
@@ -327,7 +337,7 @@ PLATFORM_IMPL(softplus_bp, ENGINE_CPU) {
     return Status::OK;
 }
 
-PLATFORM_CHECK(softplus_bp, ENGINE_CPU) {
+PLATFORM_CHECK(softplus_bp, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto gradOutput = INPUT_VARIABLE(1);
     auto gradInput = OUTPUT_VARIABLE(0);
@@ -339,14 +349,15 @@ PLATFORM_CHECK(softplus_bp, ENGINE_CPU) {
     reqs.expectTrue(accelerateUtils::isContiguous(*gradInput), EWS_MSG_OUTPUT0);
     reqs.expectTrue(accelerateUtils::isAccelerateSupported(input->dataType()), TYPE_MSG_INPUT0);
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 //==============================================================================
 // LRELU_BP - Leaky ReLU backward
 //==============================================================================
 
-PLATFORM_IMPL(lrelu_bp, ENGINE_CPU) {
+PLATFORM_IMPL(lrelu_bp, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto gradOutput = INPUT_VARIABLE(1);
     auto gradInput = OUTPUT_VARIABLE(0);
@@ -377,7 +388,7 @@ PLATFORM_IMPL(lrelu_bp, ENGINE_CPU) {
     return Status::OK;
 }
 
-PLATFORM_CHECK(lrelu_bp, ENGINE_CPU) {
+PLATFORM_CHECK(lrelu_bp, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto gradOutput = INPUT_VARIABLE(1);
     auto gradInput = OUTPUT_VARIABLE(0);
@@ -389,14 +400,15 @@ PLATFORM_CHECK(lrelu_bp, ENGINE_CPU) {
     reqs.expectTrue(accelerateUtils::isContiguous(*gradInput), EWS_MSG_OUTPUT0);
     reqs.expectTrue(accelerateUtils::isAccelerateSupported(input->dataType()), TYPE_MSG_INPUT0);
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 //==============================================================================
 // SELU_BP - SELU backward
 //==============================================================================
 
-PLATFORM_IMPL(selu_bp, ENGINE_CPU) {
+PLATFORM_IMPL(selu_bp, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto gradOutput = INPUT_VARIABLE(1);
     auto gradInput = OUTPUT_VARIABLE(0);
@@ -438,7 +450,7 @@ PLATFORM_IMPL(selu_bp, ENGINE_CPU) {
     return Status::OK;
 }
 
-PLATFORM_CHECK(selu_bp, ENGINE_CPU) {
+PLATFORM_CHECK(selu_bp, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto gradOutput = INPUT_VARIABLE(1);
     auto gradInput = OUTPUT_VARIABLE(0);
@@ -450,14 +462,15 @@ PLATFORM_CHECK(selu_bp, ENGINE_CPU) {
     reqs.expectTrue(accelerateUtils::isContiguous(*gradInput), EWS_MSG_OUTPUT0);
     reqs.expectTrue(accelerateUtils::isAccelerateSupported(input->dataType()), TYPE_MSG_INPUT0);
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 //==============================================================================
 // SOFTMAX_BP - Softmax backward
 //==============================================================================
 
-PLATFORM_IMPL(softmax_bp, ENGINE_CPU) {
+PLATFORM_IMPL(softmax_bp, ENGINE_ACCELERATE) {
     auto output = INPUT_VARIABLE(0);  // softmax output
     auto gradOutput = INPUT_VARIABLE(1);
     auto gradInput = OUTPUT_VARIABLE(0);
@@ -496,7 +509,7 @@ PLATFORM_IMPL(softmax_bp, ENGINE_CPU) {
     return Status::OK;
 }
 
-PLATFORM_CHECK(softmax_bp, ENGINE_CPU) {
+PLATFORM_CHECK(softmax_bp, ENGINE_ACCELERATE) {
     auto output = INPUT_VARIABLE(0);
     auto gradOutput = INPUT_VARIABLE(1);
     auto gradInput = OUTPUT_VARIABLE(0);
@@ -510,14 +523,15 @@ PLATFORM_CHECK(softmax_bp, ENGINE_CPU) {
     // Only support simple case (full reduction) for now
     reqs.expectTrue(output->rankOf() == 1, RANK_MSG_INPUT0);
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 //==============================================================================
 // SWISH_BP - Swish backward: grad_input = grad_output * (swish + sigmoid * (1 - swish))
 //==============================================================================
 
-PLATFORM_IMPL(swish_bp, ENGINE_CPU) {
+PLATFORM_IMPL(silu_bp, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto gradOutput = INPUT_VARIABLE(1);
     auto gradInput = OUTPUT_VARIABLE(0);
@@ -581,10 +595,15 @@ PLATFORM_IMPL(swish_bp, ENGINE_CPU) {
     return Status::OK;
 }
 
-PLATFORM_CHECK(swish_bp, ENGINE_CPU) {
+PLATFORM_CHECK(silu_bp, ENGINE_ACCELERATE) {
+    if (block.width() != 2) return false;
     auto input = INPUT_VARIABLE(0);
     auto gradOutput = INPUT_VARIABLE(1);
     auto gradInput = OUTPUT_VARIABLE(0);
+    if (input->dataType() != gradOutput->dataType() || input->dataType() != gradInput->dataType() ||
+        !input->isSameShape(gradOutput) || !input->isSameShape(gradInput) ||
+        input->ordering() != gradOutput->ordering() || input->ordering() != gradInput->ordering() ||
+        gradOutput->dataBuffer() == gradInput->dataBuffer() || gradOutput->buffer() == gradInput->buffer()) return false;
 
     Requirements reqs("SWISH_BP ACCELERATE");
     accelerateUtils::checkAccelerateRequirements(reqs, block, input, gradInput);
@@ -593,16 +612,21 @@ PLATFORM_CHECK(swish_bp, ENGINE_CPU) {
     reqs.expectTrue(accelerateUtils::isContiguous(*gradInput), EWS_MSG_OUTPUT0);
     reqs.expectTrue(accelerateUtils::isAccelerateSupported(input->dataType()), TYPE_MSG_INPUT0);
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 //==============================================================================
 // HARDSIGMOID_BP - Hard sigmoid backward
-// hardsigmoid(x) = clip((x + 3) / 6, 0, 1)
-// grad = grad_output * (1/6 if -3 <= x <= 3, else 0)
+// native (legacy_helper.cpp hardSigmoidDerivative_): dLdx = dLdz * simdOps::HardSigmoidDerivative(x)
+// = dLdz * (0.2 if -2.5 <= x <= 2.5, else 0) -- a PRODUCT, not a select: gated-off is dLdz * 0, so
+// NaN/inf in dLdz can still propagate even where the gate is off (e.g. dLdz = NaN, x = 10 -> NaN * 0
+// = NaN, not +0). The former body used scale = 1/6 and boundary +-3, which is the slope/offset of the
+// WRONG forward formula (x + 3) / 6 (see elementwise.cpp's hardsigmoid fix) rather than native's
+// 0.2 * x + 0.5; both the scale and the boundary were wrong.
 //==============================================================================
 
-PLATFORM_IMPL(hardsigmoid_bp, ENGINE_CPU) {
+PLATFORM_IMPL(hardsigmoid_bp, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto gradOutput = INPUT_VARIABLE(1);
     auto gradInput = OUTPUT_VARIABLE(0);
@@ -614,9 +638,9 @@ PLATFORM_IMPL(hardsigmoid_bp, ENGINE_CPU) {
         const float* gradOutBuf = gradOutput->bufferAsT<float>();
         float* gradInBuf = gradInput->bufferAsT<float>();
 
-        const float scale = 1.0f / 6.0f;
+        const float scale = 0.2f;
         for (vDSP_Length i = 0; i < n; i++) {
-            float grad = (inBuf[i] >= -3.0f && inBuf[i] <= 3.0f) ? scale : 0.0f;
+            float grad = (inBuf[i] >= -2.5f && inBuf[i] <= 2.5f) ? scale : 0.0f;
             gradInBuf[i] = gradOutBuf[i] * grad;
         }
     } else if (input->dataType() == DataType::DOUBLE) {
@@ -624,9 +648,12 @@ PLATFORM_IMPL(hardsigmoid_bp, ENGINE_CPU) {
         const double* gradOutBuf = gradOutput->bufferAsT<double>();
         double* gradInBuf = gradInput->bufferAsT<double>();
 
-        const double scale = 1.0 / 6.0;
+        // Native's constant is static_cast<double>(0.2f) -- the float32-rounded literal widened to
+        // double -- not the double literal 0.2; -2.5 / 2.5 are exact in float32, so no such rounding
+        // is needed for the boundary.
+        const double scale = static_cast<double>(static_cast<float>(0.2f));
         for (vDSP_Length i = 0; i < n; i++) {
-            double grad = (inBuf[i] >= -3.0 && inBuf[i] <= 3.0) ? scale : 0.0;
+            double grad = (inBuf[i] >= -2.5 && inBuf[i] <= 2.5) ? scale : 0.0;
             gradInBuf[i] = gradOutBuf[i] * grad;
         }
     }
@@ -634,10 +661,17 @@ PLATFORM_IMPL(hardsigmoid_bp, ENGINE_CPU) {
     return Status::OK;
 }
 
-PLATFORM_CHECK(hardsigmoid_bp, ENGINE_CPU) {
+PLATFORM_CHECK(hardsigmoid_bp, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto gradOutput = INPUT_VARIABLE(1);
     auto gradInput = OUTPUT_VARIABLE(0);
+
+    // checkAccelerateRequirements below only validates input/gradInput; the platform IMPL completely
+    // replaces the generic op's execute(), which otherwise casts gradOutput to input's dtype before
+    // calling the native helper (hardsigmoid.cpp's hardsigmoid_bp) -- this helper must re-verify that
+    // precondition itself, since it reads gradOutBuf directly as input's type with no cast and no
+    // length check.
+    if (gradOutput->dataType() != input->dataType() || !gradOutput->isSameShape(input)) return false;
 
     Requirements reqs("HARDSIGMOID_BP ACCELERATE");
     accelerateUtils::checkAccelerateRequirements(reqs, block, input, gradInput);
@@ -646,7 +680,8 @@ PLATFORM_CHECK(hardsigmoid_bp, ENGINE_CPU) {
     reqs.expectTrue(accelerateUtils::isContiguous(*gradInput), EWS_MSG_OUTPUT0);
     reqs.expectTrue(accelerateUtils::isAccelerateSupported(input->dataType()), TYPE_MSG_INPUT0);
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 //==============================================================================
@@ -655,7 +690,7 @@ PLATFORM_CHECK(hardsigmoid_bp, ENGINE_CPU) {
 // grad = 1 / (1 + |x|)^2
 //==============================================================================
 
-PLATFORM_IMPL(softsign_bp, ENGINE_CPU) {
+PLATFORM_IMPL(softsign_bp, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto gradOutput = INPUT_VARIABLE(1);
     auto gradInput = OUTPUT_VARIABLE(0);
@@ -705,7 +740,7 @@ PLATFORM_IMPL(softsign_bp, ENGINE_CPU) {
     return Status::OK;
 }
 
-PLATFORM_CHECK(softsign_bp, ENGINE_CPU) {
+PLATFORM_CHECK(softsign_bp, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto gradOutput = INPUT_VARIABLE(1);
     auto gradInput = OUTPUT_VARIABLE(0);
@@ -717,7 +752,8 @@ PLATFORM_CHECK(softsign_bp, ENGINE_CPU) {
     reqs.expectTrue(accelerateUtils::isContiguous(*gradInput), EWS_MSG_OUTPUT0);
     reqs.expectTrue(accelerateUtils::isAccelerateSupported(input->dataType()), TYPE_MSG_INPUT0);
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 }  // namespace platforms

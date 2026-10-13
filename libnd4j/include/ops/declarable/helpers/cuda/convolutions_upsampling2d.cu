@@ -96,8 +96,6 @@ static void upsampling2dCudaLauncher(const int blocksPerGrid, const int threadsP
 //////////////////////////////////////////////////////////////////////////
 void ConvolutionUtils::upsampling2d(graph::Context& block, NDArray& input, NDArray& output, const LongType factorH,
                                     const LongType factorW, const bool isNCHW) {
-  PointersManager manager(block.launchContext(), "upsampling2d");
-
   dim3 getUpSampling = getUpsamplingDims(output.lengthOf(),output.rankOf());
   NDArray::prepareSpecialUse({&output}, {&input});
   BUILD_SINGLE_SELECTOR(
@@ -106,8 +104,6 @@ void ConvolutionUtils::upsampling2d(graph::Context& block, NDArray& input, NDArr
        input.specialShapeInfo(), output.specialBuffer(), output.specialShapeInfo(), factorH, factorW, isNCHW),
       SD_FLOAT_TYPES);
   NDArray::registerSpecialUse({&output}, {&input});
-
-  manager.synchronize();
 }
 
 }  // namespace ops

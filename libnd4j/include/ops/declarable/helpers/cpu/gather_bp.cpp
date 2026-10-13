@@ -34,6 +34,8 @@
 #include <system/op_boilerplate.h>
 #include <types/types.h>
 
+#include <vector>
+
 #if NOT_EXCLUDED(OP_gather_bp)
 
 namespace sd {
@@ -41,8 +43,35 @@ namespace ops {
 namespace helpers {
 
 ////////////////////////////////////////////////////////////////////////
-template <typename X, typename Y>
-static void gatherBpImpl(NDArray* indices, NDArray* gradOut,
+// Reads every declared integer index dtype (ALL_INTS) once, in logical C order, from the
+// (possibly offset/stepped/F-order) indices view: value = static_cast<LongType>(stored value),
+// clamped to [0, dimSize - 1] exactly like the forward gather (cross-backend contract; negatives
+// -> 0). The forward pass read the clamped slice, so its gradient accumulates into that slice.
+// Same semantics as the CUDA INT64 widening (helpers/cuda/gather_index_cast.cuh).
+template <typename Y>
+static void gatherBpReadIndices_(NDArray* indices, const LongType dimSize, std::vector<LongType>& out) {
+  const Y* y = indices->bufferAsT<Y>();
+  const LongType rank = indices->rankOf();
+  const LongType* yShape = shape::shapeOf(indices->shapeInfo());
+  const LongType* yStride = shape::stride(indices->shapeInfo());
+  LongType* dst = out.data();
+  auto func = PRAGMA_THREADS_FOR {
+    LongType yCoords[SD_MAX_RANK];
+    for (auto i = start; i < stop; i++) {
+      LongType yOffset;
+      INDEX2COORDS(i, rank, yShape, yCoords);
+      COORDS2INDEX(rank, yStride, yCoords, yOffset);
+      const LongType v = static_cast<LongType>(y[yOffset]);
+      dst[i] = v < 0 ? 0 : (v >= dimSize ? dimSize - 1 : v);
+    }
+  };
+  samediff::Threads::parallel_for(func, 0, static_cast<LongType>(out.size()));
+}
+
+////////////////////////////////////////////////////////////////////////
+// gatherIndices: clamped indices in the logical C order of the indices shape.
+template <typename X>
+static void gatherBpImpl(NDArray* indices, const std::vector<LongType>& gatherIndices, NDArray* gradOut,
                          NDArray* dInput, LongType axis) {
   const LongType inputRank  = dInput->rankOf();
   const LongType indicesRank = indices->rankOf();
@@ -50,21 +79,16 @@ static void gatherBpImpl(NDArray* indices, NDArray* gradOut,
 
   const X* gradBuf  = gradOut->bufferAsT<X>();
   X*       dinBuf   = dInput->bufferAsT<X>();
-  const Y* idxBuf   = indices->bufferAsT<Y>();
 
   const auto zShapeInfo = gradOut->shapeInfo();
   const auto xShapeInfo = dInput->shapeInfo();
-  const auto yShapeInfo = indices->shapeInfo();
 
   const LongType* zShape  = shape::shapeOf(zShapeInfo);
   const LongType* zStride = shape::stride(zShapeInfo);
-  const LongType* xShape  = shape::shapeOf(xShapeInfo);
   const LongType* xStride = shape::stride(xShapeInfo);
-  const LongType* yShape  = shape::shapeOf(yShapeInfo);
-  const LongType* yStride = shape::stride(yShapeInfo);
+  const LongType* yShape  = shape::shapeOf(indices->shapeInfo());
 
   const LongType gradLen = gradOut->lengthOf();
-  const LongType dimSize = dInput->sizeAt(axis);
 
   for (LongType j = 0; j < gradLen; ++j) {
     // Decompose flat index j into gradOut coordinates
@@ -73,17 +97,12 @@ static void gatherBpImpl(NDArray* indices, NDArray* gradOut,
     LongType zOffset;
     COORDS2INDEX(zRank, zStride, zCoords, zOffset);
 
-    // Extract indices sub-coordinates from zCoords[axis .. axis+indicesRank-1]
-    LongType yCoords[SD_MAX_RANK] = {};
+    // indices sub-coordinates zCoords[axis .. axis+indicesRank-1] -> logical C-order position
+    LongType yLinear = 0;
     for (LongType r = 0; r < indicesRank; ++r) {
-      yCoords[r] = zCoords[axis + r];
+      yLinear = yLinear * yShape[r] + zCoords[axis + r];
     }
-    LongType yOffset;
-    COORDS2INDEX(indicesRank, yStride, yCoords, yOffset);
-    LongType gatherIdx = static_cast<LongType>(idxBuf[yOffset]);
-
-    // Bounds check: skip out-of-range indices (mirrors gather forward clamping)
-    if (gatherIdx < 0 || gatherIdx >= dimSize) continue;
+    const LongType gatherIdx = gatherIndices[static_cast<size_t>(yLinear)];
 
     // Build dInput coordinates
     // pre-axis: zCoords[0..axis-1]  → xCoords[0..axis-1]
@@ -111,9 +130,17 @@ void gatherBp(LaunchContext* context, NDArray* indices,
   // assign(NDArray* = nullptr) -> validateAssign -> nullptr->isEmpty() -> SIGSEGV.
   dInput->nullify();
 
-  BUILD_DOUBLE_SELECTOR(gradOut->dataType(), indices->dataType(), gatherBpImpl,
-                        (indices, gradOut, dInput, axis),
-                        SD_COMMON_TYPES, SD_INDEXING_TYPES);
+  // Host-side scatter: indices/gradOut must be host-current and dInput's host copy must hold the
+  // zeros written above (synchronizeWritables), on every backend that runs this helper.
+  NDArray::preparePrimaryUse({dInput}, {indices, gradOut}, true);
+
+  std::vector<LongType> gatherIndices(static_cast<size_t>(indices->lengthOf()));
+  BUILD_SINGLE_SELECTOR(indices->dataType(), gatherBpReadIndices_, (indices, dInput->sizeAt(axis), gatherIndices),
+                        SD_INTEGER_TYPES);
+  BUILD_SINGLE_SELECTOR(gradOut->dataType(), gatherBpImpl, (indices, gatherIndices, gradOut, dInput, axis),
+                        SD_COMMON_TYPES);
+
+  NDArray::registerPrimaryUse({dInput}, {indices, gradOut});
 }
 
 }  // namespace helpers

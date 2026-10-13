@@ -120,6 +120,40 @@ public class DspLifecycleExhaustiveTest {
         g.setDspNativeAutoCompileEnabled(true);
     }
 
+    /**
+     * Staging buffers are armed by CUDA graph capture. Bindings without CUDA capture skip
+     * with this reason; on a CUDA binding the isolation tests must actually capture.
+     */
+    private static void assumeCudaCaptureBinding(String what) {
+        Assumptions.assumeTrue(Nd4j.backends().isCudaAvailable(),
+                what + " is a CUDA graph-capture contract; backend "
+                        + DspPlanCompilation.backendName() + " has no CUDA capture binding");
+    }
+
+    /** On a CUDA binding, CUDA_GRAPHS mode must have captured at least one segment. */
+    private static void assertCapturedForStaging(DspHandle h, String context) {
+        assertTrue(h.numCapturedGraphSegments() > 0,
+                context + ": CUDA_GRAPHS mode captured no graph segments on "
+                        + DspPlanCompilation.backendName() + ", so no staging buffer was armed. segments="
+                        + h.numSegments() + " replays=" + h.totalGraphReplays());
+    }
+
+    /** Reads the staging content for an ext input and checks it holds {@code expected} in every element. */
+    private static INDArray assertStagingHolds(DspHandle h, int extIdx, float expected, String context) {
+        INDArray staging = h.getStagingBufferContent(extIdx);
+        assertNotNull(staging, context + ": getStagingBufferContent returned null after capture "
+                + "(copyPlanStagingToBuffer failed or no staging buffer is bound)");
+        assertArrayEquals(new long[]{1, 8}, staging.shape(), context + ": staging shape");
+        assertEquals(DataType.FLOAT, staging.dataType(), context + ": staging dtype");
+        float[] data = staging.dup().data().asFloat();
+        assertEquals(8, data.length, context + ": staging length");
+        for (int i = 0; i < data.length; i++) {
+            assertEquals(expected, data[i], 0.0f,
+                    context + ": staging[" + i + "] must hold the last D2D-staged input value");
+        }
+        return staging;
+    }
+
     // ═══════════════════════════════════════════════════════════════════════════
     // 1. PHASE TRANSITIONS
     // ═══════════════════════════════════════════════════════════════════════════
@@ -142,10 +176,7 @@ public class DspLifecycleExhaustiveTest {
             sd.output(ph, "out");
 
             DspHandle h = sd.dsp();
-            if (!h.isCompiled()) {
-                log.info("[PHASE] step={} — not compiled yet", step);
-                continue;
-            }
+            DspPlanCompilation.requireCompiled(h, "phaseProgression mode=" + mode + " step=" + step);
             int phase = h.planPhase();
             phases.add(phase);
             log.info("[PHASE] mode={} step={} phase={} execCount={} frozenExec={}",
@@ -230,8 +261,7 @@ public class DspLifecycleExhaustiveTest {
         sd.output(ph, "out");
 
         DspHandle h = sd.dsp();
-        org.junit.jupiter.api.Assumptions.assumeTrue(h.isCompiled(),
-                "DSP plan did not compile");
+        DspPlanCompilation.requireCompiled(h, "after warm-up output()");
 
         // Mark IMMEDIATELY (before any warmup with the variable)
         int extIdx = h.extInputIndex("x");
@@ -276,8 +306,7 @@ public class DspLifecycleExhaustiveTest {
         }
 
         DspHandle h = sd.dsp();
-        org.junit.jupiter.api.Assumptions.assumeTrue(h.isCompiled(),
-                "DSP plan did not compile");
+        DspPlanCompilation.requireCompiled(h, "after warm-up output()");
 
         int phaseBefore = h.planPhase();
         log.info("[MARK_AFTER] mode={} phase before markVariable: {}", mode, phaseBefore);
@@ -335,8 +364,7 @@ public class DspLifecycleExhaustiveTest {
         }
 
         DspHandle h = sd.dsp();
-        org.junit.jupiter.api.Assumptions.assumeTrue(h.isCompiled(),
-                "DSP plan did not compile");
+        DspPlanCompilation.requireCompiled(h, "after warm-up output()");
 
         // First markVariable — x
         int xIdx = h.extInputIndex("x");
@@ -401,8 +429,7 @@ public class DspLifecycleExhaustiveTest {
         }
 
         DspHandle h = sd.dsp();
-        org.junit.jupiter.api.Assumptions.assumeTrue(h.isCompiled(),
-                "DSP plan did not compile");
+        DspPlanCompilation.requireCompiled(h, "after warm-up output()");
 
         int extIdx = h.extInputIndex("x");
         h.markVariable(extIdx);
@@ -473,8 +500,7 @@ public class DspLifecycleExhaustiveTest {
         }
 
         DspHandle h = sd.dsp();
-        org.junit.jupiter.api.Assumptions.assumeTrue(h.isCompiled(),
-                "DSP plan did not compile");
+        DspPlanCompilation.requireCompiled(h, "after warm-up output()");
 
         int extIdx = h.extInputIndex("x");
         h.markVariable(extIdx);
@@ -514,8 +540,7 @@ public class DspLifecycleExhaustiveTest {
         sd.output(ph, "out");
 
         DspHandle h = sd.dsp();
-        org.junit.jupiter.api.Assumptions.assumeTrue(h.isCompiled(),
-                "DSP plan did not compile");
+        DspPlanCompilation.requireCompiled(h, "after warm-up output()");
 
         int extIdx = h.extInputIndex("x");
         h.markVariable(extIdx);
@@ -562,8 +587,7 @@ public class DspLifecycleExhaustiveTest {
         }
 
         DspHandle h = sd.dsp();
-        org.junit.jupiter.api.Assumptions.assumeTrue(h.isCompiled(),
-                "DSP plan did not compile");
+        DspPlanCompilation.requireCompiled(h, "after warm-up output()");
 
         int numSegs = h.numSegments();
         log.info("[SEG_LIFECYCLE] mode={} segments={}", mode, numSegs);
@@ -610,8 +634,7 @@ public class DspLifecycleExhaustiveTest {
         }
 
         DspHandle h = sd.dsp();
-        org.junit.jupiter.api.Assumptions.assumeTrue(h.isCompiled(),
-                "DSP plan did not compile");
+        DspPlanCompilation.requireCompiled(h, "after warm-up output()");
 
         // Mark variable and run more steps
         int extIdx = h.extInputIndex("x");
@@ -713,8 +736,7 @@ public class DspLifecycleExhaustiveTest {
         }
 
         DspHandle h = sd.dsp();
-        org.junit.jupiter.api.Assumptions.assumeTrue(h.isCompiled(),
-                "DSP plan did not compile");
+        DspPlanCompilation.requireCompiled(h, "after warm-up output()");
 
         // First call: establish baseline
         h.replay(ph);
@@ -767,8 +789,7 @@ public class DspLifecycleExhaustiveTest {
         }
 
         DspHandle h = sd.dsp();
-        org.junit.jupiter.api.Assumptions.assumeTrue(h.isCompiled(),
-                "DSP plan did not compile");
+        DspPlanCompilation.requireCompiled(h, "after warm-up output()");
 
         // Mark ALL placeholders as variable
         int xIdx = h.extInputIndex("x");
@@ -817,8 +838,7 @@ public class DspLifecycleExhaustiveTest {
         // Capture weight values AFTER execution, so device buffer is synced
         INDArray wBefore = sd.getVariable("w").getArr().dup();
         DspHandle h = sd.dsp();
-        org.junit.jupiter.api.Assumptions.assumeTrue(h.isCompiled(),
-                "DSP plan did not compile");
+        DspPlanCompilation.requireCompiled(h, "after warm-up output()");
 
         int extIdx = h.extInputIndex("x");
         h.markVariable(extIdx);
@@ -852,8 +872,7 @@ public class DspLifecycleExhaustiveTest {
 
         sd.output(ph, "out");
         DspHandle h = sd.dsp();
-        org.junit.jupiter.api.Assumptions.assumeTrue(h.isCompiled(),
-                "DSP plan did not compile");
+        DspPlanCompilation.requireCompiled(h, "after warm-up output()");
 
         int countAfterFirst = h.executeCount();
         assertTrue(countAfterFirst >= 1, "executeCount should be >= 1 after first output");
@@ -888,8 +907,7 @@ public class DspLifecycleExhaustiveTest {
         }
 
         DspHandle h = sd.dsp();
-        org.junit.jupiter.api.Assumptions.assumeTrue(h.isCompiled(),
-                "DSP plan did not compile");
+        DspPlanCompilation.requireCompiled(h, "after warm-up output()");
 
         input.assign(Nd4j.randn(DataType.FLOAT, 1, 8));
         h.replay(ph);
@@ -914,8 +932,7 @@ public class DspLifecycleExhaustiveTest {
 
         sd.output(ph, "out");
         DspHandle h = sd.dsp();
-        org.junit.jupiter.api.Assumptions.assumeTrue(h.isCompiled(),
-                "DSP plan did not compile");
+        DspPlanCompilation.requireCompiled(h, "after warm-up output()");
 
         int extIdx = h.extInputIndex("x");
         h.markPlaceholder(extIdx);
@@ -956,8 +973,7 @@ public class DspLifecycleExhaustiveTest {
         }
 
         DspHandle h = sd.dsp();
-        org.junit.jupiter.api.Assumptions.assumeTrue(h.isCompiled(),
-                "DSP plan did not compile");
+        DspPlanCompilation.requireCompiled(h, "after warm-up output()");
 
         int captured = h.numCapturedGraphSegments();
         int total = h.numSegments();
@@ -995,8 +1011,7 @@ public class DspLifecycleExhaustiveTest {
         }
 
         DspHandle h = sd.dsp();
-        org.junit.jupiter.api.Assumptions.assumeTrue(h.isCompiled(),
-                "DSP plan did not compile");
+        DspPlanCompilation.requireCompiled(h, "after warm-up output()");
 
         int phaseBefore = h.planPhase();
         int extIdx = h.extInputIndex("x");
@@ -1071,8 +1086,7 @@ public class DspLifecycleExhaustiveTest {
         }
 
         DspHandle h = sd.dsp();
-        org.junit.jupiter.api.Assumptions.assumeTrue(h.isCompiled(),
-                "DSP plan did not compile");
+        DspPlanCompilation.requireCompiled(h, "after warm-up output()");
 
         int phaseBefore = h.planPhase();
         log.info("[PHASE_DROP] mode={} phaseBefore={}", mode, phaseBefore);
@@ -1133,8 +1147,7 @@ public class DspLifecycleExhaustiveTest {
         }
 
         DspHandle h = sd.dsp();
-        org.junit.jupiter.api.Assumptions.assumeTrue(h.isCompiled(),
-                "DSP plan did not compile");
+        DspPlanCompilation.requireCompiled(h, "after warm-up output()");
 
         // Check segment state BEFORE markVariable
         int numSegs = h.numSegments();
@@ -1213,8 +1226,7 @@ public class DspLifecycleExhaustiveTest {
         }
 
         DspHandle h = sd.dsp();
-        org.junit.jupiter.api.Assumptions.assumeTrue(h.isCompiled(),
-                "DSP plan did not compile");
+        DspPlanCompilation.requireCompiled(h, "after warm-up output()");
 
         int phasePre = h.planPhase();
         int capturedPre = h.numCapturedGraphSegments();
@@ -1293,8 +1305,7 @@ public class DspLifecycleExhaustiveTest {
         }
 
         DspHandle h = sd.dsp();
-        org.junit.jupiter.api.Assumptions.assumeTrue(h.isCompiled(),
-                "DSP plan did not compile");
+        DspPlanCompilation.requireCompiled(h, "after warm-up output()");
 
         int extIdx = h.extInputIndex("x");
         h.markVariable(extIdx);
@@ -1399,8 +1410,7 @@ public class DspLifecycleExhaustiveTest {
         }
 
         DspHandle h = sd.dsp();
-        org.junit.jupiter.api.Assumptions.assumeTrue(h.isCompiled(),
-                "DSP plan did not compile");
+        DspPlanCompilation.requireCompiled(h, "after warm-up output()");
 
         // Compare replay vs sd.output for 8 steps
         for (int step = 0; step < 8; step++) {
@@ -1541,8 +1551,7 @@ public class DspLifecycleExhaustiveTest {
         }
 
         DspHandle h = sd.dsp();
-        org.junit.jupiter.api.Assumptions.assumeTrue(h.isCompiled(),
-                "DSP plan did not compile");
+        DspPlanCompilation.requireCompiled(h, "after warm-up output()");
 
         int extIdx = h.extInputIndex("x");
 
@@ -1651,8 +1660,7 @@ public class DspLifecycleExhaustiveTest {
         sd.output(ph, "out");
 
         DspHandle h = sd.dsp();
-        org.junit.jupiter.api.Assumptions.assumeTrue(h.isCompiled(),
-                "DSP plan did not compile");
+        DspPlanCompilation.requireCompiled(h, "after warm-up output()");
 
         int numExt = h.numExternalInputs();
         log.info("[EXT_INPUT] numExternalInputs={}", numExt);
@@ -1695,8 +1703,7 @@ public class DspLifecycleExhaustiveTest {
         }
 
         DspHandle h = sd.dsp();
-        org.junit.jupiter.api.Assumptions.assumeTrue(h.isCompiled(),
-                "DSP plan did not compile");
+        DspPlanCompilation.requireCompiled(h, "after warm-up output()");
 
         int extIdx = h.extInputIndex("x");
 
@@ -1759,8 +1766,7 @@ public class DspLifecycleExhaustiveTest {
         }
 
         DspHandle h = sd.dsp();
-        org.junit.jupiter.api.Assumptions.assumeTrue(h.isCompiled(),
-                "DSP plan did not compile");
+        DspPlanCompilation.requireCompiled(h, "after warm-up output()");
 
         // Step 1-3: normal execution
         List<Double> sums = new ArrayList<>();
@@ -1832,8 +1838,7 @@ public class DspLifecycleExhaustiveTest {
         }
 
         DspHandle h = sd.dsp();
-        org.junit.jupiter.api.Assumptions.assumeTrue(h.isCompiled(),
-                "DSP plan did not compile");
+        DspPlanCompilation.requireCompiled(h, "after warm-up output()");
 
         int extIdx = h.extInputIndex("x");
         h.markVariable(extIdx);
@@ -1873,8 +1878,7 @@ public class DspLifecycleExhaustiveTest {
     @Test
     @DisplayName("Isolation: staging buffer exists after mark + replay")
     void testIsolationStagingBufferExists() {
-        Assumptions.assumeTrue(Nd4j.backends().isCudaAvailable(),
-                "CUDA staging-buffer contract");
+        assumeCudaCaptureBinding("Staging-buffer existence");
         sd = buildSimpleGraph(8, 4);
         configureMode(sd, GraphExecutionMode.CUDA_GRAPHS);
 
@@ -1889,10 +1893,7 @@ public class DspLifecycleExhaustiveTest {
         }
 
         DspHandle h = sd.dsp();
-        if (!h.isCompiled()) {
-            log.info("Plan not compiled, skipping");
-            return;
-        }
+        DspPlanCompilation.requireCompiled(h, "isolation staging buffer warm-up");
 
         int extIdx = h.extInputIndex("x");
         h.markVariable(extIdx);
@@ -1905,20 +1906,15 @@ public class DspLifecycleExhaustiveTest {
 
         long stagingAddr = h.stagingBufferAddress(extIdx);
         log.info("[ISOLATION] stagingAddr=0x{}", Long.toHexString(stagingAddr));
-        // Staging buffers are a CUDA-only concept — only assert on CUDA backends where
-        // numCapturedGraphSegments > 0 confirms CUDA graph capture actually occurred.
-        int capturedSegs = h.numCapturedGraphSegments();
-        if (capturedSegs > 0) {
-            assertNotEquals(0L, stagingAddr, "Staging buffer should exist after mark + replay");
-        } else {
-            log.info("[ISOLATION] No CUDA graph segments captured (CPU backend) — staging assertion skipped");
-        }
+        assertCapturedForStaging(h, "staging buffer exists");
+        assertNotEquals(0L, stagingAddr, "Staging buffer should exist after mark + replay");
     }
 
     /** Isolation: getStagingBufferContent returns non-null with correct shape. */
     @Test
     @DisplayName("Isolation: staging content shape valid")
     void testIsolationStagingContentShape() {
+        assumeCudaCaptureBinding("Staging content shape");
         sd = buildSimpleGraph(8, 4);
         configureMode(sd, GraphExecutionMode.CUDA_GRAPHS);
 
@@ -1932,8 +1928,7 @@ public class DspLifecycleExhaustiveTest {
         }
 
         DspHandle h = sd.dsp();
-        org.junit.jupiter.api.Assumptions.assumeTrue(h.isCompiled(),
-                "DSP plan did not compile");
+        DspPlanCompilation.requireCompiled(h, "after warm-up output()");
 
         int extIdx = h.extInputIndex("x");
         h.markVariable(extIdx);
@@ -1948,30 +1943,17 @@ public class DspLifecycleExhaustiveTest {
         Nd4j.getExecutioner().commit();
         h.replay(ph);
 
-        // Staging buffers are only valid on CUDA backends with CUDA graph capture.
-        // On CPU, numCapturedGraphSegments() == 0, so skip to avoid crashing native code.
-        int capturedSegs = h.numCapturedGraphSegments();
-        if (capturedSegs == 0) {
-            log.info("[ISOLATION] No captured graph segments (CPU backend) — skipping staging assertion");
-            return;
-        }
-
-        INDArray staging = h.getStagingBufferContent(extIdx);
-        if (staging == null) {
-            log.info("[ISOLATION] getStagingBufferContent returned null — copy failed or no staging");
-            return;
-        }
-
+        assertCapturedForStaging(h, "staging content shape");
+        INDArray staging = assertStagingHolds(h, extIdx, 42.0f, "staging content shape");
         log.info("[ISOLATION] staging shape={} dtype={} length={}",
-                java.util.Arrays.toString(staging.shape()), staging.dataType(), staging.length());
-        assertArrayEquals(new long[]{1, 8}, staging.shape(), "Staging should be [1,8]");
-        assertEquals(DataType.FLOAT, staging.dataType());
+                Arrays.toString(staging.shape()), staging.dataType(), staging.length());
     }
 
     /** Isolation: can we get float data from staging WITHOUT sumNumber? Use toFloatVector. */
     @Test
     @DisplayName("Isolation: staging content via toFloatVector")
     void testIsolationStagingToFloatVector() {
+        assumeCudaCaptureBinding("Staging content readback");
         sd = buildSimpleGraph(8, 4);
         configureMode(sd, GraphExecutionMode.CUDA_GRAPHS);
 
@@ -1985,8 +1967,7 @@ public class DspLifecycleExhaustiveTest {
         }
 
         DspHandle h = sd.dsp();
-        org.junit.jupiter.api.Assumptions.assumeTrue(h.isCompiled(),
-                "DSP plan did not compile");
+        DspPlanCompilation.requireCompiled(h, "after warm-up output()");
 
         int extIdx = h.extInputIndex("x");
         h.markVariable(extIdx);
@@ -2001,34 +1982,16 @@ public class DspLifecycleExhaustiveTest {
         Nd4j.getExecutioner().commit();
         h.replay(ph);
 
-        // Staging buffers are only valid on CUDA backends with CUDA graph capture.
-        // On CPU, numCapturedGraphSegments() == 0, so skip to avoid crashing native code.
-        int capturedSegs = h.numCapturedGraphSegments();
-        if (capturedSegs == 0) {
-            log.info("[ISOLATION] No captured graph segments (CPU backend) — skipping staging assertion");
-            return;
-        }
-
-        INDArray staging = h.getStagingBufferContent(extIdx);
-        if (staging == null) {
-            log.info("[ISOLATION] null staging content");
-            return;
-        }
-
-        // Use dup().data().asFloat() instead of sumNumber() to avoid kernel launch
-        float[] data = staging.dup().data().asFloat();
-        log.info("[ISOLATION] staging data (first 8): {}", java.util.Arrays.toString(data));
-
-        // Each element should be 99.0 if D2D worked
-        for (int i = 0; i < data.length; i++) {
-            log.info("[ISOLATION] staging[{}] = {}", i, data[i]);
-        }
+        assertCapturedForStaging(h, "staging toFloatVector");
+        // dup().data().asFloat() reads the host copy without launching a reduction kernel.
+        assertStagingHolds(h, extIdx, 99.0f, "staging toFloatVector");
     }
 
     /** Isolation: does copyPlanStagingToBuffer return success (0)? */
     @Test
     @DisplayName("Isolation: copyPlanStagingToBuffer return code")
     void testIsolationCopyReturnCode() {
+        assumeCudaCaptureBinding("copyPlanStagingToBuffer");
         sd = buildSimpleGraph(8, 4);
         configureMode(sd, GraphExecutionMode.CUDA_GRAPHS);
 
@@ -2042,8 +2005,7 @@ public class DspLifecycleExhaustiveTest {
         }
 
         DspHandle h = sd.dsp();
-        org.junit.jupiter.api.Assumptions.assumeTrue(h.isCompiled(),
-                "DSP plan did not compile");
+        DspPlanCompilation.requireCompiled(h, "after warm-up output()");
 
         int extIdx = h.extInputIndex("x");
         h.markVariable(extIdx);
@@ -2061,31 +2023,18 @@ public class DspLifecycleExhaustiveTest {
         long stagingAddr = h.stagingBufferAddress(extIdx);
         log.info("[ISOLATION] staging addr before copy: 0x{}", Long.toHexString(stagingAddr));
 
-        // Staging buffers are only valid on CUDA backends with CUDA graph capture.
-        // On CPU, numCapturedGraphSegments() == 0, so skip to avoid crashing native code.
-        int capturedSegs = h.numCapturedGraphSegments();
-        if (capturedSegs == 0) {
-            log.info("[ISOLATION] No captured graph segments (CPU backend) — skipping staging copy assertion");
-            return;
-        }
-
-        // getStagingBufferContent calls copyPlanStagingToBuffer internally
-        // If it returns null, the copy failed
-        INDArray result = h.getStagingBufferContent(extIdx);
-        log.info("[ISOLATION] getStagingBufferContent returned: {}", result != null ? "non-null" : "null");
-
-        if (result != null) {
-            log.info("[ISOLATION] result shape={} dtype={}", java.util.Arrays.toString(result.shape()), result.dataType());
-            // Try reading host data directly without a CUDA kernel
-            float[] hostData = result.data().asFloat();
-            log.info("[ISOLATION] host data: {}", java.util.Arrays.toString(hostData));
-        }
+        assertCapturedForStaging(h, "copyPlanStagingToBuffer");
+        assertNotEquals(0L, stagingAddr, "staging buffer must be bound before the copy");
+        // getStagingBufferContent calls copyPlanStagingToBuffer internally and returns null
+        // when the native copy reports failure.
+        assertStagingHolds(h, extIdx, 55.0f, "copyPlanStagingToBuffer");
     }
 
     /** Isolation: sumNumber() on staging content — the exact operation that crashes. */
     @Test
     @DisplayName("Isolation: staging sumNumber")
     void testIsolationStagingSumNumber() {
+        assumeCudaCaptureBinding("Staging sumNumber");
         sd = buildSimpleGraph(8, 4);
         configureMode(sd, GraphExecutionMode.CUDA_GRAPHS);
 
@@ -2099,8 +2048,7 @@ public class DspLifecycleExhaustiveTest {
         }
 
         DspHandle h = sd.dsp();
-        org.junit.jupiter.api.Assumptions.assumeTrue(h.isCompiled(),
-                "DSP plan did not compile");
+        DspPlanCompilation.requireCompiled(h, "after warm-up output()");
 
         int extIdx = h.extInputIndex("x");
         h.markVariable(extIdx);
@@ -2114,18 +2062,9 @@ public class DspLifecycleExhaustiveTest {
         Nd4j.getExecutioner().commit();
         h.replay(ph);
 
-        // Staging content is only available on CUDA backends with CUDA graph capture.
-        // On CPU backend, numCapturedGraphSegments() == 0 — skip the staging check entirely.
-        int capturedSegs = h.numCapturedGraphSegments();
-        if (capturedSegs == 0) {
-            log.info("[ISOLATION] No captured graph segments (CPU backend) — skipping staging assertion");
-            return;
-        }
+        assertCapturedForStaging(h, "staging sumNumber");
         INDArray staging = h.getStagingBufferContent(extIdx);
-        if (staging == null) {
-            log.info("[ISOLATION] getStagingBufferContent returned null — no staging buffer available");
-            return;
-        }
+        assertNotNull(staging, "getStagingBufferContent returned null after capture");
 
         double sum = staging.sumNumber().doubleValue();
         assertEquals(33.0 * 8, sum, 0.01, "Sum should be 33*8=264");

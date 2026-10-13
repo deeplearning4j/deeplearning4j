@@ -61,17 +61,16 @@ CUSTOM_OP_IMPL(triangular_solve, 2, 1, false, 0, 0) {
                a->sizeAt(-1), b->sizeAt(-2));
   auto input = a;
   if (useAdjoint) {
-    auto adjointA = a->ulike();
-    adjointA->nullify();
-    helpers::adjointMatrix(block.launchContext(), a, isLower, adjointA);
-    input = new NDArray(adjointA);
+    input = a->ulike();
+    input->nullify();
+    helpers::adjointMatrix(block.launchContext(), a, isLower, input);
     isLower = !isLower;
   };
 
   auto res = helpers::triangularSolveFunctor(block.launchContext(), input, b, isLower, false, z);
   if (input != a) delete input;
 
-  return Status::OK;
+  return res;
 }
 
 DECLARE_SHAPE_FN(triangular_solve) {

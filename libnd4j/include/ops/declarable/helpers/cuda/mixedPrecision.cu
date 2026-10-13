@@ -25,7 +25,9 @@
 #include <array/NDArray.h>
 #include <execution/cuda/LaunchDims.h>
 #include <helpers/DebugHelper.h>
+#include <helpers/PointersManager.h>
 #include <math/templatemath.h>
+#include <memory/cuda/CudaMemoryPool.h>
 #include <system/op_boilerplate.h>
 #include <cuda_runtime.h>
 
@@ -83,29 +85,51 @@ SD_KERNEL void hasInfOrNanKernel(const T* buf, LongType length, int* flag) {
   }
 }
 
+// Zeroes the device overflow flag on the launch stream.
+static void zeroOverflowFlag(int* dFlag, cudaStream_t* stream, const char* what) {
+  auto err = sd::memory::CudaMemoryPool::memsetAsync(dFlag, 0, sizeof(int), *stream);
+  if (err != cudaSuccess) {
+    std::string msg = std::string(what) + ": zeroing the overflow flag failed: " + cudaGetErrorString(err);
+    THROW_EXCEPTION(msg.c_str());
+  }
+}
+
+// Reads the device overflow flag back to the host. The caller returns it as a host bool, so this
+// is a real readback; callers reject graph capture before launching.
+static int readOverflowFlag(const int* dFlag, cudaStream_t* stream, const char* what) {
+  int hFlag = 0;
+  auto err = sd::memory::CudaMemoryPool::memcpyAsync(&hFlag, dFlag, sizeof(int), cudaMemcpyDeviceToHost, *stream);
+  if (err != cudaSuccess) {
+    std::string msg = std::string(what) + ": overflow flag readback failed: " + cudaGetErrorString(err);
+    THROW_EXCEPTION(msg.c_str());
+  }
+  DebugHelper::syncForHostRead(stream, what);
+  return hFlag;
+}
+
 template <typename T>
 static bool hasInfOrNanTyped(sd::LaunchContext* context, NDArray* arr) {
   auto stream = context->getCudaStream();
   auto length = arr->lengthOf();
 
+  if (DebugHelper::inGraphCapture(stream))
+    THROW_EXCEPTION("helpers::hasInfOrNan: returns a host flag read back from the device and cannot run under "
+                    "CUDA graph capture");
+
   NDArray::prepareSpecialUse({}, {const_cast<NDArray*>(arr)});
 
-  int* dFlag = nullptr;
-  cudaMalloc(&dFlag, sizeof(int));
-  cudaMemsetAsync(dFlag, 0, sizeof(int), *stream);
+  // Stream-ordered flag on the launch stream, released when the manager leaves scope.
+  PointersManager manager(context, "helpers::hasInfOrNan");
+  auto dFlag = reinterpret_cast<int*>(manager.allocateDevMem(sizeof(int)));
+  zeroOverflowFlag(dFlag, stream, "helpers::hasInfOrNan");
 
   dim3 dims = getLaunchDims("updater");
   hasInfOrNanKernel<T><<<dims.y, dims.x, dims.z, *stream>>>(
       reinterpret_cast<const T*>(arr->specialBuffer()), length, dFlag);
   DebugHelper::checkErrorCode(stream, "hasInfOrNanKernel");
 
-  int hFlag = 0;
-  cudaMemcpyAsync(&hFlag, dFlag, sizeof(int), cudaMemcpyDeviceToHost, *stream);
-  cudaStreamSynchronize(*stream);
-  cudaFree(dFlag);
-
   NDArray::registerSpecialUse({}, {const_cast<NDArray*>(arr)});
-  return hFlag != 0;
+  return readOverflowFlag(dFlag, stream, "helpers::hasInfOrNan: overflow flag") != 0;
 }
 
 BUILD_SINGLE_TEMPLATE(bool hasInfOrNanTyped,
@@ -189,11 +213,16 @@ static bool unscaleAndCheckTyped(sd::LaunchContext* context, NDArray* gradients,
     return !hasInfOrNanTyped<T>(context, gradients);
   }
 
+  if (DebugHelper::inGraphCapture(stream))
+    THROW_EXCEPTION("helpers::unscaleGradientsAndCheck: returns a host overflow flag read back from the device "
+                    "and cannot run under CUDA graph capture");
+
   NDArray::prepareSpecialUse({gradients}, {gradients});
 
-  int* dFlag = nullptr;
-  cudaMalloc(&dFlag, sizeof(int));
-  cudaMemsetAsync(dFlag, 0, sizeof(int), *stream);
+  // Stream-ordered flag on the launch stream, released when the manager leaves scope.
+  PointersManager manager(context, "helpers::unscaleGradientsAndCheck");
+  auto dFlag = reinterpret_cast<int*>(manager.allocateDevMem(sizeof(int)));
+  zeroOverflowFlag(dFlag, stream, "helpers::unscaleGradientsAndCheck");
 
   T invScale = static_cast<T>(1.0 / lossScale);
   dim3 dims = getLaunchDims("updater");
@@ -201,14 +230,9 @@ static bool unscaleAndCheckTyped(sd::LaunchContext* context, NDArray* gradients,
       reinterpret_cast<T*>(gradients->specialBuffer()), length, invScale, dFlag);
   DebugHelper::checkErrorCode(stream, "unscaleAndCheckKernel");
 
-  int hFlag = 0;
-  cudaMemcpyAsync(&hFlag, dFlag, sizeof(int), cudaMemcpyDeviceToHost, *stream);
-  cudaStreamSynchronize(*stream);
-  cudaFree(dFlag);
-
   NDArray::registerSpecialUse({gradients}, {gradients});
 
-  return hFlag == 0;
+  return readOverflowFlag(dFlag, stream, "helpers::unscaleGradientsAndCheck: overflow flag") == 0;
 }
 
 BUILD_SINGLE_TEMPLATE(bool unscaleAndCheckTyped,

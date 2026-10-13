@@ -23,6 +23,10 @@
 
 #include <system/op_boilerplate.h>
 #include <array/NDArray.h>
+#include <graph/GraphBackend.h>
+
+#include <limits>
+#include <vector>
 
 namespace sd {
 namespace ops {
@@ -102,19 +106,200 @@ SD_LIB_HIDDEN void tokenSample(NDArray* logits, NDArray* output,
                                 LongType seed, LaunchContext* context);
 
 /**
+ * Stop-token suppression, pipeline stage 1 (see tokenSampleWithPenalties): while
+ * {@code config.generatedTokenOffset < config.minNewTokens} (and minNewTokens > 0 and stop ids are
+ * configured) every stop id in [0, vocabSize) of every row (the LAST sequence position of rank-3
+ * logits) is overwritten IN PLACE with the dtype mask sentinel -infOrMax<T> (-inf for FLOAT/DOUBLE,
+ * -max for HALF/BFLOAT16); ids outside [0, vocabSize) are skipped. A no-op when the gate is closed.
+ * This is exactly the step tokenSamplePolicy runs before every strategy; the generic sampler ops
+ * run it on their OUTPUT (or a working copy), never on their input.
+ */
+SD_LIB_HIDDEN void suppressStopTokens(NDArray* logits, const TokenSampleConfig& config,
+                                      LaunchContext* context);
+
+/**
+ * The optional decode-policy IArg tail every sampler op (sampling_penalties, typical_p_filter,
+ * xtc_filter, token_sample) accepts after its own {@code baseIArgs} IArgs:
+ * {@code [minNewTokens, generatedOffset, stopCount, stopId_0 .. stopId_{stopCount-1}]} - the same
+ * layout the Vulkan recorder admits (VulkanSegmentRecorder.cpp vulkanTokenSamplerPolicyTailValid)
+ * and tokenSamplePolicy attaches to the first op of its chain.
+ */
+struct TokenSamplePolicyTail {
+    bool present = false;
+    int minNewTokens = 0;
+    int generatedTokenOffset = 0;
+    std::vector<int> stopTokenIds;
+
+    /** The suppression config this tail describes (stopTokenIds must outlive the result). */
+    TokenSampleConfig suppressionConfig() const {
+        TokenSampleConfig config;
+        config.minNewTokens = minNewTokens;
+        config.generatedTokenOffset = generatedTokenOffset;
+        config.stopTokenIds = stopTokenIds.empty() ? nullptr : stopTokenIds.data();
+        config.stopTokenCount = static_cast<int>(stopTokenIds.size());
+        return config;
+    }
+
+    /** Whether the stage-1 gate is open: stop ids are masked for this step. */
+    bool suppresses() const {
+        return present && minNewTokens > 0 && generatedTokenOffset < minNewTokens && !stopTokenIds.empty();
+    }
+};
+
+/**
+ * Parses the decode-policy tail from {@code iArgs} after {@code baseIArgs} op IArgs. Returns false
+ * (with {@code error} set) when IArgs exist past the base but are not a well-formed tail:
+ * fewer than 3 words, a negative minNewTokens / generatedOffset / stopCount, or a stopCount that
+ * does not match the trailing word count. Stop ids outside [0, vocabSize) are carried and skipped
+ * by suppressStopTokens, like the policy path.
+ */
+inline bool parseTokenSamplePolicyTail(const std::vector<LongType>& iArgs, size_t baseIArgs,
+                                       TokenSamplePolicyTail& tail, const char** error) {
+    tail = TokenSamplePolicyTail();
+    if (iArgs.size() <= baseIArgs) return true;
+    const size_t words = iArgs.size() - baseIArgs;
+    if (words < 3) {
+        *error = "decode-policy tail needs [minNewTokens, generatedOffset, stopCount, stopIds...]";
+        return false;
+    }
+    const LongType minNewTokens = iArgs[baseIArgs];
+    const LongType generatedOffset = iArgs[baseIArgs + 1];
+    const LongType stopCount = iArgs[baseIArgs + 2];
+    if (minNewTokens < 0 || generatedOffset < 0 || stopCount < 0
+        || minNewTokens > std::numeric_limits<int>::max()
+        || generatedOffset > std::numeric_limits<int>::max()) {
+        *error = "decode-policy tail minNewTokens / generatedOffset / stopCount must be non-negative ints";
+        return false;
+    }
+    if (static_cast<size_t>(stopCount) != words - 3) {
+        *error = "decode-policy tail stopCount must match the number of trailing stop ids";
+        return false;
+    }
+    tail.present = true;
+    tail.minNewTokens = static_cast<int>(minNewTokens);
+    tail.generatedTokenOffset = static_cast<int>(generatedOffset);
+    tail.stopTokenIds.reserve(static_cast<size_t>(stopCount));
+    for (size_t i = 0; i < static_cast<size_t>(stopCount); i++) {
+        const LongType id = iArgs[baseIArgs + 3 + i];
+        // An id that does not fit an int can never be in [0, vocabSize): carry -1, which the
+        // suppression loop skips exactly like any other out-of-range id.
+        tail.stopTokenIds.push_back(id < 0 || id > std::numeric_limits<int>::max() ? -1 : static_cast<int>(id));
+    }
+    return true;
+}
+
+/**
+ * The optional token-mask input of the sampler ops (token_sample input 1, sampling_penalties
+ * input 2, typical_p_filter input 1, xtc_filter input 1): an INT32 packed allow-bitmask,
+ * {@code [ceil(V/32)]} (one mask shared by every row) or {@code [rows, ceil(V/32)]} (one per row;
+ * rows = dim 0 of the logits, the batch of rank-3 logits). Bit {@code (w[v >> 5] >> (v & 31)) & 1}
+ * set = column v allowed; a clear bit makes column v of the LAST sequence position read as the
+ * dtype sentinel -infOrMax<T> (token_sample_semantics.h tokenSampleMaskAllows /
+ * tokenSampleMaskedRead), the stage-1 rule stop suppression uses. Bits past V are ignored.
+ * Any word stride is accepted.
+ */
+struct TokenSampleMaskLayout {
+    const int32_t* words = nullptr;   // filled by the backend (host or device pointer)
+    LongType rowStride = 0;           // 0: one mask shared by every row
+    LongType wordStride = 1;
+};
+
+/** Words per mask row for a vocabulary of {@code vocabSize} columns. */
+inline LongType tokenSampleMaskWords(LongType vocabSize) {
+    return vocabSize <= 0 ? 0 : (vocabSize + 31) / 32;
+}
+
+/**
+ * Validates {@code mask} against logits with {@code rows} rows of {@code vocabSize} columns and
+ * fills the strides of {@code layout} (not its pointer). Returns false with {@code error} set
+ * when the mask is not INT32, has the wrong rank, the wrong word count, or a row count other
+ * than 1 or {@code rows}.
+ */
+inline bool resolveTokenSampleMask(NDArray* mask, LongType rows, LongType vocabSize,
+                                   TokenSampleMaskLayout& layout, const char** error) {
+    layout = TokenSampleMaskLayout();
+    if (mask == nullptr) return true;
+    if (mask->dataType() != DataType::INT32) {
+        *error = "token mask must be INT32 (packed allow-bits, 32 columns per word)";
+        return false;
+    }
+    const int rank = mask->rankOf();
+    const LongType words = tokenSampleMaskWords(vocabSize);
+    if (rank == 1) {
+        if (mask->sizeAt(0) != words) {
+            *error = "token mask [W] must hold exactly ceil(vocabSize / 32) words";
+            return false;
+        }
+        layout.rowStride = 0;
+        layout.wordStride = mask->stridesOf()[0];
+        return true;
+    }
+    if (rank == 2) {
+        if (mask->sizeAt(1) != words) {
+            *error = "token mask [rows, W] must hold exactly ceil(vocabSize / 32) words per row";
+            return false;
+        }
+        if (mask->sizeAt(0) != rows && mask->sizeAt(0) != 1) {
+            *error = "token mask [rows, W] must have 1 row or one row per logits row";
+            return false;
+        }
+        layout.rowStride = mask->sizeAt(0) == 1 ? 0 : mask->stridesOf()[0];
+        layout.wordStride = mask->stridesOf()[1];
+        return true;
+    }
+    *error = "token mask must be rank 1 [W] or rank 2 [rows, W]";
+    return false;
+}
+
+/** Rows (dim 0 of rank 2/3, 1 for rank 1) and vocabulary (last dim) of sampler logits. */
+inline void tokenSampleRowsAndVocab(NDArray* logits, LongType& rows, LongType& vocabSize) {
+    const int rank = logits->rankOf();
+    rows = rank <= 1 ? 1 : logits->sizeAt(0);
+    vocabSize = rank == 0 ? 1 : logits->sizeAt(rank - 1);
+}
+
+/**
+ * {@link tokenSample} over logits whose columns with a clear {@code mask} bit read as the dtype
+ * sentinel - identical tokens to sampling a copy with the sentinel stored there, without the copy:
+ * CPU and CUDA read the bit inside the sampling kernels (no extra launch), Vulkan binds the mask
+ * as an operand of the kGreedy / kSampleSelect stage. {@code mask == nullptr} is tokenSample.
+ */
+SD_LIB_HIDDEN void tokenSampleMasked(NDArray* logits, NDArray* output, NDArray* mask,
+                                     double temperature, int topK, double topP,
+                                     LongType seed, LaunchContext* context);
+
+/**
+ * Stage-1 token mask for the filter ops: writes {@code target} = {@code source} with every column
+ * whose {@code mask} bit is clear (last sequence position) set to the dtype sentinel. Fused copy +
+ * mask in ONE pass / launch; {@code source == target} masks in place (only cleared columns are
+ * written). source and target must have the same shape and dtype.
+ */
+SD_LIB_HIDDEN void applyTokenSampleMask(NDArray* source, NDArray* target, NDArray* mask,
+                                        LaunchContext* context);
+
+/**
  * Extended token sampling with penalty and min-p support.
  *
- * Sampling pipeline order (documented here and enforced in token_sample.cpp / token_sample.cu):
- *   1. Penalties (repetition / frequency / presence)
- *   2. Temperature scaling
- *   3. Top-k truncation
- *   4. Softmax → min-p filter (adaptive probability threshold)
- *   5. Top-p (nucleus) filter
- *   6. Typical-p (entropy-deviation) filter
- *   7. XTC (exclude top choices) — stochastic, skipped when xtcProbability=0
- *   8. Multinomial sample (or greedy argmax when temperature<=0)
+ * Sampling pipeline order (documented here and enforced in token_sample.cpp / token_sample.cu;
+ * the shared selection/RNG rules themselves live in token_sample_semantics.h and are the single
+ * source of truth for every backend — CPU, CUDA, and Vulkan):
+ *   1. Stop-token suppression (while generatedTokenOffset < minNewTokens)
+ *   2. Penalties (repetition / frequency / presence) — see tokenSamplePenalize (saturating) and
+ *      tokenSampleStorePenalized (store clamped to T's finite unmasked range)
+ *   3. Min-p filter (log-space, exact) — see tokenSampleMinPLogThreshold / tokenSampleMinPKeeps
+ *   4. Typical-p (entropy-deviation) filter — keeps ties
+ *   5. XTC (exclude top choices) — stochastic, skipped when xtcProbability=0; see
+ *      tokenSampleUniform(draw=XTC gate) / tokenSampleXtcFires
+ *   6. Temperature scaling — multiply by tokenSampleInverseTemperature, never divide; the
+ *      product saturates to the finite AccT range (tokenSampleTemperatureScale)
+ *   7. Top-k truncation — exact k-th largest of tv = saturate(logit*invTemp), ties kept
+ *   8. Softmax
+ *   9. Top-p (nucleus) filter over the top-k survivors — mass cutoff, ties kept
+ *   10. Multinomial sample (or greedy argmax under greedyTakeOther when temperature<=0) —
+ *       see tokenSampleUniform(draw=multinomial target)
  *
- * Pipeline: penalties → temperature → top-k → min-p → top-p → typical-p → xtc → sample
+ * Pipeline: stop-suppression → penalties → min-p → typical-p → xtc → temperature → top-k
+ *           → softmax → top-p → sample
  *
  * @param logits       [batch, vocabSize] — will be modified in-place by penalties
  * @param output       [batch] INT64 — sampled token IDs
@@ -148,12 +333,17 @@ SD_LIB_HIDDEN void tokenSampleWithPenalties(NDArray* logits, NDArray* output,
  * implementation executes scalar GREEDY/SAMPLE by delegating to {@link tokenSample} /
  * {@link tokenSampleWithPenalties}; non-scalar policies fail fast until autoregressive_decode exposes
  * the fixed B/W substrate and policy result buffers.
+ *
+ * {@code compilationPolicy} is the artifact policy of the decode plan/session driving this step.
+ * Backends that lower sampler kernels (Vulkan) honour it, so a precompiled-only session never
+ * lowers MLIR here; CPU and CUDA run source-built kernels and ignore it.
  */
 SD_LIB_HIDDEN void tokenSamplePolicy(NDArray* logits, NDArray* output,
                                      NDArray* inputIds,
                                      const TokenSampleConfig& config,
                                      TokenSampleResult* result,
-                                     LaunchContext* context);
+                                     LaunchContext* context,
+                                     const graph::GraphCompilationPolicy& compilationPolicy);
 
 }  // namespace helpers
 }  // namespace ops

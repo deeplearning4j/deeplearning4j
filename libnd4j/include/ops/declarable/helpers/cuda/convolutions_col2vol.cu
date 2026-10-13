@@ -133,9 +133,6 @@ static void col2volCudaLauncher(const int blocksPerGrid, const int threadsPerBlo
 void ConvolutionUtils::col2vol(graph::Context& block, NDArray& col, NDArray& vol, const LongType sD, const LongType sH,
                                const LongType sW, const LongType pD, const LongType pH, const LongType pW, const LongType dD, const LongType dH,
                                const LongType dW) {
-  PointersManager manager(block.launchContext(), "col2vol");
-
-
   dim3 col2VolDims = getCol2VolDims(vol.lengthOf(), col.rankOf());
 
   NDArray::prepareSpecialUse({&vol}, {&col});
@@ -145,10 +142,7 @@ void ConvolutionUtils::col2vol(graph::Context& block, NDArray& col, NDArray& vol
        col.specialShapeInfo(), vol.specialBuffer(), vol.specialShapeInfo(), sD, sH, sW, pD, pH, pW, dD, dH, dW),
       SD_FLOAT_TYPES);
   NDArray::registerSpecialUse({&vol}, {&col});
-
-  manager.synchronize();
   DebugHelper::checkGlobalErrorCode( "col2vol(...) failed");
-
 }
 
 }  // namespace ops

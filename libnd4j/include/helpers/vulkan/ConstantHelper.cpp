@@ -111,6 +111,13 @@ void* ConstantHelper::getConstantSpace() {
   std::lock_guard<std::mutex> lock(_mutex);
 
   void*& constantSpace = _devicePointers[deviceId];
+  auto& pool = ::sd::graph::VulkanMemoryPool::getInstance();
+  if (constantSpace != nullptr && pool.isInvalidatedAllocation(constantSpace)) {
+    // vulkanSuspend() released the device memory behind the cached pointer;
+    // drop the dead pointer and allocate a fresh constant space below.
+    pool.releaseInvalidated(constantSpace);
+    constantSpace = nullptr;
+  }
   if (constantSpace == nullptr) {
     constantSpace = ::sd::graph::VulkanMemoryPool::getInstance().allocate(
         deviceId, kConstantSpaceBytes);
@@ -195,8 +202,16 @@ ConstantDataBuffer* ConstantHelper::constantBuffer(
   }
 
   std::lock_guard<std::mutex> holderLock(*holder->mutex());
+  bool rebuild = false;
   if (holder->hasBuffer(dataType)) {
-    return holder->getConstantDataBuffer(dataType);
+    auto* cached = holder->getConstantDataBuffer(dataType);
+    // A device copy invalidated by vulkanSuspend() is re-uploaded from the
+    // descriptor; replacing the entry releases the dead pointer.
+    if (!::sd::graph::VulkanMemoryPool::getInstance().isInvalidatedAllocation(
+            cached->special())) {
+      return cached;
+    }
+    rebuild = true;
   }
 
   const size_t numBytes =
@@ -223,14 +238,18 @@ ConstantDataBuffer* ConstantHelper::constantBuffer(
         "ConstantHelper::constantBuffer: descriptor has no numeric values");
   }
 
+  void* specialPointer = replicatePointer(primary->pointer(), numBytes);
+  // The deallocator records the allocation's identity, so its release can
+  // never reach a later allocation at the same address.
   auto special = std::make_shared<PointerWrapper>(
-      replicatePointer(primary->pointer(), numBytes),
-      std::make_shared<::sd::VulkanPointerDeallocator>());
+      specialPointer,
+      std::make_shared<::sd::VulkanPointerDeallocator>(
+          ::sd::graph::VulkanMemoryPool::getInstance().allocationGeneration(specialPointer)));
 
   ConstantDataBuffer dataBuffer(primary, special, descriptor.length(), dataType);
   holder->addBuffer(dataBuffer, dataType);
 
-  {
+  if (!rebuild) {
     std::lock_guard<std::mutex> counterLock(_mutex);
     _counters[deviceId] += static_cast<LongType>(numBytes);
   }

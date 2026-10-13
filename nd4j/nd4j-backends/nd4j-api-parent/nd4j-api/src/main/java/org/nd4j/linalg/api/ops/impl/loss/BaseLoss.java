@@ -71,7 +71,13 @@ public abstract class BaseLoss extends DynamicCustomOp {
 
     public abstract String opName();
 
- 
+    @Override
+    public void configureFromArguments() {
+        // doDiff hands lossReduce to the bp op: integer argument 0 holds it (see addArgs())
+        if (!iArguments.isEmpty()) {
+            this.lossReduce = LossReduce.values()[iArguments.get(0).intValue()];
+        }
+    }
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes){

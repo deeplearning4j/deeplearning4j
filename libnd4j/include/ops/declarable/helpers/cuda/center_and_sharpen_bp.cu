@@ -20,6 +20,7 @@
 #include <array/NDArray.h>
 #include <array/NDArrayFactory.h>
 #include <helpers/DebugHelper.h>
+#include <memory/cuda/CudaMemoryPool.h>
 #include <math/templatemath.h>
 #include <cuda_runtime.h>
 #include <cfloat>
@@ -163,8 +164,15 @@ void centerAndSharpenBpCudaLauncher(const cudaStream_t* stream,
     int numWarps = (threads + CS_BP_WARP_SIZE - 1) / CS_BP_WARP_SIZE;
     size_t sharedSize = numWarps * sizeof(AccT);
 
-    // Zero accumulator
-    cudaMemsetAsync(dLdCenterAcc, 0, dim * sizeof(typename AccType<T>::type), *stream);
+    // Zero accumulator (pool memory: route through the readiness-aware pool memset on the
+    // launch stream).
+    cudaError_t memsetRes = sd::memory::CudaMemoryPool::memsetAsync(
+        dLdCenterAcc, 0, dim * sizeof(typename AccType<T>::type), *stream);
+    if (memsetRes != cudaSuccess) {
+      std::string msg = "centerAndSharpenBp: accumulator memset failed: ";
+      msg += cudaGetErrorString(memsetRes);
+      THROW_EXCEPTION(msg.c_str());
+    }
 
     // Recompute softmax
     csBpSoftmaxKernel<T><<<batch, threads, sharedSize, *stream>>>(
@@ -207,7 +215,9 @@ void centerAndSharpenBp(NDArray* input, NDArray* center, NDArray* gradOutput,
     auto softmaxOut = NDArrayFactory::create('c', {batch, dim}, input->dataType(), context);
     auto dLdCenterAcc = NDArrayFactory::create('c', {dim}, accDtype, context);
 
-    NDArray::prepareSpecialUse({dLdInput, dLdCenter}, {input, center, gradOutput});
+    // The scratch arrays are registered too so their deletes below are ordered after the
+    // kernels that use them on the launch stream (no host sync needed).
+    NDArray::prepareSpecialUse({dLdInput, dLdCenter, softmaxOut, dLdCenterAcc}, {input, center, gradOutput});
 
     BUILD_SINGLE_SELECTOR(input->dataType(), centerAndSharpenBpCudaLauncher,
                           (stream, input->specialBuffer(), center->specialBuffer(),
@@ -217,7 +227,7 @@ void centerAndSharpenBp(NDArray* input, NDArray* center, NDArray* gradOutput,
                            batch, dim, temperature),
                           SD_FLOAT_TYPES);
 
-    NDArray::registerSpecialUse({dLdInput, dLdCenter}, {input, center, gradOutput});
+    NDArray::registerSpecialUse({dLdInput, dLdCenter, softmaxOut, dLdCenterAcc}, {input, center, gradOutput});
 
     delete softmaxOut;
     delete dLdCenterAcc;

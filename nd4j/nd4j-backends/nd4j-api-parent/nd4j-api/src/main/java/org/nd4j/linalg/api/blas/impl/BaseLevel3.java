@@ -28,22 +28,55 @@ import java.util.Arrays;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.executioner.DefaultOpExecutioner;
-import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
 import org.nd4j.linalg.api.ops.executioner.OpExecutionerUtil;
 import org.nd4j.linalg.api.ops.impl.reduce.Mmul;
 import org.nd4j.linalg.api.shape.Shape;
 import org.nd4j.linalg.exception.ND4JArraySizeException;
 import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.linalg.profiler.ProfilerConfig;
 
 @Slf4j
 public abstract class BaseLevel3 extends BaseLevel implements Level3 {
 
+    // The config, not the deprecated mode: setProfilingConfig leaves the mode untouched
     private static boolean isNanInfCheckEnabled() {
-        OpExecutioner.ProfilingMode mode = Nd4j.getExecutioner().getProfilingMode();
-        return mode == OpExecutioner.ProfilingMode.NAN_PANIC
-                || mode == OpExecutioner.ProfilingMode.INF_PANIC
-                || mode == OpExecutioner.ProfilingMode.ANY_PANIC;
+        ProfilerConfig config = Nd4j.getExecutioner().getProfilingConfig();
+        return config != null && (config.isCheckForNAN() || config.isCheckForINF());
     }
+
+    /**
+     * GemmParams re-lays operands out in 'f' order (and reorders B to A's ordering), so
+     * a 'c'-ordered weight costs a full-size native copy on every gemm. Nothing else holds
+     * that copy, and its Java object is tiny, so leaving it to GC lets native/device memory
+     * grow by one operand per call (e.g. 353MB per [1792,49280] FLOAT row-vector mmul)
+     * until the pool or physical-memory limit is hit. Release it once the BLAS call that
+     * read it has returned. A copy that shares the caller's buffer (no copy made, or a
+     * transpose view of the caller's array) is never released.
+     */
+    private static void releaseOperandCopy(INDArray operand, INDArray callerArray) {
+        if (operand == null || operand == callerArray) {
+            return;
+        }
+        if (callerArray != null && operand.data() == callerArray.data()) {
+            return;
+        }
+        if (operand.closeable()) {
+            operand.close();
+        }
+    }
+
+    /**
+     * Called only after hgemm/sgemm/dgemm, whose backend implementations return once the
+     * product is complete (the CUDA ones synchronize their stream after the cuBLAS call,
+     * the CPU ones run BLAS or the native Mmul op on the calling thread), so the copies
+     * have no pending reader. bgemm hands its operands to an Mmul op on every backend and
+     * keeps its copies.
+     */
+    private static void releaseOperandCopies(GemmParams params, INDArray callerA, INDArray callerB) {
+        releaseOperandCopy(params.getA(), callerA);
+        releaseOperandCopy(params.getB(), callerB);
+    }
+
     /**
      * gemm performs a matrix-matrix operation
      * c := alpha*op(a)*op(b) + beta*c,
@@ -86,16 +119,19 @@ public abstract class BaseLevel3 extends BaseLevel implements Level3 {
             DefaultOpExecutioner.validateDataType(DataType.DOUBLE, params.getA(), params.getB(), params.getC());
             dgemm(Order, params.getTransA(), params.getTransB(), params.getM(), params.getN(), params.getK(), alpha,
                             params.getA(), params.getLda(), params.getB(), params.getLdb(), beta, cActual, params.getLdc());
+            releaseOperandCopies(params, A, B);
         } else if (A.data().dataType() == DataType.FLOAT) {
             DefaultOpExecutioner.validateDataType(DataType.FLOAT, params.getA(), params.getB(), params.getC());
             sgemm(Order, params.getTransA(), params.getTransB(), params.getM(), params.getN(), params.getK(), (float) alpha,
                             params.getA(), params.getLda(), params.getB(), params.getLdb(), (float) beta, cActual, params.getLdc());
+            releaseOperandCopies(params, A, B);
         } else if (A.dataType() == DataType.BFLOAT16) {
             bgemm(params, alpha, beta);
         } else {
             DefaultOpExecutioner.validateDataType(DataType.HALF, params.getA(), params.getB(), params.getC());
             hgemm(Order, params.getTransA(), params.getTransB(), params.getM(), params.getN(), params.getK(), (float) alpha,
                             params.getA(), params.getLda(), params.getB(), params.getLdb(), (float) beta, cActual, params.getLdc());
+            releaseOperandCopies(params, A, B);
         }
 
         if (requiresTemp) {
@@ -136,11 +172,13 @@ public abstract class BaseLevel3 extends BaseLevel implements Level3 {
             dgemm(A.ordering(), params.getTransA(), params.getTransB(), params.getM(), params.getN(), params.getK(),
                             alpha, params.getA(), params.getLda(), params.getB(), params.getLdb(), beta, cActual,
                             params.getLdc());
+            releaseOperandCopies(params, A, B);
         } else if (A.data().dataType() == DataType.FLOAT) {
             DefaultOpExecutioner.validateDataType(DataType.FLOAT, params.getA(), params.getB(), cActual);
             sgemm(A.ordering(), params.getTransA(), params.getTransB(), params.getM(), params.getN(), params.getK(),
                             (float) alpha, params.getA(), params.getLda(), params.getB(), params.getLdb(), (float) beta,
                             cActual, params.getLdc());
+            releaseOperandCopies(params, A, B);
         } else if (A.dataType() == DataType.BFLOAT16) {
             bgemm(params, alpha, beta);
         } else {
@@ -148,6 +186,7 @@ public abstract class BaseLevel3 extends BaseLevel implements Level3 {
             hgemm(A.ordering(), params.getTransA(), params.getTransB(), params.getM(), params.getN(), params.getK(),
                             (float) alpha, params.getA(), params.getLda(), params.getB(), params.getLdb(), (float) beta,
                             cActual, params.getLdc());
+            releaseOperandCopies(params, A, B);
         }
 
         if (requiresTemp) {

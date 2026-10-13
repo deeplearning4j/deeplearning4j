@@ -22,161 +22,95 @@
 //
 #include <loops/special_kernels.h>
 
-    namespace sd {
-    template <typename T>
-    SD_KERNEL SD_INLINE void execShuffleKernel(
-        void** vdX,
-        LongType** dxShapeInfo,
-        void** vdZ,
-        int N,
-        int* shuffleMap,
-        LongType** tadOnlyShapeInfo,
-        LongType** tadOffsets) {
+namespace sd {
 
-      const int tid = threadIdx.x + blockIdx.x * blockDim.x;
-      const int totalThreads = gridDim.x * blockDim.x;
-
-      // Main array shape data
-      __shared__ int xRank;
-      __shared__ LongType xLength;
-      __shared__ const LongType* xShape;
-      __shared__ const LongType* xStride;
-
-      // TAD shape data
-      __shared__ int tadRank;
-      __shared__ int tadLength;
-      __shared__ int numTads;
-      __shared__ const LongType* tadShape;
-      __shared__ const LongType* tadStride;
-
-      // Current shape info pointer
-      __shared__ LongType* xShapeInfo;
-
-      // Process each array
-      for (int arrIndex = 0; arrIndex < N; arrIndex++) {
-        auto x = reinterpret_cast<T*>(vdX[arrIndex]);
-        auto z = reinterpret_cast<T*>(vdZ[arrIndex]);
-
-        if (threadIdx.x == 0) {
-          // Cache main array shape data
-          xShapeInfo = dxShapeInfo[arrIndex];
-          xRank = shape::rank(xShapeInfo);
-          xLength = shape::length(xShapeInfo);
-          xShape = shape::shapeOf(xShapeInfo);
-          xStride = shape::stride(xShapeInfo);
-
-          // Cache TAD shape data
-          tadLength = static_cast<int>(shape::length(tadOnlyShapeInfo[arrIndex]));
-          tadRank = shape::rank(tadOnlyShapeInfo[arrIndex]);
-          tadShape = shape::shapeOf(tadOnlyShapeInfo[arrIndex]);
-          tadStride = shape::stride(tadOnlyShapeInfo[arrIndex]);
-          numTads = static_cast<int>(xLength / tadLength);
-        }
-        __syncthreads();
-
-        // Rank-1 case: treat as vector
-        if (xRank == 1) {
-          for (LongType elem = tid; elem < xLength; elem += totalThreads) {
-            const int swapIndex = shuffleMap[elem];
-            if (swapIndex >= 0 && swapIndex < xLength) {
-              sd::LongType xCoords[SD_MAX_RANK];
-              sd::LongType swapCoords[SD_MAX_RANK];
-              sd::LongType xOffset;
-              sd::LongType swapOffset;
-
-              // Use cached shape data for coordinate transforms
-              INDEX2COORDS(elem, xRank, xShape, xCoords);
-              COORDS2INDEX(xRank, xStride, xCoords, xOffset);
-
-              INDEX2COORDS(swapIndex, xRank, xShape, swapCoords);
-              COORDS2INDEX(xRank, xStride, swapCoords, swapOffset);
-
-              // Swap values
-              T oldVal = x[xOffset];
-              x[xOffset] = x[swapOffset];
-              x[swapOffset] = oldVal;
-            }
-          }
-        }
-        else {
-          // TAD-based processing
-          for (LongType r = blockIdx.x; r < numTads; r += gridDim.x) {
-            const int swapTarget = shuffleMap[r];
-            if (swapTarget >= 0) {
-              const auto oldOffset = tadOffsets[arrIndex][r];
-              const auto newOffset = tadOffsets[arrIndex][swapTarget];
-
-              // Pointers to TADs
-              auto rX = x + oldOffset;
-              auto rY = x + newOffset;
-              auto zX = z + oldOffset;
-              auto zY = z + newOffset;
-
-              // Process elements within TAD
-              for (LongType i = threadIdx.x; i < tadLength; i += blockDim.x) {
-                sd::LongType xCoords[SD_MAX_RANK];
-                sd::LongType xOffset;
-                sd::LongType yCoords[SD_MAX_RANK];
-                sd::LongType yOffset;
-
-                // Use cached TAD shape data for coordinate transforms
-                INDEX2COORDS(i, tadRank, tadShape, xCoords);
-                COORDS2INDEX(tadRank, tadStride, xCoords, xOffset);
-
-                INDEX2COORDS(i, tadRank, tadShape, yCoords);
-                COORDS2INDEX(tadRank, tadStride, yCoords, yOffset);
-
-                // Add TAD base offsets
-                xOffset += oldOffset;
-                yOffset += newOffset;
-
-                // Perform swap via z array
-                T oldVal = x[xOffset];
-                z[xOffset] = x[yOffset];
-                z[yOffset] = oldVal;
-              }
-            }
-          }
-        }
-        __syncthreads();
-      }
-    }
-  template <typename T>
-  SD_HOST void shuffleKernelGeneric(
-      dim3 &launchDims,
-      cudaStream_t *stream,
-      void** vdX,
-      LongType** xShapeInfo,
-      void** vdZ,
-      int N,
-      int* shuffleMap,
-      LongType** tadOnlyShapeInfo,
-      LongType** tadOffsets) {
-
-    execShuffleKernel<T>
-        <<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
-            vdX,
-            xShapeInfo,
-            vdZ,
-            N,
-            shuffleMap,
-            tadOnlyShapeInfo,
-            tadOffsets);
-
-    DebugHelper::checkErrorCode(stream, "shuffleGeneric(...) failed");
+// Offset of element `element` of slot `slot`. With null TAD offsets the slot is a single element of a
+// rank-1 array described by slotShapeInfo; otherwise slotShapeInfo is the TAD shape info.
+SD_DEVICE SD_INLINE LongType shuffleSlotOffset(const LongType *slotShapeInfo, const LongType *tadOffsets,
+                                               LongType slot, LongType element) {
+  const auto rank = shape::rank(slotShapeInfo);
+  const auto *shape = shape::shapeOf(slotShapeInfo);
+  const auto *stride = shape::stride(slotShapeInfo);
+  LongType coords[SD_MAX_RANK];
+  LongType offset;
+  if (tadOffsets == nullptr) {
+    INDEX2COORDS(slot, rank, shape, coords);
+    COORDS2INDEX(rank, stride, coords, offset);
+    return offset;
   }
+  INDEX2COORDS(element, rank, shape, coords);
+  COORDS2INDEX(rank, stride, coords, offset);
+  return tadOffsets[slot] + offset;
+}
 
-  BUILD_SINGLE_TEMPLATE(
-      void shuffleKernelGeneric,
-      (dim3 & launchDims,
-       cudaStream_t *stream,
-       void** vdX,
-       sd::LongType** xShapeInfo,
-       void** vdZ,
-       int N,
-       int* shuffleMap,
-       sd::LongType** tadOnlyShapeInfo,
-       sd::LongType** tadOffsets),
-      SD_COMMON_TYPES);
+template <typename T>
+SD_KERNEL void packShuffleSlots(const T *x, const LongType *xSlotShapeInfo, const LongType *xTadOffsets,
+                                const T *z, const LongType *zSlotShapeInfo, const LongType *zTadOffsets,
+                                LongType xSlots, const LongType *sourceSlots, LongType moveCount,
+                                LongType slotLength, T *scratch) {
+  const LongType total = moveCount * slotLength;
+  const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+  for (LongType linear = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; linear < total;
+       linear += step) {
+    const LongType move = linear / slotLength;
+    const LongType element = linear - move * slotLength;
+    const LongType slot = sourceSlots[move];
+    scratch[linear] = slot < xSlots
+                          ? x[shuffleSlotOffset(xSlotShapeInfo, xTadOffsets, slot, element)]
+                          : z[shuffleSlotOffset(zSlotShapeInfo, zTadOffsets, slot - xSlots, element)];
+  }
+}
+
+template <typename T>
+SD_KERNEL void unpackShuffleSlots(T *x, const LongType *xSlotShapeInfo, const LongType *xTadOffsets, T *z,
+                                  const LongType *zSlotShapeInfo, const LongType *zTadOffsets, LongType xSlots,
+                                  const LongType *destinationSlots, LongType moveCount, LongType slotLength,
+                                  const T *scratch) {
+  const LongType total = moveCount * slotLength;
+  const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+  for (LongType linear = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; linear < total;
+       linear += step) {
+    const LongType move = linear / slotLength;
+    const LongType element = linear - move * slotLength;
+    const LongType slot = destinationSlots[move];
+    if (slot < xSlots)
+      x[shuffleSlotOffset(xSlotShapeInfo, xTadOffsets, slot, element)] = scratch[linear];
+    else
+      z[shuffleSlotOffset(zSlotShapeInfo, zTadOffsets, slot - xSlots, element)] = scratch[linear];
+  }
+}
+
+template <typename T>
+SD_HOST void shuffleKernelGeneric(dim3 &launchDims, cudaStream_t *stream, void *vx, const LongType *xSlotShapeInfo,
+                                  const LongType *xTadOffsets, void *vz, const LongType *zSlotShapeInfo,
+                                  const LongType *zTadOffsets, LongType xSlots, const LongType *sourceSlots,
+                                  const LongType *destinationSlots, LongType moveCount, LongType slotLength,
+                                  void *scratch) {
+  if (moveCount <= 0 || slotLength <= 0) return;
+
+  auto *x = reinterpret_cast<T *>(vx);
+  auto *z = reinterpret_cast<T *>(vz);
+  auto *staged = reinterpret_cast<T *>(scratch);
+
+  // Both passes are grid-stride over moveCount * slotLength, so the configured grid only bounds
+  // occupancy; it never limits how much is moved.
+  packShuffleSlots<T><<<launchDims.x, launchDims.y, 0, *stream>>>(
+      x, xSlotShapeInfo, xTadOffsets, z, zSlotShapeInfo, zTadOffsets, xSlots, sourceSlots, moveCount, slotLength,
+      staged);
+  DebugHelper::checkErrorCode(stream, "packShuffleSlots(...) failed");
+
+  unpackShuffleSlots<T><<<launchDims.x, launchDims.y, 0, *stream>>>(
+      x, xSlotShapeInfo, xTadOffsets, z, zSlotShapeInfo, zTadOffsets, xSlots, destinationSlots, moveCount,
+      slotLength, staged);
+  DebugHelper::checkErrorCode(stream, "unpackShuffleSlots(...) failed");
+}
+
+BUILD_SINGLE_TEMPLATE(void shuffleKernelGeneric,
+                      (dim3 & launchDims, cudaStream_t *stream, void *vx, const sd::LongType *xSlotShapeInfo,
+                       const sd::LongType *xTadOffsets, void *vz, const sd::LongType *zSlotShapeInfo,
+                       const sd::LongType *zTadOffsets, sd::LongType xSlots, const sd::LongType *sourceSlots,
+                       const sd::LongType *destinationSlots, sd::LongType moveCount, sd::LongType slotLength,
+                       void *scratch),
+                      SD_COMMON_TYPES);
 
 }  // namespace sd

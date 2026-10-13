@@ -29,6 +29,7 @@
 #include <helpers/DebugHelper.h>
 #include <helpers/PointersManager.h>
 #include <helpers/ShapeUtils.h>
+#include <memory/cuda/CudaMemoryPool.h>
 
 #include <ops/declarable/helpers/transforms.h>
 
@@ -156,18 +157,17 @@ void split(LaunchContext* context, NDArray& input, std::vector<NDArray*>& outArr
 
     for (LongType i = 0; i < numOfSubArrs; ++i) {
       const auto memAmountToCopy = outArrs[i]->lengthOf() * sizeofT;
-      cudaMemcpyAsync(static_cast<int8_t*>(outArrs[i]->specialBuffer()), x, memAmountToCopy, cudaMemcpyDeviceToDevice,
-                      *context->getCudaStream());
+      const cudaError_t copyStatus = sd::memory::CudaMemoryPool::memcpyAsync(
+          static_cast<int8_t*>(outArrs[i]->specialBuffer()), x, memAmountToCopy, cudaMemcpyDeviceToDevice,
+          *context->getCudaStream());
+      if (copyStatus != cudaSuccess)
+        THROW_EXCEPTION(("split cuda: luckCase1 device copy failed: " +
+                         std::string(cudaGetErrorString(copyStatus))).c_str());
       x = static_cast<const int8_t*>(x) + memAmountToCopy;
     }
 
-    // During CUDA graph capture, cudaStreamSynchronize is illegal (poisons
-    // capture stream). Stream ordering already guarantees the copies complete
-    // before any downstream kernel on the same stream.
-    if (!tl_graphExecutionActive && !tl_dspReplayActive) {
-      if (cudaStreamSynchronize(*context->getCudaStream()) != 0)
-        THROW_EXCEPTION("split cuda: luckCase1 failed!");
-    }
+    // No sync: stream ordering already guarantees the copies complete before any downstream
+    // work on the same stream; nothing is read on the host here.
 
     // Register that outputs were written on device
     NDArray::registerSpecialUse(outArrs, {&input});
@@ -196,7 +196,7 @@ void split(LaunchContext* context, NDArray& input, std::vector<NDArray*>& outArr
                          input.specialShapeInfo(), dOutBuffers, outArrs[0]->specialShapeInfo(), axis),
                         SD_COMMON_TYPES);
 
-  manager.synchronize();
+  // The replicated pointer table is freed stream-ordered by the manager at scope exit.
 
   // Register that outputs were written on device
   NDArray::registerSpecialUse(outArrs, {&input});

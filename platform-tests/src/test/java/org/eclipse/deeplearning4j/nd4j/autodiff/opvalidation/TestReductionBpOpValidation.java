@@ -25,11 +25,15 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.nd4j.autodiff.samediff.SDVariable;
+import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.validation.OpTestCase;
 import org.nd4j.autodiff.validation.OpValidation;
+import org.nd4j.autodiff.validation.TestCase;
 import org.nd4j.common.tests.tags.NativeTag;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.impl.reduce.bp.CumProdBp;
 import org.nd4j.linalg.api.ops.impl.reduce.bp.CumSumBp;
 import org.nd4j.linalg.api.ops.impl.reduce.bp.MaxBp;
 import org.nd4j.linalg.api.ops.impl.reduce.bp.MeanBp;
@@ -41,6 +45,8 @@ import org.nd4j.linalg.api.ops.impl.reduce.bp.ProdBp;
 import org.nd4j.linalg.api.ops.impl.reduce.bp.StandardDeviationBp;
 import org.nd4j.linalg.api.ops.impl.reduce.bp.SumBp;
 import org.nd4j.linalg.api.ops.impl.reduce.bp.VarianceBp;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.CumProd;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.CumSum;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.factory.Nd4jBackend;
 import org.nd4j.linalg.ops.transforms.Transforms;
@@ -708,6 +714,95 @@ public class TestReductionBpOpValidation extends BaseOpValidation {
                 assertNull(err);
             }
         }
+    }
+
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testCumProdBP(Nd4jBackend backend) {
+        //Out_i = product of In_m over the positions S_i the scan includes for i:
+        // m <= i (standard), m < i (exclusive), m >= i (reverse), m > i (reverse exclusive)
+        //dL/dIn_k = sum over every i with k in S_i of dL/dOut_i * (product of In_m, m in S_i, m != k)
+        //The reference forms each product directly; the op divides by In instead.
+        INDArray preReduceInput = Nd4j.linspace(1, 12, 12).reshape(3, 4).divi(4);
+        INDArray dLdOut = Nd4j.linspace(-1, 1, 12).reshape(3, 4);
+
+        for (long axis : new long[]{0, 1, -1}) {
+            for (boolean exclusive : new boolean[]{false, true}) {
+                for (boolean reverse : new boolean[]{false, true}) {
+                    INDArray dLdInExpected = cumProdBpReference(preReduceInput, dLdOut, (int) (axis < 0 ? axis + 2 : axis),
+                            exclusive, reverse);
+                    INDArray dLdIn = Nd4j.createUninitialized(3, 4);
+
+                    String err = OpValidation.validate(new OpTestCase(
+                            new CumProdBp(preReduceInput, dLdOut, dLdIn, exclusive, reverse, axis))
+                            .expectedOutput(0, dLdInExpected));
+                    assertNull(err, err + " - axis=" + axis + ", exclusive=" + exclusive + ", reverse=" + reverse);
+                }
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testCumSumCumProdGradientForms(Nd4jBackend backend) {
+        // doDiff builds the bp op from the forward op's exclusive/reverse/axis. A deserialized graph
+        // (dup() is a serialization round trip) only has them if configureFromArguments restores them
+        // from the integer arguments; an axis given as an input has to reach the bp op as an input.
+        for (boolean prod : new boolean[]{false, true}) {
+            for (boolean axisAsInput : new boolean[]{false, true}) {
+                for (boolean roundTrip : new boolean[]{false, true}) {
+                    SameDiff sd = SameDiff.create();
+                    SDVariable in = sd.var("in", Nd4j.linspace(1, 12, 12, DataType.DOUBLE).reshape(3, 4).divi(4));
+                    SDVariable scan;
+                    if (axisAsInput) {
+                        SDVariable axis = sd.constant("axis", Nd4j.scalar(DataType.INT64, 0L));
+                        scan = prod ? new CumProd(sd, in, axis, true, true).outputVariable()
+                                : new CumSum(sd, in, axis, true, true).outputVariable();
+                    } else {
+                        scan = prod ? sd.cumprod(in, true, true, 0) : sd.cumsum(in, true, true, 0);
+                    }
+                    SDVariable w = sd.constant("w", Nd4j.linspace(-1, 1, 12, DataType.DOUBLE).reshape(3, 4));
+                    scan.mul(w).sum("loss");
+
+                    String err = OpValidation.validate(new TestCase(roundTrip ? sd.dup() : sd).gradientCheck(true));
+                    assertNull(err, err + " - " + (prod ? "cumprod" : "cumsum") + ", axisAsInput=" + axisAsInput
+                            + ", roundTrip=" + roundTrip);
+                }
+            }
+        }
+    }
+
+    private static INDArray cumProdBpReference(INDArray in, INDArray dLdOut, int axis, boolean exclusive, boolean reverse) {
+        int n = (int) in.size(axis);
+        int slices = (int) in.size(1 - axis);
+        INDArray dLdIn = Nd4j.zeros(in.dataType(), in.shape());
+        for (int s = 0; s < slices; s++) {
+            for (int k = 0; k < n; k++) {
+                double sum = 0.0;
+                for (int i = 0; i < n; i++) {
+                    if (!cumProdIncludes(i, k, exclusive, reverse)) {
+                        continue;
+                    }
+                    double product = dLdOut.getDouble(axis == 0 ? i : s, axis == 0 ? s : i);
+                    for (int m = 0; m < n; m++) {
+                        if (m != k && cumProdIncludes(i, m, exclusive, reverse)) {
+                            product *= in.getDouble(axis == 0 ? m : s, axis == 0 ? s : m);
+                        }
+                    }
+                    sum += product;
+                }
+                dLdIn.putScalar(axis == 0 ? k : s, axis == 0 ? s : k, sum);
+            }
+        }
+        return dLdIn;
+    }
+
+    private static boolean cumProdIncludes(int i, int m, boolean exclusive, boolean reverse) {
+        if (reverse) {
+            return exclusive ? m > i : m >= i;
+        }
+        return exclusive ? m < i : m <= i;
     }
 
 

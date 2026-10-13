@@ -23,6 +23,8 @@
         <javacpp.compiler.options>-Wl,--no-undefined</javacpp.compiler.options>
         <libnd4jhome>${project.basedir}/../../../../libnd4j</libnd4jhome>
         <libnd4j.outputPath>${libnd4jhome}/blasbuild/tpu</libnd4j.outputPath>
+        <!-- Override only for parser-only Java packaging, never native library selection. -->
+        <libnd4j.parserOutputPath>${libnd4j.outputPath}</libnd4j.parserOutputPath>
     </properties>
 
     <dependencies>
@@ -170,12 +172,13 @@
                         <property><name>platform.extension</name><value>${javacpp.platform.extension}</value></property>
                     </propertyKeysAndValues>
                     <classPaths>
+                        <classPath>${project.basedir}/../nd4j-tpu-preset/target/classes</classPath>
                         <classPath>${project.build.outputDirectory}</classPath>
                     </classPaths>
                     <includePaths>
                         <includePath>${libnd4j.outputPath}/flatbuffers-target-build/include</includePath>
                         <includePath>${libnd4j.outputPath}/flatbuffers-host-build/include</includePath>
-                        <includePath>${libnd4j.outputPath}/include</includePath>
+                        <includePath>${libnd4j.parserOutputPath}/include</includePath>
                         <includePath>${libnd4j.outputPath}/flatbuffers-src/include/</includePath>
                         <includePath>${libnd4jhome}/blas</includePath>
                         <includePath>${libnd4jhome}/include</includePath>

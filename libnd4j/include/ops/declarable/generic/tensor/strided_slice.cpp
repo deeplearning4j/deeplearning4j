@@ -25,6 +25,7 @@
 #include <helpers/Loops.h>
 #include <cstring>  // for memcpy
 #include <ops/declarable/headers/parity_ops.h>
+#include <ops/declarable/helpers/stridedSliceHelpers.h>
 #include <legacy/NativeOpExecutioner.h>
 #include <system/Environment.h>
 #include <array>
@@ -133,7 +134,7 @@ bool _preprocess_strided_slice(std::vector<sd::LongType>* indicesList, std::vect
                                std::vector<sd::LongType>& input_shape, std::vector<sd::LongType>& begin,
                                std::vector<sd::LongType>& end, std::vector<sd::LongType>& strides, int begin_mask, int ellipsis_mask, int end_mask,
                                int new_axis_mask, int shrink_axis_mask, bool* is_identity, bool* is_simple_slice,
-                               bool* slice_dim0) {
+                               bool* slice_dim0, std::vector<sd::LongType>* finalShapeGatherIndices) {
 
   // FIX: Check for zero strides and fix them
   // Zero stride doesn't make logical sense - treat as stride=1 (no skip)
@@ -381,6 +382,9 @@ bool _preprocess_strided_slice(std::vector<sd::LongType>* indicesList, std::vect
     }
   }
 
+  if (finalShapeGatherIndices != nullptr) {
+    *finalShapeGatherIndices = dense_spec.final_shape_gather_indices;
+  }
 
   return true;
 }

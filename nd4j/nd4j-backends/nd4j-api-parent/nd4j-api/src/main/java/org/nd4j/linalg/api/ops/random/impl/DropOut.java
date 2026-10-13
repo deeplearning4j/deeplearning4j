@@ -28,7 +28,6 @@ import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.OpContext;
 import org.nd4j.linalg.api.ops.random.BaseRandomOp;
-import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.Arrays;
 import java.util.Collections;
@@ -102,8 +101,15 @@ public class DropOut extends BaseRandomOp {
         return Arrays.asList(input.shapeInfoDataBuffer());
     }
 
+    /**
+     * The legacy random op draws from the shared RNG stream and returns no mask, so dL/dx = dL/dy * mask
+     * cannot be formed exactly (a kept zero and a dropped element are indistinguishable in y, and a fresh
+     * draw would not reproduce the forward mask). The differentiable form is {@link CustomDropOut}
+     * (SDNN.dropout), whose mask output feeds dropout_bp.
+     */
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        return Arrays.asList(new DropOutBp(sameDiff, new SDVariable[]{arg(0), f1.get(0)}, false, Nd4j.getRandom().getSeed(), p).outputVariables());
+        throw new UnsupportedOperationException("Legacy random op DropOut produces no mask and has no exact gradient;"
+                + " use CustomDropOut (SDNN.dropout), which outputs the mask consumed by dropout_bp");
     }
 }

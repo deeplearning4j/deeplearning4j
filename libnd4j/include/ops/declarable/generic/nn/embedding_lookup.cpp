@@ -34,44 +34,102 @@ namespace sd {
 namespace ops {
 
 //////////////////////////////////////////////////////////////////////////
+// Index contract (shared by the whole gather family on every backend): an
+// out-of-range id is CLAMPED into [0, rows - 1], c = v < 0 ? 0 : (v >= rows ?
+// rows - 1 : v). Negative ids are NOT wrapped. Ids are never validated by a
+// host scan that would require reading device memory.
+//
+// Single-table mode (params, ids): rows = params.sizeAt(0); output shape is
+// ids.shape ++ params.shape[1:] (gather along axis 0). The clamp is applied by
+// the gather helper; gather's optional eager index check (B_ARG(0)) is turned
+// off because it reads the ids on the host (a device->host copy on CUDA) and
+// rejects ids the clamp contract defines.
+//
+// Multi-partition mode (p_0, ..., p_{P-1}, ids), P >= 2: every partition is ONE
+// embedding entry (a whole tensor of the common partition shape), so the
+// logical table is stack(p_0..p_{P-1}) with P rows and the output shape is
+// ids.shape ++ p_0.shape. Under TF's partition strategies with one row per
+// partition, 'mod' (partition = id % P, row = id / P) and 'div' (contiguous
+// blocks of one row) both reduce to partition = id for every in-range id, so
+// partition_mode does not change the selection and the global id range is
+// [0, P - 1]; out-of-range global ids are clamped into it.
 CUSTOM_OP_IMPL(embedding_lookup, 2, 1, false, 0, 1) {
   auto input = INPUT_VARIABLE(0);    // lookup param
   auto indices = INPUT_VARIABLE(1);  // indices, as is
   auto output = OUTPUT_VARIABLE(0);  //
 
+  // The ids are always the last input; they follow the gather index contract (integer dtypes only,
+  // value = static_cast<LongType>(stored value), clamped) on every path and backend.
+  auto ids = INPUT_VARIABLE(block.width() - 1);
+  REQUIRE_TRUE(DataTypeUtils::isZ(ids->dataType()), 0,
+               "embedding_lookup: ids must have an integer data type, but got %s",
+               DataTypeUtils::asString(ids->dataType()).c_str());
+
   if (block.width() > 2) {  // multiple input
-    indices = INPUT_VARIABLE(block.width() - 1);
-    std::vector<sd::LongType> dims(input->rankOf());
-    int i = output->rankOf() - input->rankOf();
-    for (auto& v : dims) {
-      v = i++;
+    const sd::LongType numPartitions = static_cast<sd::LongType>(block.width()) - 1;
+    indices = INPUT_VARIABLE(numPartitions);
+    for (sd::LongType p = 1; p < numPartitions; ++p) {
+      auto partition = INPUT_VARIABLE(p);
+      REQUIRE_TRUE(partition->isSameShape(input) && partition->dataType() == input->dataType(), 0,
+                   "embedding_lookup: every partition must have the shape and data type of partition 0, "
+                   "but partition %lld differs",
+                   p);
     }
 
-    ResultSet outputView = output->allTensorsAlongDimension(dims);
-    REQUIRE_TRUE(static_cast<sd::LongType >(block.width()) > output->sizeAt(0), 0,
-                 "embedding_lookup: input list should be greater then %i, but %i given.", output->sizeAt(0),
-                 block.width());
-    for (sd::LongType e = 0; e < indices->lengthOf(); ++e) {
-      sd::LongType thisIndex = (*indices).e<sd::LongType>(e);
-      input = INPUT_VARIABLE(thisIndex);  // lookup param
+    if (indices->isEmpty() || indices->lengthOf() == 0 || output->isEmpty() || output->lengthOf() == 0)
+      return sd::Status::OK;
 
-      outputView.at(e)->assign(input);
+    if (indices->isActualOnHostSide() && input->rankOf() > 0) {
+      // Ids are already host-visible (always on CPU; on CUDA only when the host
+      // copy is current), so selecting partitions on the host adds no sync.
+      std::vector<sd::LongType> dims(input->rankOf());
+      sd::LongType i = output->rankOf() - input->rankOf();
+      for (auto& v : dims) {
+        v = i++;
+      }
+
+      ResultSet outputView = output->allTensorsAlongDimension(dims);
+      for (sd::LongType e = 0; e < indices->lengthOf(); ++e) {
+        sd::LongType partitionId = indices->e<sd::LongType>(e);
+        if (partitionId < 0) partitionId = 0;
+        if (partitionId >= numPartitions) partitionId = numPartitions - 1;
+        outputView.at(e)->assign(INPUT_VARIABLE(partitionId));
+      }
+    } else {
+      // Ids live on the device: never read them back. Materialize the logical
+      // P-row table and gather from it; the gather helper clamps every id into
+      // [0, P - 1] on the device.
+      std::vector<NDArray*> partitions(numPartitions);
+      for (sd::LongType p = 0; p < numPartitions; ++p) partitions[p] = INPUT_VARIABLE(p);
+
+      std::vector<sd::LongType> stackedShape;
+      stackedShape.reserve(input->rankOf() + 1);
+      stackedShape.push_back(numPartitions);
+      for (sd::LongType d = 0; d < input->rankOf(); ++d) stackedShape.push_back(input->sizeAt(d));
+      NDArray stacked('c', stackedShape, input->dataType(), block.launchContext());
+
+      sd::ops::stack stackOp;
+      const auto stackStatus = stackOp.execute(partitions, {&stacked}, {}, {0}, {});
+      REQUIRE_TRUE(stackStatus == sd::Status::OK, 0, "embedding_lookup: stacking the partitions failed.");
+
+      sd::ops::gather gatherOp;
+      const auto gatherStatus = gatherOp.execute({&stacked, indices}, {output}, {}, {0}, {false});
+      REQUIRE_TRUE(gatherStatus == sd::Status::OK, 0, "embedding_lookup: gather over the stacked partitions failed.");
     }
   } else {
     int indexRank = indices->rankOf();
     REQUIRE_TRUE(indexRank > 0, 0,
                  "embedded_lookup: input array of indexes can't be single scalar, the requirement is: rank > 0 !");
+    REQUIRE_TRUE(input->rankOf() > 0, 0, "embedding_lookup: params must have rank > 0.");
 
-    int inputRank = input->rankOf();
-    int lastIndDim = indices->lengthOf();
-    int partition_mode = INT_ARG(0);  // partition_mode == 0 - i.e. 'mod' , 1 - 'div'
+    if (indices->isEmpty() || indices->lengthOf() == 0 || output->isEmpty() || output->lengthOf() == 0)
+      return sd::Status::OK;
 
+    // Gather along axis 0 directly into the framework-allocated output. B_ARG
+    // false disables gather's eager host index scan; the gather kernel clamps.
     sd::ops::gather op;
-
-    auto result(op.evaluate({input, indices}, {0}));
-    REQUIRE_TRUE(result.status() == sd::Status::OK, 0, "embedding_lookup: cannot retrieve results from gather op.");
-    REQUIRE_TRUE(result.at(0)->isSameShape(output), 0, "embedding_lookup: wrong shape of return from gather op.");
-    output->assign(result.at(0));
+    const auto status = op.execute({input, indices}, {output}, {}, {0}, {false});
+    REQUIRE_TRUE(status == sd::Status::OK, 0, "embedding_lookup: gather along axis 0 failed.");
   }
   return sd::Status::OK;
 }
@@ -83,29 +141,28 @@ DECLARE_TYPES(embedding_lookup) {
 
 DECLARE_SHAPE_FN(embedding_lookup) {
   auto inShapeInfo = inputShape->at(0);
-  auto indicesShapeInfo = inputShape->at(1);
-  int inRank = shape::rank(inShapeInfo);
-  if (inputShape->size() == 2u) {
-    int outRank = inRank;
+  const sd::LongType inRank = shape::rank(inShapeInfo);
+  const auto dtype = ArrayOptions::dataType(inShapeInfo);
 
-    std::vector<sd::LongType> shapeInfo(outRank);
+  // Output = ids.shape ++ row shape. A row is params.shape[1:] in single-table
+  // mode (gather along axis 0) and the whole partition shape in multi-partition
+  // mode (each partition is one entry of the logical table).
+  const bool multiPartition = inputShape->size() > 2u;
+  auto indicesShapeInfo = inputShape->at(inputShape->size() - 1);
+  const sd::LongType indicesRank = shape::rank(indicesShapeInfo);
 
-    shapeInfo[0] = indicesShapeInfo[1];  // vector - how many elements
-    for (sd::LongType e = 1; e < outRank; e++) shapeInfo[e] = shape::sizeAt(inShapeInfo, e);
+  std::vector<sd::LongType> outShape;
+  outShape.reserve(indicesRank + inRank);
+  for (sd::LongType e = 0; e < indicesRank; e++) outShape.push_back(shape::sizeAt(indicesShapeInfo, e));
+  for (sd::LongType e = multiPartition ? 0 : 1; e < inRank; e++) outShape.push_back(shape::sizeAt(inShapeInfo, e));
 
-    auto outShapeInfo = ConstantShapeHelper::getInstance().createShapeInfo(ArrayOptions::dataType(inShapeInfo),
-                                                                           shape::order(inShapeInfo), shapeInfo);
-    return SHAPELIST(outShapeInfo);
+  if (outShape.empty()) return SHAPELIST(ConstantShapeHelper::getInstance().scalarShapeInfo(dtype));
+
+  for (const auto dim : outShape) {
+    if (dim == 0) return SHAPELIST(ConstantShapeHelper::getInstance().emptyShapeInfoWithShape(dtype, outShape));
   }
 
-  int outRank = inRank + 1;
-  std::vector<sd::LongType> shapeInfo(outRank);
-  auto indices = INPUT_VARIABLE(block.width() - 1);
-  shapeInfo[0] = indices->lengthOf();  // vector - how many elements
-  for (sd::LongType e = 1; e < outRank; e++) shapeInfo[e] = shape::sizeAt(inShapeInfo, e);
-
-  auto outShapeInfo = ConstantShapeHelper::getInstance().createShapeInfo(ArrayOptions::dataType(inShapeInfo),
-                                                                         shape::order(inShapeInfo), shapeInfo);
+  auto outShapeInfo = ConstantShapeHelper::getInstance().createShapeInfo(dtype, shape::order(inShapeInfo), outShape);
   return SHAPELIST(outShapeInfo);
 }
 

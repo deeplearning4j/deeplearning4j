@@ -1091,41 +1091,6 @@ public class DspLifecycleValidationTest {
         }
     }
 
-    // Resolve only after CUDA availability is established so CPU-only builds
-    // do not require the generated CUDA binding on their compile classpath.
-    private static final class NativeCaptureHeadroom {
-        private final Object environment;
-        private final java.lang.reflect.Method getter;
-        private final java.lang.reflect.Method setter;
-
-        NativeCaptureHeadroom() {
-            try {
-                Class<?> type = Class.forName("org.nd4j.linalg.jcublas.bindings.Nd4jCuda$Environment");
-                environment = type.getMethod("getInstance").invoke(null);
-                getter = type.getMethod("dspGraphMetadataSafetyMb");
-                setter = type.getMethod("setDspGraphMetadataSafetyMb", int.class);
-            } catch (ReflectiveOperationException e) {
-                throw new AssertionError("CUDA capture headroom API is required", e);
-            }
-        }
-
-        int dspGraphMetadataSafetyMb() {
-            try {
-                return ((Number) getter.invoke(environment)).intValue();
-            } catch (ReflectiveOperationException e) {
-                throw new AssertionError("Cannot read native capture headroom", e);
-            }
-        }
-
-        void setDspGraphMetadataSafetyMb(int value) {
-            try {
-                setter.invoke(environment, value);
-            } catch (ReflectiveOperationException e) {
-                throw new AssertionError("Cannot set native capture headroom", e);
-            }
-        }
-    }
-
     @Test
     @DisplayName("Static KV prefill/decode recovers from bounded capture headroom pressure")
     public void testStaticKvLargePrefillDecodeRecoversAfterPoolPressure() {
@@ -1153,7 +1118,8 @@ public class DspLifecycleValidationTest {
 
         NativeOps nativeOps = Nd4j.getNativeOps();
         int device = Nd4j.getAffinityManager().getDeviceForCurrentThread();
-        var nativeEnvironment = new NativeCaptureHeadroom();
+        // Backend-neutral handle onto the native sd::Environment DSP capture headroom.
+        Environment nativeEnvironment = Nd4j.getEnvironment();
         int savedSafetyMb = nativeEnvironment.dspGraphMetadataSafetyMb();
         AtomicBoolean pressureReleased = new AtomicBoolean(false);
         List<Map<String, INDArray>> refLifecycle = new ArrayList<>();
@@ -1896,7 +1862,9 @@ public class DspLifecycleValidationTest {
                 env.setTritonCaptureMinExec(tritonCaptureMinExec);
                 DspDiagnostics.setCategories(dspDiagMask);
                 DspDiagnostics.setLevel(DspDiagnostics.LEVEL_SUMMARY);
-                env.setCublasTf32Enabled(cublasTf32);
+                if (env.isCublasTf32Supported()) {
+                    env.setCublasTf32Enabled(cublasTf32);
+                }
                 env.setTritonTf32Enabled(tritonTf32);
             } catch (Throwable t) {
                 log.warn("EnvSnapshot.restore: partial restore due to {}", t.toString());

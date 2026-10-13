@@ -2526,7 +2526,11 @@ public class DspExtInputMixedPrecisionCaptureTest extends DspExtInputTestSupport
         boolean origTf32 = Nd4j.getEnvironment().cublasTf32Enabled();
         int dim = 64;
         try {
-            Nd4j.getEnvironment().setCublasTf32Enabled(false);
+            // cuBLAS TF32 only exists where the native cuBLAS path reads it; elsewhere matmul
+            // is already full fp32, so the "TF32 disabled" premise holds without the setter.
+            if (Nd4j.getEnvironment().isCublasTf32Supported()) {
+                Nd4j.getEnvironment().setCublasTf32Enabled(false);
+            }
             withCaptureFlags(true, true, false, false, false, false);
             java.util.Random rng1 = new java.util.Random(777L + 3);
             SameDiff g1 = buildMatmulOnlyGraph(rng1, dim);
@@ -2563,7 +2567,9 @@ public class DspExtInputMixedPrecisionCaptureTest extends DspExtInputTestSupport
                             "Nondeterminism persists even with TF32 disabled — not a math mode switch issue.",
                             mismatchCount, worstDiff, worstStep));
         } finally {
-            Nd4j.getEnvironment().setCublasTf32Enabled(origTf32);
+            if (Nd4j.getEnvironment().isCublasTf32Supported()) {
+                Nd4j.getEnvironment().setCublasTf32Enabled(origTf32);
+            }
             resetCaptureFlags();
         }
     }

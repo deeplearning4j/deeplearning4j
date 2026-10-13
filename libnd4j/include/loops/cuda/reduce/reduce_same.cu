@@ -35,6 +35,15 @@
 using namespace simdOps;
 
 ////////////////////////////////////////////////////////////////////////
+// Stores an empty reduction's starting value, passed BY VALUE, on the launch stream. Replaces a
+// host-to-device copy from a stack variable: during CUDA graph capture that copy recorded the
+// (dead) stack address into the graph, and a pageable H2D adds a host staging step per call.
+template <typename T>
+SD_KERNEL static void reduceSameStoreStartingValue(T* dst, T value) {
+  *dst = value;
+}
+
+////////////////////////////////////////////////////////////////////////
 template <typename X, typename OpType>
 SD_KERNEL SD_INLINE void simpleReduce(
     const void* x,
@@ -364,26 +373,23 @@ SD_HOST SD_INLINE void ReduceSameFunction<X>::intermediate(
 
     const auto startingVal =
         static_cast<X>(OpType::startingValue(reinterpret_cast<const X*>(x)));
-    auto res = cudaMemcpyAsync(
-        sd::LaunchContext::defaultContext()->getScalarPointer(),
-        &startingVal,
-        sizeof(X),
-        cudaMemcpyHostToDevice,
-        *stream);
+    auto ptr = sd::LaunchContext::defaultContext()->getScalarPointer();
+    reduceSameStoreStartingValue<X><<<1, 1, 0, *stream>>>(reinterpret_cast<X*>(ptr), startingVal);
+    auto res = cudaGetLastError();
     if (res != 0) {
       std::string msg = "ReduceSameFunction<X>::intermediate: failed to copy temporary scalar; Error code: [" + std::to_string(res) + "]";
       THROW_EXCEPTION(msg.c_str());
     }
 
-    auto ptr = sd::LaunchContext::defaultContext()->getScalarPointer();
-    // scalar assign
+    // scalar assign: z is both operand and result, so both host shapes are z's (as in the bool and
+    // float variants); the EMPTY input's hXShapeInfo described the wrong array.
     scalar::ScalarTransform<X,X,X>::executeCudaShaped(
         launchDims,
         stream,
         14,
         z,
         dZShapeInfo,
-        hXShapeInfo,
+        hZShapeInfo,
         z,
         dZShapeInfo,
         hZShapeInfo,
@@ -436,8 +442,8 @@ SD_HOST SD_INLINE void ReduceSameFunction<X>::intermediateScalar(
 
     const auto startingVal =
         static_cast<X>(OpType::startingValue(reinterpret_cast<const X*>(x)));
-    auto res = cudaMemcpyAsync(z, &startingVal, sizeof(X),
-                               cudaMemcpyHostToDevice, *stream);
+    reduceSameStoreStartingValue<X><<<1, 1, 0, *stream>>>(reinterpret_cast<X*>(z), startingVal);
+    auto res = cudaGetLastError();
     if (res != 0) {
       std::string msg = "ReduceSameFunction<X>::intermediateScalar: failed to copy resulting scalar; Error code: [" + std::to_string(res) + "]";
       THROW_EXCEPTION(msg.c_str());

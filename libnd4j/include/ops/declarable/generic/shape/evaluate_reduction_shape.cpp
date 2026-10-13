@@ -55,7 +55,10 @@ DECLARE_TYPES(evaluate_reduction_shape) {
       ->setAllowedInputTypes(0, {ALL_INTS})
       ->setAllowedInputTypes(1, {ALL_INTS})
       ->setAllowedOutputTypes(0, INT64);
-  getOpDescriptor()->addTraits(OP_TRAIT_SHAPE_ONLY_OUTPUT | OP_TRAIT_CONSTANT_GENERATION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_DATA_DEPENDENT);
+  // Both shape and axis VALUES are read on the host, not just tensor shape info.
+  // Their contents can change while the output vector retains the same length.
+  getOpDescriptor()->addTraits(OP_TRAIT_SHAPE_ONLY_OUTPUT | OP_TRAIT_CONSTANT_GENERATION |
+                               OP_TRAIT_FULLY_WRITING | OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_HOST_READBACK);
 }
 
 DECLARE_SHAPE_FN(evaluate_reduction_shape) {

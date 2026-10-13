@@ -106,8 +106,12 @@ void SummaryStatsReduce<X, Z>::exec(bool biasCorrected,  void *vx,  sd::LongType
 
  if (sd::ArrayOptions::arrayType(xShapeInfo) == sd::ArrayType::EMPTY) {
    if (sd::ArrayOptions::arrayType(zShapeInfo) == sd::ArrayType::EMPTY) return;
+   // Empty input: fill output directly from the n=0 identity, mirroring the
+   // Mean-on-empty precedent in reduce_float.hpp. Do NOT read x[0] -- the
+   // buffer is zero-length, so initWithValue(x[0]) was an out-of-bounds read
+   // that also forced n=1, masking the correct NaN result with 0.0.
    SummaryStatsData<X> comp;
-   comp.initWithValue(x[0]);
+   comp.initialize();
 
    for (sd::LongType i = 0; i < resultLength; i++) z[i] = OpType::getValue(biasCorrected, comp);
    return;

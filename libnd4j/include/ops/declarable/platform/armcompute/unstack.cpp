@@ -29,7 +29,7 @@ namespace ops {
 namespace platforms {
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_IMPL(unstack, ENGINE_CPU) {
+PLATFORM_IMPL(unstack, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
 
   // Get axis
@@ -104,7 +104,7 @@ PLATFORM_IMPL(unstack, ENGINE_CPU) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(unstack, ENGINE_CPU) {
+PLATFORM_CHECK(unstack, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
 
   Requirements req("ARMCOMPUTE UNSTACK OP");

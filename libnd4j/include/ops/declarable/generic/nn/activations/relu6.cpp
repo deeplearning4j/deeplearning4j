@@ -50,7 +50,10 @@ CONFIGURABLE_OP_IMPL(relu6_bp, 2, 1, true, 0, 0) {
   auto gradO = INPUT_VARIABLE(1);
   auto gradI = OUTPUT_VARIABLE(0);
 
-  helpers::relu6Derivative(block.launchContext(), input, gradO, gradI);
+  // The helpers take the gradient in the input's type, as lrelu_bp does.
+  auto gradOCast = gradO->dataType() != input->dataType() ? gradO->cast(input->dataType()) : nullptr;
+  helpers::relu6Derivative(block.launchContext(), input, gradOCast != nullptr ? gradOCast : gradO, gradI);
+  delete gradOCast;
   return Status::OK;
 }
 

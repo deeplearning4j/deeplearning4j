@@ -45,7 +45,7 @@ namespace helpers {
  * @param up      up projection output, broadcast-compatible with output
  * @param output  result (shape and dtype chosen by the calling op)
  */
-#if NOT_EXCLUDED(OP_swish_mul) || NOT_EXCLUDED(OP_silu_and_mul)
+#if NOT_EXCLUDED(OP_swish_mul) || NOT_EXCLUDED(OP_silu_and_mul) || NOT_EXCLUDED(OP_fused_rms_norm_swiglu)
 SD_LIB_HIDDEN void siluAndMul(LaunchContext* context,
                                NDArray* gate, NDArray* up, NDArray* output);
 #endif

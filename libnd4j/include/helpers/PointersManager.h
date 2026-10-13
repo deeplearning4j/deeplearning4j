@@ -56,8 +56,14 @@ class SD_LIB_EXPORT PointersManager {
 
   void* allocateDevMem(const size_t sizeInBytes);
 
+  // Uploads `size` bytes of host memory to a temporary device buffer on the context stream.
+  // The host source may be released as soon as this returns (CUDA stages it into event-tracked
+  // pinned memory); the device copy lives until this manager is destroyed.
   void* replicatePointer(const void* src, const size_t size);
 
+  // Host readback barrier: waits for the context stream only (never the device) and is a no-op
+  // under graph capture. Call it ONLY before the host reads memory written on that stream.
+  // Temporaries, uploaded tables and NDArray frees are stream-ordered and need no barrier.
   void synchronize() const;
 
   template <typename T>

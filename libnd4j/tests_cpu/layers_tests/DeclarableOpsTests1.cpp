@@ -207,6 +207,51 @@ TEST_F(DeclarableOpsTests1, AXpY_Test_1) {
   ASSERT_TRUE(z->equalsTo(exp));
 }
 
+//////////////////////////////////////////////////////////////////////
+// axpy contract: z = a * INPUT1 + INPUT0 with x != y, so the operand order is observable
+// (a * INPUT0 + INPUT1 would give 12, 24, 36, 48). Float32 rank 2 is admitted by the oneDNN and
+// Accelerate helpers, so a build with either helper checks it against the same values.
+TEST_F(DeclarableOpsTests1, AXpY_Test_2_TArgAlpha) {
+  auto x = NDArrayFactory::create<float>('c', {2, 2}, {1.f, 2.f, 3.f, 4.f});
+  auto y = NDArrayFactory::create<float>('c', {2, 2}, {10.f, 20.f, 30.f, 40.f});
+  // 2 * y + x
+  auto exp = NDArrayFactory::create<float>('c', {2, 2}, {21.f, 42.f, 63.f, 84.f});
+  ops::axpy op;
+  auto result = op.evaluate({&x, &y}, {2.});
+  ASSERT_EQ(result.status(), sd::Status::OK);
+  ASSERT_TRUE(result.at(0)->equalsTo(exp));
+}
+
+//////////////////////////////////////////////////////////////////////
+// Alpha as input 2 takes precedence over T_ARG(0). Ignoring the input (alpha = T_ARG 2) would
+// give 21, 42, 63, 84; the BLAS order with the T_ARG would give 12, 24, 36, 48.
+TEST_F(DeclarableOpsTests1, AXpY_Test_3_InputAlphaOverridesTArg) {
+  auto x = NDArrayFactory::create<float>('c', {2, 2}, {1.f, 2.f, 3.f, 4.f});
+  auto y = NDArrayFactory::create<float>('c', {2, 2}, {10.f, 20.f, 30.f, 40.f});
+  auto alpha = NDArrayFactory::create<double>(3.0);
+  // 3 * y + x
+  auto exp = NDArrayFactory::create<float>('c', {2, 2}, {31.f, 62.f, 93.f, 124.f});
+  ops::axpy op;
+  auto result = op.evaluate({&x, &y, &alpha}, {2.});
+  ASSERT_EQ(result.status(), sd::Status::OK);
+  ASSERT_TRUE(result.at(0)->equalsTo(exp));
+}
+
+//////////////////////////////////////////////////////////////////////
+// Alpha as input 2 alone (no T_ARG), double: without the input alpha would default to 1
+// (11, 22, 33, 44).
+TEST_F(DeclarableOpsTests1, AXpY_Test_4_InputAlphaOnly) {
+  auto x = NDArrayFactory::create<double>('c', {4}, {1., 2., 3., 4.});
+  auto y = NDArrayFactory::create<double>('c', {4}, {10., 20., 30., 40.});
+  auto alpha = NDArrayFactory::create<double>(3.0);
+  // 3 * y + x
+  auto exp = NDArrayFactory::create<double>('c', {4}, {31., 62., 93., 124.});
+  ops::axpy op;
+  auto result = op.evaluate({&x, &y, &alpha});
+  ASSERT_EQ(result.status(), sd::Status::OK);
+  ASSERT_TRUE(result.at(0)->equalsTo(exp));
+}
+
 TEST_F(DeclarableOpsTests1, BasicInitialization3) {
   auto op1 = ops::OpRegistrator::getInstance().getOperation("concat");
   std::string expName("concat");

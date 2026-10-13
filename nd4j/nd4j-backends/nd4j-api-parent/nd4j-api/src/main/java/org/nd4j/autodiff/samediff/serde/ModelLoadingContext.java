@@ -435,8 +435,10 @@ public class ModelLoadingContext implements AutoCloseable {
                     elapsedNanos
             );
 
-            log.trace("Transfer completed: {} bytes in {:.2f} ms to {}",
-                    bytes, elapsedNanos / 1_000_000.0, targetDevice.getDeviceId());
+            if (log.isTraceEnabled()) {
+                log.trace("Transfer completed: {} bytes in {} ms to {}",
+                        bytes, String.format("%.2f", elapsedNanos / 1_000_000.0), targetDevice.getDeviceId());
+            }
         } catch (Exception e) {
             log.error("Transfer failed for buffer of {} bytes", bytes, e);
         }
@@ -496,8 +498,8 @@ public class ModelLoadingContext implements AutoCloseable {
                 elapsedNanos
         );
 
-        log.info("Batched transfer completed: {} bytes across {} buffers in {:.2f} ms (native={})",
-                totalBytes, buffersToProcess.size(), elapsedNanos / 1_000_000.0, nativeSuccess);
+        log.info("Batched transfer completed: {} bytes across {} buffers in {} ms (native={})",
+                totalBytes, buffersToProcess.size(), String.format("%.2f", elapsedNanos / 1_000_000.0), nativeSuccess);
     }
 
     /**
@@ -642,10 +644,10 @@ public class ModelLoadingContext implements AutoCloseable {
         log.info("Arrays loaded:      {}", stats.get("arraysLoaded"));
         log.info("Bytes loaded:       {} MB", ((Long) stats.get("bytesLoaded")) / (1024.0 * 1024.0));
         log.info("Bytes transferred:  {} MB", ((Long) stats.get("bytesTransferred")) / (1024.0 * 1024.0));
-        log.info("Elapsed time:       {:.2f} ms", stats.get("elapsedTimeMs"));
+        log.info("Elapsed time:       {} ms", String.format("%.2f", stats.get("elapsedTimeMs")));
 
         if (stats.containsKey("loadBandwidthGBps")) {
-            log.info("Load bandwidth:     {:.2f} GB/s", stats.get("loadBandwidthGBps"));
+            log.info("Load bandwidth:     {} GB/s", String.format("%.2f", stats.get("loadBandwidthGBps")));
         }
 
         log.info("============================================");

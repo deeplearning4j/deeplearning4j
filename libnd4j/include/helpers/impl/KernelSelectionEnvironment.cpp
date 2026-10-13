@@ -216,6 +216,7 @@ samediff::Engine KernelSelectionEnvironment::engineFromString(
     return samediff::ENGINE_ONEDNN;
   if (lower == "arm" || lower == "armcompute")
     return samediff::ENGINE_ARM;
+  if (lower == "mlir") return samediff::ENGINE_MLIR;
   if (lower == "any" || lower == "auto") return samediff::ENGINE_ANY;
 
   const std::string message =
@@ -236,13 +237,72 @@ void KernelSelectionEnvironment::reinitialize() {
 
 // KernelDispatchHelper implementation
 
+int KernelDispatchHelper::helperEngines(const samediff::Engine*& engines) {
+  // Fixed, documented order (see KernelSelectionEnvironment.h). The artifact's
+  // own engine first, then the vendor libraries a CPU artifact can co-build.
+  static constexpr samediff::Engine kCpuArtifactOrder[kMaxHelperEngines] = {
+      samediff::ENGINE_CPU, samediff::ENGINE_ONEDNN, samediff::ENGINE_ARM,
+      samediff::ENGINE_ACCELERATE, samediff::ENGINE_MLIR, samediff::ENGINE_MPS};
+  static constexpr samediff::Engine kDeviceArtifactOrder[1] = {DEFAULT_ENGINE};
+  if (DEFAULT_ENGINE == samediff::ENGINE_CPU) {
+    engines = kCpuArtifactOrder;
+    return kMaxHelperEngines;
+  }
+  engines = kDeviceArtifactOrder;
+  return 1;
+}
+
+bool KernelDispatchHelper::helperEngineEnabled(samediff::Engine engine, bool useONEDNN, bool useMPS,
+                                               bool useAccelerate) {
+  switch (engine) {
+    case samediff::ENGINE_ONEDNN: return useONEDNN;
+    case samediff::ENGINE_MPS: return useMPS;
+    case samediff::ENGINE_ACCELERATE: return useAccelerate;
+    default: return true;  // CPU, ARM, MLIR, device engines: build-time only
+  }
+}
+
+bool KernelDispatchHelper::isHelperEngineAdmitted(samediff::Engine engine, sd::graph::Context& context) {
+  const samediff::Engine* engines = nullptr;
+  const int count = helperEngines(engines);
+  if (std::find(engines, engines + count, engine) == engines + count) return false;
+  return !KernelSelectionEnvironment::isEngineDisabled(engine) &&
+         helperEngineEnabled(engine, context.isUseONEDNN(), context.isUseMPS(), context.isUseAccelerate());
+}
+
+// Walks helperEngines() in order: one (hash, engine) lookup per admitted engine,
+// selecting into the caller's fixed array. Never allocates.
+static int selectUsableHelpers(OpRegistrator& registrator, LongType hash, sd::graph::Context& context,
+                               PlatformHelper** usable, bool firstOnly) {
+  const samediff::Engine* engines = nullptr;
+  const int engineCount = KernelDispatchHelper::helperEngines(engines);
+  const bool useONEDNN = context.isUseONEDNN();
+  const bool useMPS = context.isUseMPS();
+  const bool useAccelerate = context.isUseAccelerate();
+  int count = 0;
+  for (int i = 0; i < engineCount; ++i) {
+    const auto engine = engines[i];
+    if (!KernelDispatchHelper::helperEngineEnabled(engine, useONEDNN, useMPS, useAccelerate) ||
+        KernelSelectionEnvironment::isEngineDisabled(engine))
+      continue;
+    auto* helper = registrator.findPlatformHelper(hash, engine);
+    if (helper == nullptr) continue;
+    const bool isUsable = helper->isUsable(context);
+    sd_debug("KernelDispatch: helper=%s engine=%d usable=%d\n", helper->name().c_str(), (int)engine, isUsable);
+    if (!isUsable) continue;
+    usable[count++] = helper;
+    if (firstOnly) break;
+  }
+  return count;
+}
+
 bool KernelDispatchHelper::shouldUseHelper(DeclarableOp* op, sd::graph::Context& context) {
   if (op == nullptr) return false;
 
-  // Check if we have any helpers for this operation
   auto& registrator = OpRegistrator::getInstance();
   LongType hash = op->getOpHash();
 
+  // One hash-set lookup: native-only ops never touch the engine list.
   if (!registrator.hasAnyHelper(hash)) {
     return false;
   }
@@ -253,24 +313,12 @@ bool KernelDispatchHelper::shouldUseHelper(DeclarableOp* op, sd::graph::Context&
     if (KernelSelectionEnvironment::isEngineDisabled(forced)) {
       return false;
     }
-    if (registrator.hasHelper(hash, forced)) {
-      auto* helper = registrator.getPlatformHelper(hash, forced);
-      return helper != nullptr && helper->isUsable(context);
-    }
-    return false;
+    auto* helper = registrator.findPlatformHelper(hash, forced);
+    return helper != nullptr && helper->isUsable(context);
   }
 
-  // Check the configured artifact engine
-  auto helpers = registrator.getAllHelpersForOp(hash);
-  for (auto* helper : helpers) {
-    if (helper->engine() == DEFAULT_ENGINE &&
-        !KernelSelectionEnvironment::isEngineDisabled(helper->engine()) &&
-        helper->isUsable(context)) {
-      return true;
-    }
-  }
-
-  return false;
+  PlatformHelper* usable[kMaxHelperEngines];
+  return selectUsableHelpers(registrator, hash, context, usable, true) > 0;
 }
 
 std::pair<bool, Status> KernelDispatchHelper::dispatchWithAutoTune(DeclarableOp* op, sd::graph::Context& context) {
@@ -291,13 +339,11 @@ std::pair<bool, Status> KernelDispatchHelper::dispatchWithAutoTune(DeclarableOp*
     if (KernelSelectionEnvironment::isEngineDisabled(forced)) {
       return {true, Status::BAD_INPUT};
     }
-    if (registrator.hasHelper(hash, forced)) {
-      auto* helper = registrator.getPlatformHelper(hash, forced);
-      if (helper != nullptr && helper->isUsable(context)) {
-        sd_debug("KernelDispatch: using forced helper %s\n", helper->name().c_str());
-        Status status = helper->invokeHelper(context);
-        return {true, status};
-      }
+    auto* helper = registrator.findPlatformHelper(hash, forced);
+    if (helper != nullptr && helper->isUsable(context)) {
+      sd_debug("KernelDispatch: using forced helper %s\n", helper->name().c_str());
+      Status status = helper->invokeHelper(context);
+      return {true, status};
     }
     if (forced == DEFAULT_ENGINE) {
       return {false, Status::OK};
@@ -305,50 +351,39 @@ std::pair<bool, Status> KernelDispatchHelper::dispatchWithAutoTune(DeclarableOp*
     return {true, Status::BAD_INPUT};
   }
 
-  if (KernelSelectionEnvironment::isEngineDisabled(DEFAULT_ENGINE)) {
-    return {true, Status::BAD_INPUT};
+  // A disabled artifact engine can no longer run the native body; an admitted
+  // helper on another engine of this artifact still may.
+  const bool nativeDisabled = KernelSelectionEnvironment::isEngineDisabled(DEFAULT_ENGINE);
+
+  // One hash-set lookup: native-only ops never touch the engine list.
+  if (!registrator.hasAnyHelper(hash)) {
+    return nativeDisabled ? std::pair<bool, Status>{true, Status::BAD_INPUT}
+                          : std::pair<bool, Status>{false, Status::OK};
   }
 
-  // Get the usable helper for this artifact's configured engine
-  auto allHelpers = registrator.getAllHelpersForOp(hash);
-  sd_debug("KernelDispatch: found %zu helpers for op\n", allHelpers.size());
+  // Without auto-tuning the first usable helper in helperEngines() order wins,
+  // so stop probing at it.
+  const bool autoTune = KernelSelectionEnvironment::isAutoTuneEnabled();
+  PlatformHelper* usableHelpers[kMaxHelperEngines];
+  const int usableCount = selectUsableHelpers(registrator, hash, context, usableHelpers, !autoTune);
+  sd_debug("KernelDispatch: %d usable helpers\n", usableCount);
 
-  std::vector<platforms::PlatformHelper*> usableHelpers;
-
-  for (auto* helper : allHelpers) {
-    bool engineDisabled = KernelSelectionEnvironment::isEngineDisabled(helper->engine());
-    bool isUsable = helper->isUsable(context);
-    sd_debug("KernelDispatch: helper=%s engine=%d disabled=%d usable=%d\n",
-             helper->name().c_str(), (int)helper->engine(), engineDisabled, isUsable);
-    if (helper->engine() == DEFAULT_ENGINE && !engineDisabled && isUsable) {
-      usableHelpers.push_back(helper);
-    }
-  }
-
-  sd_debug("KernelDispatch: %zu usable helpers\n", usableHelpers.size());
-
-  if (usableHelpers.empty()) {
+  if (usableCount == 0) {
+    if (nativeDisabled) return {true, Status::BAD_INPUT};
     return {false, Status::OK};  // Continue on this artifact's native engine
   }
 
-  // If only one helper, use it
-  if (usableHelpers.size() == 1) {
+  if (usableCount == 1 || !autoTune) {
     Status status = usableHelpers[0]->invokeHelper(context);
     return {true, status};
   }
 
-  // If auto-tuning is not enabled, use first available
-  if (!KernelSelectionEnvironment::isAutoTuneEnabled()) {
-    Status status = usableHelpers[0]->invokeHelper(context);
-    return {true, status};
-  }
-
-  // Use auto-tuning to select best kernel
+  // Opt-in auto-tuning (SD_KERNEL_AUTOTUNE) only: benchmark the usable helpers.
   std::vector<KernelExecutor*> executors;
   std::vector<std::unique_ptr<PlatformHelperExecutor>> ownedExecutors;
 
-  for (auto* helper : usableHelpers) {
-    auto executor = std::make_unique<PlatformHelperExecutor>(helper);
+  for (int i = 0; i < usableCount; ++i) {
+    auto executor = std::make_unique<PlatformHelperExecutor>(usableHelpers[i]);
     executors.push_back(executor.get());
     ownedExecutors.push_back(std::move(executor));
   }
@@ -359,7 +394,7 @@ std::pair<bool, Status> KernelDispatchHelper::dispatchWithAutoTune(DeclarableOp*
     return {true, status};
   }
 
-  // No benchmark winner: execute the eligible artifact-engine helper.
+  // No benchmark winner: execute the first helper in helperEngines() order.
   Status status = usableHelpers[0]->invokeHelper(context);
   return {true, status};
 }

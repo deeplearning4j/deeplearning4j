@@ -122,7 +122,8 @@ ConstantShapeBuffer* VulkanShapeBufferCreator::create(
   auto hostDeallocator = std::make_shared<PrimaryPointerDeallocator>();
   auto* hostPointer = new PointerWrapper(shapeCopy, hostDeallocator);
   auto* specialPointer = new PointerWrapper(
-      devicePointer, std::make_shared<VulkanPointerDeallocator>());
+      devicePointer,
+      std::make_shared<VulkanPointerDeallocator>(pool.allocationGeneration(devicePointer)));
   return new ConstantShapeBuffer(hostPointer, specialPointer);
 }
 

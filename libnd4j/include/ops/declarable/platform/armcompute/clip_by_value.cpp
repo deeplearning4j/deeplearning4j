@@ -29,7 +29,7 @@ namespace ops {
 namespace platforms {
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_IMPL(clip_by_value, ENGINE_CPU) {
+PLATFORM_IMPL(clipbyvalue, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 
@@ -50,9 +50,21 @@ PLATFORM_IMPL(clip_by_value, ENGINE_CPU) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(clip_by_value, ENGINE_CPU) {
+PLATFORM_CHECK(clipbyvalue, ENGINE_ARM) {
+  // Tensor-provided bounds are a different native contract; this helper reads TArgs.
+  if (block.width() != 1 || block.numT() < 2) return false;
+  if (!(T_ARG(0) < T_ARG(1))) return false;
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
+
+  // helpers/cpu/clip.cpp's clipByValue_<T> compares the FLOAT32 array element (promoted to double, the
+  // bound's type) against the exact double bound; ARM Compute's LU_BOUNDED_RELU instead compares at
+  // float precision against the bound narrowed to float (minValue/maxValue below). The two can
+  // disagree for x values strictly between the float-rounded bound and the true double bound, so both
+  // bounds must be exactly representable in float32 (no rounding on narrowing) for this helper to
+  // match native exactly.
+  if (static_cast<double>(static_cast<float>(T_ARG(0))) != T_ARG(0)) return false;
+  if (static_cast<double>(static_cast<float>(T_ARG(1))) != T_ARG(1)) return false;
 
   Requirements req("ARMCOMPUTE CLIP_BY_VALUE OP");
   req.expectEq(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT), DataType::FLOAT32) &&

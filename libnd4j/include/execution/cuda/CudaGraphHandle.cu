@@ -24,7 +24,10 @@
 
 #ifdef SD_CUDA
 
+#include <cuda.h>
 #include <execution/AffinityManager.h>
+#include <graph/RandomGeneratorDeviceState.h>
+#include <helpers/DebugHelper.h>
 #include <helpers/logger.h>
 
 #include <system/env_functions.h>
@@ -43,6 +46,17 @@
 
 namespace sd {
 namespace cuda {
+
+#if defined(CUDA_VERSION) && CUDA_VERSION >= 12000
+template <typename Function>
+static Function resolveDriverNameQuery(const char* symbol, int version) {
+    void* address = nullptr;
+    CUdriverProcAddressQueryResult status = CU_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND;
+    if (cuGetProcAddress(symbol, &address, version, CU_GET_PROC_ADDRESS_DEFAULT, &status) != CUDA_SUCCESS ||
+        status != CU_GET_PROC_ADDRESS_SUCCESS) return nullptr;
+    return reinterpret_cast<Function>(address);
+}
+#endif
 
 static cudaError_t getGraphEdgesCompat(cudaGraph_t graph, cudaGraphNode_t* from,
                                        cudaGraphNode_t* to, size_t* numEdges) {
@@ -76,6 +90,8 @@ CudaGraphHandle::CudaGraphHandle(CudaGraphHandle&& other) noexcept
     other._graph = nullptr;
     other._graphExec = nullptr;
     other._state = GraphState::EMPTY;
+    // Generator device states the moved graph reads now belong to this handle.
+    sd::graph::randomStateMoveGraph(&other, this);
 }
 
 CudaGraphHandle& CudaGraphHandle::operator=(CudaGraphHandle&& other) noexcept {
@@ -89,6 +105,7 @@ CudaGraphHandle& CudaGraphHandle::operator=(CudaGraphHandle&& other) noexcept {
         other._graph = nullptr;
         other._graphExec = nullptr;
         other._state = GraphState::EMPTY;
+        sd::graph::randomStateMoveGraph(&other, this);
     }
     return *this;
 }
@@ -119,6 +136,9 @@ void CudaGraphHandle::cleanup() {
     }
     _capturedHostPtrs.clear();
 
+    // No graph of this handle reads a generator device state any more.
+    sd::graph::randomStateForgetGraph(this);
+
     _state = GraphState::EMPTY;
 }
 
@@ -137,6 +157,11 @@ bool CudaGraphHandle::beginCapture(cudaStream_t stream, cudaStreamCaptureMode mo
         cudaSetDevice(_deviceId);
     }
 
+    // A new capture starts a new attempt: earlier failures must not be
+    // reported as this attempt's cause.
+    _lastCaptureError = 0;
+    _lastInstantiateError = 0;
+
     cudaError_t err = cudaStreamBeginCapture(stream, mode);
 
     // Restore device
@@ -146,11 +171,14 @@ bool CudaGraphHandle::beginCapture(cudaStream_t stream, cudaStreamCaptureMode mo
 
     if (err != cudaSuccess) {
         sd_printf("CudaGraphHandle::beginCapture failed: %s\n", cudaGetErrorString(err));
+        _lastCaptureError = static_cast<int>(err);
         _state = GraphState::ERROR;
         return false;
     }
 
     _state = GraphState::CAPTURING;
+    // Random ops recorded from here on read and advance their generator's device-resident state.
+    sd::graph::randomStateCaptureBegin(stream);
     _captureStartTimeMs = std::chrono::duration<double, std::milli>(
         std::chrono::high_resolution_clock::now().time_since_epoch()
     ).count();
@@ -189,16 +217,24 @@ bool CudaGraphHandle::endCapture(cudaStream_t stream) {
         cudaSetDevice(prevDevice);
     }
 
+    // Tie the generator device states this capture recorded to this handle: its launches
+    // flush host reseeds into them first. A failed capture produced no graph that reads them.
+    sd::graph::randomStateCaptureEnd(stream, err == cudaSuccess && _graph != nullptr ? this : nullptr);
+
     if (err != cudaSuccess) {
         sd_printf("CudaGraphHandle::endCapture failed: %s\n", cudaGetErrorString(err));
         // Clear sticky CUDA error state so subsequent operations aren't affected
         cudaGetLastError();
+        _lastCaptureError = static_cast<int>(err);
         _state = GraphState::ERROR;
         return false;
     }
 
     if (_graph == nullptr) {
         sd_print("CudaGraphHandle::endCapture - Capture failed (null graph)\n");
+        // cudaStreamEndCapture reported success but produced no graph: the
+        // captured sequence is unusable, which is what "invalidated" means.
+        _lastCaptureError = static_cast<int>(cudaErrorStreamCaptureInvalidated);
         _state = GraphState::ERROR;
         return false;
     }
@@ -273,6 +309,20 @@ bool CudaGraphHandle::instantiate() {
 
     _state = GraphState::INSTANTIATED;
     return true;
+}
+
+void CudaGraphHandle::adoptCaptured(cudaGraph_t graph, cudaGraphExec_t graphExec) {
+    std::lock_guard<std::mutex> lock(_mutex);
+    if (_state != GraphState::EMPTY || _graph != nullptr || _graphExec != nullptr) {
+        THROW_EXCEPTION("CudaGraphHandle::adoptCaptured: the handle already owns a graph");
+    }
+    if (graph == nullptr || graphExec == nullptr) {
+        THROW_EXCEPTION("CudaGraphHandle::adoptCaptured: graph and graph exec are required");
+    }
+    _graph = graph;
+    _graphExec = graphExec;
+    _state = GraphState::INSTANTIATED;
+    updateStatistics();
 }
 
 bool CudaGraphHandle::reInstantiate() {
@@ -355,7 +405,23 @@ bool CudaGraphHandle::launch(cudaStream_t stream) {
         return false;
     }
 
+    // launch() is the BLOCKING variant (it returns once the graph has run, which
+    // CudaGraphScheduler::execute reports as COMPLETED). Its stream wait is illegal during a CUDA
+    // graph capture, so it is refused there; launchAsync is the capture-compatible launch.
+    if (DebugHelper::inGraphCapture(&stream)) {
+        sd_print("CudaGraphHandle::launch - a blocking launch cannot run during CUDA graph capture; use launchAsync\n");
+        return false;
+    }
+
     _state = GraphState::EXECUTING;
+
+    // Host reseeds of generators this graph reads reach it through an ordered device write.
+    try {
+        sd::graph::randomStateFlushForLaunch(this, stream);
+    } catch (...) {
+        _state = GraphState::ERROR;
+        throw;
+    }
 
     cudaError_t err = cudaGraphLaunch(_graphExec, stream);
 
@@ -364,8 +430,10 @@ bool CudaGraphHandle::launch(cudaStream_t stream) {
         _state = GraphState::ERROR;
         return false;
     }
+    // The generator device states this graph read/advanced are in use until this launch completes.
+    sd::graph::randomStateLaunched(this, stream);
 
-    // Sync to ensure completion
+    // Blocking-launch contract: wait for the launch stream only (never the device).
     err = cudaStreamSynchronize(stream);
 
     if (err != cudaSuccess) {
@@ -415,7 +483,27 @@ bool CudaGraphHandle::launchAsync(cudaStream_t stream, cudaEvent_t completionEve
     }
     // ── END TRIPWIRE ───────────────────────────────────────────────────
 
+    // Host reseeds of generators this graph reads reach it through an ordered device write
+    // (on the capture device, made current above).
+    try {
+        sd::graph::randomStateFlushForLaunch(this, stream);
+    } catch (...) {
+        if (_deviceId != prevDevice) cudaSetDevice(prevDevice);
+        _state = GraphState::ERROR;
+        throw;
+    }
+
     cudaError_t err = cudaGraphLaunch(_graphExec, stream);
+    // The generator device states this graph read/advanced are in use until this launch completes.
+    if (err == cudaSuccess) {
+        try {
+            sd::graph::randomStateLaunched(this, stream);
+        } catch (...) {
+            if (_deviceId != prevDevice) cudaSetDevice(prevDevice);
+            _state = GraphState::ERROR;
+            throw;
+        }
+    }
 
     double endTime = std::chrono::duration<double, std::milli>(
         std::chrono::high_resolution_clock::now().time_since_epoch()
@@ -657,12 +745,6 @@ std::vector<CudaGraphNodeInfo> CudaGraphHandle::getDetailedNodeInfo() const {
 
     if (_graph == nullptr) return result;
 
-    // Clear any sticky CUDA error left by preceding capture/launch work.
-    // cudaGraphKernelNodeGetParams fails wholesale when the thread carries a
-    // sticky error, zeroing every kernel entry in NODE_AUDIT (func=nil,
-    // grid=0x0x0) and hiding the real captured launch geometry.
-    cudaGetLastError();
-
     size_t numNodes = 0;
     cudaError_t err = cudaGraphGetNodes(_graph, nullptr, &numNodes);
     if (err != cudaSuccess || numNodes == 0) return result;
@@ -687,48 +769,56 @@ std::vector<CudaGraphNodeInfo> CudaGraphHandle::getDetailedNodeInfo() const {
 
         switch (nodeType) {
             case cudaGraphNodeTypeKernel: {
-                cudaKernelNodeParams params;
-                memset(&params, 0, sizeof(params));
-                err = cudaGraphKernelNodeGetParams(nodes[i], &params);
-                if (err != cudaSuccess) {
-                    // Surface the REAL query failure instead of silently emitting
-                    // a zeroed entry — a sticky thread error or capture-mode
-                    // limitation both land here and previously read as func=nil.
-                    DSP_DIAG(EXECUTE, "NODE_AUDIT_QUERY_FAIL: node[%zu] cudaGraphKernelNodeGetParams "
-                             "failed: %s (%d) — entry zeroed",
-                             info.nodeIndex, cudaGetErrorString(err), static_cast<int>(err));
-                    cudaGetLastError();  // Clear sticky error from failed param query
+                // A captured node exposes a driver function even when its launch
+                // originated in the runtime. Query that representation directly:
+                // runtime-first probing of CUmodule kernels generates error 98.
+                CUDA_KERNEL_NODE_PARAMS params{};
+                const auto queryStatus = cuGraphKernelNodeGetParams(
+                        reinterpret_cast<CUgraphNode>(nodes[i]), &params);
+                if (queryStatus != CUDA_SUCCESS) {
+                    const char* detail = nullptr;
+                    cuGetErrorString(queryStatus, &detail);
+                    DSP_DIAG(EXECUTE, "NODE_AUDIT_QUERY_FAIL: node[%zu] cuGraphKernelNodeGetParams "
+                             "failed: %s (%d)", info.nodeIndex,
+                             detail != nullptr ? detail : "unknown", static_cast<int>(queryStatus));
+                    break;
                 }
-                if (err == cudaSuccess && params.func != nullptr) {
-                    // NODE_AUDIT: record the EXACT compiled kernel instance and
-                    // launch geometry recorded in the graph. Comparing funcPtr
-                    // against live LAUNCH CONFIG kernelFunc pointers detects
-                    // specialization mismatches between live execution and replay.
-                    info.kernelFuncPtr = params.func;
-                    info.gridX = params.gridDim.x;
-                    info.gridY = params.gridDim.y;
-                    info.gridZ = params.gridDim.z;
-                    info.blockX = params.blockDim.x;
-                    info.blockY = params.blockDim.y;
-                    info.blockZ = params.blockDim.z;
-                    info.sharedMemBytes = params.sharedMemBytes;
-                    // Get kernel name from function pointer
-                    const char* name = nullptr;
-                    auto nameErr = cudaFuncGetName(&name, params.func);
-                    if (nameErr == cudaSuccess && name != nullptr) {
-                        info.kernelName = demangleKernelName(name);
-                    } else {
-                        // Clear sticky error from cudaFuncGetName failure.
-                        // Driver-API CUfunction handles (e.g., from Triton's cuModuleGetFunction)
-                        // are not recognized by the runtime API's cudaFuncGetName, which sets
-                        // cudaErrorInvalidDeviceFunction. If not cleared, this sticky error
-                        // propagates to cudaGraphLaunch and causes SIGSEGV.
-                        cudaGetLastError();
-                        // Fallback: show raw function pointer
-                        std::ostringstream oss;
-                        oss << "func@" << params.func;
-                        info.kernelName = oss.str();
-                    }
+                info.kernelFuncPtr = reinterpret_cast<void*>(params.func);
+                info.gridX = params.gridDimX;
+                info.gridY = params.gridDimY;
+                info.gridZ = params.gridDimZ;
+                info.blockX = params.blockDimX;
+                info.blockY = params.blockDimY;
+                info.blockZ = params.blockDimZ;
+                info.sharedMemBytes = params.sharedMemBytes;
+
+                const char* name = nullptr;
+                CUresult nameStatus = CUDA_ERROR_NOT_FOUND;
+                // Optional name queries must not add newer driver-symbol load
+                // requirements to older compatible drivers or CUDA bridges.
+#if defined(CUDA_VERSION) && CUDA_VERSION >= 12040
+                static const auto functionName = resolveDriverNameQuery<decltype(&cuFuncGetName)>(
+                        "cuFuncGetName", 12040);
+                if (params.func != nullptr && functionName != nullptr) {
+                    nameStatus = functionName(&name, params.func);
+                }
+#endif
+#if defined(CUDA_VERSION) && CUDA_VERSION >= 12000
+                if (params.func == nullptr && params.kern != nullptr) {
+                    info.kernelFuncPtr = reinterpret_cast<void*>(params.kern);
+                    static const auto kernelName = resolveDriverNameQuery<decltype(&cuKernelGetName)>(
+                            "cuKernelGetName", 12000);
+                    if (kernelName != nullptr) nameStatus = kernelName(&name, params.kern);
+                }
+#endif
+                if (nameStatus == CUDA_SUCCESS && name != nullptr) {
+                    info.kernelName = demangleKernelName(name);
+                } else {
+                    std::ostringstream oss;
+                    oss << "driver-function@" << info.kernelFuncPtr;
+                    info.kernelName = oss.str();
+                    DSP_DIAG(EXECUTE, "NODE_AUDIT_NAME_UNAVAILABLE: node[%zu] driverStatus=%d",
+                             info.nodeIndex, static_cast<int>(nameStatus));
                 }
                 break;
             }

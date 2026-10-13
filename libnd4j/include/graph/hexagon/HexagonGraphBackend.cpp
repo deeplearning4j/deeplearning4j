@@ -18,12 +18,15 @@
 
 #ifdef HAVE_HEXAGON_MLIR
 
+#include <array/DataTypeUtils.h>
 #include <graph/hexagon/HexagonGraphBackend.h>
 #include <graph/hexagon/HexagonIRBuilder.h>
 #include <graph/hexagon/HexagonRuntimeManager.h>
 #include <graph/NativeDynamicShapePlan.h>
 #include <graph/DspDiagnostics.h>
 #include <graph/DspAnalysisUtils.h>
+#include <graph/LegacyOpTypeCodes.h>
+#include <system/common.h>
 
 #include <cstdint>
 #include <cstring>
@@ -31,6 +34,8 @@
 #include <iomanip>
 #include <mutex>
 #include <sstream>
+#include <string>
+#include <vector>
 
 namespace sd {
 namespace graph {
@@ -61,6 +66,79 @@ bool readBinaryArtifact(const std::string& path, std::vector<uint8_t>* bytes) {
   bytes->resize(static_cast<size_t>(size));
   input.read(reinterpret_cast<char*>(bytes->data()), size);
   return input.gcount() == size;
+}
+
+// The runtime-compiled IR names each op and carries no tArgs. relu and relu6 are
+// admitted only at native's zero cutoff (relu.cpp's default, relu6's required
+// tArg 0) with no input-1 scalar operand, so the op name alone fixes the semantics.
+bool hasRuntimeIrContract(const NativeSlot& slot, std::string* reason) {
+  const std::string& op = slot.ident.opName;
+  if (op != "relu" && op != "relu6") return true;
+  if (slot.wiring.numInputs != 1) {
+    *reason = op + " takes its cutoff from input 1, which the Hexagon IR does not bind";
+    return false;
+  }
+  if (slot.args.numTArgs <= 0 || slot.args.tArgs == nullptr) {
+    if (op == "relu" && slot.legacy.legacyOpType == LEGACY_NOT_SET) return true;
+    *reason = op + " has no cutoff in tArg 0";
+    return false;
+  }
+  if (slot.args.tArgs[0] != 0.0) {
+    *reason = op + " cutoff " + std::to_string(slot.args.tArgs[0]) +
+              " is not representable in the Hexagon IR";
+    return false;
+  }
+  return true;
+}
+
+// Resolves every buffer the fused kernel binds, in kernel-argument order: per
+// slot, its inputs and then its outputs. Fails on any unresolved buffer, since
+// skipping one shifts every later argument.
+bool resolveKernelBuffers(NativeSlot* slots, int start, int end,
+                          NDArray** externalInputs, int numExternalInputs,
+                          NDArray** outputSlots, int totalOutputSlots,
+                          std::vector<NDArray*>* buffers, std::string* reason) {
+  buffers->clear();
+  for (int i = start; i <= end; i++) {
+    const auto& slot = slots[i];
+    if (slot.wiring.numInputs > 0 && slot.wiring.inputSourceIndices == nullptr) {
+      *reason = "slot " + std::to_string(i) + " has no input wiring";
+      return false;
+    }
+    for (int j = 0; j < slot.wiring.numInputs; j++) {
+      const int srcIdx = slot.wiring.inputSourceIndices[j];
+      NDArray* inputArr = nullptr;
+      if (srcIdx >= 0) {
+        if (outputSlots != nullptr && srcIdx < totalOutputSlots) inputArr = outputSlots[srcIdx];
+      } else {
+        const int extIdx = -(srcIdx + 1);
+        if (externalInputs != nullptr && extIdx < numExternalInputs) inputArr = externalInputs[extIdx];
+      }
+      if (inputArr == nullptr) {
+        *reason = "slot " + std::to_string(i) + " input " + std::to_string(j) +
+                  " (source " + std::to_string(srcIdx) + ") is unresolved";
+        return false;
+      }
+      buffers->push_back(inputArr);
+    }
+    if (slot.wiring.numOutputs > 0 && slot.wiring.outputSlotIndices == nullptr) {
+      *reason = "slot " + std::to_string(i) + " has no output wiring";
+      return false;
+    }
+    for (int k = 0; k < slot.wiring.numOutputs; k++) {
+      const int outIdx = slot.wiring.outputSlotIndices[k];
+      NDArray* outputArr = (outputSlots != nullptr && outIdx >= 0 && outIdx < totalOutputSlots)
+                               ? outputSlots[outIdx]
+                               : nullptr;
+      if (outputArr == nullptr) {
+        *reason = "slot " + std::to_string(i) + " output " + std::to_string(k) +
+                  " (slot index " + std::to_string(outIdx) + ") is unresolved";
+        return false;
+      }
+      buffers->push_back(outputArr);
+    }
+  }
+  return true;
 }
 
 }  // namespace
@@ -140,22 +218,28 @@ bool HexagonGraphBackend::canResolveSegment(
   int mappableOps = 0;
 
   for (int i = start; i <= end; i++) {
-    if (HexagonIRBuilder::isHexagonMappable(slots[i].ident.opName.c_str())) {
-      mappableOps++;
+    if (!HexagonIRBuilder::isHexagonMappable(slots[i].ident.opName.c_str())) continue;
+    std::string reason;
+    if (!hasRuntimeIrContract(slots[i], &reason)) {
+      DSP_DIAG(SEGMENT, "HexagonGraphBackend::canFuseSegment: slot %d rejected: %s",
+               i, reason.c_str());
+      continue;
     }
+    mappableOps++;
   }
 
-  // Check minimum mappable fraction. A vendor AOT segment is authoritative
-  // for op coverage; the exact shape-keyed artifact is verified during compile.
+  // Runtime compilation must cover every slot: omitting even one op changes
+  // the fused graph. A vendor AOT segment is authoritative for op coverage;
+  // the exact shape-keyed artifact is verified during compile.
   float fraction = static_cast<float>(mappableOps) / static_cast<float>(totalOps);
   const bool strictAot =
       !request.runtimeCompilationAllowed &&
       !request.runtimeArtifactDirectory.empty();
-  if (!strictAot && fraction < MIN_MAPPABLE_FRACTION) {
+  if (!strictAot && mappableOps != totalOps) {
     DSP_DIAG(SEGMENT, "HexagonGraphBackend::canFuseSegment: [%d, %d] only %.0f%% "
              "mappable (%d/%d), need %.0f%%",
              start, end, fraction * 100, mappableOps, totalOps,
-             MIN_MAPPABLE_FRACTION * 100);
+             100.0f);
     return false;
   }
 
@@ -235,6 +319,17 @@ bool HexagonGraphBackend::compileSegment(
     return false;
   }
 
+  std::vector<NDArray*> kernelBuffers;
+  std::string bufferReason;
+  if (!resolveKernelBuffers(slots, seg.def.startSlot, seg.def.endSlot,
+                            externalInputs, numExternalInputs, outputSlots,
+                            totalOutputSlots, &kernelBuffers, &bufferReason)) {
+    DSP_DIAG(COMPILE, "HexagonGraphBackend::compileSegment: [%d, %d] %s",
+             seg.def.startSlot, seg.def.endSlot, bufferReason.c_str());
+    failedCache_.insert(key);
+    return false;
+  }
+
   auto& runtime = HexagonRuntimeManager::getInstance();
   void* kernelHandle = nullptr;
   bool loadedFromAot = false;
@@ -270,6 +365,18 @@ bool HexagonGraphBackend::compileSegment(
 
   if (kernelHandle == nullptr) {
     // Development path only: build IR and ask the vendor adapter to compile it.
+    // That IR declares every value tensor<*xf32>.
+    for (NDArray* buffer : kernelBuffers) {
+      if (buffer->dataType() != DataType::FLOAT32) {
+        DSP_DIAG(COMPILE,
+                 "HexagonGraphBackend::compileSegment: [%d, %d] binds a %s buffer; "
+                 "the runtime-compiled IR is FLOAT32-only",
+                 seg.def.startSlot, seg.def.endSlot,
+                 DataTypeUtils::asString(buffer->dataType()).c_str());
+        failedCache_.insert(key);
+        return false;
+      }
+    }
     std::vector<uint8_t> mlirBytecode = HexagonIRBuilder::buildModule(
         slots, seg.def.startSlot, seg.def.endSlot, externalInputs,
         numExternalInputs);
@@ -370,53 +477,19 @@ Status HexagonGraphBackend::executeSegment(
 
   auto& runtime = HexagonRuntimeManager::getInstance();
 
-  // Collect all input/output buffer pointers as kernel arguments.
   // Index convention for wiring.inputSourceIndices[j]:
   //   >= 0 : index into flat outputSlots array (prior op's output)
   //   <  0 : external input at -(srcIdx+1) into externalInputs
-  std::vector<void*> kernelArgs;
-
-  for (int i = seg.def.startSlot; i <= seg.def.endSlot; i++) {
-    const auto& slot = slots[i];
-
-    // Stage inputs
-    for (int j = 0; j < slot.wiring.numInputs; j++) {
-      NDArray* inputArr = nullptr;
-      int srcIdx = slot.wiring.inputSourceIndices != nullptr
-                       ? slot.wiring.inputSourceIndices[j]
-                       : -1;
-
-      if (srcIdx >= 0) {
-        // Cross-slot reference — use the output from the producing slot
-        if (srcIdx < totalOutputSlots && outputSlots[srcIdx] != nullptr) {
-          inputArr = outputSlots[srcIdx];
-        }
-      } else {
-        // External input: -(srcIdx + 1) into externalInputs
-        int extIdx = -(srcIdx + 1);
-        if (extIdx >= 0 && extIdx < numExternalInputs &&
-            externalInputs[extIdx] != nullptr) {
-          inputArr = externalInputs[extIdx];
-        }
-      }
-
-      if (inputArr != nullptr) {
-        kernelArgs.push_back(inputArr->buffer());
-      }
-    }
-
-    // Output buffers: each output lives in the flat outputSlots array at
-    // slot.wiring.outputSlotIndices[k].
-    for (int k = 0; k < slot.wiring.numOutputs; k++) {
-      int outIdx = slot.wiring.outputSlotIndices != nullptr
-                       ? slot.wiring.outputSlotIndices[k]
-                       : -1;
-      if (outIdx >= 0 && outIdx < totalOutputSlots &&
-          outputSlots[outIdx] != nullptr) {
-        kernelArgs.push_back(outputSlots[outIdx]->buffer());
-      }
-    }
+  std::vector<NDArray*> kernelBuffers;
+  std::string bufferReason;
+  if (!resolveKernelBuffers(slots, seg.def.startSlot, seg.def.endSlot,
+                            externalInputs, numExternalInputs, outputSlots,
+                            totalOutputSlots, &kernelBuffers, &bufferReason)) {
+    return fail("kernel argument binding failed: " + bufferReason);
   }
+  std::vector<void*> kernelArgs;
+  kernelArgs.reserve(kernelBuffers.size());
+  for (NDArray* buffer : kernelBuffers) kernelArgs.push_back(buffer->buffer());
 
   // Dispatch to NPU
   if (!runtime.dispatchKernel(compiled->npuContext, compiled->kernelHandle,

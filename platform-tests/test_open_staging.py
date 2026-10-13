@@ -162,7 +162,13 @@ class OpenStagingTests(unittest.TestCase):
             self.assertIn("STAGING_PROFILE_ID: ${{ inputs.stagingProfileId }}", source)
             self.assertIn("STAGING_REPOSITORY_ID: ${{ inputs.stagingRepositoryId }}", source)
             self.assertIn("ossrh.py check", source)
-            self.assertIn("group: ossrh-upload-${{ inputs.stagingRepositoryId || github.run_id }}", source)
+            if name == "java-hotfix-release.yml":
+                self.assertIn("group: ossrh-upload-${{ inputs.stagingRepositoryId || github.run_id }}", source)
+            else:
+                self.assertIn("group: ossrh-upload-${{ needs.publish.outputs['publication-mode'] == 'snapshot' && 'snapshots' || inputs.stagingRepositoryId }}", source)
+                preparation, deployment = source.split("\n  deploy:\n", 1)
+                self.assertNotIn("concurrency:", preparation.split("\n  publish:\n", 1)[1])
+                self.assertIn("ossrh.py upload", deployment)
             self.assertNotIn("repository.py upload", source)
             self.assertNotIn("sign-bundle", source)
             self.assertNotIn("--bundle", source)

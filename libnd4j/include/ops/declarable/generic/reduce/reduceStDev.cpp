@@ -33,23 +33,17 @@ namespace ops {
 CUSTOM_OP_IMPL(reduce_stdev, -1, 1, false, 0, 0) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
-  //numpy compat: default is 1 for 0 length arrays https://stackoverflow.com/questions/66746566/numpy-explanation-of-numpy-prod
-  if(input->lengthOf() == 0) {
-    int one = 1;
-    output->assign(one);
-    return sd::Status::OK;
-  }
+  // NOTE: stdev/variance of an empty input is NaN, not 1 -- that "assign(1)"
+  // shortcut was a copy-paste of reduce_prod's numpy-compat comment (prod of
+  // an empty array is the multiplicative identity 1; std/var have no such
+  // identity). reduce_variance has no such shortcut; fall through to the
+  // shared helper, which now yields NaN for empty input via SummaryStatsData.
   bool biasCorrected = false;  // block.getTArguments()->size() > 1 ? (bool)T_ARG(1) : false;
 
   auto dimensions = *block.getIArguments();
   if (block.width() > 1) {
     auto axesVector = INPUT_VARIABLE(1);
     helpers::adjustAxis(input->rankOf(), axesVector, dimensions);
-    // TF semantics: empty axis input means no reduction (return input unchanged)
-    if (dimensions.empty()) {
-      output->assign(input);
-      return sd::Status::OK;
-    }
   }
 
   if (block.getBArguments()->size()) {
@@ -83,10 +77,6 @@ DECLARE_SHAPE_FN(reduce_stdev) {
   if (block.width() > 1) {
     auto axesVector = INPUT_VARIABLE(1);
     helpers::adjustAxis(rank, axesVector, dimensions);
-    // TF semantics: empty axis input means no reduction (return input shape unchanged)
-    if (dimensions.empty()) {
-      return SHAPELIST(CONSTANT(inputShape->at(0)));
-    }
   }
 
   if (block.getBArguments()->size()) {
@@ -167,13 +157,10 @@ CUSTOM_OP_IMPL(reduce_stdev_bp, -1, 1, false, 0, 0) {
   auto* varianceTimesNMinusOne = variance * NminusOne;
   divideNoNan.execute({inputMinusMean, varianceTimesNMinusOne}, {gradI});
 
-  // Sync the default stream before freeing intermediate NDArrays.
-  // During DSP REPLAY (gap op), CudaMemoryPool::free calls cudaFreeAsync on
-  // tl_dspExecutionStream — a different stream from the default context stream
-  // where the kernels above were enqueued. Without this sync, the cudaFreeAsync
-  // for mean/inputMinusMean/varianceTimesNMinusOne can race with kernel reads.
-  gradI->synchronizeExecStream("reduce_stdev_bp: sync before intermediate NDArray frees");
-
+  // No host wait before these frees: DataBuffer::prepareSpecialFree makes the free stream
+  // (including the DSP free stream during a gap op) wait on the buffer's write event, its
+  // recorded use streams, this thread's exec stream and the DSP gap stream, so the device
+  // memory is reclaimed only after the kernels above have finished reading it.
   delete mean;
   delete inputMinusMean;
   delete varianceTimesNMinusOne;

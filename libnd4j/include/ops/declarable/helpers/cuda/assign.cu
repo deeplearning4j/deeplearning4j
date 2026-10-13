@@ -172,8 +172,6 @@ void assign(sd::LaunchContext* context, sd::NDArray* target, sd::NDArray* source
 
   dim3 launchDims = traceDims(target->lengthOf());
 
-  PointersManager manager(context, "helpers::assign");
-
   if (!assignFp8Cuda(xType, zType, launchDims, context, source, target)) {
     BUILD_DOUBLE_SELECTOR(xType, zType, assignCudaLauncher,
                           (launchDims.x, launchDims.y, launchDims.z, context->getCudaStream(),
@@ -183,7 +181,6 @@ void assign(sd::LaunchContext* context, sd::NDArray* target, sd::NDArray* source
                           SD_COMMON_TYPES, SD_COMMON_TYPES);
   }
 
-  manager.synchronize();
   NDArray::registerSpecialUse({target}, {source});
 }
 

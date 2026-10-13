@@ -25,6 +25,7 @@
 #include <cublasLt.h>
 #include <cuda_runtime.h>
 #include <helpers/DebugHelper.h>
+#include <helpers/PointersManager.h>
 #include <array/NDArray.h>
 #include <array/NDArrayFactory.h>
 #include <memory/cuda/CudaMemoryPool.h>
@@ -140,11 +141,11 @@ void int8ScaledGemm(LaunchContext* context,
                                     layoutC, layoutC, preference, 1,
                                     &heurResult, &returnedResults);
 
+    // cublasLt workspace: stream-ordered on the launch stream, released when the manager leaves scope.
+    PointersManager manager(context, "int8ScaledGemm");
     void* workspace = nullptr;
-    int int8GemmDeviceId = context->getDeviceID();
     if (heurResult.workspaceSize > 0) {
-        workspace = memory::CudaMemoryPool::getInstance().allocate(
-            heurResult.workspaceSize, int8GemmDeviceId, *stream);
+        workspace = manager.allocateDevMem(heurResult.workspaceSize);
     }
 
     // Execute INT8 GEMM: swap A/B for row-major
@@ -160,7 +161,6 @@ void int8ScaledGemm(LaunchContext* context,
                                   *stream);
 
     // Cleanup cublasLt objects
-    if (workspace) memory::CudaMemoryPool::getInstance().free(workspace, int8GemmDeviceId, *stream);
     cublasLtMatmulPreferenceDestroy(preference);
     cublasLtMatrixLayoutDestroy(layoutA);
     cublasLtMatrixLayoutDestroy(layoutB);
@@ -200,6 +200,8 @@ void int8ScaledGemm(LaunchContext* context,
         THROW_EXCEPTION("int8ScaledGemm: unsupported output type (use FLOAT32 or HALF)");
     }
 
+    // Record the dequantize read so the accumulator's stream-ordered free waits for it.
+    NDArray::registerSpecialUse({}, {accumulator});
     delete accumulator;
 
     DebugHelper::checkGlobalErrorCode("int8ScaledGemm failed");
@@ -288,6 +290,8 @@ void fp8ScaledGemm(LaunchContext* context,
         output->assign(gemmOut);
     }
 
+    // Record the scale kernel's read so gemmOut's stream-ordered free waits for it.
+    NDArray::registerSpecialUse({}, {gemmOut});
     delete aFp16;
     delete bFp16;
     delete gemmOut;

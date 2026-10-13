@@ -23,9 +23,23 @@ package org.nd4j.descriptor.proposal.impl;
 import com.github.javaparser.ParserConfiguration;
 import com.github.javaparser.StaticJavaParser;
 import com.github.javaparser.ast.CompilationUnit;
+import com.github.javaparser.ast.Node;
+import com.github.javaparser.ast.body.CallableDeclaration;
 import com.github.javaparser.ast.body.ConstructorDeclaration;
 import com.github.javaparser.ast.body.FieldDeclaration;
+import com.github.javaparser.ast.body.MethodDeclaration;
+import com.github.javaparser.ast.body.Parameter;
+import com.github.javaparser.ast.body.VariableDeclarator;
+import com.github.javaparser.ast.expr.ArrayCreationExpr;
+import com.github.javaparser.ast.expr.AssignExpr;
+import com.github.javaparser.ast.expr.ConditionalExpr;
+import com.github.javaparser.ast.expr.Expression;
 import com.github.javaparser.ast.expr.MethodCallExpr;
+import com.github.javaparser.ast.expr.NameExpr;
+import com.github.javaparser.ast.stmt.BlockStmt;
+import com.github.javaparser.ast.stmt.ExplicitConstructorInvocationStmt;
+import com.github.javaparser.ast.stmt.ExpressionStmt;
+import com.github.javaparser.ast.stmt.Statement;
 import com.github.javaparser.resolution.declarations.ResolvedConstructorDeclaration;
 import com.github.javaparser.resolution.declarations.ResolvedFieldDeclaration;
 import com.github.javaparser.resolution.declarations.ResolvedParameterDeclaration;
@@ -112,7 +126,10 @@ public class JavaSourceArgDescriptorSource implements ArgDescriptorSource {
         Reflections reflections = new Reflections("org.nd4j");
         Set<Class<? extends DifferentialFunction>> subTypesOf = reflections.getSubTypesOf(DifferentialFunction.class);
         Set<Class<? extends CustomOp>> subTypesOfOp = reflections.getSubTypesOf(CustomOp.class);
-        Set<Class<?>> allClasses = new HashSet<>();
+        //Class has an identity hash code: a HashSet would visit the op classes in an order that changes with
+        //any unrelated code change, and several classes share one op name (their proposals are appended to the
+        //same list, where the first proposal per name wins). Visit them in class name order instead.
+        Set<Class<?>> allClasses = new TreeSet<>(Comparator.comparing(Class::getName));
         allClasses.addAll(subTypesOf);
         allClasses.addAll(subTypesOfOp);
         Set<String> opNamesForDifferentialFunction = new HashSet<>();
@@ -162,6 +179,8 @@ public class JavaSourceArgDescriptorSource implements ArgDescriptorSource {
 
             // Our sample is in the root of this directory, so no package name.
             CompilationUnit cu = sourceRoot.parse(clazz.getPackage().getName(), clazz.getSimpleName() + ".java");
+            Set<String> passedAsOutputs = namesPassedAsOutputs(cu, clazz);
+            Set<String> booleansPassedAsInts = booleansPassedAsIntArguments(cu);
             cu.findAll(MethodCallExpr.class).forEach(method -> {
                         String methodInvoked = method.getNameAsString();
                         final AtomicInteger indexed = new AtomicInteger(0);
@@ -194,8 +213,24 @@ public class JavaSourceArgDescriptorSource implements ArgDescriptorSource {
                                 indexed.incrementAndGet();
                             });
                         } else if(methodInvoked.equals(ADD_I_ARGUMENT_INVOCATION)) {
+                            //consecutive addIArgument(a); addIArgument(b); statements append to one list: b is slot 1
+                            //(an array appended before leaves the following slots unknown: -1 skips them)
+                            indexed.set(precedingIntArgumentCount(method));
                             method.getArguments().forEach(argument -> {
-                                if(argument.isNameExpr())
+                                if(indexed.get() < 0)
+                                    return;
+                                if(isArrayExpression(argument)) {
+                                    //the array starts at this slot; the slots after it depend on its length
+                                    if(argument.isNameExpr())
+                                        paramIndicesCount.incrementCount(Pair.of(argument.asNameExpr().getNameAsString(), OpNamespace.ArgDescriptor.ArgType.INT64),indexed.get(),100.0);
+                                    indexed.set(-1);
+                                    return;
+                                }
+                                //a flag handed over as an integer (flag ? 1 : 0, ArrayUtil.fromBoolean(flag)) names its slot
+                                String flag = intArgumentFlagName(argument);
+                                if(flag != null)
+                                    paramIndicesCount.incrementCount(Pair.of(flag, OpNamespace.ArgDescriptor.ArgType.INT64),indexed.get(),100.0);
+                                else if(argument.isNameExpr())
                                     paramIndicesCount.incrementCount(Pair.of(argument.asNameExpr().getNameAsString(), OpNamespace.ArgDescriptor.ArgType.INT64),indexed.get(),100.0);
                                 else if(argument.isMethodCallExpr()) {
                                     if(argument.asMethodCallExpr().getName().toString().equals("ordinal")) {
@@ -250,20 +285,66 @@ public class JavaSourceArgDescriptorSource implements ArgDescriptorSource {
 
 
 
-            List<ResolvedConstructorDeclaration> collect = cu.findAll(ConstructorDeclaration.class).stream()
+            //a constructor whose body starts with this(...) and takes helper objects (MMulTranspose, configs, op
+            //names) only converts them into arguments of another constructor of the class, so it names no op
+            //argument itself: Mmul(a, b, c, alpha, beta, MMulTranspose, Arithmetic, DataType) forwards to the
+            //transpose-flag constructors, and ranking it replaced the flags with a fabricated input "c".
+            //Forwarders whose parameters are all op arguments (BatchToSpace(sd, x, blocks, croppingTop,
+            //croppingBottom)) still name them and stay candidates.
+            List<ConstructorDeclaration> declaredConstructors = cu.findAll(ConstructorDeclaration.class);
+            List<ConstructorDeclaration> definingConstructors = declaredConstructors.stream()
+                    .filter(constructor -> !(forwardsToOwnConstructor(constructor) && hasHelperParam(constructor.resolve())))
+                    .collect(Collectors.toList());
+            List<ResolvedConstructorDeclaration> collect = (definingConstructors.isEmpty() ? declaredConstructors : definingConstructors).stream()
                     .map(input -> input.resolve())
                     .filter(constructor -> constructor.getNumberOfParams() > 0)
                     .distinct()
                     .collect(Collectors.toList());
 
-            //only process final constructor with all arguments for indexing purposes
-            Counter<ResolvedConstructorDeclaration> constructorArgCount = new Counter<>();
-            collect.stream().filter(input -> input != null).forEach(constructor -> {
-                constructorArgCount.incrementCount(constructor,constructor.getNumberOfParams());
-            });
+            //a legacy scalar op's operands are x and the scalar: its INDArray constructors mirror the native exec
+            //call (x, y, z, num), where y is never read. Ranking them emitted a fabricated INPUT y for rdiv_scalar
+            //where add_scalar (whose widest constructor is the SameDiff one) emits input + inPlace. The graph
+            //arguments of a scalar op are the ones its SameDiff constructors take.
+            if(funcInstance instanceof ScalarOp && !(funcInstance instanceof DynamicCustomOp)) {
+                List<ResolvedConstructorDeclaration> sameDiffConstructors = collect.stream()
+                        .filter(JavaSourceArgDescriptorSource::takesSameDiff)
+                        .collect(Collectors.toList());
+                //every legacy scalar op is built by BaseScalarOp(sd, i_v, scalar, inPlace, extraArgs); a subclass
+                //that only declares the narrow (sd, in, number) form (fmod/max/min) still takes the inPlace flag,
+                //so the inherited SameDiff constructors are candidates too and the family emits one contract.
+                //A subclass whose own SameDiff constructor already takes the flag keeps its own arguments
+                //(RectifiedLinear(sd, i_v, inPlace, cutoff): the inherited form would drop cutoff).
+                boolean ownFlag = sameDiffConstructors.stream().anyMatch(JavaSourceArgDescriptorSource::takesBoolean);
+                if(!ownFlag)
+                    sameDiffConstructors.addAll(inheritedSameDiffConstructors(clazz, ScalarOp.class));
+                if(!sameDiffConstructors.isEmpty())
+                    collect = sameDiffConstructors;
+            }
 
-            if(constructorArgCount.argMax() != null)
-                collect = Arrays.asList(constructorArgCount.argMax());
+            //only process final constructor with all arguments for indexing purposes.
+            //Several constructors often share the maximal arity (Mmul: (x, y, alpha, beta, transposeX,
+            //transposeY, transposeZ) vs (sd, a, b, alpha, beta, transA, transB)). Picking the argMax of a
+            //hash-ordered Counter made the chosen constructor - and therefore the emitted names - change from
+            //run to run. Break ties deterministically by source declaration order.
+            int maxParams = collect.stream().filter(Objects::nonNull)
+                    .mapToInt(ResolvedConstructorDeclaration::getNumberOfParams).max().orElse(-1);
+            if(maxParams > 0) {
+                List<ResolvedConstructorDeclaration> widest = collect.stream()
+                        .filter(c -> c != null && c.getNumberOfParams() == maxParams)
+                        .collect(Collectors.toList());
+                //among equally wide constructors of a legacy op, the SameDiff one declares the graph arguments
+                //(ScalarDivision(x, y, z, num) vs ScalarDivision(sd, i_v, scalar, inPlace))
+                ResolvedConstructorDeclaration chosen = widest.get(0);
+                if(!(funcInstance instanceof DynamicCustomOp)) {
+                    for(ResolvedConstructorDeclaration candidate : widest) {
+                        if(takesSameDiff(candidate)) {
+                            chosen = candidate;
+                            break;
+                        }
+                    }
+                }
+                collect = Arrays.asList(chosen);
+            }
 
             List<ArgDescriptorProposal> argDescriptorProposals = ret.get(name);
             if(argDescriptorProposals == null) {
@@ -290,6 +371,8 @@ public class JavaSourceArgDescriptorSource implements ArgDescriptorSource {
                 for(int i = 0; i < parameterDeclaration.getNumberOfParams(); i++) {
                     ResolvedParameterDeclaration param = parameterDeclaration.getParam(i);
                     OpNamespace.ArgDescriptor.ArgType argType = argTypeForParam(param);
+                    if(argType == OpNamespace.ArgDescriptor.ArgType.INPUT_TENSOR && passedAsOutputs.contains(param.getName()))
+                        argType = OpNamespace.ArgDescriptor.ArgType.OUTPUT_TENSOR;
                     if(isValidParam(param)) {
                         parameters.add(param);
                         switch(argType) {
@@ -313,6 +396,12 @@ public class JavaSourceArgDescriptorSource implements ArgDescriptorSource {
                                 floatIdx++;
                                 break;
                             case BOOL:
+                                //a flag the class hands to the op as an integer argument is an integer argument
+                                if(booleansPassedAsInts.contains(param.getName())) {
+                                    paramIndicesCount.incrementCount(Pair.of(param.getName(), OpNamespace.ArgDescriptor.ArgType.INT64), intIdx, 100.0);
+                                    intIdx++;
+                                    break;
+                                }
                                 paramIndicesCount.incrementCount(Pair.of(param.getName(),argType), boolIdx, 100.0);
                                 boolIdx++;
                                 break;
@@ -349,7 +438,7 @@ public class JavaSourceArgDescriptorSource implements ArgDescriptorSource {
                 listOfTypesAndNames.forEach(parameter -> {
                     if(typeNameOrArrayOfTypeNameMatches(parameter.getFirst(),SDVariable.class.getName(),INDArray.class.getName())) {
                         constructorNamesEncountered.add(parameter.getValue());
-                        if(outputNames.contains(parameter.getValue())) {
+                        if(outputNames.contains(parameter.getValue()) || passedAsOutputs.contains(parameter.getValue())) {
                             Counter<Integer> counter = paramIndicesCount.getCounter(Pair.of(parameter.getSecond(), OpNamespace.ArgDescriptor.ArgType.OUTPUT_TENSOR));
                             if(counter != null)
                                 finalArgDescriptorProposals.add(ArgDescriptorProposal.builder()
@@ -402,6 +491,20 @@ public class JavaSourceArgDescriptorSource implements ArgDescriptorSource {
                                             .setIsArray(parameter.getFirst().contains("[]"))
                                             .setArgIndex(counter.argMax())
                                             .build()).build());
+                    } else if(typeNameOrArrayOfTypeNameMatches(parameter.getFirst(),boolean.class.getName(),Boolean.class.getName())
+                            && booleansPassedAsInts.contains(parameter.getSecond())) {
+                        constructorNamesEncountered.add(parameter.getValue());
+                        Counter<Integer> counter = paramIndicesCount.getCounter(Pair.of(parameter.getSecond(), OpNamespace.ArgDescriptor.ArgType.INT64));
+                        if(counter != null)
+                            finalArgDescriptorProposals.add(ArgDescriptorProposal.builder()
+                                    .sourceOfProposal("java")
+                                    .proposalWeight(99.0 * counter.size())
+                                    .descriptor(OpNamespace.ArgDescriptor.newBuilder()
+                                            .setArgType(OpNamespace.ArgDescriptor.ArgType.INT64)
+                                            .setName(parameter.getSecond())
+                                            .setIsArray(false)
+                                            .setArgIndex(counter.argMax())
+                                            .build()).build());
                     } else if(typeNameOrArrayOfTypeNameMatches(parameter.getFirst(),boolean.class.getName(),Boolean.class.getName())) {
                         constructorNamesEncountered.add(parameter.getValue());
                         Counter<Integer> counter = paramIndicesCount.getCounter(Pair.of(parameter.getSecond(), OpNamespace.ArgDescriptor.ArgType.BOOL));
@@ -437,7 +540,7 @@ public class JavaSourceArgDescriptorSource implements ArgDescriptorSource {
                 if(!constructorNamesEncountered.contains(field.getName()) && typeNameOrArrayOfTypeNameMatches(field.getType().describe(),SDVariable.class.getName(),INDArray.class.getName())) {
                     if(outputNames.contains(field.getName())) {
                         argDescriptorProposals.add(ArgDescriptorProposal.builder()
-                                .sourceOfProposal("java")
+                                .sourceOfProposal(FIELD_PROPOSAL_SOURCE)
                                 .proposalWeight(99.0)
                                 .descriptor(OpNamespace.ArgDescriptor.newBuilder()
                                         .setArgType(OpNamespace.ArgDescriptor.ArgType.OUTPUT_TENSOR)
@@ -448,7 +551,7 @@ public class JavaSourceArgDescriptorSource implements ArgDescriptorSource {
                         outputIdx++;
                     } else if(!constructorNamesEncountered.contains(field.getName())){
                         argDescriptorProposals.add(ArgDescriptorProposal.builder()
-                                .sourceOfProposal("java")
+                                .sourceOfProposal(FIELD_PROPOSAL_SOURCE)
                                 .proposalWeight(99.0)
                                 .descriptor(OpNamespace.ArgDescriptor.newBuilder()
                                         .setArgType(OpNamespace.ArgDescriptor.ArgType.INPUT_TENSOR)
@@ -460,7 +563,7 @@ public class JavaSourceArgDescriptorSource implements ArgDescriptorSource {
                     }
                 } else if(!constructorNamesEncountered.contains(field.getName()) && typeNameOrArrayOfTypeNameMatches(field.getType().describe(),int.class.getName(),long.class.getName(),Long.class.getName(),Integer.class.getName())) {
                     argDescriptorProposals.add(ArgDescriptorProposal.builder()
-                            .sourceOfProposal("java")
+                            .sourceOfProposal(FIELD_PROPOSAL_SOURCE)
                             .proposalWeight(99.0)
                             .descriptor(OpNamespace.ArgDescriptor.newBuilder()
                                     .setArgType(OpNamespace.ArgDescriptor.ArgType.INT64)
@@ -471,7 +574,7 @@ public class JavaSourceArgDescriptorSource implements ArgDescriptorSource {
                     intIdx++;
                 } else if(!constructorNamesEncountered.contains(field.getName()) && typeNameOrArrayOfTypeNameMatches(field.getType().describe(),double.class.getName(),float.class.getName(),Double.class.getName(),Float.class.getName())) {
                     argDescriptorProposals.add(ArgDescriptorProposal.builder()
-                            .sourceOfProposal("java")
+                            .sourceOfProposal(FIELD_PROPOSAL_SOURCE)
                             .proposalWeight(99.0)
                             .descriptor(OpNamespace.ArgDescriptor.newBuilder()
                                     .setArgType(OpNamespace.ArgDescriptor.ArgType.DOUBLE)
@@ -480,9 +583,23 @@ public class JavaSourceArgDescriptorSource implements ArgDescriptorSource {
                                     .setArgIndex(floatIdx)
                                     .build()).build());
                     floatIdx++;
-                } else if(!constructorNamesEncountered.contains(field.getName()) && typeNameOrArrayOfTypeNameMatches(field.getType().describe(),Boolean.class.getName(),boolean.class.getName())) {
+                } else if(!constructorNamesEncountered.contains(field.getName()) && booleansPassedAsInts.contains(field.getName())) {
+                    //a flag field the class hands to the op as an integer: its slot is where addIArgument puts it
+                    Counter<Integer> counter = paramIndicesCount.getCounter(Pair.of(field.getName(), OpNamespace.ArgDescriptor.ArgType.INT64));
+                    if(counter != null)
+                        argDescriptorProposals.add(ArgDescriptorProposal.builder()
+                                .sourceOfProposal(FIELD_PROPOSAL_SOURCE)
+                                .proposalWeight(99.0)
+                                .descriptor(OpNamespace.ArgDescriptor.newBuilder()
+                                        .setArgType(OpNamespace.ArgDescriptor.ArgType.INT64)
+                                        .setName(field.getName())
+                                        .setIsArray(false)
+                                        .setArgIndex(counter.argMax())
+                                        .build()).build());
+                } else if(!constructorNamesEncountered.contains(field.getName()) && !booleansPassedAsInts.contains(field.getName())
+                        && typeNameOrArrayOfTypeNameMatches(field.getType().describe(),Boolean.class.getName(),boolean.class.getName())) {
                     argDescriptorProposals.add(ArgDescriptorProposal.builder()
-                            .sourceOfProposal("java")
+                            .sourceOfProposal(FIELD_PROPOSAL_SOURCE)
                             .proposalWeight(99.0)
                             .descriptor(OpNamespace.ArgDescriptor.newBuilder()
                                     .setArgType(OpNamespace.ArgDescriptor.ArgType.BOOL)
@@ -634,17 +751,8 @@ public class JavaSourceArgDescriptorSource implements ArgDescriptorSource {
                                 .setIsArray(false)
                                 .setArgIndex(0)
                                 .build()).build());
-
-                argDescriptorProposals.add(ArgDescriptorProposal.builder()
-                        .sourceOfProposal("java")
-                        .proposalWeight(Double.MAX_VALUE)
-                        .descriptor(OpNamespace.ArgDescriptor.newBuilder()
-                                .setArgType(OpNamespace.ArgDescriptor.ArgType.INPUT_TENSOR)
-                                .setName("result")
-                                .setIsArray(false)
-                                .setArgIndex(1)
-                                .build()).build());
-
+                //INPUT 1 is the fill value (auto fillValue = INPUT_VARIABLE(1)); the C++ proposal names it. A
+                //forced "result" here only read as an input once output names were standardized to "outputs".
             }
 
             if(name.contains("loop_cond")) {
@@ -998,5 +1106,371 @@ public class JavaSourceArgDescriptorSource implements ArgDescriptorSource {
     @Override
     public OpNamespace.OpDescriptor.OpDeclarationType typeFor(String name) {
         return opTypes.get(name);
+    }
+
+    /**
+     * Source label of proposals derived from fields rather than constructor parameters. Field proposals carry
+     * no index information (their index is the declaration order), so on equal weight a constructor parameter
+     * proposal for the same slot wins.
+     */
+    public static final String FIELD_PROPOSAL_SOURCE = "javaField";
+
+    private static boolean forwardsToOwnConstructor(ConstructorDeclaration constructor) {
+        return !constructor.getBody().getStatements().isEmpty()
+                && constructor.getBody().getStatement(0).isExplicitConstructorInvocationStmt()
+                && constructor.getBody().getStatement(0).asExplicitConstructorInvocationStmt().isThis();
+    }
+
+    private static boolean takesSameDiff(ResolvedConstructorDeclaration constructor) {
+        for(int i = 0; i < constructor.getNumberOfParams(); i++) {
+            if(constructor.getParam(i).describeType().endsWith("SameDiff"))
+                return true;
+        }
+        return false;
+    }
+
+    private static boolean takesBoolean(ResolvedConstructorDeclaration constructor) {
+        for(int i = 0; i < constructor.getNumberOfParams(); i++) {
+            if(constructor.getParam(i).describeType().equals("boolean"))
+                return true;
+        }
+        return false;
+    }
+
+    private static boolean hasHelperParam(ResolvedConstructorDeclaration constructor) {
+        for(int i = 0; i < constructor.getNumberOfParams(); i++) {
+            ResolvedParameterDeclaration param = constructor.getParam(i);
+            if(!isValidParam(param) && !param.describeType().endsWith("SameDiff"))
+                return true;
+        }
+        return false;
+    }
+
+    /**
+     * Names a class hands to the op only as outputs: arguments of addOutputArgument(...) and of the outputs
+     * parameter of a super(...) constructor, e.g. AdaDeltaUpdater passing its state arrays to
+     * super(new INDArray[]{...inputs}, new INDArray[]{...outputs}). Without this, constructor parameters
+     * whose names are not in {@link ArgDescriptorParserUtils#outputNames} were emitted as extra inputs.
+     * A name that is also passed as an input (in-place ops) is not an output-only name.
+     */
+    private Set<String> namesPassedAsOutputs(CompilationUnit cu, Class<?> clazz) {
+        Set<String> outputs = new HashSet<>();
+        Set<String> inputs = new HashSet<>();
+        cu.findAll(MethodCallExpr.class).forEach(call -> {
+            if(call.getNameAsString().equals(ADD_OUTPUT_ARGUMENT))
+                call.getArguments().forEach(arg -> arg.findAll(NameExpr.class).forEach(n -> outputs.add(n.getNameAsString())));
+            else if(call.getNameAsString().equals(ADD_INPUT_ARGUMENT))
+                call.getArguments().forEach(arg -> arg.findAll(NameExpr.class).forEach(n -> inputs.add(n.getNameAsString())));
+            else if(call.getNameAsString().equals("add") || call.getNameAsString().equals("addAll")) {
+                //the argument lists filled directly: Svd(input, full_matrices, s, u, v) calls
+                //outputArguments.add(s) / .add(u) / .add(v), so s/u/v are outputs, not INPUT 1-3
+                String list = call.getScope().map(JavaSourceArgDescriptorSource::argumentListName).orElse(null);
+                Set<String> side = "outputArguments".equals(list) ? outputs : "inputArguments".equals(list) ? inputs : null;
+                if(side != null)
+                    call.getArguments().forEach(arg -> arg.findAll(NameExpr.class).forEach(n -> side.add(n.getNameAsString())));
+            }
+        });
+        cu.findAll(ExplicitConstructorInvocationStmt.class).stream().filter(call -> !call.isThis()).forEach(call -> {
+            List<String> paramNames = superConstructorParamNames(call, cu, clazz);
+            for(int i = 0; i < call.getArguments().size() && i < paramNames.size(); i++) {
+                String paramName = paramNames.get(i);
+                if(paramName == null)
+                    continue;
+                Set<String> side = paramName.toLowerCase().startsWith("output") ? outputs
+                        : paramName.toLowerCase().startsWith("input") || paramName.equals("arg") || paramName.equals("args") ? inputs : null;
+                if(side != null)
+                    call.getArgument(i).findAll(NameExpr.class).forEach(n -> side.add(n.getNameAsString()));
+            }
+        });
+        outputs.removeAll(inputs);
+        return outputs;
+    }
+
+    /**
+     * Boolean names a class hands to the op as integer arguments: {@code addIArgument(ArrayUtil.fromBoolean(fullUV), ...)}
+     * or {@code addIArgument(flag ? 1 : 0)}, plus the names assigned to them ({@code fullUV = full_matrices}). The
+     * native op reads such a flag as INT_ARG, so proposing it as a BOOL argument invents a B_ARG the op never reads
+     * (svd: BOOL full_matrices / computeUv next to the INT_ARG(0..2) fullUV, calcUV, switchNum). A name the class
+     * also hands to addBArgument stays a boolean argument.
+     */
+    private static Set<String> booleansPassedAsIntArguments(CompilationUnit cu) {
+        Set<String> asInts = new HashSet<>();
+        Set<String> asBools = new HashSet<>();
+        cu.findAll(MethodCallExpr.class).forEach(call -> {
+            if(call.getNameAsString().equals(ADD_I_ARGUMENT_INVOCATION)) {
+                for(Expression argument : call.getArguments()) {
+                    argument.findAll(MethodCallExpr.class).stream()
+                            .filter(inner -> inner.getNameAsString().equals("fromBoolean"))
+                            .forEach(inner -> inner.getArguments().forEach(flag -> addFlagName(flag, asInts)));
+                    argument.findAll(ConditionalExpr.class).stream()
+                            .filter(conditional -> conditional.getThenExpr().isIntegerLiteralExpr()
+                                    && conditional.getElseExpr().isIntegerLiteralExpr())
+                            .forEach(conditional -> addFlagName(conditional.getCondition(), asInts));
+                }
+            } else if(call.getNameAsString().equals(ADD_B_ARGUMENT_INVOCATION)) {
+                call.getArguments().forEach(argument -> addFlagName(argument, asBools));
+            }
+        });
+        boolean grew = !asInts.isEmpty();
+        while(grew) {
+            grew = false;
+            for(AssignExpr assign : cu.findAll(AssignExpr.class)) {
+                if(assign.getOperator() != AssignExpr.Operator.ASSIGN)
+                    continue;
+                Set<String> target = new HashSet<>();
+                addFlagName(assign.getTarget(), target);
+                if(!target.isEmpty() && asInts.contains(target.iterator().next())) {
+                    Set<String> source = new HashSet<>();
+                    addFlagName(assign.getValue(), source);
+                    grew |= asInts.addAll(source);
+                }
+            }
+        }
+        asInts.removeAll(asBools);
+        return asInts;
+    }
+
+    /**
+     * The flag an integer argument expression hands over ({@code flag ? 1 : 0}, {@code ArrayUtil.fromBoolean(flag)}),
+     * or null when the expression is no such flag conversion.
+     */
+    private static String intArgumentFlagName(Expression argument) {
+        Expression expression = argument;
+        while(expression.isEnclosedExpr())
+            expression = expression.asEnclosedExpr().getInner();
+        Set<String> names = new HashSet<>();
+        if(expression.isConditionalExpr()
+                && expression.asConditionalExpr().getThenExpr().isIntegerLiteralExpr()
+                && expression.asConditionalExpr().getElseExpr().isIntegerLiteralExpr())
+            addFlagName(expression.asConditionalExpr().getCondition(), names);
+        else if(expression.isMethodCallExpr() && expression.asMethodCallExpr().getNameAsString().equals("fromBoolean")
+                && expression.asMethodCallExpr().getArguments().size() == 1)
+            addFlagName(expression.asMethodCallExpr().getArgument(0), names);
+        return names.isEmpty() ? null : names.iterator().next();
+    }
+
+    /**
+     * The number of integer arguments the statements before {@code call} in its block already appended with
+     * {@code addIArgument}: {@code addIArgument(scaleH); addIArgument(scaleW); addIArgument(nchw ? 1 : 0);} puts the
+     * flag in slot 2, not slot 0.
+     */
+    private static int precedingIntArgumentCount(MethodCallExpr call) {
+        Optional<Node> statement = call.getParentNode();
+        while(statement.isPresent() && !(statement.get() instanceof ExpressionStmt))
+            statement = statement.get().getParentNode();
+        if(!statement.isPresent() || !statement.get().getParentNode().isPresent()
+                || !(statement.get().getParentNode().get() instanceof BlockStmt))
+            return 0;
+        int count = 0;
+        for(Statement sibling : ((BlockStmt) statement.get().getParentNode().get()).getStatements()) {
+            if(sibling == statement.get())
+                break;
+            if(!sibling.isExpressionStmt() || !sibling.asExpressionStmt().getExpression().isMethodCallExpr())
+                continue;
+            MethodCallExpr previous = sibling.asExpressionStmt().getExpression().asMethodCallExpr();
+            boolean ownCall = !previous.getScope().isPresent() || previous.getScope().get().isThisExpr();
+            if(ownCall && previous.getNameAsString().equals(ADD_I_ARGUMENT_INVOCATION)) {
+                for(Expression argument : previous.getArguments()) {
+                    if(isArrayExpression(argument))
+                        return -1;
+                    count++;
+                }
+            }
+        }
+        return count;
+    }
+
+    /**
+     * Whether an argument expression is an array ({@code addIArgument(axesX)} appends axesX.length slots).
+     */
+    private static boolean isArrayExpression(Expression argument) {
+        try {
+            return argument.calculateResolvedType().isArray();
+        } catch(Exception | StackOverflowError e) {
+            return false;
+        }
+    }
+
+    /**
+     * Adds the variable a plain flag expression names ({@code flag}, {@code this.flag}) to {@code names}.
+     */
+    private static void addFlagName(Expression expression, Set<String> names) {
+        if(expression.isEnclosedExpr())
+            addFlagName(expression.asEnclosedExpr().getInner(), names);
+        else if(expression.isNameExpr())
+            names.add(expression.asNameExpr().getNameAsString());
+        else if(expression.isFieldAccessExpr() && expression.asFieldAccessExpr().getScope().isThisExpr())
+            names.add(expression.asFieldAccessExpr().getNameAsString());
+    }
+
+    /**
+     * The name of the op argument list an expression denotes ({@code outputArguments}, {@code this.inputArguments}),
+     * or null when it is not a plain field reference.
+     */
+    private static String argumentListName(Expression scope) {
+        if(scope.isNameExpr())
+            return scope.asNameExpr().getNameAsString();
+        if(scope.isFieldAccessExpr() && scope.asFieldAccessExpr().getScope().isThisExpr())
+            return scope.asFieldAccessExpr().getNameAsString();
+        return null;
+    }
+
+    /**
+     * The SameDiff-taking constructors declared by the superclasses of {@code clazz} that still implement
+     * {@code family}, nearest superclass first. Superclasses without source under the nd4j-api root contribute none.
+     */
+    private List<ResolvedConstructorDeclaration> inheritedSameDiffConstructors(Class<?> clazz, Class<?> family) {
+        List<ResolvedConstructorDeclaration> inherited = new ArrayList<>();
+        for(Class<?> superClass = clazz.getSuperclass();
+            superClass != null && family.isAssignableFrom(superClass) && superClass.getPackage() != null;
+            superClass = superClass.getSuperclass()) {
+            CompilationUnit superUnit;
+            try {
+                superUnit = sourceRoot.parse(superClass.getPackage().getName(), superClass.getSimpleName() + ".java");
+            } catch(Exception e) {
+                continue;
+            }
+            String simpleName = superClass.getSimpleName();
+            superUnit.findAll(ConstructorDeclaration.class).stream()
+                    .filter(constructor -> constructor.getNameAsString().equals(simpleName))
+                    .map(ConstructorDeclaration::resolve)
+                    .filter(constructor -> constructor.getNumberOfParams() > 0)
+                    .filter(JavaSourceArgDescriptorSource::takesSameDiff)
+                    .forEach(inherited::add);
+        }
+        return inherited;
+    }
+
+    /**
+     * Parameter names of the superclass constructor a super(...) call invokes. The symbol solver cannot resolve
+     * every call (RmsNormBp: super(gamma != null ? new INDArray[]{...} : new INDArray[]{...}, buildOutputs(...)));
+     * the target is then matched syntactically among the superclass source's constructors by arity and by the
+     * static types of the arguments that can be read off the source (array creations, casts, conditionals,
+     * parameters and fields, methods of the class). An argument whose type cannot be read matches any parameter;
+     * a call matching no or several constructors names no parameters.
+     */
+    private List<String> superConstructorParamNames(ExplicitConstructorInvocationStmt call, CompilationUnit cu, Class<?> clazz) {
+        List<String> names = new ArrayList<>();
+        try {
+            //the combined solver resolves nd4j-api classes through reflection first (ReflectionTypeSolver(false)
+            //sees the classpath), and reflected parameters are named arg0, arg1, ... unless javac kept them: with
+            //those names RmsNormBp's super(inputs, outputs) put gradIn/gradGamma on the input side and they were
+            //emitted as INPUT[3]/INPUT[4]. Only source-backed names count; otherwise read the superclass source.
+            ResolvedConstructorDeclaration target = call.resolve();
+            List<String> resolvedNames = new ArrayList<>();
+            boolean sourceNames = true;
+            for(int i = 0; i < target.getNumberOfParams() && sourceNames; i++) {
+                String paramName;
+                try {
+                    paramName = target.getParam(i).getName();
+                } catch(Exception e) {
+                    paramName = null;
+                }
+                sourceNames = paramName != null && !paramName.matches("arg\\d+");
+                resolvedNames.add(paramName);
+            }
+            if(sourceNames)
+                return resolvedNames;
+        } catch(Exception e) {
+            //fall through to the syntactic match
+        }
+
+        Class<?> superClass = clazz.getSuperclass();
+        if(superClass == null || superClass.getPackage() == null)
+            return names;
+        CompilationUnit superUnit;
+        try {
+            superUnit = sourceRoot.parse(superClass.getPackage().getName(), superClass.getSimpleName() + ".java");
+        } catch(Exception e) {
+            return names;
+        }
+
+        List<String> argTypes = new ArrayList<>();
+        for(Expression argument : call.getArguments())
+            argTypes.add(staticType(argument, call, cu));
+
+        ConstructorDeclaration match = null;
+        for(ConstructorDeclaration candidate : superUnit.findAll(ConstructorDeclaration.class)) {
+            if(!candidate.getNameAsString().equals(superClass.getSimpleName())
+                    || candidate.getParameters().size() != argTypes.size())
+                continue;
+            boolean matches = true;
+            for(int i = 0; i < argTypes.size() && matches; i++) {
+                Parameter parameter = candidate.getParameter(i);
+                String paramType = simpleTypeName(parameter.getType().asString()) + (parameter.isVarArgs() ? "[]" : "");
+                matches = argTypes.get(i) == null || argTypes.get(i).equals(paramType);
+            }
+            if(!matches)
+                continue;
+            if(match != null)
+                return names;
+            match = candidate;
+        }
+        if(match != null)
+            match.getParameters().forEach(parameter -> names.add(parameter.getNameAsString()));
+        return names;
+    }
+
+    /**
+     * The simple static type of an expression as far as the source states it ({@code INDArray[]}), or null.
+     */
+    private static String staticType(Expression expression, Node context, CompilationUnit cu) {
+        if(expression.isEnclosedExpr())
+            return staticType(expression.asEnclosedExpr().getInner(), context, cu);
+        if(expression.isArrayCreationExpr()) {
+            ArrayCreationExpr creation = expression.asArrayCreationExpr();
+            StringBuilder type = new StringBuilder(simpleTypeName(creation.getElementType().asString()));
+            for(int i = 0; i < creation.getLevels().size(); i++)
+                type.append("[]");
+            return type.toString();
+        }
+        if(expression.isCastExpr())
+            return simpleTypeName(expression.asCastExpr().getType().asString());
+        if(expression.isObjectCreationExpr())
+            return simpleTypeName(expression.asObjectCreationExpr().getType().getNameAsString());
+        if(expression.isConditionalExpr()) {
+            String thenType = staticType(expression.asConditionalExpr().getThenExpr(), context, cu);
+            return thenType != null ? thenType : staticType(expression.asConditionalExpr().getElseExpr(), context, cu);
+        }
+        if(expression.isNameExpr()) {
+            String name = expression.asNameExpr().getNameAsString();
+            Optional<CallableDeclaration> callable = context.findAncestor(CallableDeclaration.class);
+            if(callable.isPresent()) {
+                for(Object parameter : callable.get().getParameters()) {
+                    Parameter p = (Parameter) parameter;
+                    if(p.getNameAsString().equals(name))
+                        return simpleTypeName(p.getType().asString()) + (p.isVarArgs() ? "[]" : "");
+                }
+            }
+            for(FieldDeclaration field : cu.findAll(FieldDeclaration.class)) {
+                for(VariableDeclarator variable : field.getVariables()) {
+                    if(variable.getNameAsString().equals(name))
+                        return simpleTypeName(variable.getType().asString());
+                }
+            }
+            return null;
+        }
+        if(expression.isMethodCallExpr() && !expression.asMethodCallExpr().getScope().isPresent()) {
+            String type = null;
+            for(MethodDeclaration method : cu.findAll(MethodDeclaration.class)) {
+                if(!method.getNameAsString().equals(expression.asMethodCallExpr().getNameAsString()))
+                    continue;
+                String returned = simpleTypeName(method.getType().asString());
+                if(type != null && !type.equals(returned))
+                    return null;
+                type = returned;
+            }
+            return type;
+        }
+        return null;
+    }
+
+    /**
+     * {@code org.nd4j.linalg.api.ndarray.INDArray[]} and {@code List<INDArray>} as {@code INDArray[]} and {@code List}.
+     */
+    private static String simpleTypeName(String type) {
+        String withoutGenerics = type.replaceAll("<.*>", "").trim();
+        int dot = withoutGenerics.lastIndexOf('.', withoutGenerics.indexOf('[') >= 0 ? withoutGenerics.indexOf('[') : withoutGenerics.length());
+        return dot >= 0 ? withoutGenerics.substring(dot + 1) : withoutGenerics;
     }
 }

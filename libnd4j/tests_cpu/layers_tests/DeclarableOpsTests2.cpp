@@ -3954,20 +3954,21 @@ TEST_F(DeclarableOpsTests2, lstmCell_test12) {
   ASSERT_TRUE(expCt.equalsTo(ct));
 }
 
-#if !defined(SD_CUDA) || defined(HAVE_CUDNN)
-TEST_F(DeclarableOpsTests2, ctc_loss_test1) {
+// ctc_loss / ctc_loss_grad run on every build. The native kernels (helpers/cpu and helpers/cuda
+// ctcLoss) accept any blank index; the ENGINE_CUDA cuDNN helper (platform/cudnn/ctcloss.cu) is
+// admitted only for blank == 0. Each case therefore runs twice with one expected result per blank
+// index, independent of the build:
+//   blank = CLASS_LEN - 1 -> native kernel on CPU, CUDA and CUDA+cuDNN
+//   blank = 0 (labels shifted up by one so no label equals the blank) -> cuDNN helper when it is
+//     present, the native kernel otherwise; both must produce the same loss and gradient.
+static void checkCtcLoss(const int BLANK_INDEX) {
   constexpr int FRAME_LEN = 6;
   constexpr int CLASS_LEN = 5;
   constexpr int BATCH_LEN = 4;
   constexpr int MIN_TARGET_LEN = 2;
   constexpr int MAX_TARGET_LEN = 4;
+  ASSERT_TRUE(BLANK_INDEX == 0 || BLANK_INDEX == CLASS_LEN - 1);
 
-#if defined(HAVE_CUDNN)
-  // cudnn blankindex should be 0
-  constexpr int BLANK_INDEX = 0;
-#else
-  constexpr int BLANK_INDEX = CLASS_LEN - 1;
-#endif
   // logits were generated using numpy random and applying log softmax
   //[ctc_loss.py](https://gist.github.com/quickwritereader/ca9858be201fd857348826a56e2bebc4)
   auto logits = NDArrayFactory::create<float>(
@@ -3990,22 +3991,20 @@ TEST_F(DeclarableOpsTests2, ctc_loss_test1) {
 
   auto logits_length = NDArrayFactory::create<int>('c', {BATCH_LEN}, {FRAME_LEN, FRAME_LEN, FRAME_LEN, FRAME_LEN});
   std::vector<int> target = {2, 2, 2, 0, 1, 1, 0, 0, 1, 2, 2, 3, 0, 2, 1, 2};
-#if defined(HAVE_CUDNN)
-  // for cudnn blank index is -. therefore our targets cant be 0
-  for (int i = 0; i < target.size(); i++) {
-    target[i] = target[i] + 1;
+  if (BLANK_INDEX == 0) {
+    // blank index is 0, therefore no target label may be 0
+    for (size_t i = 0; i < target.size(); i++) {
+      target[i] = target[i] + 1;
+    }
   }
-#endif
   auto labels = NDArrayFactory::create<int>('c', {BATCH_LEN, MAX_TARGET_LEN}, target);
 
   auto labels_len = NDArrayFactory::create<int>(
       'c', {BATCH_LEN}, {MIN_TARGET_LEN, MIN_TARGET_LEN + 1, MAX_TARGET_LEN, MIN_TARGET_LEN + 1});
 
-#if defined(HAVE_CUDNN)
-  auto expected = NDArrayFactory::create<float>('c', {BATCH_LEN}, {6.088762f, 5.9546056f, 7.5806675f, 5.5532417f});
-#else
-  auto expected = NDArrayFactory::create<float>('c', {BATCH_LEN}, {6.0661564f, 6.4285727f, 7.7180986f, 4.936057f});
-#endif
+  auto expected = BLANK_INDEX == 0
+      ? NDArrayFactory::create<float>('c', {BATCH_LEN}, {6.088762f, 5.9546056f, 7.5806675f, 5.5532417f})
+      : NDArrayFactory::create<float>('c', {BATCH_LEN}, {6.0661564f, 6.4285727f, 7.7180986f, 4.936057f});
   ops::ctc_loss op;
 
   auto results = op.evaluate({&labels, &logits, &labels_len, &logits_length}, {}, {BLANK_INDEX});
@@ -4019,18 +4018,18 @@ TEST_F(DeclarableOpsTests2, ctc_loss_test1) {
   ASSERT_TRUE(expected.equalsTo(loss));
 }
 
-TEST_F(DeclarableOpsTests2, ctc_loss_grad_test1) {
+TEST_F(DeclarableOpsTests2, ctc_loss_test1) { checkCtcLoss(5 - 1); }
+
+TEST_F(DeclarableOpsTests2, ctc_loss_test1_blank0) { checkCtcLoss(0); }
+
+static void checkCtcLossGrad(const int BLANK_INDEX) {
   constexpr int FRAME_LEN = 6;
   constexpr int CLASS_LEN = 5;
   constexpr int BATCH_LEN = 4;
   constexpr int MAX_TARGET_LEN = 4;
   constexpr int MIN_TARGET_LEN = 2;
-#if defined(HAVE_CUDNN)
-  // cudnn blankindex should be 0
-  constexpr int BLANK_INDEX = 0;
-#else
-  constexpr int BLANK_INDEX = CLASS_LEN - 1;
-#endif
+  ASSERT_TRUE(BLANK_INDEX == 0 || BLANK_INDEX == CLASS_LEN - 1);
+
   // logits were generated using numpy random and applying log softmax
   //[ctc_loss.py](https://gist.github.com/quickwritereader/ca9858be201fd857348826a56e2bebc4)
   auto logits = NDArrayFactory::create<float>(
@@ -4053,18 +4052,17 @@ TEST_F(DeclarableOpsTests2, ctc_loss_grad_test1) {
 
   auto logits_length = NDArrayFactory::create<int>('c', {BATCH_LEN}, {FRAME_LEN, FRAME_LEN, FRAME_LEN, FRAME_LEN});
   std::vector<int> target = {2, 2, 2, 0, 1, 1, 0, 0, 1, 2, 2, 3, 0, 2, 1, 2};
-#if defined(HAVE_CUDNN)
-  // for cudnn blank index is 0. therefore our targets cant be 0
-  for (int i = 0; i < target.size(); i++) {
-    target[i] = target[i] + 1;
+  if (BLANK_INDEX == 0) {
+    // blank index is 0, therefore no target label may be 0
+    for (size_t i = 0; i < target.size(); i++) {
+      target[i] = target[i] + 1;
+    }
   }
-#endif
   auto labels = NDArrayFactory::create<int>('c', {BATCH_LEN, MAX_TARGET_LEN}, target);
   auto labels_len = NDArrayFactory::create<int>(
       'c', {BATCH_LEN}, {MIN_TARGET_LEN, MIN_TARGET_LEN + 1, MAX_TARGET_LEN, MIN_TARGET_LEN + 1});
-#if defined(HAVE_CUDNN)
-  // results for blank Index=0
-  auto expected = NDArrayFactory::create<float>(
+  // results for blank index 0
+  auto expectedBlank0 = NDArrayFactory::create<float>(
       'c', {BATCH_LEN, FRAME_LEN, CLASS_LEN},
       {-0.2673936f,  0.17510113f,  0.16634358f,  -0.33129925f, 0.2572481f,   -0.17626494f, 0.19112396f,  0.2674601f,
        -0.44990796f, 0.1675888f,   -0.33695614f, 0.27529928f,  0.1543045f,   -0.28359637f, 0.19094874f,  -0.26243734f,
@@ -4081,8 +4079,8 @@ TEST_F(DeclarableOpsTests2, ctc_loss_grad_test1) {
        -0.34505254f, 0.21335125f,  -0.00961271f, 0.17098173f,  -0.04058227f, -0.03726651f, 0.16733989f,  -0.295955f,
        0.20646395f,  -0.05670565f, 0.12657055f,  -0.00966609f, -0.2936089f,  0.23341022f,  -0.01142454f, 0.17226583f,
        -0.2727364f,  -0.01445916f, 0.12635438f,  -0.23244353f, 0.22339724f,  -0.5122685f,  0.29238105f,  0.2289337f});
-#else
-  auto expected = NDArrayFactory::create<float>(
+  // results for blank index CLASS_LEN - 1
+  auto expectedBlankLast = NDArrayFactory::create<float>(
       'c', {BATCH_LEN, FRAME_LEN, CLASS_LEN},
       {0.21675213f,  0.17510113f,  -0.27113008f, 0.18455505f,  -0.30527824f, 0.12460334f,  0.19112396f,  -0.44803357f,
        0.24922381f,  -0.11691755f, 0.16021198f,  0.27529928f,  -0.28298444f, 0.21923551f,  -0.37176234f, 0.20386407f,
@@ -4099,7 +4097,7 @@ TEST_F(DeclarableOpsTests2, ctc_loss_grad_test1) {
        0.2421792f,   -0.01448151f, 0.15483606f,  -0.05953133f, -0.03524604f, 0.1660878f,   -0.24423766f, 0.19025035f,
        -0.07685445f, 0.1546654f,   0.00699046f,  -0.26606354f, 0.17164008f,  -0.06723261f, 0.2533586f,   -0.31069174f,
        -0.07983261f, 0.19742766f,  -0.06026195f, 0.1379485f,   -0.47723943f, 0.11733948f,  0.29238105f,  -0.07042958});
-#endif
+  auto& expected = BLANK_INDEX == 0 ? expectedBlank0 : expectedBlankLast;
   ops::ctc_loss_grad op;
 
   auto results = op.evaluate({&labels, &logits, &labels_len, &logits_length}, {}, {BLANK_INDEX});
@@ -4112,7 +4110,9 @@ TEST_F(DeclarableOpsTests2, ctc_loss_grad_test1) {
   ASSERT_TRUE(expected.equalsTo(gradient, 1.e-06));
 }
 
-#endif
+TEST_F(DeclarableOpsTests2, ctc_loss_grad_test1) { checkCtcLossGrad(5 - 1); }
+
+TEST_F(DeclarableOpsTests2, ctc_loss_grad_test1_blank0) { checkCtcLossGrad(0); }
 
 TEST_F(DeclarableOpsTests2, ctc_beam_test1) {
   constexpr int CLASS_LEN = 5;

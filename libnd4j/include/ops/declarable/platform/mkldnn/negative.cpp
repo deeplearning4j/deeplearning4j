@@ -19,8 +19,11 @@
  */
 
 //
-// OneDNN implementation of negation: -x
-// Uses linear transformation with alpha=-1, beta=0
+// OneDNN implementation of legacy TRANSFORM_SAME Neg (3): z = -x.
+// eltwise_linear computes alpha * x + beta as one FMA. beta must be -0.0f, not 0.0f: with
+// beta = +0, x = +0 gives -0 + +0 = +0, but native Neg gives -0. With beta = -0:
+//   x = +0 -> -0 + -0 = -0;  x = -0 -> +0 + -0 = +0;  every other x -> -x exactly;
+// NaN stays NaN. So the kernel equals simdOps::Neg bit for bit over the whole domain.
 //
 
 #include "mkldnnEltwise.h"
@@ -29,7 +32,7 @@ namespace sd {
 namespace ops {
 namespace platforms {
 
-DEFINE_MKLDNN_ELTWISE_FWD(Neg, "NEG", dnnl::algorithm::eltwise_linear, -1.0f, 0.0f)
+DEFINE_MKLDNN_LEGACY_ELTWISE_FWD(TRANSFORM_SAME, Neg, "NEG", dnnl::algorithm::eltwise_linear, -1.0f, -0.0f)
 
 }  // namespace platforms
 }  // namespace ops

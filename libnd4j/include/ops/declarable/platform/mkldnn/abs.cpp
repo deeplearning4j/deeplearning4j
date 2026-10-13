@@ -24,8 +24,7 @@ namespace sd {
 namespace ops {
 namespace platforms {
 
-DEFINE_MKLDNN_ELTWISE_FWD(Abs, "ABS", dnnl::algorithm::eltwise_abs, 0.f, 0.f)
-DEFINE_MKLDNN_ELTWISE_BP(Abs_bp, "ABS", dnnl::algorithm::eltwise_abs, 0.f, 0.f)
+DEFINE_MKLDNN_LEGACY_ELTWISE_FWD(TRANSFORM_SAME, Abs, "ABS", dnnl::algorithm::eltwise_abs, 0.f, 0.f)
 
 }  // namespace platforms
 }  // namespace ops

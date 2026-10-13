@@ -30,7 +30,7 @@ namespace platforms {
 
 //////////////////////////////////////////////////////////////////////////
 // Scale operation - resize/scale an image
-PLATFORM_IMPL(resize_bilinear, ENGINE_CPU) {
+PLATFORM_IMPL(resize_bilinear, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 
@@ -74,7 +74,7 @@ PLATFORM_IMPL(resize_bilinear, ENGINE_CPU) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(resize_bilinear, ENGINE_CPU) {
+PLATFORM_CHECK(resize_bilinear, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 

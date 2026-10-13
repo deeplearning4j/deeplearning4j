@@ -67,15 +67,11 @@
 #include <graph/GraphBackend.h>
 
 namespace sd {
+namespace ops { namespace helpers { struct KvScatterRuntime; } }
 namespace graph {
 
 #if defined(SD_VULKAN)
 class VulkanExecutionStream;
-#endif
-
-// Forward declaration for NVRTC JIT kernel handle (defined in NvrtcKernelCache.h)
-#ifdef SD_CUDA
-struct NvrtcKernelHandle;
 #endif
 
 /**
@@ -103,7 +99,7 @@ enum class GraphExecutionMode : int {
   GEM_MLX = 6,          // Force MLX Apple Silicon backend for fusible segments
   GEM_ARM_HYBRID = 7,   // ARM placement policy: ordered accelerator/ACL candidates + functional replay
   GEM_NNAPI = 8,        // Force complete Android NNAPI lowering (diagnostic/strict mode)
-  GEM_HIP_GRAPHS = 9,   // HIP graph capture/replay (AMD ROCm) — mirrors CUDA graphs
+  GEM_HIP_GRAPHS = 9,   // Reserved: HIP backend removed (AMD runs via ZLUDA); fails closed
   GEM_LEVELZERO = 10,   // Intel Level Zero mutable command list replay
   GEM_VULKAN = 11,      // Vulkan compute command buffer replay
   GEM_METAL = 12,       // Metal indirect command buffer replay (Apple GPU)
@@ -613,6 +609,13 @@ struct NativeSlot {
   bool isIdentityOp()    const { return hasOpTrait(sd::ops::OP_TRAIT_IDENTITY); }
   bool isViewCapableOp() const { return hasOpTrait(sd::ops::OP_TRAIT_VIEW_PRODUCING); }
   bool usesExternalWorkspace() const { return hasOpTrait(sd::ops::OP_TRAIT_EXTERNAL_WORKSPACE); }
+  /** Shape metadata is value-independent only when no input control values or live host work
+   *  participate. SHAPE_ONLY_OUTPUT describes the result's role, not this dependency. */
+  bool isValueIndependentShapeOutput() const {
+    return hasOpTrait(sd::ops::OP_TRAIT_SHAPE_ONLY_OUTPUT) &&
+        !hasOpTrait(sd::ops::OP_TRAIT_DATA_DEPENDENT | sd::ops::OP_TRAIT_VALUE_DEPENDENT_SHAPE |
+                    sd::ops::OP_TRAIT_HOST_READBACK | sd::ops::OP_TRAIT_NATIVE_HOST_LOOP);
+  }
   /** Output size depends on runtime data values (Where 1-arg, Unique, NonZero, NMS).
    *  These ops require host synchronization during execution to determine output
    *  tensor dimensions, which invalidates CUDA graph capture streams. */
@@ -722,6 +725,51 @@ struct NativeSlot {
     return !hasDynamicOutputSize();
   }
 
+  // ── Live host execution (single source of truth) ──────────────────
+  // True when the slot's device implementation makes a host decision from
+  // device-produced data while it executes, so it must run live every step and
+  // can never be recorded into a device graph capture or emitted into a fused
+  // compiled kernel:
+  //   - OP_TRAIT_DYNAMIC_OUTPUT_SIZE: output extent read back on the host;
+  //   - OP_TRAIT_HOST_READBACK: host branch/size/prefix/validation readback;
+  //   - OP_TRAIT_NATIVE_HOST_LOOP: host-orchestrated per-step control loop.
+  // A sealed frozen-constant slot never executes again (its output is fixed),
+  // so it performs no per-step host read and stays zero-compute capture glue
+  // (e.g. a ggml_dequantize of constant weights).
+  // Every capture / compiled-backend admission site that excludes such ops
+  // MUST use this method instead of testing the individual traits.
+  bool requiresLiveHostExecution() const {
+    if (frozenConstantSlot()) return false;
+    bool hostReadback = hasOpTrait(sd::ops::OP_TRAIT_HOST_READBACK);
+    if (hostReadback && hasOpTrait(sd::ops::OP_TRAIT_OPTIONAL_HOST_TENSOR)) {
+      auto* descriptor = ident.op != nullptr ? ident.op->getOpDescriptor() : nullptr;
+      // An unresolved/variable-arity descriptor cannot prove the tensor absent.
+      hostReadback = descriptor == nullptr || descriptor->getNumberOfInputs() < 0 ||
+                     wiring.numInputs > descriptor->getNumberOfInputs();
+    }
+    return hostReadback || hasOpTrait(sd::ops::OP_TRAIT_DYNAMIC_OUTPUT_SIZE |
+                                     sd::ops::OP_TRAIT_NATIVE_HOST_LOOP);
+  }
+
+  // ── Functional replay eligibility ─────────────────────────────────
+  // Functional replay (FunctionalReplayHandle) records the logical command
+  // list and re-executes every op live against the current inputs, outputs
+  // and stream, so host readbacks inside an op stay correct there. Only
+  // control flow, data-dependent output extents and runtime-controlled
+  // slices (whose recorded output geometry would go stale) exclude it.
+  bool isFunctionalReplayable() const {
+    if (cf.controlFlowType != CF_NONE) return false;
+    // Ops with dynamic output size (e.g. single-arg Where, Unique, NonZero, NMS)
+    // require host synchronization during execution to determine output tensor
+    // dimensions. DATA_DEPENDENT alone is not sufficient: reshape, concat, and
+    // argmax can still execute as regular GPU kernels. Runtime-controlled
+    // slice-family ops read begin/size tensors on the host (asVectorT), so they
+    // must remain live; static argument slices have no host control read.
+    if (hasDynamicOutputSize() ||
+        (hasOpTrait(sd::ops::OP_TRAIT_SLICE) && hasValueDependentShape())) return false;
+    return true;
+  }
+
   // ── Capturability (single source of truth) ────────────────────────
   // Returns true if this slot can live inside a CUDA graph capture.
   //
@@ -731,21 +779,79 @@ struct NativeSlot {
   //                        mergedCaptureThroughViews config is off).
   //
   // Every call site that decides "can I capture this slot?" MUST use
-  // this method instead of ad-hoc flag checks.
+  // this method instead of ad-hoc flag checks. Slots that read device data
+  // on the host mid-op (requiresLiveHostExecution) are never capturable: the
+  // helpers reject capture explicitly and a replay would freeze the decision.
   bool isCapturable(bool mergeViews = true) const {
-    if (cf.controlFlowType != CF_NONE) return false;
-    // Ops with dynamic output size (e.g. single-arg Where, Unique, NonZero, NMS)
-    // require host synchronization during execution to determine output tensor
-    // dimensions. This invalidates CUDA graph capture streams (cudaStreamCaptureStatusInvalidated).
-    // DATA_DEPENDENT alone is not sufficient: reshape, concat, and argmax can
-    // still execute as regular GPU kernels. Runtime-controlled slice-family ops
-    // read begin/size tensors on the host (asVectorT), so they must remain live;
-    // static argument slices have no host control read and are capture-safe.
-    if (hasDynamicOutputSize() ||
-        (hasOpTrait(sd::ops::OP_TRAIT_SLICE) && hasValueDependentShape())) return false;
+    if (!isFunctionalReplayable() || requiresLiveHostExecution()) return false;
+    if (readsGeneratorStateOnHost()) return false;
     if (!mergeViews && (isViewCapableOp() || isIdentityOp() || frozenConstantSlot()))
       return false;
     return true;
+  }
+
+  // ── Random generator state under CUDA graph capture ─────────────────
+  // Random ops (OP_TRAIT_STATEFUL: the distributions, LegacyRandomOp, dropout
+  // via RandomLauncher, multinomial, uniform, vector random_shuffle,
+  // dot_product_attention_v2's training dropout) ARE capturable on CUDA: the
+  // plan's generator owns a device-resident (root, node) state on every
+  // device its segments target (graph/RandomGeneratorDeviceState.h,
+  // legacy/cuda/NativeOpExecutioner_random.cu). The kernels read it in place
+  // and a captured one-thread kernel advances it by exactly the rewindH()
+  // steps the host applies eagerly, so every replay draws fresh samples; host
+  // reseeds reach the next replay through a stream-ordered device write
+  // issued before the launch, and host reads copy the state back on demand.
+  //
+  // The only stateful slots kept live are the ones that use the generator
+  // ON THE HOST, where no device state can help (a capture records device
+  // work only, so their host step would be frozen at capture time):
+  //   get_seed    - writes rootState() into its output from the host.
+  //   set_seed    - reads its seed operand on the host and reseeds there.
+  //   random_crop - derives its crop window on the host from the generator's
+  //                 root and the seed argument.
+  // They read only the root state (never advanced, so always current on the
+  // host) or write the host value (randomStateHostWritten orders it before
+  // the next device use), so those live control ops need no read-back. A non-vector
+  // random_shuffle instead draws its row permutation on the host; its resolved
+  // shape keeps it live and it catches up the node state on demand. Vulkan replay
+  // stages the generator state per replay (VulkanSegmentRecorder) and CPU
+  // functional replay re-executes every op live, so neither needs an exclusion.
+  bool readsGeneratorStateOnHost() const {
+#if defined(SD_CUDA)
+    if (!hasOpTrait(sd::ops::OP_TRAIT_STATEFUL) || frozenConstantSlot()) return false;
+    const std::string* registered = ident.op != nullptr ? ident.op->getOpName() : nullptr;
+    const std::string& name = registered != nullptr ? *registered : ident.opName;
+    if (name == "random_shuffle" && !shapeCache.cachedOutputShapes.empty()) {
+      // Shuffle preserves its input shape. Resolve this only after shape propagation:
+      // the common-vector helper draws on device, but the general row shuffle draws
+      // its permutation on the host. Never freeze that host decision in a capture.
+      const LongType* shapeInfo = shapeCache.cachedOutputShapes[0];
+      if (shapeInfo != nullptr && shape::rank(shapeInfo) > 0 && shape::length(shapeInfo) > 1 &&
+          shape::sizeAt(shapeInfo, 0) > 1) {
+        LongType vectorAxis = 0;
+        if (!shape::isCommonVector(shapeInfo, vectorAxis)) return true;
+      }
+    }
+    return name == "get_seed" || name == "set_seed" || name == "random_crop";
+#else
+    return false;
+#endif
+  }
+
+  // Conditionally random ops (OpDescriptor::setRandomStateArgumentGate, e.g.
+  // dot_product_attention_v2 draws its dropout keep mask only in training with
+  // p > 0): once this slot's arguments are populated, keep OP_TRAIT_STATEFUL
+  // only when they actually consume the context generator. Every site that
+  // copies the descriptor traits into a slot calls this after the arguments
+  // are set (NativePlanCompiler, plan deserialization, the Vulkan and TPU eager
+  // executors), so inference calls never bind/advance RNG while training draws
+  // read the device state during CUDA capture and advance it on every backend.
+  void resolveArgumentGatedRandomState() {
+    if (!hasOpTrait(sd::ops::OP_TRAIT_STATEFUL) || ident.op == nullptr) return;
+    const auto* descriptor = ident.op->getOpDescriptor();
+    if (descriptor == nullptr) return;
+    if (!descriptor->consumesRandomState(args.tArgs, args.numTArgs, args.bArgs, args.numBArgs))
+      clearOpTrait(sd::ops::OP_TRAIT_STATEFUL);
   }
 
   // ── Generation counter accessors ─────────────────────────────────
@@ -982,6 +1088,12 @@ struct ReplayScheduleUnit {
   ReplayScheduleUnit(ReplayUnitKind k, int s, int e, int idx)
       : kind(k), startSlot(s), endSlot(e), islandIndex(idx) {}
 };
+
+// Batch-zero entry used by NativeDynamicShapePlan::batchZeroEntries_ and
+// ReplaySchedule::gapPrezeroTargets.
+// outputSlotIndex tracks which slot the pointer came from.
+struct BatchZeroEntry { void* ptr; int bytes; int outputSlotIndex; };
+
 struct ReplaySchedule {
   std::vector<ReplayScheduleUnit> units;
   // Individual capture handles for each Triton island in the schedule.
@@ -1005,6 +1117,14 @@ struct ReplaySchedule {
   // instead of scanning all units per leader.
   struct MergedGroupRange { int minSlot; int maxSlot; };
   std::vector<MergedGroupRange> mergedGroupSlotRanges;
+
+  // Composite-replay prezero targets: the outputs of this schedule's gap units
+  // that must be zeroed before the units run. They belong to this schedule, so
+  // to one segment and its device. A plan-wide copy let one segment memset
+  // another segment's buffers on that segment's stream; across GPUs that fails
+  // as COMPOSITE_CUDA_ERROR "invalid argument". Rebuilding the schedule drops them.
+  std::vector<BatchZeroEntry> gapPrezeroTargets;
+  bool gapPrezeroTargetsCached = false;  // set after the first non-slot-by-slot collection
 
   // ── Per-unit performance ledger (Part II-G3) ─────────────────────────────
   // Cross-execution accumulated timing per replay unit, keyed by unit index.
@@ -1033,10 +1153,6 @@ struct ReplaySchedule {
     if (unitIdx < unitPerf.size()) unitPerf[unitIdx].record(us);
   }
 };
-
-// Batch-zero entry used by NativeDynamicShapePlan::batchZeroEntries_.
-// outputSlotIndex tracks which slot the pointer came from.
-struct BatchZeroEntry { void* ptr; int bytes; int outputSlotIndex; };
 
 /**
  * Mutable execution state — changes per-execution.
@@ -1196,6 +1312,10 @@ struct GraphSegmentExec {
   size_t warmupWorkspaceAllocationBytes = 0;
   int warmupWorkspaceAllocationCount = 0;
   bool warmupWorkspaceAllocationObserved = false;
+  // Device scratch declared through PointersManager::allocateDevMem during the
+  // same warmup (256-aligned per request; tl_dspWarmupScratchBytes). Reserved in
+  // the capture workspace on top of the sizing policy for every plan shape.
+  size_t warmupScratchBytes = 0;
 
   // A capture-time capacity move is allowed only before this segment has a
   // replay handle. The move is transactional: slot outputs are staged on the
@@ -1226,13 +1346,6 @@ struct GraphSegmentExec {
   // Verified before replay — mismatch means output buffers were reallocated
   // and the CUDA graph has stale baked-in addresses (would SIGSEGV or corrupt).
   LongType capturedSlotAddrHash = 0;
-
-  // ── NVRTC JIT kernel (CUDA-only) ─────────────────────────────────
-#ifdef SD_CUDA
-  NvrtcKernelHandle* jitKernel = nullptr;
-  LongType jitShapeKey = 0;
-  bool jitCompileFailed = false;
-#endif
 
   // Symbolic shape ranges
   bool symbolicShapeEnabled = false;
@@ -1356,6 +1469,7 @@ struct GraphSegmentExec {
     warmupWorkspaceAllocationBytes = 0;
     warmupWorkspaceAllocationCount = 0;
     warmupWorkspaceAllocationObserved = false;
+    warmupScratchBytes = 0;
     captureRehomePending = false;
     captureRehomeCommitted = false;
     captureRehomeSourceDevice = -1;
@@ -1570,6 +1684,7 @@ struct GraphSegmentExec {
     warmupWorkspaceAllocationBytes = 0;
     warmupWorkspaceAllocationCount = 0;
     warmupWorkspaceAllocationObserved = false;
+    warmupScratchBytes = 0;
     captureRehomePending = false;
     captureRehomeCommitted = false;
     captureRehomeSourceDevice = -1;
@@ -1578,11 +1693,6 @@ struct GraphSegmentExec {
     replayHandle.reset();
     outcome = SegmentExecOutcome::PENDING;
     resetCaptureKeys();
-#ifdef SD_CUDA
-    jitKernel = nullptr;
-    jitShapeKey = 0;
-    jitCompileFailed = false;
-#endif
     symbolicShapeEnabled = false;
     symbolicWarmupRemaining = 0;
     symbolicRangeData = nullptr;
@@ -1813,6 +1923,9 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
    * Can also be called eagerly after setShapesFrozen() for ahead-of-time compilation.
    */
   void phaseCompile(NDArray** externalInputs, int numExternalInputs);
+
+  /** Body of phaseCompile: lowers every compiler-required segment, then seals compilation. */
+  void compileAndSealSegments(NDArray** externalInputs, int numExternalInputs);
 
   /**
    * Ahead-of-time precompile entry point for benchmarks and tests.
@@ -2059,29 +2172,59 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
     return count;
   }
 
-  /** Device address of the current-device plan-owned staging buffer for ext[extIdx], or 0 if none. */
+  /** Device address of ext[extIdx]'s staging buffer in the table of the device whose segment
+   *  staged last, or 0 if none. A multi-device plan keeps one table per CUDA device; use
+   *  getStagingBufferAddressOnDevice to ask about a specific device. */
   long long getStagingBufferAddress(int extIdx) const {
     NDArray** stagingBuffers = activeStagingBuffers_ != nullptr
         ? activeStagingBuffers_ : placeholderStagingBuffers_;
     if (stagingBuffers == nullptr || extIdx < 0 || extIdx >= numExternalInputs_)
       return 0;
-    NDArray* staging = stagingBuffers[extIdx];
-    if (staging == nullptr) return 0;
-    return reinterpret_cast<long long>(staging->specialBuffer());
+    return deviceAddressWithoutMigration(stagingBuffers[extIdx]);
   }
 
-  /** Device address the CUDA graph will actually read from for ext[extIdx].
-   *  Returns staging address if variable with staging, else the original ext address, else 0. */
-  long long getEffectiveExternalAddress(int extIdx) const {
-    if (effectiveExternals_ != nullptr && extIdx >= 0 && extIdx < numExternalInputs_) {
-      NDArray* eff = effectiveExternals_[extIdx];
-      if (eff != nullptr) return reinterpret_cast<long long>(eff->specialBuffer());
+  /** Device address of ext[extIdx]'s staging buffer on CUDA device deviceId, or 0 if that
+   *  device holds none. Device 0 stages into placeholderStagingBuffers_, every other device
+   *  into its deviceStagingBuffers_ entry (ensureAndSyncStagingBuffers). */
+  long long getStagingBufferAddressOnDevice(int extIdx, int deviceId) const {
+    if (extIdx < 0 || extIdx >= numExternalInputs_ || deviceId < 0) return 0;
+    if (deviceId == 0) {
+      return placeholderStagingBuffers_ == nullptr
+          ? 0 : deviceAddressWithoutMigration(placeholderStagingBuffers_[extIdx]);
     }
-    NDArray** stagingBuffers = activeStagingBuffers_ != nullptr
-        ? activeStagingBuffers_ : placeholderStagingBuffers_;
-    if (stagingBuffers != nullptr && extIdx >= 0 && extIdx < numExternalInputs_) {
-      NDArray* staging = stagingBuffers[extIdx];
-      if (staging != nullptr) return reinterpret_cast<long long>(staging->specialBuffer());
+    auto it = deviceStagingBuffers_.find(deviceId);
+    if (it == deviceStagingBuffers_.end() || extIdx >= static_cast<int>(it->second.size())) return 0;
+    return deviceAddressWithoutMigration(it->second[extIdx]);
+  }
+
+  /** CUDA device slot slotIdx is placed on (-1 = the executing thread's device), or -2 if
+   *  slotIdx is out of range. */
+  int getSlotTargetDevice(int slotIdx) const {
+    if (slots_ == nullptr || slotIdx < 0 || slotIdx >= numSlots_) return -2;
+    return slots_[slotIdx].targetDeviceId;
+  }
+
+  /** CUDA device segment segIdx binds before it runs: its first slot's placement
+   *  (platformBindSegmentDevice). -1 = the executing thread's device; -2 = no such segment. */
+  int getSegmentTargetDevice(int segIdx) const {
+    if (segIdx < 0 || segIdx >= static_cast<int>(segments_.size())) return -2;
+    return getSlotTargetDevice(segments_[segIdx].def.startSlot);
+  }
+
+  /** Device address of the ext[extIdx] array the CUDA graph reads (staging for a staged
+   *  variable input, otherwise the caller's array), or 0.
+   *  Only plan-owned staging is dereferenced. A passthrough entry is the caller's array,
+   *  which the caller may free once execute() returns, so it reports the address recorded
+   *  while the latest execute ran, and an entry left over from an older execute reports 0. */
+  long long getEffectiveExternalAddress(int extIdx) const {
+    if (extIdx < 0 || extIdx >= numExternalInputs_) return 0;
+    NDArray* eff = effectiveExternals_ != nullptr ? effectiveExternals_[extIdx] : nullptr;
+    if (eff == nullptr) return getStagingBufferAddress(extIdx);
+    if (isPlanOwnedStagingArray(extIdx, eff)) return deviceAddressWithoutMigration(eff);
+    if (extIdx < static_cast<int>(lastExternalInputsCopy_.size()) &&
+        extIdx < static_cast<int>(lastExternalInputDeviceAddrs_.size()) &&
+        lastExternalInputsCopy_[extIdx] == eff) {
+      return lastExternalInputDeviceAddrs_[extIdx];
     }
     return 0;
   }
@@ -2175,7 +2318,9 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
    */
   int copyStagingToBuffer(int extIdx, sd::DataBuffer* dstDataBuffer);
 
-  /** Get the last external input NDArray* at index, or nullptr. Stable after execute(). */
+  /** Get the last external input NDArray* at index, or nullptr. The pointer is borrowed
+   *  from the caller and is only safe to dereference DURING execute(); afterwards use
+   *  lastExternalInputRecord() or the recorded addresses. */
   NDArray* getLastExternalInput(int extIdx) const {
     if (lastExternalInputs_ == nullptr || extIdx < 0 || extIdx >= lastNumExternalInputs_)
       return nullptr;
@@ -2204,6 +2349,176 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
    * Get the total number of slots (ops) in the plan.
    */
   int getNumSlots() const { return numSlots_; }
+
+  /**
+   * Arm the next execution with the framework random generator (NativeOpsDsp.h
+   * setPlanRandomGenerator), so random slots draw from and advance the same
+   * stream eager execution does. Must precede every execute() of a plan with
+   * random slots, under the plan's execution lock: execute() disarms the binding
+   * on every exit, and a random slot reached without it fails with "plan executed
+   * without a bound random generator" instead of touching a generator that may
+   * have been freed since.
+   *
+   * Every slot context binds to the plan-owned planRandomState_ (all backends; one
+   * pointer compare per slot, so a context created or replaced since the previous
+   * call is bound before it runs). Its address is stable for the plan's lifetime,
+   * which is what captured CUDA graphs (its device copies) and recorded Vulkan
+   * segments bake. The framework generator's stream moves in here and back out at
+   * the outermost execute() exit (publishRandomGenerator) through
+   * randomStateAssign: on CUDA a device-to-device copy when the newest value lives
+   * in a device copy, so neither direction waits on the host; elsewhere a 16-byte
+   * host copy. Switching framework generators therefore needs no rebind, and no
+   * device copy is ever shared between plans.
+   * On CUDA the plan generator's device copies are created here, outside any
+   * capture, on every device a segment or slot with random ops targets (a capture
+   * never allocates).
+   */
+  void bindRandomGenerator(RandomGenerator* rng) {
+    // Disarm first, including a null bind or a preparation failure: no later call
+    // may retain a borrowed pointer from an abandoned execution.
+    randomPublishTarget_ = nullptr;
+    if (rng == nullptr || contextPool_ == nullptr) return;
+    RandomGenerator* target = &planRandomState_;
+    bool stateful = false;
+    uint64_t devices = 0;
+    bool currentDevice = false;
+    for (int i = 0; i < numSlots_; ++i) {
+      Context* context = contextPool_[i];
+      if (context != nullptr && context->boundRandomGenerator() != target) context->bindRandomGenerator(target);
+      if (slots_ == nullptr || !slots_[i].hasOpTrait(sd::ops::OP_TRAIT_STATEFUL)) continue;
+      stateful = true;
+      const int device = slots_[i].targetDeviceId;
+      if (device >= 0 && device < 64) devices |= (1ULL << device);
+      else currentDevice = true;
+    }
+    hasStatefulSlots_ = stateful;
+    if (!stateful) return;  // nothing draws: no state to move, nothing to publish
+#if defined(SD_CUDA)
+    // Segments bind their first slot's device (platformBindSegmentDevice) and their
+    // captured random kernels run there.
+    for (const auto& segment : segments_) {
+      bool segmentStateful = false;
+      for (int s = segment.def.startSlot; s <= segment.def.endSlot && s < numSlots_; ++s) {
+        if (s >= 0 && slots_[s].hasOpTrait(sd::ops::OP_TRAIT_STATEFUL)) {
+          segmentStateful = true;
+          break;
+        }
+      }
+      if (!segmentStateful) continue;
+      const int device = getSlotTargetDevice(segment.def.startSlot);
+      if (device >= 0 && device < 64) devices |= (1ULL << device);
+      else currentDevice = true;
+    }
+    for (uint64_t pending = devices & ~preparedRandomDevices_; pending != 0; pending &= pending - 1) {
+      int device = 0;
+      while (((pending >> device) & 1ULL) == 0) ++device;
+      randomStatePrepareOnDevice(target, device);
+      preparedRandomDevices_ |= (1ULL << device);
+    }
+    // The executing thread's device: idempotent (one registry lookup).
+    if (currentDevice) randomStatePrepare(target);
+#else
+    (void)devices;
+    (void)currentDevice;
+#endif
+    randomStateAssign(target, rng);
+    randomPublishTarget_ = rng;
+  }
+
+  /**
+   * Move the plan generator's stream back into the framework generator armed by
+   * the last bindRandomGenerator() call, then disarm it (one pointer write), so
+   * every bound execution advances the framework generator exactly as eager
+   * execution does. Called at the outermost execute() exit (RandomBindingScope);
+   * calling it again is a no-op.
+   */
+  void publishRandomGenerator() {
+    RandomGenerator* target = randomPublishTarget_;
+    randomPublishTarget_ = nullptr;
+    if (target != nullptr) randomStateAssign(target, &planRandomState_);
+  }
+
+  /**
+   * Execution-exit guard: every exit from the outermost execute() publishes and
+   * clears the binding, so a later execution that skipped bindRandomGenerator()
+   * fails loudly at its first random slot (requireBoundRandomGenerator) instead
+   * of reusing a framework generator that may have been freed.
+   */
+  class RandomBindingScope {
+   public:
+    explicit RandomBindingScope(NativeDynamicShapePlan* plan) : plan_(plan) { plan_->randomBindingDepth_++; }
+    ~RandomBindingScope() {
+      if (--plan_->randomBindingDepth_ != 0) return;
+      try {
+        plan_->publishRandomGenerator();
+      } catch (const std::exception& e) {
+        // Destructors must not throw; the execution's status already stands. Report it.
+        auto* error = sd::LaunchContext::defaultContext()->errorReference();
+        error->setErrorCode(static_cast<int>(sd::Status::KERNEL_FAILURE));
+        error->setErrorMessage(e.what());
+      }
+    }
+    RandomBindingScope(const RandomBindingScope&) = delete;
+    RandomBindingScope& operator=(const RandomBindingScope&) = delete;
+
+   private:
+    NativeDynamicShapePlan* plan_;
+  };
+
+  /** True when random slots may run: the plan has none, or an execution is armed. */
+  bool randomGeneratorBound() const { return !hasStatefulSlots_ || randomPublishTarget_ != nullptr; }
+
+  /**
+   * Fail loudly when a random slot (or a segment containing one) is reached
+   * without bindRandomGenerator() since the last execute() exit.
+   */
+  void requireBoundRandomGenerator(int slotIdx) const {
+    if (randomPublishTarget_ != nullptr) return;
+    std::string message = "plan executed without a bound random generator (slot " + std::to_string(slotIdx) +
+                          " draws random numbers; call setPlanRandomGenerator / bindRandomGenerator "
+                          "before every execute)";
+    THROW_EXCEPTION(message.c_str());
+  }
+
+  /** Slot-level guard (platformExecuteSlot on every backend): one trait test per slot. */
+  void requireBoundRandomGeneratorForSlot(const NativeSlot& slot) const {
+    if (randomPublishTarget_ != nullptr || !slot.hasOpTrait(sd::ops::OP_TRAIT_STATEFUL)) return;
+    const bool inPlan = slots_ != nullptr && &slot >= slots_ && &slot < slots_ + numSlots_;
+    requireBoundRandomGenerator(inPlan ? static_cast<int>(&slot - slots_) : -1);
+  }
+
+  /**
+   * Execution-level guard (execute / executeSteadyState entry): random slots inside
+   * replayed segments never reach platformExecuteSlot, so an unbound execution of a plan
+   * with live random slots fails before any segment runs. Bound executions return after
+   * one pointer test; the slot scan runs once per plan.
+   */
+  void requireRandomBindingForExecution() {
+    if (randomPublishTarget_ != nullptr) return;
+    if (firstLiveRandomSlot_ == -2) {
+      firstLiveRandomSlot_ = -1;
+      for (int s = 0; slots_ != nullptr && s < numSlots_; ++s) {
+        if (slots_[s].hasOpTrait(sd::ops::OP_TRAIT_STATEFUL) && !slots_[s].frozenConstantSlot()) {
+          firstLiveRandomSlot_ = s;
+          break;
+        }
+      }
+    }
+    if (firstLiveRandomSlot_ >= 0) requireBoundRandomGenerator(firstLiveRandomSlot_);
+  }
+
+  /**
+   * Outermost execute() entry with replay verification enabled: remember the plan
+   * generator's value (one read-back on CUDA when a device copy is ahead; diagnostics
+   * only) for performReplayVerify's reference plan.
+   */
+  void noteExecutionEntryRandomState(bool replayVerification) {
+    if (randomBindingDepth_ != 1) return;  // nested execute(): the outermost entry decided
+    verifyRandomStateValid_ = false;
+    if (!replayVerification || randomPublishTarget_ == nullptr) return;
+    verifyRandomState_ = randomStateSnapshot(&planRandomState_);
+    verifyRandomStateValid_ = true;
+  }
 
   /** Whether the most recent shape-only pass resolved every live slot output. */
   bool isShapePrePassComplete() const { return shapePrePassComplete_; }
@@ -2236,8 +2551,11 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
    * shared-capture/cuBLAS workspaces.
    * NativePlanCache uses this value for its device-memory budget, so every
    * plan-lifetime allocation must be represented here.
+   * includeWorkspaces=false counts the plan-owned arrays alone, including
+   * arrays inside a capture arena. Java's pinned-lease cost uses that: its
+   * fixed per-lease floor already stands in for workspaces and replay state.
    */
-  size_t estimatedOwnedBytes() const {
+  size_t estimatedOwnedBytes(bool includeWorkspaces = true) const {
     size_t total = 0;
     std::vector<std::pair<uintptr_t, size_t>> captureWorkspaceRanges;
     auto addReplayWorkspace = [&total, &captureWorkspaceRanges](
@@ -2253,36 +2571,41 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
         total += handle->getWorkspaceBytes();
       }
     };
-    for (const auto& segment : segments_) {
-      total += segment.compiledGraphBackendArtifactOwnedBytes;
-      addReplayWorkspace(segment.exec.replayHandle);
-      for (const auto& handle :
-           segment.exec.compositeReplaySchedule.mergedReplayHandles) {
-        addReplayWorkspace(handle);
+    if (includeWorkspaces) {
+      for (const auto& segment : segments_) {
+        total += segment.compiledGraphBackendArtifactOwnedBytes;
+        addReplayWorkspace(segment.exec.replayHandle);
+        for (const auto& handle :
+             segment.exec.compositeReplaySchedule.mergedReplayHandles) {
+          addReplayWorkspace(handle);
+        }
+        for (const auto& handle :
+             segment.exec.compositeReplaySchedule.compositeReplayHandles) {
+          addReplayWorkspace(handle);
+        }
       }
-      for (const auto& handle :
-           segment.exec.compositeReplaySchedule.compositeReplayHandles) {
-        addReplayWorkspace(handle);
-      }
-    }
 #ifdef SD_CUDA
-    for (const auto& entry : captureWorkspacesByDevice_) {
-      if (entry.second.first == nullptr) continue;
-      captureWorkspaceRanges.emplace_back(
-          reinterpret_cast<uintptr_t>(entry.second.first), entry.second.second);
-      total += entry.second.second;
-    }
-    for (const auto& workspace : cublasWorkspaces_) total += workspace.second.second;
+      for (const auto& entry : captureWorkspacesByDevice_) {
+        if (entry.second.first == nullptr) continue;
+        captureWorkspaceRanges.emplace_back(
+            reinterpret_cast<uintptr_t>(entry.second.first), entry.second.second);
+        total += entry.second.second;
+      }
+      for (const auto& workspace : cublasWorkspaces_) total += workspace.second.second;
 #endif
+    }
 
     // Count every unique plan-owned DataBuffer once. Capture-workspace interior
     // pointers are already represented by their arena above and must not be
     // charged again. Include staging and untracked caches in addition to slot
     // outputs so the plan-cache budget reflects the complete retained footprint.
+    // Count owners only. A plan wrapper may borrow storage (a minted view of a
+    // caller's input, a colored slot over its master); the caller may already
+    // have freed a borrowed buffer, and plan storage is counted through its owner.
     std::unordered_set<DataBuffer*> countedBuffers;
     auto addArray = [&total, &captureWorkspaceRanges, &countedBuffers](
                         NDArray* arr) {
-      if (arr == nullptr) return;
+      if (arr == nullptr || !arr->ownsDataBuffer()) return;
       DataBuffer* db = arr->dataBuffer();
       if (db == nullptr || !db->isValid() || !countedBuffers.insert(db).second) {
         return;
@@ -2383,6 +2706,58 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
    * Get total number of CUDA graph replays across all segments.
    */
   int getTotalGraphReplays() const;
+
+  /**
+   * Host waits for device work attributed to this plan: every blocking stream
+   * or event synchronization the plan's execution and its decode driver issue
+   * (verification, readbacks, capture-time relays). A steady-state decode step
+   * performs exactly one (the sampled-token readback); multi-device migration,
+   * delivery and drifted-input refresh are event-ordered and add none.
+   * Exposed through getPlanCaptureStats as `hostWaits=`.
+   */
+  void noteHostWait() { hostWaitCount_.fetch_add(1, std::memory_order_relaxed); }
+  uint64_t getHostWaitCount() const { return hostWaitCount_.load(std::memory_order_relaxed); }
+
+  /**
+   * Device-to-device traffic for caller-owned state, exposed through
+   * getPlanCaptureStats next to `hostWaits=` (count and bytes each):
+   *   reboundCopies     - REBOUND refreshes: a device-managed external whose live
+   *                       allocation moved after capture is copied INTO the
+   *                       captured address before replay;
+   *   reboundWritebacks - the graph's in-place writes to such an external copied
+   *                       from the captured address back to the live buffer
+   *                       (once per call, after its last writer slot);
+   *   stateCopies       - writable state copied into a consumer device's
+   *                       replica (skipped while caller and replica still hold
+   *                       the same bytes);
+   *   stateWritebacks   - a replica written back to the caller's storage at
+   *                       segment cleanup.
+   * A steady decode whose KV storage is address-stable adds no REBOUND copies,
+   * no REBOUND write-backs and no state copy-ins.
+   */
+  void noteReboundCopy(uint64_t bytes) { reboundCopies_.note(bytes); }
+  void noteReboundWriteback(uint64_t bytes) { reboundWritebacks_.note(bytes); }
+  void noteStateCopy(uint64_t bytes) { stateCopies_.note(bytes); }
+  void noteStateWriteback(uint64_t bytes) { stateWritebacks_.note(bytes); }
+  uint64_t getReboundCopyCount() const { return reboundCopies_.count(); }
+  uint64_t getReboundCopyBytes() const { return reboundCopies_.bytes(); }
+  uint64_t getReboundWritebackCount() const { return reboundWritebacks_.count(); }
+  uint64_t getReboundWritebackBytes() const { return reboundWritebacks_.bytes(); }
+  uint64_t getStateCopyCount() const { return stateCopies_.count(); }
+  uint64_t getStateCopyBytes() const { return stateCopies_.bytes(); }
+  uint64_t getStateWritebackCount() const { return stateWritebacks_.count(); }
+  uint64_t getStateWritebackBytes() const { return stateWritebacks_.bytes(); }
+
+  /**
+   * True when a slot of this plan writes external input `extIdx` in place
+   * (op metadata: OpDescriptor::writesInputInPlace, computed at seal). Replay
+   * then publishes the caller's device copy as authoritative, and a drifted
+   * (rebound) input gets the graph's writes copied back to its live buffer.
+   */
+  bool isExternalInputWrittenInPlace(int extIdx) const {
+    return extIdx >= 0 && extIdx < static_cast<int>(externalInputWrittenInPlace_.size()) &&
+           externalInputWrittenInPlace_[extIdx];
+  }
 
   /**
    * Get compilation audit for a specific segment (JSON string).
@@ -2553,6 +2928,8 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   void registerDeviceManagedExternalInput(NDArray* input);
   bool isDeviceManagedExternalInput(NDArray* input) const;
   bool isDeviceManagedExternalInput(int extIdx, NDArray* input) const;
+  // Same classification from a recorded resident device address (no NDArray access).
+  bool isDeviceManagedExternalAddress(int extIdx, void* residentAddress) const;
   bool hasDeviceManagedExternalInputs(NDArray** externalInputs, int numExternalInputs) const;
   // Address of the array's resident device storage (view offset applied), or
   // nullptr without a device allocation. Unlike specialBuffer(), never migrates
@@ -2640,7 +3017,7 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
     }
     frozenSnapshot_.clear();
     if (invalidatePlanCompilation) {
-      planLifecycle_.compilationDone = false;
+      planLifecycle_.invalidateCompilation(reason ? reason : "segment rebuild");
     }
     DSP_DIAG(LIFECYCLE,
              "PLAN_REBUILD_PREPARED: reason=%s phase=%s pointersStable=%d invalidateCompilation=%d compilationDone=%d",
@@ -2773,14 +3150,6 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
       int producerSlotIdx, int outputSlotIdx, const char* tag, bool forceClear = true);
 
   /**
-   * Materialize a view-producer slot: replace the zero-copy view with an
-   * independent copy so the plan owns its own DataBuffer. Used after execution
-   * to decouple slot outputs from external (placeholder) inputs that the
-   * caller may close.
-   */
-  void materializeViewSlot(int slotIdx, const char* tag);
-
-  /**
    * Get the slot state for a specific slot index (for JNI).
    * Returns -1 if slotIdx is out of range.
    */
@@ -2803,11 +3172,44 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
     return lastExternalInputAddrs_[extIdx];
   }
 
+  /** Device address (view offset applied) of the last external input at index, or 0.
+   *  Recorded at execute time, like getLastExternalInputAddress(). */
+  long long getLastExternalInputDeviceAddress(int extIdx) const {
+    if (extIdx < 0 || extIdx >= static_cast<int>(lastExternalInputDeviceAddrs_.size())) return 0;
+    return lastExternalInputDeviceAddrs_[extIdx];
+  }
+
   /** Get the output NDArray* at a specific slot index, or nullptr. */
   NDArray* getSlotOutputArray(int slotIdx) const {
     if (outputSlots_ == nullptr || slotIdx < 0 || slotIdx >= totalOutputSlots_)
       return nullptr;
     return outputSlots_[slotIdx];
+  }
+
+  /** Whether the plan owns the array in a slot. Between calls a slot may instead
+   *  hold a caller's input (identity alias), which the caller may already have freed. */
+  bool ownsSlotArray(int slotIdx) const {
+    NDArray* arr = getSlotOutputArray(slotIdx);
+    return arr != nullptr && (planOwnedArrays_.count(arr) > 0 ||
+                              retiredRequestedOutputOwnersSet_.count(arr) > 0);
+  }
+
+  /** Whether a plan-owned slot's DataBuffer belongs to an array the plan owns: the
+   *  slot array itself or the owner it views. A minted view of a caller's input
+   *  reads false. Reads wrapper fields only, never the DataBuffer. */
+  bool slotBufferIsPlanOwned(int slotIdx) const {
+    if (!ownsSlotArray(slotIdx)) return false;
+    NDArray* arr = outputSlots_[slotIdx];
+    DataBuffer* db = arr->dataBuffer();
+    if (db == nullptr) return false;
+    if (arr->ownsDataBuffer()) return true;
+    auto ownsDb = [db](NDArray* owner) {
+      return owner != nullptr && owner->ownsDataBuffer() && owner->dataBuffer() == db;
+    };
+    for (NDArray* owner : planOwnedArrays_) if (ownsDb(owner)) return true;
+    for (NDArray* owner : retiredRequestedOutputOwners_) if (ownsDb(owner)) return true;
+    for (NDArray* owner : deferredSlotDeletes_) if (ownsDb(owner)) return true;
+    return false;
   }
 
   /** Get the dirty generation counter for a slot (0 if out of range). */
@@ -2816,11 +3218,19 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
     return static_cast<int>(dirtySlotGenerations_[slotIdx]);
   }
 
-  /** Get the execution phase code for a segment (via GraphSegmentExec). */
-  int getSegmentReplayMode(int segIdx) const {
-    if (segIdx < 0 || segIdx >= static_cast<int>(segments_.size())) return 0;
-    return segments_[segIdx].exec.getExecutionPhaseCode();
-  }
+  // Segment replay introspection, defined in NativeDynamicShapePlan_gpubackend.cpp.
+  /** Replay path the dispatch takes for a segment: 0=NONE (slot-by-slot), 1=MONOLITHIC,
+   *  2=COMPOSITE, 3=FROZEN_CONSTANT (all slots frozen constants; nothing is dispatched). */
+  int getSegmentReplayMode(int segIdx) const;
+  /** GAP and TRITON_ISLAND unit counts of the segment's composite schedule (0 without one). */
+  int getSegmentGapUnitCount(int segIdx) const;
+  int getSegmentIslandUnitCount(int segIdx) const;
+  /** Slots covered by the composite schedule's GAP units. */
+  int getSegmentGapSlotCount(int segIdx) const;
+  /** 1 if the island's replay handle is ready, 0 if not, -1 for an unknown segment or island. */
+  int getSegmentIslandHandleReady(int segIdx, int islandIdx) const;
+  /** 1 if the monolithic replay handle is ready, 0 if not, -1 for an unknown segment. */
+  int getSegmentMonolithicHandleReady(int segIdx) const;
 
   /** Get the arg table generation counter for a segment. */
   long long getSegmentArgGeneration(int segIdx) const {
@@ -2885,12 +3295,13 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   int writeDeviceBufferOnExplicitStream(int extIdx, void* srcHost, long long numBytes, void* stream);
 
   /** Check if ext input at index has device-authoritative data. */
+  /** 1 when the next execution reads this input from device memory written by
+   *  writeDeviceBuffer* (no host upload may overwrite it). Answered from plan
+   *  state only: the NDArray* recorded by the previous execute() is borrowed
+   *  and may already be freed, so it is never dereferenced here. */
   int isExtInputDeviceAuthoritative(int extIdx) const {
-    NDArray* arr = getLastExternalInput(extIdx);
-    if (arr == nullptr) return 0;
-    auto* db = arr->dataBuffer();
-    if (db == nullptr) return 0;
-    return db->isPrimaryActual() ? 0 : 1;  // device-authoritative = special is actual, primary is NOT
+    if (extIdx < 0 || extIdx >= static_cast<int>(deviceWritePending_.size())) return 0;
+    return deviceWritePending_[extIdx] ? 1 : 0;
   }
 
   /** Get this plan's backend-owned execution stream storage.
@@ -3058,7 +3469,7 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
    * KV cache updates happen inside the plan without a Java round-trip.
    *
    * Call once after initialization, before the first execute() call.
-   * The plan takes ownership of the position buffer (frees it on destroy/reset).
+   * The position buffer remains caller-owned and must outlive the plan.
    *
    * @param presentSlotIndices  Output slot indices that hold "present" KV tensors
    * @param staticKvBuffers     Corresponding static KV buffer pointers (must outlive the plan)
@@ -3085,7 +3496,7 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
 
   /**
    * Reset the KV cache position to a specific value (e.g., after prefill).
-   * No-op if KV scatter is not configured.
+   * Rejects missing setup and positions outside the configured cache capacity.
    */
   void resetKvCachePosition(LongType position);
 
@@ -3094,6 +3505,9 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
    * Returns -1 if KV scatter is not configured.
    */
   LongType getKvCachePosition() const;
+
+  /** Non-blocking status check; decode calls this at its existing token readback boundary. */
+  Status checkKvScatterStatus() const;
 
   /**
    * Validate that a compiled graph backend covers all ops in the segment.
@@ -3267,10 +3681,137 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   // dereferencing lastExternalInputsCopy_ after execute() returns is a use-after-free
   // when the caller frees/replaces its input arrays between steps.
   std::vector<long long> lastExternalInputAddrs_;
+  // Same records as deviceAddressWithoutMigration() computed them, view offset included
+  // (getEffectiveExternalAddress for passthrough inputs).
+  std::vector<long long> lastExternalInputDeviceAddrs_;
+  // Everything staging pre-allocation needs about an ext input, copied while the
+  // caller's array is live. Paths that run after execute() returns (an explicit
+  // variable mark, a JNI device write) build staging from THIS record; the borrowed
+  // NDArray* may already be freed, and probing it (even hasValidShapeInfo()) is a UAF.
+  struct ExternalInputRecord {
+    bool valid = false;  // non-null, valid shape info, non-empty when recorded
+    sd::LongType lengthInBytes = 0;
+    sd::DataType dataType = sd::DataType::INHERIT;
+    char order = 'c';
+    sd::LongType offset = 0;
+    std::vector<sd::LongType> shape;
+    std::vector<sd::LongType> shapeInfo;
+    void* residentDeviceAddress = nullptr;  // residentDeviceAddress(array) when recorded
+  };
+  std::vector<ExternalInputRecord> lastExternalInputRecords_;
+  const ExternalInputRecord* lastExternalInputRecord(int extIdx) const {
+    if (extIdx < 0 || extIdx >= static_cast<int>(lastExternalInputRecords_.size())) return nullptr;
+    const auto& record = lastExternalInputRecords_[extIdx];
+    return record.valid ? &record : nullptr;
+  }
+  // New plan-owned staging array with the recorded input's storage contract.
+  NDArray* createStagingFromRecord(const ExternalInputRecord& record) const;
+  // Fills the address records and lastExternalInputRecords_ from arrays that are live
+  // for the current call.
+  void recordLastExternalInputAddresses(NDArray** externalInputs, int numExternalInputs);
   int lastNumExternalInputs_ = 0;               // size of lastExternalInputs_
   std::vector<std::string> externalInputNames_;  // name for each external input index
   std::vector<bool> externalInputIsVariable_;    // true if VARIABLE or PLACEHOLDER (needs forced H2D before replay)
   std::vector<bool> externalInputIsPlaceholder_; // true if host-written placeholder (force H2D); false if device-written (respect actuality)
+  // true if a slot writes the external in place (OpDescriptor::writesInputInPlace,
+  // directly or through a view chain); computed at seal by computeExternalInputsWrittenInPlace.
+  std::vector<bool> externalInputWrittenInPlace_;
+  // Per external: the slots that write it in place (ascending), same derivation.
+  // .back() is the LAST writer: a drifted external's captured-copy writes are
+  // published once, after the replay range holding that slot.
+  std::vector<std::vector<int>> externalInPlaceWriterSlots_;
+  // Per in-place-written external: every slot with an input whose storage
+  // resolves to it (readers and writers, through the same view/alias chain),
+  // ascending. An eagerly executed accessor reads the LIVE buffer, so pending
+  // captured-copy writes are published before it runs. Empty for externals no
+  // slot writes in place.
+  std::vector<std::vector<int>> externalStorageAccessorSlots_;
+  bool slotAccessesExternalStorage(int extIdx, int slotIdx) const {
+    if (extIdx < 0 || extIdx >= static_cast<int>(externalStorageAccessorSlots_.size())) return false;
+    const auto& accessors = externalStorageAccessorSlots_[extIdx];
+    return std::binary_search(accessors.begin(), accessors.end(), slotIdx);
+  }
+  void computeExternalInputsWrittenInPlace();
+  // Device each slot's segment actually executed on, recorded when the segment
+  // was bound for launch (platformBindSegmentDevice), together with the planned
+  // assignment it was bound under. A runtime re-assignment (capacity shift,
+  // capture rehome, rollback) makes the record stale until the segment launches
+  // again. Sized lazily; -1 = never launched.
+  struct SlotLaunchRecord {
+    int device = -1;
+    int plannedTarget = -1;
+  };
+  std::vector<SlotLaunchRecord> slotLaunchRecords_;
+  // Records `device` as the launch device of every slot in [startSlot, endSlot].
+  void recordSegmentLaunchDevice(int startSlot, int endSlot, int device) {
+    if (device < 0 || startSlot < 0 || endSlot < startSlot || numSlots_ <= 0 || slots_ == nullptr) return;
+    if (static_cast<int>(slotLaunchRecords_.size()) != numSlots_) {
+      slotLaunchRecords_.assign(static_cast<size_t>(numSlots_), SlotLaunchRecord());
+    }
+    const int last = endSlot < numSlots_ ? endSlot : numSlots_ - 1;
+    if (startSlot > last) return;
+    if (slotLaunchRecords_[startSlot].device == device &&
+        slotLaunchRecords_[startSlot].plannedTarget == slots_[startSlot].targetDeviceId &&
+        slotLaunchRecords_[last].device == device &&
+        slotLaunchRecords_[last].plannedTarget == slots_[last].targetDeviceId) {
+      return;  // steady state: unchanged since the previous launch
+    }
+    for (int s = startSlot; s <= last; s++) {
+      slotLaunchRecords_[s].device = device;
+      slotLaunchRecords_[s].plannedTarget = slots_[s].targetDeviceId;
+    }
+  }
+  // Device the slot last executed on under its CURRENT assignment, or -1 when
+  // it has not launched since it was (re)assigned.
+  int slotLaunchDevice(int slot) const {
+    if (slot < 0 || slot >= numSlots_ || slot >= static_cast<int>(slotLaunchRecords_.size()) ||
+        slots_ == nullptr) {
+      return -1;
+    }
+    const SlotLaunchRecord& record = slotLaunchRecords_[slot];
+    if (record.device < 0 || record.plannedTarget != slots_[slot].targetDeviceId) return -1;
+    return record.device;
+  }
+  // Moves every writable, non-placeholder external that this plan writes in
+  // place to the single device all its in-place writers execute on, before
+  // any capture or freeze pins its address (DataBuffer::migrate keeps the
+  // caller's DataBuffer object, so Java references stay valid). A frozen or
+  // workspace-attached buffer, or writers on more than one device, keeps the
+  // caller's placement (served by the state replica). No-op once homed.
+  void homeWritableStateOnConsumerDevices(NDArray** externalInputs, int numExternalInputs);
+  // Host waits attributed to this plan (noteHostWait / getHostWaitCount).
+  std::atomic<uint64_t> hostWaitCount_{0};
+  // Transfer counters (noteReboundCopy ... / getStateWritebackBytes).
+  struct TransferCounter {
+    std::atomic<uint64_t> transfers{0};
+    std::atomic<uint64_t> transferredBytes{0};
+    void note(uint64_t bytes) {
+      transfers.fetch_add(1, std::memory_order_relaxed);
+      transferredBytes.fetch_add(bytes, std::memory_order_relaxed);
+    }
+    uint64_t count() const { return transfers.load(std::memory_order_relaxed); }
+    uint64_t bytes() const { return transferredBytes.load(std::memory_order_relaxed); }
+  };
+  TransferCounter reboundCopies_;
+  TransferCounter reboundWritebacks_;
+  TransferCounter stateCopies_;
+  TransferCounter stateWritebacks_;
+  // Writable-state replica coherence (platformMigrateSegmentInputs /
+  // platformCleanupMigratedInputs). Keyed by (consumer device << 32 | ext idx):
+  // the caller's and the replica's content versions (DataBuffer
+  // contentGeneration + lastWriteTick) recorded when both last held the same
+  // bytes - right after a write-back. While neither has been written since, the
+  // next copy-in would copy identical bytes and is skipped. Erased whenever a
+  // replica's writes are discarded or its write-back fails.
+  struct StateReplicaVersion {
+    const DataBuffer* caller = nullptr;
+    uint64_t callerGeneration = 0;
+    LongType callerWriteTick = 0;
+    const DataBuffer* replica = nullptr;
+    uint64_t replicaGeneration = 0;
+    LongType replicaWriteTick = 0;
+  };
+  std::unordered_map<uint64_t, StateReplicaVersion> stateReplicaInSync_;
   std::vector<int> variableExternalInputIndices_;  // cached indices where externalInputIsVariable_[i]=true (replay optimization)
   bool variableIndicesCached_ = false;             // true once variableExternalInputIndices_ is populated
 
@@ -3307,6 +3848,27 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   int outputSlotsRedzoneLastOkExec_ = -1;
   // slotIsViewProducer_ removed — use slots_[i].slotPhase.isViewProducer instead.
   Context** contextPool_;              // Pre-allocated Context pool
+  // Plan-owned generator every slot context binds to (all backends; see bindRandomGenerator):
+  // a stable address for captured CUDA graphs (its device copies) and recorded Vulkan
+  // segments. randomPublishTarget_ is the framework generator armed by the last
+  // bindRandomGenerator() call; cleared on every exit from execute (one pointer write).
+  RandomGenerator planRandomState_;
+  RandomGenerator* randomPublishTarget_ = nullptr;
+  // execute() nesting depth (executeSteadyState delegates to execute): the outermost exit
+  // publishes and disarms.
+  int randomBindingDepth_ = 0;
+  // Whether any slot is OP_TRAIT_STATEFUL (computed by bindRandomGenerator).
+  bool hasStatefulSlots_ = false;
+  // First non-frozen OP_TRAIT_STATEFUL slot (-1 = none, -2 = not scanned yet), for
+  // requireRandomBindingForExecution.
+  int firstLiveRandomSlot_ = -2;
+  // Replay verification (tritonVerifyKernels, diagnostics only): the plan generator's value at
+  // the outermost execute() entry. The reference plan draws from a private copy of it, so
+  // verification never advances or diverges the live stream.
+  RandomGenerator verifyRandomState_;
+  bool verifyRandomStateValid_ = false;
+  // CUDA devices (bit d = device d) planRandomState_ already has a device copy on.
+  uint64_t preparedRandomDevices_ = 0;
   bool viewProducerDetectionDone_;
   bool frozenConstantDetectionDone_;
 
@@ -3377,6 +3939,11 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   // Multiplicity matters: view/identity slots can share one DataBuffer, and
   // frozen sealing adds one ref per non-null output slot.
   std::vector<DataBuffer*> frozenOutputRefBuffers_;
+
+  // The global frozen-pin destruction counter as of this plan's last look for
+  // its own pins among destroyed buffers. execute() looks again whenever the
+  // counter has moved; executeSteadyState() defers to execute() until it has.
+  uint64_t frozenPinDestructionsSeen_ = 0;
 
   // Arrays created by this plan (via new NDArray in slot execution).
   // The destructor ONLY deletes arrays in this set. Arrays that were
@@ -3525,6 +4092,38 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   // void* to avoid including PlanExecutionContext.h from this header.
   void* activeExecCtx_ = nullptr;
 
+  // The value NDArray::specialBuffer() would return for array's stored device buffer, or 0.
+  // Introspection must not call specialBuffer() itself: on CUDA and Vulkan it migrates a
+  // buffer owned by another device to the calling thread's device, moving plan storage
+  // that captured graphs still point at.
+  static long long deviceAddressWithoutMigration(NDArray* array) {
+    if (array == nullptr || array->getDataBuffer() == nullptr) return 0;
+    auto* special = static_cast<int8_t*>(array->getDataBuffer()->special());
+    if (special == nullptr) return 0;
+#if defined(SD_VULKAN)
+    // A Vulkan special pointer is a VulkanMemoryPool allocation identity; the view offset
+    // stays in shape metadata and is never added to it.
+    return reinterpret_cast<long long>(special);
+#else
+    return reinterpret_cast<long long>(special + array->offset() * array->sizeOfT());
+#endif
+  }
+
+  // True if array is one of the plan's own staging buffers for ext[extIdx], in any
+  // device's table. Those live until the plan frees them; caller arrays carry no such
+  // guarantee once execute() returns.
+  bool isPlanOwnedStagingArray(int extIdx, const NDArray* array) const {
+    if (array == nullptr || extIdx < 0 || extIdx >= numExternalInputs_) return false;
+    if (placeholderStagingBuffers_ != nullptr && placeholderStagingBuffers_[extIdx] == array)
+      return true;
+    for (const auto& deviceTable : deviceStagingBuffers_) {
+      if (extIdx < static_cast<int>(deviceTable.second.size()) &&
+          deviceTable.second[extIdx] == array)
+        return true;
+    }
+    return false;
+  }
+
   // Plan-owned device buffers for variable (placeholder) external inputs.
   // When frozen, data is D2D-copied from the caller's external input into these
   // stable buffers. All GPU code paths (arg table build, capture, replay) resolve
@@ -3550,6 +4149,14 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   NDArray** effectiveExternals_ = nullptr;
   std::vector<int> cachedVariableExtIndices_;  // fast-path: only iterate variable inputs
   std::vector<bool> deviceWritePending_;        // per-input: JNI wrote staging directly, skip D2D overwrite
+  // per-input: bytes of a JNI device write still owed to the caller's own
+  // ext-input array. The borrowed NDArray* recorded by the previous execute()
+  // may be freed by now, so writeDeviceBuffer* never touches it; the next
+  // execute() applies these bytes while its inputs are live
+  // (applyPendingExternalDeviceWrites).
+  std::vector<std::vector<uint8_t>> pendingExtDeviceWrites_;
+  void queuePendingExternalDeviceWrite(int extIdx, const void* srcHost, long long numBytes);
+  void applyPendingExternalDeviceWrites(NDArray** externalInputs, int numExternalInputs);
 
   // Staleness detection state (used by verifyStagingNotStale)
   std::unordered_map<int, uint64_t> prevStepFingerprints_;  // ext idx → FNV-1a of device data
@@ -3644,6 +4251,10 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
 #ifdef SD_CUDA
   // Capture audit: per-op CUDA node contribution tracking
   std::vector<sd::cuda::CaptureAuditEntry> lastCaptureAudit_;
+  sd::cuda::CaptureAuditEntry buildSlotCaptureAudit(
+      int stepIndex, size_t nodesBefore, size_t nodesAfter,
+      NDArray** externalArrays, int numExt,
+      const std::vector<sd::cuda::CaptureAuditEntry>& priorAudit) const;
 #endif
 
   // Compilation audit: per-op compilation status for graph backends
@@ -3917,8 +4528,9 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   bool platformShouldKeepSegmentCache(const GraphSegment& seg) const;
   void platformPrecompileSegments(NDArray** externalInputs, int numExternalInputs);
   bool platformBindSegmentDevice(const GraphSegment& seg);
-  // Restore the plan-primary execution state (stream/workspace TLS + CUDA device) after a
-  // secondary-device segment bound by platformBindSegmentDevice. No-op for single-GPU segments.
+  // Leave this plan's innermost segment bound by platformBindSegmentDevice on this thread,
+  // restoring the plan-primary execution state (stream/workspace TLS + CUDA device) when the
+  // bind switched devices. Without a bound segment it does nothing.
   void platformRestoreSegmentDevice();
   // Migrate internal segment inputs to the segment's target device. Callers
   // must not dispatch a segment when a source pointer, destination allocation,
@@ -3938,6 +4550,104 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
    * Transfer/allocation failures throw; a wrong-device pointer is never published.
    */
   NDArray* platformGetOutputForDevice0(NDArray* arr, int slotIdx, int outputIdx);
+
+  // ── Multi-device primitives ────────────────────────────────────────────────
+  // graph/impl/NativeDynamicShapePlan_multidevice.cpp implements segment input
+  // migration, migration cleanup and requested-output delivery ONCE for every
+  // multi-device backend on top of the DspDeviceDispatch device/stream API.
+  // Each backend supplies only these device primitives (CUDA:
+  // impl/NativeDynamicShapePlan_cuda.cu, Vulkan: vulkan/NativeDynamicShapePlan.cpp).
+  struct DspResidency {
+    enum class Kind { UNKNOWN, DEVICE, HOST, MANAGED };
+    Kind kind = Kind::UNKNOWN;
+    int device = -1;  // owning device when kind == DEVICE
+  };
+  // Physical location of `pointer`. UNKNOWN for null or unregistered memory;
+  // any benign backend query error is cleared.
+  static DspResidency platformResidency(const void* pointer);
+  // Streams that can hold this execution's writes on the plan's primary device.
+  // While a segment on another device is bound, the plan's outermost switched
+  // binding holds them; otherwise they are the current device's DSP streams.
+  struct DspProducerStreams {
+    int device = -1;
+    void* execution = nullptr;
+    void* gap = nullptr;
+  };
+  DspProducerStreams platformPrimaryProducers() const;
+  // Orders the backend's transfer stream on sourceDevice (the current device;
+  // see platformTransferStream) after every write this plan issued there: the
+  // plan's own stream on that device, the primary execution/gap streams when
+  // sourceDevice is the primary device, and this thread's launch stream there.
+  // Device-side ordering only - the host never waits, and the whole device is
+  // never drained (another plan may be capturing on it). A cross-device copy
+  // that orders after the transfer stream (platformCopyAcrossDevices) therefore
+  // reads the producers' bytes. Returns an empty string on success, else the
+  // backend error.
+  std::string platformOrderSourceProducers(int sourceDevice, const DspProducerStreams& primary);
+  // Publishes a writable external's pending writes on the stream its producer
+  // ran on, so a following DataBuffer::memcpy orders after them. Throws when
+  // that stream is unavailable or capturing.
+  void platformPublishProducerWrites(DataBuffer* buffer, int sourceDevice,
+                                     const DspProducerStreams& primary);
+  // Makes the bound segment's streams on the current device wait for `buffer`'s
+  // last write (a cross-device replica the segment is about to read).
+  static void platformOrderTargetReaders(const DataBuffer* buffer);
+  // Orders `stream`'s later writes to `read` after the copy that read it into
+  // `written` (a writeback still reading a replica `stream` rewrites). That copy
+  // may have been issued on another device.
+  static void platformOrderStreamAfterWrite(const DataBuffer* written, const DataBuffer* read,
+                                            void* stream);
+  // Stream token for transfer-boundary work (DspThreadState): device switches must
+  // not carry the bound segment's device-specific DSP streams onto another device.
+  // nullptr when the backend resolves streams per device itself. Source-side
+  // coherence and materialization queued on it are ordered before a cross-device
+  // copy by platformCopyAcrossDevices (event ordering, never a host wait).
+  static void* platformTransferStream();
+  // Dense copy of `array` in `order`, computed on the current device.
+  static NDArray* platformMaterializeDense(NDArray* array, char order);
+  struct DspCrossDeviceCopy {
+    NDArray* destination = nullptr;  // prepared for write on destinationDevice
+    NDArray* source = nullptr;       // dense, prepared for read on sourceDevice
+    int destinationDevice = -1;
+    int sourceDevice = -1;
+    bool destinationOnDevice = false;  // false: host-resident failover memory
+    bool sourceOnDevice = false;
+    size_t bytes = 0;
+    // `source` is a platformMaterializeDense temporary whose fill must precede the copy.
+    bool sourceMaterialized = false;
+    // Bound host staging for non-peer device pairs (migration); delivery may use
+    // the backend's own routed transfer.
+    bool boundedStaging = true;
+    // The stream on destinationDevice that consumes `destination` (the bound
+    // segment's execution stream, or the primary execution stream for output
+    // delivery). The copy is issued on it when it belongs to destinationDevice;
+    // nullptr selects the backend's transfer stream there.
+    void* consumerStream = nullptr;
+    // A second consumer stream (the DSP gap stream); ordered after the copy too.
+    void* consumerGapStream = nullptr;
+    // The plan's primary producer streams (platformPrimaryProducers): the source
+    // producers that must not rewrite `source` before the copy has read it.
+    DspProducerStreams primary;
+  };
+  // Copies `bytes` across devices, stream-ordered end to end - the host never
+  // waits. The copy orders after the source-device transfer stream (which
+  // platformOrderSourceProducers ordered after the producers, and on which
+  // coherence/materialization ran) and after the destination's previous write
+  // event (reuse). Afterwards the destination's write event is recorded on the
+  // issuing stream, the consumer streams (and this thread's launch stream on
+  // destinationDevice) wait for it, and the plan's source-device producer
+  // streams wait for the copy before they can rewrite `source`. A materialized
+  // source also gets its write event recorded behind the copy, so freeing that
+  // temporary is stream-ordered. Leaves destinationDevice current.
+  // Returns an empty string on success, else the backend error.
+  std::string platformCopyAcrossDevices(const DspCrossDeviceCopy& copy);
+  // Retires a disposable migration temporary (or reusable migration copy) after
+  // `stream`, the segment execution stream that consumed it: records the
+  // buffer's write event there, so its stream-ordered free and the next copy
+  // into a reused buffer wait for the consumer on the GPU. No host wait.
+  // Returns an empty string on success, else the backend error.
+  static std::string platformRetireAfterStream(const DataBuffer* buffer, void* stream);
+
   bool platformShouldUseGraph(const GraphSegment& seg);
   // REMOVED: platformPreSegmentExec — was a parallel sync path that competed
   // with performPreReplaySync. All sync now goes through performPreReplaySync
@@ -4135,6 +4845,29 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
                     cudaStream_t prevCaptureStream,
                     const std::vector<SlotPhase>& savedSlotPhases,
                     void* stream, bool preserveCompiledBackend = false);
+
+  // Plan-owned non-blocking streams for segments bound to a device other than the one
+  // current at bind (multi-GPU sharding), plus one ordering event each; created on first bind.
+  static constexpr int kMaxSegmentDevices = 16;
+  cudaStream_t segmentDeviceStreams_[kMaxSegmentDevices] = {};
+  cudaEvent_t segmentDeviceEvents_[kMaxSegmentDevices] = {};
+  // *ownedStream_ on its own device, else this plan's segment stream for `device` (nullptr if none yet).
+  cudaStream_t segmentDeviceStream(int device) const;
+  // Stream-ordered copy of `bytes` from `src` (memory of srcDevice) into `dst`
+  // (memory of dstDevice), issued on dstStream (a stream of dstDevice; nullptr
+  // selects the per-thread stream there). A non-null srcStream (a stream of
+  // srcDevice) is a RAW producer: dstStream waits for it by event first. Same
+  // device: one async copy. Peer pairs: one peer copy (on a capturing dstStream
+  // both become graph nodes, as before). Other device pairs relay through a
+  // reusable per-thread pinned scratch: srcStream (nullptr: the per-thread
+  // stream of srcDevice) stages each chunk device-to-host after dstStream's
+  // prior work, dstStream waits for it by event and copies it in, and the next
+  // chunk/reuse waits for that copy - no host wait. When dstStream is capturing
+  // (capture setup only) the relay cannot hand off into it by event: it then
+  // runs on uncaptured per-thread streams and completes them once (counted by
+  // noteHostWait). Leaves dstDevice current.
+  cudaError_t dspOrderedCrossDeviceCopy(void* dst, int dstDevice, cudaStream_t dstStream, const void* src,
+                                        int srcDevice, cudaStream_t srcStream, size_t bytes);
 #endif
 
 #if defined(SD_VULKAN)
@@ -4159,6 +4892,10 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
     bool segmentViewAlias = false;  // Rehomed view publication of a segment output
     bool segmentInPlaceAlias = false;  // Exact-wrapper in-place output publication
     int aliasParentOutputSlotIdx = -1;  // Owner publication for either segment output alias
+    // State replica only: a slot of the consuming segment writes the external
+    // in place. A read-only consumer's replica holds no new bytes, so cleanup
+    // does not write it back.
+    bool segmentWritesState = true;
   };
   std::vector<MigratedInput> migratedInputs_;
   // Stable input storage baked into captured consumers. Key is device/source
@@ -4221,14 +4958,76 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   // device → (ext idx → last-seen live dev addr). mutable: REBOUND event-gating
   // bookkeeping updated by the const identity check.
   mutable std::unordered_map<int, std::unordered_map<int, void*>> managedExtLastLiveAddrs_;
+  // A drifted (REBOUND) device-managed external that the captured graph writes
+  // in place: replay writes the captured copy at bakedAddr, not the caller's
+  // live buffer. ensureAndSyncStagingBuffers queues it (and clears the entries
+  // of its device at the start of each staging pass); after a replay of
+  // [startSlot, endSlot] that contains one of its in-place writer slots,
+  // postReplayFixupRange calls flushReboundWritebacks, which marks the entry
+  // dirty (the captured copy now holds writes the live buffer lacks) and
+  // writes it back only once the range holding the LAST writer slot has
+  // replayed: one copy per call however many ranges write it. Later graph
+  // readers read the captured copy, so nothing else needs the live bytes
+  // earlier - except an eagerly executed accessor (platformExecuteSlot), the
+  // next staging pass (whose REBOUND refresh reads the live buffer) and the
+  // caller after the call (platformEndExecution); each of those publishes the
+  // dirty entries first (flushDirtyReboundWritebacks). Publishing clears the
+  // dirty bit, so every replayed write is copied back exactly once. Entries
+  // stay queued until the next staging pass. Skipped when a capture in this
+  // call re-baked the live address. No host wait.
+  struct PendingReboundWriteback {
+    int extIdx = -1;
+    NDArray* ext = nullptr;      // caller's live array (borrowed for this call)
+    void* bakedAddr = nullptr;   // captured base address the graph wrote
+    int device = -1;             // device the graph replays on
+    bool dirty = false;          // replayed writes not yet copied to the live buffer
+    cudaStream_t dirtyStream = nullptr;  // replay stream that produced them
+  };
+  std::vector<PendingReboundWriteback> pendingReboundWritebacks_;
+  // Post-replay: marks entries a writer in [startSlot, endSlot] dirtied and
+  // writes back those whose last writer slot is <= endSlot. Returns an empty
+  // string on success, else the failure detail.
+  std::string flushReboundWritebacks(cudaStream_t replayStream, int startSlot, int endSlot);
+  // Writes back every dirty entry (accessorSlot < 0) or the dirty entries
+  // whose external `accessorSlot` reads or writes, then makes orderStream (a
+  // stream of the caller's current device; may be null) wait for each
+  // published live buffer. Restores the caller's device.
+  std::string flushDirtyReboundWritebacks(int accessorSlot, cudaStream_t orderStream);
+  // Writes back the dirty entries whose live DataBuffer is one of `buffers`
+  // (the operands of an eager writer that runs outside the replayed graphs,
+  // e.g. the KV scatter), ordered into orderStream by event. No host wait.
+  std::string flushDirtyReboundWritebacksForBuffers(const std::vector<const DataBuffer*>& buffers,
+                                                    cudaStream_t orderStream);
+  // Shared body of the two flushes above: accessorSlot >= 0 selects by slot,
+  // a non-null `buffers` selects by live DataBuffer, neither selects all.
+  std::string flushSelectedDirtyReboundWritebacks(int accessorSlot,
+                                                  const std::vector<const DataBuffer*>* buffers,
+                                                  cudaStream_t orderStream);
+  // Publishes EVERY dirty entry before a capture, re-capture or arg-table
+  // re-record bakes live addresses: once re-baked, a captured copy's pending
+  // writes could no longer be identified. orderStream is an uncaptured stream
+  // of the current device (null: per-thread). Returns a failure detail when
+  // an entry cannot be published - an entry is never dropped here.
+  std::string publishDirtyReboundWritebacksBeforeCapture(cudaStream_t orderStream, const char* reason);
+  // Drops the dirty marks without copying (a failed execution's state is
+  // already invalid; its borrowed arrays must not be touched later). Returns
+  // how many dirty entries were dropped so the caller can surface it.
+  int discardDirtyReboundWritebacks();
+  // Copies one dirty entry's captured bytes to its live buffer on the entry's
+  // device and clears its dirty mark. Leaves entry.device current.
+  std::string writeBackReboundEntry(PendingReboundWriteback& entry);
+  // True while entry.bakedAddr is still the address its device's captures
+  // bake for entry.extIdx (no capture in this call re-baked the live buffer).
+  bool reboundBakedAddressCurrent(const PendingReboundWriteback& entry) const;
 #endif
   DataType kvScatterDtype_ = DataType::FLOAT32;
-  LongType* kvPositionDevice_ = nullptr;  // Device-accessible int64 position scalar (owned)
+  LongType* kvPositionDevice_ = nullptr;  // Caller-owned backend-resident int64 position scalar
+  sd::ops::helpers::KvScatterRuntime* kvScatterRuntime_ = nullptr;
   bool kvScatterConfigured_ = false;
 
   // Execute native KV scatter as a post-execution step.
   // Called from execute() after all phase dispatch completes.
-  void executeKvScatterPostExec(void* stream);
+  Status executeKvScatterPostExec(void* stream);
 
   // Release KV scatter resources (called from destructor and releaseGpuIntermediates)
   void releaseKvScatterResources();
@@ -4238,10 +5037,10 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   // collectBatchZeroTargets walks the segment's gap slots and builds the set
   // of output buffers that must be zeroed before CUDA graph capture. The
   // consumer is a cudaMemsetAsync loop in NativeDynamicShapePlan_gpubackend.cpp
-  // that runs outside capture (fill engines, no SM competition).
+  // that runs outside capture (fill engines, no SM competition). It is scratch
+  // that every collection overwrites; composite replay keeps its own copy in
+  // ReplaySchedule::gapPrezeroTargets.
   std::vector<BatchZeroEntry> batchZeroEntries_;
-  bool gapPrezeroTargetsCached_ = false;  // True after first collectBatchZeroTargets in frozen replay
-  int cachedGapPrezeroCount_ = 0;         // Cached count for fast path (avoids recompute)
 
   void collectBatchZeroTargets(const std::unordered_set<int>& gapSlots);
 

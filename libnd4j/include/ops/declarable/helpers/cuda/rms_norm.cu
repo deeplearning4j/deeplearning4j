@@ -17,7 +17,7 @@
  ******************************************************************************/
 
 #include <system/op_boilerplate.h>
-#if NOT_EXCLUDED(OP_rms_norm) || NOT_EXCLUDED(OP_skip_rms_norm) || NOT_EXCLUDED(OP_rms_norm_linear)
+#if NOT_EXCLUDED(OP_rms_norm) || NOT_EXCLUDED(OP_skip_rms_norm) || NOT_EXCLUDED(OP_rms_norm_linear) || NOT_EXCLUDED(OP_fused_rms_norm_swiglu)
 #include <algorithm>
 #include <stdexcept>
 #include <cuda_runtime.h>
@@ -36,20 +36,35 @@ namespace helpers {
 
 constexpr int RMS_WARP_SIZE = 32;
 
+static size_t rmsSharedMemoryPerBlock(LaunchContext* context) {
+    int maxShared = 0;
+    if (cudaDeviceGetAttribute(&maxShared, cudaDevAttrMaxSharedMemoryPerBlock, context->getDeviceID()) != cudaSuccess)
+        throw std::runtime_error("RMS normalization: cannot query shared memory limit");
+    return static_cast<size_t>(maxShared);
+}
+
 // All normalization kernels share the registered normalization/linear launch
 // family. Validate overrides before any launch; full warps are required by
 // device::blockReduceSum's shuffle mask.
 static dim3 rmsLaunchDims(LaunchContext* context) {
     dim3 dims = getLaunchDims("rms_norm_linear");
-    cudaDeviceProp prop;
-    if (cudaGetDeviceProperties(&prop, context->getDeviceID()) != cudaSuccess)
+    // Per-attribute queries: cudaGetDeviceProperties fills the whole struct and is far
+    // slower, and every normalization launch passes through here.
+    const int device = context->getDeviceID();
+    int maxGridX = 0;
+    int maxThreads = 0;
+    int maxBlockX = 0;
+    if (cudaDeviceGetAttribute(&maxGridX, cudaDevAttrMaxGridDimX, device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&maxThreads, cudaDevAttrMaxThreadsPerBlock, device) != cudaSuccess ||
+        cudaDeviceGetAttribute(&maxBlockX, cudaDevAttrMaxBlockDimX, device) != cudaSuccess)
         throw std::runtime_error("RMS normalization: cannot query device launch limits");
-    if (dims.x == 0 || dims.x > static_cast<unsigned int>(prop.maxGridSize[0]) ||
-        dims.y == 0 || dims.y > static_cast<unsigned int>(prop.maxThreadsPerBlock) ||
-        dims.y > static_cast<unsigned int>(prop.maxThreadsDim[0]) || dims.y % RMS_WARP_SIZE != 0)
+    if (dims.x == 0 || dims.x > static_cast<unsigned int>(maxGridX) ||
+        dims.y == 0 || dims.y > static_cast<unsigned int>(maxThreads) ||
+        dims.y > static_cast<unsigned int>(maxBlockX) || dims.y % RMS_WARP_SIZE != 0)
         throw std::invalid_argument("RMS normalization: invalid launch dimensions (full warps required)");
+    const size_t sharedPerBlock = rmsSharedMemoryPerBlock(context);
     const size_t requiredShared = size_t(dims.y / RMS_WARP_SIZE) * sizeof(double);
-    if (requiredShared > prop.sharedMemPerBlock || dims.z > prop.sharedMemPerBlock)
+    if (requiredShared > sharedPerBlock || dims.z > sharedPerBlock)
         throw std::invalid_argument("RMS normalization: insufficient shared memory");
     return dims;
 }
@@ -130,7 +145,7 @@ static void launchRmsNorm(LaunchContext* context, NDArray* input, NDArray* gamma
     if (!DebugHelper::inGraphCapture(stream)) DebugHelper::checkGlobalErrorCode("rmsNormKernel failed");
 }
 
-#if NOT_EXCLUDED(OP_rms_norm)
+#if NOT_EXCLUDED(OP_rms_norm) || NOT_EXCLUDED(OP_fused_rms_norm_swiglu)
 void rmsNorm(LaunchContext* context, NDArray* input, NDArray* gamma, NDArray* output, double epsilon) {
     if (input->isEmpty()) return;
     NDArray::prepareSpecialUse({output}, {input, gamma});
@@ -154,7 +169,7 @@ void skipRmsNorm(LaunchContext* context, NDArray* input, NDArray* skip, NDArray*
 }
 #endif
 
-#if NOT_EXCLUDED(OP_rms_norm_linear)
+#if NOT_EXCLUDED(OP_rms_norm_linear) || NOT_EXCLUDED(OP_fused_rms_norm_swiglu)
 // Decode: normalized activations remain in AccT shared memory. Weights and
 // gamma are read in their native dtypes, with no cast cache or weight copy.
 template <typename T, typename G, typename W>
@@ -196,12 +211,9 @@ static void rmsNormLinearLauncher(LaunchContext* context, NDArray* input, NDArra
     const LongType M = input->sizeAt(0), K = input->sizeAt(1), N = weight->sizeAt(1);
     dim3 dims = rmsLaunchDims(context);
     const size_t requiredShared = std::max<size_t>(dims.z, (K + dims.y / RMS_WARP_SIZE) * sizeof(AccT));
-    cudaDeviceProp prop;
-    if (cudaGetDeviceProperties(&prop, context->getDeviceID()) != cudaSuccess)
-        throw std::runtime_error("RMS normalization: cannot query shared memory limit");
     // Admission, not post-launch recovery: larger rows use the existing
     // normalization + BLAS algorithm without exceeding device shared memory.
-    if (M == 1 && K <= 8192 && requiredShared <= prop.sharedMemPerBlock) {
+    if (M == 1 && K <= 8192 && requiredShared <= rmsSharedMemoryPerBlock(context)) {
         NDArray::prepareSpecialUse({output}, {input, gamma, weight});
         auto* stream = context->getCudaStream();
         const unsigned int blocks = static_cast<unsigned int>(std::min<LongType>(dims.x, (N - 1) / dims.y + 1));

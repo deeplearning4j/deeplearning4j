@@ -31,6 +31,7 @@
 #include <system/common.h>
 #include <array/ArrayOptions.h>
 #include <helpers/shape.h>
+#include <limits>
 
 ////////////////////////////////////////////////////////////////////////
 void execSummaryStats(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x, void *extraParams, OpaqueNDArray z, bool biasCorrected) {
@@ -68,24 +69,39 @@ void execSummaryStatsTad(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x,
     auto dimensionData = dimension != nullptr ? reinterpret_cast<sd::LongType *>(dimension->buffer()) : nullptr;
     int dimensionLength = static_cast<int>(shape::length(dimension->shapeInfo()));
 
-    auto tadPack =
-        sd::ConstantTadHelper::getInstance().tadForDimensions(x->shapeInfo(), dimensionData, dimensionLength);
-    auto tadShapeInfo = tadPack->specialShapeInfo();
-    auto tadOffsets = tadPack->specialOffsets();
+    if (x->isEmpty()) {
+      // ConstantTadHelper::tadForDimensions throws "Cannot create TADs for empty array"
+      // unconditionally -- that guard must stay intact. The n==0 identity for both
+      // variance and standard deviation is NaN regardless of biasCorrected (see
+      // SummaryStatsData::variance/varianceBiasCorrected), so write it directly to every
+      // output element via the existing scalar-assign primitive (dtype-dispatched,
+      // stream-safe) instead of ever building a TAD pack or launching the TAD kernel.
+      // This is the legacy JNI path reached by Nd4j.exec(new Variance/StandardDeviation(
+      // x, z, ..., dims)) via NativeOpExecutioner.java's execSummaryStatsTad call --
+      // distinct from (and in addition to) the SameDiff/declarable LegacyStatsOp.cpp
+      // wrapper and the helpers/cuda/summaryStatReductions.cu CUSTOM_OP path.
+      double nanValue = std::numeric_limits<double>::quiet_NaN();
+      z->assign(nanValue);
+    } else {
+      auto tadPack =
+          sd::ConstantTadHelper::getInstance().tadForDimensions(x->shapeInfo(), dimensionData, dimensionLength);
+      auto tadShapeInfo = tadPack->specialShapeInfo();
+      auto tadOffsets = tadPack->specialOffsets();
 
-    auto lc = sd::LaunchContext::defaultContext();
-    NativeOpExecutioner::execSummaryStats(
-        lc, opNum,
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->buffer(),
-        x->shapeInfo(),
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->specialBuffer(),
-        sd::ConstantShapeHelper::getInstance().bufferForShapeInfo(x->shapeInfo())->special(),
-        extraParams,
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->buffer(),
-        z->shapeInfo(),
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->specialBuffer(),
-        sd::ConstantShapeHelper::getInstance().bufferForShapeInfo(z->shapeInfo())->special(),
-        dimensionData, dimensionLength, tadShapeInfo, tadOffsets, biasCorrected);
+      auto lc = sd::LaunchContext::defaultContext();
+      NativeOpExecutioner::execSummaryStats(
+          lc, opNum,
+          shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->buffer(),
+          x->shapeInfo(),
+          shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->specialBuffer(),
+          sd::ConstantShapeHelper::getInstance().bufferForShapeInfo(x->shapeInfo())->special(),
+          extraParams,
+          shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->buffer(),
+          z->shapeInfo(),
+          shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->specialBuffer(),
+          sd::ConstantShapeHelper::getInstance().bufferForShapeInfo(z->shapeInfo())->special(),
+          dimensionData, dimensionLength, tadShapeInfo, tadOffsets, biasCorrected);
+    }
 
     x->registerSpecialUse({z}, {x});
     dimension->registerSpecialUse({}, {dimension});

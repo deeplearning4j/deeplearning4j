@@ -30,6 +30,7 @@ import org.nd4j.shade.jackson.databind.ObjectMapper;
 import org.nd4j.shade.jackson.databind.node.ObjectNode;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.*;
@@ -84,6 +85,8 @@ public class HuggingFaceTokenizer implements Tokenizer {
     private static final String NATIVE_VERSION;
     private static final String NATIVE_LOAD_ERROR;
     private static final ObjectMapper JSON_MAPPER = new ObjectMapper();
+    private static final String GENERATION_CONFIG_FILE = "generation_config.json";
+    private static final String ABSENT_MARKER_SUFFIX = ".absent";
 
     static {
         boolean nativeAvailable = false;
@@ -227,7 +230,7 @@ public class HuggingFaceTokenizer implements Tokenizer {
 
         HuggingFaceTokenizer tokenizer = new HuggingFaceTokenizer(impl, config, tokenizerConfigJson, tokenizerJson);
         try {
-            File generationFile = new File(parentDir, "generation_config.json");
+            File generationFile = new File(parentDir, GENERATION_CONFIG_FILE);
             if (generationFile.isFile()) {
                 JsonNode root = new ObjectMapper().readTree(Files.readString(generationFile.toPath()));
                 // Model-owned generation metadata fills missing roles only. It does not
@@ -449,10 +452,34 @@ public class HuggingFaceTokenizer implements Tokenizer {
             // instantiate a tokenizer that encodes bytes but cannot honor the model's
             // special-token/chat-template configuration.
             ModelDownloader.download(baseUrl + "tokenizer_config.json", "tokenizer_config.json", repositoryCache);
+            downloadOptionalRepositoryFile(baseUrl, GENERATION_CONFIG_FILE, repositoryCache);
             return fromDirectory(repositoryCache);
-        } catch (java.io.IOException e) {
+        } catch (IOException e) {
             throw new TokenizerException("Failed to download the complete Hugging Face tokenizer from "
-                    + repositoryId + " (tokenizer.json and tokenizer_config.json are required)", e);
+                    + repositoryId + " (tokenizer.json and tokenizer_config.json are required; "
+                    + GENERATION_CONFIG_FILE + " is required when the repository publishes it)", e);
+        }
+    }
+
+    /**
+     * generation_config.json is optional in the Hugging Face layout, but when published it owns the
+     * BOS/PAD fill-ins and the complete terminal set (Gemma 4: {1, 106, 50}); skipping it silently
+     * drops stop tokens. Only a definitive Hub 404 records absence; authorization, network and
+     * integrity failures propagate. The marker keeps the cached repository loadable offline,
+     * mirroring the Hub client's .no_exist entries.
+     */
+    private static void downloadOptionalRepositoryFile(String baseUrl, String fileName, File repositoryCache)
+            throws IOException {
+        File absent = new File(repositoryCache, fileName + ABSENT_MARKER_SUFFIX);
+        if (absent.isFile()) {
+            return;
+        }
+        try {
+            ModelDownloader.download(baseUrl + fileName, fileName, repositoryCache);
+        } catch (ModelDownloader.RemoteFileNotFoundException notPublished) {
+            Files.createDirectories(repositoryCache.toPath());
+            Files.write(absent.toPath(), new byte[0]);
+            log.info("{} is not published at {}; recorded {}", fileName, baseUrl, absent.getName());
         }
     }
 
@@ -612,6 +639,11 @@ public class HuggingFaceTokenizer implements Tokenizer {
     @Override
     public String getChatTemplate() {
         return config != null ? config.getChatTemplate() : null;
+    }
+
+    @Override
+    public Boolean getConfiguredAddBosToken() {
+        return config != null ? config.getAddBosToken() : null;
     }
 
     @Override

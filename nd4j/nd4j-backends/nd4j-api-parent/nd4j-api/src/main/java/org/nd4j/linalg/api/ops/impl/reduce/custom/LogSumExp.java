@@ -22,11 +22,14 @@ package org.nd4j.linalg.api.ops.impl.reduce.custom;
 
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.util.SameDiffUtils;
 import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.factory.Nd4j;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -80,35 +83,48 @@ public class LogSumExp extends DynamicCustomOp {
 
 
     @Override
+    public void configureFromArguments() {
+        super.configureFromArguments();
+        // Deserialization restores the reduction axes only as integer arguments.
+        if (!iArguments.isEmpty()) {
+            this.dimensions = iArgs();
+        }
+        if (!tArguments.isEmpty()) {
+            this.keepDims = tArguments.get(0) != 0.0;
+        }
+    }
+
+    @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        // d/dx logsumexp(x) = softmax(x)
-        // dL/dx = dL/dz * softmax(x)  where z = logsumexp(x)
-        SDVariable softmax;
-        if(dimensions == null || dimensions.length == 0) {
-            if(args().length >= 2) {
-                // Dynamic dimensions from second input
-                softmax = sameDiff.nn().softmax(arg());
-            } else {
-                // Full reduction: softmax over flattened array
-                // Reshape to 1D, apply softmax, reshape back
-                SDVariable flatInput = sameDiff.reshape(arg(), -1);
-                SDVariable flatSoftmax = sameDiff.nn().softmax(flatInput);
-                softmax = sameDiff.reshape(flatSoftmax, sameDiff.shape(arg()));
-            }
-        } else {
-            // Reduce along specific dimensions - apply softmax along those dimensions
-            // For single dimension, use softmax directly
-            if(dimensions.length == 1) {
-                softmax = sameDiff.nn().softmax(arg(), (int) dimensions[0]);
-            } else {
-                // Multi-dimension: flatten those dims, softmax, unflatten
-                SDVariable flatInput = sameDiff.reshape(arg(), -1);
-                SDVariable flatSoftmax = sameDiff.nn().softmax(flatInput);
-                softmax = sameDiff.reshape(flatSoftmax, sameDiff.shape(arg()));
-            }
+        // dL/dx = dL/dz * exp(x - z), z = logsumexp(x): a softmax over the reduced axes.
+        // Without keepDims, dL/dz and z are expanded back to the input rank so they broadcast against x.
+        SDVariable gradOut = f1.get(0);
+        SDVariable out = outputVariable();
+        SDVariable axes = reductionAxes();
+        if (!keepDims && axes != null) {
+            gradOut = SameDiffUtils.reductionBroadcastableWithOrigShape(arg(0), axes, gradOut);
+            out = SameDiffUtils.reductionBroadcastableWithOrigShape(arg(0), axes, out);
         }
 
-        return Collections.singletonList(f1.get(0).mul(softmax));
+        SDVariable gradIn = gradOut.mul(sameDiff.math().exp(arg(0).sub(out)));
+        if (args().length > 1) {
+            return Arrays.asList(gradIn, sameDiff.zerosLike(arg(1)));
+        }
+        return Collections.singletonList(gradIn);
+    }
+
+    /**
+     * The axes the forward op reduces: the axis input, the integer arguments, or null for a
+     * full reduction (whose scalar output already broadcasts against the input).
+     */
+    private SDVariable reductionAxes() {
+        if (args().length > 1) {
+            return arg(1);
+        }
+        if (iArguments.isEmpty()) {
+            return null;
+        }
+        return sameDiff.constant(Nd4j.createFromArray(iArgs()));
     }
 
     @Override

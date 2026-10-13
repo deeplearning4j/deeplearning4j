@@ -22,7 +22,13 @@ package org.eclipse.deeplearning4j.llm.generation.kvcache;
 
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
+import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.impl.reduce.longer.MatchCondition;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.TopK;
+import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.linalg.indexing.NDArrayIndex;
+import org.nd4j.linalg.indexing.conditions.Conditions;
 
 import java.util.Collections;
 import java.util.HashSet;
@@ -78,8 +84,12 @@ public class AttentionSinkDetector {
     @Getter
     private final int warmupSteps;
 
-    /** Cumulative attention scores per position. */
-    private final double[] cumulativeScores;
+    /**
+     * Cumulative attention scores per position, DEVICE-resident {@code [maxSeqLen]} DOUBLE.
+     * Accumulated on the device every step; sink recomputation reads back only scalars (mean,
+     * candidate count) and the ids of at most {@code maxSinks} sinks.
+     */
+    private final INDArray cumulativeScores;
 
     /** Number of update steps performed. */
     private int stepCount;
@@ -106,7 +116,7 @@ public class AttentionSinkDetector {
         this.threshold = threshold;
         this.maxSinks = maxSinks;
         this.warmupSteps = warmupSteps;
-        this.cumulativeScores = new double[maxSeqLen];
+        this.cumulativeScores = Nd4j.zeros(DataType.DOUBLE, maxSeqLen);
         this.stepCount = 0;
         this.cachedSinkPositions = Collections.emptySet();
     }
@@ -135,8 +145,12 @@ public class AttentionSinkDetector {
                 : attentionWeights;
 
         long len = Math.min(weights.length(), maxSeqLen);
-        for (int i = 0; i < len; i++) {
-            cumulativeScores[i] += weights.getDouble(i);
+        if (len > 0) {
+            // Device accumulation: nothing is read back.
+            INDArray contribution = weights.get(NDArrayIndex.interval(0, len));
+            INDArray contributionD = contribution.castTo(DataType.DOUBLE);
+            cumulativeScores.get(NDArrayIndex.interval(0, len)).addi(contributionD);
+            if (contributionD != contribution) contributionD.close();
         }
 
         stepCount++;
@@ -172,7 +186,7 @@ public class AttentionSinkDetector {
      * Reset all state, clearing cumulative scores and detected sinks.
      */
     public void reset() {
-        java.util.Arrays.fill(cumulativeScores, 0.0);
+        cumulativeScores.assign(0.0);
         stepCount = 0;
         cachedSinkPositions = Collections.emptySet();
     }
@@ -194,7 +208,7 @@ public class AttentionSinkDetector {
         if (position < 0 || position >= maxSeqLen) {
             throw new IndexOutOfBoundsException("Position " + position + " out of range [0, " + maxSeqLen + ")");
         }
-        return cumulativeScores[position];
+        return cumulativeScores.getDouble(position);
     }
 
     @Override
@@ -216,12 +230,10 @@ public class AttentionSinkDetector {
             return;
         }
 
-        // Compute mean score across active positions
-        double sum = 0;
-        for (int i = 0; i < activeLen; i++) {
-            sum += cumulativeScores[i];
-        }
-        double mean = sum / activeLen;
+        INDArray active = cumulativeScores.get(NDArrayIndex.interval(0, activeLen));
+
+        // Mean score across active positions: one device reduction, one scalar.
+        double mean = active.meanNumber().doubleValue();
 
         if (mean <= 0) {
             cachedSinkPositions = Collections.emptySet();
@@ -230,48 +242,35 @@ public class AttentionSinkDetector {
 
         double sinkThreshold = mean * threshold;
 
-        // Collect all positions exceeding threshold, sorted by score descending
-        // We use a simple approach: collect candidates, sort, take top maxSinks
-        int[][] candidates = new int[activeLen][1];
-        double[] scores = new double[activeLen];
-        int numCandidates = 0;
+        // Candidates are the positions whose score exceeds the threshold. Every candidate
+        // outranks every non-candidate, so the top min(candidates, maxSinks) positions by
+        // score are exactly the sinks: a device count plus a device top_k, reading back one
+        // scalar and at most maxSinks ids.
+        INDArray countArr = Nd4j.getExecutioner().exec(
+                new MatchCondition(active, Conditions.greaterThan(sinkThreshold)));
+        long numCandidates = countArr.getLong(0);
+        countArr.close();
+        int numSinks = (int) Math.max(0, Math.min(numCandidates, maxSinks));
 
-        for (int i = 0; i < activeLen; i++) {
-            if (cumulativeScores[i] > sinkThreshold) {
-                candidates[numCandidates][0] = i;
-                scores[numCandidates] = cumulativeScores[i];
-                numCandidates++;
-            }
-        }
-
-        // Sort by score descending, take top maxSinks
         Set<Integer> sinks = new HashSet<>();
-        if (numCandidates <= maxSinks) {
-            for (int i = 0; i < numCandidates; i++) {
-                sinks.add(candidates[i][0]);
-            }
-        } else {
-            // Simple selection: find top maxSinks by iterating
-            boolean[] selected = new boolean[numCandidates];
-            for (int s = 0; s < maxSinks; s++) {
-                int bestIdx = -1;
-                double bestScore = Double.NEGATIVE_INFINITY;
-                for (int i = 0; i < numCandidates; i++) {
-                    if (!selected[i] && scores[i] > bestScore) {
-                        bestScore = scores[i];
-                        bestIdx = i;
-                    }
+        if (numSinks > 0) {
+            INDArray[] top = Nd4j.exec(new TopK(active, numSinks, true));
+            try {
+                for (long id : top[1].toLongVector()) {
+                    sinks.add((int) id);
                 }
-                if (bestIdx >= 0) {
-                    selected[bestIdx] = true;
-                    sinks.add(candidates[bestIdx][0]);
+            } finally {
+                for (INDArray out : top) {
+                    out.close();
                 }
             }
         }
 
         cachedSinkPositions = Collections.unmodifiableSet(sinks);
 
-        log.trace("Recomputed sinks: {} positions (threshold={:.2f}, mean={:.4f})",
-                sinks.size(), sinkThreshold, mean);
+        if (log.isTraceEnabled()) {
+            log.trace("Recomputed sinks: {} positions (threshold={}, mean={})",
+                    sinks.size(), String.format("%.2f", sinkThreshold), String.format("%.4f", mean));
+        }
     }
 }

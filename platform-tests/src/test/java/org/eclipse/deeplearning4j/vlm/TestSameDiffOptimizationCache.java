@@ -16,14 +16,21 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.nd4j.autodiff.samediff.SDVariable;
+import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.factory.Nd4j;
 
 import java.io.File;
-import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Collections;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class TestSameDiffOptimizationCache {
@@ -50,9 +57,7 @@ class TestSameDiffOptimizationCache {
         System.clearProperty("nd4j.optimizer.weightDtype");
         System.clearProperty("nd4j.optimizer.fp16");
         System.clearProperty("nd4j.optimizer.bf16");
-        Field field = optimizerFingerprintField();
-        previousFingerprint = (String) field.get(null);
-        field.set(null, TEST_FINGERPRINT);
+        previousFingerprint = SameDiffOptimizationCache.swapOptimizerFingerprintForTesting(TEST_FINGERPRINT);
     }
 
     @AfterEach
@@ -65,7 +70,7 @@ class TestSameDiffOptimizationCache {
         restoreProperty("nd4j.optimizer.weightDtype", previousWeightDtype);
         restoreProperty("nd4j.optimizer.fp16", previousFp16);
         restoreProperty("nd4j.optimizer.bf16", previousBf16);
-        optimizerFingerprintField().set(null, previousFingerprint);
+        SameDiffOptimizationCache.swapOptimizerFingerprintForTesting(previousFingerprint);
     }
 
     @Test
@@ -111,6 +116,52 @@ class TestSameDiffOptimizationCache {
                 SameDiffOptimizationCache.getOptimizedSdzCacheFile(source).getName());
     }
 
+    @Test
+    void optimizingReleasesTheGraphItSupersedes() {
+        INDArray weights = Nd4j.createFromArray(new float[][]{{1f, -2f}, {0.5f, 3f}, {-1f, 0.25f}});
+        INDArray bias = Nd4j.createFromArray(0.5f, -0.5f);
+        INDArray input = Nd4j.createFromArray(new float[][]{{1f, 2f, 3f}, {-1f, 0f, 4f}});
+        INDArray expected = input.mmul(weights).addRowVector(bias);
+
+        SameDiff sd = SameDiff.create();
+        SDVariable in = sd.placeHolder("in", DataType.FLOAT, -1, 3);
+        SDVariable w = sd.constant("w", weights.dup());
+        SDVariable b = sd.constant("b", bias.dup());
+        in.mmul(w).add("out", b);
+        sd.setOutputs("out");
+        INDArray supersededWeights = w.getArr();
+
+        SameDiff optimized = SameDiffOptimizationCache.optimizeWithCache(
+                sd, tempDir.resolve("model.onnx").toFile(), true);
+
+        assertNotSame(sd, optimized);
+        assertTrue(isReleased(supersededWeights),
+                "the graph the optimizer replaced still holds its weights");
+        assertEquals(expected, optimized.output(Collections.singletonMap("in", input), "out").get("out"));
+        optimized.close();
+    }
+
+    @Test
+    void graphReturnedUnoptimizedKeepsItsWeights() {
+        SameDiff sd = SameDiff.create();
+        SDVariable in = sd.placeHolder("in", DataType.FLOAT, -1, 3);
+        SDVariable w = sd.constant("w", Nd4j.createFromArray(new float[][]{{1f, -2f}, {0.5f, 3f}, {-1f, 0.25f}}));
+        SDVariable predicate = sd.constant("predicate", Nd4j.scalar(true));
+        // Switch/Merge frames are outside the optimizer's domain, so it hands this graph back as is.
+        SDVariable[] branches = sd.switchOp(in.mmul(w), predicate);
+        sd.merge("out", branches[0], branches[1]);
+        sd.setOutputs("out");
+        INDArray weights = w.getArr();
+
+        SameDiff result = SameDiffOptimizationCache.optimizeWithCache(
+                sd, tempDir.resolve("model.onnx").toFile(), true);
+
+        assertSame(sd, result);
+        assertFalse(isReleased(weights), "the graph handed back to the caller lost its weights");
+        assertSame(weights, result.getArrForVarName("w"));
+        result.close();
+    }
+
     private CacheFiles cacheFiles() throws Exception {
         File onnx = tempDir.resolve("model.onnx").toFile();
         File baseSdz = tempDir.resolve("model.sdz").toFile();
@@ -134,14 +185,12 @@ class TestSameDiffOptimizationCache {
         }
     }
 
-    private static File metaFile(File cacheFile) {
-        return new File(cacheFile.getParentFile(), cacheFile.getName() + ".meta");
+    private static boolean isReleased(INDArray array) {
+        return array.wasClosed() || array.data().wasClosed();
     }
 
-    private static Field optimizerFingerprintField() throws Exception {
-        Field field = SameDiffOptimizationCache.class.getDeclaredField("OPTIMIZER_FINGERPRINT");
-        field.setAccessible(true);
-        return field;
+    private static File metaFile(File cacheFile) {
+        return new File(cacheFile.getParentFile(), cacheFile.getName() + ".meta");
     }
 
     private static class CacheFiles {

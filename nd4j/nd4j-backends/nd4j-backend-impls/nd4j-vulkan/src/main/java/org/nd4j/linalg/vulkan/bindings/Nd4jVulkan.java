@@ -229,19 +229,19 @@ public static native @MemberGetter int HAVE_ONEDNN();
 public static final int HAVE_ONEDNN = HAVE_ONEDNN();
 public static final int HAVE_ARMCOMPUTE = 0;
 public static final int HAVE_CUDNN = 0;
-public static final int HAVE_OPENBLAS = 1;
-public static final int HAVE_FLATBUFFERS = 0;
+public static final int HAVE_OPENBLAS = 0;
+public static final int HAVE_FLATBUFFERS = 1;
 public static final int HAVE_TRITON = 0;
 public static final int HAVE_TRITON_CPU = 0;
-public static final int HAVE_MLIR = 0;
+public static final int HAVE_MLIR = 1;
 public static final int HAVE_MLX = 0;
 public static final int HAVE_NNAPI = 0;
 public static final int HAVE_CUTLASS = 0;
 public static final int HAVE_OPENVINO = 0;
 
-public static final String SD_LIBRARY_NAME = "nd4jcpu";
-public static final String OPENBLAS_PATH = "/home/agibsonccc/.javacpp/cache/openblas-0.3.31-1.5.13-linux-arm64.jar/org/bytedeco/openblas/linux-arm64";
-// #define DEFAULT_ENGINE samediff::ENGINE_CPU
+public static final String SD_LIBRARY_NAME = "nd4jvulkan";
+public static final String OPENBLAS_PATH = "@OPENBLAS_PATH@";
+// #define DEFAULT_ENGINE samediff::ENGINE_VULKAN
 
 // Type system configuration - populated by CMake TypeValidation system
 public static final int SD_SELECTIVE_TYPES = 0;
@@ -414,6 +414,8 @@ public static final int
   public native void setUseONEDNN(@Cast("bool") boolean v);
   public native @Cast("bool") boolean isUseMPS();
   public native void setUseMPS(@Cast("bool") boolean v);
+  public native @Cast("bool") boolean isUseAccelerate();
+  public native void setUseAccelerate(@Cast("bool") boolean v);
 
   // --- Threading ---
   public native int maxThreads();
@@ -556,6 +558,25 @@ public static final int
   public native @Cast("int64_t") long moduleResidencyWarnFireCount();
   public native void incrementModuleResidencyWarnFireCount();
   public native void clearModuleResidencyWarnFireCount();
+  public native @Cast("int64_t") long moduleResidencyWarnEpoch();
+  public native @Cast("int64_t") long moduleEvictionCount();
+  public native @Cast("int64_t") long moduleEvictedBytes();
+  public native @Cast("int64_t") long moduleReloadCount();
+  public native @Cast("int64_t") long modulePinnedOverBudgetCount();
+  public native void recordModuleEviction(@Cast("int64_t") long bytes);
+  public native void recordModuleReload();
+  public native void incrementModulePinnedOverBudgetCount();
+  public native @Cast("int64_t") long moduleCompileCount();
+  public native @Cast("int64_t") long moduleDiskLoadCount();
+  public native @Cast("int64_t") long moduleSharedHitCount();
+  public native void recordModuleCompile();
+  public native void recordModuleDiskLoad();
+  public native void recordModuleSharedHit();
+  // Zeroes the LRU counters and the module-source counters (compiles, disk
+  // loads, shared hits). Shares the warn epoch with
+  // clearModuleResidencyWarnFireCount(): bumping it re-arms the
+  // pinned-over-budget latches too, so a test can observe a fresh crossing.
+  public native void clearModuleEvictionCounters();
   public native @Cast("bool") boolean batchPreloadModules();
   public native void setBatchPreloadModules(@Cast("bool") boolean v);
   public native @Cast("bool") boolean cooperativeLaunch();
@@ -801,6 +822,12 @@ public static final int
   public native void setFreezeMergeSegments(@Cast("bool") boolean v);
   public native @Cast("bool") boolean freezeRecompile();
   public native void setFreezeRecompile(@Cast("bool") boolean v);
+
+  // --- autoregressive_decode MTP multi-row commit ---
+  // Read by every autoregressive_decode call (CPU, CUDA, Vulkan-via-CPU loop) when it builds its
+  // decode config, so a change applies to the next decode call, not to one already running.
+  public native @Cast("bool") boolean mtpMultiRowCommit();
+  public native void setMtpMultiRowCommit(@Cast("bool") boolean v);
 
   // --- Capture buffer pool ---
   public native @Cast("bool") boolean capturePoolEnabled();
@@ -1401,6 +1428,8 @@ public static final int
   public native void setUseONEDNN(@Cast("bool") boolean v);
   public native @Cast("bool") boolean isUseMPS();
   public native void setUseMPS(@Cast("bool") boolean v);
+  public native @Cast("bool") boolean isUseAccelerate();
+  public native void setUseAccelerate(@Cast("bool") boolean v);
   public native @Cast("sd::DataType") int defaultFloatDataType();
   public native void setDefaultFloatDataType(@Cast("sd::DataType") int dtype);
   public native @Cast("bool") boolean precisionBoostAllowed();
@@ -1643,8 +1672,8 @@ public static final int
   public native void setDspFp16Compute(@Cast("bool") boolean v);
   
   
-  
-  
+  public native @Cast("bool") boolean cublasCaptureWorkspace();
+  public native void setCublasCaptureWorkspace(@Cast("bool") boolean v);
   public native @Cast("bool") boolean dspCastSinkMatmul();
   public native void setDspCastSinkMatmul(@Cast("bool") boolean v);
   public native @Cast("bool") boolean dspGapTensorCores();
@@ -1789,6 +1818,27 @@ public static final int
 
 // #ifndef __JAVACPP_HACK__
 // #endif  // __JAVACPP_HACK__
+/**
+ * Declared and defined in graph/impl/NativeDynamicShapePlan.cpp. Mirrors
+ * notifyFrozenPinTrackerOfDestruction (see array/impl/DataBuffer.cpp): tells
+ * the frozen-pin registry that this buffer's OWNER released it (dbClose() /
+ * dbFreeBuffersOnly() / dbFreeBuffersOnStream() / InteropDataBuffer's
+ * direct-delete fallback) while one or more frozen NativeDynamicShapePlan
+ * contexts still pin it -- i.e. releaseForOwner() below deferred the real
+ * free to removeFrozenRef()'s drain-to-zero path instead of performing it
+ * synchronously. Without this, a plan whose replay trusts the pin never
+ * learns the owner is gone until the (now indefinitely deferred) destructor
+ * eventually runs, and keeps replaying over memory whose content/identity
+ * contract the owner already relinquished.
+ *
+ * Must NEVER dereference {@code db} -- by the time this is called, a racing
+ * removeFrozenRef() on another thread may already be draining the frozen-ref
+ * count to zero and deleting it; only the pointer VALUE is recorded.
+ *
+ * Shared declaration for the buffer owner-release path and the plan registry.
+ * The notification is made outside the buffer mutex and never touches storage.
+ */
+@Namespace("sd") public static native void notifyFrozenPinTrackerOfOwnerRelease(DataBuffer db);
 
 @Namespace("sd") @NoOffset public static class DataBuffer extends Pointer {
     static { Loader.load(); }
@@ -1804,6 +1854,13 @@ public static final int
         return new DataBuffer((Pointer)this).offsetAddress(i);
     }
 
+  /**
+   * Which release releaseForOwner() was asked to perform. Recorded so a
+   * deferred release (buffer still pinned by a frozen plan) can be replayed
+   * later, from removeFrozenRef(), exactly as the original caller requested.
+   */
+  /** enum class sd::DataBuffer::ReleaseKind */
+  public static final int CLOSE = 0, FREE_GPU_ONLY = 1, FREE_GPU_ON_STREAM = 2;
 
   public native void deleteBuffers();
 
@@ -1904,6 +1961,9 @@ public static final int
   public native void recordSpecialWriteEvent(Pointer stream);
   public native void clearSpecialWriteEvent();
 
+// #ifndef __JAVACPP_HACK__
+// #endif
+
   public native void allocatePrimary();
   public native void allocateSpecial();
 
@@ -1913,6 +1973,9 @@ public static final int
   public native void readSpecial();
   public native @Cast("bool") boolean isPrimaryActual();
   public native @Cast("bool") boolean isSpecialActual();
+
+// #ifndef __JAVACPP_HACK__
+// #endif
 
   public native void expand(@Cast("const uint64_t") long size);
 
@@ -1929,10 +1992,20 @@ public static final int
    * prevent invalidating baked-in GPU addresses used by frozen replay.
    */
   public native void addFrozenRef();
+// #ifndef __JAVACPP_HACK__
+// #endif
 
   /**
    * Decrement the frozen plan reference count. Call during
    * releaseGpuIntermediates() when the frozen plan is torn down.
+   *
+   * If this call drains the count to zero, no lifetime refs remain, AND a
+   * releaseForOwner() call deferred release while pinned, this call
+   * performs that deferred release (and {@code delete}s this object — see
+   * releaseForOwner()) before returning. Safe to call on an object that may
+   * be deleted as a result: the caller must not touch this DataBuffer again
+   * after calling removeFrozenRef() unless it already knows no release is
+   * pending (e.g. it never called/observed releaseForOwner()).
    */
   public native void removeFrozenRef();
 
@@ -1941,6 +2014,94 @@ public static final int
    * @return true if frozen ref count &gt; 0
    */
   public native @Cast("bool") boolean isFrozenPlanRegistered();
+
+  /**
+   * removeFrozenRef()'s deferred drain-to-zero path (see below) performs the
+   * owner's release long after the original releaseForOwner() call returned
+   * {@code false} -- by then the backend's dbClose()/dbFreeBuffersOnly()/
+   * dbFreeBuffersOnStream() wrapper has already returned, so it cannot record
+   * the free into its own local "deleted"/"freed bytes" counters the way it
+   * does for the synchronous (not-frozen) case. Without this, a buffer whose
+   * free was deferred past a frozen plan is permanently invisible to
+   * dbCloseGetDiagnostics() even though it genuinely was freed, which is both
+   * a false negative for lifecycle tests asserting on that counter and a
+   * blind spot for anyone using it to track down a leak.
+   *
+   * removeFrozenRef() calls recordOwnerRelease() exactly once, right before
+   * deleting itself, for every deferred release it performs. Each backend's
+   * dbCloseGetDiagnostics() adds ownerReleaseDeletedCount()/
+   * ownerReleaseFreedBytes() into the same public slots (7/8) it already
+   * reports its own synchronous-path counters through, and
+   * dbCloseResetDiagnostics() resets both sides together. The counters are
+   * plain statics (one instance per backend .so, exactly like the local
+   * g_dbClose* atomics they complement) -- never atomics in the class
+   * interface itself, so this stays JavaCPP-parse-safe.
+   */
+  public static native void recordOwnerRelease(@Cast("sd::LongType") long bytes);
+  public static native @Cast("int64_t") long ownerReleaseDeletedCount();
+  public static native @Cast("int64_t") long ownerReleaseFreedBytes();
+  public static native void resetOwnerReleaseStats();
+
+  /**
+   * Backend-neutral host-read counter: one tick (and its byte count) for every
+   * device-to-host copy that refreshes a DataBuffer's host (primary) copy from its
+   * device (special) copy -- the point where a host read of device data actually
+   * costs a transfer and a wait. CUDA and Vulkan record it in syncToPrimary right
+   * after the copy completes; the CPU backend has no device copy, never performs a
+   * D2H, and therefore never records one. Process-wide, monotonic until reset;
+   * plain statics for the same JavaCPP reason as the owner-release counters above.
+   *
+   * A transfer always moves the WHOLE buffer, whatever view triggered it, so {@code elements}
+   * is the buffer's element count. A read of at least hostWideReadThreshold() elements
+   * is additionally counted as a "wide" read: callers that must never pull a whole row
+   * (e.g. a vocabulary logits row) to the host set the threshold to that row width and
+   * assert on hostWideReadCount(), which small scalar / top-k readbacks never reach.
+   * The threshold defaults to "never" (INT64 max).
+   *
+   * Exposed through NativeOps (dbHostReadCount/dbHostReadBytes/dbHostWideReadCount/
+   * dbSetHostWideReadThreshold/dbResetHostReadStats) and the Java
+   * org.eclipse.deeplearning4j.nd4j.diagnostics.HostReadCounter.
+   */
+  public static native void recordHostRead(@Cast("sd::LongType") long bytes, @Cast("sd::LongType") long elements);
+  public static native @Cast("int64_t") long hostReadCount();
+  public static native @Cast("int64_t") long hostReadBytes();
+  public static native @Cast("int64_t") long hostWideReadCount();
+  public static native void setHostWideReadThreshold(@Cast("sd::LongType") long elements);
+  public static native void resetHostReadStats();
+
+  /**
+   * Single entry point for every path where the Java owner relinquishes this
+   * buffer and the native wrapper object itself is about to be deleted:
+   * dbClose / dbFreeBuffersOnly / dbFreeBuffersOnStream's owner-release
+   * callers (CPU/CUDA/Vulkan), and InteropDataBuffer's direct-delete
+   * destructor fallback.
+   *
+   * throwIfFrozen()'s guard exists to stop IDENTITY MUTATION (reallocate,
+   * expand, migrate, setSpecial/setPrimaryBuffer, replaceSpecialBuffer)
+   * during frozen-phase execution, because that would invalidate baked-in
+   * GPU addresses a frozen plan's replay still uses. Owner release is not
+   * that: nobody can execute the plan with this buffer's owner gone except
+   * the plan itself (which is either mid-teardown or still alive holding
+   * the pin) -- so instead of throwing, the free (and the {@code delete} the
+   * caller would otherwise perform) is deferred until the pin drains to
+   * zero.
+   *
+   * If no frozen or lifetime references retain this buffer, performs {@code kind}'s release
+   * synchronously (deleteBuffers() for CLOSE, the no-throw core of
+   * freeGpuOnly()/freeGpuOnStream() otherwise) and returns true -- the
+   * caller proceeds exactly as before (e.g. {@code delete db}).
+   *
+   * If frozen or lifetime references remain, records the request
+   * and returns false WITHOUT freeing anything, WITHOUT throwing, and
+   * WITHOUT leaving any native error context set. The caller MUST NOT
+   * touch or delete this object again -- ownership of the eventual free
+   * (and {@code delete this}) has transferred to the last frozen/lifetime ref drain.
+   *
+   * The existing buffer mutex serializes owner-release publication and both
+   * reference counts. Actual storage release and deletion occur outside it.
+   */
+  public native @Cast("bool") boolean releaseForOwner(@Cast("sd::DataBuffer::ReleaseKind") int kind, Pointer stream/*=nullptr*/);
+  public native @Cast("bool") boolean releaseForOwner(@Cast("sd::DataBuffer::ReleaseKind") int kind);
   public native void syncToSpecial(@Cast("const bool") boolean forceSync/*=false*/);
   public native void syncToSpecial();
 
@@ -2547,6 +2708,7 @@ public static final int
   ENGINE_ACCELERATE = 11,  // Apple Accelerate framework
   ENGINE_ONEDNN = 12,      // Intel oneDNN (MKL-DNN) backend
   ENGINE_ARM = 13,         // ARM Compute Library backend
+  ENGINE_MLIR = 14,        // MLIR-compiled CPU helpers (platform/mlir)
   ENGINE_ANY = 99;          // Let system choose best available
 
 /**
@@ -2809,6 +2971,19 @@ public native void setGraphContextCudaContext(org.nd4j.nativeblas.OpaqueContext 
                                               Pointer allocationPointer);
 public native org.nd4j.nativeblas.OpaqueRandomGenerator getGraphContextRandomGenerator(org.nd4j.nativeblas.OpaqueContext ptr);
 
+/**
+ * Bind (or unbind) a framework random generator to an op context for one eager execution.
+ * Call after the context's T/B arguments are set. When the op registered under {@code opHash}
+ * consumes random state for these arguments (OP_TRAIT_STATEFUL honoring its argument gate,
+ * e.g. dot_product_attention_v2 dropout; LegacyRandomOp and every distribution op included),
+ * the context draws from and advances {@code rng} in place, so no state is copied in or out: on CUDA
+ * a generator with a device-resident copy is read and advanced on the device without a host
+ * round-trip. Otherwise the context is unbound and the op never touches {@code rng}.
+ * Returns 1 when bound, 0 when unbound (not a random op, gate closed, unknown op or null rng).
+ */
+public native int bindGraphContextRandomGenerator(org.nd4j.nativeblas.OpaqueContext ptr, @Cast("sd::LongType") long opHash,
+                                                  org.nd4j.nativeblas.OpaqueRandomGenerator rng);
+
 public native void shuffle(@Cast("sd::Pointer*") PointerPointer extras,
                            @ByVal org.nd4j.nativeblas.OpaqueNDArrayArr x,
                            @ByVal org.nd4j.nativeblas.OpaqueNDArrayArr z,
@@ -2847,10 +3022,33 @@ public native Pointer getOpaqueNDArrayBuffer(@ByVal org.nd4j.nativeblas.OpaqueND
 
 public native Pointer getOpaqueNDArraySpecialBuffer(@ByVal org.nd4j.nativeblas.OpaqueNDArray array);
 
+// Borrowed pointers that never synchronize or migrate the underlying DataBuffer.
+public native Pointer getOpaqueNDArrayPrimaryBufferNoSync(@ByVal org.nd4j.nativeblas.OpaqueNDArray array);
+public native Pointer getOpaqueNDArraySpecialBufferNoSync(@ByVal org.nd4j.nativeblas.OpaqueNDArray array);
+
 public native @ByVal @Name("createOpaqueNDArray") org.nd4j.nativeblas.OpaqueNDArray create(org.nd4j.nativeblas.OpaqueDataBuffer shapeInfo,
                                                 org.nd4j.nativeblas.OpaqueDataBuffer buffer,
                                                 org.nd4j.nativeblas.OpaqueDataBuffer specialBuffer,
                                                 @Cast("sd::LongType") long offset);
+
+/**
+ * sd::NDArray::dup(order, false) on every backend: a new array with its own storage holding {@code array}'s values in
+ * {@code order} ('c', 'f', or 'a' to keep {@code array}'s order). An empty {@code array} yields the canonical rank-0 empty array.
+ * The caller owns the result and frees it with deleteNDArray. On failure (a null array, a failed copy) returns
+ * null and sets the error context (lastErrorCode/lastErrorMessage).
+ */
+public native @ByVal org.nd4j.nativeblas.OpaqueNDArray dupNDArray(@ByVal org.nd4j.nativeblas.OpaqueNDArray array, char order);
+/**
+ * sd::NDArray::assign: copies {@code source}'s values into {@code target} through the backend's assign kernel. On failure
+ * (a null array, incompatible shapes or types) sets the error context.
+ */
+public native void assignNDArray(@ByVal org.nd4j.nativeblas.OpaqueNDArray target, @ByVal org.nd4j.nativeblas.OpaqueNDArray source);
+/**
+ * sd::NDArray::syncToHost: makes {@code array}'s primary (host) buffer current, copying from the device when only the
+ * device side holds the latest values (a no-op on CPU). getOpaqueNDArrayBuffer then reads current values. On
+ * failure (a null array, a failed copy) sets the error context.
+ */
+public native void syncNDArrayToHost(@ByVal org.nd4j.nativeblas.OpaqueNDArray array);
 
 
 public native @Cast("sd::Pointer") Pointer loadNpyFromHeader(@Cast("sd::Pointer") Pointer data);
@@ -2934,6 +3132,17 @@ public native void toggleOpTrace(@Cast("bool") boolean opTrace);
 public native void purgeOpTrace();
 public native void printOpTrace();
 public native void copyBuffer(org.nd4j.nativeblas.OpaqueDataBuffer target, long n,  org.nd4j.nativeblas.OpaqueDataBuffer from, long fromOffset, long targetOffset);
+// Layout-preserving storage copy from the ORIGINAL DataBuffer. Offsets/count are
+// elements; n==0 means the remaining view length. Dense views allow partial ranges.
+// Whole nonnegative-stride views copy their reachable storage span (including holes),
+// so the destination must use the SAME strides and hold that span. Partial strided
+// ranges and negative strides fail; no gather, sync or migration is performed. Returns 0 on
+// success, -1 with the native error context on invalid storage/range or CUDA failure.
+// Callers must retain the NDArray and its owner through enqueue, and every captured
+// allocation owner through graph lifetime. Eager owning-DataBuffer release is
+// copy-event ordered; borrowed workspace reuse is ordered by the workspace generation ledger.
+public native int copyBufferFromNDArray(org.nd4j.nativeblas.OpaqueDataBuffer target, @Cast("sd::LongType") long n, @ByVal org.nd4j.nativeblas.OpaqueNDArray from,
+                                       @Cast("sd::LongType") long fromOffset, @Cast("sd::LongType") long targetOffset);
 public native int contextNumInputs(Pointer contextPointer);
 public native int contextNumOutputs(Pointer contextPointer);
 public native int numInputs(Pointer execTrace);
@@ -3187,6 +3396,17 @@ public native @Cast("sd::Pointer") Pointer getConstantShapeBufferPrimary(@ByVal 
 public native @Cast("sd::Pointer") Pointer getConstantShapeBufferSpecial(@ByVal org.nd4j.nativeblas.OpaqueConstantShapeBuffer dbf);
 
 /**
+ * Get the current manual reference count of a ConstantShapeBuffer (test/debug hook).
+ * Exists so Java-side tests can prove that repeatedly resolving the same shape through
+ * ConstantShapeHelper (e.g. via createShapeInfo) does not grow this count without bound -
+ * see ConstantShapeHelper.cpp's pinAndExtractPrimary() for the corresponding native-side fix.
+ *
+ * @param dbf The ConstantShapeBuffer to query
+ * @return current reference count, or -1 if dbf is null or fails validity check
+ */
+public native int getConstantShapeBufferRefCount(@ByVal org.nd4j.nativeblas.OpaqueConstantShapeBuffer dbf);
+
+/**
  * Get the stack trace for a ConstantShapeBuffer as a string.
  * Returns the allocation stack trace if functrace is enabled, empty string otherwise.
  * This is useful for debugging shape buffer lifecycle issues.
@@ -3304,6 +3524,35 @@ public native void dbMigrate(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
  */
 public native void dbAsyncCrossDeviceCopy(org.nd4j.nativeblas.OpaqueDataBuffer dstBuffer, org.nd4j.nativeblas.OpaqueDataBuffer srcBuffer, Pointer dstStream);
 
+/**
+ * Test hook: records one DataBuffer transfer under CUDA stream capture, then replays it.
+ *
+ * Captures {@code operation} onto a new stream of {@code captureDevice} (for operation 7, that device's per-thread stream)
+ * with the calling thread's capture state set
+ * the way the DSP capture paths set it: a pinned capture host workspace and, for operations 4 and 5 only, a
+ * device workspace the hook owns, so every other special the operation writes must already be allocated.
+ * Instantiates the graph and launches it {@code launches} times. Before each launch after the first, {@code refillBuffer}
+ * (when non-null) is copied eagerly into the source for operations 0, 1, 6 and 7, otherwise into the destination.
+ * Before every launch both buffers' host copies are overwritten with 0x5A bytes, so a replay that re-reads
+ * host memory instead of its capture-time snapshot writes garbage. Replays re-read a device-actual source;
+ * host data is recorded as a snapshot taken at capture. Afterwards the destination's special holds the
+ * result, and the source's host copy holds the overwrite pattern.
+ *
+ * Operations: 0 = DataBuffer::memcpy(dst, src), 1 = dst.copyBufferFrom(src), 2 = dst.setToZeroBuffers(),
+ * 3 = dst.syncToSpecial(), 4 = a DataBuffer built from src.primary() by the host-data constructor (its special
+ * comes from the device workspace; copyBufferFromHost uploads src's length, which must not exceed dst's), then
+ * DataBuffer::memcpy(dst, it), 5 = dst.expand(src's length) into the device workspace; src only supplies that
+ * length, which must exceed dst's. After an expansion the hook moves dst out of the workspace with one more,
+ * eager, expansion, so dst ends one element longer. 6 = memcpyAsync(dst.special(), src.special()) of src's
+ * length, which must not exceed dst's, as a device-to-device copy onto the capture stream, 7 = operation 6
+ * captured on cudaStreamPerThread, so memcpyAsync receives the per-thread handle. src is unused for 2 and 3.
+ *
+ * Restores the calling thread's device. Throws, naming the failing step; a failure after an expansion was
+ * captured leaves dst pointing into the freed workspace, so it may only be released. CUDA only: other
+ * backends throw.
+ */
+public native void dbCaptureAndReplay(org.nd4j.nativeblas.OpaqueDataBuffer dstBuffer, org.nd4j.nativeblas.OpaqueDataBuffer srcBuffer, org.nd4j.nativeblas.OpaqueDataBuffer refillBuffer, int captureDevice, int operation, int launches);
+
 public native void dbTickHostRead(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
 public native void dbTickHostWrite(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
 public native void dbTickDeviceRead(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
@@ -3317,12 +3566,139 @@ public native void dbCloseGetDiagnostics(@Cast("sd::LongType*") LongPointer outS
 public native void dbCloseGetDiagnostics(@Cast("sd::LongType*") LongBuffer outStats);
 public native void dbCloseGetDiagnostics(@Cast("sd::LongType*") long[] outStats);
 public native void dbCloseResetDiagnostics();
+/**
+ * Backend-neutral host-read counter (sd::DataBuffer::recordHostRead): every device-to-host
+ * refresh of a DataBuffer's host copy, its byte total, and the reads of at least the
+ * configured element count ("wide" reads; <= 0 switches wide counting off). The CPU backend
+ * has no device copy and never records a read.
+ */
+public native @Cast("sd::LongType") long dbHostReadCount();
+public native @Cast("sd::LongType") long dbHostReadBytes();
+public native @Cast("sd::LongType") long dbHostWideReadCount();
+public native void dbSetHostWideReadThreshold(@Cast("sd::LongType") long elements);
+public native void dbResetHostReadStats();
 public native int dbDeviceId(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
 public native void dbSetDeviceId(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer, int deviceId);
 public native int dbLocality(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer);
 @org.bytedeco.javacpp.annotation.NoDeallocator public native org.nd4j.nativeblas.OpaqueDataBuffer dbCreateView(org.nd4j.nativeblas.OpaqueDataBuffer dataBuffer, @Cast("sd::LongType") long length);
 @org.bytedeco.javacpp.annotation.NoDeallocator public native org.nd4j.nativeblas.OpaqueDataBuffer dbAllocateDataBuffer(@Cast("sd::LongType") long elements, int dataType, @Cast("bool") boolean allocateBoth);
 @org.bytedeco.javacpp.annotation.NoDeallocator public native org.nd4j.nativeblas.OpaqueDataBuffer dbCreateExternalDataBuffer(@Cast("sd::LongType") long elements, int dataType, @Cast("sd::Pointer") Pointer primary, @Cast("sd::Pointer") Pointer special);
+
+/**
+ * DataBuffer::copyBufferFrom: copies {@code bytes} (0 = as many as both buffers hold after their offsets) from the
+ * source, starting {@code sourceOffset} elements in, into the target, starting {@code targetOffset} elements in. A closed
+ * source copies nothing; a closed target throws.
+ */
+public native void dbCopyBufferFrom(org.nd4j.nativeblas.OpaqueDataBuffer target, org.nd4j.nativeblas.OpaqueDataBuffer source, @Cast("sd::LongType") long bytes,
+                                    @Cast("sd::LongType") long targetOffset, @Cast("sd::LongType") long sourceOffset);
+
+/**
+ * Test hooks for the DataTransferManager, on every backend (CUDA, CPU, Vulkan); where the backends differ is
+ * noted below.
+ *
+ * Each hook runs one manager call on the calling thread inside {@code scope}: 0 = none, 1 = a thread-local CUDA
+ * stream capture on cudaStreamPerThread that is ended and discarded after the call (the hook throws if the
+ * capture cannot begin or end cleanly; CPU and Vulkan have no stream capture and throw), 2 = a DSP replay
+ * scope. dtmTransfer, dtmCopyArray and dtmControl return the call's error message ("" when it succeeded) and
+ * write their results into {@code result}, which must hold 16 doubles or be null. Exceptions the manager throws
+ * propagate.
+ *
+ * dtmTransfer operations: 0 = transfer, 1 = transfer with async=true, 2 = p2pTransfer, 3 = p2pTransfer with
+ * async=true, 4 = submitAsync with a callback that records its calls, 5 = an AsyncTransfer that is then waited
+ * on, 6 = a raw copy that bypasses the manager and throws on failure: CUDA runs cudaMemcpyAsync
+ * (cudaMemcpyDefault) on a new non-blocking stream of {@code srcDevice} (the current device when negative), Vulkan the
+ * memory pool's synchronous copy for whichever pointers are pool device memory, pinned host memory counting as
+ * host memory ({@code srcDevice} is not used), CPU memmove.
+ * result: [0] success, [1] transfer id, [2] durationMs, [3] bandwidthGBps, [4] callback calls, [5] the id the
+ * callback received, [6] the status the callback received, [7] isComplete (after submitAsync returns; before
+ * the AsyncTransfer is waited on).
+ */
+public native @Cast("char*") String dtmTransfer(@Cast("sd::Pointer") Pointer src, @Cast("sd::Pointer") Pointer dst, @Cast("sd::LongType") long bytes, int srcDevice, int dstDevice,
+                                      int operation, int scope, DoublePointer result);
+public native @Cast("char*") BytePointer dtmTransfer(@Cast("sd::Pointer") Pointer src, @Cast("sd::Pointer") Pointer dst, @Cast("sd::LongType") long bytes, int srcDevice, int dstDevice,
+                                      int operation, int scope, DoubleBuffer result);
+public native @Cast("char*") String dtmTransfer(@Cast("sd::Pointer") Pointer src, @Cast("sd::Pointer") Pointer dst, @Cast("sd::LongType") long bytes, int srcDevice, int dstDevice,
+                                      int operation, int scope, double[] result);
+/**
+ * dtmCopyArray operations: 0 = copyToDevice(src, dst, dstDevice), 1 = copyToHost(src, dst),
+ * 2 = copyFromHost(src, dst, dstDevice), 3 = p2pCopy(src, dst, srcDevice, dstDevice); all with {@code async}.
+ * result: [0] success, [1] transfer id, [2] durationMs, [3] bandwidthGBps.
+ */
+public native @Cast("char*") String dtmCopyArray(@ByVal org.nd4j.nativeblas.OpaqueNDArray src, @ByVal org.nd4j.nativeblas.OpaqueNDArray dst, int srcDevice, int dstDevice, int operation,
+                                       @Cast("bool") boolean async, int scope, DoublePointer result);
+public native @Cast("char*") BytePointer dtmCopyArray(@ByVal org.nd4j.nativeblas.OpaqueNDArray src, @ByVal org.nd4j.nativeblas.OpaqueNDArray dst, int srcDevice, int dstDevice, int operation,
+                                       @Cast("bool") boolean async, int scope, DoubleBuffer result);
+public native @Cast("char*") String dtmCopyArray(@ByVal org.nd4j.nativeblas.OpaqueNDArray src, @ByVal org.nd4j.nativeblas.OpaqueNDArray dst, int srcDevice, int dstDevice, int operation,
+                                       @Cast("bool") boolean async, int scope, double[] result);
+/**
+ * dtmControl operations ({@code id} is {@code idOrBytes}; [n] are result slots):
+ *   0 waitFor(id): [0] success, [1] transfer id, [2] durationMs, [3] bandwidthGBps, returns its error message
+ *   1 isComplete(id): [0]          2 cancel(id): [0]          3 getPendingCount(): [0]
+ *   4 waitAll()                    5 synchronizeDevice(device)                      6 synchronizeAll()
+ *   7 getStats(): [0] total, [1] successful, [2] failed transfers, [3] bytes, [4] totalTimeMs,
+ *     [5] average and [6] peak GB/s, [7..10] transfers and [11..14] bytes by direction
+ *     (host-to-device, device-to-host, device-to-device, host-to-host)
+ *   8 resetStats()                 9 setBandwidthTracking(idOrBytes != 0)
+ *  10 initialize with a default ModelParallelConfig: [0] result, [1] its enableP2P, [2] its asyncCommunication
+ *  11 isInitialized(): [0]         12 the manager's address: [0]
+ *  13 isP2PAvailable(device, otherDevice): [0]
+ *  14 enableP2P(device, otherDevice): [0], [1] the runtime error it left (CUDA: cudaGetLastError, cleared
+ *     before the call; CPU and Vulkan keep no sticky error and report 0)
+ *  15 estimateTransferTime(idOrBytes, device, otherDevice): [0]
+ *  16 benchmarkBandwidth(device, otherDevice, idOrBytes, 0 = its default size): [0]
+ *  17 the runtime's view of the address idOrBytes: [0] memory type as a cudaMemoryType value (0 = unknown to
+ *     the runtime, 1 = host, 2 = device, 3 = managed), [1] its device. CUDA: cudaPointerGetAttributes. Vulkan:
+ *     the memory pool's record (pinned host memory 1, every other pool allocation 2, unknown pointers 0 with
+ *     device -1). CPU: always 0 and -1.
+ *  18 wait for all work on {@code device} (the current device when negative): CUDA cudaDeviceSynchronize, Vulkan
+ *     VulkanExecutionStream::synchronizeDevice, CPU nothing to wait for
+ *  19 [0] the runtime's current device (CUDA cudaGetDevice, Vulkan VulkanDeviceManager::currentDeviceId, CPU
+ *     AffinityManager::currentDeviceId), [1] AffinityManager::currentDeviceId
+ *  20 DeviceManager::initialize(): [0]
+ *  21 disableP2P(device, otherDevice): [1] the runtime error it left, as for 14
+ *  22 getP2PBandwidth(device, otherDevice): [0], the GB/s the last benchmarkBandwidth of that pair recorded
+ */
+public native @Cast("char*") String dtmControl(int operation, @Cast("sd::LongType") long idOrBytes, int device, int otherDevice, int scope,
+                                     DoublePointer result);
+public native @Cast("char*") BytePointer dtmControl(int operation, @Cast("sd::LongType") long idOrBytes, int device, int otherDevice, int scope,
+                                     DoubleBuffer result);
+public native @Cast("char*") String dtmControl(int operation, @Cast("sd::LongType") long idOrBytes, int device, int otherDevice, int scope,
+                                     double[] result);
+/**
+ * Allocates through the DataTransferManager. Kinds: 0 = pinned host memory, 1 = device memory on {@code deviceId},
+ * 2 = a staging buffer, 3 = a raw allocation on {@code deviceId} that bypasses the manager (CUDA cudaMalloc, Vulkan
+ * VulkanMemoryPool::allocate, CPU malloc; the current device when negative). Raw allocations throw on failure.
+ * dtmRelease frees a pointer of the same kind.
+ */
+public native @Cast("sd::Pointer") Pointer dtmAllocate(int kind, int deviceId, @Cast("sd::LongType") long bytes);
+public native void dtmRelease(int kind, int deviceId, @Cast("sd::Pointer") Pointer pointer);
+
+/**
+ * Test hook for the PipelineScheduler's stage-to-stage hand-off, on every backend (CUDA, CPU, Vulkan). Builds a
+ * real two-stage PipelineScheduler and MicroBatch and hands {@code source} from the producing stage on {@code srcDevice} to
+ * the consuming stage on {@code dstDevice} on the calling thread: gradients == false runs sendActivations then
+ * receiveActivations from stage 0 to stage 1 (forward), gradients == true runs sendGradients then
+ * receiveGradients from stage 1 to stage 0 (backward). Returns what the consuming stage received: {@code source}
+ * itself when both stages are on the same device (the scheduler aliases it; do not delete it separately),
+ * otherwise a new array on {@code dstDevice} holding the source's values that the caller owns and frees with
+ * deleteNDArray. The calling thread's current device is unchanged on return. On failure (a null source, a
+ * device the backend does not have, a failed copy) returns null and sets the error context
+ * (lastErrorCode/lastErrorMessage).
+ */
+public native @ByVal org.nd4j.nativeblas.OpaqueNDArray pipelineSchedulerHandoff(@ByVal org.nd4j.nativeblas.OpaqueNDArray source, int srcDevice, int dstDevice,
+                                                     @Cast("bool") boolean gradients);
+
+/**
+ * Test hook for PipelineScheduler schedule generation, on every backend; nothing executes and no device is touched.
+ * Builds a scheduler with {@code numStages} stages and {@code numMicroBatches} micro-batches, selects {@code schedule} (PipelineSchedule
+ * ordinal: 0 GPIPE, 1 ONE_F_ONE_B, 2 INTERLEAVED_1F1B, 3 ZERO_BUBBLE, 4 ASYNC) and writes the first
+ * min(count, capacity) entries in list order to {@code out}, four ints each: timeStep, stageId, microBatchId, isForward
+ * (1 forward, 0 backward). Returns the entry count. On failure (numStages or numMicroBatches below 1, an unknown
+ * schedule, a negative capacity, a null {@code out} with capacity > 0) returns -1 and sets the error context.
+ */
+public native int pipelineSchedulerSchedule(int numStages, int numMicroBatches, int schedule, IntPointer out, int _capacity);
+public native int pipelineSchedulerSchedule(int numStages, int numMicroBatches, int schedule, IntBuffer out, int _capacity);
+public native int pipelineSchedulerSchedule(int numStages, int numMicroBatches, int schedule, int[] out, int _capacity);
 
 /**
  * Create an externalized data buffer that is ALREADY marked as constant.
@@ -4340,6 +4716,20 @@ public native @ByVal @Cast("OpaqueMultiBackendWorkspace*") Pointer createNativeM
     @Cast("sd::LongType") long initialSize, int primaryDeviceType, int primaryDeviceIndex);
 
 /**
+ * Create a multi-backend workspace with full configuration, including
+ * crossDeviceMirroring: when true, allocateBytes keeps every other device that already
+ * holds a valid copy SHARED instead of invalidating it; when false (the 3-arg
+ * createNativeMultiBackendWorkspace's behavior), a new allocation claims its device
+ * EXCLUSIVE and invalidates the rest.
+ */
+public native @ByVal @Cast("OpaqueMultiBackendWorkspace*") Pointer createNativeMultiBackendWorkspaceWithConfig(
+    @Cast("sd::LongType") long initialSize, @Cast("sd::LongType") long maxSize, @Cast("bool") boolean crossDeviceMirroring,
+    @Cast("bool") boolean asyncTransfers, int primaryDeviceType, int primaryDeviceIndex, @Cast("char*") String id);
+public native @ByVal @Cast("OpaqueMultiBackendWorkspace*") Pointer createNativeMultiBackendWorkspaceWithConfig(
+    @Cast("sd::LongType") long initialSize, @Cast("sd::LongType") long maxSize, @Cast("bool") boolean crossDeviceMirroring,
+    @Cast("bool") boolean asyncTransfers, int primaryDeviceType, int primaryDeviceIndex, @Cast("char*") BytePointer id);
+
+/**
  * Destroy a multi-backend workspace.
  */
 public native void destroyNativeMultiBackendWorkspace(@ByVal @Cast("OpaqueMultiBackendWorkspace*") Pointer handle);
@@ -4368,9 +4758,118 @@ public native int nativeMbwGetCoherenceState(@ByVal @Cast("OpaqueMultiBackendWor
     int deviceType, int deviceIndex);
 
 /**
+ * Set coherence state for a device directly. Callers are expected to only claim SHARED,
+ * EXCLUSIVE or MODIFIED for a device that actually holds an allocation (nativeMbwHasDeviceAllocation);
+ * marking a device INVALID is always safe, including for a device with no allocation (a no-op).
+ */
+public native void nativeMbwSetCoherenceState(@ByVal @Cast("OpaqueMultiBackendWorkspace*") Pointer handle,
+    int deviceType, int deviceIndex, int state);
+
+/**
+ * Enable or disable crossDeviceMirroring after construction. Takes effect on the next
+ * allocation; it does not retroactively change the coherence state of existing copies.
+ */
+public native void nativeMbwSetCrossDeviceMirroring(@ByVal @Cast("OpaqueMultiBackendWorkspace*") Pointer handle, @Cast("bool") boolean enabled);
+
+/**
  * Get total allocated size across all devices.
  */
 public native @Cast("sd::LongType") long nativeMbwGetTotalAllocatedSize(@ByVal @Cast("OpaqueMultiBackendWorkspace*") Pointer handle);
+
+/**
+ * Allocate bytes on a specific device of a multi-backend workspace.
+ */
+public native Pointer nativeMbwAllocateBytesOnDevice(@ByVal @Cast("OpaqueMultiBackendWorkspace*") Pointer handle,
+    @Cast("sd::LongType") long numBytes, int deviceType, int deviceIndex);
+
+/**
+ * Wait for the work queued on one device of a multi-backend workspace.
+ */
+public native void nativeMbwSyncDevice(@ByVal @Cast("OpaqueMultiBackendWorkspace*") Pointer handle,
+    int deviceType, int deviceIndex);
+
+/**
+ * Wait for the work queued on every device of a multi-backend workspace.
+ */
+public native void nativeMbwSyncAllDevices(@ByVal @Cast("OpaqueMultiBackendWorkspace*") Pointer handle);
+
+/**
+ * Get the allocated size on one device.
+ */
+public native @Cast("sd::LongType") long nativeMbwGetAllocatedSizeOnDevice(@ByVal @Cast("OpaqueMultiBackendWorkspace*") Pointer handle,
+    int deviceType, int deviceIndex);
+
+/**
+ * Get the current offset on the primary device.
+ */
+public native @Cast("sd::LongType") long nativeMbwGetCurrentOffset(@ByVal @Cast("OpaqueMultiBackendWorkspace*") Pointer handle);
+
+/**
+ * Get the current offset on a specific device.
+ */
+public native @Cast("sd::LongType") long nativeMbwGetCurrentOffsetOnDevice(@ByVal @Cast("OpaqueMultiBackendWorkspace*") Pointer handle,
+    int deviceType, int deviceIndex);
+
+/**
+ * Release the allocation on a specific device (freeing its region entirely, not merely
+ * invalidating it). The primary device's allocation must not be released this way; destroy the
+ * whole workspace instead.
+ */
+public native void nativeMbwReleaseOnDevice(@ByVal @Cast("OpaqueMultiBackendWorkspace*") Pointer handle,
+    int deviceType, int deviceIndex);
+
+/**
+ * Get the number of devices that currently hold an allocation.
+ */
+public native int nativeMbwGetActiveDeviceCount(@ByVal @Cast("OpaqueMultiBackendWorkspace*") Pointer handle);
+
+/**
+ * Check whether a specific device currently holds an allocation.
+ */
+public native @Cast("bool") boolean nativeMbwHasDeviceAllocation(@ByVal @Cast("OpaqueMultiBackendWorkspace*") Pointer handle,
+    int deviceType, int deviceIndex);
+
+/**
+ * Make one device's copy valid, transferring from the newest valid device
+ * when needed.
+ */
+public native void nativeMbwEnsureValidOn(@ByVal @Cast("OpaqueMultiBackendWorkspace*") Pointer handle,
+    int deviceType, int deviceIndex);
+
+/**
+ * Ensure one device has a workspace of at least minSize bytes. A region that
+ * holds allocations is not reallocated; a new workspace is INVALID while
+ * another device holds a valid copy.
+ */
+public native void nativeMbwEnsureWorkspaceOnDevice(@ByVal @Cast("OpaqueMultiBackendWorkspace*") Pointer handle,
+    int deviceType, int deviceIndex, @Cast("sd::LongType") long minSize);
+
+/**
+ * Record a write to one device's copy: it becomes the newest copy and every
+ * other device's copy becomes stale. A device with no allocations is left alone.
+ */
+public native void nativeMbwMarkModified(@ByVal @Cast("OpaqueMultiBackendWorkspace*") Pointer handle,
+    int deviceType, int deviceIndex);
+
+/**
+ * Mark one device's copy stale.
+ */
+public native void nativeMbwInvalidateDevice(@ByVal @Cast("OpaqueMultiBackendWorkspace*") Pointer handle,
+    int deviceType, int deviceIndex);
+
+/**
+ * Invalidate every device's copy except the one given.
+ */
+public native void nativeMbwInvalidateAllExcept(@ByVal @Cast("OpaqueMultiBackendWorkspace*") Pointer handle,
+    int deviceType, int deviceIndex);
+
+/**
+ * Test-only fault injection: make the next cross-device transfer on this workspace fail
+ * after the target is marked INVALID and before any byte moves, leaving the target INVALID
+ * and the source untouched. Consumed by the first transfer attempt that follows. CPU is
+ * single-device and never reaches the check, so this is a documented no-op there.
+ */
+public native void nativeMbwSetFailNextTransfer(@ByVal @Cast("OpaqueMultiBackendWorkspace*") Pointer handle, @Cast("bool") boolean fail);
 
 // DSP subsystem declarations are in dsp/NativeOpsDsp.h — parsed separately by JavaCPP
 // to avoid recompilation blast radius. ALL new DSP/plan/graph/triton/NCCL functions
@@ -4435,8 +4934,290 @@ public native int vulkanGetAllocationMemoryPropertyFlags(@Cast("sd::Pointer") Po
 /** Return the number of pending Vulkan retire-list entries for a device. */
 public native int vulkanGetRetireListPendingCount(int deviceId);
 
+/**
+ * Return an allocation's out-of-memory failover placement: 0 = the device's
+ * own memory, 1 = host-resident (failover Step 2), 2 = pinned host (Step 3),
+ * or -1 when deviceId does not own the pointer.
+ */
+public native int vulkanGetAllocationFailoverPlacement(@Cast("sd::Pointer") Pointer pointer,
+                                                       int deviceId);
+
+/**
+ * Return the calling thread's last Vulkan device-allocation report: the cause
+ * of a failed allocation, or the trigger and CHOSEN placement of one the
+ * failover policy or a soft-limit/budget route placed. Empty after an
+ * ordinary allocation. Valid until the thread's next call.
+ */
+public native @Cast("char*") String vulkanGetLastAllocationError();
+
+/** Return whether a device is unified-memory (UMA), or false for an invalid id. */
+public native @Cast("bool") boolean vulkanIsUnifiedMemoryDevice(int deviceId);
+
+/**
+ * Return 1 when a device's logical device has fp16 compute enabled
+ * (shaderFloat16 AND storageBuffer16BitAccess, the predicate
+ * VulkanReplayHandle::isFp16Supported applies), 0 when it does not, or -1 with
+ * the NativeOps error set for an invalid id or a device whose context cannot be
+ * created. A probe failure is never reported as "unsupported".
+ */
+public native int vulkanIsFp16Supported(int deviceId);
+
+/**
+ * Return 1 when a device's logical device has shaderFloat64 enabled (the gate
+ * every DOUBLE Vulkan operand and the Float64 SPIR-V capability use), 0 when it
+ * does not, or -1 with the NativeOps error set for an invalid id or a device
+ * whose context cannot be created. A probe failure is never reported as
+ * "unsupported".
+ */
+public native int vulkanIsFp64Supported(int deviceId);
+
+/**
+ * Return 1 when a device's logical device has shaderInt64 enabled (the gate for
+ * 64-bit integer storage, 64-bit kernel indexing and the f64 math expansion),
+ * 0 when it does not, or -1 with the NativeOps error set for an invalid id or a
+ * device whose context cannot be created. A probe failure is never reported as
+ * "unsupported".
+ */
+public native int vulkanIsInt64Supported(int deviceId);
+
+/**
+ * Return how many eager descriptor passes the calling thread has run: one
+ * recorded capture replayed per op call, whatever its input-chunk count.
+ */
+public native @Cast("sd::LongType") long vulkanGetEagerReplayCount();
+
+/**
+ * Return the storage-buffer bindings one compute dispatch may carry on a
+ * device (min of maxPerStageDescriptorStorageBuffers and
+ * maxDescriptorSetStorageBuffers), or -1 for an invalid id or unqueried caps.
+ */
+public native int vulkanGetMaxStorageBuffersPerDispatch(int deviceId);
+
+public native @Cast("bool") boolean vulkanHasBufferDeviceAddress(int deviceId);
+public native @Cast("bool") boolean vulkanGetBufferAddressPreference();
+public native void vulkanSetBufferAddressPreference(@Cast("bool") boolean enabled);
+
+/**
+ * Enabled target capabilities/limits that can change sampler recording, for
+ * provider cache identity: 14 colon-separated fields, the first being the
+ * normalized Vulkan API band (VulkanSpirvDiskCache::normalizeApiVersion, so a
+ * driver patch update never changes the key) and the fourth the fp64 flag.
+ * Empty for an invalid or lost device. Callers detect the Vulkan backend
+ * through this export: non-Vulkan NativeOps do not implement it.
+ */
+public native @Cast("char*") String vulkanTokenSamplerTargetKey(int deviceId);
+
+/** Offline generation (true) or strict read-only bundle qualification (false).
+ * The returned per-session sampler must be deleted. Ordinary runtime plans do
+ * not set GraphCompilationPolicy::artifactOutputDirectory.
+ */
+public native @Cast("sd::Pointer") Pointer vulkanCreateDecodeTokenSampler(@Cast("char*") String artifactDirectory,
+                                                       @Cast("bool") boolean compilationAllowed);
+public native @Cast("sd::Pointer") Pointer vulkanCreateDecodeTokenSampler(@Cast("char*") BytePointer artifactDirectory,
+                                                       @Cast("bool") boolean compilationAllowed);
+public native void vulkanDeleteDecodeTokenSampler(@Cast("sd::Pointer") Pointer sampler);
+/**
+ * Scalar session config: exactly ten doubles (valueCount must be 10)
+ * [temperature,topP,minP,rep,freq,pres,typicalP,xtcProbability,xtcThreshold,
+ * lengthPenalty]; integers
+ * [strategy,topK,seed,minNewTokens,generatedOffset,stopCount,stopIds...].
+ * {@code history} is an optional sd::NDArray* (null = no history), passed as a raw
+ * pointer because JavaCPP cannot express a null by-value OpaqueNDArray. The
+ * step's submissions join one queue submit flushed by its single readback wait.
+ * Returns -2 and publishes NativeOps error on failure, never a fallback token.
+ */
+public native @Cast("sd::LongType") long vulkanDecodeTokenSamplerStep(
+    @Cast("sd::Pointer") Pointer sampler, @ByVal org.nd4j.nativeblas.OpaqueNDArray logits, @Cast("sd::Pointer") Pointer history,
+    @Const DoublePointer values, int valueCount, @Cast("const sd::LongType*") LongPointer integers, int integerCount,
+    @Cast("sd::LongType") long step);
+public native @Cast("sd::LongType") long vulkanDecodeTokenSamplerStep(
+    @Cast("sd::Pointer") Pointer sampler, @ByVal org.nd4j.nativeblas.OpaqueNDArray logits, @Cast("sd::Pointer") Pointer history,
+    @Const DoubleBuffer values, int valueCount, @Cast("const sd::LongType*") LongBuffer integers, int integerCount,
+    @Cast("sd::LongType") long step);
+public native @Cast("sd::LongType") long vulkanDecodeTokenSamplerStep(
+    @Cast("sd::Pointer") Pointer sampler, @ByVal org.nd4j.nativeblas.OpaqueNDArray logits, @Cast("sd::Pointer") Pointer history,
+    @Const double[] values, int valueCount, @Cast("const sd::LongType*") long[] integers, int integerCount,
+    @Cast("sd::LongType") long step);
+/**
+ * Existing catalog stages: 0 token_sample, 1 sampling_penalties, 2 typical_p_filter,
+ * 3 xtc_filter. Arguments use the declarable op ABI, including its stop tail.
+ * Optional packed INT32 mask is recorded by the existing recorder, not host math.
+ * {@code history} (required by stage 1) and {@code mask} are optional sd::NDArray* raw
+ * pointers, null = absent.
+ */
+public native @Cast("bool") boolean vulkanExecuteTokenSamplerStage(
+    int stage, @ByVal org.nd4j.nativeblas.OpaqueNDArray logits, @Cast("sd::Pointer") Pointer history, @Cast("sd::Pointer") Pointer mask,
+    @ByVal org.nd4j.nativeblas.OpaqueNDArray output, @Const DoublePointer tArgs, int numTArgs,
+    @Cast("const sd::LongType*") LongPointer iArgs, int numIArgs, @Cast("char*") String artifactDirectory,
+    @Cast("bool") boolean compilationAllowed);
+public native @Cast("bool") boolean vulkanExecuteTokenSamplerStage(
+    int stage, @ByVal org.nd4j.nativeblas.OpaqueNDArray logits, @Cast("sd::Pointer") Pointer history, @Cast("sd::Pointer") Pointer mask,
+    @ByVal org.nd4j.nativeblas.OpaqueNDArray output, @Const DoubleBuffer tArgs, int numTArgs,
+    @Cast("const sd::LongType*") LongBuffer iArgs, int numIArgs, @Cast("char*") BytePointer artifactDirectory,
+    @Cast("bool") boolean compilationAllowed);
+public native @Cast("bool") boolean vulkanExecuteTokenSamplerStage(
+    int stage, @ByVal org.nd4j.nativeblas.OpaqueNDArray logits, @Cast("sd::Pointer") Pointer history, @Cast("sd::Pointer") Pointer mask,
+    @ByVal org.nd4j.nativeblas.OpaqueNDArray output, @Const double[] tArgs, int numTArgs,
+    @Cast("const sd::LongType*") long[] iArgs, int numIArgs, @Cast("char*") String artifactDirectory,
+    @Cast("bool") boolean compilationAllowed);
+public native @Cast("bool") boolean vulkanExecuteTokenSamplerStage(
+    int stage, @ByVal org.nd4j.nativeblas.OpaqueNDArray logits, @Cast("sd::Pointer") Pointer history, @Cast("sd::Pointer") Pointer mask,
+    @ByVal org.nd4j.nativeblas.OpaqueNDArray output, @Const DoublePointer tArgs, int numTArgs,
+    @Cast("const sd::LongType*") LongPointer iArgs, int numIArgs, @Cast("char*") BytePointer artifactDirectory,
+    @Cast("bool") boolean compilationAllowed);
+public native @Cast("bool") boolean vulkanExecuteTokenSamplerStage(
+    int stage, @ByVal org.nd4j.nativeblas.OpaqueNDArray logits, @Cast("sd::Pointer") Pointer history, @Cast("sd::Pointer") Pointer mask,
+    @ByVal org.nd4j.nativeblas.OpaqueNDArray output, @Const DoubleBuffer tArgs, int numTArgs,
+    @Cast("const sd::LongType*") LongBuffer iArgs, int numIArgs, @Cast("char*") String artifactDirectory,
+    @Cast("bool") boolean compilationAllowed);
+public native @Cast("bool") boolean vulkanExecuteTokenSamplerStage(
+    int stage, @ByVal org.nd4j.nativeblas.OpaqueNDArray logits, @Cast("sd::Pointer") Pointer history, @Cast("sd::Pointer") Pointer mask,
+    @ByVal org.nd4j.nativeblas.OpaqueNDArray output, @Const double[] tArgs, int numTArgs,
+    @Cast("const sd::LongType*") long[] iArgs, int numIArgs, @Cast("char*") BytePointer artifactDirectory,
+    @Cast("bool") boolean compilationAllowed);
+
 /** Shut down Vulkan resources in dependency order. Safe to call repeatedly. */
 public native void vulkanShutdown();
+
+/*
+ * ── Backend suspension and device loss (Android pause/resume) ──────────────
+ *
+ * vulkanSuspend() releases every device-side resource while keeping the
+ * process-wide device enumeration (VulkanDeviceManager) alive:
+ *   1. drains every existing device context's queues (a device that reports
+ *      VK_ERROR_DEVICE_LOST while draining is marked lost);
+ *   2. makes every DataBuffer that holds a device copy host-authoritative:
+ *      device-only contents are copied to the host, then the device copy is
+ *      released; the next device use re-allocates and uploads. A buffer whose
+ *      only valid copy was on a LOST device is not zero-filled or left stale:
+ *      it is recorded as lost and every later data access (host read, upload,
+ *      device allocation, use as a copy source) throws "DataBuffer contents
+ *      were lost with Vulkan device N (VK_ERROR_DEVICE_LOST)" until it is
+ *      destroyed. Buffers whose host copy was current are unaffected by a loss;
+ *   3. invalidates every live replay handle (VulkanReplayHandle) and releases
+ *      the process-wide resident caches;
+ *   4. destroys every execution stream and every device context (VkDevice),
+ *      bumping the context generation;
+ *   5. releases every pool allocation still registered. Pointers still held by
+ *      caches (shape/TAD/constant buffers, workspaces) become invalidated: they
+ *      keep their address reservation so they never alias a new allocation,
+ *      freeing them later is a no-op, and ConstantHelper re-creates its device
+ *      constants on next use. Workspaces must be re-created after resume.
+ * Native dynamic-shape plans must be released before suspension (Java's
+ * DeviceLifecycle.suspend() clears every SameDiff plan cache first); a buffer
+ * pinned by a frozen plan aborts the suspension before anything is released.
+ * The caller must hold the backend quiescent (no concurrent ops).
+ * While suspended, every device-context request fails, so device work hard
+ * fails with a "suspended" error. Idempotent. Returns 0 on success; non-zero
+ * with the NativeOps error set otherwise.
+ */
+public native int vulkanSuspend();
+
+/**
+ * Ends a suspension; device contexts are re-created lazily on next use. When
+ * the backend is not suspended but a device is lost, runs the full
+ * vulkanSuspend() teardown first: after a loss, only vulkanResume() recovers.
+ * Returns 0 on success; non-zero with the NativeOps error set otherwise.
+ */
+public native int vulkanResume();
+
+/** Return whether the backend is suspended (between vulkanSuspend and vulkanResume). */
+public native @Cast("bool") boolean vulkanIsSuspended();
+
+/**
+ * Return whether a device's current context is lost (VK_ERROR_DEVICE_LOST or
+ * vulkanInjectDeviceLost). False for an invalid id or a device without a live
+ * context.
+ */
+public native @Cast("bool") boolean vulkanIsDeviceLost(int deviceId);
+
+/**
+ * Test hook: marks a device's context lost exactly as a VK_ERROR_DEVICE_LOST
+ * would, so every later submission or wait on it fails with
+ * VK_ERROR_DEVICE_LOST and its memory can no longer be read back, until
+ * vulkanResume(). Returns 0 on success; non-zero (error set) for an invalid
+ * device or while suspended.
+ */
+public native int vulkanInjectDeviceLost(int deviceId);
+
+/** Return the device-context generation (incremented by every context teardown). */
+public native @Cast("sd::LongType") long vulkanGetContextGeneration();
+
+/** Return how many pool allocations are live (registered) across all devices. */
+public native @Cast("sd::LongType") long vulkanGetLiveAllocationCount();
+
+/** Return how many allocations a suspension invalidated whose owners have not released them. */
+public native @Cast("sd::LongType") long vulkanGetInvalidatedAllocationCount();
+
+/** Return how many live DataBuffers lost their only valid copy to a device loss. */
+public native @Cast("sd::LongType") long vulkanGetLostDataBufferCount();
+
+/** Return how many replay handles (VulkanReplayHandle) are alive. */
+public native int vulkanGetLiveReplayHandleCount();
+
+/*
+ * Host-wait accounting. Every host-side blocking wait on Vulkan queue work
+ * (fence/timeline waits, queue- and device-idle waits) is counted
+ * process-wide; the counters survive context destruction. A wait made inside
+ * a teardown scope (plan/segment release, replay-handle and stream
+ * destruction, context destruction, and the whole vulkanSuspend() teardown)
+ * is also counted as a teardown wait.
+ */
+
+/** Host waits on every Vulkan device since process start. */
+public native @Cast("sd::LongType") long vulkanGetHostWaitCount();
+
+/** The teardown-attributed part of vulkanGetHostWaitCount(). */
+public native @Cast("sd::LongType") long vulkanGetTeardownHostWaitCount();
+
+/**
+ * Host waits made while the most recent suspend teardown (vulkanSuspend, or
+ * vulkanResume recovering a lost device) ran: per drained context one
+ * device-idle drain plus one device-idle wait at context destruction, plus the
+ * waits for work still in flight (stream drains, replay-idle waits, host
+ * copies of device-only DataBuffers). 0 before the first suspend.
+ */
+public native @Cast("sd::LongType") long vulkanGetLastSuspendHostWaitCount();
+
+/**
+ * The teardown-attributed part of vulkanGetLastSuspendHostWaitCount(); equal
+ * to it when no other thread waited during the teardown.
+ */
+public native @Cast("sd::LongType") long vulkanGetLastSuspendTeardownHostWaitCount();
+
+/** Device contexts (existing, not lost) the most recent suspend teardown drained. */
+public native @Cast("sd::LongType") long vulkanGetLastSuspendDrainedContextCount();
+
+/** DataBuffers the most recent suspend teardown copied device-to-host. */
+public native @Cast("sd::LongType") long vulkanGetLastSuspendHostSyncedCount();
+
+/*
+ * Allocation identity. A pool allocation is identified by its base address
+ * plus a generation stamped when it was made (kept by its tombstone after
+ * vulkanSuspend). No live allocation ever overlaps an outstanding tombstone,
+ * and a generation-checked free acts only on exactly its identity.
+ */
+
+/** Generation of the live or invalidated allocation at this base pointer; 0 when none. */
+public native @Cast("sd::LongType") long vulkanGetAllocationGeneration(@Cast("sd::Pointer") Pointer pointer);
+
+/**
+ * freeDevice() of exactly (pointer, generation). Returns 1 when the free is
+ * complete: the live allocation of that identity was retired, its tombstone
+ * was consumed, or the identity is stale (a no-op counted by
+ * vulkanGetStaleGenerationFreeCount(); a later allocation at the same address
+ * is never touched). Returns 0 with the error set otherwise.
+ */
+public native int vulkanFreeDeviceGeneration(@Cast("sd::Pointer") Pointer pointer, @Cast("sd::LongType") long generation);
+
+/** Generation-checked frees that were no-ops because their identity was stale. */
+public native @Cast("sd::LongType") long vulkanGetStaleGenerationFreeCount();
+
+/** Fresh placements withheld because they overlapped an outstanding tombstone. */
+public native @Cast("sd::LongType") long vulkanGetTombstoneCollisionCount();
+
+/** Withheld placements not yet reclaimed. */
+public native @Cast("sd::LongType") long vulkanGetQuarantinedAllocationCount();
 
 // #endif  // LIBND4J_VULKAN_NATIVE_OPS_H
 
@@ -4549,6 +5330,31 @@ public native void freeNativePlanCache(@Cast("sd::Pointer") Pointer cacheHandle)
 public native void clearNativePlanCacheHandle(@Cast("sd::Pointer") Pointer cacheHandle);
 
 /**
+ * Owner-gone destruction of a cache created by createNativePlanCache(). Called by the
+ * GC cleaner of the owning SameDiff once it is unreachable: every borrower lease died
+ * with it, so all leases are dropped and every plan is torn down through the normal
+ * release + destructor path before the cache itself is deleted. Unlike
+ * freeNativePlanCache(), this never refuses because of outstanding leases.
+ * Must not be called while any executor of the owning SameDiff is still reachable.
+ */
+public native void releaseOrphanedNativePlanCache(@Cast("sd::Pointer") Pointer cacheHandle);
+
+/**
+ * Process-lifetime count of failed persistent (capture-safe) device allocations on
+ * deviceId (CudaMemoryPool::allocateDirect). deviceId < 0 sums all devices.
+ * Always 0 on backends without a device pool.
+ */
+public native @Cast("sd::LongType") long getDirectAllocationFailureCount(int deviceId);
+
+/**
+ * Process-lifetime count of per-plan cuBLAS capture-workspace allocations that failed
+ * on deviceId. The plan then runs without an explicit workspace (cuBLAS falls back to
+ * its own allocations), so execution continues; this counter is how callers and tests
+ * observe that degraded state. deviceId < 0 sums all devices.
+ */
+public native @Cast("sd::LongType") long getCublasWorkspaceAllocationFailureCount(int deviceId);
+
+/**
  * Get-or-build a NativeDynamicShapePlan keyed by (outputSet, placeholder shape-info, mode).
  *
  * @param cacheHandle           cache from createNativePlanCache (non-null)
@@ -4579,8 +5385,19 @@ public native @Cast("sd::Pointer") Pointer dispatchNativePlan(@Cast("sd::Pointer
                                              int newBorrower);
 
 /**
+ * Acquire one independent cache lease without redispatch or plan-resource mutation.
+ * Returns 1 on acquisition, 0 for null handles, nonmember plans, shutdown,
+ * clear-pending caches, or lease-count overflow. Does not dereference planHandle.
+ * A successful retain must be paired with one unpinNativePlan call.
+ * The caller must keep cacheHandle alive; this protects cache residency only,
+ * not executor resource retirement, execution, or external-buffer lifetimes.
+ */
+public native int retainNativePlan(@Cast("sd::Pointer") Pointer cacheHandle, @Cast("sd::Pointer") Pointer planHandle);
+
+/**
  * Unpin a plan handle, making it eligible for LRU eviction.
- * Must be called once for every borrower lease acquired from dispatchNativePlan,
+ * Must be called once for every borrower lease acquired from dispatchNativePlan
+ * or retainNativePlan,
  * when Java swaps away from a plan or closes the executor. The cache keeps the
  * plan eviction-protected until the final lease is released.
  *
@@ -4684,6 +5501,19 @@ public native int getPlanSegmentCount(@Cast("sd::Pointer") Pointer planHandle);
  * @param planHandle  Handle from compileDynamicShapePlan()
  */
 public native int isPlanCompilationSealed(@Cast("sd::Pointer") Pointer planHandle);
+
+/**
+ * Bind every slot context of the plan to the framework random generator (the caller's
+ * Nd4j.getRandom() state), so random slots draw from and advance the same stream as eager
+ * execution. On CUDA the generator's state then lives on the device while captured graphs use
+ * it: replays advance it in-graph and host reseeds reach the next replay through an ordered
+ * device write. Call before every execution; rebinding the same generator is O(1).
+ * A null generator is ignored. The Vulkan backend keeps its per-slot generators (no-op).
+ *
+ * @param planHandle  Handle from compileDynamicShapePlan()
+ * @param rng         Generator from createRandomGenerator()
+ */
+public native void setPlanRandomGenerator(@Cast("sd::Pointer") Pointer planHandle, org.nd4j.nativeblas.OpaqueRandomGenerator rng);
 
 /**
  * Returns the count of compileSegment() calls that happened AFTER compilation
@@ -4977,7 +5807,8 @@ public native void setPlanRuntimeArtifactDirectory(@Cast("sd::Pointer") Pointer 
  * Controls which backend is used for segment execution.
  * @param planHandle  Handle from compileDynamicShapePlan()
  * @param mode  0=AUTO, 1=SLOT_BY_SLOT, 2=CUDA_GRAPHS, 3=NVRTC_JIT, 4=PTX_JIT, 5=TRITON,
- *              6=MLX, 7=ARM_HYBRID, 8=NNAPI, 9=HIP_GRAPHS, 10=LEVEL_ZERO, 11=VULKAN,
+ *              6=MLX, 7=ARM_HYBRID, 8=NNAPI, 9=HIP_GRAPHS (reserved, fails closed),
+ *              10=LEVEL_ZERO, 11=VULKAN,
  *              12=METAL, 13=TPU, 14=HEXAGON, 15=OPENVINO, 16=TVM (deprecated),
  *              17=EMULATED_REPLAY, 18=SHAPE_INFERENCE_ONLY, 19=PORTABLE_REPLAY, 20=ONEDNN
  */
@@ -5230,6 +6061,17 @@ public native @Cast("char*") String getPlanSlotOpName(@Cast("sd::Pointer") Point
  * Returns -1 if invalid.
  */
 public native int getPlanSlotFlags(@Cast("sd::Pointer") Pointer planHandle, int slotIdx);
+
+/**
+ * CUDA device the slot is placed on. -1 = the executing thread's device, -2 = invalid slot.
+ */
+public native int getPlanSlotTargetDevice(@Cast("sd::Pointer") Pointer planHandle, int slotIdx);
+
+/**
+ * CUDA device the segment binds before it runs (its first slot's placement).
+ * -1 = the executing thread's device, -2 = invalid segment.
+ */
+public native int getPlanSegmentTargetDevice(@Cast("sd::Pointer") Pointer planHandle, int segmentIdx);
 
 /**
  * Get input/output counts for a slot. Returns via out params.
@@ -5520,6 +6362,68 @@ public native @Cast("sd::LongType") long getTritonCacheHitCount();
 public native void resetTritonCounters();
 
 /**
+ * Vulkan pipeline-cache compile counters (process-wide, every device).
+ * getVulkanPipelineCompileCount(): in-memory cache misses that built a new
+ * VkPipeline (any SPIR-V source). getVulkanSpirvCompileCount(): the subset
+ * that ran the MLIR -> SPIR-V lowering. A warmed-up steady-state eager or
+ * replay loop must leave both unchanged. resetVulkanPipelineCompileCount()
+ * zeroes both. A negative value means "not applicable": CPU/CUDA builds
+ * return -1 for both (no Vulkan pipeline cache; reset is a no-op), and a
+ * Vulkan build without the MLIR compiler returns -1 for the SPIR-V count
+ * while still counting pipelines created from precompiled bundle SPIR-V.
+ */
+public native @Cast("sd::LongType") long getVulkanPipelineCompileCount();
+public native @Cast("sd::LongType") long getVulkanSpirvCompileCount();
+public native void resetVulkanPipelineCompileCount();
+
+/**
+ * Bytes of compiled device modules currently resident on ND4J device
+ * {@code deviceId} — the quantity the backend-neutral module-residency budget
+ * (Environment triton().moduleResidencyBudgetBytes) and its LRU eviction
+ * apply to. CUDA: Triton CUmodule bytes on that device (as tracked by the
+ * Triton residency LRU). Vulkan: SPIR-V bytes behind every resident VkPipeline
+ * of that device's pipeline cache, retired-but-pinned ones included. -1 =
+ * not applicable (CPU, or a CUDA build without Triton).
+ */
+public native @Cast("sd::LongType") long getModuleResidencyBytes(int deviceId);
+
+/**
+ * The pinned subset of getModuleResidencyBytes(deviceId): bytes of resident
+ * compiled modules on ND4J device {@code deviceId} that are held by a live capture
+ * or recording and therefore cannot be evicted. CUDA: shared Triton CUmodules
+ * with at least one capture-handle reference (CapturedModuleRegistry). Vulkan:
+ * resident VkPipelines (live or retired) with at least one pin. Once every
+ * plan and replay handle holding them is released this returns to its
+ * pre-plan value regardless of the residency budget. -1 = not applicable
+ * (CPU, or a CUDA build without Triton).
+ */
+public native @Cast("sd::LongType") long getModuleResidencyPinnedBytes(int deviceId);
+
+/**
+ * Explicit module-residency LRU flush on ND4J device {@code deviceId}: runs the same
+ * budget sweep a module load/acquire runs (unpinned modules are evicted while
+ * the device exceeds the current budget; pinned ones never are), with no
+ * module excluded. Vulkan first retires every deferred pin release whose
+ * submission completed. Never waits on the device. Under a budget smaller than
+ * any module this leaves exactly the pinned set resident, which makes resident
+ * bytes/keys deterministic for tests. Returns getModuleResidencyBytes(deviceId)
+ * afterwards; -1 = not applicable (CPU, or a CUDA build without Triton).
+ */
+public native @Cast("sd::LongType") long enforceModuleResidencyBudget(int deviceId);
+
+/**
+ * Read-only diagnostic: the content identity of every compiled module resident
+ * on ND4J device {@code deviceId} -- exactly the modules getModuleResidencyBytes()
+ * sums -- one line per module, sorted, each "<content-key> pinned=<0|1>".
+ * CUDA: the Triton disk-cache content hash of each loaded shared CUmodule.
+ * Vulkan: "<spirv-hash>/<push-constant-bytes>" of each resident VkPipeline.
+ * Empty when none is resident; nullptr = not applicable (CPU, or a CUDA build
+ * without Triton). The returned string is owned by the calling thread and
+ * valid until its next call.
+ */
+public native @Cast("char*") String getModuleResidencyKeys(int deviceId);
+
+/**
  * Invalidate all cached Triton compiled kernels (frees CUmodule GPU memory).
  */
 public native void invalidateTritonCache();
@@ -5614,6 +6518,21 @@ public native @Cast("char*") String dspDiagGetJsonReport();
 public native void dspDiagFlushJson();
 
 /**
+ * KernelSpec catalog cross-check (ADR-0116): every registered expression spec's
+ * name and aliases against the shared OpCategoryTable. Registers the builtin
+ * specs first. Returns the issue count, or -1 if registration or the check
+ * threw (kernelSpecCatalogReport carries the message).
+ */
+public native int kernelSpecCatalogIssueCount();
+
+/**
+ * The formatted KernelSpec catalog cross-check report, re-run on each call (see
+ * kernelSpecCatalogIssueCount). The pointer is thread-local and valid until the
+ * calling thread's next call.
+ */
+public native @Cast("char*") String kernelSpecCatalogReport();
+
+/**
  * Clear all diagnostic state (ring buffer, stats, snapshots).
  */
 public native void dspDiagClear();
@@ -5670,6 +6589,17 @@ public native @Cast("bool") boolean getDspFreezeMergeSegments();
 public native @Cast("bool") boolean getDspFreezeRecompile();
 
 // =============================================================================
+// autoregressive_decode MTP multi-row commit (EXPERIMENTAL, default OFF)
+// =============================================================================
+
+/**
+ * Process-wide sd::Environment setting (dsp().mtpMultiRowCommit()) consumed by every
+ * autoregressive_decode call. Initial value: SD_MTP_MULTI_ROW_COMMIT (on iff it starts with '1').
+ */
+public native void setMtpMultiRowCommit(@Cast("bool") boolean enable);
+public native @Cast("bool") boolean getMtpMultiRowCommit();
+
+// =============================================================================
 // Per-Segment Summary
 // =============================================================================
 
@@ -5688,9 +6618,17 @@ public native @Cast("char*") String getPlanSegmentsSummaryJson(@Cast("sd::Pointe
 public native int getPlanNumStagingBuffers(@Cast("sd::Pointer") Pointer planHandle);
 
 /**
- * Device address of the staging buffer for ext[extIdx], or 0.
+ * Device address of the staging buffer for ext[extIdx] in the table of the device whose
+ * segment staged last, or 0. Staging is owned per CUDA device; use
+ * getPlanStagingBufferAddressOnDevice for a specific device.
  */
 public native long getPlanStagingBufferAddress(@Cast("sd::Pointer") Pointer planHandle, int extIdx);
+
+/**
+ * Device address of the staging buffer for ext[extIdx] on CUDA device deviceId, or 0 if
+ * that device holds none. deviceId &lt; 0 means the calling thread's current device.
+ */
+public native long getPlanStagingBufferAddressOnDevice(@Cast("sd::Pointer") Pointer planHandle, int extIdx, int deviceId);
 
 /**
  * Device address the CUDA graph reads from for ext[extIdx].
@@ -5725,6 +6663,14 @@ public native int copyPlanStagingToBuffer(@Cast("sd::Pointer") Pointer planHandl
 public native @ByVal org.nd4j.nativeblas.OpaqueNDArray getPlanSlotOutputArray(@Cast("sd::Pointer") Pointer planHandle, int slotIdx);
 
 /**
+ * Bytes of the arrays the plan itself allocated (slot intermediates, staging,
+ * migration and delivery copies). Workspaces and compiled artifacts are not
+ * included. Counts owners only, so it is safe between calls, when a slot may
+ * still reference a caller's input that the caller has freed.
+ */
+public native @Cast("sd::LongType") long getPlanOwnedArrayBytes(@Cast("sd::Pointer") Pointer planHandle);
+
+/**
  * Get the total number of output slots.
  */
 public native int getTotalPlanOutputSlots(@Cast("sd::Pointer") Pointer planHandle);
@@ -5742,6 +6688,32 @@ public native int getPlanSlotGeneration(@Cast("sd::Pointer") Pointer planHandle,
  * Replay mode: 0=NONE, 1=MONOLITHIC, 2=COMPOSITE.
  */
 public native int getPlanSegmentReplayMode(@Cast("sd::Pointer") Pointer planHandle, int segIdx);
+
+/**
+ * Number of GAP units in the segment's composite replay schedule (0 without one).
+ */
+public native int getPlanSegmentGapUnitCount(@Cast("sd::Pointer") Pointer planHandle, int segIdx);
+
+/**
+ * Number of TRITON_ISLAND units in the segment's composite replay schedule (0 without one).
+ */
+public native int getPlanSegmentIslandUnitCount(@Cast("sd::Pointer") Pointer planHandle, int segIdx);
+
+/**
+ * Number of slots covered by the GAP units of the segment's composite replay schedule.
+ */
+public native int getPlanSegmentGapSlotCount(@Cast("sd::Pointer") Pointer planHandle, int segIdx);
+
+/**
+ * Whether an island's replay handle (its merged group's handle, for a merged island) is ready:
+ * 1=ready, 0=not ready or missing, -1=invalid segment or island index.
+ */
+public native int getPlanSegmentIslandHandleReady(@Cast("sd::Pointer") Pointer planHandle, int segIdx, int islandIdx);
+
+/**
+ * Whether the segment's monolithic replay handle is ready: 1=ready, 0=not ready, -1=invalid.
+ */
+public native int getPlanSegmentMonolithicHandleReady(@Cast("sd::Pointer") Pointer planHandle, int segIdx);
 
 /**
  * Current arg generation counter for a segment.
@@ -5835,7 +6807,10 @@ public native void ncclCommDestroy(@Cast("sd::Pointer") Pointer commHandle);
  * @param sendBuf      Send buffer (OpaqueDataBuffer*)
  * @param recvBuf      Receive buffer (OpaqueDataBuffer*), can be same as sendBuf for in-place
  * @param numElements  Number of elements
- * @param dataType     Data type (sd::DataType ordinal)
+ * @param dataType     NCCL datatype code, NOT an sd::DataType ordinal (the codes
+ *                     NcclCommunicator writes): 1 HALF, 2 INT8, 3 INT32,
+ *                     5 FLOAT, 6 UINT8, 7 DOUBLE, 9 INT64, 16 BFLOAT16. The
+ *                     same codes apply to every ncclDo* entry point.
  * @param reduceOp     Reduction operation (0=SUM, 1=PROD, 2=MAX, 3=MIN, 4=AVG)
  * @param stream       CUDA stream pointer (nullptr for default stream)
  * @return 0 on success, non-zero on failure
@@ -6706,14 +7681,6 @@ public static final int
    */
   public native void synchronize(@Cast("char*") String msg);
   public native void synchronize(@Cast("char*") BytePointer msg);
-
-  /**
-   * Like synchronize() but skips only during CUDA graph CAPTURE, not during REPLAY.
-   * Use this when a gap op must flush the default context stream before its
-   * stack NDArrays are destroyed and freed via cudaFreeAsync on the DSP stream.
-   */
-  public native void synchronizeExecStream(@Cast("char*") String msg);
-  public native void synchronizeExecStream(@Cast("char*") BytePointer msg);
 
   /**
    * This method allows to set _isAttached flag
@@ -7903,6 +8870,13 @@ public static final int
 
   public native void setSeed(int seed);
   public native void setSeed(@Cast("uint64_t") long seed);
+  // Node seed with the constructor's rule (0 maps to the default node state), usable on the
+  // device: a kernel that derives a stateless generator from a device-resident state (dropout's
+  // RandomGenerator(DROPOUT_ROOT_SEED, nodeState)) builds it from a host-made template plus this.
+  // Root state only (the node state is kept). The root never advances, so a device-side
+  // copy of another generator's state (randomStateAssign) carries its root to the host here.
+  public native void setRootState(@Cast("sd::LongType") long rootState);
+  public native void setNodeSeed(@Cast("sd::LongType") long nodeSeed);
 
   public native @Cast("sd::LongType") long rootState();
   public native @Cast("sd::LongType") long nodeState();
@@ -8897,6 +9871,13 @@ public static final int
 
 // #include <cstdlib>
 // #include <vector>
+@Namespace("sd::graph") @Opaque public static class GraphCompilationPolicy extends Pointer {
+    /** Empty constructor. Calls {@code super((Pointer)null)}. */
+    public GraphCompilationPolicy() { super((Pointer)null); }
+    /** Pointer cast constructor. Invokes {@link Pointer#Pointer(Pointer)}. */
+    public GraphCompilationPolicy(Pointer p) { super(p); }
+}
+
 /**
  * This class defines input desired for any given node/operation within graph
  */
@@ -9123,6 +10104,9 @@ public static final int
   public native void allowHelpers(@Cast("bool") boolean reallyAllow);
   public native @Cast("bool") boolean helpersAllowed();
 
+// #ifndef __JAVACPP_HACK__
+// #endif
+
   public native void setShapeFunctionOverride(@Cast("bool") boolean reallyOverride);
   public native @Cast("bool") boolean shapeFunctionOverride();
 
@@ -9171,6 +10155,8 @@ public static final int
 // #include <execution/Engine.h>
 // #include <execution/ExecutionMode.h>
 // #include <graph/RandomGenerator.h>
+// #ifndef __JAVACPP_HACK__
+// #endif
 // #include <ops/declarable/OpDescriptor.h>
 // #include <system/env_functions.h>
 
@@ -9247,6 +10233,9 @@ public static final int
   public native @Cast("bool") boolean isUseMPS();
   public native void setUseMPS(@Cast("bool") boolean useMPS);
 
+  public native @Cast("bool") boolean isUseAccelerate();
+  public native void setUseAccelerate(@Cast("bool") boolean useAccelerate);
+
   /**
    * This method returns number of inputs available in this block
    * @return
@@ -9256,12 +10245,22 @@ public static final int
   // just a clone
   public native ContextPrototype clone();
 
+  // The active generator, as device consumers use it: no host catch-up, so random kernels keep
+  // reading the device-resident state without a stream wait (NativeOpExecutioner::execRandom).
   public native @ByRef RandomGenerator randomGenerator();
+  // Host read of the active generator: brings the host value up to date with any advance made by
+  // captured CUDA graph replays first (an on-demand read; a no-op off CUDA or when nothing is ahead).
   public native @Const @ByRef RandomGenerator getRng();
+  // Host writes replace this context's own generator (and drop any plan binding).
   public native void setRng(@Const @ByRef RandomGenerator anotherRng);
   public native void setRandomGenerator(@Const @ByRef RandomGenerator anotherRng);
+  // Seed of a stateless seeded draw = the generator's current node state (the value
+  // FlashAttentionHelper::forwardMasked passes to helpers/dropout.h); setRandomSeed sets it.
   public native @Cast("uint64_t") long randomSeed();
   public native void setRandomSeed(@Cast("uint64_t") long seed);
+
+// #ifndef __JAVACPP_HACK__
+// #endif
 }
   // namespace graph
   // namespace sd
@@ -15154,6 +16153,7 @@ public static final int SD_ALL_OPS_ACTIVATED = 1;
 //   sd::Status hostValidateAndExecute(sd::graph::Context& block);
 // #define SD_DECLARABLE_OP_EXECUTION_IMPL(NAME)
 //   sd::Status SD_BACKEND_OPS_CLASS(NAME)::validateAndExecute(sd::graph::Context&) {
+//     THROW_EXCEPTION("op '" #NAME "' has no Vulkan-native validateAndExecute (host body not compiled into the Vulkan artifact)");
 //     return sd::Status::KERNEL_FAILURE;
 //   }
 //   template <typename HostImplementation>
@@ -15165,12 +16165,67 @@ public static final int SD_ALL_OPS_ACTIVATED = 1;
 //   sd::Status SD_BACKEND_OPS_CLASS(NAME)::validateAndExecute(sd::graph::Context& block)
 // #endif
 
+// Ops carrying OP_TRAIT_NATIVE_HOST_LOOP (e.g. autoregressive_decode) run a
+// host-orchestrated control loop around backend-owned plan execution rather
+// than a bounded Vulkan catalog/SPIR-V kernel; VulkanEagerExecutor bypasses
+// the per-op catalog for them and calls validateAndExecute() directly on
+// every backend (see DeclarableOp.h's VulkanEagerExecutor friend grant).
+// SD_DECLARABLE_OP_EXECUTION_IMPL's SD_VULKAN branch above exists to stop an
+// *ordinary* op's real body - which may reference CPU/CUDA-only helper code
+// never compiled into the Vulkan shared library - from ever being
+// instantiated/linked there; it does this by making validateAndExecute() a
+// constant KERNEL_FAILURE stub and parking the real body in an uninstantiated
+// template (hostValidateAndExecute) the compiler never emits. A
+// NATIVE_HOST_LOOP op is the opposite case: its body (and the specific
+// helper translation units it calls) is *required* to already be compiled
+// and linked into the Vulkan artifact - see MainBuildFlow.cmake's
+// _vulkan_host_generation_helpers allowlist for autoregressive_decode's own
+// helper - so parking it behind the same never-instantiated template makes
+// VulkanEagerExecutor's direct validateAndExecute() call always return the
+// stub's hardcoded KERNEL_FAILURE before any of that body ever runs, with no
+// exception and no published diagnostic (exactly the "op 'autoregressive_decode'
+// returned status 50" symptom this was traced back to). DECLARE_CUSTOM_OP_NATIVE_HOST_LOOP
+// and NATIVE_HOST_LOOP_OP_IMPL below opt such ops out of the stub/template
+// split and declare/define validateAndExecute() directly, identically to the
+// non-Vulkan branch above, on every backend. The declaration/definition is
+// written inline in each of those two macros rather than factored into its
+// own parameterless macro: JavaCPP's header parser binds any parameterless
+// object-like macro as a Java constant accessor, which does not compile when
+// the macro body is a statement rather than a value expression (every
+// preset that parses this header - CPU, CUDA, TPU, Vulkan, minimal - hits
+// this the same way). Macros with parameters, like
+// SD_DECLARABLE_OP_EXECUTION_IMPL(NAME) above, aren't affected.
+
 // #define DECLARE_OP(NAME, NIN, NOUT, INPLACEABLE)
 //   SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
 //   class SD_LIB_EXPORT NAME : public sd::ops::DeclarableOp {
 //    public:
 //     NAME();
 //     sd::ShapeList* calculateOutputShape(sd::ShapeList* inputShape, sd::graph::Context& block);
+// 
+//    protected:
+//     void registerTypes();
+//     SD_DECLARABLE_OP_EXECUTION_METHODS
+//   };
+//   SD_BACKEND_OPS_INLINE_NAMESPACE_END
+//   REGISTER_H(NAME)
+
+// The *_EMPTY_EXECUTE declaration variants below are identical to their base
+// macro except that the op overrides emptyHandling() -> EMPTY_EXECUTE. The
+// default EMPTY_SKIP makes DeclarableOp::execute return Status::OK without
+// running the op whenever ANY input is empty, leaving a caller-provided output
+// unwritten. Ops whose result is defined (and non-empty) for an empty input --
+// e.g. the scatter family, where empty indices mean z = the input (or zeros for
+// scatter_nd) -- must use these so their own body handles the empty input. Such
+// a body must itself return early for an empty output (nothing to write), the
+// same no-op every Vulkan/CUDA zero-length launch takes.
+// #define DECLARE_OP_EMPTY_EXECUTE(NAME, NIN, NOUT, INPLACEABLE)
+//   SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
+//   class SD_LIB_EXPORT NAME : public sd::ops::DeclarableOp {
+//    public:
+//     NAME();
+//     sd::ShapeList* calculateOutputShape(sd::ShapeList* inputShape, sd::graph::Context& block);
+//     samediff::EmptyHandling emptyHandling() override { return samediff::EmptyHandling::EMPTY_EXECUTE; }
 // 
 //    protected:
 //     void registerTypes();
@@ -15309,6 +16364,22 @@ public static final int SD_ALL_OPS_ACTIVATED = 1;
 //   SD_BACKEND_OPS_INLINE_NAMESPACE_END
 //   REGISTER_H(NAME)
 
+// DECLARE_CONFIGURABLE_OP with emptyHandling() -> EMPTY_EXECUTE (see DECLARE_OP_EMPTY_EXECUTE).
+// #define DECLARE_CONFIGURABLE_OP_EMPTY_EXECUTE(NAME, NIN, NOUT, INPLACEABLE, TARGS, IARGS)
+//   SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
+//   class SD_LIB_EXPORT NAME : public sd::ops::DeclarableOp {
+//    public:
+//     NAME();
+//     sd::ShapeList* calculateOutputShape(sd::ShapeList* inputShape, sd::graph::Context& block);
+//     samediff::EmptyHandling emptyHandling() override { return samediff::EmptyHandling::EMPTY_EXECUTE; }
+// 
+//    protected:
+//     void registerTypes();
+//     SD_DECLARABLE_OP_EXECUTION_METHODS
+//   };
+//   SD_BACKEND_OPS_INLINE_NAMESPACE_END
+//   REGISTER_H(NAME)
+
 // #define CONFIGURABLE_OP_IMPL(NAME, NIN, NOUT, INPLACEABLE, TARGS, IARGS)
 //   SD_BACKEND_OPS_CLASS(NAME)::NAME() : sd::ops::DeclarableOp(NIN, NOUT, #NAME, INPLACEABLE, TARGS, IARGS){};
 //   REGISTER_C(NAME)
@@ -15377,10 +16448,53 @@ public static final int SD_ALL_OPS_ACTIVATED = 1;
 //   SD_BACKEND_OPS_INLINE_NAMESPACE_END
 //   REGISTER_H(NAME)
 
+// DECLARE_CUSTOM_OP with emptyHandling() -> EMPTY_EXECUTE (see DECLARE_OP_EMPTY_EXECUTE).
+// #define DECLARE_CUSTOM_OP_EMPTY_EXECUTE(NAME, NIN, NOUT, INPLACEABLE, TARGS, IARGS)
+//   SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
+//   class SD_LIB_EXPORT NAME : public sd::ops::DeclarableCustomOp {
+//    protected:
+//     void registerTypes();
+//     SD_DECLARABLE_OP_EXECUTION_METHODS
+// 
+//    public:
+//     NAME();
+//     sd::ShapeList* calculateOutputShape(sd::ShapeList* inputShape, sd::graph::Context& block);
+//     samediff::EmptyHandling emptyHandling() override { return samediff::EmptyHandling::EMPTY_EXECUTE; }
+//   };
+//   SD_BACKEND_OPS_INLINE_NAMESPACE_END
+//   REGISTER_H(NAME)
+
 // #define CUSTOM_OP_IMPL(NAME, NIN, NOUT, INPLACEABLE, TARGS, IARGS)
 //   SD_BACKEND_OPS_CLASS(NAME)::NAME() : sd::ops::DeclarableCustomOp(NIN, NOUT, #NAME, INPLACEABLE, TARGS, IARGS){};
 //   REGISTER_C(NAME)
 //   SD_DECLARABLE_OP_EXECUTION_IMPL(NAME)
+
+// Identical to DECLARE_CUSTOM_OP/CUSTOM_OP_IMPL except validateAndExecute()
+// is always the directly-defined, real body on every backend, never the
+// Vulkan stub/uninstantiated-template split. Use this pair only for ops
+// that declare OP_TRAIT_NATIVE_HOST_LOOP and whose own translation unit(s)
+// are already admitted into the Vulkan build (e.g. via MainBuildFlow.cmake's
+// _vulkan_host_generation_helpers allowlist). The validateAndExecute()
+// declaration/definition is written inline here rather than via its own
+// parameterless macro - see the comment above DECLARE_OP for why.
+// #define DECLARE_CUSTOM_OP_NATIVE_HOST_LOOP(NAME, NIN, NOUT, INPLACEABLE, TARGS, IARGS)
+//   SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
+//   class SD_LIB_EXPORT NAME : public sd::ops::DeclarableCustomOp {
+//    protected:
+//     void registerTypes();
+//     sd::Status validateAndExecute(sd::graph::Context& block);
+// 
+//    public:
+//     NAME();
+//     sd::ShapeList* calculateOutputShape(sd::ShapeList* inputShape, sd::graph::Context& block);
+//   };
+//   SD_BACKEND_OPS_INLINE_NAMESPACE_END
+//   REGISTER_H(NAME)
+
+// #define NATIVE_HOST_LOOP_OP_IMPL(NAME, NIN, NOUT, INPLACEABLE, TARGS, IARGS)
+//   SD_BACKEND_OPS_CLASS(NAME)::NAME() : sd::ops::DeclarableCustomOp(NIN, NOUT, #NAME, INPLACEABLE, TARGS, IARGS){};
+//   REGISTER_C(NAME)
+//   sd::Status SD_BACKEND_OPS_CLASS(NAME)::validateAndExecute(sd::graph::Context& block)
 
 // this declaration MUST follow DECLARE_CUSTOM_OP
 // #define DECLARE_SHAPE_FN(NAME)
@@ -15916,7 +17030,8 @@ public static final int
   // set denotes metadata-only inference; absent optional inputs need no sync.
   public native @Cast("bool") boolean usesInputValuesForShape(int index);
 
-
+// #ifndef __JAVACPP_HACK__
+// #endif
 }
   // namespace ops
   // namespace sd
@@ -16089,7 +17204,6 @@ public static final long
   LAYER_NORM = 1L << 25,
   RMS_NORM = 1L << 26,
   GROUP_NORM = 1L << 27,
-  INSTANCE_NORM = 1L << 28,
 
   // Activation variants
   GELU = 1L << 29,
@@ -16608,6 +17722,24 @@ public static final long
 }
 
 
+  // namespace ops
+
+// #if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
+// Forward declaration so VulkanEagerExecutor can be granted friend access
+// below. VulkanEagerExecutor is the Vulkan-artifact dispatcher that owns
+// descriptor execution (see DeclarableOp::execute()); ops carrying
+// OP_TRAIT_NATIVE_HOST_LOOP need it to reach their protected
+// validateAndExecute() body directly, mirroring the existing
+// MultiPlatformDispatcher friend precedent above.
+@Namespace("sd::graph") @Opaque public static class VulkanEagerExecutor extends Pointer {
+    /** Empty constructor. Calls {@code super((Pointer)null)}. */
+    public VulkanEagerExecutor() { super((Pointer)null); }
+    /** Pointer cast constructor. Invokes {@link Pointer#Pointer(Pointer)}. */
+    public VulkanEagerExecutor(Pointer p) { super(p); }
+}
+  // namespace graph
+// #endif
+
 // #ifndef __JAVACPP_HACK__
 // #endif
 
@@ -17072,8 +18204,10 @@ public static final long
 // #include <ops/declarable/PlatformHelper.h>
 // #include <ops/declarable/PlatformHelperLegacy.h>
 
+// #include <cstdint>
 // #include <mutex>
 // #include <unordered_map>
+// #include <unordered_set>
 // #include <vector>
 
 // handlers part
@@ -17116,6 +18250,8 @@ public static final long
   public native @Cast("bool") boolean traceOps();
   public native void toggleTraceOps(@Cast("bool") boolean traceOps);
   public native void registerHelper(PlatformHelper op);
+// #ifndef __JAVACPP_HACK__
+// #endif
 
 
   public native @Cast("bool") boolean hasHelper(@Cast("sd::LongType") long hash, @Cast("samediff::Engine") int engine);
@@ -17132,10 +18268,22 @@ public static final long
   public native PlatformHelper getPlatformHelper(@Cast("sd::LongType") long hash, @Cast("samediff::Engine") int engine);
 
   /**
+   * Single (hash, engine) lookup; nullptr when no helper is registered there.
+   * Dispatch uses this instead of hasHelper + getPlatformHelper (two lookups).
+   */
+  public native PlatformHelper findPlatformHelper(@Cast("sd::LongType") long hash, @Cast("samediff::Engine") int engine);
+
+  /**
    * Get all registered helpers for an operation across all engines.
    * Used by MultiPlatformDispatcher for kernel selection.
    */
   public native @Cast("sd::ops::platforms::PlatformHelper**") @StdVector PointerPointer getAllHelpersForOp(@Cast("sd::LongType") long hash);
+
+  /**
+   * Every registered named helper, in registration order (diagnostics/tests:
+   * reachability of each helper's (hash, engine) from the dispatch order).
+   */
+  public native @Cast("sd::ops::platforms::PlatformHelper**") @StdVector PointerPointer getAllHelpers();
 
   /**
    * Get all available engines that have helpers for an operation
@@ -18816,15 +19964,39 @@ public static final long
 
 //////////////////////////////////////////////////////////////////////////
 /**
- * Implementation of gated Recurrent Unit:
+ * Implementation of gated Recurrent Unit. Gate order along the 3*numUnits axis is [reset, update, cell]:
+ *    r  = sigmoid(x × Wxr + hI × Whr + br)
+ *    u  = sigmoid(x × Wxu + hI × Whu + bu)
+ *    c  = tanh(x × Wxc + bc + r * (hI × Whc + bRc))   when linearBeforeReset = true  (default)
+ *    c  = tanh(x × Wxc + bc + (r * hI) × Whc + bRc)   when linearBeforeReset = false
+ *    h  = (1 - u) * c + u * hI
+ * linearBeforeReset = true matches cuDNN CUDNN_GRU, ONNX linear_before_reset=1 and Keras reset_after=True;
+ * linearBeforeReset = false matches ONNX linear_before_reset=0 (Cho et al. 2014).
  *
- * Input arrays:
- *    0: input with shape [time x batchSize x inSize], time - number of time steps, batchSize - batch size, inSize -
- * number of features 1: initial cell output [batchSize x numUnits],  that is at time step = 0 2: input-to-hidden
- * weights, [inSize   x 3*numUnits] 3: hidden-to-hidden weights, [numUnits x 3*numUnits] 4: biases, [3*numUnits]
+ * gru input arrays:
+ *    0: input with shape [time x batchSize x inSize]
+ *    1: initial cell output [batchSize x numUnits], that is at time step = 0
+ *    2: input-to-hidden weights, [inSize x 3*numUnits]
+ *    3: hidden-to-hidden weights, [numUnits x 3*numUnits]
+ *    4: biases, [3*numUnits]
+ *    5: optional recurrent cell bias bRc, [numUnits]; absent means zero
  *
- * Output arrays:
+ * Input boolean arguments (optional):
+ *    0: linearBeforeReset, default true when omitted
+ *    1: hasSequenceLens, default false; append integer sequence_lens [batch] after b or bRc
+ * Optional activation arguments, supplied together: IArgs [fId,gId] (lstmLayer IDs 0..10),
+ * TArgs [clip,alphaF,betaF,alphaG,betaG]. clip=-1 disables clipping; clip>=0 clips preactivations.
+ * Absent arguments retain Sigmoid/Tanh without clipping. Lengths must be in [0,time];
+ * Y is zero outside each valid prefix, including length zero. Reverse order is handled by the importer.
+ *
+ * gru output arrays:
  *    0: cell outputs [time x batchSize x numUnits], that is per each time step
+ *
+ * gru_bp input arrays: the gru inputs (including optional sequence_lens) followed by dLdh [time x batchSize x numUnits];
+ *    6 inputs = {x, hI, Wx, Wh, b, dLdh}, 7 inputs = {x, hI, Wx, Wh, b, bRc, dLdh}
+ * gru_bp boolean arguments: same as gru
+ * gru_bp output arrays: dLdx, dLdhI, dLdWx, dLdWh, dLdb and, when bRc is given, dLdbRc [numUnits]
+ * No native output is allocated for integer sequence_lens; the Java doDiff supplies its zero gradient.
  */
 // #if NOT_EXCLUDED(OP_gru)
 // #endif
@@ -18994,6 +20166,7 @@ public static final long
 // #endif
 
 // #if NOT_EXCLUDED(OP_scatter_update)
+// Empty updates still define z (= the operand), so the op runs on empty inputs.
 // #endif
 
 // #if NOT_EXCLUDED(OP_Floor)
@@ -19336,6 +20509,9 @@ public static final long
  * updates: array containing elements to be interfered with input
  */
 // #if NOT_EXCLUDED(OP_scatter_add)
+// Every scatter-family op runs on empty inputs (DECLARE_*_EMPTY_EXECUTE): empty indices still
+// define the result -- z = the input (scatter_nd: zeros) -- which the default EMPTY_SKIP would
+// leave unwritten in a caller-provided output.
 // #endif
 
 /**
@@ -19425,7 +20601,7 @@ public static final long
  * indices: array containing elements/slices indexes of input array to add "updates" elements to
  * updates: array containing elements to be interfered with input
  */
-// #if NOT_EXCLUDED(OP_scatter_add)
+// #if NOT_EXCLUDED(OP_scatter_nd_add)
 // #endif
 
 /**
@@ -19435,7 +20611,7 @@ public static final long
  * indices: array containing elements/slices indexes of input array to subtract "updates" elements from
  * updates: array containing elements to be interfered with input
  */
-// #if NOT_EXCLUDED(OP_scatter_sub)
+// #if NOT_EXCLUDED(OP_scatter_nd_sub)
 // #endif
 
 /**
@@ -20100,22 +21276,37 @@ public static final long
 
 // #if NOT_EXCLUDED(OP_dropout)
 /**
- * This op calculates dropout of input
+ * dropout: out = keep ? x : 0 (UNSCALED), mask = keep ? 1 : 0 (binary, output 1, same shape as input).
  * Input arguments
  *  0 - input tensor
- *  1 - noise_shape - (vector with shape to reduce) - optional
+ *  1 - noise_shape - optional vector of at most rank(input) entries, right-aligned against the input
+ *      shape; each entry is 1 (the mask is broadcast along that axis) or the input dimension
  *
- *  int parameter - seed for random numbers
- *  T parameter - probability (should be between 0 and 1)
- *  return value - a tensor with the same shape as target or input
+ *  int parameter 0 - seed for random numbers
+ *  T parameter 0   - KEEP probability p in [0, 1]
+ *  B parameter 0   - optional "inverted": keep probability = 1 - p
+ *  The mask is drawn as documented in helpers/dropout.h; CPU and CUDA draw identical masks.
+ *  Custom op (own shape function): output and mask both take the input shape even when the noise
+ *  shape is supplied as input 1.
+ */
+/**
+ * dropout_bp: gradIn = gradOut * mask (gradOut exactly when the keep probability is 1).
+ * Inputs: 0 - input, 1 - forward mask, 2 - gradOut, 3 - optional noise_shape. Same T/I/B args as dropout.
  */
 
-/*  Calculates alpha weighted dropout
-    T params:
-        0 - drop probability
-        1 - alpha value
-        2 - alpha' value
-        3 - beta value
+/**
+ * alpha_dropout: out = keep ? a * x + b : a * alphaPrime + b, mask = keep ? 1 : 0 (output 1).
+ * Inputs: 0 - input, 1 - optional noise_shape (as for dropout).
+ * T params (same order as the legacy AlphaDropOut random op extra args):
+ *     0 - KEEP probability p in [0, 1]
+ *     1 - a (scale)
+ *     2 - b (shift)
+ *     3 - alphaPrime (value assigned to dropped elements before the affine map)
+ * int parameter 0 - seed
+ */
+/**
+ * alpha_dropout_bp: gradIn = a * gradOut * mask (a * gradOut when the keep probability is 1).
+ * Inputs: 0 - input, 1 - forward mask, 2 - gradOut, 3 - optional noise_shape. Same T/I args as alpha_dropout.
  */
 // #endif
 
@@ -20571,6 +21762,14 @@ public static final long
  *    0 - NDArray with reduces shape accordingly to axes (the scalar in default case).
  */
 // #if NOT_EXCLUDED(OP_reduce_sum)
+// EMPTY_EXECUTE: reduce_sum.cpp's exec()/shape-fn already special-case an empty
+// dimensions/axis input as a TF/ONNX no-op passthrough (output = input). The default
+// EMPTY_SKIP (DeclarableOp.cpp) would skip the kernel body entirely whenever ANY input
+// (including the axis tensor) is empty, making that already-correct no-op logic
+// unreachable. Verified safe for a genuinely empty primary input too: the
+// dimensions.empty() check is the first thing both exec() and the shape fn do, before any
+// other dereference, so assign()-ing an empty array to an empty array is a no-op. Mirrors
+// concat.cpp's precedent for the same EMPTY_SKIP-vs-no-op conflict.
 // #endif
 
 /**
@@ -20727,6 +21926,10 @@ public static final long
  *    reduced tensor with calculated means
  */
 // #if NOT_EXCLUDED(OP_reduce_mean)
+// EMPTY_EXECUTE: same rationale as reduce_sum above - reduceMean.cpp's exec()/shape-fn
+// already special-case an empty dimensions/axis input as a TF/ONNX no-op passthrough
+// (output = input), as the very first check before any other dereference, so the default
+// EMPTY_SKIP only hides already-correct logic without protecting anything.
   // #endif
 /**
  * This op calculates sample variance of elements along given dimensions
@@ -21244,7 +22447,9 @@ public static final int RESHAPE_NO_COPY_C_ORDER_MARKER = -99;
 // #endif
 
 /**
- * Local response normalization implementation as TF.
+ * Local response normalization implementation as TF, along the LAST axis (NHWC channels):
+ *   y_i = x_i / (bias + alpha * sum_{s = i - depthBefore}^{i + depthAfter} x_s^2)^beta
+ * with the window clipped to the axis. alpha is applied as given (not divided by the window size).
  * input: 4D array
  *
  * T args:
@@ -21253,7 +22458,12 @@ public static final int RESHAPE_NO_COPY_C_ORDER_MARKER = -99;
  * 1: alpha
  * 2: beta
  *
- * Int arg: depth - optional local radius
+ * Int args:
+ * 0: depthBefore - half window before the centre; also the half window after it when Int arg 1 is absent,
+ *    which is the symmetric TF depth_radius window of size 2 * depth + 1
+ * 1: depthAfter - optional half window after the centre (defaults to Int arg 0). An even ONNX LRN size maps to
+ *    depthBefore = floor((size - 1) / 2), depthAfter = ceil((size - 1) / 2). Platform helpers (cuDNN, oneDNN,
+ *    ARM Compute) only take the symmetric window.
  *
  * output - 4D array
  */
@@ -21272,7 +22482,8 @@ public static final int RESHAPE_NO_COPY_C_ORDER_MARKER = -99;
  * 1: alpha
  * 2: beta
  *
- * Int arg: depth - optional local radius
+ * Int args: as lrn (0: depthBefore, optional 1: depthAfter). Element j's gradient sums over the mirrored window
+ * [j - depthAfter, j + depthBefore], the set of i whose forward window contains j.
  *
  * output - next approximation as 4D array
  */
@@ -21967,6 +23178,27 @@ public static final int RESHAPE_NO_COPY_C_ORDER_MARKER = -99;
 // #endif
 
 /**
+ * kv_scatter_dynamic - checked KV cache scatter at a device-resident position.
+ *
+ * Inputs: 3*N tensors, N >= 1 groups (static_i, present_i, position):
+ *   static_i  [batch, heads, maxKvLen, dim] float, written in place
+ *   present_i [batch, heads, seqLen, dim]   same dtype as static_i
+ *   position  INT64 [1], the SAME array in every group
+ *
+ * Int arg 0 (mode):
+ *   0 = scatter: static_i[b, h, pos, :] = present_i[b, h, seqLen - 1, :] where pos
+ *       is read on the execution device. A pos outside [0, maxKvLen) writes
+ *       nothing for that group and records the failure in output 0.
+ *   1 = advance: exactly one group; position += 1 on the execution device.
+ *
+ * Output 0: FLOAT32 [5] status record of raw 32-bit words (see
+ * helpers/kv_scatter.h KV_SCATTER_STATUS_WORDS). The caller zeroes it; the op
+ * only writes it to record the first failure.
+ */
+// #if NOT_EXCLUDED(OP_kv_scatter_dynamic)
+// #endif
+
+/**
  * turbo_quant_attention - Asymmetric attention with TurboQuant compressed keys.
  *
  * Computes scaled dot-product attention using compressed key representations
@@ -22119,8 +23351,8 @@ public static final int RESHAPE_NO_COPY_C_ORDER_MARKER = -99;
 // #endif
 
 /**
- * This op is simple implementation of BLAS AXPY method.
- * Math is: y += a * x;
+ * Scaled add: z = a * INPUT1 + INPUT0 (inputs 0 and 1 of the same shape and dtype).
+ * a: scalar input 2 when present, else T_ARG(0), else 1.0.
  */
 // #if NOT_EXCLUDED(OP_axpy)
 // #endif

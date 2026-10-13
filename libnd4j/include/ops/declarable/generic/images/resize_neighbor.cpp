@@ -127,9 +127,10 @@ DECLARE_SHAPE_FN(resize_nearest_neighbor) {
     height = newImageSize->e<int>(0);
     width = newImageSize->e<int>(1);
   } else {
-    REQUIRE_TRUE(block.numI() <= 3, 0, "resize_nearest_neighbor: Neither resize width nor height are provided.");
-    width = INT_ARG(0);
-    height = INT_ARG(1);
+    // Same argument contract as the op body above: iArgs are {height, width}.
+    REQUIRE_TRUE(block.numI() >= 2, 0, "resize_nearest_neighbor: Neither resize width nor height are provided.");
+    height = INT_ARG(0);
+    width = INT_ARG(1);
   }
 
   ALLOCATE(outputShape, block.getWorkspace(), shape::shapeInfoLength(inRank), sd::LongType);
@@ -150,7 +151,9 @@ DECLARE_SHAPE_FN(resize_nearest_neighbor) {
   return shapeList;
 }
 DECLARE_TYPES(resize_nearest_neighbor) {
-  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE);
+  // Size is EITHER INPUT_VARIABLE(1) (value-dependent) OR iArgs {height, width}.
+  getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE |
+                               OP_TRAIT_OPTIONAL_SHAPE_TENSOR);
   getOpDescriptor()->setAllowedInputTypes({ALL_INTS, ALL_FLOATS})->setAllowedOutputTypes({ALL_INTS, ALL_FLOATS});
 }
 

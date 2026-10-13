@@ -9,7 +9,7 @@
     "backend" : "LOCAL",
     "remoteUrl" : null,
     "branch" : "main",
-    "autoCommit" : true,
+    "autoCommit" : false,
     "remoteSyncEnabled" : true,
     "gitXetEnabled" : false,
     "metadata" : { }
@@ -39,18 +39,18 @@
       "knowledgeBaseId" : "deeplearning4j-knowledge",
       "graphPath" : "data/crawls/deeplearning4j-knowledge/graph.kgraph",
       "codeProjectionVersion" : "4",
-      "codeProjectedAt" : "2026-10-01T02:24:23.490735007Z",
-      "codeIndexGeneration" : "2026-10-01T02:12:44.053378587Z",
-      "codeProjectionEntities" : "260208",
-      "codeProjectionRelations" : "996508",
-      "codeProjectionCodeEntities" : "358466",
+      "codeProjectedAt" : "2026-10-13T22:50:05.422519737Z",
+      "codeIndexGeneration" : "2026-10-13T22:28:10.528100445Z",
+      "codeProjectionEntities" : "640718",
+      "codeProjectionRelations" : "1918516",
+      "codeProjectionCodeEntities" : "856574",
       "codeProjectionFolderProjectId" : "deeplearning4j",
       "codeProjectionFactSheetId" : "",
       "codeProjectionIncludes" : "",
       "codeProjectionExcludes" : ""
     },
     "createdAt" : "2026-08-21T20:06:29.082576947Z",
-    "updatedAt" : "2026-10-01T02:24:23.491106978Z"
+    "updatedAt" : "2026-10-13T22:50:05.422916163Z"
   }, {
     "id" : "dl4j-mobile-tooling-final",
     "codeProjectId" : "dl4j-mobile-tooling-final",
@@ -72,11 +72,11 @@
       "detection.language" : "Code",
       "knowledgeBaseId" : "deeplearning4j-knowledge",
       "graphPath" : "data/crawls/deeplearning4j-knowledge/graph.kgraph",
-      "codeProjectionVersion" : "3",
-      "codeProjectedAt" : "2026-09-08T13:28:16.991847479Z",
-      "codeIndexGeneration" : "2026-09-08T12:45:19.053495859Z",
-      "codeProjectionEntities" : "623161",
-      "codeProjectionRelations" : "1795278",
+      "codeProjectionVersion" : "4",
+      "codeProjectedAt" : "2026-10-09T21:27:37.998968336Z",
+      "codeIndexGeneration" : "2026-10-09T19:08:54.124165169Z",
+      "codeProjectionEntities" : "640164",
+      "codeProjectionRelations" : "1908917",
       "codeProjectionCodeEntities" : "73",
       "codeProjectionFolderProjectId" : "deeplearning4j",
       "codeProjectionFactSheetId" : "",
@@ -84,7 +84,7 @@
       "codeProjectionExcludes" : ""
     },
     "createdAt" : "2026-08-28T14:45:52.935160992Z",
-    "updatedAt" : "2026-09-08T13:28:16.992143406Z"
+    "updatedAt" : "2026-10-09T21:27:37.999392184Z"
   }, {
     "id" : "dl4j-sdx-final",
     "codeProjectId" : "dl4j-sdx-final",
@@ -143,52 +143,18 @@
       "knowledgeBaseId" : "deeplearning4j-knowledge",
       "graphPath" : "data/crawls/deeplearning4j-knowledge/graph.kgraph",
       "codeProjectionVersion" : "4",
-      "codeProjectedAt" : "2026-09-23T03:25:02.799551021Z",
-      "codeIndexGeneration" : "2026-09-23T03:15:05.198277763Z",
-      "codeProjectionEntities" : "244839",
-      "codeProjectionRelations" : "909343",
-      "codeProjectionCodeEntities" : "15137",
+      "codeProjectedAt" : "2026-10-10T06:36:16.384370973Z",
+      "codeIndexGeneration" : "2026-10-10T06:07:44.698967756Z",
+      "codeProjectionEntities" : "639911",
+      "codeProjectionRelations" : "1909637",
+      "codeProjectionCodeEntities" : "14709",
       "codeProjectionFolderProjectId" : "deeplearning4j",
       "codeProjectionFactSheetId" : "",
       "codeProjectionIncludes" : "",
       "codeProjectionExcludes" : ""
     },
     "createdAt" : "2026-08-28T00:54:35.194487370Z",
-    "updatedAt" : "2026-09-23T03:25:02.799845234Z"
-  }, {
-    "id" : "execution",
-    "codeProjectId" : "execution",
-    "name" : "Code project (execution)",
-    "rootPath" : "/home/agibsonccc/GitHub/deeplearning4j/nd4j/nd4j-backends/nd4j-api-parent/nd4j-api/src/main/java/org/nd4j/autodiff/samediff/execution",
-    "contextPath" : "data/code-projects/execution",
-    "agentsMdPath" : "data/code-projects/execution/AGENTS.md",
-    "chatsPath" : "data/code-projects/execution/chats",
-    "metadataPath" : "data/code-projects/execution/metadata",
-    "indexPath" : "data/code-projects/execution/indexes",
-    "description" : null,
-    "includePatterns" : null,
-    "excludePatterns" : null,
-    "autoIndex" : true,
-    "factSheetId" : null,
-    "lifecycle" : "ACTIVE",
-    "tags" : [ "code", "auto-detected", "directory-project" ],
-    "metadata" : {
-      "detection.language" : "Code",
-      "knowledgeBaseId" : "execution-knowledge",
-      "graphPath" : "data/crawls/execution-knowledge/graph.kgraph",
-      "codeProjectionVersion" : "4",
-      "codeProjectedAt" : "2026-09-22T01:26:05.256471012Z",
-      "codeIndexGeneration" : "2026-09-22T01:26:01.767558759Z",
-      "codeProjectionEntities" : "2924",
-      "codeProjectionRelations" : "8184",
-      "codeProjectionCodeEntities" : "2163",
-      "codeProjectionFolderProjectId" : "execution",
-      "codeProjectionFactSheetId" : "",
-      "codeProjectionIncludes" : "",
-      "codeProjectionExcludes" : ""
-    },
-    "createdAt" : "2026-09-22T00:43:24.111079920Z",
-    "updatedAt" : "2026-09-22T01:26:05.256797076Z"
+    "updatedAt" : "2026-10-10T06:36:16.459874869Z"
   }, {
     "id" : "sdx-aot",
     "codeProjectId" : "sdx-aot",
@@ -344,5 +310,5 @@
   "workflows" : [ ],
   "metadata" : { },
   "createdAt" : "2026-08-21T20:06:29.083137933Z",
-  "updatedAt" : "2026-10-01T02:24:23.491883700Z"
+  "updatedAt" : "2026-10-13T22:50:05.423526923Z"
 }

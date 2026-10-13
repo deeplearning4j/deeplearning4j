@@ -21,6 +21,8 @@
 //
 
 #include <array/DataTypeUtils.h>
+
+#include <cmath>
 #include <ops/declarable/headers/parity_ops.h>
 #include <ops/declarable/helpers/axis.h>
 namespace sd {
@@ -57,6 +59,9 @@ CUSTOM_OP_IMPL(reduce_logsumexp, -1, 1, false, 0, -2) {
     NDArray maxVal(output->dataType(), block.launchContext());
     input->reduceNumber(reduce::Max, &maxVal);
     double maxScalar = maxVal.e<double>(0);
+    // TF semantics: an infinite max is not a usable shift (inf - inf = NaN). Shift by 0 instead, so a
+    // slice of all -inf reduces to -inf and a slice holding +inf reduces to +inf.
+    if (std::isinf(maxScalar)) maxScalar = 0.0;
 
     NDArray internal(input->shapeInfo(), false, block.launchContext());
     input->applyScalar(scalar::Subtract, maxScalar, &internal);
@@ -72,6 +77,15 @@ CUSTOM_OP_IMPL(reduce_logsumexp, -1, 1, false, 0, -2) {
     // Dimension-specific reduction
     // Get max along the specified axes
     auto maxValsPtr = input->reduceAlongDimension(reduce::Max, &axes, true);
+    // TF semantics (see the full-reduction branch): replace a non-finite shift with 0, on device.
+    // m - m is 0 for finite m and NaN for +-inf / NaN; adding it turns +-inf into NaN, which
+    // ReplaceNans then maps to 0. Integer maxima are always finite.
+    if (maxValsPtr->isR()) {
+      NDArray nonFinite(maxValsPtr->shapeInfo(), false, block.launchContext());
+      maxValsPtr->applyPairwiseTransform(sd::pairwise::Subtract, maxValsPtr, &nonFinite);
+      maxValsPtr->applyPairwiseTransform(sd::pairwise::Add, &nonFinite, maxValsPtr);
+      maxValsPtr->applyScalar(sd::scalar::ReplaceNans, 0.0, maxValsPtr);
+    }
 
     NDArray internal(input->shapeInfo(), false, block.launchContext());
     input->applyTrueBroadcast(sd::BroadcastOpsTuple::Subtract(), maxValsPtr, &internal, false);

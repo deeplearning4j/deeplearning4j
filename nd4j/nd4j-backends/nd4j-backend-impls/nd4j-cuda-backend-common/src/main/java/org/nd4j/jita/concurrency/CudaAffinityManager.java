@@ -143,6 +143,7 @@ public class CudaAffinityManager extends BasicAffinityManager {
      *
      * @return newly selected device ID
      */
+    @Override
     public Integer refreshDeviceForCurrentThread() {
         long threadId = Thread.currentThread().getId();
         affinityMap.remove(threadId);
@@ -245,6 +246,29 @@ public class CudaAffinityManager extends BasicAffinityManager {
         CudaEnvironment.getInstance().notifyConfigurationApplied();
         return Collections.unmodifiableList(
                 CudaEnvironment.getInstance().getConfiguration().getAvailableDevices());
+    }
+
+    /**
+     * Bans the device in the CUDA environment's configuration so device
+     * selection (first-use and {@link #refreshDeviceForCurrentThread()}) never picks it.
+     */
+    @Override
+    public void banDevice(int deviceId) {
+        CudaEnvironment.getInstance().getConfiguration().banDevice(deviceId);
+    }
+
+    /**
+     * Restores a device previously banned via {@link #banDevice(int)}.
+     */
+    @Override
+    public void unbanDevice(int deviceId) {
+        CudaEnvironment.getInstance().getConfiguration().unbanDevice(deviceId);
+    }
+
+    @Override
+    public List<Integer> getBannedDeviceIds() {
+        return Collections.unmodifiableList(
+                CudaEnvironment.getInstance().getConfiguration().getBannedDevices());
     }
 
     /**

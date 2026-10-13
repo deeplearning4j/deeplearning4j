@@ -61,6 +61,14 @@ public class CudaMemoryManager extends BasicMemoryManager {
     private static final ConcurrentHashMap<Long, Boolean> hostFallbackAllocations = new ConcurrentHashMap<>();
 
     /**
+     * The device each live DEVICE allocation made by {@link #allocate} lives on, keyed by
+     * address. {@link #release} frees on that device: the native pool frees on whatever
+     * device it is given, and a release can run on any thread, so the caller's current
+     * device is not a reliable stand-in.
+     */
+    private static final ConcurrentHashMap<Long, Integer> deviceAllocations = new ConcurrentHashMap<>();
+
+    /**
      * Whether to enable CPU fallback when CUDA allocation fails.
      * Can be disabled via system property: nd4j.cuda.memory.fallback.enabled=false
      */
@@ -83,10 +91,16 @@ public class CudaMemoryManager extends BasicMemoryManager {
         //log.info("Allocating {} bytes in {} memory...", bytes, kind);
 
         if (kind == MemoryKind.HOST) {
-            val ptr = NativeOpsHolder.getInstance().getDeviceNativeOps().mallocHost(bytes, 0);
+            val ops = NativeOpsHolder.getInstance().getDeviceNativeOps();
+            val ptr = ops.mallocHost(bytes, 0);
 
-            if (ptr == null)
-                throw new RuntimeException("Failed to allocate " + bytes + " bytes from HOST memory");
+            if (ptr == null || ptr.address() == 0L) {
+                // The native failure is pending in this thread's error state; clear it so no
+                // later call reports it as its own
+                String message = ops.lastErrorMessage();
+                ops.clearLastError();
+                throw new RuntimeException("Failed to allocate " + bytes + " bytes from HOST memory: " + message);
+            }
 
             if (initialize)
                 Pointer.memset(ptr, 0, bytes);
@@ -104,9 +118,7 @@ public class CudaMemoryManager extends BasicMemoryManager {
                 val context = AtomicAllocator.getInstance().getDeviceContext();
                 int ret = NativeOpsHolder.getInstance().getDeviceNativeOps()
                         .memsetAsync(ptr, 0, bytes, 0, context.getSpecialStream());
-                if (ret == 0)
-                    throw new ND4JIllegalStateException("memset failed on device_" +
-                            Nd4j.getAffinityManager().getDeviceForCurrentThread());
+                checkMemset(ret, bytes + " bytes of new DEVICE memory");
                 context.getSpecialStream().synchronize();
             }
 
@@ -130,8 +142,8 @@ public class CudaMemoryManager extends BasicMemoryManager {
 
         val ec = NativeOpsHolder.getInstance().getDeviceNativeOps().lastErrorCode();
         if (ec != 0) {
-            // Clear the error state
-            NativeOpsHolder.getInstance().getDeviceNativeOps().lastErrorMessage();
+            // Clear the error state: the native error reference and the CUDA runtime's last error
+            NativeOpsHolder.getInstance().getDeviceNativeOps().clearLastError();
             return null;
         }
 
@@ -139,6 +151,7 @@ public class CudaMemoryManager extends BasicMemoryManager {
             return null;
         }
 
+        deviceAllocations.put(ptr.address(), deviceId);
         return ptr;
     }
 
@@ -285,22 +298,66 @@ public class CudaMemoryManager extends BasicMemoryManager {
             return;
         }
 
+        long address = pointer.address();
         if (kind == MemoryKind.DEVICE) {
             // Check if this was a HOST fallback allocation that was tracked
-            Boolean wasFallback = hostFallbackAllocations.remove(pointer.address());
+            Boolean wasFallback = hostFallbackAllocations.remove(address);
             if (wasFallback != null && wasFallback) {
                 // This was actually allocated in HOST memory as a CUDA fallback
-                log.trace("Releasing HOST fallback allocation at address {}", pointer.address());
+                log.trace("Releasing HOST fallback allocation at address {}", address);
                 releaseHostFallback(pointer);
+                pointer.setNull();
             } else {
-                // Normal CUDA device allocation
-                NativeOpsHolder.getInstance().getDeviceNativeOps().freeDevice(pointer, 0);
+                // Normal CUDA device allocation, freed on the device it was allocated on
+                Integer deviceId = deviceAllocations.remove(address);
+                int result = NativeOpsHolder.getInstance().getDeviceNativeOps().freeDevice(pointer,
+                        deviceId != null ? deviceId : Nd4j.getAffinityManager().getDeviceForCurrentThread());
+                pointer.setNull();
+                checkRelease(result, kind, address);
             }
-            pointer.setNull();
         } else if (kind == MemoryKind.HOST) {
-            NativeOpsHolder.getInstance().getDeviceNativeOps().freeHost(pointer);
+            int result = NativeOpsHolder.getInstance().getDeviceNativeOps().freeHost(pointer);
             pointer.setNull();
+            checkRelease(result, kind, address);
         }
+    }
+
+    /**
+     * Fails a release whose native free reported an error. The native call leaves the
+     * failure pending in this thread's error state and in the CUDA runtime's last error,
+     * where the next unrelated checked call would report it as its own, so both are
+     * cleared here and the failure surfaces at the free that caused it. The pointer is
+     * already nulled, so releasing it again is a no-op.
+     */
+    private static void checkRelease(int result, MemoryKind kind, long address) {
+        if (result != 0) {
+            return;
+        }
+        NativeOps ops = NativeOpsHolder.getInstance().getDeviceNativeOps();
+        String message = ops.lastErrorMessage();
+        ops.clearLastError();
+        throw new IllegalStateException("Failed to release " + kind + " memory at 0x"
+                + Long.toHexString(address) + ": " + message);
+    }
+
+    /**
+     * Fails a zero-fill whose native memsetSync or memsetAsync returned 0. Like {@link #checkRelease},
+     * it reads and clears the failure the native call left in this thread's error state, so it surfaces
+     * at the memset that caused it. Call it before switching devices: the error state is per device.
+     *
+     * @param result the native return value: 1 on success, 0 on failure
+     * @param what   what was being zeroed, for the exception message
+     */
+    public static void checkMemset(int result, String what) {
+        if (result != 0) {
+            return;
+        }
+        NativeOps ops = NativeOpsHolder.getInstance().getDeviceNativeOps();
+        int code = ops.lastErrorCode();
+        String message = ops.lastErrorMessage();
+        ops.clearLastError();
+        throw new ND4JIllegalStateException("Failed to zero " + what + " on device_"
+                + Nd4j.getAffinityManager().getDeviceForCurrentThread() + ": native error " + code + ": " + message);
     }
 
     /**
@@ -351,7 +408,8 @@ public class CudaMemoryManager extends BasicMemoryManager {
 
         if (point.getAllocationStatus() == AllocationStatus.DEVICE) {
             CudaContext context = AtomicAllocator.getInstance().getDeviceContext();
-            NativeOpsHolder.getInstance().getDeviceNativeOps().memsetAsync(AtomicAllocator.getInstance().getPointer(array, context),0, array.data().length() * Nd4j.sizeOfDataType(array.data().dataType()),0, context.getOldStream());
+            int ret = NativeOpsHolder.getInstance().getDeviceNativeOps().memsetAsync(AtomicAllocator.getInstance().getPointer(array, context),0, array.data().length() * Nd4j.sizeOfDataType(array.data().dataType()),0, context.getOldStream());
+            checkMemset(ret, "the device buffer of an array");
 
             // we also memset host pointer
             Pointer.memset(AtomicAllocator.getInstance().getHostPointer(array), 0, array.data().length() * Nd4j.sizeOfDataType(array.data().dataType()));
@@ -377,6 +435,20 @@ public class CudaMemoryManager extends BasicMemoryManager {
     @Override
     public long allocatedMemory(Integer deviceId) {
         return AllocationsTracker.getInstance().bytesOnDevice(AllocationKind.GENERAL, deviceId) + AllocationsTracker.getInstance().bytesOnDevice(AllocationKind.WORKSPACE, deviceId);
+    }
+
+    /**
+     * Acquires the thread's CudaContext through the allocator's memory handler, the same
+     * path CudaExecutioner takes before every op (fresh streams + cuBLAS handle re-fetch).
+     */
+    @Override
+    public void acquireCurrentDeviceContext() {
+        AtomicAllocator.getInstance().getDeviceContext();
+    }
+
+    @Override
+    public long getBlasHandleWrapperCreations(int deviceId) {
+        return AtomicAllocator.getInstance().getMemoryHandler().getBlasHandleWrapperCreations(deviceId);
     }
 
     @Override

@@ -174,8 +174,6 @@ public abstract class Nd4jWorkspace implements MemoryWorkspace {
         this.memoryManager = memoryManager;
         this.deviceId = deviceId;
         AllocationsTracker.getInstance().registerWorkspace(this.id);
-        // and actual workspace allocation
-        currentSize.set(workspaceConfiguration.getInitialSize());
 
         if (workspaceConfiguration.getPolicyReset() == ResetPolicy.ENDOFBUFFER_REACHED)
             workspaceType = Type.CIRCULAR;
@@ -226,6 +224,13 @@ public abstract class Nd4jWorkspace implements MemoryWorkspace {
             } else
                 throw new ND4JIllegalStateException("MMAP target file path should be non-null or workspace initialSize should be >0 for temp file");
         }
+
+        // Captured only now: the MMAP branch above may have backfilled configuration's initialSize
+        // from an existing tempFilePath's length (tempFile.length() > 0, no explicit initialSize
+        // given). Reading getInitialSize() any earlier would freeze currentSize at the pre-backfill
+        // value (0 for that case), so every allocation would permanently take the spill path
+        // instead of using the mapped region, even though the file is already sized correctly.
+        currentSize.set(workspaceConfiguration.getInitialSize());
 
         init();
     }

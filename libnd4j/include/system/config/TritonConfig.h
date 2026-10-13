@@ -43,14 +43,45 @@ class SD_LIB_EXPORT TritonConfig {
   // preventing unbounded GPU memory consumption when more op types are compiled.
   // Set via ND4J_TRITON_MODULE_RESIDENCY_BUDGET_BYTES.
   std::atomic<int64_t> _moduleResidencyBudgetBytes{536870912LL};
-  // If >0, warn (DSP_DIAG + sd_printf) when per-device module memory exceeds
-  // this byte threshold. 0 = no warning. Set via ND4J_TRITON_MODULE_RESIDENCY_WARN_BYTES.
+  // If >0, warn (DSP_DIAG + sd_printf) when per-device compiled-module memory
+  // exceeds this byte threshold. 0 = no warning. Backend-neutral: governs
+  // Triton CUmodules and Vulkan SPIR-V pipelines alike (see
+  // graph/ModuleResidencyWarning.h). Set via ND4J_TRITON_MODULE_RESIDENCY_WARN_BYTES.
   std::atomic<int64_t> _moduleResidencyWarnBytes{0};
   // Counter incremented every time the module-residency warn path fires
-  // (once per device per plan, since the warn flag is latched). Exposed for
-  // tests — sd_printf writes to native fd 1 which Java's System.setOut cannot
+  // (once per device per latch owner per warn epoch). Exposed for tests —
+  // sd_printf writes to native fd 1 which Java's System.setOut cannot
   // intercept, so tests observe the warn path via this counter instead.
   std::atomic<int64_t> _moduleResidencyWarnFireCount{0};
+  // Warn epoch. Clearing the fire counter starts a new epoch, which re-arms
+  // every ModuleResidencyWarnLatch so the next crossing is reported again.
+  std::atomic<int64_t> _moduleResidencyWarnEpoch{0};
+  // Backend-neutral residency LRU counters, shared by Triton CUmodule eviction
+  // and Vulkan VkPipeline eviction (both enforce _moduleResidencyBudgetBytes
+  // per device). Eviction count/bytes move when an unpinned resident module is
+  // unloaded to get back under budget; reload count moves when an evicted
+  // module is rebuilt from its retained binary (Triton disk cache / Vulkan
+  // in-memory SPIR-V tier) instead of being compiled again; pinned-over-budget
+  // moves once per device per warn epoch when the modules pinned by live
+  // captures/recordings alone exceed the budget (nothing left to evict).
+  std::atomic<int64_t> _moduleEvictionCount{0};
+  std::atomic<int64_t> _moduleEvictedBytes{0};
+  std::atomic<int64_t> _moduleReloadCount{0};
+  std::atomic<int64_t> _modulePinnedOverBudgetCount{0};
+  // How a compiled GPU module was obtained when a segment needed it. Shared by
+  // every backend with a module-residency LRU:
+  //   CUDA (Triton): compiles = TTIR->binary compilations, diskLoads = binaries
+  //     read from the Triton disk cache (first load of that content on the
+  //     device), sharedHits = the resident module of an identical kernel (same
+  //     disk-cache key, same device) was reused with neither.
+  //   Vulkan (VulkanPipelineCache::acquire): compiles = MLIR->SPIR-V lowerings,
+  //     diskLoads = pipelines built from SPIR-V read from a bundle artifact or
+  //     the Tier-1 SPIR-V disk cache, sharedHits = a resident pipeline with the
+  //     same content key on the same device was reused.
+  // Reloads after eviction count under _moduleReloadCount only.
+  std::atomic<int64_t> _moduleCompileCount{0};
+  std::atomic<int64_t> _moduleDiskLoadCount{0};
+  std::atomic<int64_t> _moduleSharedHitCount{0};
   // If true (default), all compiled CompiledKernel modules are force-loaded into
   // GPU memory in a single batched pass at the end of platformPrecompileSegments,
   // rather than being loaded lazily on first use. Set via
@@ -144,7 +175,45 @@ class SD_LIB_EXPORT TritonConfig {
   void incrementModuleResidencyWarnFireCount() {
     _moduleResidencyWarnFireCount.fetch_add(1, std::memory_order_relaxed);
   }
-  void clearModuleResidencyWarnFireCount() { _moduleResidencyWarnFireCount.store(0); }
+  void clearModuleResidencyWarnFireCount() {
+    _moduleResidencyWarnFireCount.store(0);
+    _moduleResidencyWarnEpoch.fetch_add(1, std::memory_order_acq_rel);
+  }
+  int64_t moduleResidencyWarnEpoch() { return _moduleResidencyWarnEpoch.load(std::memory_order_acquire); }
+  int64_t moduleEvictionCount() { return _moduleEvictionCount.load(std::memory_order_relaxed); }
+  int64_t moduleEvictedBytes() { return _moduleEvictedBytes.load(std::memory_order_relaxed); }
+  int64_t moduleReloadCount() { return _moduleReloadCount.load(std::memory_order_relaxed); }
+  int64_t modulePinnedOverBudgetCount() {
+    return _modulePinnedOverBudgetCount.load(std::memory_order_relaxed);
+  }
+  void recordModuleEviction(int64_t bytes) {
+    _moduleEvictionCount.fetch_add(1, std::memory_order_relaxed);
+    _moduleEvictedBytes.fetch_add(bytes < 0 ? 0 : bytes, std::memory_order_relaxed);
+  }
+  void recordModuleReload() { _moduleReloadCount.fetch_add(1, std::memory_order_relaxed); }
+  void incrementModulePinnedOverBudgetCount() {
+    _modulePinnedOverBudgetCount.fetch_add(1, std::memory_order_relaxed);
+  }
+  int64_t moduleCompileCount() { return _moduleCompileCount.load(std::memory_order_relaxed); }
+  int64_t moduleDiskLoadCount() { return _moduleDiskLoadCount.load(std::memory_order_relaxed); }
+  int64_t moduleSharedHitCount() { return _moduleSharedHitCount.load(std::memory_order_relaxed); }
+  void recordModuleCompile() { _moduleCompileCount.fetch_add(1, std::memory_order_relaxed); }
+  void recordModuleDiskLoad() { _moduleDiskLoadCount.fetch_add(1, std::memory_order_relaxed); }
+  void recordModuleSharedHit() { _moduleSharedHitCount.fetch_add(1, std::memory_order_relaxed); }
+  // Zeroes the LRU counters and the module-source counters (compiles, disk
+  // loads, shared hits). Shares the warn epoch with
+  // clearModuleResidencyWarnFireCount(): bumping it re-arms the
+  // pinned-over-budget latches too, so a test can observe a fresh crossing.
+  void clearModuleEvictionCounters() {
+    _moduleEvictionCount.store(0);
+    _moduleEvictedBytes.store(0);
+    _moduleReloadCount.store(0);
+    _modulePinnedOverBudgetCount.store(0);
+    _moduleCompileCount.store(0);
+    _moduleDiskLoadCount.store(0);
+    _moduleSharedHitCount.store(0);
+    _moduleResidencyWarnEpoch.fetch_add(1, std::memory_order_acq_rel);
+  }
   bool batchPreloadModules() { return _batchPreloadModules.load(); }
   void setBatchPreloadModules(bool v) { _batchPreloadModules.store(v); }
   bool cooperativeLaunch() { return _cooperativeLaunch.load(); }

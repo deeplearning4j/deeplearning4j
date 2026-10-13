@@ -15,9 +15,12 @@ import org.nd4j.linalg.api.ops.impl.transforms.custom.OnnxMultiHeadAttention;
 import org.nd4j.linalg.factory.Environment;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.NDArrayIndex;
+import org.nd4j.linalg.ops.transforms.Transforms;
 import org.nd4j.common.util.ArrayUtil;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -306,6 +309,148 @@ public class MhaKvConcatRegressionTest {
 
         // The decode output shape should be [1, 1, 576]
         assertArrayEquals(new long[]{batch, 1, qHidden}, referenceOutput.shape());
+    }
+
+    /*
+     * Concat mode copies the past and the current K/V into [batch, seq, kvHeads, dim] views of the
+     * present K/V. Views that dropped their unit dims (one past or new token, one KV head) no longer
+     * lined up with the K/V copied into them, and the copy gave every sequence the K/V of the first.
+     * One sequence hid it, so each case below puts a unit dim beside a batch of two.
+     */
+
+    @Test
+    @DisplayName("Concat decode for two sequences keeps each sequence's K/V")
+    public void testConcatDecodeForTwoSequencesMatchesReference() {
+        assertConcatMatchesReference(2, 1, 3, 4, 2, true, 3);
+    }
+
+    @Test
+    @DisplayName("Concat decode after a one-token past keeps each sequence's K/V")
+    public void testConcatDecodeAfterOneTokenPastMatchesReference() {
+        assertConcatMatchesReference(2, 1, 1, 4, 2, true, 3);
+    }
+
+    @Test
+    @DisplayName("Concat decode with one KV head keeps each sequence's K/V")
+    public void testConcatDecodeWithOneKvHeadMatchesReference() {
+        assertConcatMatchesReference(2, 1, 3, 4, 1, true, 3);
+        assertConcatMatchesReference(2, 1, 1, 4, 1, true, 3);
+    }
+
+    @Test
+    @DisplayName("Concat chunk after a past keeps each sequence's K/V")
+    public void testConcatChunkAfterPastForTwoSequencesMatchesReference() {
+        assertConcatMatchesReference(2, 3, 2, 4, 2, true, 3);
+        assertConcatMatchesReference(2, 3, 2, 4, 2, false, 3);
+    }
+
+    /** Without present outputs the op concatenates into its own buffers instead. */
+    @Test
+    @DisplayName("Concat into the op's own buffers keeps each sequence's K/V")
+    public void testConcatWithoutPresentOutputsMatchesReference() {
+        assertConcatMatchesReference(2, 1, 1, 4, 2, true, 1);
+        assertConcatMatchesReference(2, 1, 3, 4, 1, true, 1);
+    }
+
+    private static void assertConcatMatchesReference(int batch, int seq, int past, int numHeads, int numKvHeads,
+                                                     boolean causal, int numOutputs) {
+        int headDim = 8;
+        String scenario = "batch=" + batch + " seq=" + seq + " past=" + past + " heads=" + numHeads
+                + " kvHeads=" + numKvHeads + " causal=" + causal + " outputs=" + numOutputs;
+        Nd4j.getRandom().setSeed(7919L + 31L * seq + 7L * past + 101L * numKvHeads);
+        INDArray query = Nd4j.randn(DataType.FLOAT, batch, seq, numHeads * headDim);
+        INDArray key = Nd4j.randn(DataType.FLOAT, batch, seq, numKvHeads * headDim);
+        INDArray value = Nd4j.randn(DataType.FLOAT, batch, seq, numKvHeads * headDim);
+        INDArray pastKey = Nd4j.randn(DataType.FLOAT, batch, numKvHeads, past, headDim);
+        INDArray pastValue = Nd4j.randn(DataType.FLOAT, batch, numKvHeads, past, headDim);
+
+        INDArray[] outputs = Nd4j.exec(new OnnxMultiHeadAttention(
+                query, key, value, null, pastKey, pastValue, numHeads, 0.0, causal, numOutputs));
+        assertEquals(numOutputs, outputs.length, scenario);
+
+        INDArray presentKey = Nd4j.concat(2, pastKey, toPresentLayout(key, numKvHeads, headDim));
+        INDArray presentValue = Nd4j.concat(2, pastValue, toPresentLayout(value, numKvHeads, headDim));
+        List<String> mismatches = new ArrayList<>();
+        compareSequences("output", referenceAttention(query, presentKey, presentValue, numHeads, causal),
+                outputs[0], mismatches);
+        if (numOutputs == 3) {
+            compareSequences("present_key", presentKey, outputs[1], mismatches);
+            compareSequences("present_value", presentValue, outputs[2], mismatches);
+        }
+        assertTrue(mismatches.isEmpty(), scenario + ": " + String.join("; ", mismatches));
+    }
+
+    /** [batch, seq, kvHeads * dim] as the present layout [batch, kvHeads, seq, dim]. */
+    private static INDArray toPresentLayout(INDArray kv, int numKvHeads, int headDim) {
+        return kv.reshape(kv.size(0), kv.size(1), numKvHeads, headDim).permute(0, 2, 1, 3).dup('c');
+    }
+
+    /**
+     * Attention in double precision on the host, per sequence and query head: head h reads KV head
+     * h / (numHeads / numKvHeads), and causal query i of the chunk sees positions up to past + i.
+     */
+    private static INDArray referenceAttention(INDArray query, INDArray presentKey, INDArray presentValue,
+                                               int numHeads, boolean causal) {
+        int batch = (int) query.size(0);
+        int seq = (int) query.size(1);
+        int numKvHeads = (int) presentKey.size(1);
+        int total = (int) presentKey.size(2);
+        int headDim = (int) presentKey.size(3);
+        int group = numHeads / numKvHeads;
+        double scale = 1.0 / Math.sqrt(headDim);
+        double[] q = query.dup('c').data().asDouble();
+        double[] k = presentKey.dup('c').data().asDouble();
+        double[] v = presentValue.dup('c').data().asDouble();
+        double[] out = new double[batch * seq * numHeads * headDim];
+        for (int b = 0; b < batch; b++) {
+            for (int h = 0; h < numHeads; h++) {
+                int kvBase = (b * numKvHeads + h / group) * total * headDim;
+                for (int i = 0; i < seq; i++) {
+                    int qBase = (b * seq + i) * numHeads * headDim + h * headDim;
+                    int visible = causal ? total - seq + i + 1 : total;
+                    double[] weights = new double[visible];
+                    double max = Double.NEGATIVE_INFINITY;
+                    for (int j = 0; j < visible; j++) {
+                        double dot = 0;
+                        for (int d = 0; d < headDim; d++) {
+                            dot += q[qBase + d] * k[kvBase + j * headDim + d];
+                        }
+                        weights[j] = dot * scale;
+                        max = Math.max(max, weights[j]);
+                    }
+                    double sum = 0;
+                    for (int j = 0; j < visible; j++) {
+                        weights[j] = Math.exp(weights[j] - max);
+                        sum += weights[j];
+                    }
+                    for (int d = 0; d < headDim; d++) {
+                        double acc = 0;
+                        for (int j = 0; j < visible; j++) {
+                            acc += weights[j] * v[kvBase + j * headDim + d];
+                        }
+                        out[qBase + d] = acc / sum;
+                    }
+                }
+            }
+        }
+        return Nd4j.create(out, new long[]{batch, seq, (long) numHeads * headDim}, DataType.FLOAT);
+    }
+
+    /** Collects a mismatch with the largest difference of each sequence, to show which one went wrong. */
+    private static void compareSequences(String name, INDArray expected, INDArray actual, List<String> mismatches) {
+        assertArrayEquals(expected.shape(), actual.shape(), "shape of " + name);
+        double maxDiff = maxAbsDiff(expected, actual);
+        if (maxDiff > 1e-4) {
+            List<Double> perSequence = new ArrayList<>();
+            for (int row = 0; row < expected.size(0); row++) {
+                perSequence.add(maxAbsDiff(expected.slice(row), actual.slice(row)));
+            }
+            mismatches.add(name + " differs from the reference by up to " + maxDiff + ", per sequence " + perSequence);
+        }
+    }
+
+    private static double maxAbsDiff(INDArray expected, INDArray actual) {
+        return Transforms.abs(expected.sub(actual.castTo(expected.dataType())), false).maxNumber().doubleValue();
     }
 
     /**

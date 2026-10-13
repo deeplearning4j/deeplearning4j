@@ -251,7 +251,8 @@ SD_HOST void bitonicArbitraryStepGeneric(
           reverse,
           descending);
 
-  sd::DebugHelper::checkErrorCode(stream, "execBitonicArbitraryStepKernel  failed");
+  // Per-step launch-error check only (no stream sync); the sort entry point checks once.
+  sd::DebugHelper::checkGlobalErrorCode("execBitonicArbitraryStepKernel failed");
 }
 
 template <typename X, typename Y>
@@ -278,7 +279,8 @@ SD_HOST void bitonicArbitraryStepGenericKey(
           reverse,
           descending);
 
-  sd::DebugHelper::checkErrorCode(stream, "bitonicArbitraryStepKernelKey failed");
+  // Per-step launch-error check only (no stream sync); the sort entry point checks once.
+  sd::DebugHelper::checkGlobalErrorCode("bitonicArbitraryStepKernelKey failed");
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -423,7 +425,8 @@ SD_HOST void bitonicArbitraryStepGenericValue(
           reverse,
           descending);
 
-  sd::DebugHelper::checkErrorCode(stream, "bitonicArbitraryStepKernelValue failed");
+  // Per-step launch-error check only (no stream sync); the sort entry point checks once.
+  sd::DebugHelper::checkGlobalErrorCode("bitonicArbitraryStepKernelValue failed");
 }
 
 #ifdef SD_SPLIT_TYPE_INDEX

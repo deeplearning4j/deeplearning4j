@@ -24,6 +24,7 @@ import lombok.NoArgsConstructor;
 import lombok.NonNull;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.VariableType;
 import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
@@ -266,6 +267,9 @@ public class DotProductAttentionV2 extends DynamicCustomOp {
                 // Both 5 and 6 present -> keyCache and valueCache
                 this.keyCache = arg(5);
                 this.valueCache = arg(6);
+                // KV cache path: input 7 is the cache position, input 8 the attention bias.
+                if(args().length > 8)
+                    this.attentionBias = arg(8);
             } else {
                 // Only 5 present -> attentionBias
                 this.attentionBias = arg(5);
@@ -278,14 +282,31 @@ public class DotProductAttentionV2 extends DynamicCustomOp {
         return "dot_product_attention_v2";
     }
 
+    /**
+     * KV cache mode (cache_position input 7 wired): the key/value caches (5/6) and the V2 scale
+     * caches (9/10) are written in place. Below width 8, input 5 is a plain attention bias.
+     */
+    @Override
+    public boolean writesInputInPlace(int index, int wiredInputs) {
+        return wiredInputs >= 8 && index < wiredInputs
+                && (index == 5 || index == 6 || index == 9 || index == 10);
+    }
+
     @Override
     public List<SDVariable> doDiff(List<SDVariable> gradient) {
         // Forward outputs: [attentionOutput, attentionWeights, attentionLogits, dropoutMask?]
         SDVariable[] outs = outputVariables();
+        SDVariable[] args = args();
+        // The additive bias is differentiated on the no-cache layout (bias = input 5) when it is a
+        // floating-point, non-constant variable. Constants never receive gradients (see
+        // DifferentialFunction.diff), so passing them to the bp would only add work.
+        SDVariable bias = args.length == 6 ? args[5] : null;
+        boolean differentiateBias = bias != null && bias.dataType().isFPType()
+                && bias.getVariableType() != VariableType.CONSTANT;
         // BP inputs order: queries, values, keys, eps, queryMask, valueMask,
         //                  attentionScoresOut, attentionScoreWeights, attentionScoresLogits, dropoutMask,
-        //                  scaleFactor, dropout, useCausalMask, training
-        return Arrays.asList(new DotProductAttentionV2Bp(sameDiff,
+        //                  attentionBias (optional), scaleFactor, dropout, useCausalMask, training
+        SDVariable[] bpOut = new DotProductAttentionV2Bp(sameDiff,
                 arg(0),                              // queries
                 arg(1),                              // values
                 arg(2),                              // keys
@@ -296,10 +317,24 @@ public class DotProductAttentionV2 extends DynamicCustomOp {
                 outs[1],                             // attentionScoreWeights (after softmax)
                 outs[2],                             // attentionScoresLogits (before softmax)
                 dropout > 0.0 ? outs[3] : null,      // dropoutMask
+                differentiateBias ? bias : null,     // attentionBias -> bp output 3 = dL/dBias
                 scaleFactor,
                 dropout,
                 useCausalMask,
-                training).outputVariables());
+                training).outputVariables();
+        // Gradients are positional over args(): q(0), v(1), k(2) <- bp outputs dq, dv, dk.
+        if (!differentiateBias) {
+            return Arrays.asList(bpOut[0], bpOut[1], bpOut[2]);
+        }
+        // Masks (inputs 3, 4) are not differentiable: zero gradients; the bias (input 5) gets dL/dBias.
+        List<SDVariable> grads = new ArrayList<>(args.length);
+        grads.add(bpOut[0]);
+        grads.add(bpOut[1]);
+        grads.add(bpOut[2]);
+        grads.add(sameDiff.zerosLike(args[3]));
+        grads.add(sameDiff.zerosLike(args[4]));
+        grads.add(bpOut[3]);
+        return grads;
     }
 
     @Override

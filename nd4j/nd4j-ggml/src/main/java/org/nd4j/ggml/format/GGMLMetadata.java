@@ -363,6 +363,12 @@ public class GGMLMetadata {
         private int unkTokenId;
         /** Jinja2 chat template from GGUF metadata (null if not present) */
         private String chatTemplate;
+        /**
+         * Declared {@code tokenizer.ggml.add_bos_token} flag. {@code null} means the GGUF
+         * metadata does not declare the flag; callers must fall back to tokenizer-config or
+         * post-processor inspection rather than assuming a default.
+         */
+        private Boolean addBosToken;
 
         public static TokenizerInfo fromGGUFHeader(GGUFHeader header) {
             return TokenizerInfo.builder()
@@ -372,6 +378,7 @@ public class GGMLMetadata {
                     .eosTokenId(header.getEosTokenId())
                     .padTokenId(header.getPadTokenId())
                     .chatTemplate(header.getChatTemplate())
+                    .addBosToken(header.getAddBosToken())
                     .build();
         }
     }

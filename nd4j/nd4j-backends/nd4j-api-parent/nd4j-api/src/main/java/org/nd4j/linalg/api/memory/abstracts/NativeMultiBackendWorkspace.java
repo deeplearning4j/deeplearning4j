@@ -106,6 +106,50 @@ public class NativeMultiBackendWorkspace implements AutoCloseable {
     }
 
     /**
+     * Create a multi-backend workspace with full configuration, including
+     * {@code crossDeviceMirroring}: when true, allocating on one device keeps every other
+     * device that already holds a valid copy SHARED instead of invalidating it; when false
+     * (the default used by the other constructors), a new allocation claims its device
+     * EXCLUSIVE and invalidates the rest.
+     *
+     * @param initialSize          initial allocation size in bytes
+     * @param maxSize              maximum allocation size in bytes across all devices
+     * @param crossDeviceMirroring whether allocations keep other valid copies SHARED instead
+     *                             of invalidating them
+     * @param asyncTransfers       whether cross-device transfers may run asynchronously
+     * @param primaryDeviceType    native workspace device type (see {@code DEVICE_TYPE_*})
+     * @param primaryDeviceIndex   device index within the selected backend
+     * @param id                   optional workspace identifier, may be {@code null}
+     */
+    public NativeMultiBackendWorkspace(long initialSize, long maxSize, boolean crossDeviceMirroring,
+                                       boolean asyncTransfers, int primaryDeviceType, int primaryDeviceIndex,
+                                       String id) {
+        this(initialSize, maxSize, crossDeviceMirroring, asyncTransfers, primaryDeviceType, primaryDeviceIndex,
+                id, Nd4j.getNativeOps());
+    }
+
+    /**
+     * Create a multi-backend workspace with full configuration, owned by an exact native
+     * backend. See {@link #NativeMultiBackendWorkspace(long, long, boolean, boolean, int, int, String)}.
+     *
+     * @param nativeOps exact backend that owns the native handle
+     */
+    public NativeMultiBackendWorkspace(long initialSize, long maxSize, boolean crossDeviceMirroring,
+                                       boolean asyncTransfers, int primaryDeviceType, int primaryDeviceIndex,
+                                       String id, NativeOps nativeOps) {
+        if (nativeOps == null) {
+            throw new IllegalArgumentException("NativeOps owner cannot be null");
+        }
+        this.nativeOps = nativeOps;
+        this.nativeHandle = nativeOps.createNativeMultiBackendWorkspaceWithConfig(
+                initialSize, maxSize, crossDeviceMirroring, asyncTransfers,
+                primaryDeviceType, primaryDeviceIndex, id);
+        if (nativeHandle == null || nativeHandle.isNull()) {
+            throw new IllegalStateException("Failed to create native multi-backend workspace");
+        }
+    }
+
+    /**
      * Allocate bytes from the primary device workspace.
      */
     public Pointer allocateBytes(long numBytes) {
@@ -147,6 +191,33 @@ public class NativeMultiBackendWorkspace implements AutoCloseable {
     public int getCoherenceState(int deviceType, int deviceIndex) {
         checkNotClosed();
         return nativeOps.nativeMbwGetCoherenceState(nativeHandle, deviceType, deviceIndex);
+    }
+
+    /**
+     * Set coherence state for a device directly. Callers are expected to only claim SHARED,
+     * EXCLUSIVE or MODIFIED for a device that actually holds an allocation (see
+     * {@link #hasDeviceAllocation}); marking a device INVALID is always safe, including for a
+     * device with no allocation (a no-op).
+     *
+     * @throws UnsupportedOperationException if the active backend has not wired up
+     * {@code nativeMbwSetCoherenceState}.
+     */
+    public void setCoherenceState(int deviceType, int deviceIndex, int state) {
+        checkNotClosed();
+        nativeOps.nativeMbwSetCoherenceState(nativeHandle, deviceType, deviceIndex, state);
+    }
+
+    /**
+     * Enable or disable crossDeviceMirroring after construction. Takes effect on the next
+     * allocation; it does not retroactively change the coherence state of copies that already
+     * exist.
+     *
+     * @throws UnsupportedOperationException if the active backend has not wired up
+     * {@code nativeMbwSetCrossDeviceMirroring}.
+     */
+    public void setCrossDeviceMirroring(boolean enabled) {
+        checkNotClosed();
+        nativeOps.nativeMbwSetCrossDeviceMirroring(nativeHandle, enabled);
     }
 
     /**
@@ -200,6 +271,121 @@ public class NativeMultiBackendWorkspace implements AutoCloseable {
     public long getCurrentOffset() {
         checkNotClosed();
         return nativeOps.nativeMbwGetCurrentOffset(nativeHandle);
+    }
+
+    /**
+     * Get current offset on a specific device.
+     *
+     * @throws UnsupportedOperationException if the active backend has not wired up
+     * {@code nativeMbwGetCurrentOffsetOnDevice}.
+     */
+    public long getCurrentOffsetOnDevice(int deviceType, int deviceIndex) {
+        checkNotClosed();
+        return nativeOps.nativeMbwGetCurrentOffsetOnDevice(nativeHandle, deviceType, deviceIndex);
+    }
+
+    /**
+     * Release the allocation on a specific device (freeing its region entirely, not merely
+     * invalidating it). The primary device's allocation must not be released this way; destroy the
+     * whole workspace instead.
+     *
+     * @throws UnsupportedOperationException if the active backend has not wired up
+     * {@code nativeMbwReleaseOnDevice}.
+     */
+    public void releaseOnDevice(int deviceType, int deviceIndex) {
+        checkNotClosed();
+        nativeOps.nativeMbwReleaseOnDevice(nativeHandle, deviceType, deviceIndex);
+    }
+
+    /**
+     * Get the number of devices that currently hold an allocation.
+     *
+     * @throws UnsupportedOperationException if the active backend has not wired up
+     * {@code nativeMbwGetActiveDeviceCount}.
+     */
+    public int getActiveDeviceCount() {
+        checkNotClosed();
+        return nativeOps.nativeMbwGetActiveDeviceCount(nativeHandle);
+    }
+
+    /**
+     * Check whether a specific device currently holds an allocation.
+     *
+     * @throws UnsupportedOperationException if the active backend has not wired up
+     * {@code nativeMbwHasDeviceAllocation}.
+     */
+    public boolean hasDeviceAllocation(int deviceType, int deviceIndex) {
+        checkNotClosed();
+        return nativeOps.nativeMbwHasDeviceAllocation(nativeHandle, deviceType, deviceIndex);
+    }
+
+    /**
+     * Make the data valid on a device, transferring from the newest valid device when needed.
+     */
+    public void ensureValidOn(int deviceType, int deviceIndex) {
+        checkNotClosed();
+        nativeOps.nativeMbwEnsureValidOn(nativeHandle, deviceType, deviceIndex);
+    }
+
+    /**
+     * Make the data valid ahead of use on a device: a no-op if the device already holds a
+     * valid copy, otherwise mirrors the newest valid copy onto it (the same restore that
+     * {@link #ensureValidOn} performs). This is the "prefetch" entry point: warm a device
+     * before switching to it without naming ensureValidOn's restore-from-loss contract
+     * explicitly.
+     */
+    public void prefetchTo(int deviceType, int deviceIndex) {
+        checkNotClosed();
+        nativeOps.nativeMbwEnsureValidOn(nativeHandle, deviceType, deviceIndex);
+    }
+
+    /**
+     * Test-only fault injection: make the next cross-device transfer on this workspace fail
+     * after the target is marked INVALID and before any byte moves, leaving the target
+     * INVALID and the source untouched. Consumed by the first transfer attempt that follows.
+     * CPU is single-device and never reaches the check, so this is a documented no-op there.
+     */
+    public void setFailNextTransfer(boolean fail) {
+        checkNotClosed();
+        nativeOps.nativeMbwSetFailNextTransfer(nativeHandle, fail);
+    }
+
+    /**
+     * Make sure a device has a workspace of at least minSize bytes. An empty region grows; a region
+     * that holds allocations keeps its storage, since reallocation does not copy. A new workspace
+     * holds no data: it is INVALID while another device holds a valid copy, and EXCLUSIVE otherwise.
+     */
+    public void ensureWorkspaceOnDevice(int deviceType, int deviceIndex, long minSize) {
+        checkNotClosed();
+        nativeOps.nativeMbwEnsureWorkspaceOnDevice(nativeHandle, deviceType, deviceIndex, minSize);
+    }
+
+    /**
+     * Record a write to a device's copy: it becomes the newest copy and every other device's copy
+     * becomes stale. A device with no allocations is left alone.
+     */
+    public void markModified(int deviceType, int deviceIndex) {
+        checkNotClosed();
+        nativeOps.nativeMbwMarkModified(nativeHandle, deviceType, deviceIndex);
+    }
+
+    /**
+     * Mark a device's copy stale.
+     */
+    public void invalidateDevice(int deviceType, int deviceIndex) {
+        checkNotClosed();
+        nativeOps.nativeMbwInvalidateDevice(nativeHandle, deviceType, deviceIndex);
+    }
+
+    /**
+     * Invalidate every device's copy except the one given.
+     *
+     * @throws UnsupportedOperationException if the active backend has not wired up
+     * {@code nativeMbwInvalidateAllExcept}.
+     */
+    public void invalidateAllExcept(int deviceType, int deviceIndex) {
+        checkNotClosed();
+        nativeOps.nativeMbwInvalidateAllExcept(nativeHandle, deviceType, deviceIndex);
     }
 
     private void checkNotClosed() {

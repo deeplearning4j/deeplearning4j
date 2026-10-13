@@ -21,6 +21,7 @@
 #include <ops/declarable/OpRegistrator.h>
 #include <ops/declarable/PlatformHelper.h>
 #include <ops/declarable/helpers/convolutions.h>
+#include <ops/declarable/helpers/lrn.h>
 #include <system/platform_boilerplate.h>
 
 #include "armcomputeUtils.h"
@@ -30,7 +31,7 @@ namespace ops {
 namespace platforms {
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_IMPL(lrn, ENGINE_CPU) {
+PLATFORM_IMPL(lrn, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 
@@ -41,8 +42,10 @@ PLATFORM_IMPL(lrn, ENGINE_CPU) {
   double bias = T_ARG(0);
   int depth = INT_ARG(0);
 
-  // ARM Compute uses NCHW format for LRN
-  auto dataLayout = arm_compute::DataLayout::NCHW;
+  // Native lrn normalises along the LAST axis. getArmTensorInfo reverses the shape, so the last axis is ARM
+  // dimension 0, which is the channel dimension CROSS_MAP normalises over only under NHWC (under NCHW the channel
+  // is ARM dimension 2, i.e. this array's axis 1).
+  auto dataLayout = arm_compute::DataLayout::NHWC;
 
   // Create tensor info
   auto inInfo = getArmTensorInfo(*input, dataLayout);
@@ -95,12 +98,21 @@ PLATFORM_IMPL(lrn, ENGINE_CPU) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(lrn, ENGINE_CPU) {
+PLATFORM_CHECK(lrn, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 
+  // NENormalizationLayer takes one centred norm_size = 2 * depth + 1; the asymmetric native window
+  // (INT_ARG(1) depthAfter != INT_ARG(0) depthBefore, e.g. an even ONNX LRN size) stays on the native helper.
+  // An output sharing storage with the input (lrn is inplaceable, and views can overlap) stays on the native helper,
+  // which handles both the exact alias and overlap.
   Requirements req("ARMCOMPUTE LRN OP");
-  req.expectEq(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT), DataType::FLOAT32) &&
+  req.expectTrue(makeInfoVariable(block.getIArguments()->size() <= 2 && helpers::lrnWindowIsSymmetric(block),
+                                  "LRN_SYMMETRIC_WINDOW"),
+                 "ARM Compute LRN has no asymmetric window (depthAfter != depthBefore)") &&
+      req.expectTrue(makeInfoVariable(!helpers::lrnSharesStorage(*output, *input), "LRN_OUTPUT_DISTINCT"),
+                     "output does not share storage with input") &&
+      req.expectEq(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT), DataType::FLOAT32) &&
       req.expectEq(makeInfoVariable(output->dataType(), TYPE_MSG_OUTPUT), DataType::FLOAT32) &&
       req.expectEq(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT), 4) &&
       req.expectEq(makeInfoVariable(input->ordering(), ORDERING_MSG_INPUT), 'c') &&

@@ -123,6 +123,145 @@ public class SDRNN extends SDOps {
   }
 
   /**
+   * Configurable GRU using the existing lstmLayer activation implementations. Does not alter the legacy gru overload.
+   *
+   * @param x Sequence-major input [time,batch,input] (NUMERIC type)
+   * @param hLast Initial state [batch,hidden] (NUMERIC type)
+   * @param Wx Input weights [input,3*hidden], gates [r,u,c] (NUMERIC type)
+   * @param Wh Recurrent weights [hidden,3*hidden], gates [r,u,c] (NUMERIC type)
+   * @param biases Combined biases [3*hidden] (NUMERIC type)
+   * @param recurrentCellBias Optional recurrent candidate bias [hidden]; may be null (NUMERIC type)
+   * @param sequenceLengths Optional integer [batch] lengths in [0,time]; may be null (INT type)
+   * @param linearBeforeReset Select reset-after-linear versus reset-before-linear
+   * @param gateActivation lstmLayer activation ID 0..10 (default sigmoid=2)
+   * @param candidateActivation lstmLayer activation ID 0..10 (default tanh=0)
+   * @param clip Preactivation clipping threshold; -1 disables, 0 clips to zero
+   * @param gateAlpha Gate activation alpha
+   * @param gateBeta Gate activation beta
+   * @param candidateAlpha Candidate activation alpha
+   * @param candidateBeta Candidate activation beta
+   * @return h [time,batch,hidden]; zero outside each valid prefix (NUMERIC type)
+   */
+  public SDVariable gruWithOptions(SDVariable x, SDVariable hLast, SDVariable Wx, SDVariable Wh,
+      SDVariable biases, SDVariable recurrentCellBias, SDVariable sequenceLengths,
+      boolean linearBeforeReset, int gateActivation, int candidateActivation, double clip,
+      double gateAlpha, double gateBeta, double candidateAlpha, double candidateBeta) {
+    SDValidation.validateNumerical("gruWithOptions", "x", x);
+    SDValidation.validateNumerical("gruWithOptions", "hLast", hLast);
+    SDValidation.validateNumerical("gruWithOptions", "Wx", Wx);
+    SDValidation.validateNumerical("gruWithOptions", "Wh", Wh);
+    SDValidation.validateNumerical("gruWithOptions", "biases", biases);
+    if (recurrentCellBias != null) {
+      SDValidation.validateNumerical("gruWithOptions", "recurrentCellBias", recurrentCellBias);
+    }
+    if (sequenceLengths != null) {
+      SDValidation.validateInteger("gruWithOptions", "sequenceLengths", sequenceLengths);
+    }
+    return new org.nd4j.linalg.api.ops.impl.layers.recurrent.GRU(sd,x, hLast, Wx, Wh, biases, recurrentCellBias, sequenceLengths, linearBeforeReset, gateActivation, candidateActivation, clip, gateAlpha, gateBeta, candidateAlpha, candidateBeta).outputVariable();
+  }
+
+  /**
+   * Configurable GRU using the existing lstmLayer activation implementations. Does not alter the legacy gru overload.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Sequence-major input [time,batch,input] (NUMERIC type)
+   * @param hLast Initial state [batch,hidden] (NUMERIC type)
+   * @param Wx Input weights [input,3*hidden], gates [r,u,c] (NUMERIC type)
+   * @param Wh Recurrent weights [hidden,3*hidden], gates [r,u,c] (NUMERIC type)
+   * @param biases Combined biases [3*hidden] (NUMERIC type)
+   * @param recurrentCellBias Optional recurrent candidate bias [hidden]; may be null (NUMERIC type)
+   * @param sequenceLengths Optional integer [batch] lengths in [0,time]; may be null (INT type)
+   * @param linearBeforeReset Select reset-after-linear versus reset-before-linear
+   * @param gateActivation lstmLayer activation ID 0..10 (default sigmoid=2)
+   * @param candidateActivation lstmLayer activation ID 0..10 (default tanh=0)
+   * @param clip Preactivation clipping threshold; -1 disables, 0 clips to zero
+   * @param gateAlpha Gate activation alpha
+   * @param gateBeta Gate activation beta
+   * @param candidateAlpha Candidate activation alpha
+   * @param candidateBeta Candidate activation beta
+   * @return h [time,batch,hidden]; zero outside each valid prefix (NUMERIC type)
+   */
+  public SDVariable gruWithOptions(String name, SDVariable x, SDVariable hLast, SDVariable Wx,
+      SDVariable Wh, SDVariable biases, SDVariable recurrentCellBias, SDVariable sequenceLengths,
+      boolean linearBeforeReset, int gateActivation, int candidateActivation, double clip,
+      double gateAlpha, double gateBeta, double candidateAlpha, double candidateBeta) {
+    SDValidation.validateNumerical("gruWithOptions", "x", x);
+    SDValidation.validateNumerical("gruWithOptions", "hLast", hLast);
+    SDValidation.validateNumerical("gruWithOptions", "Wx", Wx);
+    SDValidation.validateNumerical("gruWithOptions", "Wh", Wh);
+    SDValidation.validateNumerical("gruWithOptions", "biases", biases);
+    if (recurrentCellBias != null) {
+      SDValidation.validateNumerical("gruWithOptions", "recurrentCellBias", recurrentCellBias);
+    }
+    if (sequenceLengths != null) {
+      SDValidation.validateInteger("gruWithOptions", "sequenceLengths", sequenceLengths);
+    }
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.layers.recurrent.GRU(sd,x, hLast, Wx, Wh, biases, recurrentCellBias, sequenceLengths, linearBeforeReset, gateActivation, candidateActivation, clip, gateAlpha, gateBeta, candidateAlpha, candidateBeta).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
+   * Configurable GRU using the existing lstmLayer activation implementations. Does not alter the legacy gru overload.
+   *
+   * @param x Sequence-major input [time,batch,input] (NUMERIC type)
+   * @param hLast Initial state [batch,hidden] (NUMERIC type)
+   * @param Wx Input weights [input,3*hidden], gates [r,u,c] (NUMERIC type)
+   * @param Wh Recurrent weights [hidden,3*hidden], gates [r,u,c] (NUMERIC type)
+   * @param biases Combined biases [3*hidden] (NUMERIC type)
+   * @param linearBeforeReset Select reset-after-linear versus reset-before-linear
+   * @param gateActivation lstmLayer activation ID 0..10 (default sigmoid=2)
+   * @param candidateActivation lstmLayer activation ID 0..10 (default tanh=0)
+   * @param clip Preactivation clipping threshold; -1 disables, 0 clips to zero
+   * @param gateAlpha Gate activation alpha
+   * @param gateBeta Gate activation beta
+   * @param candidateAlpha Candidate activation alpha
+   * @param candidateBeta Candidate activation beta
+   * @return h [time,batch,hidden]; zero outside each valid prefix (NUMERIC type)
+   */
+  public SDVariable gruWithOptions(SDVariable x, SDVariable hLast, SDVariable Wx, SDVariable Wh,
+      SDVariable biases, boolean linearBeforeReset, int gateActivation, int candidateActivation,
+      double clip, double gateAlpha, double gateBeta, double candidateAlpha, double candidateBeta) {
+    SDValidation.validateNumerical("gruWithOptions", "x", x);
+    SDValidation.validateNumerical("gruWithOptions", "hLast", hLast);
+    SDValidation.validateNumerical("gruWithOptions", "Wx", Wx);
+    SDValidation.validateNumerical("gruWithOptions", "Wh", Wh);
+    SDValidation.validateNumerical("gruWithOptions", "biases", biases);
+    return new org.nd4j.linalg.api.ops.impl.layers.recurrent.GRU(sd,x, hLast, Wx, Wh, biases, null, null, linearBeforeReset, gateActivation, candidateActivation, clip, gateAlpha, gateBeta, candidateAlpha, candidateBeta).outputVariable();
+  }
+
+  /**
+   * Configurable GRU using the existing lstmLayer activation implementations. Does not alter the legacy gru overload.
+   *
+   * @param name name May be null. Name for the output variable
+   * @param x Sequence-major input [time,batch,input] (NUMERIC type)
+   * @param hLast Initial state [batch,hidden] (NUMERIC type)
+   * @param Wx Input weights [input,3*hidden], gates [r,u,c] (NUMERIC type)
+   * @param Wh Recurrent weights [hidden,3*hidden], gates [r,u,c] (NUMERIC type)
+   * @param biases Combined biases [3*hidden] (NUMERIC type)
+   * @param linearBeforeReset Select reset-after-linear versus reset-before-linear
+   * @param gateActivation lstmLayer activation ID 0..10 (default sigmoid=2)
+   * @param candidateActivation lstmLayer activation ID 0..10 (default tanh=0)
+   * @param clip Preactivation clipping threshold; -1 disables, 0 clips to zero
+   * @param gateAlpha Gate activation alpha
+   * @param gateBeta Gate activation beta
+   * @param candidateAlpha Candidate activation alpha
+   * @param candidateBeta Candidate activation beta
+   * @return h [time,batch,hidden]; zero outside each valid prefix (NUMERIC type)
+   */
+  public SDVariable gruWithOptions(String name, SDVariable x, SDVariable hLast, SDVariable Wx,
+      SDVariable Wh, SDVariable biases, boolean linearBeforeReset, int gateActivation,
+      int candidateActivation, double clip, double gateAlpha, double gateBeta,
+      double candidateAlpha, double candidateBeta) {
+    SDValidation.validateNumerical("gruWithOptions", "x", x);
+    SDValidation.validateNumerical("gruWithOptions", "hLast", hLast);
+    SDValidation.validateNumerical("gruWithOptions", "Wx", Wx);
+    SDValidation.validateNumerical("gruWithOptions", "Wh", Wh);
+    SDValidation.validateNumerical("gruWithOptions", "biases", biases);
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.layers.recurrent.GRU(sd,x, hLast, Wx, Wh, biases, null, null, linearBeforeReset, gateActivation, candidateActivation, clip, gateAlpha, gateBeta, candidateAlpha, candidateBeta).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
    * The LSTM cell.  Does a single time step operation.
    *
    * @param x Input, with shape [batchSize, inSize] (NUMERIC type)

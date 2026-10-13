@@ -107,11 +107,8 @@ static void depthwiseConv2d_(sd::graph::Context& block, NDArray* input, NDArray*
   if (bias)
     helpers::addBias(block, *output, *bias, *output, isNCHW);
 
-  // During CUDA graph capture, stream sync is illegal. Stream ordering guarantees correctness.
-  if (!tl_graphExecutionActive && !tl_dspReplayActive) {
-    cudaStreamSynchronize(*output->getContext()->getCudaStream());
-  }
-
+  // No host sync: NDArray/DataBuffer frees (zero, columns, views) are ordered on the GPU after
+  // every recorded use stream, so the queued im2col/GEMM/bias work stays valid.
   delete zero;
   delete outputReshaped;
   if (!isNCHW) delete input;

@@ -31,12 +31,25 @@ public final class DynamicShapePlanExecutorTestAccess {
         return executor.nativeMutableReplicaCaches;
     }
 
+    public static Map<Integer, INDArray> nativeConstantReplicas(DynamicShapePlanExecutor executor) {
+        Map<Integer, INDArray> replicas = executor.nativeConstantReplicaCache;
+        return replicas == null ? Map.of() : replicas;
+    }
+
     public static Map<?, Long> pinnedPlanHandlesByIdentity(DynamicShapePlanExecutor executor) {
         return executor.pinnedPlanHandlesByIdentity;
     }
 
     public static Map<?, Long> pinnedLeaseEstimatedBytes(DynamicShapePlanExecutor executor) {
         return executor.pinnedLeaseEstimatedBytes;
+    }
+
+    public static int retainedFrozenPlanCount(DynamicShapePlanExecutor executor) {
+        return executor.retainedFrozenPlans.size();
+    }
+
+    public static boolean allRetainedFrozenPlansIndependent(DynamicShapePlanExecutor executor) {
+        return executor.retainedFrozenPlans.values().stream().allMatch(r -> r.independentLease);
     }
 
     public static List<INDArray> retiredMigrationArrays(DynamicShapePlanExecutor executor) {

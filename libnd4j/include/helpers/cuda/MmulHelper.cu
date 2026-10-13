@@ -249,6 +249,9 @@ void MmulHelper::matmulSerial(LaunchContext* context, NDArray* x, NDArray* y, ND
 }
 
 // Thread-local cublasLt epilogue state — set by DSP executor before matmul dispatch
+// SWEPT for the thread-exit CUDA-call-in-destructor hazard (see
+// helpers/cuda/ThreadCudaHandleRetirement.h): plain POD state (int/pointer/int64_t), no custom
+// destructor, no CUDA handles at all. Safe as-is; no retire-pattern fix needed.
 struct LtEpilogueState {
   int type = 0;
   const void* biasPtr = nullptr;
@@ -334,6 +337,17 @@ struct CastCacheSide {
   // the refresh. bumpCastCacheEpoch() (called at plan destruction) invalidates
   // these guards lazily on every thread via the epoch check below.
   std::vector<const void*> sourcePtrs;
+  // Content version of the source at the last assign, keyed like sourcePtrs:
+  // (contentGeneration, lastWriteTick). A "constant" DataBuffer is not
+  // necessarily immutable: SameDiff VARIABLE arrays are setCloseable(false),
+  // which marks their buffers constant, yet callers mutate them in place
+  // (GradCheckUtil putScalar, training updates) on the same DataBuffer. Pointer
+  // identity alone would keep serving the pre-mutation cast.
+  struct SourceVersion {
+    uint64_t generation = 0;
+    LongType writeTick = -1;
+  };
+  std::vector<SourceVersion> sourceVersions;
   uint64_t epoch = 0;
 
   void resetIndices() {
@@ -367,6 +381,7 @@ struct CastCacheSide {
     lastCaptureCastSource = nullptr;
     lastCaptureCastArray = nullptr;
     sourcePtrs.clear();
+    sourceVersions.clear();
   }
 };
 
@@ -423,6 +438,13 @@ static CastCacheScopeRegistry& castScopeRegistry() {
   return *registry;
 }
 
+// SWEPT for the thread-exit CUDA-call-in-destructor hazard (see
+// helpers/cuda/ThreadCudaHandleRetirement.h): CastCacheScope/CastCacheSide have no custom
+// destructor. Their members (vector<NDArray*>, unordered_map, plain scalars) are only ever
+// `delete`d by the explicit clear() method, called from live code, never automatically — the
+// implicit destructor at thread exit just destroys the containers of raw pointers without
+// deleting the pointees (a leak of any still-cached NDArrays, not a CUDA driver call). Safe as-is;
+// no retire-pattern fix needed.
 static thread_local CastCacheScope tl_defaultCastScope;
 static thread_local CastCacheScope* tl_activeCastScope = nullptr;
 
@@ -443,15 +465,17 @@ static size_t castArrayBytes(const std::vector<NDArray*>& arrays) {
   return bytes;
 }
 
-// Persistent PINNED-HOST cuBLAS scalar parameters for CUDA graph capture.
-// cuBLAS internally enqueues H2D memcpy from the alpha/beta host addresses.
-// During graph capture, these H2D copies are baked into the graph with the
-// original host source pointer.  On replay, the graph re-reads from the SAME
-// host address.  Requirements:
-//   1. Address must be stable across capture and all replays (not stack-local)
-//   2. Memory must be PAGE-LOCKED (pinned) for async H2D in graph replay mode
-//      (unpinned host memory causes graph replay to hang/stall)
-// We allocate a small pinned host buffer per thread containing all scalar types.
+// Per-thread cuBLAS / cuBLASLt alpha/beta scalars.
+// Every GEMM/GEMV in this file runs its handle in host pointer mode (CUBLAS_POINTER_MODE_HOST and
+// the cuBLASLt default CUBLASLT_POINTER_MODE_HOST; cuBLAS handles are thread-local and nothing
+// leaves them in device mode — batched_gemm restores the mode it changes). In host pointer mode
+// cuBLAS reads alpha/beta on the host during the API call and launches its kernels with the
+// values, so no H2D copy is enqueued and a captured graph bakes the values, not this address.
+// Plain thread-local storage is therefore correct eagerly and under capture. The former lazily
+// cudaHostAlloc'ed block bought nothing and its first use could fall on a capturing thread, where
+// cudaHostAlloc is not a capture-safe call; its heap fallback hid that failure.
+// Device pointer mode with device-resident constants was not chosen: alpha/beta change per call,
+// so each call would need an extra upload or kernel ahead of the GEMM on the launch stream.
 struct CublasScalarsPinned {
   float  alphaF;
   float  betaF;
@@ -462,21 +486,17 @@ struct CublasScalarsPinned {
 };
 
 static CublasScalarsPinned* getCublasScalars() {
-  static thread_local CublasScalarsPinned* ptr = nullptr;
-  if (ptr == nullptr) {
-    cudaError_t err = cudaHostAlloc(&ptr, sizeof(CublasScalarsPinned), cudaHostAllocDefault);
-    if (err != cudaSuccess) {
-      // Fallback: use regular heap (will work for non-graph execution)
-      ptr = new CublasScalarsPinned();
-    }
-    ptr->alphaF = 1.0f;
-    ptr->betaF  = 0.0f;
-    ptr->alphaD = 1.0;
-    ptr->betaD  = 0.0;
-    ptr->alphaH = __float2half(1.0f);
-    ptr->betaH  = __float2half(0.0f);
-  }
-  return ptr;
+  static thread_local CublasScalarsPinned scalars = [] {
+    CublasScalarsPinned s;
+    s.alphaF = 1.0f;
+    s.betaF  = 0.0f;
+    s.alphaD = 1.0;
+    s.betaD  = 0.0;
+    s.alphaH = __float2half(1.0f);
+    s.betaH  = __float2half(0.0f);
+    return s;
+  }();
+  return &scalars;
 }
 
 // cuBLAS Lt algorithm cache key: uniquely identifies a GEMM configuration
@@ -647,6 +667,21 @@ static NDArray* castWithPersistentCache(CastCacheSide& side, NDArray* source, Da
   auto& cache = side.cache;
   auto& index = side.index;
   auto& srcPtrs = side.sourcePtrs;
+  auto& srcVersions = side.sourceVersions;
+  auto versionOf = [](const DataBuffer* db) {
+    CastCacheSide::SourceVersion v;
+    if (db != nullptr) {
+      v.generation = db->contentGeneration();
+      v.writeTick = db->lastWriteTick();
+    }
+    return v;
+  };
+  auto recordSource = [&](size_t slot, const DataBuffer* db) {
+    if (slot >= srcPtrs.size()) srcPtrs.resize(slot + 1, nullptr);
+    if (slot >= srcVersions.size()) srcVersions.resize(slot + 1);
+    srcPtrs[slot] = db != nullptr ? static_cast<const void*>(db) : nullptr;
+    srcVersions[slot] = versionOf(db);
+  };
 
   // Epoch check: after any plan teardown, stop trusting recorded source
   // pointers (freed DataBuffer addresses get reused). Cached cast arrays
@@ -673,15 +708,24 @@ static NDArray* castWithPersistentCache(CastCacheSide& side, NDArray* source, Da
       // stable DataBuffer addresses while their values change every step; using
       // pointer stability alone causes CUDA graph capture to omit the cast node
       // and replay stale warmup values from the cached buffer.
+      // A constant-flagged buffer may still be written in place (see
+      // SourceVersion), so skipping also requires an unchanged content version.
+      // A truly immutable weight never advances its version, so decode keeps
+      // skipping every step; a written one refreshes exactly once per write.
       auto* sourceDb = source->dataBuffer();
       const void* srcBufPtr = sourceDb != nullptr ? static_cast<const void*>(sourceDb) : nullptr;
       const bool sourceIsConstant = sourceDb != nullptr && sourceDb->isConstant;
       bool sourceChanged = (index >= srcPtrs.size()) || (srcPtrs[index] != srcBufPtr);
+      if (!sourceChanged && sourceIsConstant) {
+        const auto now = versionOf(sourceDb);
+        const auto& seen = index < srcVersions.size() ? srcVersions[index] : CastCacheSide::SourceVersion{};
+        sourceChanged = index >= srcVersions.size() || seen.generation != now.generation ||
+                        seen.writeTick != now.writeTick;
+      }
       if (!sourceIsConstant || sourceChanged) {
         cached->assign(source);
-        // Track the source pointer for next time
-        if (index >= srcPtrs.size()) srcPtrs.resize(index + 1, nullptr);
-        srcPtrs[index] = srcBufPtr;
+        // Track the source pointer and content version for next time
+        recordSource(index, sourceDb);
       }
       index++;
       return cached;
@@ -696,19 +740,17 @@ static NDArray* castWithPersistentCache(CastCacheSide& side, NDArray* source, Da
     }
     cached = source->cast(targetType);
     cache[index] = cached;
-    // Track source pointer
-    const void* srcBufPtr = source->dataBuffer() != nullptr ? static_cast<const void*>(source->dataBuffer()) : nullptr;
-    if (index >= srcPtrs.size()) srcPtrs.resize(index + 1, nullptr);
-    srcPtrs[index] = srcBufPtr;
+    // Track source pointer and content version (after the cast's own input sync)
+    recordSource(index, source->dataBuffer());
     index++;
     return cached;
   }
 
   NDArray* cached = source->cast(targetType);
   cache.push_back(cached);
-  // Track source pointer
-  const void* srcBufPtr = source->dataBuffer() != nullptr ? static_cast<const void*>(source->dataBuffer()) : nullptr;
-  srcPtrs.push_back(srcBufPtr);
+  // Track source pointer and content version (after the cast's own input sync).
+  // cache and srcPtrs grow together here; recordSource keeps srcVersions aligned.
+  recordSource(cache.size() - 1, source->dataBuffer());
   index++;
   return cached;
 }

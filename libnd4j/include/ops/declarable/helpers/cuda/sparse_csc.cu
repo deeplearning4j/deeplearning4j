@@ -55,6 +55,13 @@ namespace sd {
 namespace ops {
 namespace helpers {
 
+// Pool-aware stream-ordered byte-zero on the launch stream (waits for allocation readiness).
+static void cscZeroAsync(void* dst, size_t bytes, cudaStream_t stream, const char* what) {
+  const cudaError_t s = sd::memory::CudaMemoryPool::memsetAsync(dst, 0, bytes, stream);
+  if (s != cudaSuccess)
+    THROW_EXCEPTION((std::string(what) + " failed: " + std::string(cudaGetErrorString(s))).c_str());
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Section A: csr_to_csc — cuSPARSE cusparseCsr2cscEx2
 // ═══════════════════════════════════════════════════════════════════════════
@@ -313,8 +320,8 @@ static void cscToDenseCuda_(NDArray& cscValues, NDArray& cscRowIdx, NDArray& csc
   auto  stream = *output.getContext()->getCudaStream();
 
   // Zero the output device buffer before scattering nonzeros.
-  cudaMemsetAsync(output.specialBuffer(), 0,
-                  static_cast<size_t>(output.lengthOf()) * sizeof(X), stream);
+  cscZeroAsync(output.specialBuffer(), static_cast<size_t>(output.lengthOf()) * sizeof(X), stream,
+               "csc_to_dense: zeroing the dense output");
 
   if (nnz == 0) return;
 
@@ -489,7 +496,7 @@ static void denseToCscCuda_(sd::LaunchContext* context, NDArray& input, NDArray&
   void* colCountsMem = memory::CudaMemoryPool::getInstance().allocate(colCountsBytes, devId, stream);
   if (!colCountsMem) THROW_EXCEPTION("dense_to_csc: CudaMemoryPool failed to allocate colCounts");
   I* colCounts = reinterpret_cast<I*>(colCountsMem);
-  cudaMemsetAsync(colCounts, 0, colCountsBytes, stream);
+  cscZeroAsync(colCounts, colCountsBytes, stream, "dense_to_csc: zeroing column counts");
 
   const int blockSize = 256;
   const int gridSize  = static_cast<int>((cols + blockSize - 1) / blockSize);
@@ -505,7 +512,7 @@ static void denseToCscCuda_(sd::LaunchContext* context, NDArray& input, NDArray&
   //     and cscColPtr[cols] is the total nnz.
   //   Uses single-block Hillis-Steele with kScanBlock=512; for cols > 512 the
   //   kernel iterates over chunks and carries the running total via shared mem.
-  cudaMemsetAsync(colPtrBuf, 0, sizeof(I), stream);
+  cscZeroAsync(colPtrBuf, sizeof(I), stream, "dense_to_csc: zeroing cscColPtr[0]");
   {
     const size_t scanSmem = (static_cast<size_t>(kScanBlock) + 1) * sizeof(I);
     inclusivePrefixSumKernel<I><<<1, kScanBlock, scanSmem, stream>>>(

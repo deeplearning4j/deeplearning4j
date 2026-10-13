@@ -32,17 +32,17 @@ namespace ops {
 namespace helpers {
 
 /**
- * Fused RMS Norm + SwiGLU operation
- * Computes: silu(rms_norm(x) @ W_gate) * (rms_norm(x) @ W_up)
+ * RMS Norm + SwiGLU FFN projection:
+ *   n = rms_norm(x) * gamma;  output = silu(n @ W_gate) * (n @ W_up)
  *
- * This fuses the FFN computation in LLaMA-style models into a single kernel,
- * avoiding multiple memory passes.
+ * Composed from the rmsNormLinear and siluAndMul helpers, so every backend
+ * shares their arithmetic.
  *
- * @param input Input tensor [batch, seq_len, hidden_dim]
+ * @param input Input tensor [..., hidden_dim], rank >= 2, any view
  * @param gamma RMS norm scale [hidden_dim]
  * @param wGate Gate projection weights [hidden_dim, intermediate_dim]
  * @param wUp Up projection weights [hidden_dim, intermediate_dim]
- * @param output Output tensor [batch, seq_len, intermediate_dim]
+ * @param output Output tensor [..., intermediate_dim] in the input dtype
  * @param epsilon RMS norm epsilon
  * @param context Launch context
  */
@@ -52,7 +52,7 @@ SD_LIB_HIDDEN void fusedRmsNormSwiGLU(
     NDArray* wGate,
     NDArray* wUp,
     NDArray* output,
-    float epsilon,
+    double epsilon,
     LaunchContext* context);
 
 /**
@@ -81,26 +81,6 @@ SD_LIB_HIDDEN void fusedRoPE(
     int ropeType,
     LaunchContext* context,
     int rotaryDims = 0);
-
-/**
- * Fused Layer Normalization
- * Computes: (x - mean) / sqrt(var + eps) * gain + bias in a single pass
- * using Welford's algorithm for numerical stability.
- *
- * @param input Input tensor
- * @param gain Scale parameter (gamma)
- * @param bias Shift parameter (beta), can be nullptr
- * @param output Output tensor
- * @param epsilon Numerical stability constant
- * @param context Launch context
- */
-SD_LIB_HIDDEN void fusedLayerNorm(
-    NDArray* input,
-    NDArray* gain,
-    NDArray* bias,
-    NDArray* output,
-    float epsilon,
-    LaunchContext* context);
 
 /**
  * Fused Bias + Dropout + Residual
@@ -155,15 +135,16 @@ SD_LIB_HIDDEN void fusedGELUBackward(
     LaunchContext* context);
 
 /**
- * Fused RMS Norm + SwiGLU backward
- * Computes gradients for the fused RMS norm + SwiGLU operation.
+ * RMS Norm + SwiGLU backward. Recomputes the forward intermediates and
+ * differentiates in FLOAT (DOUBLE when any operand is DOUBLE); each gradient
+ * is stored in its own array's dtype.
  *
- * @param input Original input tensor [batch, seq_len, hidden_dim]
+ * @param input Original input tensor [..., hidden_dim], rank >= 2
  * @param gamma RMS norm scale [hidden_dim]
  * @param wGate Gate projection weights [hidden_dim, intermediate_dim]
  * @param wUp Up projection weights [hidden_dim, intermediate_dim]
- * @param gradOut Gradient from upstream [batch, seq_len, intermediate_dim]
- * @param gradInput Output gradient for input [batch, seq_len, hidden_dim]
+ * @param gradOut Gradient from upstream [..., intermediate_dim]
+ * @param gradInput Output gradient for input [..., hidden_dim]
  * @param gradGamma Output gradient for gamma [hidden_dim]
  * @param gradWGate Output gradient for wGate [hidden_dim, intermediate_dim]
  * @param gradWUp Output gradient for wUp [hidden_dim, intermediate_dim]
@@ -180,7 +161,7 @@ SD_LIB_HIDDEN void fusedRmsNormSwiGLUBackward(
     NDArray* gradGamma,
     NDArray* gradWGate,
     NDArray* gradWUp,
-    float epsilon,
+    double epsilon,
     LaunchContext* context);
 
 /**
@@ -274,29 +255,6 @@ SD_LIB_HIDDEN void visionEmbeddingMerge(
     NDArray* tokenIds,
     NDArray* output,
     sd::LongType targetTokenId,
-    LaunchContext* context);
-
-/**
- * Fused Layer Norm backward
- * Computes gradients for layer normalization.
- *
- * @param input Original input tensor
- * @param gain Scale parameter (gamma)
- * @param gradOut Gradient from upstream
- * @param gradInput Output gradient for input
- * @param gradGain Output gradient for gain
- * @param gradBias Output gradient for bias (can be nullptr)
- * @param epsilon Numerical stability constant
- * @param context Launch context
- */
-SD_LIB_HIDDEN void fusedLayerNormBackward(
-    NDArray* input,
-    NDArray* gain,
-    NDArray* gradOut,
-    NDArray* gradInput,
-    NDArray* gradGain,
-    NDArray* gradBias,
-    float epsilon,
     LaunchContext* context);
 
 /**

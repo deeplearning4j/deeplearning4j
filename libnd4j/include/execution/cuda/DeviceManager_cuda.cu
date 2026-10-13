@@ -23,9 +23,13 @@
 
 #ifdef SD_CUDA
 
+#include <execution/DataTransferManager.h>
 #include <execution/DeviceManager.h>
 #include <execution/LaunchContext.h>
 #include <cuda_runtime.h>
+
+#include <mutex>
+#include <vector>
 
 namespace sd {
 namespace modelparallel {
@@ -135,32 +139,52 @@ void DeviceManager::probeP2PCapabilities(int device1, int device2) {
     }
 }
 
+// Enables peer access in both directions. The calling thread keeps its current device, and the errors the
+// runtime reports on the way (peer access unsupported or already enabled) are cleared, so a later
+// cudaGetLastError check does not report them against unrelated work.
 bool DeviceManager::enableP2P(int device1, int device2) {
-    cudaError_t err1 = cudaSetDevice(device1);
-    if (err1 != cudaSuccess) return false;
-
-    cudaError_t err2 = cudaDeviceEnablePeerAccess(device2, 0);
-    if (err2 != cudaSuccess && err2 != cudaErrorPeerAccessAlreadyEnabled) {
+    int previous = 0;
+    if (cudaGetDevice(&previous) != cudaSuccess) {
+        cudaGetLastError();
         return false;
     }
 
-    err1 = cudaSetDevice(device2);
-    if (err1 != cudaSuccess) return false;
-
-    err2 = cudaDeviceEnablePeerAccess(device1, 0);
-    if (err2 != cudaSuccess && err2 != cudaErrorPeerAccessAlreadyEnabled) {
-        return false;
+    bool enabled = true;
+    const int directions[2][2] = {{device1, device2}, {device2, device1}};
+    for (const auto& direction : directions) {
+        cudaError_t err = cudaSetDevice(direction[0]);
+        if (err == cudaSuccess) err = cudaDeviceEnablePeerAccess(direction[1], 0);
+        if (err != cudaSuccess) {
+            cudaGetLastError();
+            if (err != cudaErrorPeerAccessAlreadyEnabled) {
+                enabled = false;
+                break;
+            }
+        }
     }
 
-    return true;
+    if (cudaSetDevice(previous) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    return enabled;
 }
 
+// Disables peer access in both directions; access that was never enabled is not an error. The calling
+// thread keeps its current device.
 void DeviceManager::disableP2P(int device1, int device2) {
-    cudaSetDevice(device1);
-    cudaDeviceDisablePeerAccess(device2);
+    int previous = 0;
+    const bool restore = cudaGetDevice(&previous) == cudaSuccess;
+    if (!restore) cudaGetLastError();
 
-    cudaSetDevice(device2);
-    cudaDeviceDisablePeerAccess(device1);
+    const int directions[2][2] = {{device1, device2}, {device2, device1}};
+    for (const auto& direction : directions) {
+        cudaError_t err = cudaSetDevice(direction[0]);
+        if (err == cudaSuccess) err = cudaDeviceDisablePeerAccess(direction[1]);
+        if (err != cudaSuccess) cudaGetLastError();
+    }
+
+    if (restore && cudaSetDevice(previous) != cudaSuccess) cudaGetLastError();
 }
 
 void DeviceManager::updateMemoryStats(int globalIndex) {
@@ -185,22 +209,30 @@ void DeviceManager::setCurrentDeviceCuda(const DeviceInfo& device) {
     }
 }
 
+// Explicit caller-requested barriers: wait for this thread's streams on each CUDA device
+// (DataTransferManager::synchronizeDevice — stream-scoped, never device-wide, and refused during a
+// CUDA graph capture or DSP replay). The previous form waited on the CURRENT device's launch stream
+// only, for every device, and ignored failures.
 void DeviceManager::synchronizeAll() {
-    auto* stream = LaunchContext::defaultContext()->getCudaStream();
-    if (stream != nullptr) {
-        cudaStreamSynchronize(*stream);
+    std::vector<int> cudaDevices;
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        for (const auto& device : _devices) {
+            if (device.type == DeviceType::CUDA_GPU) cudaDevices.push_back(device.deviceIndex);
+        }
     }
+    for (int deviceIndex : cudaDevices) DataTransferManager::getInstance().synchronizeDevice(deviceIndex);
 }
 
 void DeviceManager::synchronize(int globalIndex) {
-    if (const auto* device = findDevice(globalIndex)) {
-        if (device->type == DeviceType::CUDA_GPU) {
-            auto* stream = LaunchContext::defaultContext()->getCudaStream();
-            if (stream != nullptr) {
-                cudaStreamSynchronize(*stream);
-            }
+    int deviceIndex = -1;
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        if (const auto* device = findDevice(globalIndex)) {
+            if (device->type == DeviceType::CUDA_GPU) deviceIndex = device->deviceIndex;
         }
     }
+    if (deviceIndex >= 0) DataTransferManager::getInstance().synchronizeDevice(deviceIndex);
 }
 
 }  // namespace modelparallel

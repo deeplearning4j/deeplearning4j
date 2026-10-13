@@ -27,7 +27,7 @@
 #include <ops/declarable/helpers/lup.h>
 namespace sd {
 namespace ops {
-OP_IMPL(matrix_inverse, 1, 1, false) {
+OP_IMPL(matrix_inverse, 1, 1, true) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 

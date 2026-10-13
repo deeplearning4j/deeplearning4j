@@ -19,12 +19,12 @@
  */
 package org.eclipse.deeplearning4j.tests.extensions;
 
+import org.eclipse.deeplearning4j.frameworkimport.tensorflow.models.TestTFGraphAllSameDiffPartitionedBase;
 import org.junit.jupiter.api.extension.ConditionEvaluationResult;
 import org.junit.jupiter.api.extension.ExecutionCondition;
 import org.junit.jupiter.api.extension.ExtensionContext;
 import org.nd4j.common.tests.tags.TagNames;
 
-import java.lang.reflect.Field;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -50,17 +50,16 @@ public class TFGraphCheckerExtension implements ExecutionCondition {
     private static volatile List<String> executeOnlyModels;
     private static volatile boolean loadAttempted;
 
-    @SuppressWarnings("unchecked")
     private static List<String> getExecuteOnlyModels() {
         if (!loadAttempted) {
             synchronized (TFGraphCheckerExtension.class) {
                 if (!loadAttempted) {
                     try {
-                        Class<?> baseClass = Class.forName(
-                                "org.eclipse.deeplearning4j.frameworkimport.tensorflow.models.TestTFGraphAllSameDiffPartitionedBase");
-                        Field field = baseClass.getField("EXECUTE_ONLY_MODELS");
-                        executeOnlyModels = (List<String>) field.get(null);
-                    } catch (ClassNotFoundException | NoClassDefFoundError | NoSuchFieldException | IllegalAccessException e) {
+                        // Direct static reference: the TF graph base lives in this module's test
+                        // sources. Initialising it can still fail when the TF import stack is not
+                        // linkable in this JVM, in which case the filter is simply not applied.
+                        executeOnlyModels = TestTFGraphAllSameDiffPartitionedBase.EXECUTE_ONLY_MODELS;
+                    } catch (NoClassDefFoundError | ExceptionInInitializerError e) {
                         executeOnlyModels = null;
                     }
                     loadAttempted = true;

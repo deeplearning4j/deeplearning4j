@@ -148,8 +148,8 @@ static NDArray lup_(LaunchContext* context, NDArray* input, NDArray* compound, N
   NDArray determinant(DataTypeUtils::fromT<T>(), context, true);  // scalar initialized to 0
   determinant.r<T>(0) = static_cast<T>(1.f);                      // set value to 1
   // BUGFIX: Do NOT use copy constructor (creates a VIEW sharing input's buffer).
-  // Do NOT use NDArray(input, false, context) for permutationMatrix (also shares input's buffer).
-  // Both of those caused setIdentity() to corrupt input before LUP decomposition started.
+  // NDArray(input, false, context) also shared input's buffer until that constructor was fixed to allocate.
+  // Both caused setIdentity() to corrupt input before LUP decomposition started.
   // Instead create independent arrays with their own buffers and copy data explicitly.
   auto* compoundMatrixPtr = NDArrayFactory::create('c', {rowNum, columnNum}, DataTypeUtils::fromT<T>(), context);
   compoundMatrixPtr->assign(input);
@@ -172,7 +172,7 @@ static NDArray lup_(LaunchContext* context, NDArray* input, NDArray* compound, N
       }
     }
 
-    if (pivotValue > DataTypeUtils::min_positive<T>()) {
+    if (pivotValue > DataTypeUtils::min<T>()) {
       swapRows(&compoundMatrix, pivot, i);
       swapRows(&permutationMatrix, pivot, i);
       if (pivot != i) swapCount++;
@@ -411,7 +411,7 @@ static sd::Status determinant_(LaunchContext* context, NDArray* input, NDArray* 
         }
       }
 
-      if (pivotValue > DataTypeUtils::min_positive<T>()) {
+      if (pivotValue > DataTypeUtils::min<T>()) {
         if (pivot != i) {
           swapRows(&compoundMatrix, pivot, i);
           swapCount++;
@@ -437,6 +437,7 @@ static sd::Status determinant_(LaunchContext* context, NDArray* input, NDArray* 
   }
   output->tickWriteHost();
   output->syncToDevice();
+  delete matrix;
 
   return sd::Status::OK;
 }
@@ -478,6 +479,15 @@ static sd::Status inverse_(LaunchContext* context, NDArray* input, NDArray* outp
   auto n2 = n * n;
   auto totalCount = output->lengthOf() / n2;
   float zerof = 0.f;
+
+  // matrix_inverse is declared in-place capable (output may alias input's buffer).
+  // Snapshot every input element into an independent array before any write to
+  // output: zero-filling output below would otherwise clobber input first and the
+  // per-matrix copy loop further down would read back zeros instead of the real
+  // matrix contents. Always copy (rather than only when aliasing is detected) so
+  // correctness does not depend on being able to prove non-aliasing from pointers.
+  NDArray* inputSnapshot = input->dup();
+
   output->assign(zerof);  // fill up output tensor with zeros
   auto matrix = NDArrayFactory::create('c', {n, n}, DataTypeUtils::fromT<T>(), context);
   auto compound = NDArrayFactory::create('c', {n, n}, DataTypeUtils::fromT<T>(), context);
@@ -489,7 +499,7 @@ static sd::Status inverse_(LaunchContext* context, NDArray* input, NDArray* outp
     if (e) matrix->assign(zero);
 
     for (sd::LongType k = e * n2, row = 0; k < (e + 1) * n2; k++) {
-      matrix->template r<T>(row++) = input->template t<T>(k);
+      matrix->template r<T>(row++) = inputSnapshot->template t<T>(k);
     }
     matrix->tickWriteHost();
     matrix->syncToDevice();
@@ -502,6 +512,7 @@ static sd::Status inverse_(LaunchContext* context, NDArray* input, NDArray* outp
       delete permutation;
       delete upperMatrix;
       delete lowerMatrix;
+      delete inputSnapshot;
       return sd::Status::VALIDATION;
     }
     lowerMatrix->setIdentity();     // set up L to identity matrix
@@ -530,6 +541,7 @@ static sd::Status inverse_(LaunchContext* context, NDArray* input, NDArray* outp
   delete permutation;
   delete upperMatrix;
   delete lowerMatrix;
+  delete inputSnapshot;
 
   return sd::Status::OK;
 }
@@ -625,18 +637,21 @@ static bool checkCholeskyInput_(sd::LaunchContext* context, NDArray * input) {
     for (sd::LongType r = 0; r < thisMatrix->rows(); r++)
       for (sd::LongType c = 0; c < thisMatrix->columns(); c++)
         if (sd::math::sd_abs<T,T>(thisMatrix->t<T>(r, c) - thisMatrix->t<T>(c, r)) >
-            DataTypeUtils::min_positive<T>())
+            DataTypeUtils::min<T>())
           return false;
 
     NDArray *output = NDArrayFactory::create<T>(static_cast<T>(0.), context);
     if (sd::Status::OK != determinant(context, thisMatrix, output)) { delete output; return false; }
     if (output->t<T>(0) <= T(0)) { delete output; return false; }
-    NDArray reversedMatrix(*thisMatrix);
-    if (sd::Status::OK != inverse(context, thisMatrix, &reversedMatrix)) { delete output; return false; }
-    if (sd::Status::OK != determinant(context, &reversedMatrix, output)) { delete output; return false; }
-    if (output->t<T>(0) <= T(0)) { delete output; return false; }
+    // inverse() zero-fills its output before reading the input, so the output must not share the
+    // input's buffer (the copy constructor would make it a view of the caller's matrix).
+    NDArray *reversedMatrix = thisMatrix->dup();
+    bool positive = sd::Status::OK == inverse(context, thisMatrix, reversedMatrix) &&
+                    sd::Status::OK == determinant(context, reversedMatrix, output) &&
+                    output->t<T>(0) > T(0);
+    delete reversedMatrix;
     delete output;
-    return true;
+    return positive;
   };
 
   if (input->rankOf() == 2) {

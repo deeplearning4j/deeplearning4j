@@ -22,6 +22,7 @@
 #include <legacy/NativeOpExecutioner.h>
 #include <ops/declarable/helpers/reductions.h>
 #include <system/op_enums.h>
+#include <limits>
 
 
 namespace sd {
@@ -37,6 +38,14 @@ void variance(NDArray& input, NDArray& output, const std::vector<LongType>& dime
                                                 input.buffer(), input.shapeInfo(), input.specialBuffer(),
                                                 input.specialShapeInfo(), nullptr, output.buffer(), output.shapeInfo(),
                                                 output.specialBuffer(), output.specialShapeInfo(), biasCorrected);
+  } else if (input.isEmpty()) {
+    // Partial (non-scalar) reduction over an empty input. ConstantTadHelper::tadForDimensions throws
+    // "Cannot create TADs for empty array" unconditionally -- that guard must stay intact. The n==0
+    // identity is NaN regardless of biasCorrected (SummaryStatsData::variance/varianceBiasCorrected),
+    // so write it to every output element via the existing scalar-assign primitive (dtype-dispatched,
+    // stream-safe) instead of ever building a TAD pack or launching the TAD reduction kernel.
+    double nanValue = std::numeric_limits<double>::quiet_NaN();
+    output.assign(nanValue);
   } else {
     auto tadPack = ConstantTadHelper::getInstance().tadForDimensions(input.shapeInfo(), const_cast<sd::LongType *>(dimensions.data()),dimensions.size());
 
@@ -59,6 +68,11 @@ void standardDeviation(NDArray& input, NDArray& output, const std::vector<LongTy
         LaunchContext::defaultContext(), variance::SummaryStatsStandardDeviation, input.buffer(), input.shapeInfo(),
         input.specialBuffer(), input.specialShapeInfo(), nullptr, output.buffer(), output.shapeInfo(),
         output.specialBuffer(), output.specialShapeInfo(), biasCorrected);
+  } else if (input.isEmpty()) {
+    // See the identical branch in variance() above: skip the TAD pack (which would throw for an
+    // empty input) and write the NaN n==0 identity to every output element directly.
+    double nanValue = std::numeric_limits<double>::quiet_NaN();
+    output.assign(nanValue);
   } else {
     auto tadPack = ConstantTadHelper::getInstance().tadForDimensions(input.shapeInfo(), const_cast<sd::LongType *>(dimensions.data()),dimensions.size());
 

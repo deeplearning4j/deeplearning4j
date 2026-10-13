@@ -37,7 +37,7 @@ namespace platforms {
 // CUMSUM - Cumulative sum using vDSP integration
 //==============================================================================
 
-PLATFORM_IMPL(cumsum, ENGINE_CPU) {
+PLATFORM_IMPL(cumsum, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto output = OUTPUT_VARIABLE(0);
 
@@ -120,7 +120,7 @@ PLATFORM_IMPL(cumsum, ENGINE_CPU) {
     return Status::OK;
 }
 
-PLATFORM_CHECK(cumsum, ENGINE_CPU) {
+PLATFORM_CHECK(cumsum, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto output = OUTPUT_VARIABLE(0);
 
@@ -132,14 +132,15 @@ PLATFORM_CHECK(cumsum, ENGINE_CPU) {
     // Only support 1D for now (simple case)
     reqs.expectTrue(input->rankOf() == 1, RANK_MSG_INPUT0);
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 //==============================================================================
 // CUMPROD - Cumulative product
 //==============================================================================
 
-PLATFORM_IMPL(cumprod, ENGINE_CPU) {
+PLATFORM_IMPL(cumprod, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto output = OUTPUT_VARIABLE(0);
 
@@ -211,7 +212,7 @@ PLATFORM_IMPL(cumprod, ENGINE_CPU) {
     return Status::OK;
 }
 
-PLATFORM_CHECK(cumprod, ENGINE_CPU) {
+PLATFORM_CHECK(cumprod, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto output = OUTPUT_VARIABLE(0);
 
@@ -222,7 +223,8 @@ PLATFORM_CHECK(cumprod, ENGINE_CPU) {
     reqs.expectTrue(accelerateUtils::isAccelerateSupported(input->dataType()), TYPE_MSG_INPUT0);
     reqs.expectTrue(input->rankOf() == 1, RANK_MSG_INPUT0);
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 }  // namespace platforms

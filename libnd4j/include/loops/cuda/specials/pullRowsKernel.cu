@@ -24,12 +24,20 @@
 
     namespace sd {
 
+  // Gather-family index contract (identical to the CPU legacy pullRowsGeneric in
+  // legacy/cpu/NativeOps.cpp and the Vulkan legacy_pull_rows lowering): every pull
+  // id is clamped into [0, numInputTads - 1]; negative ids are NOT wrapped. The
+  // host launcher never launches with numInputTads < 1. `indexes` may be any
+  // (offset/stepped) INT64 view: the special buffer is already shifted and the
+  // id offset is derived from indexShapeInfo's strides.
   template <typename T>
   SD_DEVICE void pullRowsKernel(
       void* vx,
       void* vz,
       LongType len,
       LongType* indexes,
+      const LongType* indexShapeInfo,
+      LongType numInputTads,
       LongType* tadShapeInfo,
       LongType* tadOffsets,
       LongType* zTadShapeInfo,
@@ -59,10 +67,21 @@
     }
     __syncthreads();
 
-    // Each block handles some subset of the total 'len' (the number of TAD pulls)
-    for (sd::LongType idx = blockIdx.x; idx < len; idx += gridDim.x) {
-      const auto xTadOffset = tadOffsets[indexes[idx]];
-      const auto zTadOffset = zTadOffsets[idx];
+    // Each block handles some subset of the total 'len' (the number of TAD pulls);
+    // the loop bound is block-uniform.
+    for (sd::LongType pull = blockIdx.x; pull < len; pull += gridDim.x) {
+      const sd::LongType indexRank = shape::rank(indexShapeInfo);
+      const sd::LongType* indexShape = shape::shapeOf(indexShapeInfo);
+      const sd::LongType* indexStride = shape::stride(indexShapeInfo);
+      sd::LongType indexCoords[SD_MAX_RANK];
+      sd::LongType indexOffset;
+      INDEX2COORDS(pull, indexRank, indexShape, indexCoords);
+      COORDS2INDEX(indexRank, indexStride, indexCoords, indexOffset);
+      sd::LongType sourceTad = indexes[indexOffset];
+      if (sourceTad < 0) sourceTad = 0;
+      if (sourceTad >= numInputTads) sourceTad = numInputTads - 1;
+      const auto xTadOffset = tadOffsets[sourceTad];
+      const auto zTadOffset = zTadOffsets[pull];
 
       auto rX = x + xTadOffset;
       auto rZ = z + zTadOffset;
@@ -90,13 +109,15 @@
       void* vz,
       LongType len,
       LongType* indexes,
+      const LongType* indexShapeInfo,
+      LongType numInputTads,
       LongType* tadShapeInfo,
       LongType* tadOffsets,
       LongType* zTadShapeInfo,
       LongType* zTadOffsets) {
 
     pullRowsKernel<T>(
-        vx, vz, len, indexes, tadShapeInfo, tadOffsets,
+        vx, vz, len, indexes, indexShapeInfo, numInputTads, tadShapeInfo, tadOffsets,
         zTadShapeInfo, zTadOffsets);
   }
 
@@ -108,15 +129,21 @@
       void* vz,
       LongType len,
       LongType* indexes,
+      const LongType* indexShapeInfo,
+      LongType numInputTads,
       LongType* tadShapeInfo,
       LongType* tadOffsets,
       LongType* zTadShapeInfo,
       LongType* zTadOffsets) {
+    // Same early-out as the CPU legacy pullRowsGeneric: no pulls, or no source
+    // TAD to clamp to.
+    if (len <= 0 || numInputTads <= 0) return;
 
     execPullRowsKernel<T><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
-        vx, vz, len, indexes, tadShapeInfo, tadOffsets,
+        vx, vz, len, indexes, indexShapeInfo, numInputTads, tadShapeInfo, tadOffsets,
         zTadShapeInfo, zTadOffsets);
 
+    // Non-blocking, capture-aware launch and execution error check on the launch stream.
     DebugHelper::checkErrorCode(stream, "pullRows(...) failed");
   }
 
@@ -128,6 +155,8 @@
        void* vz,
        sd::LongType len,
        sd::LongType* indexes,
+       const sd::LongType* indexShapeInfo,
+       sd::LongType numInputTads,
        sd::LongType* tadShapeInfo,
        sd::LongType* tadOffsets,
        sd::LongType* zTadShapeInfo,

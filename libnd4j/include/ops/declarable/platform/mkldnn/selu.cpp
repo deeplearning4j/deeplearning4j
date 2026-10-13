@@ -19,14 +19,29 @@
  */
 
 //
-// OneDNN implementation of SELU (Scaled Exponential Linear Unit)
-// SELU(x) = scale * (max(0,x) + min(0, alpha*(exp(x)-1)))
-// where scale = 1.0507009873554804934193349852946 and alpha = 1.6732632423543772848170429916717
+// OneDNN implementation of SELU (Scaled Exponential Linear Unit).
+// Native (simdOps::SELU): x > 0 ? L * x : L * (A * sd_expm1(x)), with L = (float)SELU_LAMBDA,
+// A = (float)SELU_ALPHA (ops.h) and sd_expm1 the TRUE expm1 clamped to [-88, 88].
+// Vendor: eltwise_elu(A) = x > 0 ? x : A * (exp(x) - 1), then eltwise_linear(L): the same two
+// float roundings (A *, L *) as native, around the naive exp(x) - 1 instead of expm1(x).
+//   x > 0 (normal or +inf): vendor elu passes x through, L * x is the single rounding native does:
+//            bit-identical.
+//   x <= -0.25: relative to the true value the vendor error is <= 2 ulp of e^x carried into
+//            |e^x - 1| >= 0.2212, i.e. <= 5.4e-7, plus the shared A/L roundings and the 1-ulp
+//            native expm1: < 7e-7 relative to native. Below -17 both are exactly L * -A, including
+//            -inf and the native -88 clamp (the vendor exp underflows to [0, FLT_MIN), so
+//            e^x - 1 rounds to -1 like expm1(-88)).
+//   -0.25 < x <= 0: the naive form cancels (1.9e-6 relative at -1/16, meaningless below 2^-25),
+//            and zeros differ in sign (vendor A * 0 = +0 for -0): recomputed natively.
+//   NaN and positive subnormals (the vendor JIT may flush them): recomputed natively.
+// The fix-up re-reads x after the primitives wrote z: one extra read, writes only the
+// untrusted elements.
 //
 
 #include <helpers/MKLDNNStream.h>
 #include <ops/declarable/OpRegistrator.h>
 #include <ops/declarable/PlatformHelper.h>
+#include <ops/declarable/platform/legacy_transform_edges.h>
 #include <system/platform_boilerplate.h>
 
 #include "mkldnnUtils.h"
@@ -37,9 +52,10 @@ namespace sd {
 namespace ops {
 namespace platforms {
 
-// SELU constants
-static constexpr float SELU_ALPHA = 1.6732632423543772848170429916717f;
-static constexpr float SELU_SCALE = 1.0507009873554804934193349852946f;
+// The native functor's constants, rounded exactly as simdOps::SELU<float> rounds them
+// ((X)SELU_ALPHA / (X)SELU_LAMBDA from ops.h).
+static constexpr float kSeluAlpha = static_cast<float>(SELU_ALPHA);
+static constexpr float kSeluScale = static_cast<float>(SELU_LAMBDA);
 
 //////////////////////////////////////////////////////////////////////
 static void seluMKLDNN(NDArray* x, NDArray* z) {
@@ -61,7 +77,7 @@ static void seluMKLDNN(NDArray* x, NDArray* z) {
   // Using eltwise_elu with alpha parameter, then scaling
   // OneDNN 3.x API: primitive_desc(engine, prop_kind, algorithm, src_md, dst_md, alpha, beta)
   dnnl::eltwise_forward::primitive_desc op_prim_desc(engine, dnnl::prop_kind::forward_inference,
-                                                      algorithm::eltwise_elu, x_mkl_md, x_mkl_md, SELU_ALPHA, 0.f);
+                                                      algorithm::eltwise_elu, x_mkl_md, x_mkl_md, kSeluAlpha, 0.f);
 
   // Create intermediate result for ELU
   auto elu_md = op_prim_desc.dst_desc();
@@ -81,7 +97,7 @@ static void seluMKLDNN(NDArray* x, NDArray* z) {
   // Now apply scaling using linear: y = scale * x + 0
   // OneDNN 3.x API: primitive_desc(engine, prop_kind, algorithm, src_md, dst_md, alpha, beta)
   dnnl::eltwise_forward::primitive_desc scale_prim_desc(engine, dnnl::prop_kind::forward_inference,
-                                                         algorithm::eltwise_linear, elu_md, z_mkl_md, SELU_SCALE, 0.f);
+                                                         algorithm::eltwise_linear, elu_md, z_mkl_md, kSeluScale, 0.f);
 
   std::unordered_map<int, dnnl::memory> scale_args;
   scale_args[DNNL_ARG_SRC] = elu_mem;
@@ -107,9 +123,15 @@ PLATFORM_IMPL(selu, ENGINE_ONEDNN) {
 
   seluMKLDNN(input, output);
 
+  legacyedges::fixupEdges<float>(
+      *input, *output, [](float v) { return v >= std::numeric_limits<float>::min() || v <= -0.25f; },
+      [](float v) { return simdOps::SELU<float>::op(v, nullptr); });
+
   return sd::Status::OK;
 }
 
+// fixupOperandsUsable: the fix-up needs x intact and index-aligned with z (in-place / aliased
+// calls run native).
 PLATFORM_CHECK(selu, ENGINE_ONEDNN) {
   auto x = INPUT_VARIABLE(0);
   auto z = OUTPUT_VARIABLE(0);
@@ -119,7 +141,9 @@ PLATFORM_CHECK(selu, ENGINE_ONEDNN) {
       req.expectLess(makeInfoVariable(x->rankOf(), RANK_MSG_INPUT), 7) &&
       req.expectGreater(makeInfoVariable(x->rankOf(), RANK_MSG_INPUT), 0) &&
       req.expectEq(makeInfoVariable(x->dataType(), TYPE_MSG_INPUT), DataType::FLOAT32) &&
-      req.expectEq(makeInfoVariable(z->dataType(), TYPE_MSG_OUTPUT), DataType::FLOAT32);
+      req.expectEq(makeInfoVariable(z->dataType(), TYPE_MSG_OUTPUT), DataType::FLOAT32) &&
+      req.expectTrue(makeInfoVariable(legacyedges::fixupOperandsUsable(x, z), "packedSameShapeNoOverlap"),
+                     EXPECTED_TRUE);
   req.logTheSuccess();
   return req;
 }
@@ -151,11 +175,11 @@ static void seluBpMKLDNN(NDArray* x, NDArray* dLdz, NDArray* dLdx) {
 
   // OneDNN 3.x API for forward hint: primitive_desc(engine, prop_kind, algorithm, src_md, dst_md, alpha, beta)
   dnnl::eltwise_forward::primitive_desc op_ff_prim_desc(engine, dnnl::prop_kind::forward_training,
-                                                         algorithm::eltwise_elu, x_mkl_md, x_mkl_md, SELU_ALPHA, 0.f);
+                                                         algorithm::eltwise_elu, x_mkl_md, x_mkl_md, kSeluAlpha, 0.f);
 
   // OneDNN 3.x API for backward: primitive_desc(engine, algorithm, diff_src_md, diff_dst_md, data_md, alpha, beta, hint_fwd_pd)
   dnnl::eltwise_backward::primitive_desc op_prim_desc(engine, algorithm::eltwise_elu,
-                                                       dLdx_mkl_md, dLdz_mkl_md, x_mkl_md, SELU_ALPHA, 0.f, op_ff_prim_desc);
+                                                       dLdx_mkl_md, dLdz_mkl_md, x_mkl_md, kSeluAlpha, 0.f, op_ff_prim_desc);
 
   // Create intermediate for ELU gradient
   auto elu_grad_md = op_prim_desc.diff_src_desc();
@@ -170,10 +194,10 @@ static void seluBpMKLDNN(NDArray* x, NDArray* dLdz, NDArray* dLdx) {
 
   dnnl::eltwise_backward(op_prim_desc).execute(stream, args);
 
-  // Scale the gradient by SELU_SCALE
+  // Scale the gradient by the SELU scale (lambda)
   // OneDNN 3.x API: primitive_desc(engine, prop_kind, algorithm, src_md, dst_md, alpha, beta)
   dnnl::eltwise_forward::primitive_desc scale_prim_desc(engine, dnnl::prop_kind::forward_inference,
-                                                         algorithm::eltwise_linear, elu_grad_md, dLdx_mkl_md, SELU_SCALE, 0.f);
+                                                         algorithm::eltwise_linear, elu_grad_md, dLdx_mkl_md, kSeluScale, 0.f);
 
   std::unordered_map<int, dnnl::memory> scale_args;
   scale_args[DNNL_ARG_SRC] = elu_grad_mem;

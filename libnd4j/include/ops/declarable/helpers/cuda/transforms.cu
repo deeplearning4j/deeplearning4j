@@ -87,7 +87,6 @@ SD_HOST static void invertPermutationCudaLauncher(const int blocksPerGrid, const
 ////////////////////////////////////////////////////////////////////////
 void invertPermutation(LaunchContext* context, NDArray& input, NDArray& output) {
  dim3 invertPermuteDims = invertPermutationDims(input.lengthOf());
- PointersManager manager(context, "invertPermutation");
 
  NDArray::prepareSpecialUse({&output}, {&input});
  BUILD_SINGLE_SELECTOR(input.dataType(), invertPermutationCudaLauncher,
@@ -95,8 +94,6 @@ void invertPermutation(LaunchContext* context, NDArray& input, NDArray& output) 
                         input.specialShapeInfo(), output.specialBuffer(), output.specialShapeInfo()),
                        SD_COMMON_TYPES);
  NDArray::registerSpecialUse({&output}, {&input});
-
- manager.synchronize();
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -174,8 +171,6 @@ static void traceCudaLauncher(const int blocksPerGrid, const int threadsPerBlock
 
 ///////////////////////////////////////////////////////////////////
 void trace(LaunchContext* context, NDArray& input, NDArray& output) {
- PointersManager manager(context, "trace");
-
  const LongType diagLen = input.sizeAt(-1) < input.sizeAt(-2) ? input.sizeAt(-1) : input.sizeAt(-2);
  const int threadsPerBlock = SD_CUDA_BLOCK_SIZE;
  const int blocksPerGrid = (output.lengthOf() + threadsPerBlock - 1) / threadsPerBlock;
@@ -188,19 +183,17 @@ void trace(LaunchContext* context, NDArray& input, NDArray& output) {
                         input.specialShapeInfo(), output.specialBuffer(), output.specialShapeInfo(), diagLen),
                        SD_COMMON_TYPES);
  NDArray::registerSpecialUse({&output}, {&input});
-
- manager.synchronize();
 }
 
 ///////////////////////////////////////////////////////////////////
 template <typename T>
 SD_KERNEL static void triuBPCuda(const void* vx, const LongType* xShapeInfo, void* vz,
-                                 const LongType* zShapeInfo, const int diag) {
- const auto x = reinterpret_cast<const T*>(vx);  // gradO
+                                 const LongType* zShapeInfo, const int diag, const bool xIsScalar) {
+ const auto x = reinterpret_cast<const T*>(vx);  // gradO (or gradI already holding it)
  auto z = reinterpret_cast<T*>(vz);              // gradI
 
  __shared__ int rank, areSameOffsets;
- __shared__ LongType len, totalThreads;  // xLen = zLen
+ __shared__ LongType len, totalThreads;  // xLen = zLen unless x is a scalar
 
  // Cache shape information
  __shared__ const sd::LongType* xShapePtr;
@@ -210,8 +203,8 @@ SD_KERNEL static void triuBPCuda(const void* vx, const LongType* xShapeInfo, voi
  __shared__ int xRank, zRank;
 
  if (threadIdx.x == 0) {
-   areSameOffsets = shape::haveSameShapeAndStrides(xShapeInfo, zShapeInfo);
-   rank = shape::rank(xShapeInfo);
+   areSameOffsets = !xIsScalar && shape::haveSameShapeAndStrides(xShapeInfo, zShapeInfo);
+   rank = shape::rank(zShapeInfo);
    len = shape::length(zShapeInfo);
    totalThreads = gridDim.x * blockDim.x;
 
@@ -237,7 +230,10 @@ SD_KERNEL static void triuBPCuda(const void* vx, const LongType* xShapeInfo, voi
    if ((coords[rank - 2] + diag > coords[rank - 1]))  // row + diag > col
      z[zOffset] = 0;
    else {
-     if (areSameOffsets) {
+     if (xIsScalar) {
+       // Scalar gradO broadcast over gradI, read from device memory by the kernel.
+       z[zOffset] = x[0];
+     } else if (areSameOffsets) {
        z[zOffset] = x[zOffset];
      } else {
        sd::LongType xOffset;
@@ -251,41 +247,43 @@ SD_KERNEL static void triuBPCuda(const void* vx, const LongType* xShapeInfo, voi
 template <typename T>
 static void triuBPCudaLauncher(const int blocksPerGrid, const int threadsPerBlock, const int sharedMem,
                               const cudaStream_t* stream, const void* vx, const LongType* xShapeInfo, void* vz,
-                              const LongType* zShapeInfo, const int diag) {
- triuBPCuda<T><<<blocksPerGrid, threadsPerBlock, sharedMem, *stream>>>(vx, xShapeInfo, vz, zShapeInfo, diag);
+                              const LongType* zShapeInfo, const int diag, const bool xIsScalar) {
+ triuBPCuda<T><<<blocksPerGrid, threadsPerBlock, sharedMem, *stream>>>(vx, xShapeInfo, vz, zShapeInfo, diag,
+                                                                        xIsScalar);
  sd::DebugHelper::checkErrorCode(const_cast<cudaStream_t *>(stream), "triuBP failed");
 
-}
-
-template <typename T>
-static void assignScalarToArray(NDArray& scalar, NDArray& target) {
-  auto scalarValue = scalar.e<T>(0);
-  target.assign(scalarValue);
 }
 
 ///////////////////////////////////////////////////////////////////
 void triuBP(LaunchContext* context, NDArray& input, NDArray& gradO, NDArray& gradI,
            const int diagonal) {
- if (gradO.isScalar()) {
-   BUILD_SINGLE_SELECTOR(gradI.dataType(), assignScalarToArray, (gradO, gradI), SD_COMMON_TYPES);
+ // A scalar gradO is broadcast by the kernel itself, which reads it from device memory on the
+ // launch stream: no host readback of a value a preceding kernel may still be producing (and none
+ // to bake into a captured graph). A dtype mismatch is resolved by a device-side cast first.
+ const bool scalarGradO = gradO.isScalar();
+ NDArray* castGradO = nullptr;
+ if (scalarGradO) {
+   if (gradO.dataType() != gradI.dataType()) castGradO = gradO.cast(gradI.dataType());
  } else {
    gradI.assign(&gradO);
  }
+ NDArray* source = scalarGradO ? (castGradO != nullptr ? castGradO : &gradO) : &gradI;
 
  const int threadsPerBlock = SD_MAX_NUM_THREADS / 4;
  const int blocksPerGrid = (gradI.lengthOf() + threadsPerBlock - 1) / threadsPerBlock;
  const int sharedMem = threadsPerBlock * sizeof(LongType) * gradI.rankOf() + 128;
  dim3 triuDims2 = triuDims(gradI.lengthOf(),gradI.rankOf());
- PointersManager manager(context, "triuBP");
 
- NDArray::prepareSpecialUse({&gradI}, {&gradO});
+ NDArray* readArray = scalarGradO ? source : &gradO;
+ NDArray::prepareSpecialUse({&gradI}, {readArray});
  BUILD_SINGLE_SELECTOR(gradI.dataType(), triuBPCudaLauncher,
-                       (triuDims2.y, triuDims2.x, triuDims2.z, context->getCudaStream(), gradI.specialBuffer(),
-                        gradI.specialShapeInfo(), gradI.specialBuffer(), gradI.specialShapeInfo(), diagonal),
+                       (triuDims2.y, triuDims2.x, triuDims2.z, context->getCudaStream(), source->specialBuffer(),
+                        source->specialShapeInfo(), gradI.specialBuffer(), gradI.specialShapeInfo(), diagonal,
+                        scalarGradO),
                        SD_COMMON_TYPES);
- NDArray::registerSpecialUse({&gradI}, {&gradO});
-
- manager.synchronize();
+ NDArray::registerSpecialUse({&gradI}, {readArray});
+ // The cast temp's free is stream-ordered after the kernel use registered above.
+ delete castGradO;
 }
 
 ///////////////////////////////////////////////////////////////////
@@ -357,7 +355,6 @@ void tileBP(LaunchContext* context, NDArray gradO /*input*/, NDArray& gradI /*ou
      context);  // empty auxiliary array for storing device memory which will be used in kernel calculations
 
  dim3 tileDims2 = tileDims(gradI.lengthOf(),gradI.rankOf());
- PointersManager manager(context, "tileBP");
 
  NDArray::prepareSpecialUse({&gradI}, {&gradO, &memBuff});
  BUILD_SINGLE_SELECTOR(gradI.dataType(), tileBPCudaLauncher,
@@ -366,8 +363,6 @@ void tileBP(LaunchContext* context, NDArray gradO /*input*/, NDArray& gradI /*ou
                         reinterpret_cast<sd::LongType*>(memBuff.specialBuffer())),
                        SD_FLOAT_TYPES);
  NDArray::registerSpecialUse({&gradI}, {&gradO, &memBuff});
-
- manager.synchronize();
 }
 
 //////////////////////////////////////////////////////////////////////////

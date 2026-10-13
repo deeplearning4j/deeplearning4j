@@ -33,6 +33,7 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.shape.LongShapeDescriptor;
 import org.nd4j.linalg.api.shape.Shape;
+import org.nd4j.linalg.factory.Broadcast;
 import org.nd4j.linalg.factory.Nd4j;
 import org.tensorflow.framework.AttrValue;
 import org.tensorflow.framework.GraphDef;
@@ -132,6 +133,9 @@ public abstract class BaseBroadcastOp extends BaseOp implements BroadcastOp {
 
     public BaseBroadcastOp(INDArray x, INDArray y, INDArray z, long... dimension) {
         super(x, y, z);
+        // The broadcast kernels take y's extent along the dimensions as given; nothing below
+        // checks that y actually matches x there.
+        Broadcast.validateBroadcastDims(x, y, z, dimension);
 
         this.dimension = dimension;
 

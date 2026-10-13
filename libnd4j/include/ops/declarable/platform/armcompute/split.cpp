@@ -29,7 +29,7 @@ namespace ops {
 namespace platforms {
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_IMPL(split, ENGINE_CPU) {
+PLATFORM_IMPL(split, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
 
   // Get axis
@@ -107,7 +107,7 @@ PLATFORM_IMPL(split, ENGINE_CPU) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(split, ENGINE_CPU) {
+PLATFORM_CHECK(split, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
 
   Requirements req("ARMCOMPUTE SPLIT OP");

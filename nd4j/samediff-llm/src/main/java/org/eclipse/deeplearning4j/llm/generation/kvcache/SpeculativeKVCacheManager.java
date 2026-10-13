@@ -25,6 +25,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.eclipse.deeplearning4j.llm.generation.speculative.SpeculativeDecodeLoop;
 import org.nd4j.linalg.api.ndarray.INDArray;
 
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -153,13 +154,11 @@ public class SpeculativeKVCacheManager {
     public int checkpoint(PagedKVCache pagedCache, int seqIdx) {
         int id = nextCheckpointId.getAndIncrement();
 
-        // Snapshot the page table
-        INDArray pageTableArr = pagedCache.getPageTableArray(seqIdx);
-        int[] pageTable = pageTableArr.toIntVector();
-        pageTableArr.close();
-
         int contextLen = pagedCache.getSequenceLength(seqIdx);
         int numAllocated = pagedCache.getNumAllocatedBlocks(seqIdx);
+
+        // Snapshot the page table straight from the host-side table (no INDArray round trip)
+        int[] pageTable = Arrays.copyOf(pagedCache.getRawPageTable(seqIdx), numAllocated);
 
         pagedCheckpoints.put(id, new PagedCheckpoint(seqIdx, pageTable, contextLen, numAllocated));
         checkpointCount++;
@@ -243,9 +242,7 @@ public class SpeculativeKVCacheManager {
 
         // Find blocks allocated after the checkpoint
         int currentAllocated = cache.getNumAllocatedBlocks(seqIdx);
-        INDArray currentPageTableArr = cache.getPageTableArray(seqIdx);
-        int[] currentPageTable = currentPageTableArr.toIntVector();
-        currentPageTableArr.close();
+        int[] currentPageTable = Arrays.copyOf(cache.getRawPageTable(seqIdx), currentAllocated);
 
         // Free blocks that were allocated after the checkpoint (refcount-aware:
         // shared blocks only decrement, never return to the pool while referenced)

@@ -21,9 +21,22 @@
 #include <system/common.h>
 #include <stdexcept>
 #include <cstring>
+#include <algorithm>
 
 namespace sd {
 namespace memory {
+
+namespace {
+// The CPU build has one device: every allocation is host memory on CPU:0.
+void validateDescriptor(const DeviceDescriptor& device) {
+    if (device.deviceType != DeviceType::CPU) {
+        THROW_EXCEPTION("CPU MultiBackendWorkspace supports only the CPU descriptor");
+    }
+    if (device.deviceIndex != 0) {
+        THROW_EXCEPTION("MultiBackendWorkspace CPU device index must be zero");
+    }
+}
+}  // namespace
 
 // ========================
 // Constructors / Destructor
@@ -112,6 +125,10 @@ MultiBackendWorkspace& MultiBackendWorkspace::operator=(MultiBackendWorkspace&& 
 // ========================
 
 void MultiBackendWorkspace::initDeviceWorkspace(const DeviceDescriptor& device, sd::LongType size) {
+    validateDescriptor(device);
+    if (size < 0) {
+        THROW_EXCEPTION("MultiBackendWorkspace size must be non-negative");
+    }
     auto it = _deviceAllocations.find(device);
     if (it != _deviceAllocations.end() && it->second.workspace != nullptr) {
         // Already exists, expand if needed
@@ -129,7 +146,16 @@ void MultiBackendWorkspace::initDeviceWorkspace(const DeviceDescriptor& device, 
     sd::LongType primarySize = size;
     sd::LongType secondarySize = 0;
     allocation.workspace = new Workspace(primarySize, secondarySize);
-    allocation.coherenceState = CoherenceState::EXCLUSIVE;
+    // A fresh region holds none of the data: while another device holds a valid copy it
+    // must be filled by a transfer before it is valid.
+    bool validElsewhere = false;
+    for (const auto& pair : _deviceAllocations) {
+        if (pair.first != device && pair.second.coherenceState != CoherenceState::INVALID) {
+            validElsewhere = true;
+            break;
+        }
+    }
+    allocation.coherenceState = validElsewhere ? CoherenceState::INVALID : CoherenceState::EXCLUSIVE;
     allocation.version = _globalVersion.load();
     allocation.isOwned = true;
 
@@ -186,7 +212,12 @@ bool MultiBackendWorkspace::hasDeviceAllocation(const DeviceDescriptor& device) 
 // ========================
 
 void* MultiBackendWorkspace::allocateBytes(sd::LongType numBytes) {
-    return allocateBytes(_primaryDevice, numBytes);
+    DeviceDescriptor primary;
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        primary = _primaryDevice;
+    }
+    return allocateBytes(primary, numBytes);
 }
 
 void* MultiBackendWorkspace::allocateBytes(const DeviceDescriptor& device, sd::LongType numBytes) {
@@ -197,8 +228,15 @@ void* MultiBackendWorkspace::allocateBytes(const DeviceDescriptor& device, sd::L
 
 void* MultiBackendWorkspace::allocateBytes(const DeviceDescriptor& device, MemoryType type,
                                             sd::LongType numBytes) {
-    if (numBytes <= 0) {
+    if (numBytes < 0) {
+        THROW_EXCEPTION("MultiBackendWorkspace allocation size must be non-negative");
+    }
+    if (numBytes == 0) {
         return nullptr;
+    }
+    validateDescriptor(device);
+    if (type != MemoryType::HOST) {
+        THROW_EXCEPTION("CPU workspace cannot allocate DEVICE memory");
     }
 
     std::lock_guard<std::mutex> lock(_mutex);
@@ -216,13 +254,23 @@ void* MultiBackendWorkspace::allocateBytes(const DeviceDescriptor& device, Memor
     void* ptr = it->second.workspace->allocateBytes(type, numBytes);
     _totalAllocations++;
 
-    // Mark this device as having the exclusive copy
-    it->second.coherenceState = CoherenceState::EXCLUSIVE;
     it->second.version = ++_globalVersion;
 
-    // Invalidate other devices if mirroring is not enabled
     if (!_config.crossDeviceMirroring) {
+        // This device holds the only valid copy
+        it->second.coherenceState = CoherenceState::EXCLUSIVE;
         invalidateOtherDevices(device);
+    } else {
+        // Mirroring keeps the other copies valid, so none may claim sole ownership: every
+        // valid copy is SHARED, and this one is EXCLUSIVE only when no other is valid.
+        bool shared = false;
+        for (auto& pair : _deviceAllocations) {
+            if (pair.first != device && pair.second.coherenceState != CoherenceState::INVALID) {
+                pair.second.coherenceState = CoherenceState::SHARED;
+                shared = true;
+            }
+        }
+        it->second.coherenceState = shared ? CoherenceState::SHARED : CoherenceState::EXCLUSIVE;
     }
 
     return ptr;
@@ -251,8 +299,13 @@ void MultiBackendWorkspace::ensureWorkspaceOnDevice(const DeviceDescriptor& devi
 void MultiBackendWorkspace::scopeIn() {
     std::lock_guard<std::mutex> lock(_mutex);
 
-    _scopeDepth++;
     _scopeActive = true;
+    // Only the outermost scope recycles the workspaces. A nested scope runs while the
+    // outer scope's allocations and spills are live: freeing the spills or regrowing a
+    // region under them would release or move memory still in use.
+    if (++_scopeDepth > 1) {
+        return;
+    }
 
     // Call scopeIn on all device workspaces
     for (auto& pair : _deviceAllocations) {
@@ -269,9 +322,12 @@ void MultiBackendWorkspace::scopeOut() {
         _scopeDepth--;
     }
 
-    if (_scopeDepth == 0) {
-        _scopeActive = false;
+    // Leaving a nested scope keeps the outer scope's allocations: only the outermost
+    // exit resets the offsets.
+    if (_scopeDepth != 0) {
+        return;
     }
+    _scopeActive = false;
 
     // Call scopeOut on all device workspaces
     for (auto& pair : _deviceAllocations) {
@@ -301,6 +357,16 @@ void MultiBackendWorkspace::setCoherenceState(const DeviceDescriptor& device,
     if (it != _deviceAllocations.end()) {
         it->second.coherenceState = state;
     }
+}
+
+void MultiBackendWorkspace::setCrossDeviceMirroring(bool enabled) {
+    std::lock_guard<std::mutex> lock(_mutex);
+    _config.crossDeviceMirroring = enabled;
+}
+
+bool MultiBackendWorkspace::isCrossDeviceMirroring() const {
+    std::lock_guard<std::mutex> lock(_mutex);
+    return _config.crossDeviceMirroring;
 }
 
 void MultiBackendWorkspace::markModified(const DeviceDescriptor& device) {
@@ -342,51 +408,28 @@ sd::LongType MultiBackendWorkspace::getDeviceVersion(const DeviceDescriptor& dev
 
 void MultiBackendWorkspace::transferTo(const DeviceDescriptor& source,
                                         const DeviceDescriptor& target) {
+    validateDescriptor(source);
+    validateDescriptor(target);
+    if (source == target) {
+        return;
+    }
     std::scoped_lock<std::mutex, std::mutex> lock(_transferMutex, _mutex);
+    transferToLocked(source, target);
+}
 
-    auto srcIt = _deviceAllocations.find(source);
-    if (srcIt == _deviceAllocations.end() || srcIt->second.workspace == nullptr) {
-        THROW_EXCEPTION("Source device has no workspace allocation");
+void MultiBackendWorkspace::transferToLocked(const DeviceDescriptor& source,
+                                              const DeviceDescriptor& target) {
+    // CPU:0 is the only valid descriptor in this build, so every transfer reaching here is
+    // a self-transfer, which holds the data already.
+    if (source != target) {
+        THROW_EXCEPTION("CPU MultiBackendWorkspace supports only the CPU descriptor");
     }
-
-    // Ensure target workspace exists
-    sd::LongType ensureSize = srcIt->second.workspace->getCurrentSize();
-    initDeviceWorkspace(target, ensureSize);
-
-    auto tgtIt = _deviceAllocations.find(target);
-
-    Workspace* srcWs = srcIt->second.workspace;
-    Workspace* tgtWs = tgtIt->second.workspace;
-
-    // Transfers with spills are not supported: spilled allocations are not contiguous and
-    // cannot be safely mirrored without per-allocation metadata.
-    if (srcWs->getSpilledSize() > 0 || srcWs->getSpilledSecondarySize() > 0) {
-        THROW_EXCEPTION("MultiBackendWorkspace::transferTo does not support spilled allocations");
-    }
-
-    sd::LongType primaryBytes = srcWs->getUsedSize();
-
-    if (primaryBytes > 0) {
-        // CPU → CPU: plain memcpy via host pointers
-        void* srcPtr = srcWs->getHostPointer();
-        void* tgtPtr = tgtWs->getHostPointer();
-        if (srcPtr != nullptr && tgtPtr != nullptr) {
-            std::memcpy(tgtPtr, srcPtr, primaryBytes);
-        } else {
-            THROW_EXCEPTION("Null pointer in CPU->CPU transfer");
-        }
-    }
-
-    // Update coherence state
-    tgtIt->second.coherenceState = CoherenceState::SHARED;
-    tgtIt->second.version = srcIt->second.version;
-    srcIt->second.coherenceState = CoherenceState::SHARED;
-
-    _totalTransfers++;
 }
 
 void MultiBackendWorkspace::ensureValidOn(const DeviceDescriptor& device) {
-    std::lock_guard<std::mutex> lock(_mutex);
+    validateDescriptor(device);
+    // Both locks, in transferTo's order; transferTo itself would re-lock _mutex.
+    std::scoped_lock<std::mutex, std::mutex> lock(_transferMutex, _mutex);
 
     auto it = _deviceAllocations.find(device);
     if (it != _deviceAllocations.end() &&
@@ -394,28 +437,22 @@ void MultiBackendWorkspace::ensureValidOn(const DeviceDescriptor& device) {
         return;  // Already valid
     }
 
-    // Find a valid source device
-    for (const auto& pair : _deviceAllocations) {
-        if (pair.first != device &&
-            pair.second.coherenceState != CoherenceState::INVALID) {
-            // Transfer from this device
-            transferTo(pair.first, device);
-            return;
-        }
+    // No other device can hold a copy. Only a workspace that holds nothing yet may start
+    // fresh; an invalidated CPU workspace has lost its data, and growing it in place would
+    // leave it INVALID while pretending to restore it.
+    if (!_deviceAllocations.empty()) {
+        THROW_EXCEPTION("MultiBackendWorkspace has no valid copy to restore");
     }
-
-    // No valid source found, initialize fresh
-    ensureWorkspaceOnDevice(device, _config.initialSize);
+    initDeviceWorkspace(device, _config.initialSize);
 }
 
 void MultiBackendWorkspace::syncDevice(const DeviceDescriptor& device) {
-    // CPU: no-op
+    validateDescriptor(device);
+    // CPU work is synchronous: nothing is queued.
 }
 
 void MultiBackendWorkspace::syncAllDevices() {
-    for (const auto& pair : _deviceAllocations) {
-        syncDevice(pair.first);
-    }
+    // CPU work is synchronous: nothing is queued.
 }
 
 // ========================
@@ -446,7 +483,12 @@ sd::LongType MultiBackendWorkspace::getAllocatedSizeOnDevice(const DeviceDescrip
 }
 
 sd::LongType MultiBackendWorkspace::getCurrentOffset() const {
-    return getCurrentOffsetOnDevice(_primaryDevice);
+    DeviceDescriptor primary;
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        primary = _primaryDevice;
+    }
+    return getCurrentOffsetOnDevice(primary);
 }
 
 sd::LongType MultiBackendWorkspace::getCurrentOffsetOnDevice(const DeviceDescriptor& device) const {
@@ -599,6 +641,11 @@ void mbwSetCoherenceState(
     handle->setCoherenceState(device, static_cast<CoherenceState>(state));
 }
 
+void mbwSetCrossDeviceMirroring(MultiBackendWorkspaceHandle handle, bool enabled) {
+    if (handle == nullptr) return;
+    handle->setCrossDeviceMirroring(enabled);
+}
+
 void mbwMarkModified(
     MultiBackendWorkspaceHandle handle,
     int deviceType,
@@ -607,6 +654,26 @@ void mbwMarkModified(
     if (handle == nullptr) return;
     DeviceDescriptor device(static_cast<DeviceType>(deviceType), deviceIndex);
     handle->markModified(device);
+}
+
+void mbwInvalidateDevice(
+    MultiBackendWorkspaceHandle handle,
+    int deviceType,
+    int deviceIndex) {
+
+    if (handle == nullptr) return;
+    DeviceDescriptor device(static_cast<DeviceType>(deviceType), deviceIndex);
+    handle->invalidateDevice(device);
+}
+
+void mbwInvalidateAllExcept(
+    MultiBackendWorkspaceHandle handle,
+    int deviceType,
+    int deviceIndex) {
+
+    if (handle == nullptr) return;
+    DeviceDescriptor device(static_cast<DeviceType>(deviceType), deviceIndex);
+    handle->invalidateAllExcept(device);
 }
 
 void mbwTransferTo(
@@ -630,6 +697,24 @@ void mbwEnsureValidOn(
     handle->ensureValidOn(device);
 }
 
+void mbwSetFailNextTransfer(MultiBackendWorkspaceHandle handle, bool fail) {
+    // CPU's transferToLocked only ever sees a self-transfer (see above), so this flag is
+    // stored but never consulted: there is no cross-device copy path to fail here.
+    if (handle == nullptr) return;
+    handle->setFailNextTransfer(fail);
+}
+
+void mbwEnsureWorkspaceOnDevice(
+    MultiBackendWorkspaceHandle handle,
+    int deviceType,
+    int deviceIndex,
+    sd::LongType minSize) {
+
+    if (handle == nullptr) return;
+    DeviceDescriptor device(static_cast<DeviceType>(deviceType), deviceIndex);
+    handle->ensureWorkspaceOnDevice(device, minSize);
+}
+
 sd::LongType mbwGetTotalAllocatedSize(MultiBackendWorkspaceHandle handle) {
     if (handle == nullptr) return 0;
     return handle->getTotalAllocatedSize();
@@ -648,6 +733,16 @@ sd::LongType mbwGetAllocatedSizeOnDevice(
 sd::LongType mbwGetCurrentOffset(MultiBackendWorkspaceHandle handle) {
     if (handle == nullptr) return 0;
     return handle->getCurrentOffset();
+}
+
+sd::LongType mbwGetCurrentOffsetOnDevice(
+    MultiBackendWorkspaceHandle handle,
+    int deviceType,
+    int deviceIndex) {
+
+    if (handle == nullptr) return 0;
+    DeviceDescriptor device(static_cast<DeviceType>(deviceType), deviceIndex);
+    return handle->getCurrentOffsetOnDevice(device);
 }
 
 void mbwReleaseOnDevice(

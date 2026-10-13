@@ -68,6 +68,7 @@ SD_LIB_EXPORT int env_defaultFloatDataType();
 
 // --- Backend / platform flags ---
 SD_LIB_EXPORT bool env_isUseMPS();
+SD_LIB_EXPORT bool env_isUseAccelerate();
 SD_LIB_EXPORT bool env_isUseONEDNN();
 
 // --- DSP config ---

@@ -1787,6 +1787,14 @@ public interface INDArray extends Serializable, AutoCloseable {
     Number varNumber();
 
     /**
+     * Calculate the variance of all values in this INDArray, specifying whether it is bias corrected or not
+     *
+     * @param biasCorrected If true: bias corrected (sample) variance. False: population variance
+     * @return variance
+     */
+    Number varNumber(boolean biasCorrected);
+
+    /**
      * Returns the overall max of this ndarray along given dimensions
      *
      * @param dimension the dimension to getScalar the max along
@@ -1955,6 +1963,17 @@ public interface INDArray extends Serializable, AutoCloseable {
      * @param stride new value for stride
      */
     void setShapeAndStride(int[] shape, int[] stride);
+
+    /**
+     * Publish the descriptor native execution wrote into this array's bound native array.
+     * Runtime-sized operations (the non_max_suppression family) produce a capacity output and
+     * narrow it in place to the extent the device computed. The array keeps its identity, its
+     * DataBuffer and the native array the operation context still references.
+     *
+     * @param nativeShapeInfo full shape descriptor read from the bound native array; it must keep
+     *                        the data type and address only storage this array already owns
+     */
+    void adoptNativeShapeInfo(long[] nativeShapeInfo);
 
     /**
      * Set the ordering

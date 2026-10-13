@@ -73,7 +73,9 @@ Workspace::Workspace(sd::LongType initialSize, sd::LongType secondaryBytes, bool
 }
 
 void Workspace::init(sd::LongType bytes, sd::LongType secondaryBytes) {
-  if (this->_currentSize < bytes) {
+  // Reallocation does not copy: a region that holds allocations keeps its
+  // storage. Later allocations spill and the next outermost scopeIn sizes it.
+  if (this->_currentSize < bytes && _offset.load() == 0) {
     if (this->_allocatedHost && !_externalized) free((void *)this->_ptrHost);
 
     this->_ptrHost = (char *)malloc(bytes);

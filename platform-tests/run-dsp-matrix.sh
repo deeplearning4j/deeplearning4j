@@ -46,7 +46,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
 
-MVN="${MVN:-mvn}"
+MVN="${MVN:-/home/agibsonccc/dev-apps/mvn/bin/mvn}"
 TEST_CLASS="TestDspConfigurationMatrix"
 TEST_METHOD="testConfiguration"
 LOG_FILE="$SCRIPT_DIR/dsp-matrix-output.log"
@@ -236,17 +236,22 @@ if [ -n "$DIAG_JSON" ]; then
     EXTRA_ARGS="$EXTRA_ARGS -Dnd4j.dsp.diagnostics.file=$DIAG_JSON"
 fi
 
-# Build the -Dtest selector. JUnit 5 parameterized tests accept the
-# `Class#method[displayName]` form for individual runs.
+# Build the -Dtest selector. Surefire's method filter cannot select one JUnit 5
+# parameterized invocation (`#method[displayName]` and `#method*[index]` both match
+# zero tests), so a single config is chosen by the dsp.matrix.config property, which
+# platform-tests/pom.xml forwards to the fork and dspConfigurations() filters on.
+TEST_SELECTOR="${TEST_CLASS}#${TEST_METHOD}*"
 if [ -n "$SELECTED_CONFIG" ]; then
-    TEST_SELECTOR="${TEST_CLASS}#${TEST_METHOD}[${SELECTED_CONFIG}]"
+    EXTRA_ARGS="$EXTRA_ARGS -Ddsp.matrix.config=$SELECTED_CONFIG"
+    EXPECTED_TESTS=1
 else
-    TEST_SELECTOR="${TEST_CLASS}#${TEST_METHOD}"
+    EXPECTED_TESTS=${#CONFIGS[@]}
 fi
 
 echo "Running: $TEST_SELECTOR"
 echo ""
 
+RUN_START=$(date +%s)
 set +e
 $MVN test \
   $BACKEND_PROFILE \
@@ -263,20 +268,40 @@ echo "════════════════════════�
 echo "  RESULTS"
 echo "═══════════════════════════════════════════════════════════"
 
-# Pick up a surefire report if one exists — XML preferred for per-testcase status.
+# Pick up a surefire report written by THIS run — XML preferred for per-testcase
+# status. A report older than RUN_START belongs to a previous invocation and must
+# never be summarized as this run's result.
+is_fresh() {
+    [ -f "$1" ] && [ "$(stat -c %Y "$1")" -ge "$RUN_START" ]
+}
 REPORT=""
-if [ -f "$SUREFIRE_XML" ]; then
+if is_fresh "$SUREFIRE_XML"; then
     REPORT="$SUREFIRE_XML"
-elif [ -f "$SUREFIRE_OUT" ] && [ -s "$SUREFIRE_OUT" ]; then
+elif is_fresh "$SUREFIRE_OUT" && [ -s "$SUREFIRE_OUT" ]; then
     REPORT="$SUREFIRE_OUT"
 fi
 
 if [ -n "$REPORT" ]; then
-    python3 - "$REPORT" "$LOG_FILE" <<'PYEOF'
+    set +e
+    python3 - "$REPORT" "$LOG_FILE" "$EXPECTED_TESTS" <<'PYEOF'
 import sys, re, os, xml.etree.ElementTree as ET
 
 report_path = sys.argv[1]
 log_path = sys.argv[2]
+expected_tests = int(sys.argv[3])
+
+# Maven's aggregate "Tests run:" line from this run's tee log is the authority on
+# how many invocations the selector matched. Zero (or the wrong count) means the
+# selector is broken, which must fail rather than report a vacuous pass.
+with open(log_path) as f:
+    totals = re.findall(r'^\[\w+\] Tests run: (\d+), Failures: \d+, Errors: \d+, Skipped: \d+\s*$',
+                        f.read(), re.MULTILINE)
+maven_total = int(totals[-1]) if totals else 0
+if maven_total != expected_tests:
+    print("")
+    print(f"  Maven ran {maven_total} test(s); expected {expected_tests}. "
+          "The -Dtest selector did not match the matrix invocations.")
+    sys.exit(1)
 
 pass_rows = []
 fail_rows = []
@@ -360,10 +385,10 @@ if viol:
 sys.exit(0 if not fail_rows else 1)
 PYEOF
     PARSE_RESULT=$?
+    set -e
 else
-    echo "  No surefire report found. Grep from log:"
-    grep -E "testConfiguration|PASS|FAIL|DspPlanAssertions" "$LOG_FILE" | tail -20
-    PARSE_RESULT=0
+    echo "  No surefire report was written by this run — no matrix results to report."
+    PARSE_RESULT=1
 fi
 
 if [ $BUILD_RESULT -ne 0 ] || [ $PARSE_RESULT -ne 0 ]; then

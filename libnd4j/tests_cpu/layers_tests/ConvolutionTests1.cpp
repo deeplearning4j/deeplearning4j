@@ -35,10 +35,6 @@
 
 #include "testlayers.h"
 
-#if defined(HAVE_ONEDNN)
-#include <ops/declarable/platform/mkldnn/mkldnnUtils.h>
-#endif
-
 using namespace sd;
 using namespace sd::graph;
 

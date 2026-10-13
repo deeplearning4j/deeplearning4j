@@ -25,6 +25,10 @@ void VulkanPointerDeallocator::release(void* ptr) {
   if (ptr == nullptr) return;
 
   auto& pool = graph::VulkanMemoryPool::getInstance();
+  // Invalidated by vulkanSuspend(): the Vulkan objects are already gone and
+  // only the pool's address reservation is left to drop. With a recorded
+  // generation, a pointer whose identity is no longer ours is a no-op too.
+  if (pool.consumeStaleOrInvalidated(ptr, _generation)) return;
   const int deviceId = pool.getDeviceId(ptr);
   if (deviceId < 0) {
     THROW_EXCEPTION(
@@ -37,7 +41,7 @@ void VulkanPointerDeallocator::release(void* ptr) {
         "VulkanPointerDeallocator: no active stream for allocation device");
   }
 
-  if (!stream->retireAllocation(ptr)) {
+  if (!stream->retireAllocation(ptr, _generation)) {
     THROW_EXCEPTION(
         "VulkanPointerDeallocator: fence-ordered allocation release failed");
   }

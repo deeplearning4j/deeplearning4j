@@ -31,7 +31,7 @@ namespace ops {
 namespace platforms {
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_IMPL(concat, ENGINE_CPU) {
+PLATFORM_IMPL(concat, ENGINE_ARM) {
   REQUIRE_TRUE(block.width() > 0, 0, "CONCAT ARMCOMPUTE op: No input arrays were provided");
 
   const bool isAxisInLastArr = block.getBArguments()->size() == 0 ? false : B_ARG(0);
@@ -158,7 +158,7 @@ PLATFORM_IMPL(concat, ENGINE_CPU) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(concat, ENGINE_CPU) {
+PLATFORM_CHECK(concat, ENGINE_ARM) {
   auto z = OUTPUT_VARIABLE(0);
 
   const bool isAxisInLastArr = block.getBArguments()->size() == 0 ? false : B_ARG(0);

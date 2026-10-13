@@ -146,113 +146,231 @@ class ExponentialDistribution {
   }
 };
 
+/**
+ * Counter-based Poisson and Gamma samplers: the single definition behind legacy random ops 15
+ * (PoissonDistribution) and 16 (GammaDistribution) on the CPU loop and the CUDA kernel (both call
+ * op() below), mirrored operation for operation by the Vulkan lowering (VulkanOpLowerings.cpp,
+ * RANDOM_GENERIC ops 15/16) and by the Java mirror CounterSamplingMirror (platform-tests, used by
+ * PoissonGammaStreamTest and VulkanF64MathExpansionTest). Change all of them together.
+ *
+ * These replace the former "samplers", which drew x uniformly from [-max/10, max/10] and returned
+ * igammac(floor(x), lambda) / igamma(alpha, beta * x): with |x| ~ 1e37 those are 0 for x <= 0 and
+ * ~1 otherwise, so the output was a fair coin in {0, 1} whatever lambda/alpha/beta were (mean ~0.5,
+ * never lambda or alpha / beta).
+ *
+ * Draws: element e of an n-element output takes its j-th uniform from counter j * n + e (only the
+ * low 32 bits of a counter reach the generator, so the i32 counters of the Vulkan lowering wrap to
+ * the same values). Every uniform is the open uniform relativeT<float>(c) + 2^-24, exactly
+ * representable in float and double and strictly inside (0, 1). Math runs in double for double
+ * outputs and in float for every other output type (float, half, bfloat16, integers), so half
+ * types round once on the way out.
+ */
+struct CounterSampling {
+  // Poisson: Knuth's product method for lambda < 10, Hoermann's PTRS above it.
+  static constexpr int kPoissonKnuthDraws = 64;
+  static constexpr int kPoissonPtrsAttempts = 32;
+  // Gamma: Marsaglia-Tsang attempts; the alpha < 1 boost draws from counter 3 * attempts * n + e.
+  static constexpr int kGammaAttempts = 16;
+
+  template <typename C>
+  static SD_INLINE SD_HOST_DEVICE C openUniform(sd::graph::RandomGenerator *rng, sd::LongType counter) {
+    return static_cast<C>(rng->relativeT<float>(counter)) + static_cast<C>(5.9604644775390625e-08);  // 2^-24
+  }
+
+  // log1p(d) via Goldberg's log(w) * d / (w - 1), w = 1 + d: a few ulp given an accurate log.
+  template <typename C>
+  static SD_INLINE SD_HOST_DEVICE C log1pOf(C d) {
+    const C w = static_cast<C>(1) + d;
+    if (w == static_cast<C>(1)) return d;
+    return sd::math::sd_log<C, C>(w) * (d / (w - static_cast<C>(1)));
+  }
+
+  // log(k!) for integer-valued 0 <= k < 10.
+  template <typename C>
+  static SD_INLINE SD_HOST_DEVICE C logFactorialSmall(C k) {
+    switch (static_cast<int>(k)) {
+      case 2: return static_cast<C>(0.69314718055994530942);
+      case 3: return static_cast<C>(1.79175946922805500081);
+      case 4: return static_cast<C>(3.17805383034794561964);
+      case 5: return static_cast<C>(4.78749174278204599425);
+      case 6: return static_cast<C>(6.57925121201010099506);
+      case 7: return static_cast<C>(8.52516136106541430017);
+      case 8: return static_cast<C>(10.6046029027452502284);
+      case 9: return static_cast<C>(12.8018274800814696112);
+      default: return static_cast<C>(0);
+    }
+  }
+
+  /**
+   * PTRS log-acceptance bound -lambda + k log(lambda) - log(k!) for integer-valued k >= 0. For k >= 10
+   * log(k!) = lgamma(x0), x0 = k + 1, is numpy's random_loggam Stirling series, and the bound is
+   * rearranged to k * log1p((lambda - x0) / x0) + (x0 - lambda) - log(x0) / 2 - log(2 pi) / 2 - s / x0
+   * so the O(lambda log lambda) terms cancel analytically rather than in floating point.
+   */
+  template <typename C>
+  static SD_INLINE SD_HOST_DEVICE C poissonLogBound(C k, C lambda, C logLambda) {
+    if (k < static_cast<C>(10)) return -lambda + k * logLambda - logFactorialSmall<C>(k);
+    const C x0 = k + static_cast<C>(1);
+    const C x2 = static_cast<C>(1) / (x0 * x0);
+    C series = static_cast<C>(-1.39243221690590e+00);
+    series = series * x2 + static_cast<C>(1.796443723688307e-01);
+    series = series * x2 + static_cast<C>(-2.955065359477124e-02);
+    series = series * x2 + static_cast<C>(6.410256410256410e-03);
+    series = series * x2 + static_cast<C>(-1.917526917526918e-03);
+    series = series * x2 + static_cast<C>(8.417508417508418e-04);
+    series = series * x2 + static_cast<C>(-5.952380952380952e-04);
+    series = series * x2 + static_cast<C>(7.936507936507937e-04);
+    series = series * x2 + static_cast<C>(-2.777777777777778e-03);
+    series = series * x2 + static_cast<C>(8.333333333333333e-02);
+    return k * log1pOf<C>((lambda - x0) / x0) + (x0 - lambda) -
+           static_cast<C>(0.5) * sd::math::sd_log<C, C>(x0) - static_cast<C>(0.91893853320467274178) - series / x0;
+  }
+
+  /**
+   * Poisson(lambda) for element e of n. lambda <= 0 or NaN gives 0.
+   * lambda < 10: Knuth. Draw j = 0..63 multiplies the running product by u(j * n + e); the result is
+   * the number of products still above exp(-lambda) before the first one that is not (63 draws for
+   * lambda just under 10 have tail probability < 1e-30).
+   * lambda >= 10: PTRS (Hoermann 1993, numpy's random_poisson_ptrs). Attempt k = 0..31 reads
+   * U = u(2k * n + e) - 0.5 and V = u((2k + 1) * n + e); if every attempt rejects (probability far
+   * below 1e-20) the result is floor(lambda).
+   */
+  template <typename C>
+  static SD_INLINE SD_HOST_DEVICE C poissonSample(sd::graph::RandomGenerator *rng, sd::LongType e, sd::LongType n,
+                                                  C lambda) {
+    if (!(lambda > static_cast<C>(0))) return static_cast<C>(0);
+    if (lambda < static_cast<C>(10)) {
+      const C limit = sd::math::sd_exp_unclamped<C, C>(-lambda);
+      C product = static_cast<C>(1);
+      C count = static_cast<C>(0);
+      for (int j = 0; j < kPoissonKnuthDraws; j++) {
+        product = product * openUniform<C>(rng, static_cast<sd::LongType>(j) * n + e);
+        if (!(product > limit)) break;
+        count = count + static_cast<C>(1);
+      }
+      return count;
+    }
+    const C slam = sd::math::sd_sqrt<C, C>(lambda);
+    const C logLambda = sd::math::sd_log<C, C>(lambda);
+    const C b = static_cast<C>(0.931) + static_cast<C>(2.53) * slam;
+    const C a = static_cast<C>(-0.059) + static_cast<C>(0.02483) * b;
+    const C twoA = static_cast<C>(2) * a;
+    const C logInvAlpha =
+        sd::math::sd_log<C, C>(static_cast<C>(1.1239) + static_cast<C>(1.1328) / (b - static_cast<C>(3.4)));
+    const C vr = static_cast<C>(0.9277) - static_cast<C>(3.6224) / (b - static_cast<C>(2));
+    for (int k = 0; k < kPoissonPtrsAttempts; k++) {
+      const sd::LongType base = static_cast<sd::LongType>(2 * k) * n + e;
+      const C U = openUniform<C>(rng, base) - static_cast<C>(0.5);
+      const C V = openUniform<C>(rng, base + n);
+      const C us = static_cast<C>(0.5) - sd::math::sd_abs<C, C>(U);
+      const C kk = sd::math::sd_floor<C, C>((twoA / us + b) * U + lambda + static_cast<C>(0.43));
+      if (us >= static_cast<C>(0.07) && V <= vr) return kk;
+      if (kk < static_cast<C>(0) || (us < static_cast<C>(0.013) && V > us)) continue;
+      if (sd::math::sd_log<C, C>(V) + logInvAlpha - sd::math::sd_log<C, C>(a / (us * us) + b) <=
+          poissonLogBound<C>(kk, lambda, logLambda))
+        return kk;
+    }
+    return sd::math::sd_floor<C, C>(lambda);
+  }
+
+  /**
+   * Gamma(alpha, rate beta) for element e of n (mean alpha / beta, variance alpha / beta^2, the
+   * distribution whose CDF is the igamma(alpha, beta * x) the former op returned). alpha <= 0 or NaN
+   * gives 0; beta <= 0 or NaN gives NaN. Marsaglia-Tsang on a = alpha (alpha >= 1) or a = alpha + 1
+   * (alpha < 1): d = a - 1/3, c = 1 / sqrt(9d). Attempt k = 0..15 reads r0 = u(3k * n + e),
+   * r1 = u((3k + 1) * n + e), u = u((3k + 2) * n + e); the normal is sqrt(-2 log r0) cos(2 pi r1),
+   * v = (1 + c * normal)^3 must be positive, and the draw is accepted when
+   * u < 1 - 0.0331 normal^4 or log u < normal^2 / 2 + d (1 - v + log v). If every attempt rejects
+   * (probability far below 1e-20) the value is d. For alpha < 1 the value is multiplied by
+   * exp(log(u(48 * n + e)) / alpha). The result is divided by beta.
+   */
+  template <typename C>
+  static SD_INLINE SD_HOST_DEVICE C gammaSample(sd::graph::RandomGenerator *rng, sd::LongType e, sd::LongType n,
+                                                C alpha, C beta) {
+    if (!(beta > static_cast<C>(0))) return sd::DataTypeUtils::nanOrZero<C>();
+    if (!(alpha > static_cast<C>(0))) return static_cast<C>(0);
+    const bool boost = alpha < static_cast<C>(1);
+    const C shape = boost ? alpha + static_cast<C>(1) : alpha;
+    const C d = shape - static_cast<C>(1) / static_cast<C>(3);
+    const C c = static_cast<C>(1) / sd::math::sd_sqrt<C, C>(static_cast<C>(9) * d);
+    const C twoPi = static_cast<C>(6.283185307179586);
+    C value = d;
+    for (int k = 0; k < kGammaAttempts; k++) {
+      const sd::LongType base = static_cast<sd::LongType>(3 * k) * n + e;
+      const C r0 = openUniform<C>(rng, base);
+      const C r1 = openUniform<C>(rng, base + n);
+      const C u = openUniform<C>(rng, base + 2 * n);
+      const C normal = sd::math::sd_sqrt<C, C>(static_cast<C>(-2) * sd::math::sd_log<C, C>(r0)) *
+                       sd::math::sd_cos<C, C>(twoPi * r1);
+      const C root = static_cast<C>(1) + c * normal;
+      if (!(root > static_cast<C>(0))) continue;
+      const C v = root * root * root;
+      const C n2 = normal * normal;
+      if (u < static_cast<C>(1) - static_cast<C>(0.0331) * (n2 * n2) ||
+          sd::math::sd_log<C, C>(u) <
+              static_cast<C>(0.5) * n2 + d * ((static_cast<C>(1) - v) + sd::math::sd_log<C, C>(v))) {
+        value = d * v;
+        break;
+      }
+    }
+    if (boost) {
+      const C ub = openUniform<C>(rng, static_cast<sd::LongType>(3 * kGammaAttempts) * n + e);
+      value = value * sd::math::sd_exp_unclamped<C, C>(sd::math::sd_log<C, C>(ub) / alpha);
+    }
+    return value / beta;
+  }
+};
+
+/**
+ * Poisson(lambda) samples. lambda is extraParams[0], or x[e] per element when an input array is given
+ * (as BernoulliDistribution takes p). See CounterSampling::poissonSample for the exact draw schedule.
+ */
 template <typename T>
 class PoissonDistribution {
  public:
+  using C = typename std::conditional<std::is_same<T, double>::value, double, float>::type;
+
   no_exec_special no_exec_special_cuda
 
       method_XY
 
       static SD_INLINE SD_HOST_DEVICE T
       op(sd::LongType idx, sd::LongType length, sd::graph::RandomGenerator *helper, T *extraParams) {
-    T lambda = extraParams[0];
-    T x = helper->relativeT(idx, -sd::DataTypeUtils::template max<T>() / 10, sd::DataTypeUtils::template max<T>() / 10);
-    return x <= (T)0.f ? (T)0.f : sd::math::sd_igammac<T, T, T>(sd::math::sd_floor<T, T>(x), lambda);
+    return static_cast<T>(CounterSampling::poissonSample<C>(helper, idx, length, static_cast<C>(extraParams[0])));
   }
 
   static SD_INLINE SD_HOST_DEVICE T op(T valueX, sd::LongType idx, sd::LongType length,
                                        sd::graph::RandomGenerator *helper, T *extraParams) {
-    T lambda = extraParams[0];
-    return valueX <= (T)0.f ? (T)0.f : (T)sd::math::sd_igammac<T, T, T>(sd::math::sd_floor<T, T>(valueX), lambda);
-  }
-};
-
-// float16 specializations: cicc (CUDA 12.6/12.9) segfaults while expanding
-// the half-precision igammac/igamma series. Compute in fp32 and truncate.
-template <>
-class PoissonDistribution<float16> {
- public:
-  using T = float16;
-
-  no_exec_special no_exec_special_cuda
-
-      method_XY
-
-      static SD_INLINE SD_HOST_DEVICE float16
-      op(sd::LongType idx, sd::LongType length, sd::graph::RandomGenerator *helper, float16 *extraParams) {
-    float lambda = static_cast<float>(extraParams[0]);
-    float x = helper->template relativeT<float>(idx, -sd::DataTypeUtils::max<float>() / 10,
-                                                sd::DataTypeUtils::max<float>() / 10);
-    return x <= 0.f ? float16(0.f)
-                    : static_cast<float16>(
-                          sd::math::sd_igammac<float, float, float>(sd::math::sd_floor<float, float>(x), lambda));
-  }
-
-  static SD_INLINE SD_HOST_DEVICE float16 op(float16 valueX, sd::LongType idx, sd::LongType length,
-                                             sd::graph::RandomGenerator *helper, float16 *extraParams) {
-    float lambda = static_cast<float>(extraParams[0]);
-    float vx = static_cast<float>(valueX);
-    return vx <= 0.f
-               ? float16(0.f)
-               : static_cast<float16>(
-                     sd::math::sd_igammac<float, float, float>(sd::math::sd_floor<float, float>(vx), lambda));
+    return static_cast<T>(CounterSampling::poissonSample<C>(helper, idx, length, static_cast<C>(valueX)));
   }
 };
 
 
 
 
+/**
+ * Gamma(alpha, rate beta) samples. alpha is extraParams[0], or x[e] per element when an input array is
+ * given; beta is extraParams[1]. See CounterSampling::gammaSample for the exact draw schedule.
+ */
 template <typename T>
 class GammaDistribution {
  public:
+  using C = typename std::conditional<std::is_same<T, double>::value, double, float>::type;
+
   no_exec_special no_exec_special_cuda
 
       method_XY
 
       static SD_INLINE SD_HOST_DEVICE T
       op(sd::LongType idx, sd::LongType length, sd::graph::RandomGenerator *helper, T *extraParams) {
-    T alpha = extraParams[0];
-    T beta = extraParams[1];
-    T x = helper->relativeT(idx, -sd::DataTypeUtils::template max<T>() / 10, sd::DataTypeUtils::template max<T>() / 10);
-    return x <= (T)0.f ? (T)0.f : sd::math::sd_igamma<T, T, T>(alpha, x * beta);
+    return static_cast<T>(CounterSampling::gammaSample<C>(helper, idx, length, static_cast<C>(extraParams[0]),
+                                                    static_cast<C>(extraParams[1])));
   }
 
   static SD_INLINE SD_HOST_DEVICE T op(T valueX, sd::LongType idx, sd::LongType length,
                                        sd::graph::RandomGenerator *helper, T *extraParams) {
-    T alpha = extraParams[0];
-    T beta = extraParams[1];
-    return valueX <= (T)0.f ? (T)0.f : sd::math::sd_igamma<T, T, T>(alpha, beta * valueX);
-  }
-};
-
-template <>
-class GammaDistribution<float16> {
- public:
-  using T = float16;
-
-  no_exec_special no_exec_special_cuda
-
-      method_XY
-
-      static SD_INLINE SD_HOST_DEVICE float16
-      op(sd::LongType idx, sd::LongType length, sd::graph::RandomGenerator *helper, float16 *extraParams) {
-    float alpha = static_cast<float>(extraParams[0]);
-    float beta = static_cast<float>(extraParams[1]);
-    float x = helper->template relativeT<float>(
-        idx, -sd::DataTypeUtils::max<float>() / 10, sd::DataTypeUtils::max<float>() / 10);
-    return x <= 0.f ? float16(0.f)
-                    : static_cast<float16>(
-                          sd::math::sd_igamma<float, float, float>(alpha, x * beta));
-  }
-
-  static SD_INLINE SD_HOST_DEVICE float16 op(float16 valueX, sd::LongType idx, sd::LongType length,
-                                             sd::graph::RandomGenerator *helper, float16 *extraParams) {
-    float alpha = static_cast<float>(extraParams[0]);
-    float beta = static_cast<float>(extraParams[1]);
-    float vx = static_cast<float>(valueX);
-    return vx <= 0.f
-               ? float16(0.f)
-               : static_cast<float16>(sd::math::sd_igamma<float, float, float>(alpha, beta * vx));
+    return static_cast<T>(CounterSampling::gammaSample<C>(helper, idx, length, static_cast<C>(valueX),
+                                                    static_cast<C>(extraParams[1])));
   }
 };
 

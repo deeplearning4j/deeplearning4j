@@ -234,8 +234,8 @@ static void _dynamicPartitionFunctor(LaunchContext *context, NDArray *input, NDA
     DebugHelper::checkErrorCode(context->getCudaStream(),"dynamicPartitionScalarKernel failed");
 
   }
-
-  pm.synchronize();
+  // Pointer tables were staged by replicatePointer and are freed stream-ordered when `pm`
+  // goes out of scope: no host sync needed.
 }
 
 template <typename X, typename Y>
@@ -440,9 +440,8 @@ static Status _dynamicStitchFunctor(LaunchContext *context, std::vector<NDArray 
     auto dIndicesShapes = reinterpret_cast<LongType **>(
         pm.replicatePointer(indicesShapes.data(), inputSize * sizeof(LongType *)));
 
-    // During CUDA graph capture, stream sync is illegal. Stream ordering guarantees correctness.
-    // Ensure all pointer replications are complete before kernel launch
-    if (!tl_graphExecutionActive && !tl_dspReplayActive) { cudaStreamSynchronize(*context->getCudaStream()); }
+    // The replicatePointer uploads are queued on this same stream, so stream order already
+    // completes them before the kernel below reads them: no host sync.
 
     // Use grid size based on number of inputs, with reasonable thread count
     int numBlocks = static_cast<int>(inputSize);
@@ -503,9 +502,7 @@ static Status _dynamicStitchFunctor(LaunchContext *context, std::vector<NDArray 
     DebugHelper::checkErrorCode(context->getCudaStream(),"dynamicStitchTadKernel failed");
 
   }
-
-  pm.synchronize();
-
+  // Staged pointer tables are freed stream-ordered when `pm` goes out of scope.
   return Status::OK;
 }
 

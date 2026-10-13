@@ -30,6 +30,11 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
+/**
+ * @deprecated Use {@link LogicalXor}. Both execute {@code boolean_xor}; only {@link LogicalXor} is registered
+ * for op-name resolution, so a graph built with this class deserializes as {@link LogicalXor}.
+ */
+@Deprecated
 public class BooleanXor extends BaseDynamicTransformOp {
     public BooleanXor() {}
 

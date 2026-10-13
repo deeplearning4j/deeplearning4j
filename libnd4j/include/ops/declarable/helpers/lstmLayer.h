@@ -28,6 +28,10 @@ namespace sd {
 namespace ops {
 namespace helpers {
 
+// Shared ONNX activation IDs, as used by lstmLayer (0..10). No new activation implementation.
+SD_LIB_HIDDEN void lstmLayerActivation(NDArray* x, int opId, float alpha, float beta, NDArray* z);
+SD_LIB_HIDDEN void lstmLayerActivationDeriv(NDArray* x, int opId, float alpha, float beta, NDArray* z);
+
 //////////////////////////////////////////////////////////////////////////
 SD_LIB_HIDDEN void lstmLayerCell(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b,
                                  NDArray* hI, NDArray* cI, NDArray* Wp,

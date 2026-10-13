@@ -19,6 +19,14 @@
 //
 //  @author raver119@gmail.com
 //
+// Prefix scan (cumsum / cumprod). Same contract as helpers/cuda/prefix.cu: scalar::Add or
+// scalar::Multiply only; accumulation in AccT = simdOps::AggregateType<T> (FLOAT for
+// HALF/BFLOAT16, T otherwise) with one cast at the store; an empty `dims` list scans the whole
+// array; x may alias z (each element is read before it is written).
+//
+
+#include <system/op_boilerplate.h>
+#if NOT_EXCLUDED(OP_cumsum) || NOT_EXCLUDED(OP_cumprod)
 
 #include <helpers/shape.h>
 #include <ops/declarable/helpers/prefix.h>
@@ -30,12 +38,13 @@ namespace helpers {
 template <typename T>
 static void prefix_(scalar::Ops op, const void* vx, sd::LongType const* xShapeInfo, void* vz,
                     sd::LongType const* zShapeInfo, bool exclusive, bool reverse) {
+  using AccT = typename simdOps::AggregateType<T>::type;
   const auto x = reinterpret_cast<const T*>(vx);
   auto z = reinterpret_cast<T*>(vz);
   auto length = shape::length(xShapeInfo);
 
-  T prevSum = op == scalar::Add ? (T)0 : (T)1;
-  T sum = prevSum;
+  AccT prevSum = op == scalar::Add ? static_cast<AccT>(0) : static_cast<AccT>(1);
+  AccT sum = prevSum;
 
   LongType xCoords[SD_MAX_RANK];
   LongType zCoords[SD_MAX_RANK];
@@ -57,12 +66,13 @@ static void prefix_(scalar::Ops op, const void* vx, sd::LongType const* xShapeIn
       INDEX2COORDS(e, zRank, zShape, zCoords);
       COORDS2INDEX(zRank, zStride, zCoords, zOffset);
 
-      sum = op == scalar::Add ? simdOps::Add<T, T, T>::op(sum, x[xOffset])
-                              : simdOps::Multiply<T, T, T>::op(sum, x[xOffset]);
+      const AccT value = static_cast<AccT>(x[xOffset]);
+      sum = op == scalar::Add ? simdOps::Add<AccT, AccT, AccT>::op(sum, value)
+                              : simdOps::Multiply<AccT, AccT, AccT>::op(sum, value);
 
       if (!exclusive) prevSum = sum;
 
-      z[zOffset] = prevSum;
+      z[zOffset] = static_cast<T>(prevSum);
       prevSum = sum;
     }
   } else {
@@ -72,12 +82,13 @@ static void prefix_(scalar::Ops op, const void* vx, sd::LongType const* xShapeIn
       INDEX2COORDS(e, zRank, zShape, zCoords);
       COORDS2INDEX(zRank, zStride, zCoords, zOffset);
 
-      sum = op == scalar::Add ? simdOps::Add<T, T, T>::op(sum, x[xOffset])
-                              : simdOps::Multiply<T, T, T>::op(sum, x[xOffset]);
+      const AccT value = static_cast<AccT>(x[xOffset]);
+      sum = op == scalar::Add ? simdOps::Add<AccT, AccT, AccT>::op(sum, value)
+                              : simdOps::Multiply<AccT, AccT, AccT>::op(sum, value);
 
       if (!exclusive) prevSum = sum;
 
-      z[zOffset] = prevSum;
+      z[zOffset] = static_cast<T>(prevSum);
       prevSum = sum;
     }
   }
@@ -102,26 +113,46 @@ static void prefix_(scalar::Ops op, NDArray* x, NDArray* z, bool exclusive, bool
   prefix_<T>(op, x->buffer(), x->shapeInfo(), z->buffer(), z->shapeInfo(), exclusive, reverse);
 };
 
+static void prefixValidate(scalar::Ops op, NDArray* x, NDArray* z) {
+  if (op != scalar::Add && op != scalar::Multiply)
+    THROW_EXCEPTION("prefix (cumsum/cumprod): only scalar::Add and scalar::Multiply scans are supported");
+  if (x->dataType() != z->dataType())
+    THROW_EXCEPTION("prefix (cumsum/cumprod): input and output data types must be equal");
+  if (x->lengthOf() != z->lengthOf())
+    THROW_EXCEPTION("prefix (cumsum/cumprod): input and output lengths must be equal");
+}
+
 void prefix(sd::LaunchContext* context, scalar::Ops op, NDArray* x, NDArray* z, bool exclusive, bool reverse) {
-  BUILD_SINGLE_SELECTOR(x->dataType(), prefix_, (op, x, z, exclusive, reverse), SD_NUMERIC_TYPES);
+  prefixValidate(op, x, z);
+  if (x->lengthOf() == 0) return;
+  BUILD_SINGLE_SELECTOR(x->dataType(), prefix_, (op, x, z, exclusive, reverse), SD_COMMON_TYPES);
 }
 
 void prefix(sd::LaunchContext* context, scalar::Ops op, NDArray* x, NDArray* z, const std::vector<sd::LongType>& dims,
             bool exclusive, bool reverse) {
-  BUILD_SINGLE_SELECTOR(x->dataType(), prefix_, (op, x, z, dims, exclusive, reverse), SD_NUMERIC_TYPES);
+  // No dimensions (or a scalar input): one scan over the whole array, as the whole-array overload.
+  if (dims.empty() || x->rankOf() == 0) {
+    prefix(context, op, x, z, exclusive, reverse);
+    return;
+  }
+  prefixValidate(op, x, z);
+  if (x->lengthOf() == 0) return;
+  BUILD_SINGLE_SELECTOR(x->dataType(), prefix_, (op, x, z, dims, exclusive, reverse), SD_COMMON_TYPES);
 }
 
 BUILD_SINGLE_TEMPLATE( void prefix_,
                       (scalar::Ops op, const void* vx, sd::LongType const* xShapeInfo, void* vz,
                           sd::LongType const* zShapeInfo, bool exclusive, bool reverse),
-                      SD_NUMERIC_TYPES);
+                      SD_COMMON_TYPES);
 BUILD_SINGLE_TEMPLATE( void prefix_,
                       (scalar::Ops op, NDArray* x, NDArray* z, const std::vector<sd::LongType>& dims, bool exclusive,
                           bool reverse),
-                      SD_NUMERIC_TYPES);
+                      SD_COMMON_TYPES);
 BUILD_SINGLE_TEMPLATE( void prefix_,
-                      (scalar::Ops op, NDArray* x, NDArray* z, bool exclusive, bool reverse), SD_NUMERIC_TYPES);
+                      (scalar::Ops op, NDArray* x, NDArray* z, bool exclusive, bool reverse), SD_COMMON_TYPES);
 
 }  // namespace helpers
 }  // namespace ops
 }  // namespace sd
+
+#endif

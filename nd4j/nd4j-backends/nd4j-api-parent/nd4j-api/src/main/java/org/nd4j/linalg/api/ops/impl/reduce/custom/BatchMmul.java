@@ -58,34 +58,22 @@ public class BatchMmul extends DynamicCustomOp {
                      boolean transposeA,
                      boolean transposeB) {
         this(sameDiff, ArrayUtils.addAll(matricesA, matricesB), transposeA, transposeB);
-        this.matricesA = matricesA;
-        this.matricesB = matricesB;
-        this.alphas = sameDiff.constant(Nd4j.scalar(matricesA[0].dataType(),1.0));
-        this.betas = sameDiff.constant(Nd4j.scalar(matricesB[0].dataType(),0.0));
     }
 
+    /**
+     * The A matrices followed by the B matrices, with the plain product: alpha 1 and beta 0 as constants
+     * (they are not parameters of the model).
+     */
     public BatchMmul(SameDiff sameDiff,
                      SDVariable[] matrices,
                      boolean transposeA,
                      boolean transposeB) {
-        super(null, sameDiff, ArrayUtils.addAll(
-                new SDVariable[]{
-                        sameDiff.var(Nd4j.ones(matrices[0].dataType(), matrices.length / 2)), // alphas
-                        sameDiff.var(Nd4j.zeros(matrices[1].dataType(), matrices.length / 2))}, // betas
-                matrices));
-        this.transposeA = transposeA ? 1 : 0;
-        this.transposeB = transposeB ? 1 : 0;
-        this.batchSize = matrices.length / 2;
-        this.alphas = arg(0);
-        this.betas = arg(1);
-        this.matricesA = new SDVariable[batchSize];
-        this.matricesB = new SDVariable[batchSize];
-        for(int i = 0 ; i < batchSize; i++) {
-            matricesA[i] = arg(i + 2);
-            matricesB[i] = arg(i + 2 + batchSize);
-        }
-        // Only add transpose flags - dimensions will be inferred at runtime
-        addIArgument(this.transposeA, this.transposeB);
+        this(sameDiff,
+                sameDiff.constant(Nd4j.scalar(matrices[0].dataType(), 1.0)),
+                sameDiff.constant(Nd4j.scalar(matrices[0].dataType(), 0.0)),
+                Arrays.copyOfRange(matrices, 0, matrices.length / 2),
+                Arrays.copyOfRange(matrices, matrices.length / 2, matrices.length),
+                transposeA, transposeB);
     }
 
     public BatchMmul(SameDiff sd, SDVariable alphas,
@@ -146,6 +134,15 @@ public class BatchMmul extends DynamicCustomOp {
         // Ensure IArgs are set (only transpose flags needed)
         if(iArguments.isEmpty()) {
             addIArgument(transposeA, transposeB);
+        }
+    }
+
+    @Override
+    public void configureFromArguments() {
+        // doDiff needs the transpose flags back after deserialization: integer arguments 0 and 1
+        if(iArguments.size() >= 2) {
+            this.transposeA = iArguments.get(0).intValue();
+            this.transposeB = iArguments.get(1).intValue();
         }
     }
 

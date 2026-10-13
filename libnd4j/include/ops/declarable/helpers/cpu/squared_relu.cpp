@@ -67,6 +67,9 @@ static void squaredRelu_(NDArray* input, NDArray* output) {
 }
 
 void squaredRelu(LaunchContext* context, NDArray* input, NDArray* output) {
+  if (input->dataType() != output->dataType() || input->lengthOf() != output->lengthOf()) {
+    THROW_EXCEPTION("squared_relu: output must have the input's data type and length");
+  }
   NDArray::preparePrimaryUse({output}, {input});
 
   BUILD_SINGLE_SELECTOR(input->dataType(), squaredRelu_, (input, output), SD_FLOAT_TYPES);
@@ -121,6 +124,12 @@ static void squaredReluBp_(NDArray* input, NDArray* dLdO, NDArray* dLdI) {
 }
 
 void squaredReluBp(LaunchContext* context, NDArray* input, NDArray* dLdO, NDArray* dLdI) {
+  if (input->dataType() != dLdO->dataType() || input->dataType() != dLdI->dataType()) {
+    THROW_EXCEPTION("squared_relu_bp: input, gradient and output must have the same data type");
+  }
+  if (dLdO->lengthOf() != input->lengthOf() || dLdI->lengthOf() != input->lengthOf()) {
+    THROW_EXCEPTION("squared_relu_bp: gradient and output must have the input's length");
+  }
   NDArray::preparePrimaryUse({dLdI}, {input, dLdO});
 
   BUILD_SINGLE_SELECTOR(input->dataType(), squaredReluBp_, (input, dLdO, dLdI), SD_FLOAT_TYPES);

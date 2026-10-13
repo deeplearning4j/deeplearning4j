@@ -16,241 +16,461 @@
  ******************************************************************************/
 
 //
-// Fused Layer Normalization CUDA kernel
-// Computes: output = (input - mean) / sqrt(variance + epsilon) * gain + bias
-// in a single fused kernel for optimal performance
+// Trailing-axis layer normalization, forward and backward, for layer_norm's
+// fused path and fused_layer_norm / fused_layer_norm_bp.
+//   output = (input - mean) / sqrt(variance + epsilon) * gain [+ bias]
 //
 
+#include <system/op_boilerplate.h>
+#if NOT_EXCLUDED(OP_layer_norm) || NOT_EXCLUDED(OP_fused_layer_norm)
+#include <algorithm>
 #include <cuda_runtime.h>
-#include <helpers/DebugHelper.h>
+#include <array/DataTypeUtils.h>
 #include <array/NDArray.h>
 #include <execution/cuda/LaunchDims.h>
+#include <helpers/DebugHelper.h>
 #include <system/common.h>
+#include <types/bfloat16.h>
 #include <types/float16.h>
+#include <ops/declarable/helpers/layer_norm.h>
 #include <ops/declarable/helpers/cuda/device_primitives.cuh>
 
 namespace sd {
 namespace ops {
 namespace helpers {
 
-constexpr int WARP_SIZE = 32;
+// Accumulator: float, or double for double input. The forward arithmetic is
+// the contract the Triton layer_norm emitter replays bit-exactly.
+template <typename T>
+struct LayerNormAcc { using type = float; };
+template <>
+struct LayerNormAcc<double> { using type = double; };
 
-// Warp/block sum reductions come from device_primitives.cuh
-// (sd::device::warpReduceSum / sd::device::blockReduceSum).
+// Rows of the parameter-gradient reduction summed sequentially by one thread
+// before the per-column partials are folded in chunk order.
+constexpr LongType LAYER_NORM_ROWS_PER_CHUNK = 64;
 
-// Load a parameter as AccT precision (double when AccT=double, float otherwise)
+// gain and bias carry any floating dtype independently of the input; the host
+// rejects every other dtype before launch.
 template <typename AccT>
-SD_DEVICE SD_INLINE AccT loadParamAs(const void* ptr, int dtype, LongType index) {
-  if (ptr == nullptr) {
-    return static_cast<AccT>(0);
-  }
+static SD_DEVICE SD_INLINE AccT layerNormParam(const void* ptr, int dtype, LongType offset) {
   if (dtype == static_cast<int>(DataType::FLOAT32)) {
-    return static_cast<AccT>(reinterpret_cast<const float*>(ptr)[index]);
+    return static_cast<AccT>(reinterpret_cast<const float*>(ptr)[offset]);
   }
   if (dtype == static_cast<int>(DataType::DOUBLE)) {
-    return static_cast<AccT>(reinterpret_cast<const double*>(ptr)[index]);
+    return static_cast<AccT>(reinterpret_cast<const double*>(ptr)[offset]);
   }
   if (dtype == static_cast<int>(DataType::HALF)) {
-    return static_cast<AccT>(static_cast<float>(reinterpret_cast<const float16*>(ptr)[index]));
+    return static_cast<AccT>(static_cast<float>(reinterpret_cast<const float16*>(ptr)[offset]));
   }
-  return static_cast<AccT>(0);
+  return static_cast<AccT>(static_cast<float>(reinterpret_cast<const bfloat16*>(ptr)[offset]));
+}
+
+// Rows are logical leading coordinates, not row * strideAt(-2). Buffer
+// pointers already include the view base offset.
+static SD_DEVICE SD_INLINE LongType layerNormRowOffset(LongType row, const LongType* info) {
+  const int leadingRank = shape::rank(info) - 1;
+  LongType coords[SD_MAX_RANK];
+  LongType offset;
+  INDEX2COORDS(row, leadingRank, shape::shapeOf(info), coords);
+  COORDS2INDEX(leadingRank, shape::stride(info), coords, offset);
+  return offset;
+}
+
+static SD_DEVICE SD_INLINE LongType layerNormLastStride(const LongType* info) {
+  return shape::stride(info)[shape::rank(info) - 1];
 }
 
 //////////////////////////////////////////////////////////////////////////////
-// Fused Layer Norm Kernel - handles one row per block
-// Each row is normalized independently
-// Accumulator type: use double when T=double for precision, float otherwise.
+// Forward: one block per row (grid-stride). Pass 1 reduces the mean, pass 2
+// the centered variance, pass 3 normalizes, scales and shifts.
 template <typename T>
-struct AccType { using type = float; };
-template <>
-struct AccType<double> { using type = double; };
-
-//////////////////////////////////////////////////////////////////////////////
-template <typename T>
-SD_KERNEL void layerNormKernel(
-    const T* __restrict__ input,    // [numRows, rowLen]
-    const void* __restrict__ gain,  // [rowLen], may differ from T
-    const void* __restrict__ bias,  // [rowLen] or nullptr, may differ from T
-    T* __restrict__ output,         // [numRows, rowLen]
-    const LongType numRows,
-    const LongType rowLen,
-    const int gainDtype,
-    const int biasDtype,
-    const float epsilon) {
-
-  using AccT = typename AccType<T>::type;
-
-  // Each block handles one row
-  const LongType row = blockIdx.x;
-  if (row >= numRows) return;
-
-  extern __shared__ char sharedMem[];
-  AccT* sdata = reinterpret_cast<AccT*>(sharedMem);
-
-  const T* inputRow = input + row * rowLen;
-  T* outputRow = output + row * rowLen;
-
-  // Pass 1: Compute sum and sum of squares in parallel
-  AccT threadSum = static_cast<AccT>(0);
-  AccT threadSumSq = static_cast<AccT>(0);
-
-  for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
-    AccT val = static_cast<AccT>(inputRow[i]);
-    threadSum += val;
-    threadSumSq += val * val;
-  }
-
-  // Block-level reduction for sum
-  AccT totalSum = sd::device::blockReduceSum(threadSum, sdata);
-  __syncthreads();
-
-  // Block-level reduction for sum of squares
-  AccT totalSumSq = sd::device::blockReduceSum(threadSumSq, sdata);
-
-  // Compute mean and inverse standard deviation
+static SD_KERNEL void layerNormKernel(const T* input, const void* gain, const void* bias, T* output,
+                                      const LongType* xInfo, const LongType* zInfo,
+                                      LongType gs, LongType bs, int gainDtype, int biasDtype,
+                                      LongType numRows, LongType rowLen,
+                                      typename LayerNormAcc<T>::type epsilon) {
+  using AccT = typename LayerNormAcc<T>::type;
+  extern __shared__ double layerNormShared[];
+  AccT* sdata = reinterpret_cast<AccT*>(layerNormShared);
   __shared__ AccT mean;
   __shared__ AccT invStd;
+  const LongType xs = layerNormLastStride(xInfo);
+  const LongType zs = layerNormLastStride(zInfo);
 
-  if (threadIdx.x == 0) {
-    mean = totalSum / static_cast<AccT>(rowLen);
-    AccT variance = (totalSumSq / static_cast<AccT>(rowLen)) - (mean * mean);
-    // rsqrt: CUDA provides rsqrtf (float) and rsqrt (double)
-    invStd = rsqrt(variance + static_cast<AccT>(epsilon));
-  }
-  __syncthreads();
+  for (LongType row = blockIdx.x; row < numRows; row += gridDim.x) {
+    const T* inputRow = input + layerNormRowOffset(row, xInfo);
+    T* outputRow = output + layerNormRowOffset(row, zInfo);
 
-  // Pass 2: Normalize, scale, and shift
-  if (bias != nullptr) {
+    AccT threadSum = static_cast<AccT>(0);
     for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
-      AccT val = static_cast<AccT>(inputRow[i]);
-      AccT normalized = (val - mean) * invStd;
-      AccT g = loadParamAs<AccT>(gain, gainDtype, i);
-      AccT b = loadParamAs<AccT>(bias, biasDtype, i);
-      outputRow[i] = static_cast<T>(normalized * g + b);
+      threadSum += static_cast<AccT>(inputRow[i * xs]);
     }
-  } else {
+    const AccT totalSum = sd::device::blockReduceSum(threadSum, sdata);
+    if (threadIdx.x == 0) mean = totalSum / static_cast<AccT>(rowLen);
+    // Publishes mean and retires warp 0's reads of sdata before pass 2 reuses it.
+    __syncthreads();
+
+    // The one-pass E[x^2] - E[x]^2 form cancels every significant bit when
+    // |mean| dominates the spread (mean 100, spread 0.1 in float32), so the
+    // deviations are squared after the mean is known. The fma pins the
+    // rounding the Triton emitter reproduces.
+    AccT threadVar = static_cast<AccT>(0);
     for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
-      AccT val = static_cast<AccT>(inputRow[i]);
-      AccT normalized = (val - mean) * invStd;
-      AccT g = loadParamAs<AccT>(gain, gainDtype, i);
-      outputRow[i] = static_cast<T>(normalized * g);
+      const AccT d = static_cast<AccT>(inputRow[i * xs]) - mean;
+      threadVar = fma(d, d, threadVar);
     }
+    const AccT totalVar = sd::device::blockReduceSum(threadVar, sdata);
+    if (threadIdx.x == 0) {
+      // Round sqrt before the reciprocal (IEEE sqrt and division), as rms_norm does.
+      invStd = static_cast<AccT>(1) /
+               sd::math::sd_sqrt<AccT, AccT>(totalVar / static_cast<AccT>(rowLen) + epsilon);
+    }
+    __syncthreads();
+
+    if (bias != nullptr) {
+      for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
+        AccT val = static_cast<AccT>(inputRow[i * xs]);
+        AccT normalized = (val - mean) * invStd;
+        AccT g = layerNormParam<AccT>(gain, gainDtype, i * gs);
+        AccT b = layerNormParam<AccT>(bias, biasDtype, i * bs);
+        outputRow[i * zs] = static_cast<T>(fma(normalized, g, b));
+      }
+    } else {
+      for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
+        AccT val = static_cast<AccT>(inputRow[i * xs]);
+        AccT normalized = (val - mean) * invStd;
+        AccT g = layerNormParam<AccT>(gain, gainDtype, i * gs);
+        outputRow[i * zs] = static_cast<T>(normalized * g);
+      }
+    }
+    // mean, invStd and sdata belong to this row until every lane is done.
+    __syncthreads();
   }
 }
 
 //////////////////////////////////////////////////////////////////////////////
-// Launcher function
-//////////////////////////////////////////////////////////////////////////////
+// Backward 1/3: per-row mean and invStd, reduced exactly as the forward
+// kernel does, so xhat here equals the forward's normalized value.
 template <typename T>
-void launchLayerNormKernel(
-    const T* input,
-    const void* gain,
-    const void* bias,
-    T* output,
-    LongType numRows,
-    LongType rowLen,
-    int gainDtype,
-    int biasDtype,
-    float epsilon,
-    cudaStream_t stream) {
+static SD_KERNEL void layerNormStatsKernel(const T* input, const LongType* xInfo, LongType numRows,
+                                           LongType rowLen, typename LayerNormAcc<T>::type epsilon,
+                                           typename LayerNormAcc<T>::type* stats) {
+  using AccT = typename LayerNormAcc<T>::type;
+  extern __shared__ double layerNormShared[];
+  AccT* sdata = reinterpret_cast<AccT*>(layerNormShared);
+  __shared__ AccT mean;
+  const LongType xs = layerNormLastStride(xInfo);
 
-  // One block per row, up to 256 or 512 threads per block
-  int threadsPerBlock = 256;
-  if (rowLen > 256) threadsPerBlock = 512;
-  if (rowLen > 512) threadsPerBlock = 1024;
+  for (LongType row = blockIdx.x; row < numRows; row += gridDim.x) {
+    const T* inputRow = input + layerNormRowOffset(row, xInfo);
+    AccT threadSum = static_cast<AccT>(0);
+    for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
+      threadSum += static_cast<AccT>(inputRow[i * xs]);
+    }
+    const AccT totalSum = sd::device::blockReduceSum(threadSum, sdata);
+    if (threadIdx.x == 0) mean = totalSum / static_cast<AccT>(rowLen);
+    __syncthreads();
 
-  // Limit to actual row length if smaller
-  if (rowLen < threadsPerBlock) {
-    threadsPerBlock = ((rowLen + WARP_SIZE - 1) / WARP_SIZE) * WARP_SIZE;
-    if (threadsPerBlock < WARP_SIZE) threadsPerBlock = WARP_SIZE;
+    AccT threadVar = static_cast<AccT>(0);
+    for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
+      const AccT d = static_cast<AccT>(inputRow[i * xs]) - mean;
+      threadVar = fma(d, d, threadVar);
+    }
+    const AccT totalVar = sd::device::blockReduceSum(threadVar, sdata);
+    if (threadIdx.x == 0) {
+      stats[2 * row] = mean;
+      stats[2 * row + 1] = static_cast<AccT>(1) /
+                           sd::math::sd_sqrt<AccT, AccT>(totalVar / static_cast<AccT>(rowLen) + epsilon);
+    }
+    __syncthreads();
   }
-
-  int numBlocks = numRows;
-
-  // Shared memory for reductions (need space for warp results).
-  // Use sizeof AccT: double when T=double, float otherwise.
-  int numWarps = (threadsPerBlock + WARP_SIZE - 1) / WARP_SIZE;
-  size_t sharedMemSize = numWarps * sizeof(typename AccType<T>::type);
-
-  layerNormKernel<T><<<numBlocks, threadsPerBlock, sharedMemSize, stream>>>(
-      input, gain, bias, output, numRows, rowLen, gainDtype, biasDtype, epsilon);
-
-  DebugHelper::checkGlobalErrorCode("layerNormKernel failed");
 }
 
-// Explicit instantiations
-template void launchLayerNormKernel<float>(
-    const float*, const void*, const void*, float*,
-    LongType, LongType, int, int, float, cudaStream_t);
-
-template void launchLayerNormKernel<double>(
-    const double*, const void*, const void*, double*,
-    LongType, LongType, int, int, float, cudaStream_t);
-
-template void launchLayerNormKernel<float16>(
-    const float16*, const void*, const void*, float16*,
-    LongType, LongType, int, int, float, cudaStream_t);
-
-//////////////////////////////////////////////////////////////////////////////
-// Public interface called from layer_norm op
-//////////////////////////////////////////////////////////////////////////////
-void layerNorm(
-    NDArray* input,
-    NDArray* gain,
-    NDArray* bias,
-    NDArray* output,
-    const std::vector<LongType>& axis,
-    float epsilon,
-    LaunchContext* context) {
-
-  // This kernel handles the common case: normalizing over the last dimension
-  // with contiguous data
-  const int rank = input->rankOf();
-  const bool lastDimNorm = (axis.size() == 1 && axis[0] == rank - 1);
-
-  if (!lastDimNorm) {
-    // Fall back to general implementation for non-last-dimension normalization
-    THROW_EXCEPTION("layerNorm (CUDA): Only last dimension normalization is supported");
+// Backward 2/3: parameter-gradient partials. Work item (chunk, column) sums
+// its chunk's rows in order; the partials are laid out [chunk, column].
+template <typename T>
+static SD_KERNEL void layerNormParamPartialKernel(const T* input, const T* gradOut,
+                                                  const LongType* xInfo, const LongType* dyInfo,
+                                                  const typename LayerNormAcc<T>::type* stats,
+                                                  LongType numRows, LongType rowLen, LongType numChunks,
+                                                  typename LayerNormAcc<T>::type* gainPartial,
+                                                  typename LayerNormAcc<T>::type* biasPartial) {
+  using AccT = typename LayerNormAcc<T>::type;
+  const LongType xs = layerNormLastStride(xInfo);
+  const LongType dys = layerNormLastStride(dyInfo);
+  const LongType total = numChunks * rowLen;
+  const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+  for (LongType work = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; work < total; work += step) {
+    const LongType chunk = work / rowLen;
+    const LongType col = work % rowLen;
+    const LongType rowEnd = sd::math::sd_min<LongType>(numRows, (chunk + 1) * LAYER_NORM_ROWS_PER_CHUNK);
+    AccT gainSum = static_cast<AccT>(0);
+    AccT biasSum = static_cast<AccT>(0);
+    for (LongType row = chunk * LAYER_NORM_ROWS_PER_CHUNK; row < rowEnd; ++row) {
+      const AccT dy = static_cast<AccT>(gradOut[layerNormRowOffset(row, dyInfo) + col * dys]);
+      const AccT x = static_cast<AccT>(input[layerNormRowOffset(row, xInfo) + col * xs]);
+      const AccT xhat = (x - stats[2 * row]) * stats[2 * row + 1];
+      gainSum += dy * xhat;
+      biasSum += dy;
+    }
+    gainPartial[work] = gainSum;
+    if (biasPartial != nullptr) biasPartial[work] = biasSum;
   }
+}
 
-  const LongType numRows = input->lengthOf() / input->sizeAt(-1);
+// Folds the partials of each column in chunk order.
+template <typename AccT>
+static SD_KERNEL void layerNormParamFinalKernel(const AccT* gainPartial, const AccT* biasPartial,
+                                                LongType numChunks, LongType rowLen,
+                                                AccT* gainSum, AccT* biasSum) {
+  const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+  for (LongType col = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; col < rowLen; col += step) {
+    AccT g = static_cast<AccT>(0);
+    AccT b = static_cast<AccT>(0);
+    for (LongType chunk = 0; chunk < numChunks; ++chunk) {
+      g += gainPartial[chunk * rowLen + col];
+      if (biasPartial != nullptr) b += biasPartial[chunk * rowLen + col];
+    }
+    gainSum[col] = g;
+    if (biasSum != nullptr) biasSum[col] = b;
+  }
+}
+
+// Backward 3/3: dx = invStd * (a - mean(a) - xhat * mean(a * xhat)) with
+// a = dy * gain. Runs last, after every read of input and gradOut by the
+// parameter reduction, and reads each row fully before writing it.
+template <typename T>
+static SD_KERNEL void layerNormInputGradKernel(const T* input, const T* gradOut, const void* gain, T* gradInput,
+                                               const LongType* xInfo, const LongType* dyInfo,
+                                               const LongType* dxInfo, LongType gs, int gainDtype,
+                                               const typename LayerNormAcc<T>::type* stats,
+                                               LongType numRows, LongType rowLen) {
+  using AccT = typename LayerNormAcc<T>::type;
+  extern __shared__ double layerNormShared[];
+  AccT* scratch = reinterpret_cast<AccT*>(layerNormShared);
+  const LongType xs = layerNormLastStride(xInfo);
+  const LongType dys = layerNormLastStride(dyInfo);
+  const LongType dxs = layerNormLastStride(dxInfo);
+
+  for (LongType row = blockIdx.x; row < numRows; row += gridDim.x) {
+    const T* inputRow = input + layerNormRowOffset(row, xInfo);
+    const T* gradOutRow = gradOut + layerNormRowOffset(row, dyInfo);
+    T* gradInputRow = gradInput + layerNormRowOffset(row, dxInfo);
+    const AccT mean = stats[2 * row];
+    const AccT invStd = stats[2 * row + 1];
+
+    AccT sumA = static_cast<AccT>(0);
+    AccT sumAX = static_cast<AccT>(0);
+    for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
+      const AccT a = static_cast<AccT>(gradOutRow[i * dys]) * layerNormParam<AccT>(gain, gainDtype, i * gs);
+      const AccT xhat = (static_cast<AccT>(inputRow[i * xs]) - mean) * invStd;
+      sumA += a;
+      sumAX += a * xhat;
+    }
+    // blockAllReduceSum broadcasts to every lane and ends with a barrier.
+    const AccT meanA = sd::device::blockAllReduceSum(sumA, scratch) / static_cast<AccT>(rowLen);
+    const AccT meanAX = sd::device::blockAllReduceSum(sumAX, scratch) / static_cast<AccT>(rowLen);
+
+    for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
+      const AccT a = static_cast<AccT>(gradOutRow[i * dys]) * layerNormParam<AccT>(gain, gainDtype, i * gs);
+      const AccT xhat = (static_cast<AccT>(inputRow[i * xs]) - mean) * invStd;
+      gradInputRow[i * dxs] = static_cast<T>(invStd * (a - meanA - xhat * meanAX));
+    }
+  }
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Host side
+//////////////////////////////////////////////////////////////////////////////
+struct LayerNormLaunchLimits {
+  int maxGridX = 0;
+  int maxThreads = 0;
+  int maxBlockX = 0;
+};
+
+static LayerNormLaunchLimits layerNormLaunchLimits(LaunchContext* context) {
+  // Per-attribute queries: cudaGetDeviceProperties fills the whole struct and is far slower.
+  LayerNormLaunchLimits limits;
+  const int device = context->getDeviceID();
+  if (cudaDeviceGetAttribute(&limits.maxGridX, cudaDevAttrMaxGridDimX, device) != cudaSuccess ||
+      cudaDeviceGetAttribute(&limits.maxThreads, cudaDevAttrMaxThreadsPerBlock, device) != cudaSuccess ||
+      cudaDeviceGetAttribute(&limits.maxBlockX, cudaDevAttrMaxBlockDimX, device) != cudaSuccess) {
+    THROW_EXCEPTION("layerNorm (CUDA): cannot query device launch limits");
+  }
+  return limits;
+}
+
+// Threads per row block. This policy is part of the Triton parity contract:
+// 256 threads, 512 above 256 columns, 1024 above 512, shrunk to whole warps
+// for short rows (device::blockReduceSum needs full warps).
+static int layerNormRowThreads(LongType rowLen, const LayerNormLaunchLimits& limits) {
+  constexpr int warp = sd::device::WARP_SIZE;
+  int threads = 256;
+  if (rowLen > 256) threads = 512;
+  if (rowLen > 512) threads = 1024;
+  if (rowLen < threads) {
+    threads = static_cast<int>(((rowLen + warp - 1) / warp) * warp);
+    if (threads < warp) threads = warp;
+  }
+  if (threads > limits.maxThreads || threads > limits.maxBlockX) {
+    THROW_EXCEPTION("layerNorm (CUDA): the row block needs more threads than the device allows");
+  }
+  return threads;
+}
+
+static unsigned int layerNormRowBlocks(LongType numRows, const LayerNormLaunchLimits& limits) {
+  return static_cast<unsigned int>(std::min<LongType>(numRows, limits.maxGridX));
+}
+
+// Element-wise launch family for the column reductions; validated before use.
+static dim3 layerNormColumnDims(const LayerNormLaunchLimits& limits) {
+  const dim3 dims = getLaunchDims("pairwiseTransforms");
+  if (dims.x == 0 || dims.x > static_cast<unsigned int>(limits.maxGridX) || dims.y == 0 ||
+      dims.y > static_cast<unsigned int>(limits.maxThreads) || dims.y > static_cast<unsigned int>(limits.maxBlockX)) {
+    THROW_EXCEPTION("layerNorm (CUDA): invalid pairwiseTransforms launch dimensions");
+  }
+  return dims;
+}
+
+static unsigned int layerNormColumnBlocks(LongType work, const dim3& dims) {
+  return static_cast<unsigned int>(std::min<LongType>(dims.x, (work + dims.y - 1) / dims.y));
+}
+
+static void checkLayerNormParam(NDArray* param, LongType rowLen, const char* message) {
+  if (param == nullptr) return;
+  const auto dtype = param->dataType();
+  const bool floating = dtype == DataType::FLOAT32 || dtype == DataType::DOUBLE ||
+                        dtype == DataType::HALF || dtype == DataType::BFLOAT16;
+  if (!floating || param->rankOf() != 1 || param->lengthOf() != rowLen) THROW_EXCEPTION(message);
+}
+
+template <typename T>
+static void launchLayerNorm(NDArray* input, NDArray* gain, NDArray* bias, NDArray* output, double epsilon,
+                            LaunchContext* context) {
+  using AccT = typename LayerNormAcc<T>::type;
   const LongType rowLen = input->sizeAt(-1);
+  const LongType numRows = input->lengthOf() / rowLen;
+  const auto limits = layerNormLaunchLimits(context);
+  const int threads = layerNormRowThreads(rowLen, limits);
+  const size_t shared = static_cast<size_t>(threads / sd::device::WARP_SIZE) * sizeof(AccT);
+  auto* stream = context->getCudaStream();
+  layerNormKernel<T><<<layerNormRowBlocks(numRows, limits), threads, shared, *stream>>>(
+      static_cast<const T*>(input->specialBuffer()), gain->specialBuffer(),
+      bias != nullptr ? bias->specialBuffer() : nullptr, static_cast<T*>(output->specialBuffer()),
+      input->specialShapeInfo(), output->specialShapeInfo(), gain->strideAt(0),
+      bias != nullptr ? bias->strideAt(0) : 1, static_cast<int>(gain->dataType()),
+      bias != nullptr ? static_cast<int>(bias->dataType()) : static_cast<int>(gain->dataType()),
+      numRows, rowLen, static_cast<AccT>(epsilon));
+  if (!DebugHelper::inGraphCapture(stream)) DebugHelper::checkGlobalErrorCode("layerNormKernel failed");
+}
+
+void layerNorm(NDArray* input, NDArray* gain, NDArray* bias, NDArray* output, const std::vector<LongType>& axis,
+               double epsilon, LaunchContext* context) {
+  const int rank = input->rankOf();
+  if (axis.size() != 1 || axis[0] != rank - 1) {
+    THROW_EXCEPTION("layerNorm (CUDA): only trailing-axis normalization is supported");
+  }
+  if (output->dataType() != input->dataType() || !output->isSameShape(input)) {
+    THROW_EXCEPTION("layerNorm (CUDA): output must match the input's shape and dtype");
+  }
+  const LongType rowLen = rank > 0 ? input->sizeAt(-1) : 0;
+  checkLayerNormParam(gain, rowLen, "layerNorm (CUDA): gain must be a floating rank-1 array of the trailing length");
+  checkLayerNormParam(bias, rowLen, "layerNorm (CUDA): bias must be a floating rank-1 array of the trailing length");
+  if (input->isEmpty()) return;
 
   NDArray::prepareSpecialUse({output}, {input, gain, bias});
-
-  auto stream = context->getCudaStream();
-  auto dtype = input->dataType();
-  auto gainDtype = gain->dataType();
-  auto biasDtype = bias != nullptr ? bias->dataType() : gainDtype;
-
-  if (dtype == DataType::FLOAT32) {
-    launchLayerNormKernel<float>(
-        reinterpret_cast<const float*>(input->specialBuffer()),
-        gain->specialBuffer(),
-        bias != nullptr ? bias->specialBuffer() : nullptr,
-        reinterpret_cast<float*>(output->specialBuffer()),
-        numRows, rowLen, static_cast<int>(gainDtype), static_cast<int>(biasDtype), epsilon, *stream);
-  } else if (dtype == DataType::DOUBLE) {
-    launchLayerNormKernel<double>(
-        reinterpret_cast<const double*>(input->specialBuffer()),
-        gain->specialBuffer(),
-        bias != nullptr ? bias->specialBuffer() : nullptr,
-        reinterpret_cast<double*>(output->specialBuffer()),
-        numRows, rowLen, static_cast<int>(gainDtype), static_cast<int>(biasDtype), epsilon, *stream);
-  } else if (dtype == DataType::HALF) {
-    launchLayerNormKernel<float16>(
-        reinterpret_cast<const float16*>(input->specialBuffer()),
-        gain->specialBuffer(),
-        bias != nullptr ? bias->specialBuffer() : nullptr,
-        reinterpret_cast<float16*>(output->specialBuffer()),
-        numRows, rowLen, static_cast<int>(gainDtype), static_cast<int>(biasDtype), epsilon, *stream);
-  } else {
-    THROW_EXCEPTION("layerNorm (CUDA): Unsupported data type");
-  }
-
+  BUILD_SINGLE_SELECTOR(input->dataType(), launchLayerNorm, (input, gain, bias, output, epsilon, context),
+                        SD_FLOAT_TYPES);
   NDArray::registerSpecialUse({output}, {input, gain, bias});
+}
+
+template <typename T>
+static void launchLayerNormBackward(NDArray* input, NDArray* gain, NDArray* gradOut, NDArray* gradInput,
+                                    NDArray* gradGain, NDArray* gradBias, double epsilon, LaunchContext* context) {
+  using AccT = typename LayerNormAcc<T>::type;
+  const auto calcType = DataTypeUtils::fromT<AccT>();
+  const LongType rowLen = input->sizeAt(-1);
+  const LongType numRows = input->lengthOf() / rowLen;
+  const LongType numChunks = (numRows + LAYER_NORM_ROWS_PER_CHUNK - 1) / LAYER_NORM_ROWS_PER_CHUNK;
+  const auto limits = layerNormLaunchLimits(context);
+  const int threads = layerNormRowThreads(rowLen, limits);
+  const unsigned int rowBlocks = layerNormRowBlocks(numRows, limits);
+  const size_t shared = static_cast<size_t>(threads / sd::device::WARP_SIZE) * sizeof(AccT);
+  const dim3 columnDims = layerNormColumnDims(limits);
+  const bool withBias = gradBias != nullptr;
+
+  std::vector<LongType> statsShape = {numRows, 2};
+  std::vector<LongType> partialShape = {numChunks, rowLen};
+  std::vector<LongType> sumShape = {rowLen};
+  NDArray stats('c', statsShape, calcType, context);
+  NDArray gainPartial('c', partialShape, calcType, context);
+  NDArray biasPartial('c', partialShape, calcType, context);
+  NDArray gainSum('c', sumShape, calcType, context);
+  NDArray biasSum('c', sumShape, calcType, context);
+
+  NDArray::prepareSpecialUse({gradInput, &stats, &gainPartial, &biasPartial, &gainSum, &biasSum},
+                             {input, gain, gradOut});
+  auto* stream = context->getCudaStream();
+  auto* statsBuffer = static_cast<AccT*>(stats.specialBuffer());
+  const auto* xInfo = input->specialShapeInfo();
+  const auto* dyInfo = gradOut->specialShapeInfo();
+  const auto* x = static_cast<const T*>(input->specialBuffer());
+  const auto* dy = static_cast<const T*>(gradOut->specialBuffer());
+
+  layerNormStatsKernel<T><<<rowBlocks, threads, shared, *stream>>>(x, xInfo, numRows, rowLen,
+                                                                   static_cast<AccT>(epsilon), statsBuffer);
+  if (!DebugHelper::inGraphCapture(stream)) DebugHelper::checkGlobalErrorCode("layerNormStatsKernel failed");
+
+  layerNormParamPartialKernel<T><<<layerNormColumnBlocks(numChunks * rowLen, columnDims), columnDims.y, 0, *stream>>>(
+      x, dy, xInfo, dyInfo, statsBuffer, numRows, rowLen, numChunks, static_cast<AccT*>(gainPartial.specialBuffer()),
+      withBias ? static_cast<AccT*>(biasPartial.specialBuffer()) : nullptr);
+  if (!DebugHelper::inGraphCapture(stream)) DebugHelper::checkGlobalErrorCode("layerNormParamPartialKernel failed");
+
+  layerNormParamFinalKernel<AccT><<<layerNormColumnBlocks(rowLen, columnDims), columnDims.y, 0, *stream>>>(
+      static_cast<const AccT*>(gainPartial.specialBuffer()),
+      withBias ? static_cast<const AccT*>(biasPartial.specialBuffer()) : nullptr, numChunks, rowLen,
+      static_cast<AccT*>(gainSum.specialBuffer()), withBias ? static_cast<AccT*>(biasSum.specialBuffer()) : nullptr);
+  if (!DebugHelper::inGraphCapture(stream)) DebugHelper::checkGlobalErrorCode("layerNormParamFinalKernel failed");
+
+  layerNormInputGradKernel<T><<<rowBlocks, threads, shared, *stream>>>(
+      x, dy, gain->specialBuffer(), static_cast<T*>(gradInput->specialBuffer()), xInfo, dyInfo,
+      gradInput->specialShapeInfo(), gain->strideAt(0), static_cast<int>(gain->dataType()), statsBuffer, numRows,
+      rowLen);
+  if (!DebugHelper::inGraphCapture(stream)) DebugHelper::checkGlobalErrorCode("layerNormInputGradKernel failed");
+  NDArray::registerSpecialUse({gradInput, &stats, &gainPartial, &biasPartial, &gainSum, &biasSum},
+                              {input, gain, gradOut});
+
+  // Typed stores into the caller's gradient dtypes and views.
+  gradGain->assign(&gainSum);
+  if (withBias) gradBias->assign(&biasSum);
+}
+
+void layerNormBackward(NDArray* input, NDArray* gain, NDArray* gradOut, NDArray* gradInput, NDArray* gradGain,
+                       NDArray* gradBias, double epsilon, LaunchContext* context) {
+  const int rank = input->rankOf();
+  if (rank < 1) THROW_EXCEPTION("layerNormBackward (CUDA): input must have rank >= 1");
+  if (gradOut->dataType() != input->dataType() || !gradOut->isSameShape(input) ||
+      gradInput->dataType() != input->dataType() || !gradInput->isSameShape(input)) {
+    THROW_EXCEPTION("layerNormBackward (CUDA): gradOut and gradInput must match the input's shape and dtype");
+  }
+  const LongType rowLen = input->sizeAt(-1);
+  checkLayerNormParam(gain, rowLen, "layerNormBackward (CUDA): gain must be a floating rank-1 array of the trailing length");
+  checkLayerNormParam(gradGain, rowLen,
+                      "layerNormBackward (CUDA): gradGain must be a floating rank-1 array of the trailing length");
+  checkLayerNormParam(gradBias, rowLen,
+                      "layerNormBackward (CUDA): gradBias must be a floating rank-1 array of the trailing length");
+  if (input->isEmpty()) {
+    // No rows contribute to the parameter gradients.
+    if (!gradGain->isEmpty()) gradGain->nullify();
+    if (gradBias != nullptr && !gradBias->isEmpty()) gradBias->nullify();
+    return;
+  }
+  BUILD_SINGLE_SELECTOR(input->dataType(), launchLayerNormBackward,
+                        (input, gain, gradOut, gradInput, gradGain, gradBias, epsilon, context), SD_FLOAT_TYPES);
 }
 
 }  // namespace helpers
 }  // namespace ops
 }  // namespace sd
+#endif

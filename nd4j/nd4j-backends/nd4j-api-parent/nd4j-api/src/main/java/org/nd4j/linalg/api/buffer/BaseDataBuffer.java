@@ -101,6 +101,24 @@ public abstract class BaseDataBuffer implements DataBuffer {
 
     public BaseDataBuffer() {}
 
+    /**
+     * Host staging for {@code bytes} bytes of {@code buffer} starting at its position, for uploads
+     * from a ByteBuffer. A direct buffer is wrapped in place; a heap buffer is copied into memory the
+     * returned pointer owns, so close it after the upload. Typed views of a heap buffer
+     * (asFloatBuffer() and the like) have neither an address nor an array, and JavaCPP turns them
+     * into a null pointer.
+     */
+    protected static BytePointer stagingBytes(ByteBuffer buffer, long bytes) {
+        ByteBuffer view = buffer.slice();
+        if (view.remaining() < bytes)
+            throw new IllegalArgumentException("ByteBuffer holds " + view.remaining()
+                    + " bytes from its position; the upload needs " + bytes);
+        if (view.isDirect())
+            return new BytePointer(view);
+        byte[] copy = new byte[(int) bytes];
+        view.get(copy);
+        return new BytePointer(copy);
+    }
 
     @Override
     public StackTraceElement[] allocationTrace() {

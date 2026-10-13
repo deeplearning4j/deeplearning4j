@@ -88,8 +88,14 @@ public class AlphaDropOut extends BaseRandomOp {
         return Arrays.asList(Nd4j.createBuffer(longShapeDescriptor.toShapeInfo()));
     }
 
+    /**
+     * The legacy random op returns no mask, so dL/dx = alpha * dL/dy * mask cannot be formed exactly.
+     * The differentiable form is {@link CustomAlphaDropOut} (native alpha_dropout), whose mask output feeds
+     * alpha_dropout_bp ({@link AlphaDropOutBp}).
+     */
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        return null;
+        throw new UnsupportedOperationException("Legacy random op AlphaDropOut produces no mask and has no exact"
+                + " gradient; use CustomAlphaDropOut, which outputs the mask consumed by alpha_dropout_bp");
     }
 }

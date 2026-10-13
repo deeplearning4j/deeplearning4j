@@ -204,7 +204,7 @@ public class GenerationQualityValidator {
             score *= (1.0 - specialRatio);
         }
 
-        // Penalize long runs of the same character
+        // Penalize long runs of the same character (period-1 repetition, e.g. "aaaaaa").
         int maxRun = 1;
         int currentRun = 1;
         for (int i = 1; i < text.length(); i++) {
@@ -216,6 +216,18 @@ public class GenerationQualityValidator {
             }
         }
         if (maxRun > 10) {
+            score *= 0.5;
+        }
+
+        // Penalize long runs of a short repeated unit (period 2-6), e.g. decode loops that
+        // degenerate into "tontontonton..." or "on on on on" instead of a single repeated
+        // character. The period-1 check above cannot see this: each individual character
+        // still varies, only the short substring tiling it does not. Two tiers mirror the
+        // period-1 penalty above but scale with how much of the output is pure repetition.
+        int periodicRun = longestPeriodicRunLength(text, 6);
+        if (periodicRun >= 12) {
+            score *= 0.25;
+        } else if (periodicRun >= 8) {
             score *= 0.5;
         }
 
@@ -274,6 +286,34 @@ public class GenerationQualityValidator {
         }
 
         return Math.max(0.0, Math.min(1.0, score));
+    }
+
+    /**
+     * Longest contiguous run where some short unit of length {@code 1..maxPeriod} tiles the
+     * text without variation (e.g. period 3 for "tontonton..."). Period 1 duplicates the
+     * same-character check above but is cheap to include here and kept for a single source
+     * of truth; periods above 1 catch repeated short substrings a same-character scan misses.
+     */
+    static int longestPeriodicRunLength(String text, int maxPeriod) {
+        int n = text.length();
+        int best = 0;
+        for (int period = 1; period <= maxPeriod && period < n; period++) {
+            int i = 0;
+            while (i < n) {
+                int runEnd = i + period;
+                while (runEnd < n && text.charAt(runEnd) == text.charAt(runEnd - period)) {
+                    runEnd++;
+                }
+                int runLength = runEnd - i;
+                // Require at least one full repetition of the unit beyond the seed so a
+                // coincidental single match at a period boundary does not count as a "run".
+                if (runLength >= period * 2) {
+                    best = Math.max(best, runLength);
+                }
+                i = runEnd > i ? runEnd : i + 1;
+            }
+        }
+        return best;
     }
 
     // ==================== Reference Test Prompts ====================

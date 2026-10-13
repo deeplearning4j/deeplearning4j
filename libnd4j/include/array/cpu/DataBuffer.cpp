@@ -23,7 +23,9 @@
 #include <array/DataBuffer.h>
 #include <array/DataBufferLifecycleTracker.h>
 #include <array/DataTypeUtils.h>
+#include <memory/MemoryCounter.h>
 #include <system/CanaryConstants.h>
+#include <system/env_functions.h>
 #include <system/type_boilerplate.h>
 #include <types/types.h>
 
@@ -42,6 +44,19 @@ void DataBuffer::replaceSpecialBuffer(void* newPtr, bool isOwner) {
 void DataBuffer::expand(const uint64_t size) {
   throwIfFrozen("expand");
   if (static_cast<LongType>(size) > _lenInBytes) {
+    // allocatePrimary charges a non-workspace primary its _lenInBytes and deletePrimary discharges the
+    // final _lenInBytes, so charge only the growth over an owned primary. A borrowed one was never charged.
+    const LongType ownedBytes = _isOwnerPrimary && _primaryBuffer != nullptr ? _lenInBytes : 0;
+    const LongType growth = _workspace == nullptr ? static_cast<LongType>(size) - ownedBytes : 0;
+    auto& counter = memory::MemoryCounter::getInstance();
+    if (growth > 0 && (!counter.validateSoftLimit(growth) ||
+                       (sd::env_isCPU() ? !counter.validateDevice(_deviceId, growth)
+                                        : !counter.validateGroup(memory::MemoryType::HOST, growth)))) {
+      std::string msg = "DataBuffer::expand: growth of " + std::to_string(growth) +
+                        " bytes exceeds HOST memory limits";
+      THROW_EXCEPTION(msg.c_str());
+    }
+
     // allocate new buffer
     int8_t* newBuffer = nullptr;
     size_t allocSize = size + (_workspace == nullptr ? static_cast<size_t>(HOST_ALLOC_PADDING) : 0);
@@ -78,6 +93,11 @@ void DataBuffer::expand(const uint64_t size) {
     _lenInBytes = size;
     _primaryAllocBytes = allocSize;
     _isOwnerPrimary = true;
+
+    if (growth > 0) {
+      if (sd::env_isCPU()) counter.countIn(_deviceId, growth);
+      counter.countIn(memory::MemoryType::HOST, growth);
+    }
   }
 }
 
@@ -173,53 +193,75 @@ void DataBuffer::copyBufferFrom(const DataBuffer& other,
   if(other._dataType != _dataType) {
     THROW_EXCEPTION("DataBuffer::copyBufferFrom: data types of buffers are different");
   }
+  // Offsets count elements; sizes and lengths count bytes.
+  const auto sizeOfElement = static_cast<LongType>(DataTypeUtils::sizeOfElement(_dataType));
+  const LongType thisOffsetBytes = offsetThis * sizeOfElement;
+  const LongType otherOffsetBytes = offsetOther * sizeOfElement;
+  if (offsetThis < 0 || offsetOther < 0 || thisOffsetBytes > static_cast<LongType>(getLenInBytes()) ||
+      otherOffsetBytes > static_cast<LongType>(other.getLenInBytes())) {
+    THROW_EXCEPTION("DataBuffer::copyBufferFrom: copy offset is out of bounds");
+  }
+  const LongType otherBytes = static_cast<LongType>(other.getLenInBytes()) - otherOffsetBytes;
+  const LongType thisBytes = static_cast<LongType>(getLenInBytes()) - thisOffsetBytes;
   if (sizeToCopyinBytes == 0) {
-    LongType otherBytes = other.getLenInBytes() - offsetOther;
-    LongType thisBytes = getLenInBytes() - offsetThis;
     sizeToCopyinBytes = otherBytes < thisBytes ? otherBytes : thisBytes;
   }
   if (sizeToCopyinBytes == 0) return;
-  if(static_cast<LongType>(sizeToCopyinBytes) > other._lenInBytes - offsetOther) {
+  if(static_cast<LongType>(sizeToCopyinBytes) > otherBytes) {
     std::string errorMessage;
     errorMessage = "DataBuffer::copyBufferFrom: size to copy is larger than source buffer ";
     errorMessage += std::to_string(sizeToCopyinBytes);
     errorMessage += " > ";
-    errorMessage += std::to_string(other._lenInBytes - offsetOther);
+    errorMessage += std::to_string(otherBytes);
     THROW_EXCEPTION(errorMessage.c_str());
   }
 
-  if(sizeToCopyinBytes > getLenInBytes() - offsetThis) {
+  if(static_cast<LongType>(sizeToCopyinBytes) > thisBytes) {
     std::string errorMessage;
     errorMessage = "DataBuffer::copyBufferFrom: size to copy is larger than destination buffer ";
     errorMessage += std::to_string(sizeToCopyinBytes);
     errorMessage += " > ";
-    errorMessage += std::to_string(getLenInBytes() - offsetThis);
+    errorMessage += std::to_string(thisBytes);
     THROW_EXCEPTION(errorMessage.c_str());
   }
 
-  if (other._primaryBuffer != nullptr) {
-    auto sizeOfElement = DataTypeUtils::sizeOfElement(_dataType);
-    auto sizeOfOtherElement = DataTypeUtils::sizeOfElement(_dataType);
-    if(sizeOfElement != sizeOfOtherElement) {
-      THROW_EXCEPTION("DataBuffer::copyBufferFrom: size of elements in buffers are different");
-    }
-    std::memcpy(
-        static_cast<int8_t*>(_primaryBuffer) + offsetThis * sizeOfElement,
-        static_cast<const int8_t*>(other._primaryBuffer) + offsetOther * sizeOfOtherElement,
-        sizeToCopyinBytes);
+  // CPU buffers keep their data in the primary buffer. A zero-length source may have none, and then
+  // there is nothing to copy (getLenInBytes reports one element for it).
+  if (other._primaryBuffer == nullptr) {
+    if (other._lenInBytes == 0) return;
+    THROW_EXCEPTION("DataBuffer::copyBufferFrom: the source has no primary buffer");
   }
+  if (_primaryBuffer == nullptr) {
+    THROW_EXCEPTION("DataBuffer::copyBufferFrom: destination has no primary buffer");
+  }
+  // The source may be this buffer, so the two ranges may overlap.
+  std::memmove(
+      static_cast<int8_t*>(_primaryBuffer) + thisOffsetBytes,
+      static_cast<const int8_t*>(other._primaryBuffer) + otherOffsetBytes,
+      sizeToCopyinBytes);
 }
 
 ////////////////////////////////////////////////////////////////////////
 void DataBuffer::copyBufferFromHost(const void* hostBuffer, size_t sizeToCopyinBytes, const sd::LongType offsetThis,
                                     const sd::LongType offsetHostBuffer) {
-  if (sizeToCopyinBytes == 0) sizeToCopyinBytes = getLenInBytes();
-  if (sizeToCopyinBytes == 0) return;
+  if (hostBuffer == nullptr) return;
 
-  if (hostBuffer != nullptr)
-    std::memcpy(static_cast<int8_t*>(_primaryBuffer) + offsetThis * DataTypeUtils::sizeOfElement(_dataType),
-                static_cast<const int8_t*>(hostBuffer) + offsetHostBuffer * DataTypeUtils::sizeOfElement(_dataType),
-                sizeToCopyinBytes);
+  // Offsets count elements; sizes and lengths count bytes.
+  const auto sizeOfElement = static_cast<LongType>(DataTypeUtils::sizeOfElement(_dataType));
+  const LongType thisOffsetBytes = offsetThis * sizeOfElement;
+  if (offsetThis < 0 || offsetHostBuffer < 0 || thisOffsetBytes > static_cast<LongType>(getLenInBytes())) {
+    THROW_EXCEPTION("DataBuffer::copyBufferFromHost: copy offset is out of bounds");
+  }
+  const LongType thisBytes = static_cast<LongType>(getLenInBytes()) - thisOffsetBytes;
+  if (sizeToCopyinBytes == 0) sizeToCopyinBytes = thisBytes;
+  if (sizeToCopyinBytes == 0) return;
+  if (static_cast<LongType>(sizeToCopyinBytes) > thisBytes) {
+    THROW_EXCEPTION("DataBuffer::copyBufferFromHost: size to copy is larger than destination buffer");
+  }
+
+  if (_primaryBuffer == nullptr) allocatePrimary();
+  std::memcpy(static_cast<int8_t*>(_primaryBuffer) + thisOffsetBytes,
+              static_cast<const int8_t*>(hostBuffer) + offsetHostBuffer * sizeOfElement, sizeToCopyinBytes);
 }
 
 /////////////////////////
@@ -278,8 +320,7 @@ void DataBuffer::deleteSpecial() {
 }
 
 ////////////////////////////////////////////////////////////////////////
-void DataBuffer::freeGpuOnly() {
-  throwIfFrozen("freeGpuOnly");
+void DataBuffer::freeGpuOnlyNoGuard() {
   // CPU: no GPU buffer to free. On CPU this is called during JVM shutdown
   // (via dbFreeBuffersOnly) to avoid free() crashing on corrupted heap metadata.
   // deletePrimary() now skips free() when canaries are corrupted, so it's safe
@@ -289,10 +330,20 @@ void DataBuffer::freeGpuOnly() {
   closed = true;
 }
 
+void DataBuffer::freeGpuOnly() {
+  throwIfFrozen("freeGpuOnly");
+  freeGpuOnlyNoGuard();
+}
+
 ////////////////////////////////////////////////////////////////////////
+void DataBuffer::freeGpuOnStreamNoGuard(void* stream) {
+  // CPU: stream parameter is ignored, just delegates to the no-guard free.
+  freeGpuOnlyNoGuard();
+}
+
 void DataBuffer::freeGpuOnStream(void* stream) {
-  // CPU: stream parameter is ignored, just delegates to freeGpuOnly
-  freeGpuOnly();
+  throwIfFrozen("freeGpuOnStream");
+  freeGpuOnStreamNoGuard(stream);
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -461,5 +512,14 @@ void DataBuffer::recordSpecialWriteEvent(void* stream) const {
 void DataBuffer::clearSpecialWriteEvent() const {
   // No write events on CPU
 }
+
+// Primary-pending events track async device->host copies; CPU has no device copy, so these are no-ops.
+void DataBuffer::recordPrimaryPendingEvent(void* stream) const {}
+
+void DataBuffer::waitPrimaryPending() const {}
+
+void DataBuffer::orderStreamAfterPrimaryPending(void* stream) const {}
+
+void DataBuffer::clearPrimaryPendingEvent() const {}
 
 }  // namespace sd

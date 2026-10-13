@@ -25,13 +25,14 @@ import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
 import org.eclipse.deeplearning4j.llm.generation.batch.BatchGenerationState;
 import org.eclipse.deeplearning4j.llm.generation.sampling.Sampler;
-import org.eclipse.deeplearning4j.llm.generation.sampling.SamplerUtils;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
+import org.eclipse.deeplearning4j.llm.generation.sampling.StopTokenSuppression;
 import org.eclipse.deeplearning4j.llm.tokenizer.Encoding;
 import org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.TopK;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.NDArrayIndex;
 
@@ -42,6 +43,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
+import java.util.stream.IntStream;
 
 /**
  * High-level text generation utility for autoregressive language models.
@@ -178,7 +180,8 @@ public class TextGenerator {
         int[] promptIds = encoding.getIds();
         int promptTokenCount = promptIds.length;
 
-        // Track generated tokens for repetition penalty
+        // Prompt + generated tokens for stop-sequence matching. The penalty history is the
+        // device-resident inputIds (always equal to this list at the start of a step).
         List<Integer> allTokens = new ArrayList<>();
         for (int id : promptIds) {
             allTokens.add(id);
@@ -186,6 +189,8 @@ public class TextGenerator {
 
         // Get EOS token
         int eosToken = config.getEosTokenId() >= 0 ? config.getEosTokenId() : tokenizer.getEosTokenId();
+        // Masked on the device while fewer than minNewTokens tokens were generated.
+        int[] suppressibleStops = suppressibleStopTokenIds(eosToken);
 
         // Autoregressive generation loop with timing
         INDArray inputIds = Nd4j.createFromArray(promptIds).reshape(1, promptIds.length);
@@ -200,40 +205,36 @@ public class TextGenerator {
             // Get logits for next token
             INDArray logits = getNextTokenLogits(inputIds);
 
-            // Apply repetition penalty if configured
-            if (config.hasRepetitionPenalty()) {
-                INDArray original = logits;
-                int[] generated = allTokens.stream().mapToInt(Integer::intValue).toArray();
-                logits = SamplerUtils.applyRepetitionPenalty(logits, generated, config.getRepetitionPenalty());
-                if (logits != original) {
-                    SameDiffMemoryUtils.safeClose(original);
-                }
-            }
-
-            // Diagnostic: log logits stats for first 3 tokens — gated on debug level
+            // Diagnostic: log raw (pre-penalty) logits stats for first 3 tokens — gated on debug level
             // to avoid unconditional dup+reduction overhead in the hot path
             if (log.isDebugEnabled() && step < 3) {
-                INDArray logitsDup = logits.dup();
-                float maxVal = logitsDup.maxNumber().floatValue();
-                float minVal = logitsDup.minNumber().floatValue();
-                float meanVal = logitsDup.meanNumber().floatValue();
-                // Find top-5 token IDs
-                int[] top5Ids = new int[5];
-                float[] top5Vals = new float[5];
-                for (int t = 0; t < 5; t++) {
-                    int idx = logitsDup.argMax(0).getInt(0);
-                    top5Ids[t] = idx;
-                    top5Vals[t] = logitsDup.getFloat(idx);
-                    logitsDup.putScalar(idx, Float.NEGATIVE_INFINITY);
+                // Device reductions + device top_k over the flattened row: only three scalars,
+                // five ids and five values are read back (the row is never copied or mutated).
+                INDArray flatLogits = logits.reshape(logits.length());
+                float maxVal = flatLogits.maxNumber().floatValue();
+                float minVal = flatLogits.minNumber().floatValue();
+                float meanVal = flatLogits.meanNumber().floatValue();
+                int k = (int) Math.min(5L, flatLogits.length());
+                INDArray[] top = Nd4j.exec(new TopK(flatLogits, k, true));
+                int[] top5Ids;
+                float[] top5Vals;
+                try {
+                    top5Ids = top[1].toIntVector();
+                    top5Vals = top[0].toFloatVector();
+                } finally {
+                    for (INDArray out : top) {
+                        out.close();
+                    }
                 }
                 log.debug("Step {} logits: min={}, max={}, mean={}, top5ids={}, top5vals={}",
                         step, minVal, maxVal, meanVal,
-                        java.util.Arrays.toString(top5Ids), java.util.Arrays.toString(top5Vals));
-                logitsDup.close();
+                        Arrays.toString(top5Ids), Arrays.toString(top5Vals));
             }
 
-            // Sample next token
-            int nextTokenId = sampler.sample(logits);
+            // Sample next token on the device: min-new-tokens stop suppression, penalties
+            // (+ min-p / typical-p / XTC when sampling) against the device-resident input_ids,
+            // then token_sample - only the sampled id is read back.
+            int nextTokenId = sampler.sample(logits, config, inputIds, stopSuppression(suppressibleStops, step));
             SameDiffMemoryUtils.safeClose(logits);
 
             // Record first token latency
@@ -317,7 +318,8 @@ public class TextGenerator {
         Encoding encoding = tokenizer.encode(prompt, true);
         int[] promptIds = encoding.getIds();
 
-        // Track generated tokens for repetition penalty
+        // Prompt + generated tokens for stop-sequence matching. The penalty history is the
+        // device-resident inputIds (always equal to this list at the start of a step).
         List<Integer> allTokens = new ArrayList<>();
         for (int id : promptIds) {
             allTokens.add(id);
@@ -325,6 +327,7 @@ public class TextGenerator {
 
         // Get EOS token
         int eosToken = config.getEosTokenId() >= 0 ? config.getEosTokenId() : tokenizer.getEosTokenId();
+        int[] suppressibleStops = suppressibleStopTokenIds(eosToken);
 
         // Autoregressive generation loop
         INDArray inputIds = Nd4j.createFromArray(promptIds).reshape(1, promptIds.length);
@@ -333,18 +336,9 @@ public class TextGenerator {
             // Get logits for next token
             INDArray logits = getNextTokenLogits(inputIds);
 
-            // Apply repetition penalty if configured
-            if (config.hasRepetitionPenalty()) {
-                INDArray original = logits;
-                int[] generated = allTokens.stream().mapToInt(Integer::intValue).toArray();
-                logits = SamplerUtils.applyRepetitionPenalty(logits, generated, config.getRepetitionPenalty());
-                if (logits != original) {
-                    SameDiffMemoryUtils.safeClose(original);
-                }
-            }
-
-            // Sample next token
-            int nextTokenId = sampler.sample(logits);
+            // Sample next token on the device (min-new-tokens stop suppression, penalties against
+            // the device-resident input_ids, then token_sample); only the sampled id is read back.
+            int nextTokenId = sampler.sample(logits, config, inputIds, stopSuppression(suppressibleStops, step));
             SameDiffMemoryUtils.safeClose(logits);
 
             // Check for EOS
@@ -381,7 +375,10 @@ public class TextGenerator {
      * Generate with custom logits processor.
      *
      * <p>The processor can modify logits before sampling, enabling
-     * constrained generation, grammar enforcement, etc.</p>
+     * constrained generation, grammar enforcement, etc. Its output then goes through the same
+     * device-side chain as every other generate path: the min-new-tokens stop-token suppression,
+     * the configured penalties (against the device-resident token history), min-p / typical-p /
+     * XTC when sampling, and the native pick.</p>
      *
      * @param prompt the input prompt
      * @param maxNewTokens maximum tokens
@@ -401,6 +398,7 @@ public class TextGenerator {
         }
 
         int eosToken = config.getEosTokenId() >= 0 ? config.getEosTokenId() : tokenizer.getEosTokenId();
+        int[] suppressibleStops = suppressibleStopTokenIds(eosToken);
         INDArray inputIds = Nd4j.createFromArray(promptIds).reshape(1, promptIds.length);
 
         for (int step = 0; step < maxNewTokens; step++) {
@@ -413,7 +411,10 @@ public class TextGenerator {
                 SameDiffMemoryUtils.safeClose(original);
             }
 
-            int nextTokenId = sampler.sample(logits);
+            // The processed logits take the same device-side chain as the other generate paths:
+            // stop suppression, penalties against the device-resident input_ids (equal to
+            // allTokens at the start of a step), filters, pick - only the sampled id is read back.
+            int nextTokenId = sampler.sample(logits, config, inputIds, stopSuppression(suppressibleStops, step));
             SameDiffMemoryUtils.safeClose(logits);
 
             if (nextTokenId == eosToken) {
@@ -497,21 +498,30 @@ public class TextGenerator {
      * @return true if matches a stop sequence
      */
     private boolean matchesStopSequence(List<Integer> tokens) {
-        for (int[] stopSeq : stopSequences) {
-            if (tokens.size() >= stopSeq.length) {
-                boolean matches = true;
-                for (int i = 0; i < stopSeq.length; i++) {
-                    if (tokens.get(tokens.size() - stopSeq.length + i) != stopSeq[i]) {
-                        matches = false;
-                        break;
-                    }
-                }
-                if (matches) {
-                    return true;
-                }
-            }
-        }
-        return false;
+        return StopSequenceMatcher.endsWithAny(tokens, stopSequences);
+    }
+
+    /**
+     * The token ids that end a generation on their own and are therefore suppressed while fewer
+     * than {@code minNewTokens} tokens were generated - the native {@code autoregressive_decode}
+     * stop set: EOS (when configured) plus every single-token stop sequence. Multi-token stop
+     * sequences are matched after sampling and have no single id to mask.
+     */
+    private int[] suppressibleStopTokenIds(int eosToken) {
+        IntStream eos = eosToken >= 0 ? IntStream.of(eosToken) : IntStream.empty();
+        IntStream singleTokenStops = stopSequences.stream()
+                .filter(seq -> seq.length == 1)
+                .mapToInt(seq -> seq[0]);
+        return IntStream.concat(eos, singleTokenStops).distinct().toArray();
+    }
+
+    /**
+     * This step's min-new-tokens stop-token suppression: the native gate
+     * ({@code minNewTokens > 0 && generatedTokenOffset < minNewTokens}) with
+     * {@code generatedTokenOffset} = the number of tokens generated before this step.
+     */
+    private StopTokenSuppression stopSuppression(int[] stopTokenIds, int step) {
+        return StopTokenSuppression.of(config.getMinNewTokens(), step, stopTokenIds);
     }
 
     /**
@@ -559,17 +569,30 @@ public class TextGenerator {
             System.arraycopy(promptIds[i], 0, paddedIds[i], padLen, promptIds[i].length);
         }
 
-        // Build batch state with stop tokens
-        int[] additionalStops = stopSequences.isEmpty() ? new int[0] :
-                new int[]{stopSequences.get(0).length == 1 ? stopSequences.get(0)[0] : -1};
-        BatchGenerationState state = new BatchGenerationState(batchSize, eosToken, additionalStops);
+        // Batch state with generateWithMetrics' stop semantics per row: EOS finishes a row with
+        // EOS; every other token extends the row's prompt + generated history, which the shared
+        // StopSequenceMatcher matches against ALL stop sequences (single- and multi-token) -
+        // a match finishes the row with STOP_SEQUENCE.
+        // The min-new-tokens suppression masks EOS plus every single-token stop on the device.
+        int[] suppressibleStops = suppressibleStopTokenIds(eosToken);
+        BatchGenerationState state = new BatchGenerationState(
+                batchSize, eosToken, null, stopSequences, promptIds);
 
-        // Track all tokens per sequence for repetition penalty
-        List<List<Integer>> allTokens = new ArrayList<>(batchSize);
-        for (int i = 0; i < batchSize; i++) {
-            List<Integer> tokens = new ArrayList<>();
-            for (int id : promptIds[i]) tokens.add(id);
-            allTokens.add(tokens);
+        // Per-row penalty history on the device, [batchSize, len] INT64: prompt + generated ids,
+        // with -1 wherever batchInputIds holds padding (left pads, and the pad appended for a
+        // finished row) - the native counts stage ignores ids outside [0, V), so padding never
+        // counts. Only built when a token penalty is configured; uploaded once here and then
+        // extended by the same [batchSize, 1] step upload batchInputIds already gets.
+        INDArray penaltyHistory = null;
+        if (config.hasTokenPenalties()) {
+            long[][] history = new long[batchSize][maxPromptLen];
+            for (int i = 0; i < batchSize; i++) {
+                int padLen = maxPromptLen - promptIds[i].length;
+                for (int j = 0; j < maxPromptLen; j++) {
+                    history[i][j] = j < padLen ? -1L : promptIds[i][j - padLen];
+                }
+            }
+            penaltyHistory = Nd4j.createFromArray(history);
         }
 
         // Create batched input: [batchSize, seqLen]
@@ -593,20 +616,17 @@ public class TextGenerator {
             }
             SameDiffMemoryUtils.safeClose(batchLogits);
 
-            // Sample batch
-            int[] nextTokenIds = sampler.sampleBatch(lastLogits);
+            // Sample batch on the device: min-new-tokens stop suppression (every row shares the
+            // step's generated-token offset), penalties against the per-row device history
+            // (+ min-p / typical-p / XTC when sampling), then ONE token_sample launch for every
+            // row - only the batchSize sampled ids are read back.
+            int[] nextTokenIds = sampler.sampleBatch(lastLogits, config, penaltyHistory,
+                    stopSuppression(suppressibleStops, step));
             SameDiffMemoryUtils.safeClose(lastLogits);
 
             // Record and check stop conditions
             long stepNanos = System.nanoTime() - startNanos;
             state.recordTokens(nextTokenIds, stepNanos);
-
-            // Track tokens for repetition penalty
-            for (int i = 0; i < batchSize; i++) {
-                if (!state.isFinished(i)) {
-                    allTokens.get(i).add(nextTokenIds[i]);
-                }
-            }
 
             if (state.allFinished()) {
                 break;
@@ -623,9 +643,23 @@ public class TextGenerator {
             batchInputIds = Nd4j.concat(1, batchInputIds, nextTokenTensor);
             nextTokenTensor.close();
             SameDiffMemoryUtils.safeClose(oldBatchInputIds);
+
+            if (penaltyHistory != null) {
+                // A finished row's token (and the pad it now feeds the model) is not history.
+                long[][] historyNext = new long[batchSize][1];
+                for (int i = 0; i < batchSize; i++) {
+                    historyNext[i][0] = state.isFinished(i) ? -1L : nextTokenIds[i];
+                }
+                INDArray historyNextTensor = Nd4j.createFromArray(historyNext);
+                INDArray oldHistory = penaltyHistory;
+                penaltyHistory = Nd4j.concat(1, penaltyHistory, historyNextTensor);
+                historyNextTensor.close();
+                SameDiffMemoryUtils.safeClose(oldHistory);
+            }
         }
 
         SameDiffMemoryUtils.safeClose(batchInputIds);
+        SameDiffMemoryUtils.safeClose(penaltyHistory);
 
         long totalNanos = System.nanoTime() - startNanos;
 

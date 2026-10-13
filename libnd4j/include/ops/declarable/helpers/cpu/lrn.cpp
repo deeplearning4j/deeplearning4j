@@ -23,299 +23,227 @@
 #include <execution/Threads.h>
 #include <helpers/ConstantTadHelper.h>
 #include <ops/declarable/helpers/lrn.h>
+#include <ops/op_types.h>
+
+#include <vector>
 #if NOT_EXCLUDED(OP_lrn)
 namespace sd {
 namespace ops {
 namespace helpers {
 
+// every row of a TAD pack shares one shape and stride, so the in-row element offsets are computed once
+static std::vector<sd::LongType> lrnRowOffsets(const sd::LongType* tadShapeInfo, const sd::LongType tadLen) {
+  const sd::LongType tadRank = shape::rank(tadShapeInfo);
+  const sd::LongType* tadShape = shape::shapeOf(tadShapeInfo);
+  const sd::LongType* tadStride = shape::stride(tadShapeInfo);
+  std::vector<sd::LongType> offsets(static_cast<size_t>(tadLen));
+  for (sd::LongType j = 0; j < tadLen; ++j) {
+    sd::LongType coords[SD_MAX_RANK];
+    sd::LongType offset;
+    INDEX2COORDS(j, tadRank, tadShape, coords);
+    COORDS2INDEX(tadRank, tadStride, coords, offset);
+    offsets[static_cast<size_t>(j)] = offset;
+  }
+  return offsets;
+}
+
+//////////////////////////////////////////////////////////////////////////
+// Forward, along the last axis, over the window [j - depthBefore, j + depthAfter] clipped to the row:
+//   y_j = x_j / f_j^beta,   f_j = bias + alpha * S_j,   S_j = sum_{s = j - depthBefore}^{j + depthAfter} x_s^2
+// The row's squares go to per-worker scratch first, then one sliding window sum over them gives every S_j, so each
+// row is O(tadLen) whatever the window width. Element j of the output is written only after x_j is read and no
+// later step reads x again, so the output may be exactly the input view (lrn is inplaceable); lrnFunctor routes any
+// other storage sharing through a scratch output. Math runs in AccT.
 template <typename T>
-static sd::Status lrnFunctor_(sd::graph::Context& block, NDArray* input, NDArray* output, int depth, float bias,
-                              float alpha, float beta) {
-  sd_debug("MKL-DNN is not used for lrn!\n", 0);
+static void lrnFunctor_(NDArray* input, NDArray* output, const int depthBefore, const int depthAfter,
+                        const double bias, const double alpha, const double beta) {
+  using AccT = typename simdOps::AggregateType<T>::type;
 
   const int rank = input->rankOf();
+  const sd::LongType tadLen = input->sizeAt(-1);
+  if (tadLen < 1 || input->lengthOf() == 0) return;
 
-  auto inTadPack = sd::ConstantTadHelper::getInstance().tadForDimensions(input->shapeInfo(),
-                                                                             rank - 1);
-  std::shared_ptr<TadPack> outTadPack;
-
-  if (shape::haveSameShapeAndStrides(input->shapeInfo(), output->shapeInfo()))
-    outTadPack = inTadPack;
-  else
-    outTadPack = sd::ConstantTadHelper::getInstance().tadForDimensions(output->shapeInfo(),
-                                                                       rank - 1);
+  auto inTadPack = sd::ConstantTadHelper::getInstance().tadForDimensions(input->shapeInfo(), rank - 1);
+  auto outTadPack = sd::ConstantTadHelper::getInstance().tadForDimensions(output->shapeInfo(), rank - 1);
 
   const sd::LongType numOfTads = inTadPack->numberOfTads();
-  const sd::LongType tadLen = input->sizeAt(-1);
-
   const sd::LongType* inTadOffsets = inTadPack->primaryOffsets();
   const sd::LongType* outTadOffsets = outTadPack->primaryOffsets();
 
-  const sd::LongType inTadRank = shape::rank(inTadPack->primaryShapeInfo());
-  const sd::LongType outTadRank = shape::rank(outTadPack->primaryShapeInfo());
-  const sd::LongType* inTadShape = shape::shapeOf(inTadPack->primaryShapeInfo());
-  const sd::LongType* outTadShape = shape::shapeOf(outTadPack->primaryShapeInfo());
-  const sd::LongType* inTadStride = shape::stride(inTadPack->primaryShapeInfo());
-  const sd::LongType* outTadStride = shape::stride(outTadPack->primaryShapeInfo());
+  const std::vector<sd::LongType> xOff = lrnRowOffsets(inTadPack->primaryShapeInfo(), tadLen);
+  const std::vector<sd::LongType> zOff = lrnRowOffsets(outTadPack->primaryShapeInfo(), tadLen);
 
-  const T* inBuff = reinterpret_cast<T*>(input->buffer());
+  const T* inBuff = reinterpret_cast<const T*>(input->buffer());
   T* outBuff = reinterpret_cast<T*>(output->buffer());
 
-  const T tbias = static_cast<T>(bias);
-  const T tbeta = static_cast<T>(beta);
+  const AccT tbias = static_cast<AccT>(bias);
+  const AccT talpha = static_cast<AccT>(alpha);
+  const AccT tbeta = static_cast<AccT>(beta);
+  // S_0 covers [0, depthAfter]
+  const sd::LongType firstWindowEnd = sd::math::sd_min<sd::LongType>(static_cast<sd::LongType>(depthAfter), tadLen - 1);
 
   auto func = PRAGMA_THREADS_FOR {
+    // per-worker scratch, reused by every row this worker handles
+    std::vector<AccT> squaresOf(static_cast<size_t>(tadLen));
+
     for (auto i = start; i < stop; i++) {
       const T* x = inBuff + inTadOffsets[i];
       T* y = outBuff + outTadOffsets[i];
 
-      T prev = static_cast<T>(0);
+      for (sd::LongType s = 0; s < tadLen; ++s) {
+        const AccT v = static_cast<AccT>(x[xOff[s]]);
+        squaresOf[s] = v * v;
+      }
 
-      // calculate squared sum of elements per each j-th element range [j - depth, j + depth + 1]
-      // we store each squared sum in corresponding element of y array
+      AccT window = static_cast<AccT>(0);
+      for (sd::LongType s = 0; s <= firstWindowEnd; ++s) window += squaresOf[s];
+
       for (sd::LongType j = 0; j < tadLen; ++j) {
-        const sd::LongType begin = sd::math::sd_max(0, j - depth);
-        const sd::LongType last = depth + j + 1;
-        const sd::LongType end = sd::math::sd_min(last, tadLen);
-
-        sd::LongType coords[SD_MAX_RANK];
-        sd::LongType inOff, outOff;
-        INDEX2COORDS(j, inTadRank, inTadShape, coords);
-        COORDS2INDEX(inTadRank, inTadStride, coords, inOff);
-        COORDS2INDEX(outTadRank, outTadStride, coords, outOff);
-
-        if (j == 0) {
-          for (sd::LongType s = begin; s < end; ++s) {
-            sd::LongType sCoords[SD_MAX_RANK];
-            sd::LongType sOff;
-            INDEX2COORDS(s, inTadRank, inTadShape, sCoords);
-            COORDS2INDEX(inTadRank, inTadStride, sCoords, sOff);
-            prev = prev + x[sOff] * x[sOff];
-          }
-          y[outOff] = prev;
-        } else if (begin == 0 && last <= tadLen) {
-          sd::LongType eCoords[SD_MAX_RANK];
-          sd::LongType eOff;
-          INDEX2COORDS(end - 1, inTadRank, inTadShape, eCoords);
-          COORDS2INDEX(inTadRank, inTadStride, eCoords, eOff);
-          y[outOff] = prev + x[eOff] * x[eOff];
-        } else if (begin > 0 && last <= tadLen) {
-          sd::LongType eCoords[SD_MAX_RANK], bCoords[SD_MAX_RANK];
-          sd::LongType eOff, bOff;
-          INDEX2COORDS(end - 1, inTadRank, inTadShape, eCoords);
-          COORDS2INDEX(inTadRank, inTadStride, eCoords, eOff);
-          INDEX2COORDS(begin - 1, inTadRank, inTadShape, bCoords);
-          COORDS2INDEX(inTadRank, inTadStride, bCoords, bOff);
-          y[outOff] = prev + x[eOff] * x[eOff] - x[bOff] * x[bOff];
-        } else if (begin > 0 && last > tadLen) {
-          sd::LongType bCoords[SD_MAX_RANK];
-          sd::LongType bOff;
-          INDEX2COORDS(begin - 1, inTadRank, inTadShape, bCoords);
-          COORDS2INDEX(inTadRank, inTadStride, bCoords, bOff);
-          y[outOff] = prev - x[bOff] * x[bOff];
-        } else {
-          y[outOff] = prev;
+        if (j > 0) {
+          const sd::LongType entering = j + depthAfter;
+          const sd::LongType leaving = j - depthBefore - 1;
+          if (entering < tadLen) window += squaresOf[entering];
+          if (leaving >= 0) window -= squaresOf[leaving];
         }
-
-        if (j != 0) prev = y[outOff];
-
-        y[outOff] = x[inOff] / sd::math::sd_pow<T, T, T>(tbias + alpha * prev, tbeta);
+        const AccT xj = static_cast<AccT>(x[xOff[j]]);
+        y[zOff[j]] = static_cast<T>(xj / sd::math::sd_pow<AccT, AccT, AccT>(tbias + talpha * window, tbeta));
       }
     }
   };
 
   samediff::Threads::parallel_tad(func, 0, numOfTads);
+}
+
+sd::Status lrnFunctor(sd::graph::Context& block, NDArray* input, NDArray* output, int depthBefore, int depthAfter,
+                      double bias, double alpha, double beta) {
+  sd_debug("MKL-DNN is not used for lrn!\n", 0);
+  if (lrnOutputNeedsScratch(*input, *output)) {
+    NDArray scratch(output, false, output->getContext());
+    BUILD_SINGLE_SELECTOR(input->dataType(), lrnFunctor_,
+                          (input, &scratch, depthBefore, depthAfter, bias, alpha, beta), SD_FLOAT_TYPES);
+    output->assign(&scratch);
+    return sd::Status::OK;
+  }
+  BUILD_SINGLE_SELECTOR(input->dataType(), lrnFunctor_, (input, output, depthBefore, depthAfter, bias, alpha, beta),
+                        SD_FLOAT_TYPES);
   return sd::Status::OK;
 }
 
-BUILD_SINGLE_TEMPLATE( sd::Status lrnFunctor_,
-                      (sd::graph::Context & block, NDArray* input, NDArray* output, int depth, float bias, float alpha,
-                       float beta),
-                      SD_FLOAT_TYPES);
-
-sd::Status lrnFunctor(sd::graph::Context& block, NDArray* input, NDArray* output, int depth, double bias, double alpha,
-                      double beta) {
-  BUILD_SINGLE_SELECTOR(input->dataType(), return lrnFunctor_, (block, input, output, depth, bias, alpha, beta),
-                        SD_FLOAT_TYPES);
-}
-
 //////////////////////////////////////////////////////////////////////////
-template <typename X, typename Y>
-static void lrnBP_(NDArray& input, NDArray& gradO, NDArray& gradI, const int depth, const float bias,
-                   const float alpha, const float beta) {
+// Forward (lrnFunctor_ above), along the last axis, window W(i) = [i - depthBefore, i + depthAfter]:
+//   y_i = x_i * f_i^-beta,   f_i = bias + alpha * S_i,   S_i = sum_{s in W(i)} x_s^2
+// Vector-Jacobian product for the upstream gradient g. dS_i/dx_j = 2 x_j exactly when j lies in W(i), i.e. when i
+// lies in the mirrored window M(j) = [j - depthAfter, j + depthBefore]:
+//   dx_j = g_j * f_j^-beta - 2 * alpha * beta * x_j * sum_{i in M(j)} g_i * x_i * f_i^(-beta-1)
+// Pass 1 slides the squared-sum window W and keeps, per element, g_j * f_j^-beta and t_j = g_j * x_j * f_j^(-beta-1).
+// Pass 2 slides a window sum of t over M and writes dx_j. Both passes are O(tadLen) per row; math runs in AccT.
+// Pass 1 only reads; pass 2 reads x_j and then writes dx_j, so gradI may be exactly the input view (lrn_bp is
+// inplaceable) or exactly the gradO view. lrnBP routes any other storage sharing through a scratch output.
+template <typename X, typename G>
+static void lrnBP_(NDArray& input, NDArray& gradO, NDArray& gradI, const int depthBefore, const int depthAfter,
+                   const float bias, const float alpha, const float beta) {
+  using AccT = typename simdOps::AggregateType<X>::type;
+
   const int rank = input.rankOf();
+  const sd::LongType tadLen = input.sizeAt(-1);
+  if (tadLen < 1 || input.lengthOf() == 0) return;
 
-  auto inTadPack = sd::ConstantTadHelper::getInstance().tadForDimensions(input.shapeInfo(),
-                                                                             rank - 1);
-  std::shared_ptr<TadPack> gradITadPack;
-
-  if (shape::haveSameShapeAndStrides(input.shapeInfo(), gradI.shapeInfo()))
-    gradITadPack = inTadPack;
-  else
-    gradITadPack = sd::ConstantTadHelper::getInstance().tadForDimensions(gradI.shapeInfo(),
-                                                                         rank - 1);
+  auto inTadPack = sd::ConstantTadHelper::getInstance().tadForDimensions(input.shapeInfo(), rank - 1);
+  auto gradOTadPack = sd::ConstantTadHelper::getInstance().tadForDimensions(gradO.shapeInfo(), rank - 1);
+  auto gradITadPack = sd::ConstantTadHelper::getInstance().tadForDimensions(gradI.shapeInfo(), rank - 1);
 
   const sd::LongType numOfTads = inTadPack->numberOfTads();
-  const sd::LongType tadLen = input.sizeAt(-1);
-
   const sd::LongType* inTadOffsets = inTadPack->primaryOffsets();
+  const sd::LongType* gradOTadOffsets = gradOTadPack->primaryOffsets();
   const sd::LongType* gradITadOffsets = gradITadPack->primaryOffsets();
 
-  const sd::LongType inTadRank = shape::rank(inTadPack->primaryShapeInfo());
-  const sd::LongType gradITadRank = shape::rank(gradITadPack->primaryShapeInfo());
-  const sd::LongType* inTadShape = shape::shapeOf(inTadPack->primaryShapeInfo());
-  const sd::LongType* gradITadShape = shape::shapeOf(gradITadPack->primaryShapeInfo());
-  const sd::LongType* inTadStride = shape::stride(inTadPack->primaryShapeInfo());
-  const sd::LongType* gradITadStride = shape::stride(gradITadPack->primaryShapeInfo());
+  const std::vector<sd::LongType> xOff = lrnRowOffsets(inTadPack->primaryShapeInfo(), tadLen);
+  const std::vector<sd::LongType> gOff = lrnRowOffsets(gradOTadPack->primaryShapeInfo(), tadLen);
+  const std::vector<sd::LongType> zOff = lrnRowOffsets(gradITadPack->primaryShapeInfo(), tadLen);
 
-  const X* inBuff = reinterpret_cast<X const*>(input.buffer());
-  Y* gradIBuff = reinterpret_cast<Y*>(gradI.buffer());
+  const X* inBuff = reinterpret_cast<const X*>(input.buffer());
+  const G* gradOBuff = reinterpret_cast<const G*>(gradO.buffer());
+  X* gradIBuff = reinterpret_cast<X*>(gradI.buffer());
 
-  const Y tbias = static_cast<Y>(bias);
-  const Y tbeta = static_cast<Y>(beta);
-  const Y talpha = static_cast<Y>(alpha);
-  const Y coeff = talpha * tbeta;
+  const AccT tbias = static_cast<AccT>(bias);
+  const AccT talpha = static_cast<AccT>(alpha);
+  const AccT tbeta = static_cast<AccT>(beta);
+  const AccT twoAlphaBeta = static_cast<AccT>(2) * talpha * tbeta;
+  // W(0) = [0, depthAfter] for pass 1, M(0) = [0, depthBefore] for pass 2
+  const sd::LongType forwardFirstEnd =
+      sd::math::sd_min<sd::LongType>(static_cast<sd::LongType>(depthAfter), tadLen - 1);
+  const sd::LongType mirroredFirstEnd =
+      sd::math::sd_min<sd::LongType>(static_cast<sd::LongType>(depthBefore), tadLen - 1);
 
   auto func = PRAGMA_THREADS_FOR {
+    // per-worker scratch, reused by every row this worker handles
+    std::vector<AccT> scratch(static_cast<size_t>(2 * tadLen));
+    AccT* scaledG = scratch.data();  // g_j * f_j^-beta
+    AccT* t = scaledG + tadLen;      // g_j * x_j * f_j^(-beta-1)
+
     for (auto i = start; i < stop; i++) {
       const X* x = inBuff + inTadOffsets[i];
-      Y* y = gradIBuff + gradITadOffsets[i];
+      const G* g = gradOBuff + gradOTadOffsets[i];
+      X* z = gradIBuff + gradITadOffsets[i];
 
-      // this loop calculates squared sum of elements per each j-th element range [j - depth, j + depth + 1]
-      // we store each squared sum in corresponding element of y array
+      // pass 1: sliding squared sum S_j over W(j)
+      AccT squares = static_cast<AccT>(0);
+      for (sd::LongType s = 0; s <= forwardFirstEnd; ++s) {
+        const AccT v = static_cast<AccT>(x[xOff[s]]);
+        squares += v * v;
+      }
       for (sd::LongType j = 0; j < tadLen; ++j) {
-        const sd::LongType begin = sd::math::sd_max(0, j - depth);
-        const sd::LongType last = depth + j + 1;
-        const sd::LongType end = sd::math::sd_min(last, tadLen);
-
-        sd::LongType jInCoords[SD_MAX_RANK], jGradCoords[SD_MAX_RANK];
-        sd::LongType jInOff, jGradOff;
-        INDEX2COORDS(j, inTadRank, inTadShape, jInCoords);
-        COORDS2INDEX(inTadRank, inTadStride, jInCoords, jInOff);
-        INDEX2COORDS(j, gradITadRank, gradITadShape, jGradCoords);
-        COORDS2INDEX(gradITadRank, gradITadStride, jGradCoords, jGradOff);
-
-        if (j == 0) {
-          y[jGradOff] = 0;
-          for (sd::LongType s = begin; s < end; ++s) {
-            sd::LongType sCoords[SD_MAX_RANK];
-            sd::LongType sOff;
-            INDEX2COORDS(s, inTadRank, inTadShape, sCoords);
-            COORDS2INDEX(inTadRank, inTadStride, sCoords, sOff);
-            y[jGradOff] = y[jGradOff] + x[sOff] * x[sOff];
+        if (j > 0) {
+          const sd::LongType entering = j + depthAfter;
+          const sd::LongType leaving = j - depthBefore - 1;
+          if (entering < tadLen) {
+            const AccT v = static_cast<AccT>(x[xOff[entering]]);
+            squares += v * v;
           }
-        } else {
-          sd::LongType jm1GradCoords[SD_MAX_RANK];
-          sd::LongType jm1GradOff;
-          INDEX2COORDS(j - 1, gradITadRank, gradITadShape, jm1GradCoords);
-          COORDS2INDEX(gradITadRank, gradITadStride, jm1GradCoords, jm1GradOff);
-
-          if (begin == 0 && last <= tadLen) {
-            sd::LongType eCoords[SD_MAX_RANK];
-            sd::LongType eOff;
-            INDEX2COORDS(end - 1, inTadRank, inTadShape, eCoords);
-            COORDS2INDEX(inTadRank, inTadStride, eCoords, eOff);
-            y[jGradOff] = y[jm1GradOff] + x[eOff] * x[eOff];
-          } else if (begin > 0 && last <= tadLen) {
-            sd::LongType eCoords[SD_MAX_RANK], bCoords[SD_MAX_RANK];
-            sd::LongType eOff, bOff;
-            INDEX2COORDS(end - 1, inTadRank, inTadShape, eCoords);
-            COORDS2INDEX(inTadRank, inTadStride, eCoords, eOff);
-            INDEX2COORDS(begin - 1, inTadRank, inTadShape, bCoords);
-            COORDS2INDEX(inTadRank, inTadStride, bCoords, bOff);
-            y[jGradOff] = y[jm1GradOff] + x[eOff] * x[eOff] - x[bOff] * x[bOff];
-          } else if (begin > 0 && last > tadLen) {
-            sd::LongType bCoords[SD_MAX_RANK];
-            sd::LongType bOff;
-            INDEX2COORDS(begin - 1, inTadRank, inTadShape, bCoords);
-            COORDS2INDEX(inTadRank, inTadStride, bCoords, bOff);
-            y[jGradOff] = y[jm1GradOff] - x[bOff] * x[bOff];
-          } else {
-            y[jGradOff] = y[jm1GradOff];
+          if (leaving >= 0) {
+            const AccT v = static_cast<AccT>(x[xOff[leaving]]);
+            squares -= v * v;
           }
         }
+        const AccT f = tbias + talpha * squares;
+        const AccT fPow = sd::math::sd_pow<AccT, AccT, AccT>(f, -tbeta - static_cast<AccT>(1));
+        const AccT gj = static_cast<AccT>(g[gOff[j]]);
+        scaledG[j] = gj * fPow * f;
+        t[j] = gj * static_cast<AccT>(x[xOff[j]]) * fPow;
       }
 
-      Y* factor = nullptr;
-      ALLOCATE(factor, nullptr, tadLen, Y);
-
-      Y prev = static_cast<Y>(0);
-      // second loop calculates derivatives using information gained in first loop above
+      // pass 2: sliding sum of t over the mirrored window M(j), then dx_j
+      AccT window = static_cast<AccT>(0);
+      for (sd::LongType s = 0; s <= mirroredFirstEnd; ++s) window += t[s];
       for (sd::LongType j = 0; j < tadLen; ++j) {
-        const sd::LongType begin = sd::math::sd_max(0, j - depth);
-        const sd::LongType last = depth + j + 1;
-        const sd::LongType end = sd::math::sd_min(last, tadLen);
-
-        sd::LongType jInCoords[SD_MAX_RANK], jGradCoords[SD_MAX_RANK];
-        sd::LongType jInOff, jGradOff;
-        INDEX2COORDS(j, inTadRank, inTadShape, jInCoords);
-        COORDS2INDEX(inTadRank, inTadStride, jInCoords, jInOff);
-        INDEX2COORDS(j, gradITadRank, gradITadShape, jGradCoords);
-        COORDS2INDEX(gradITadRank, gradITadStride, jGradCoords, jGradOff);
-
-        Y init = tbias + talpha * y[jGradOff];
-
-        if (j == 0) {
-          for (sd::LongType s = begin; s < end; ++s) {
-            sd::LongType sInCoords[SD_MAX_RANK], sGradCoords[SD_MAX_RANK];
-            sd::LongType sInOff, sGradOff;
-            INDEX2COORDS(s, inTadRank, inTadShape, sInCoords);
-            COORDS2INDEX(inTadRank, inTadStride, sInCoords, sInOff);
-            INDEX2COORDS(s, gradITadRank, gradITadShape, sGradCoords);
-            COORDS2INDEX(gradITadRank, gradITadStride, sGradCoords, sGradOff);
-            factor[s] = sd::math::sd_pow<Y, Y, Y>(tbias + talpha * y[sGradOff], -tbeta - 1);
-            prev = prev + x[sInOff] * factor[s];
-          }
-          y[jGradOff] = prev;
-        } else if (begin == 0 && last <= tadLen) {
-          sd::LongType eInCoords[SD_MAX_RANK], eGradCoords[SD_MAX_RANK];
-          sd::LongType eInOff, eGradOff;
-          INDEX2COORDS(end - 1, inTadRank, inTadShape, eInCoords);
-          COORDS2INDEX(inTadRank, inTadStride, eInCoords, eInOff);
-          INDEX2COORDS(end - 1, gradITadRank, gradITadShape, eGradCoords);
-          COORDS2INDEX(gradITadRank, gradITadStride, eGradCoords, eGradOff);
-          factor[end - 1] = sd::math::sd_pow<Y, Y, Y>(tbias + talpha * y[eGradOff], -tbeta - 1);
-          y[jGradOff] = prev + x[eInOff] * factor[end - 1];
-        } else if (begin > 0 && last <= tadLen) {
-          sd::LongType eInCoords[SD_MAX_RANK], eGradCoords[SD_MAX_RANK];
-          sd::LongType eInOff, eGradOff;
-          INDEX2COORDS(end - 1, inTadRank, inTadShape, eInCoords);
-          COORDS2INDEX(inTadRank, inTadStride, eInCoords, eInOff);
-          INDEX2COORDS(end - 1, gradITadRank, gradITadShape, eGradCoords);
-          COORDS2INDEX(gradITadRank, gradITadStride, eGradCoords, eGradOff);
-          sd::LongType bInCoords[SD_MAX_RANK];
-          sd::LongType bInOff;
-          INDEX2COORDS(begin - 1, inTadRank, inTadShape, bInCoords);
-          COORDS2INDEX(inTadRank, inTadStride, bInCoords, bInOff);
-          factor[end - 1] = sd::math::sd_pow<Y, Y, Y>(tbias + talpha * y[eGradOff], -tbeta - 1);
-          y[jGradOff] = prev + x[eInOff] * factor[end - 1] - x[bInOff] * factor[begin - 1];
-        } else if (begin > 0 && last > tadLen) {
-          sd::LongType bInCoords[SD_MAX_RANK];
-          sd::LongType bInOff;
-          INDEX2COORDS(begin - 1, inTadRank, inTadShape, bInCoords);
-          COORDS2INDEX(inTadRank, inTadStride, bInCoords, bInOff);
-          y[jGradOff] = prev - x[bInOff] * factor[begin - 1];
-        } else {
-          y[jGradOff] = prev;
+        if (j > 0) {
+          const sd::LongType entering = j + depthBefore;
+          const sd::LongType leaving = j - depthAfter - 1;
+          if (entering < tadLen) window += t[entering];
+          if (leaving >= 0) window -= t[leaving];
         }
-
-        if (j != 0) prev = y[jGradOff];
-
-        y[jGradOff] = factor[j] * init - 2 * x[jInOff] * coeff * prev;
+        const AccT xj = static_cast<AccT>(x[xOff[j]]);
+        z[zOff[j]] = static_cast<X>(scaledG[j] - twoAlphaBeta * xj * window);
       }
-
-      RELEASE(factor, nullptr);
     }
   };
 
   samediff::Threads::parallel_tad(func, 0, numOfTads);
-  gradI *= gradO;
 }
 
-void lrnBP(sd::graph::Context& block, NDArray& input, NDArray& gradO, NDArray& gradI, const int depth,
-           const float bias, const float alpha, const float beta) {
-  BUILD_DOUBLE_SELECTOR(input.dataType(), gradO.dataType(), lrnBP_, (input, gradO, gradI, depth, bias, alpha, beta),
-                        SD_FLOAT_TYPES, SD_FLOAT_TYPES);
+void lrnBP(sd::graph::Context& block, NDArray& input, NDArray& gradO, NDArray& gradI, const int depthBefore,
+           const int depthAfter, const float bias, const float alpha, const float beta) {
+  if (lrnBpOutputNeedsScratch(input, gradO, gradI)) {
+    NDArray scratch(&gradI, false, gradI.getContext());
+    BUILD_DOUBLE_SELECTOR(input.dataType(), gradO.dataType(), lrnBP_,
+                          (input, gradO, scratch, depthBefore, depthAfter, bias, alpha, beta), SD_FLOAT_TYPES,
+                          SD_FLOAT_TYPES);
+    gradI.assign(&scratch);
+    return;
+  }
+  BUILD_DOUBLE_SELECTOR(input.dataType(), gradO.dataType(), lrnBP_,
+                        (input, gradO, gradI, depthBefore, depthAfter, bias, alpha, beta), SD_FLOAT_TYPES,
+                        SD_FLOAT_TYPES);
 }
 
 }  // namespace helpers

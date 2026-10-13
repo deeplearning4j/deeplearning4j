@@ -228,18 +228,6 @@ public:
         const std::string& outputPath,
         const MLIRCompileOptions& options);
 
-    /// AOT compile a pre-built MLIR module to Vulkan SPIR-V binary.
-    /// @param module Pre-built MLIR module (takes ownership)
-    /// @param entryPoint Name of the entry function
-    /// @param outputPath Path to write the .spv SPIR-V binary
-    /// @param options Compilation options (must have enableVulkan=true)
-    /// @return true if compilation succeeded
-    bool compileToSPIRV(
-        mlir::OwningOpRef<mlir::ModuleOp> module,
-        const std::string& entryPoint,
-        const std::string& outputPath,
-        const MLIRCompileOptions& options);
-
     /// Get the LLVM target triple string for a given AOT target.
     static std::string getTargetTriple(AOTTarget target);
 

@@ -48,6 +48,7 @@ enum Engine {
   ENGINE_ACCELERATE = 11,  // Apple Accelerate framework
   ENGINE_ONEDNN = 12,      // Intel oneDNN (MKL-DNN) backend
   ENGINE_ARM = 13,         // ARM Compute Library backend
+  ENGINE_MLIR = 14,        // MLIR-compiled CPU helpers (platform/mlir)
   ENGINE_ANY = 99          // Let system choose best available
 };
 
@@ -110,6 +111,7 @@ inline const char* getEngineName(Engine e) {
     case ENGINE_ACCELERATE: return "Accelerate";
     case ENGINE_ONEDNN: return "oneDNN";
     case ENGINE_ARM: return "ARM";
+    case ENGINE_MLIR: return "MLIR";
     case ENGINE_ANY: return "ANY";
     default: return "UNKNOWN";
   }

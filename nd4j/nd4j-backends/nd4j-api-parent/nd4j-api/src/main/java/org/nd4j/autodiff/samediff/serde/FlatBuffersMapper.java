@@ -585,7 +585,9 @@ public class FlatBuffersMapper {
                 ((CustomOp) op).configureFromArguments();
             return op;
         } else {
-            Class<?> c = LegacyOpMapper.getLegacyOpClassForId(opType, (int) opNum);
+            // Arity separates TRANSFORM_SAME pairwise numbers from unary ones; 0 means not recorded.
+            int numInputs = Math.max(input.length, inputPaired.length);
+            Class<?> c = LegacyOpMapper.getLegacyOpClassForId(opType, (int) opNum, numInputs == 0 ? -1 : numInputs);
             Op op;
             try {
                 op = (Op) c.newInstance();

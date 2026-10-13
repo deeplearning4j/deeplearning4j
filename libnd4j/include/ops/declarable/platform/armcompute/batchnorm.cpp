@@ -30,7 +30,7 @@ namespace ops {
 namespace platforms {
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_IMPL(batchnorm, ENGINE_CPU) {
+PLATFORM_IMPL(batchnorm, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);     // 2D:nc, 4D:nchw/nhwc, 5D:ncdhw/ndhwc
   auto mean = INPUT_VARIABLE(1);      // [c]
   auto variance = INPUT_VARIABLE(2);  // [c]
@@ -169,7 +169,7 @@ PLATFORM_IMPL(batchnorm, ENGINE_CPU) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(batchnorm, ENGINE_CPU) {
+PLATFORM_CHECK(batchnorm, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto mean = INPUT_VARIABLE(1);
   auto variance = INPUT_VARIABLE(2);

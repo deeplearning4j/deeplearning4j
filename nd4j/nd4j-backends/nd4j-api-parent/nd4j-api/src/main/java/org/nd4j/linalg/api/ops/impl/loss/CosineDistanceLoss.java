@@ -64,6 +64,15 @@ public class CosineDistanceLoss extends BaseLoss {
     }
 
     @Override
+    public void configureFromArguments() {
+        // doDiff needs dimension back after deserialization: iArguments [lossReduce, dimension]
+        super.configureFromArguments();
+        if (iArguments.size() > 1) {
+            this.dimension = iArguments.get(iArguments.size() - 1).intValue();
+        }
+    }
+
+    @Override
     public List<SDVariable> doDiff(List<SDVariable> grad) {
         // No external gradient.
         // Args are: predictions, weights, label

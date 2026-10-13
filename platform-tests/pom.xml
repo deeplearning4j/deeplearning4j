@@ -106,12 +106,28 @@
         <test.nogc>false</test.nogc>
         <test.prefix></test.prefix>
         <nd4j.triton.verbose></nd4j.triton.verbose>
-        <!-- oneDNN/dnnl verbose trace: set -Donednn.verbose=1 to enable per-primitive logging -->
+        <!-- oneDNN/dnnl verbose trace (-Donednn.verbose=1). Only takes effect when oneDNN is built
+             with DNNL_VERBOSE=ON; libnd4j/cmake/Dependencies.cmake builds it with DNNL_VERBOSE=OFF,
+             so this prints nothing with the default native build. -->
         <onednn.verbose></onednn.verbose>
+        <!-- Comma-separated helper engines the native kernel dispatcher skips (SD_KERNEL_DISABLE_ENGINES,
+             KernelSelectionEnvironment.cpp), e.g. -Dsd.kernel.disableEngines=onednn so an MLIR helper is
+             reached for ops oneDNN also implements. Empty = every built engine is eligible. -->
+        <sd.kernel.disableEngines></sd.kernel.disableEngines>
         <nd4j.triton.alwaysCompile></nd4j.triton.alwaysCompile>
         <nd4j.environment.tritonCacheDir></nd4j.environment.tritonCacheDir>
         <nd4j.triton.compileAll></nd4j.triton.compileAll>
         <nd4j.triton.skipKernels></nd4j.triton.skipKernels>
+        <!-- LFM2 CUDA/fp16 decode regression (ADR-0123 Phase 0) bisection knobs. BenchmarkConfigApplier.apply()
+             unconditionally resets env.setTritonSkipKernels/ExcludeOps(...) and then re-derives both from the
+             BenchmarkConfig passed to it, so the nd4j.triton.* env-var properties above are clobbered for any
+             test that calls apply(BenchmarkConfig.optimal()...). These reach the BenchmarkConfig itself instead
+             (see Lfm2NativeVsJavaDecodeDiagnosticTest's lfm2.diag.tritonSkipKernels/tritonExcludeOps). -->
+        <lfm2.diag.tritonSkipKernels></lfm2.diag.tritonSkipKernels>
+        <lfm2.diag.tritonExcludeOps></lfm2.diag.tritonExcludeOps>
+        <!-- TestDspConfigurationMatrix single-config selection (run-dsp-matrix.sh - -config). Surefire cannot
+             select a parameterized invocation by display name, so the test filters its own source. Empty = all. -->
+        <dsp.matrix.config></dsp.matrix.config>
         <!-- Vulkan disk caches (ADR 0115): empty = native defaults (~/.kompile/cache/vulkan/...) -->
         <nd4j.environment.vulkanSpirvCacheEnabled></nd4j.environment.vulkanSpirvCacheEnabled>
         <nd4j.environment.vulkanSpirvCacheDir></nd4j.environment.vulkanSpirvCacheDir>
@@ -1883,6 +1899,7 @@
                         <SD_CUDA_PINNED_HOST_LIMIT>${sd.cuda.pinnedHostLimit}</SD_CUDA_PINNED_HOST_LIMIT>
                         <ONEDNN_VERBOSE>${onednn.verbose}</ONEDNN_VERBOSE>
                         <DNNL_VERBOSE>${onednn.verbose}</DNNL_VERBOSE>
+                        <SD_KERNEL_DISABLE_ENGINES>${sd.kernel.disableEngines}</SD_KERNEL_DISABLE_ENGINES>
                         <BUF_FP_RING>${buf.fp.ring}</BUF_FP_RING>
                         <ND4J_DSP_PLAN_CACHE_DIR>${nd4j.dsp.planCache.diskDir}</ND4J_DSP_PLAN_CACHE_DIR>
                         <ND4J_DSP_PLAN_CACHE_DISK_ENABLED>${nd4j.dsp.planCache.diskEnabled}</ND4J_DSP_PLAN_CACHE_DISK_ENABLED>
@@ -1995,6 +2012,12 @@
                         <!-- Test result recording -->
                         <dl4j.test.results.disabled>${dl4j.test.results.disabled}</dl4j.test.results.disabled>
                         <dl4j.test.results.dir>${dl4j.test.results.dir}</dl4j.test.results.dir>
+                        <!-- LFM2 CUDA/fp16 decode regression (ADR-0123 Phase 0) bisection knobs, read directly
+                             by Lfm2NativeVsJavaDecodeDiagnosticTest and chained onto its BenchmarkConfig so they
+                             survive BenchmarkConfigApplier.apply()'s unconditional env.setTriton*(...) reset. -->
+                        <lfm2.diag.tritonSkipKernels>${lfm2.diag.tritonSkipKernels}</lfm2.diag.tritonSkipKernels>
+                        <lfm2.diag.tritonExcludeOps>${lfm2.diag.tritonExcludeOps}</lfm2.diag.tritonExcludeOps>
+                        <dsp.matrix.config>${dsp.matrix.config}</dsp.matrix.config>
                     </systemPropertyVariables>
                     <classpathDependencyExcludes>
                         <classpathDependencyExclude>org.junit:junit</classpathDependencyExclude>
@@ -2003,7 +2026,7 @@
                     </classpathDependencyExcludes>
                     <useManifestOnlyJar>false</useManifestOnlyJar>
                     <shutdown>kill</shutdown>
-                    <argLine>-Dorg.bytedeco.javacpp.logger.debug=false   ${jdk9.exports}  -Djava.library.path=${java.library.path} -Dorg.nd4j.arraynogc=${test.nogc}  -Dorg.bytedeco.javacpp.nopointergc=${test.nogc} -Xmx${test.heap.size} -Dorg.bytedeco.javacpp.maxphysicalbytes=${test.maxphysicalbytes} -Dorg.bytedeco.javacpp.maxbytes=${test.offheap.size} </argLine>
+                    <argLine>-Dorg.bytedeco.javacpp.logger.debug=false   ${jdk9.exports}  -Djava.library.path=${java.library.path} -Dorg.nd4j.noarraygc=${test.nogc}  -Dorg.bytedeco.javacpp.nopointergc=${test.nogc} -Xmx${test.heap.size} -Dorg.bytedeco.javacpp.maxphysicalbytes=${test.maxphysicalbytes} -Dorg.bytedeco.javacpp.maxbytes=${test.offheap.size} </argLine>
                     <forkedProcessTimeoutInSeconds>${test.fork.timeout.seconds}</forkedProcessTimeoutInSeconds>
                     <forkCount>${surefire.forks}</forkCount>
                     <threadCount>${surefire.threads}</threadCount>

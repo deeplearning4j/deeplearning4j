@@ -352,9 +352,10 @@ public class GGMLToSameDiffConverter {
      * @param reader the GGUF reader
      * @param tensorInfos list of tensor information
      * @param context optional loading context for batch GPU transfers (can be null)
-     * @return map of tensor names to INDArray weights
+     * @return map of tensor names to INDArray weights; the caller owns (and must close) every array
+     *         (public so callers and tests can load a selected subset of tensors without building a graph)
      */
-    private Map<String, INDArray> loadWeightsFromGGUF(GGUFReader reader, List<GGMLTensorInfo> tensorInfos,
+    public Map<String, INDArray> loadWeightsFromGGUF(GGUFReader reader, List<GGMLTensorInfo> tensorInfos,
                                                        ModelLoadingContext context) throws IOException {
         Map<String, INDArray> weights = new LinkedHashMap<>();
         int totalTensors = tensorInfos.size();
@@ -676,8 +677,10 @@ public class GGMLToSameDiffConverter {
      * canonical dequantizer into one preallocated dense output. Peak transient memory is
      * bounded to the current chunk (packed bytes + native chunk copy + dequantized chunk)
      * plus the final output, regardless of tensor size.
+     * <p>Public so the bounded-RSS streaming path can be exercised directly; the caller owns
+     * (and must close) the returned array.</p>
      */
-    private INDArray dequantizeTensorStreaming(GGUFReader reader, GGMLTensorInfo info,
+    public INDArray dequantizeTensorStreaming(GGUFReader reader, GGMLTensorInfo info,
                                                DataType targetType) throws IOException {
         GGMLDataType dataType = info.getDataType();
         if (!DequantizerFactory.hasDequantizer(dataType)) {

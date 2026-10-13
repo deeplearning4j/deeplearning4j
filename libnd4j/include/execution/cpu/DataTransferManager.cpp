@@ -17,13 +17,16 @@
  ******************************************************************************/
 
 // CPU-specific implementations for DataTransferManager.
-// CUDA implementations are in execution/cuda/DataTransferManager.cu.
+// CUDA implementations are in execution/cuda/DataTransferManager_cuda.cu.
 
+#include <array/DataBuffer.h>
 #include <execution/DataTransferManager.h>
 #include <execution/DeviceManager.h>
 
-#include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <stdexcept>
+#include <string>
 
 namespace sd {
 namespace modelparallel {
@@ -58,12 +61,14 @@ bool DataTransferManager::initialize(const ModelParallelConfig& config) {
     }
 
     // Allocate staging buffers
-    for (int i = 0; i < _maxConcurrentTransfers; ++i) {
-        void* buffer = nullptr;
-        buffer = malloc(_stagingBufferSize);
-        if (buffer) {
-            _stagingBuffers.push_back({buffer, _stagingBufferSize});
-            _stagingInUse.push_back(false);
+    {
+        std::lock_guard<std::mutex> stagingLock(_stagingMutex);
+        for (int i = 0; i < _maxConcurrentTransfers; ++i) {
+            void* buffer = malloc(_stagingBufferSize);
+            if (buffer) {
+                _stagingBuffers.push_back({buffer, _stagingBufferSize});
+                _stagingInUse.push_back(false);
+            }
         }
     }
 
@@ -74,20 +79,20 @@ bool DataTransferManager::initialize(const ModelParallelConfig& config) {
 void DataTransferManager::shutdown() {
     _shutdownRequested.store(true);
 
-    // Wait for pending transfers
-    waitAll();
+    // Nothing to wait for: every CPU transfer has finished when its call returns.
+    {
+        std::lock_guard<std::mutex> lock(_stagingMutex);
+        for (auto& [buffer, size] : _stagingBuffers) {
+            if (buffer) {
+                free(buffer);
+            }
+        }
+        _stagingBuffers.clear();
+        _stagingInUse.clear();
+    }
 
     std::lock_guard<std::mutex> lock(_queueMutex);
-
-    // Free staging buffers
-    for (auto& [buffer, size] : _stagingBuffers) {
-        if (buffer) {
-            free(buffer);
-        }
-    }
-    _stagingBuffers.clear();
-    _stagingInUse.clear();
-
+    _activeTransfers.clear();
     _initialized.store(false);
 }
 
@@ -96,40 +101,16 @@ void DataTransferManager::initializeP2PConnections() {
 }
 
 TransferResult DataTransferManager::doSyncTransfer(TransferRequest& request) {
-    TransferResult result;
-    result.transferId = request.transferId;
+    beginTransfer(request);
+    if (request.bytes == 0) return finishTransfer(request, TransferStatus::COMPLETED);
+    if (request.srcPtr == nullptr || request.dstPtr == nullptr) {
+        return finishTransfer(request, TransferStatus::FAILED,
+                              "DataTransferManager: the source or destination pointer is null");
+    }
 
-    auto startTime = std::chrono::high_resolution_clock::now();
-
-    // CPU-only path
-    std::memcpy(request.dstPtr, request.srcPtr, request.bytes);
-
-    auto endTime = std::chrono::high_resolution_clock::now();
-    result.durationMs = std::chrono::duration<double, std::milli>(endTime - startTime).count();
-    result.bandwidthGBps = (request.bytes / 1e9) / (result.durationMs / 1000.0);
-    result.success = true;
-
-    // Update stats
-    updateStats(request, TransferStatus::COMPLETED);
-
-    return result;
-}
-
-TransferResult DataTransferManager::copyToHost(
-    const NDArray* src,
-    NDArray* dst,
-    bool async
-) {
-    auto srcNonConst = const_cast<NDArray*>(src);
-    int srcDevice = 0;  // Would need device tracking in NDArray
-    return transfer(
-        srcNonConst->buffer(),
-        dst->buffer(),
-        srcNonConst->lengthOf() * DataTypeUtils::sizeOf(srcNonConst->dataType()),
-        srcDevice,
-        -1,  // Host
-        async
-    );
+    // All memory is host memory here; the two ranges may overlap.
+    std::memmove(request.dstPtr, request.srcPtr, request.bytes);
+    return finishTransfer(request, TransferStatus::COMPLETED);
 }
 
 TransferResult DataTransferManager::p2pTransfer(
@@ -140,31 +121,29 @@ TransferResult DataTransferManager::p2pTransfer(
     int dstDevice,
     bool async
 ) {
-    TransferResult result;
-    result.transferId = _nextTransferId.fetch_add(1);
-
-    if (!isP2PAvailable(srcDevice, dstDevice)) {
-        result.success = false;
-        result.errorMessage = "P2P not available between devices";
-        return result;
-    }
-
-    result.success = false;
-    result.errorMessage = "P2P requires CUDA";
-
-    return result;
-}
-
-void DataTransferManager::waitAll() {
-    // No-op on CPU
+    TransferRequest request;
+    request.transferId = _nextTransferId.fetch_add(1);
+    request.srcPtr = srcPtr;
+    request.dstPtr = dstPtr;
+    request.bytes = bytes;
+    request.srcDevice = srcDevice;
+    request.dstDevice = dstDevice;
+    request.direction = TransferDirection::DEVICE_TO_DEVICE;
+    request.async = async;
+    beginTransfer(request);
+    return finishTransfer(request, TransferStatus::FAILED, "DataTransferManager: P2P transfers need a GPU backend");
 }
 
 void DataTransferManager::synchronizeDevice(int deviceId) {
-    // No-op on CPU
+    // No-op on CPU: every transfer has finished when its call returns.
 }
 
-void DataTransferManager::barrier(const std::vector<int>& devices) {
-    // No-op on CPU
+void DataTransferManager::copyArrayStorage(DataBuffer& dst, DataBuffer& src, size_t bytes, LongType dstOffset,
+                                           LongType srcOffset, int deviceId, bool async) {
+    // CPU arrays live in their host buffers.
+    if (src.primary() == nullptr) throw std::runtime_error("the source has no host buffer");
+    if (dst.primary() == nullptr) dst.allocatePrimary();
+    dst.copyBufferFrom(src, bytes, dstOffset, srcOffset);
 }
 
 void* DataTransferManager::allocatePinnedMemory(size_t bytes) {

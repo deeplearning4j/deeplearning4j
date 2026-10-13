@@ -19,11 +19,81 @@
 //
 // Created by Yurii Shyrma on 18.12.2017
 //
+#include <execution/Threads.h>
 #include <helpers/householder.h>
+
+#include <vector>
 
 namespace sd {
 namespace ops {
 namespace helpers {
+
+namespace {
+// Reflector dot products accumulate in float for half/bfloat16/float and in double for double.
+template <typename T>
+struct AccType { using type = float; };
+template <>
+struct AccType<double> { using type = double; };
+
+// Element stride of a rank-1 array or of a row/column vector view.
+LongType reflectorTailStride(const NDArray& tail) {
+  if (tail.rankOf() == 1) return tail.strideAt(0);
+  return tail.sizeAt(0) == 1 ? tail.strideAt(1) : tail.strideAt(0);
+}
+
+// The reflector is v = [1; tail], so tail must hold reflectorLength - 1 elements.
+void validateReflectorOperands(const NDArray& matrix, const NDArray& tail, const LongType reflectorLength) {
+  if (matrix.rankOf() != 2)
+    THROW_EXCEPTION("ops::helpers::Householder: reflector can only be applied to a rank-2 matrix!");
+  if (reflectorLength <= 1) return;
+  if (tail.dataType() != matrix.dataType())
+    THROW_EXCEPTION("ops::helpers::Householder: reflector tail and matrix must have the same data type!");
+  const bool vectorLike =
+      tail.rankOf() == 1 || (tail.rankOf() == 2 && (tail.sizeAt(0) == 1 || tail.sizeAt(1) == 1));
+  if (!vectorLike || tail.lengthOf() != reflectorLength - 1)
+    THROW_EXCEPTION("ops::helpers::Householder: reflector tail must be a vector one element shorter than the reflected dimension!");
+}
+
+#ifdef SD_CUDA
+// Keep the reflector on device using NDArray's native CUDA primitives. The flat-buffer CPU
+// specialization below must not turn a CUDA SVD into host tensor arithmetic.
+template <typename T>
+void applyDeviceReflector(NDArray& matrix, NDArray& tail, const T coeff, const bool left) {
+  const LongType length = matrix.sizeAt(left ? 0 : 1);
+  if (length == 1) {
+    NDArray* scaled = matrix * (static_cast<T>(1) - coeff);
+    matrix.assign(scaled);
+    delete scaled;
+    return;
+  }
+
+  NDArray* first = left ? matrix({0, 1, 0, 0}, true) : matrix({0, 0, 0, 1}, true);
+  NDArray* rest = left ? matrix({1, length, 0, 0}, true) : matrix({0, 0, 1, length}, true);
+  NDArray* transposedTail = tail.transpose();
+  NDArray& rowTail = tail.isColumnVector() ? *transposedTail : tail;
+  NDArray& columnTail = tail.isColumnVector() ? tail : *transposedTail;
+
+  NDArray* projection = left ? mmul(rowTail, *rest) : mmul(*rest, columnTail);
+  NDArray* sum = *projection + *first;
+  delete projection;
+  NDArray* scaled = *sum * coeff;
+  delete sum;
+  NDArray* updatedFirst = *first - *scaled;
+  first->assign(updatedFirst);
+  delete updatedFirst;
+
+  NDArray* outer = left ? mmul(columnTail, *scaled) : mmul(*scaled, rowTail);
+  NDArray* updatedRest = *rest - *outer;
+  rest->assign(updatedRest);
+  delete updatedRest;
+  delete outer;
+  delete scaled;
+  delete transposedTail;
+  delete rest;
+  delete first;
+}
+#endif
+}  // namespace
 
 //////////////////////////////////////////////////////////////////////////
 
@@ -56,7 +126,7 @@ void Householder<T>::evalHHmatrixData(NDArray& x, NDArray& tail, T& coeff, T& no
 
   const auto xFirstElem = x.t<T>(0);
 
-  if (tailXnorm <= DataTypeUtils::min_positive<T>()) {
+  if (tailXnorm <= DataTypeUtils::min<T>()) {
     normX = xFirstElem;
     coeff = (T)0.f;
     tail = (T)0.f;
@@ -99,128 +169,96 @@ void Householder<T>::evalHHmatrixDataI(NDArray& x, T& coeff, T& normX) {
 }
 
 //////////////////////////////////////////////////////////////////////////
+// matrix := (I - coeff * v * v^T) * matrix with v = [1; tail]: every column j gets
+// s_j = coeff * (v . column_j) subtracted along v. Columns are independent, and tail never
+// aliases matrix (callers pass a disjoint view or a separate array), so the update is in place.
 template <typename T>
 void Householder<T>::mulLeft(NDArray& matrix, NDArray& tail, const T coeff) {
-  if (matrix.sizeAt(0) == 1 && coeff != (T)0) {
-    NDArray *scaledResult = matrix * ((T)1.f - coeff);
-    matrix.assign(scaledResult);
-    delete scaledResult;
-  } else if (coeff != (T)0.f) {
-    NDArray *bottomPartPtr = matrix({1, matrix.sizeAt(0), 0, 0}, true);
-    NDArray bottomPart = *bottomPartPtr;
-    delete bottomPartPtr;
-    
-    NDArray *fistRowPtr = matrix({0, 1, 0, 0}, true);
-    NDArray fistRow = *fistRowPtr;
-    delete fistRowPtr;
-    
-    NDArray *tailTranspose = tail.transpose();
-    if (tail.isColumnVector()) {
-      NDArray *resultingRow = mmul(*tailTranspose, bottomPart);
-      NDArray *rowPlusFirst = (*resultingRow) + fistRow;
-      delete resultingRow;
-      resultingRow = rowPlusFirst;
-      
-      NDArray *scaledRow = (*resultingRow) * coeff;
-      delete resultingRow;
-      resultingRow = scaledRow;
-      
-      NDArray *firstMinusRow = fistRow - (*resultingRow);
-      fistRow.assign(firstMinusRow);
-      delete firstMinusRow;
-      
-      NDArray *tailMulRow = mmul(tail, *resultingRow);
-      NDArray *bottomMinusTailMul = bottomPart - (*tailMulRow);
-      bottomPart.assign(bottomMinusTailMul);
-      delete tailMulRow;
-      delete bottomMinusTailMul;
-      delete resultingRow;
-    } else {
-      NDArray *resultingRow = mmul(tail, bottomPart);
-      NDArray *rowPlusFirst = (*resultingRow) + fistRow;
-      delete resultingRow;
-      resultingRow = rowPlusFirst;
-      
-      NDArray *scaledRow = (*resultingRow) * coeff;
-      delete resultingRow;
-      resultingRow = scaledRow;
-      
-      NDArray *firstMinusRow = fistRow - (*resultingRow);
-      fistRow.assign(firstMinusRow);
-      delete firstMinusRow;
-      
-      NDArray *transTailMulRow = mmul(*tailTranspose, *resultingRow);
-      NDArray *bottomMinusTrans = bottomPart - (*transTailMulRow);
-      bottomPart.assign(bottomMinusTrans);
-      delete transTailMulRow;
-      delete bottomMinusTrans;
-      delete resultingRow;
+  if (coeff == (T)0.f || matrix.lengthOf() == 0) return;
+
+  using AccT = typename AccType<T>::type;
+  const LongType rows = matrix.sizeAt(0);
+  const LongType cols = matrix.sizeAt(1);
+  validateReflectorOperands(matrix, tail, rows);
+
+#ifdef SD_CUDA
+  applyDeviceReflector(matrix, tail, coeff, true);
+#else
+  NDArray::preparePrimaryUse({&matrix}, {&tail}, true);
+  T* m = matrix.bufferAsT<T>();
+  const T* v = rows > 1 ? tail.bufferAsT<T>() : nullptr;
+  const LongType rowStride = matrix.strideAt(0);
+  const LongType colStride = matrix.strideAt(1);
+  const LongType vStride = rows > 1 ? reflectorTailStride(tail) : 0;
+  const AccT c = static_cast<AccT>(coeff);
+
+  // Row-outer traversal over a column chunk keeps C-order rows contiguous; each column's
+  // dot product is still summed in row order, so results do not depend on the chunking.
+  auto func = PRAGMA_THREADS_FOR {
+    std::vector<AccT> dots(stop - start);
+    for (auto j = start; j < stop; j++) dots[j - start] = static_cast<AccT>(m[j * colStride]);
+    for (LongType i = 1; i < rows; i++) {
+      const AccT vi = static_cast<AccT>(v[(i - 1) * vStride]);
+      const T* row = m + i * rowStride;
+      for (auto j = start; j < stop; j++) dots[j - start] += vi * static_cast<AccT>(row[j * colStride]);
     }
-    delete tailTranspose;
-  }
+    for (auto j = start; j < stop; j++) {
+      dots[j - start] *= c;
+      m[j * colStride] = static_cast<T>(static_cast<AccT>(m[j * colStride]) - dots[j - start]);
+    }
+    for (LongType i = 1; i < rows; i++) {
+      const AccT vi = static_cast<AccT>(v[(i - 1) * vStride]);
+      T* row = m + i * rowStride;
+      for (auto j = start; j < stop; j++)
+        row[j * colStride] = static_cast<T>(static_cast<AccT>(row[j * colStride]) - vi * dots[j - start]);
+    }
+  };
+  samediff::Threads::parallel_for(func, 0, cols);
+
+  NDArray::registerPrimaryUse({&matrix}, {&tail});
+#endif
 }
 
 //////////////////////////////////////////////////////////////////////////
+// matrix := matrix * (I - coeff * v * v^T) with v = [1; tail]: every row r gets
+// s_r = coeff * (row_r . v) subtracted along v^T. Rows are independent and updated in place.
 template <typename T>
 void Householder<T>::mulRight(NDArray& matrix, NDArray& tail, const T coeff) {
-  if (matrix.sizeAt(1) == 1 && coeff != (T)0) {
-    NDArray *scaledResult = matrix * ((T)1.f - coeff);
-    matrix.assign(scaledResult);
-    delete scaledResult;
-  } else if (coeff != (T)0.f) {
-    NDArray *rightPartPtr = matrix({0, 0, 1, matrix.sizeAt(1)}, true);
-    NDArray rightPart = *rightPartPtr;
-    delete rightPartPtr;
-    
-    NDArray *fistColPtr = matrix({0, 0, 0, 1}, true);
-    NDArray fistCol = *fistColPtr;
-    delete fistColPtr;
+  if (coeff == (T)0.f || matrix.lengthOf() == 0) return;
 
-    NDArray *transposedTail = tail.transpose();
-    if (tail.isColumnVector()) {
-      NDArray *resultingCol = mmul(rightPart, tail);
-      NDArray *colPlusFirst = (*resultingCol) + fistCol;
-      delete resultingCol;
-      resultingCol = colPlusFirst;
-      
-      NDArray *scaledCol = (*resultingCol) * coeff;
-      delete resultingCol;
-      resultingCol = scaledCol;
-      
-      NDArray *firstMinusCol = fistCol - (*resultingCol);
-      fistCol.assign(firstMinusCol);
-      delete firstMinusCol;
-      
-      NDArray *colMulTransTail = mmul(*resultingCol, *transposedTail);
-      NDArray *rightMinusColMul = rightPart - (*colMulTransTail);
-      rightPart.assign(rightMinusColMul);
-      delete colMulTransTail;
-      delete rightMinusColMul;
-      delete resultingCol;
-    } else {
-      NDArray *resultingCol = mmul(rightPart, *transposedTail);
-      NDArray *colPlusFirst = (*resultingCol) + fistCol;
-      delete resultingCol;
-      resultingCol = colPlusFirst;
-      
-      NDArray *scaledCol = (*resultingCol) * coeff;
-      delete resultingCol;
-      resultingCol = scaledCol;
-      
-      NDArray *firstMinusCol = fistCol - (*resultingCol);
-      fistCol.assign(firstMinusCol);
-      delete firstMinusCol;
-      
-      NDArray *colMulTail = mmul(*resultingCol, tail);
-      NDArray *rightMinusColMul = rightPart - (*colMulTail);
-      rightPart.assign(rightMinusColMul);
-      delete colMulTail;
-      delete rightMinusColMul;
-      delete resultingCol;
+  using AccT = typename AccType<T>::type;
+  const LongType rows = matrix.sizeAt(0);
+  const LongType cols = matrix.sizeAt(1);
+  validateReflectorOperands(matrix, tail, cols);
+
+#ifdef SD_CUDA
+  applyDeviceReflector(matrix, tail, coeff, false);
+#else
+  NDArray::preparePrimaryUse({&matrix}, {&tail}, true);
+  T* m = matrix.bufferAsT<T>();
+  const T* v = cols > 1 ? tail.bufferAsT<T>() : nullptr;
+  const LongType rowStride = matrix.strideAt(0);
+  const LongType colStride = matrix.strideAt(1);
+  const LongType vStride = cols > 1 ? reflectorTailStride(tail) : 0;
+  const AccT c = static_cast<AccT>(coeff);
+
+  auto func = PRAGMA_THREADS_FOR {
+    for (auto r = start; r < stop; r++) {
+      T* row = m + r * rowStride;
+      AccT s = static_cast<AccT>(row[0]);
+      for (LongType j = 1; j < cols; j++)
+        s += static_cast<AccT>(row[j * colStride]) * static_cast<AccT>(v[(j - 1) * vStride]);
+      s *= c;
+      row[0] = static_cast<T>(static_cast<AccT>(row[0]) - s);
+      for (LongType j = 1; j < cols; j++)
+        row[j * colStride] =
+            static_cast<T>(static_cast<AccT>(row[j * colStride]) - s * static_cast<AccT>(v[(j - 1) * vStride]));
     }
+  };
+  samediff::Threads::parallel_for(func, 0, rows);
 
-    delete transposedTail;
-  }
+  NDArray::registerPrimaryUse({&matrix}, {&tail});
+#endif
 }
 
 BUILD_SINGLE_TEMPLATE( class Householder, , SD_FLOAT_TYPES);

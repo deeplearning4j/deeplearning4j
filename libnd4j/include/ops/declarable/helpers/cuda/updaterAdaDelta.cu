@@ -171,7 +171,6 @@ BUILD_SINGLE_TEMPLATE(void adaDeltaUpdaterCudaLauncher, (const int blocksPerGrid
 void updaterAdaDelta(LaunchContext* context, NDArray& gradient, NDArray& initStateMsg,
                      NDArray& initStateMsdx, NDArray& update, NDArray& stateMsg, NDArray& stateMsdx,
                      const double dRho, const double dEpsilon) {
-  PointersManager manager(context, "adaDeltaUpdater");
   dim3 updater2Dims = updaterDims(gradient.lengthOf());
 
   NDArray::prepareSpecialUse({&update, &stateMsg, &stateMsdx}, {&gradient, &initStateMsg, &initStateMsdx});
@@ -183,8 +182,6 @@ void updaterAdaDelta(LaunchContext* context, NDArray& gradient, NDArray& initSta
           stateMsg.specialShapeInfo(), stateMsdx.specialBuffer(), stateMsdx.specialShapeInfo(), dRho, dEpsilon),
       SD_FLOAT_TYPES);
   NDArray::registerSpecialUse({&update, &stateMsg, &stateMsdx}, {&gradient, &initStateMsg, &initStateMsdx});
-
-  manager.synchronize();
 }
 
 }  // namespace helpers

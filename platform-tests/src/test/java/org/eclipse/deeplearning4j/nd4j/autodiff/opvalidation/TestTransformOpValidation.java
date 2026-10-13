@@ -2214,9 +2214,10 @@ public class TestTransformOpValidation extends BaseOpValidation {
             INDArray sum = exp.sum(dim);
             INDArray log = Transforms.log(sum);
 
-            OpValidation.validate(new TestCase(sd)
+            String err = OpValidation.validate(new TestCase(sd)
                     .expectedOutput(lse.name(), log)
                     .gradientCheck(true));
+            assertNull(err, err);
         }
     }
 

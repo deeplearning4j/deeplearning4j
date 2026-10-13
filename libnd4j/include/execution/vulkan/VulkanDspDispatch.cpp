@@ -87,12 +87,39 @@ const char* dispatchErrorString(int errorCode) {
 
 }  // namespace
 
+namespace {
+
+// A frozen (plan-pinned) DataBuffer keeps its owner-device allocation for the
+// life of the frozen plan: its token is baked into recorded command buffers and
+// must never move. NDArray::specialBuffer() would migrate it in place when a
+// different device is current (DataBuffer::migrate rejects that), so the DSP
+// accessor returns the owner token instead -- the same result CUDA's
+// specialBuffer() yields, where migrate() is a no-op for frozen storage.
+// Cross-device consumers receive a device-local replica from
+// platformMigrateSegmentInputs; they never bind the owner token directly.
+void* frozenOwnerToken(NDArray* arr) {
+  auto* buffer = arr->dataBuffer();
+  if (buffer == nullptr || !buffer->isValid() ||
+      !buffer->isFrozenPlanRegistered()) {
+    return nullptr;
+  }
+  return buffer->special();
+}
+
+}  // namespace
+
 void* dspBuffer(NDArray* arr) {
-  return arr != nullptr ? arr->specialBuffer() : nullptr;
+  if (arr == nullptr) return nullptr;
+  if (void* owner = frozenOwnerToken(arr)) return owner;
+  return arr->specialBuffer();
 }
 
 const void* dspBufferConst(const NDArray* arr) {
-  return arr != nullptr ? const_cast<NDArray*>(arr)->specialBuffer() : nullptr;
+  if (arr == nullptr) return nullptr;
+  // NDArray's buffer accessors are non-const; this is the single const boundary.
+  auto* array = const_cast<NDArray*>(arr);
+  if (void* owner = frozenOwnerToken(array)) return owner;
+  return array->specialBuffer();
 }
 
 int dspClearLastCudaError() {
@@ -176,30 +203,6 @@ int dspMemcpyH2DAsync(void* dst, const void* src, size_t bytes, void* stream) {
   }
   succeed();
   return kDispatchSuccess;
-}
-
-void dspMemcpyD2DDefaultStream(void* dst, const void* src, size_t bytes) {
-  if (bytes == 0) return;
-  if (dst == nullptr || src == nullptr) {
-    fail(kDispatchInvalidArgument);
-    return;
-  }
-
-  auto& pool = VulkanMemoryPool::getInstance();
-  const int dstDevice = pool.getDeviceId(dst);
-  const int srcDevice = pool.getDeviceId(const_cast<void*>(src));
-  if (dstDevice < 0 || dstDevice != srcDevice) {
-    fail(kDispatchInvalidResource);
-    return;
-  }
-
-  auto* stream = VulkanExecutionStream::defaultExecution(dstDevice);
-  if (stream == nullptr ||
-      !stream->enqueueCopy(dst, src, static_cast<VkDeviceSize>(bytes), 3)) {
-    fail(kDispatchSubmissionFailed);
-    return;
-  }
-  succeed();
 }
 
 bool dspMemPoolTrim(int deviceId, size_t minBytes) {

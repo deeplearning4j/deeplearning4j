@@ -20,121 +20,246 @@
 
 package org.eclipse.deeplearning4j.llm.generation.constraint;
 
-import java.util.HashMap;
+import java.util.Arrays;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.function.IntFunction;
 
 /**
- * A per-constraint-state cache that pre-computes, for each (emittedText, tokenId) pair,
- * whether that token is an allowed next step.
+ * A per-constraint-state cache of the piece-level allowed-token set: for one
+ * (constraint, emittedText, vocabSize) state, which token ids extend the emitted text.
  *
  * <h2>Cache key</h2>
- * <p>The cache is keyed on the emitted text string (v1 text-based automaton). For each
- * unique emitted-text key, a {@code boolean[vocabSize]} mask is computed and stored.
- * Tokens whose decoded piece is {@code null} or empty are marked as {@code false} by
- * default (they cannot advance any text-based constraint).</p>
+ * <p>The key is the constraint INSTANCE (identity), the emitted text and the vocabulary width.
+ * The constraint identity matters: {@link ConstraintMasker#enforceOutputBlockBudget} replaces the
+ * active constraint with a narrowed one over the same emitted text, and one cache may be shared
+ * by maskers over different constraints - a text-only key would serve the stale set of another
+ * automaton. Tokens whose decoded piece is {@code null} or empty are never allowed (they cannot
+ * advance any text-based constraint).</p>
  *
  * <h2>Cache sizing and eviction</h2>
  * <p>The cache is capped at {@value #MAX_ENTRIES} entries. When the cap is reached the
- * entire map is cleared (simple "clear on full" policy — adequate for v1 because text
- * grows monotonically during a single generation pass, so re-hits after a clear are
- * unlikely). This avoids the overhead of a true LRU structure while bounding memory
- * use.</p>
+ * entire map is cleared (simple "clear on full" policy: text grows monotonically during a
+ * single generation pass, so re-hits after a clear are unlikely).</p>
  *
- * <h2>Thread safety</h2>
- * <p>This class is <em>not</em> thread-safe. Each generation thread should use its own
- * {@code ConstraintVocabCache} instance.</p>
+ * <h2>Thread safety and prefetch</h2>
+ * <p>Thread-safe. {@link #prefetch} computes the set of the NEXT state on a shared daemon thread
+ * while the device runs the next forward pass; {@link #getAllowedTokens} joins a pending prefetch
+ * of the same key instead of recomputing it. The constraint must be pure (it is only read) and
+ * the piece lookup must be safe to call from another thread (for example a
+ * {@link ConstraintPieceTable}).</p>
  *
  * @author Eclipse Deeplearning4j Contributors
  */
 public class ConstraintVocabCache {
 
-    /** Maximum number of emitted-text keys stored before the cache is cleared. */
+    /** Maximum number of state keys stored before the cache is cleared. */
     static final int MAX_ENTRIES = 512;
 
-    /**
-     * Maps emitted-text snapshot → boolean[vocabSize] allowed-token mask.
-     * Package-private for testing.
-     */
-    final HashMap<String, boolean[]> cache = new HashMap<>();
+    /** One daemon thread for every cache: prefetch work is host-only and off the decode thread. */
+    private static final class PrefetchExecutor {
+        static final ExecutorService INSTANCE = Executors.newSingleThreadExecutor(runnable -> {
+            Thread thread = new Thread(runnable, "constraint-vocab-prefetch");
+            thread.setDaemon(true);
+            return thread;
+        });
+    }
+
+    /** Allowed set of one state: a dense flag per id plus the ascending allowed ids. */
+    static final class Entry {
+        final boolean[] allowed;
+        final int[] allowedIds;
+
+        Entry(boolean[] allowed, int[] allowedIds) {
+            this.allowed = allowed;
+            this.allowedIds = allowedIds;
+        }
+    }
+
+    private static final class Key {
+        private final TextConstraint constraint;
+        private final String emittedText;
+        private final int vocabSize;
+        private final int hash;
+
+        Key(TextConstraint constraint, String emittedText, int vocabSize) {
+            this.constraint = constraint;
+            this.emittedText = emittedText == null ? "" : emittedText;
+            this.vocabSize = vocabSize;
+            this.hash = (System.identityHashCode(constraint) * 31 + this.emittedText.hashCode()) * 31 + vocabSize;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            if (this == other) {
+                return true;
+            }
+            if (!(other instanceof Key)) {
+                return false;
+            }
+            Key key = (Key) other;
+            return constraint == key.constraint && vocabSize == key.vocabSize
+                    && emittedText.equals(key.emittedText);
+        }
+
+        @Override
+        public int hashCode() {
+            return hash;
+        }
+    }
+
+    private final ConcurrentHashMap<Key, CompletableFuture<Entry>> cache = new ConcurrentHashMap<>();
 
     /**
      * Returns a boolean array of length {@code vocabSize} where {@code result[id] == true}
      * means token {@code id} is an allowed continuation given {@code emittedText} under
-     * {@code constraint}.
-     *
-     * <p>The result is cached: subsequent calls with the same constraint state key
-     * ({@code emittedText}) return the cached array directly without re-evaluation.
-     * Callers must <em>not</em> mutate the returned array.</p>
-     *
-     * <p>Tokens whose piece (from {@code idToPiece}) is {@code null} or the empty string
-     * are always marked {@code false}; they cannot meaningfully extend any text-based
-     * constraint.</p>
+     * {@code constraint}. Cached per (constraint, emittedText, vocabSize); callers must
+     * <em>not</em> mutate the returned array.
      *
      * @param constraint  the active constraint; must be stateless / pure
-     * @param emittedText the text generated so far (used as the cache key)
+     * @param emittedText the text generated so far
      * @param vocabSize   total vocabulary size
      * @param idToPiece   function mapping token ID to its decoded piece; may return
      *                    {@code null} for out-of-vocabulary or special tokens
-     * @return an immutable view of the allowed-token mask (do not mutate)
+     * @return the allowed-token flags (do not mutate)
      */
     public boolean[] getAllowedTokens(
             TextConstraint constraint,
             String emittedText,
             int vocabSize,
             IntFunction<String> idToPiece) {
-
-        boolean[] cached = cache.get(emittedText);
-        if (cached != null) {
-            return cached;
-        }
-
-        // Evict if at capacity (simple clear-on-full strategy).
-        if (cache.size() >= MAX_ENTRIES) {
-            cache.clear();
-        }
-
-        boolean[] allowed = computeAllowedTokens(constraint, emittedText, vocabSize, idToPiece);
-        cache.put(emittedText, allowed);
-        return allowed;
+        return entry(constraint, emittedText, vocabSize, idToPiece).allowed;
     }
 
     /**
-     * Computes the allowed-token mask from scratch for the given state.
-     *
-     * @param constraint  the active constraint
-     * @param emittedText the text generated so far
-     * @param vocabSize   total vocabulary size
-     * @param idToPiece   token-ID to piece decoder
-     * @return a freshly allocated {@code boolean[vocabSize]}
+     * The ids {@link #getAllowedTokens} allows, ascending - lets a caller visit only the allowed
+     * ids instead of the whole vocabulary. Callers must not mutate the returned array.
      */
-    private static boolean[] computeAllowedTokens(
+    public int[] getAllowedTokenIds(
             TextConstraint constraint,
             String emittedText,
             int vocabSize,
             IntFunction<String> idToPiece) {
-
-        boolean[] allowed = new boolean[vocabSize];
-        for (int id = 0; id < vocabSize; id++) {
-            String piece = idToPiece.apply(id);
-            if (piece == null || piece.isEmpty()) {
-                // Null/empty pieces cannot advance a text-based constraint.
-                allowed[id] = false;
-            } else {
-                allowed[id] = constraint.canExtend(emittedText, piece);
-            }
-        }
-        return allowed;
+        return entry(constraint, emittedText, vocabSize, idToPiece).allowedIds;
     }
 
     /**
-     * Clears all cached entries.  Useful for resetting between generation calls.
+     * Start computing the allowed set of a state on the shared prefetch thread, unless it is
+     * cached or already pending. Returns immediately.
+     */
+    public void prefetch(
+            TextConstraint constraint,
+            String emittedText,
+            int vocabSize,
+            IntFunction<String> idToPiece) {
+        validate(constraint, vocabSize, idToPiece);
+        Key key = new Key(constraint, emittedText, vocabSize);
+        if (cache.containsKey(key)) {
+            return;
+        }
+        evictIfFull();
+        CompletableFuture<Entry> pending = new CompletableFuture<>();
+        if (cache.putIfAbsent(key, pending) != null) {
+            return;
+        }
+        try {
+            PrefetchExecutor.INSTANCE.execute(() -> complete(pending, key, idToPiece));
+        } catch (RuntimeException rejected) {
+            // The executor refused the task: compute on the caller's next lookup instead.
+            cache.remove(key, pending);
+        }
+    }
+
+    Entry entry(TextConstraint constraint, String emittedText, int vocabSize, IntFunction<String> idToPiece) {
+        validate(constraint, vocabSize, idToPiece);
+        Key key = new Key(constraint, emittedText, vocabSize);
+        CompletableFuture<Entry> existing = cache.get(key);
+        if (existing == null) {
+            evictIfFull();
+            CompletableFuture<Entry> created = new CompletableFuture<>();
+            existing = cache.putIfAbsent(key, created);
+            if (existing == null) {
+                complete(created, key, idToPiece);
+                existing = created;
+            }
+        }
+        try {
+            return existing.join();
+        } catch (CompletionException failure) {
+            cache.remove(key, existing);
+            Throwable cause = failure.getCause() != null ? failure.getCause() : failure;
+            if (cause instanceof RuntimeException) {
+                throw (RuntimeException) cause;
+            }
+            if (cause instanceof Error) {
+                throw (Error) cause;
+            }
+            throw new IllegalStateException("constraint vocabulary scan failed", cause);
+        }
+    }
+
+    private static void validate(TextConstraint constraint, int vocabSize, IntFunction<String> idToPiece) {
+        if (constraint == null) {
+            throw new IllegalArgumentException("constraint must not be null");
+        }
+        if (vocabSize < 0) {
+            throw new IllegalArgumentException("vocabSize must be >= 0; got: " + vocabSize);
+        }
+        if (idToPiece == null) {
+            throw new IllegalArgumentException("idToPiece must not be null");
+        }
+    }
+
+    private void evictIfFull() {
+        if (cache.size() >= MAX_ENTRIES) {
+            cache.clear();
+        }
+    }
+
+    private static void complete(CompletableFuture<Entry> target, Key key, IntFunction<String> idToPiece) {
+        try {
+            target.complete(computeAllowedTokens(key.constraint, key.emittedText, key.vocabSize, idToPiece));
+        } catch (Throwable failure) {
+            target.completeExceptionally(failure);
+        }
+    }
+
+    /**
+     * Computes the allowed set from scratch for the given state.
+     */
+    private static Entry computeAllowedTokens(
+            TextConstraint constraint,
+            String emittedText,
+            int vocabSize,
+            IntFunction<String> idToPiece) {
+        boolean[] allowed = new boolean[vocabSize];
+        int[] ids = new int[Math.min(vocabSize, 64)];
+        int count = 0;
+        for (int id = 0; id < vocabSize; id++) {
+            String piece = idToPiece.apply(id);
+            if (piece != null && !piece.isEmpty() && constraint.canExtend(emittedText, piece)) {
+                allowed[id] = true;
+                if (count == ids.length) {
+                    ids = Arrays.copyOf(ids, Math.min(vocabSize, Math.max(1, count * 2)));
+                }
+                ids[count++] = id;
+            }
+        }
+        return new Entry(allowed, count == ids.length ? ids : Arrays.copyOf(ids, count));
+    }
+
+    /**
+     * Clears all cached entries. Useful for resetting between generation calls.
      */
     public void clear() {
         cache.clear();
     }
 
     /**
-     * Returns the current number of entries held in the cache.
+     * Returns the current number of entries held in the cache (pending prefetches included).
      *
      * @return cache size
      */

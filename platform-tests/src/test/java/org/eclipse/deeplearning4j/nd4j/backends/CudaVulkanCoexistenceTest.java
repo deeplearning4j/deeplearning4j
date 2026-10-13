@@ -58,7 +58,9 @@ public class CudaVulkanCoexistenceTest {
                 : List.of(CUDA_BACKEND, VULKAN_BACKEND);
         List<DeviceDescriptor> cudaDevices = null;
         for (String className : loadOrder) {
-            Nd4jBackend backend = instantiateBackend(className);
+            // ServiceLoader lookup instantiates only the requested backend, so loadOrder is honoured
+            Nd4jBackend backend = RegisteredBackends.require(className,
+                    "the coexistence lane needs both nd4j-cuda and nd4j-vulkan on the classpath");
             assertTrue(backend.canRun(), className + " is present but cannot run on this hardware lane");
             List<DeviceDescriptor> devices = backend.discoverDevices();
             assertTrue(!devices.isEmpty(), className + " did not enumerate any native devices");
@@ -105,19 +107,24 @@ public class CudaVulkanCoexistenceTest {
             assertTritonAvailable(vulkanOps, "Vulkan");
         }
 
-        List<String> vulkanNames =
-                vulkanDeviceNames(vulkanOps, holder.getDeviceCount(DeviceType.VULKAN_GPU));
-        int hardwareVulkanDevice = firstHardwareVulkanDevice(vulkanNames);
+        int[] vulkanDeviceIds = VulkanTestDevices.deviceIds(vulkanOps);
+        List<String> vulkanNames = vulkanDeviceNames(vulkanOps, vulkanDeviceIds);
+        int hardwareVulkanDevice = firstHardwareVulkanDevice(vulkanDeviceIds, vulkanNames);
         if (Boolean.getBoolean("nd4j.coexistence.requireHardwareVulkan")) {
             assertTrue(hardwareVulkanDevice >= 0,
                     "The coexistence lane requires a hardware Vulkan device; enumerated "
                             + vulkanNames);
         }
-        int vulkanDevice = hardwareVulkanDevice >= 0 ? hardwareVulkanDevice : 0;
+        VulkanTestDevices.Selection vulkanSelection = VulkanTestDevices.select(vulkanOps);
+        assertNotNull(vulkanSelection, "Vulkan NativeOps reported no selectable device");
+        int vulkanDevice = hardwareVulkanDevice >= 0 ? hardwareVulkanDevice : vulkanSelection.deviceId();
+        // The CUDA device under test is the one ND4J's device arbitration made current here.
+        int cudaDevice = cudaOps.getDevice();
+        assertTrue(cudaDevice >= 0, "CUDA NativeOps reported no current device");
 
         for (String className : loadOrder) {
             if (CUDA_BACKEND.equals(className)) {
-                executeAddKernel(cudaOps, 0, "CUDA");
+                executeAddKernel(cudaOps, cudaDevice, "CUDA");
             } else {
                 executeAddKernel(vulkanOps, vulkanDevice, "Vulkan");
             }
@@ -130,18 +137,18 @@ public class CudaVulkanCoexistenceTest {
                         + "on a coexistence lane that requires it");
     }
 
-    private static List<String> vulkanDeviceNames(NativeOps nativeOps, int deviceCount) {
-        List<String> names = new ArrayList<>(deviceCount);
-        for (int i = 0; i < deviceCount; i++) {
-            names.add(nativeOps.getDeviceName(i));
+    private static List<String> vulkanDeviceNames(NativeOps nativeOps, int[] deviceIds) {
+        List<String> names = new ArrayList<>(deviceIds.length);
+        for (int deviceId : deviceIds) {
+            names.add(nativeOps.getDeviceName(deviceId));
         }
         return names;
     }
 
-    private static int firstHardwareVulkanDevice(List<String> names) {
-        for (int i = 0; i < names.size(); i++) {
+    private static int firstHardwareVulkanDevice(int[] deviceIds, List<String> names) {
+        for (int i = 0; i < deviceIds.length; i++) {
             if (isHardwareVulkanDevice(names.get(i))) {
-                return i;
+                return deviceIds[i];
             }
         }
         return -1;
@@ -266,17 +273,5 @@ public class CudaVulkanCoexistenceTest {
                 && !normalized.contains("lavapipe")
                 && !normalized.contains("swiftshader")
                 && !normalized.contains("software");
-    }
-
-    private static Nd4jBackend instantiateBackend(String className) {
-        try {
-            ClassLoader classLoader = Thread.currentThread().getContextClassLoader();
-            return Class.forName(className, true, classLoader)
-                    .asSubclass(Nd4jBackend.class)
-                    .getDeclaredConstructor()
-                    .newInstance();
-        } catch (ReflectiveOperationException e) {
-            throw new AssertionError("Could not initialize backend " + className, e);
-        }
     }
 }

@@ -22,13 +22,6 @@
 #include <system/common.h>
 #include <array/DataBuffer.h>  // for tl_graphExecutionActive, tl_dspReplayActive, tl_dspExecutionStream externs
 
-#ifdef SD_CUDA
-#include <cuda_runtime.h>
-
-// tl_dspGapStream is defined in NativeDynamicShapePlan_gpubackend.cu;
-// we need the extern declaration here for the DspThreadState RAII guard.
-extern thread_local cudaStream_t tl_dspGapStream;
-
 namespace sd {
 namespace graph {
 
@@ -111,6 +104,19 @@ class DspGraphActiveGuard {
   bool previous_;
 };
 
+}  // namespace graph
+}  // namespace sd
+
+#ifdef SD_CUDA
+#include <cuda_runtime.h>
+
+// tl_dspGapStream is defined in NativeDynamicShapePlan_gpubackend.cu;
+// we need the extern declaration here for the DspThreadState RAII guard.
+extern thread_local cudaStream_t tl_dspGapStream;
+
+namespace sd {
+namespace graph {
+
 /**
  * Combined RAII guard for the full DSP thread-local state during replay.
  *
@@ -170,29 +176,13 @@ class DspThreadState {
 }  // namespace graph
 }  // namespace sd
 
-#else  // !SD_CUDA — CPU build: no-op guards
+#else  // !SD_CUDA
 
 namespace sd {
 namespace graph {
 
-class DspReplayGuard {
- public:
-  explicit DspReplayGuard(bool) {}
-  ~DspReplayGuard() = default;
-  DspReplayGuard(const DspReplayGuard&) = delete;
-  DspReplayGuard& operator=(const DspReplayGuard&) = delete;
-  bool previous() const { return false; }
-};
-
-class DspGraphActiveGuard {
- public:
-  explicit DspGraphActiveGuard(bool) {}
-  ~DspGraphActiveGuard() = default;
-  DspGraphActiveGuard(const DspGraphActiveGuard&) = delete;
-  DspGraphActiveGuard& operator=(const DspGraphActiveGuard&) = delete;
-  bool previous() const { return false; }
-};
-
+// The replay and graph-execution flags exist on every backend, so their guards above are shared. DspThreadState
+// also swaps the CUDA execution and gap streams (tl_dspGapStream exists only in CUDA builds) and stays a no-op here.
 class DspThreadState {
  public:
   DspThreadState(void* = nullptr, void* = nullptr, bool = false, bool = false) {}

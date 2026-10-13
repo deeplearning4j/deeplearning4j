@@ -50,11 +50,10 @@ import java.util.List;
  * @author raver119@gmail.com
  */
 public class CudaOpContext extends BaseOpContext implements OpContext, Deallocatable {
-    // we might want to have configurable
-    private NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
-    private volatile OpaqueContext context = nativeOps.createGraphContext(1);
-    // Track whether close() was already called to prevent double-free
-    private volatile boolean closed = false;
+    // The native context carries its owner so arrays read back from it can be resolved.
+    private final NativeBufferOwner backendOwner = OpaqueDataBuffer.primaryOwner();
+    private final NativeOps nativeOps = backendOwner.nativeOps();
+    private volatile OpaqueContext context = OpaqueContext.create(backendOwner, 1);
     private final transient long id = Nd4j.getDeallocatorService().nextValue();
     public final static long BASE_CUDA_OP_CONTEXT_OFFSET = RandomUtils.nextLong();
     private long deallocationId;
@@ -102,9 +101,8 @@ public class CudaOpContext extends BaseOpContext implements OpContext, Deallocat
                 inputOpaqueArrayRefs.clear();
                 outputOpaqueArrayRefs.clear();
                 Nd4j.getDeallocatorService().getReferenceMap().remove(this.deallocationId);
-                if (context != null && !context.isNull()) {
-                    nativeOps.deleteGraphContext(context);
-                    context.setNull();
+                if (context != null) {
+                    context.close();
                 }
             } finally {
                 closed = true;
@@ -255,7 +253,7 @@ public class CudaOpContext extends BaseOpContext implements OpContext, Deallocat
 
     @Override
     public int numIntermediateResults() {
-        return Nd4j.getNativeOps().numIntermediateResults(context);
+        return nativeOps.numIntermediateResults(context);
     }
 
     @Override
@@ -263,7 +261,7 @@ public class CudaOpContext extends BaseOpContext implements OpContext, Deallocat
         if(arr == null) {
             throw new IllegalArgumentException("Unable to set intermediate result for index " + index + " with null array");
         }
-        Nd4j.getNativeOps().setIntermediateResult(
+        nativeOps.setIntermediateResult(
                 context,
                 index,
                 arr.data().opaqueBuffer(),
@@ -299,7 +297,7 @@ public class CudaOpContext extends BaseOpContext implements OpContext, Deallocat
 
     @Override
     public void addIntermediateResult(INDArray arr) {
-        Nd4j.getNativeOps().pushIntermediateResult(context,
+        nativeOps.pushIntermediateResult(context,
                 arr.data().opaqueBuffer(),
                 arr.shapeInfoDataBuffer().opaqueBuffer(),
                 arr.offset());

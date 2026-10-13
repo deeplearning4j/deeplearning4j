@@ -37,8 +37,10 @@ namespace graph {
  * NVRTC GPU compiler backend for the native plan executor.
  *
  * Generates CUDA C source code for fused element-wise chains at runtime,
- * compiles with NVRTC (nvrtcCompileProgram), and loads the resulting PTX
- * via the CUDA Driver API. No external dependencies beyond the CUDA toolkit.
+ * compiles with NVRTC (nvrtcCompileProgram) to CUBIN for the device's sm_XX,
+ * and loads it via the CUDA Driver API. No external dependencies beyond the
+ * CUDA toolkit. Math matches eager libnd4j (NvrtcEagerMath.h); operands may be
+ * broadcast or strided views (shared JIT ABI in JitGraphBackendCommon.h).
  *
  * Dispatch priority: Triton -> NVRTC -> PTX -> CUDA Graphs -> slot-by-slot
  */
@@ -55,6 +57,7 @@ class NvrtcGraphBackend : public GraphBackend {
       const GraphBackendRequest& request) const override {
     auto policy = GraphBackend::planningPolicy(request);
     policy.requiresPlatformReplayHandle = true;
+    policy.requiresCaptureSafeNativeRanges = true;
     policy.artifactKind = GraphBackendArtifactKind::PLATFORM_REPLAY_REQUIRED;
     return policy;
   }
@@ -84,10 +87,12 @@ class NvrtcGraphBackend : public GraphBackend {
   std::mutex cacheMtx_;
   std::vector<CompilationAuditEntry> lastCompilationAudit_;
 
-  // Generate CUDA C source for a fused element-wise chain
+  // Generate CUDA C source for a fused element-wise chain following the shared
+  // JIT kernel ABI (JitGraphBackendCommon.h): every planned output is written,
+  // every operand is addressed through its own strides with 64-bit indices.
+  // Fills result.argMap from the plan. Returns "" when an op has no lowering.
   std::string generateCudaSource(NativeSlot* slots, int startSlot, int endSlot,
-                                  NDArray** externalInputs, int numExternalInputs,
-                                  NDArray** outputSlots, int totalOutputSlots,
+                                  const JitSegmentPlan& plan,
                                   JitCompiledKernel& result);
 
   // Get compute capability string for current device

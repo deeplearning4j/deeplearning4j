@@ -907,7 +907,7 @@ public class NDNN {
    * @param input Input array (NUMERIC type)
    * @param inverted Whether dropout should be inverted or not.
    * @param seed the seed for dropout
-   * @param probabilityValue the chance of dropping a value to 0. Maybe interpreted as 1 - p if inverted is true.
+   * @param probabilityValue the probability of KEEPING a value (dropped values become 0; kept values are not rescaled). If inverted is true the keep probability is 1 - probabilityValue.
    * @return output Output (NUMERIC type)
    */
   public INDArray dropout(INDArray input, boolean inverted, int seed, double probabilityValue) {
@@ -931,7 +931,7 @@ public class NDNN {
    *
    * @param input Input array (NUMERIC type)
    * @param inverted Whether dropout should be inverted or not.
-   * @param probabilityValue the chance of dropping a value to 0. Maybe interpreted as 1 - p if inverted is true.
+   * @param probabilityValue the probability of KEEPING a value (dropped values become 0; kept values are not rescaled). If inverted is true the keep probability is 1 - probabilityValue.
    * @return output Output (NUMERIC type)
    */
   public INDArray dropout(INDArray input, boolean inverted, double probabilityValue) {
@@ -2041,12 +2041,12 @@ public class NDNN {
    *
    * @param input Key or value tensor to quantize (NUMERIC type)
    * @param quantType Quantization type
-   * @param groupSize Group size for quantization
+   * @param inlineScale Row-inline layout: each output row holds its quantized values followed by its float32 scale (INT8/FP8 only)
    * @return output Quantized tensor (NUMERIC type)
    */
-  public INDArray kvCacheQuantize(INDArray input, int quantType, int groupSize) {
+  public INDArray kvCacheQuantize(INDArray input, int quantType, boolean inlineScale) {
     NDValidation.validateNumerical("kvCacheQuantize", "input", input);
-    INDArray[] __tmp = Nd4j.exec(new KVCacheQuantize(input, quantType, groupSize));
+    INDArray[] __tmp = Nd4j.exec(new KVCacheQuantize(input, quantType, inlineScale));
     try {
       return __tmp[0];
     } finally {

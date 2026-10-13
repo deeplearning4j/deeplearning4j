@@ -20,9 +20,6 @@
 #define LIBND4J_GRAPH_ANALYSIS_UTILS_H
 
 #include <config.h>
-
-#if defined(SD_CUDA) || defined(HAVE_MLIR) || HAVE_TRITON || HAVE_MLX
-
 #include <graph/NativeDynamicShapePlan.h>
 #include <graph/SegmentAnalysisTypes.h>
 
@@ -62,5 +59,4 @@ class GraphAnalysisUtils {
 }  // namespace graph
 }  // namespace sd
 
-#endif  // defined(SD_CUDA) || defined(HAVE_MLIR) || HAVE_TRITON || HAVE_MLX
 #endif  // LIBND4J_GRAPH_ANALYSIS_UTILS_H

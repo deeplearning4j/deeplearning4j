@@ -219,12 +219,12 @@ public class LibNd4jNativeTestRunner {
         // Parse results for detailed reporting
         if (Files.exists(xmlPath)) {
             GTestResults gtestResults = GTestResultParser.parseXmlFile(xmlPath);
-            log.info("{}: {} tests, {} passed, {} failed in {:.3f}s",
+            log.info("{}: {} tests, {} passed, {} failed in {}s",
                 suiteName,
                 gtestResults.getTotalTestCount(),
                 gtestResults.getTotalTestCount() - gtestResults.getTotalFailureCount(),
                 gtestResults.getTotalFailureCount(),
-                result.getDurationMs() / 1000.0);
+                String.format("%.3f", result.getDurationMs() / 1000.0));
         }
 
         assertTrue(result.isPassed(),

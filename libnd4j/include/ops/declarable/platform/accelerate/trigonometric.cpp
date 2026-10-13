@@ -18,7 +18,17 @@
 
 //
 // Apple Accelerate framework - Trigonometric functions
-// Uses vForce for optimized sin, cos, tan, asin, acos, atan, sinh, cosh
+// Uses vForce for sin, cos, tan, asin, acos, atan, sinh, cosh, atanh, asinh, acosh.
+// These are legacy transform-strict ops (no declarable op carries these names), so
+// they register by (TRANSFORM_STRICT, opNum) and are reached from NativeOpExecutioner
+// via tryInvokeHelperLegacy. The native ops evaluate the same libm functions
+// (platformmath.h p_*), FLOAT32/DOUBLE only, so no element needs a native fix-up.
+//
+// vForce is single-threaded while the native transform runs on up to
+// maxMasterThreads threads, so every helper runs vForce block by block on the native
+// thread count (legacyedges::fusedUnary), and the CHECK admits only arrays whose
+// per-thread share is large enough for the vForce saving to beat the dispatch cost
+// (kAccelerateTrigMinElementsPerThread, accelerateUtils.h).
 //
 
 #include <ops/declarable/PlatformHelper.h>
@@ -26,6 +36,7 @@
 #include <system/platform_boilerplate.h>
 
 #include "accelerateUtils.h"
+#include <ops/declarable/platform/legacy_transform_edges.h>
 
 #ifdef HAVE_ACCELERATE
 
@@ -33,356 +44,168 @@ namespace sd {
 namespace ops {
 namespace platforms {
 
-//==============================================================================
-// SIN - Sine function
-//==============================================================================
-
-PLATFORM_IMPL(sin, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    const int n = static_cast<int>(x->lengthOf());
-
-    if (x->dataType() == DataType::FLOAT32) {
-        vvsinf(z->bufferAsT<float>(), x->bufferAsT<float>(), &n);
-    } else if (x->dataType() == DataType::DOUBLE) {
-        vvsin(z->bufferAsT<double>(), x->bufferAsT<double>(), &n);
-    }
-
-    return Status::OK;
+// vForce and libm agree on the whole domain for these functions: nothing is recomputed natively.
+template <template <typename> class NativeOp>
+static void vforceTrig(NDArray& x, NDArray& z, void (*vendorFloat)(float*, const float*, const int*),
+                       void (*vendorDouble)(double*, const double*, const int*)) {
+    legacyedges::fusedUnary<NativeOp>(x, z, vendorFloat, vendorDouble, [](auto) { return true; });
 }
 
-PLATFORM_CHECK(sin, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    Requirements reqs("SIN ACCELERATE");
+static bool vforceTrigUsable(const char* name, sd::graph::Context& block, NDArray* x, NDArray* z) {
+    Requirements reqs(name);
     accelerateUtils::checkAccelerateRequirements(reqs, block, x, z);
     reqs.expectTrue(accelerateUtils::isContiguous(*x), EWS_MSG_INPUT0);
     reqs.expectTrue(accelerateUtils::isContiguous(*z), EWS_MSG_OUTPUT0);
     reqs.expectTrue(accelerateUtils::isAccelerateSupported(x->dataType()), TYPE_MSG_INPUT0);
+    reqs.expectEq(makeInfoVariable(z->dataType(), TYPE_MSG_OUTPUT0), x->dataType());
+    reqs.expectGreaterEq(makeInfoVariable(accelerateElementsPerNativeThread(x->lengthOf(), sd::env_maxMasterThreads()),
+                                          "elementsPerNativeThread"),
+                         kAccelerateTrigMinElementsPerThread);
+    reqs.logTheSuccess();
+    return reqs;
+}
 
-    return reqs.ok();
+//==============================================================================
+// SIN - Sine function
+//==============================================================================
+
+PLATFORM_TRANSFORM_STRICT_IMPL(Sin, ENGINE_ACCELERATE) {
+    vforceTrig<simdOps::Sin>(*INPUT_VARIABLE(0), *OUTPUT_VARIABLE(0), vvsinf, vvsin);
+    return Status::OK;
+}
+
+PLATFORM_TRANSFORM_STRICT_CHECK(Sin, ENGINE_ACCELERATE) {
+    return vforceTrigUsable("SIN ACCELERATE", block, INPUT_VARIABLE(0), OUTPUT_VARIABLE(0));
 }
 
 //==============================================================================
 // COS - Cosine function
 //==============================================================================
 
-PLATFORM_IMPL(cos, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    const int n = static_cast<int>(x->lengthOf());
-
-    if (x->dataType() == DataType::FLOAT32) {
-        vvcosf(z->bufferAsT<float>(), x->bufferAsT<float>(), &n);
-    } else if (x->dataType() == DataType::DOUBLE) {
-        vvcos(z->bufferAsT<double>(), x->bufferAsT<double>(), &n);
-    }
-
+PLATFORM_TRANSFORM_STRICT_IMPL(Cosine, ENGINE_ACCELERATE) {
+    vforceTrig<simdOps::Cosine>(*INPUT_VARIABLE(0), *OUTPUT_VARIABLE(0), vvcosf, vvcos);
     return Status::OK;
 }
 
-PLATFORM_CHECK(cos, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    Requirements reqs("COS ACCELERATE");
-    accelerateUtils::checkAccelerateRequirements(reqs, block, x, z);
-    reqs.expectTrue(accelerateUtils::isContiguous(*x), EWS_MSG_INPUT0);
-    reqs.expectTrue(accelerateUtils::isContiguous(*z), EWS_MSG_OUTPUT0);
-    reqs.expectTrue(accelerateUtils::isAccelerateSupported(x->dataType()), TYPE_MSG_INPUT0);
-
-    return reqs.ok();
+PLATFORM_TRANSFORM_STRICT_CHECK(Cosine, ENGINE_ACCELERATE) {
+    return vforceTrigUsable("COS ACCELERATE", block, INPUT_VARIABLE(0), OUTPUT_VARIABLE(0));
 }
 
 //==============================================================================
 // TAN - Tangent function
 //==============================================================================
 
-PLATFORM_IMPL(tan, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    const int n = static_cast<int>(x->lengthOf());
-
-    if (x->dataType() == DataType::FLOAT32) {
-        vvtanf(z->bufferAsT<float>(), x->bufferAsT<float>(), &n);
-    } else if (x->dataType() == DataType::DOUBLE) {
-        vvtan(z->bufferAsT<double>(), x->bufferAsT<double>(), &n);
-    }
-
+PLATFORM_TRANSFORM_STRICT_IMPL(Tan, ENGINE_ACCELERATE) {
+    vforceTrig<simdOps::Tan>(*INPUT_VARIABLE(0), *OUTPUT_VARIABLE(0), vvtanf, vvtan);
     return Status::OK;
 }
 
-PLATFORM_CHECK(tan, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    Requirements reqs("TAN ACCELERATE");
-    accelerateUtils::checkAccelerateRequirements(reqs, block, x, z);
-    reqs.expectTrue(accelerateUtils::isContiguous(*x), EWS_MSG_INPUT0);
-    reqs.expectTrue(accelerateUtils::isContiguous(*z), EWS_MSG_OUTPUT0);
-    reqs.expectTrue(accelerateUtils::isAccelerateSupported(x->dataType()), TYPE_MSG_INPUT0);
-
-    return reqs.ok();
+PLATFORM_TRANSFORM_STRICT_CHECK(Tan, ENGINE_ACCELERATE) {
+    return vforceTrigUsable("TAN ACCELERATE", block, INPUT_VARIABLE(0), OUTPUT_VARIABLE(0));
 }
 
 //==============================================================================
 // ASIN - Arc sine (inverse sine)
 //==============================================================================
 
-PLATFORM_IMPL(asin, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    const int n = static_cast<int>(x->lengthOf());
-
-    if (x->dataType() == DataType::FLOAT32) {
-        vvasinf(z->bufferAsT<float>(), x->bufferAsT<float>(), &n);
-    } else if (x->dataType() == DataType::DOUBLE) {
-        vvasin(z->bufferAsT<double>(), x->bufferAsT<double>(), &n);
-    }
-
+PLATFORM_TRANSFORM_STRICT_IMPL(ASin, ENGINE_ACCELERATE) {
+    vforceTrig<simdOps::ASin>(*INPUT_VARIABLE(0), *OUTPUT_VARIABLE(0), vvasinf, vvasin);
     return Status::OK;
 }
 
-PLATFORM_CHECK(asin, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    Requirements reqs("ASIN ACCELERATE");
-    accelerateUtils::checkAccelerateRequirements(reqs, block, x, z);
-    reqs.expectTrue(accelerateUtils::isContiguous(*x), EWS_MSG_INPUT0);
-    reqs.expectTrue(accelerateUtils::isContiguous(*z), EWS_MSG_OUTPUT0);
-    reqs.expectTrue(accelerateUtils::isAccelerateSupported(x->dataType()), TYPE_MSG_INPUT0);
-
-    return reqs.ok();
+PLATFORM_TRANSFORM_STRICT_CHECK(ASin, ENGINE_ACCELERATE) {
+    return vforceTrigUsable("ASIN ACCELERATE", block, INPUT_VARIABLE(0), OUTPUT_VARIABLE(0));
 }
 
 //==============================================================================
 // ACOS - Arc cosine (inverse cosine)
 //==============================================================================
 
-PLATFORM_IMPL(acos, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    const int n = static_cast<int>(x->lengthOf());
-
-    if (x->dataType() == DataType::FLOAT32) {
-        vvacosf(z->bufferAsT<float>(), x->bufferAsT<float>(), &n);
-    } else if (x->dataType() == DataType::DOUBLE) {
-        vvacos(z->bufferAsT<double>(), x->bufferAsT<double>(), &n);
-    }
-
+PLATFORM_TRANSFORM_STRICT_IMPL(ACos, ENGINE_ACCELERATE) {
+    vforceTrig<simdOps::ACos>(*INPUT_VARIABLE(0), *OUTPUT_VARIABLE(0), vvacosf, vvacos);
     return Status::OK;
 }
 
-PLATFORM_CHECK(acos, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    Requirements reqs("ACOS ACCELERATE");
-    accelerateUtils::checkAccelerateRequirements(reqs, block, x, z);
-    reqs.expectTrue(accelerateUtils::isContiguous(*x), EWS_MSG_INPUT0);
-    reqs.expectTrue(accelerateUtils::isContiguous(*z), EWS_MSG_OUTPUT0);
-    reqs.expectTrue(accelerateUtils::isAccelerateSupported(x->dataType()), TYPE_MSG_INPUT0);
-
-    return reqs.ok();
+PLATFORM_TRANSFORM_STRICT_CHECK(ACos, ENGINE_ACCELERATE) {
+    return vforceTrigUsable("ACOS ACCELERATE", block, INPUT_VARIABLE(0), OUTPUT_VARIABLE(0));
 }
 
 //==============================================================================
 // ATAN - Arc tangent (inverse tangent)
 //==============================================================================
 
-PLATFORM_IMPL(atan, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    const int n = static_cast<int>(x->lengthOf());
-
-    if (x->dataType() == DataType::FLOAT32) {
-        vvatanf(z->bufferAsT<float>(), x->bufferAsT<float>(), &n);
-    } else if (x->dataType() == DataType::DOUBLE) {
-        vvatan(z->bufferAsT<double>(), x->bufferAsT<double>(), &n);
-    }
-
+PLATFORM_TRANSFORM_STRICT_IMPL(ATan, ENGINE_ACCELERATE) {
+    vforceTrig<simdOps::ATan>(*INPUT_VARIABLE(0), *OUTPUT_VARIABLE(0), vvatanf, vvatan);
     return Status::OK;
 }
 
-PLATFORM_CHECK(atan, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    Requirements reqs("ATAN ACCELERATE");
-    accelerateUtils::checkAccelerateRequirements(reqs, block, x, z);
-    reqs.expectTrue(accelerateUtils::isContiguous(*x), EWS_MSG_INPUT0);
-    reqs.expectTrue(accelerateUtils::isContiguous(*z), EWS_MSG_OUTPUT0);
-    reqs.expectTrue(accelerateUtils::isAccelerateSupported(x->dataType()), TYPE_MSG_INPUT0);
-
-    return reqs.ok();
+PLATFORM_TRANSFORM_STRICT_CHECK(ATan, ENGINE_ACCELERATE) {
+    return vforceTrigUsable("ATAN ACCELERATE", block, INPUT_VARIABLE(0), OUTPUT_VARIABLE(0));
 }
 
 //==============================================================================
 // SINH - Hyperbolic sine
 //==============================================================================
 
-PLATFORM_IMPL(sinh, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    const int n = static_cast<int>(x->lengthOf());
-
-    if (x->dataType() == DataType::FLOAT32) {
-        vvsinhf(z->bufferAsT<float>(), x->bufferAsT<float>(), &n);
-    } else if (x->dataType() == DataType::DOUBLE) {
-        vvsinh(z->bufferAsT<double>(), x->bufferAsT<double>(), &n);
-    }
-
+PLATFORM_TRANSFORM_STRICT_IMPL(Sinh, ENGINE_ACCELERATE) {
+    vforceTrig<simdOps::Sinh>(*INPUT_VARIABLE(0), *OUTPUT_VARIABLE(0), vvsinhf, vvsinh);
     return Status::OK;
 }
 
-PLATFORM_CHECK(sinh, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    Requirements reqs("SINH ACCELERATE");
-    accelerateUtils::checkAccelerateRequirements(reqs, block, x, z);
-    reqs.expectTrue(accelerateUtils::isContiguous(*x), EWS_MSG_INPUT0);
-    reqs.expectTrue(accelerateUtils::isContiguous(*z), EWS_MSG_OUTPUT0);
-    reqs.expectTrue(accelerateUtils::isAccelerateSupported(x->dataType()), TYPE_MSG_INPUT0);
-
-    return reqs.ok();
+PLATFORM_TRANSFORM_STRICT_CHECK(Sinh, ENGINE_ACCELERATE) {
+    return vforceTrigUsable("SINH ACCELERATE", block, INPUT_VARIABLE(0), OUTPUT_VARIABLE(0));
 }
 
 //==============================================================================
 // COSH - Hyperbolic cosine
 //==============================================================================
 
-PLATFORM_IMPL(cosh, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    const int n = static_cast<int>(x->lengthOf());
-
-    if (x->dataType() == DataType::FLOAT32) {
-        vvcoshf(z->bufferAsT<float>(), x->bufferAsT<float>(), &n);
-    } else if (x->dataType() == DataType::DOUBLE) {
-        vvcosh(z->bufferAsT<double>(), x->bufferAsT<double>(), &n);
-    }
-
+PLATFORM_TRANSFORM_STRICT_IMPL(Cosh, ENGINE_ACCELERATE) {
+    vforceTrig<simdOps::Cosh>(*INPUT_VARIABLE(0), *OUTPUT_VARIABLE(0), vvcoshf, vvcosh);
     return Status::OK;
 }
 
-PLATFORM_CHECK(cosh, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    Requirements reqs("COSH ACCELERATE");
-    accelerateUtils::checkAccelerateRequirements(reqs, block, x, z);
-    reqs.expectTrue(accelerateUtils::isContiguous(*x), EWS_MSG_INPUT0);
-    reqs.expectTrue(accelerateUtils::isContiguous(*z), EWS_MSG_OUTPUT0);
-    reqs.expectTrue(accelerateUtils::isAccelerateSupported(x->dataType()), TYPE_MSG_INPUT0);
-
-    return reqs.ok();
+PLATFORM_TRANSFORM_STRICT_CHECK(Cosh, ENGINE_ACCELERATE) {
+    return vforceTrigUsable("COSH ACCELERATE", block, INPUT_VARIABLE(0), OUTPUT_VARIABLE(0));
 }
 
 //==============================================================================
 // ATANH - Inverse hyperbolic tangent
 //==============================================================================
 
-PLATFORM_IMPL(atanh, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    const int n = static_cast<int>(x->lengthOf());
-
-    if (x->dataType() == DataType::FLOAT32) {
-        vvatanhf(z->bufferAsT<float>(), x->bufferAsT<float>(), &n);
-    } else if (x->dataType() == DataType::DOUBLE) {
-        vvatanh(z->bufferAsT<double>(), x->bufferAsT<double>(), &n);
-    }
-
+PLATFORM_TRANSFORM_STRICT_IMPL(ATanh, ENGINE_ACCELERATE) {
+    vforceTrig<simdOps::ATanh>(*INPUT_VARIABLE(0), *OUTPUT_VARIABLE(0), vvatanhf, vvatanh);
     return Status::OK;
 }
 
-PLATFORM_CHECK(atanh, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    Requirements reqs("ATANH ACCELERATE");
-    accelerateUtils::checkAccelerateRequirements(reqs, block, x, z);
-    reqs.expectTrue(accelerateUtils::isContiguous(*x), EWS_MSG_INPUT0);
-    reqs.expectTrue(accelerateUtils::isContiguous(*z), EWS_MSG_OUTPUT0);
-    reqs.expectTrue(accelerateUtils::isAccelerateSupported(x->dataType()), TYPE_MSG_INPUT0);
-
-    return reqs.ok();
+PLATFORM_TRANSFORM_STRICT_CHECK(ATanh, ENGINE_ACCELERATE) {
+    return vforceTrigUsable("ATANH ACCELERATE", block, INPUT_VARIABLE(0), OUTPUT_VARIABLE(0));
 }
 
 //==============================================================================
 // ASINH - Inverse hyperbolic sine
 //==============================================================================
 
-PLATFORM_IMPL(asinh, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    const int n = static_cast<int>(x->lengthOf());
-
-    if (x->dataType() == DataType::FLOAT32) {
-        vvasinhf(z->bufferAsT<float>(), x->bufferAsT<float>(), &n);
-    } else if (x->dataType() == DataType::DOUBLE) {
-        vvasinh(z->bufferAsT<double>(), x->bufferAsT<double>(), &n);
-    }
-
+PLATFORM_TRANSFORM_STRICT_IMPL(ASinh, ENGINE_ACCELERATE) {
+    vforceTrig<simdOps::ASinh>(*INPUT_VARIABLE(0), *OUTPUT_VARIABLE(0), vvasinhf, vvasinh);
     return Status::OK;
 }
 
-PLATFORM_CHECK(asinh, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    Requirements reqs("ASINH ACCELERATE");
-    accelerateUtils::checkAccelerateRequirements(reqs, block, x, z);
-    reqs.expectTrue(accelerateUtils::isContiguous(*x), EWS_MSG_INPUT0);
-    reqs.expectTrue(accelerateUtils::isContiguous(*z), EWS_MSG_OUTPUT0);
-    reqs.expectTrue(accelerateUtils::isAccelerateSupported(x->dataType()), TYPE_MSG_INPUT0);
-
-    return reqs.ok();
+PLATFORM_TRANSFORM_STRICT_CHECK(ASinh, ENGINE_ACCELERATE) {
+    return vforceTrigUsable("ASINH ACCELERATE", block, INPUT_VARIABLE(0), OUTPUT_VARIABLE(0));
 }
 
 //==============================================================================
 // ACOSH - Inverse hyperbolic cosine
 //==============================================================================
 
-PLATFORM_IMPL(acosh, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    const int n = static_cast<int>(x->lengthOf());
-
-    if (x->dataType() == DataType::FLOAT32) {
-        vvacoshf(z->bufferAsT<float>(), x->bufferAsT<float>(), &n);
-    } else if (x->dataType() == DataType::DOUBLE) {
-        vvacosh(z->bufferAsT<double>(), x->bufferAsT<double>(), &n);
-    }
-
+PLATFORM_TRANSFORM_STRICT_IMPL(ACosh, ENGINE_ACCELERATE) {
+    vforceTrig<simdOps::ACosh>(*INPUT_VARIABLE(0), *OUTPUT_VARIABLE(0), vvacoshf, vvacosh);
     return Status::OK;
 }
 
-PLATFORM_CHECK(acosh, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    Requirements reqs("ACOSH ACCELERATE");
-    accelerateUtils::checkAccelerateRequirements(reqs, block, x, z);
-    reqs.expectTrue(accelerateUtils::isContiguous(*x), EWS_MSG_INPUT0);
-    reqs.expectTrue(accelerateUtils::isContiguous(*z), EWS_MSG_OUTPUT0);
-    reqs.expectTrue(accelerateUtils::isAccelerateSupported(x->dataType()), TYPE_MSG_INPUT0);
-
-    return reqs.ok();
+PLATFORM_TRANSFORM_STRICT_CHECK(ACosh, ENGINE_ACCELERATE) {
+    return vforceTrigUsable("ACOSH ACCELERATE", block, INPUT_VARIABLE(0), OUTPUT_VARIABLE(0));
 }
 
 }  // namespace platforms

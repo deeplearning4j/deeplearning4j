@@ -24,156 +24,104 @@
 #include <ops/declarable/headers/parity_ops.h>
 #include <ops/declarable/helpers/top_k.h>
 
+#include <algorithm>
+#include <numeric>
+#include <vector>
+
 #include "ops/specials.h"
 #if NOT_EXCLUDED(OP_top_k)
 namespace sd {
 namespace ops {
 namespace helpers {
 
-template <typename T>
+// Deterministic top_k (contract: helpers/top_k.h). Rows are independent and processed in parallel;
+// each row ranks its column positions with the strict total order topKRanksBefore (ties -> lower
+// index, NaN above everything), keeps the k best (std::partial_sort over a strict total order is
+// fully determined), and for sorted == false re-emits that same set in ascending index order.
+// All reads/writes are stride-derived, so offset/stepped/F-order views are handled directly.
+template <typename X, typename Y>
 static sd::Status topKFunctor_(NDArray* input, NDArray* values, NDArray* indices, const sd::LongType k,
                                bool needSort) {
-  sd::LongType width = input->sizeAt(-1);
-  sd::LongType lastDim = input->rankOf() - 1;
-  std::vector<sd::LongType> dimsToExclude(input->rankOf() - 1);
-  for (size_t d = 0; d < dimsToExclude.size(); ++d) dimsToExclude[d] = d;
+  const sd::LongType rank = input->rankOf();
+  if (rank < 1) THROW_EXCEPTION("top_k: input must have rank >= 1");
+  const sd::LongType width = input->sizeAt(-1);
+  if (input->isEmpty() || width == 0) return sd::Status::OK;
+  if (k <= 0 || k > width) THROW_EXCEPTION("top_k: k must be in [1, input.sizeAt(-1)]");
+  const sd::LongType numRows = input->lengthOf() / width;
+  const sd::LongType outerRank = rank - 1;
 
-  const sd::LongType numOfSubArrs = ShapeUtils::getNumOfSubArrs(input->shapeInfo(), dimsToExclude);
+  const X* x = input->bufferAsT<X>();
+  const sd::LongType* xShape = shape::shapeOf(input->shapeInfo());
+  const sd::LongType* xStride = shape::stride(input->shapeInfo());
+  const sd::LongType xLast = xStride[rank - 1];
 
-  if (k == 1) {
-    for (sd::LongType e = 0; e < numOfSubArrs; ++e) {
-      auto trial = (*input)(e, dimsToExclude);
-      // Sync host buffer once, then access directly via pointer to avoid the
-      // double-offset bug in trial->e<T>(i): buffer() already applies _offset,
-      // and getOffset(i) adds _offset a second time for TAD views with offset>0.
-      trial->syncToHost();
-      const T* trialBuf = trial->bufferAsT<T>();
-      const sd::LongType trialStride = trial->stridesOf()[0];
-      sd::LongType maxPos = 0;
-      T maxVal = trialBuf[0];
-      for (sd::LongType pos = 1; pos < trial->lengthOf(); pos++)
-        if (maxVal < trialBuf[pos * trialStride]) {
-          maxPos = pos;
-          maxVal = trialBuf[pos * trialStride];
-        }
-      if (indices) indices->p(e, maxPos);  // topIndex;
-      if (values) values->p(e, maxVal);
-      delete trial;
+  X* zv = values != nullptr ? values->bufferAsT<X>() : nullptr;
+  const sd::LongType* vStride = values != nullptr ? shape::stride(values->shapeInfo()) : nullptr;
+  Y* zi = indices != nullptr ? indices->bufferAsT<Y>() : nullptr;
+  const sd::LongType* iStride = indices != nullptr ? shape::stride(indices->shapeInfo()) : nullptr;
+
+  auto func = PRAGMA_THREADS_FOR {
+    std::vector<sd::LongType> order(static_cast<size_t>(width));
+    sd::LongType coords[SD_MAX_RANK];
+    for (auto r = start; r < stop; r++) {
+      INDEX2COORDS(r, outerRank, xShape, coords);
+      sd::LongType xBase;
+      COORDS2INDEX(outerRank, xStride, coords, xBase);
+
+      std::iota(order.begin(), order.end(), static_cast<sd::LongType>(0));
+      auto ranksBefore = [&](const sd::LongType a, const sd::LongType b) {
+        return topKRanksBefore<X>(x[xBase + a * xLast], a, x[xBase + b * xLast], b);
+      };
+      std::partial_sort(order.begin(), order.begin() + k, order.end(), ranksBefore);
+      if (!needSort) std::sort(order.begin(), order.begin() + k);
+
+      if (zv != nullptr) {
+        sd::LongType vBase;
+        COORDS2INDEX(outerRank, vStride, coords, vBase);
+        for (sd::LongType j = 0; j < k; ++j) zv[vBase + j * vStride[rank - 1]] = x[xBase + order[j] * xLast];
+      }
+      if (zi != nullptr) {
+        sd::LongType iBase;
+        COORDS2INDEX(outerRank, iStride, coords, iBase);
+        for (sd::LongType j = 0; j < k; ++j) zi[iBase + j * iStride[rank - 1]] = static_cast<Y>(order[j]);
+      }
     }
-  } else {
-    int nextPos = 0;
-
-    for (sd::LongType e = 0; e < numOfSubArrs; ++e) {
-      auto trial = (*input)(e, dimsToExclude);
-      // Sync host buffer once, then use direct pointer access.
-      // trial->t<T>(i) / trial->e<T>(i) both call bufferWithOffset(getOffset(i))
-      // which expands to buffer()[_offset + stride*i], but buffer() already
-      // starts at _offset — so they double-count _offset for any TAD whose
-      // base is not at element 0.  Using bufferAsT<T>() (== buffer() already
-      // positioned at the TAD start) and indexing by [i * stride] is correct.
-      trial->syncToHost();
-      const T* trialBuf = trial->bufferAsT<T>();
-      const sd::LongType trialStride = trial->stridesOf()[0];
-
-      // fill up the first k elements
-      NDArray *topValues = NDArrayFactory::create<T>('c', {k}, input->getContext());
-      NDArray *sortedVals = NDArrayFactory::create<T>('c', {k}, input->getContext());
-      NDArray *topIndices = NDArrayFactory::create<sd::LongType>('c', {k}, input->getContext());
-      for (sd::LongType pos = 0; pos < k; ++pos) {
-        topIndices->r<sd::LongType>(pos) = pos;
-        topValues->r<T>(pos) = trialBuf[pos * trialStride];
-      }
-      sortedVals->assign(topValues);
-      SpecialMethods<T>::sortGeneric(sortedVals, false);
-      for (sd::LongType i = static_cast<sd::LongType>(k); i < width; ++i) {
-        T val = trialBuf[i * trialStride];
-        T minTopVal = sortedVals->t<T>(0);
-        if (minTopVal < val) {  // value should be inserted to top k
-          // only if it is not contained in
-          T* begin = reinterpret_cast<T*>(sortedVals->buffer());
-          T* end = begin + k;
-          bool exists = std::binary_search(begin, end, val);
-          if (!exists) {
-            // exchangePos - a distance between begin and minimal existed to be suppressed by val
-            T* topBegin = reinterpret_cast<T*>(topValues->buffer());
-            T* topEnd = topBegin + k;
-            auto exchangePos = std::distance(topBegin, std::find(topBegin, topEnd, sortedVals->t<T>(0)));
-            topValues->r<T>(exchangePos) = val;  //*exchangeIt = val;
-            topIndices->r<sd::LongType>(exchangePos) = i;
-            sortedVals->r<T>(0) = val;  // suppress in sorted
-            SpecialMethods<T>::sortGeneric(sortedVals, false);
-
-          }
-        }
-
-      }
-      if (needSort) {
-        SpecialMethods<T>::sortGeneric(topValues,true);
-
-        for (sd::LongType j = 0; j < width; j++)
-          for (sd::LongType pos = 0; pos < k; ++pos)
-            if (topValues->t<T>(pos) == trialBuf[j * trialStride]) topIndices->r<sd::LongType>(pos) = j;
-      } else {  // else sort by indices
-        std::map<sd::LongType, T> sortValsMap;
-        for (sd::LongType e = 0; e < topValues->lengthOf(); ++e) {
-          sortValsMap[topIndices->t<sd::LongType>(e)] = topValues->t<T>(e);
-        }
-
-        sd::LongType e = 0;
-        for (auto it = sortValsMap.begin(); it != sortValsMap.end(); ++it, e++) {
-          topIndices->r<sd::LongType>(e) = it->first;
-          topValues->r<T>(e) = it->second;
-        }
-      }
-      if (values) {
-        auto valuesView = (*values)(e, dimsToExclude);
-        valuesView->assign(topValues);
-        delete valuesView;
-      }
-      if (indices) {
-        auto indicesView = (*indices)(e, dimsToExclude);
-        indicesView->assign(topIndices);
-        delete indicesView;
-      }
-
-
-      delete sortedVals;
-      delete topValues;
-      delete topIndices;
-
-      delete trial;
-    }
-  }
+  };
+  samediff::Threads::parallel_for(func, 0, numRows);
 
   return sd::Status::OK;
 }
 // ----------------------------------------------------------------------------------------------- //
 
+// in_top_k (contract: helpers/top_k.h): out[r] = rank of (pred[r, t], t) under topKRanksBefore < k,
+// i.e. the target is in the set top_k would select (ties -> lower index, NaN above everything). A
+// target outside [0, width) is false. Rows are independent; all access is stride-derived (views).
 template <typename T>
 static sd::Status inTopKFunctor_(sd::LaunchContext* context, NDArray* input, NDArray* target,
                                  NDArray* result, const sd::LongType k) {
-  result->nullify();
+  if (input->rankOf() != 2) THROW_EXCEPTION("in_top_k: predictions must have rank 2");
+  const sd::LongType numRows = input->sizeAt(0);
+  const sd::LongType width = input->sizeAt(1);
+  if (numRows == 0 || result->lengthOf() == 0) return sd::Status::OK;
 
-  sd::LongType numRows = input->sizeAt(0);
-  sd::LongType width = input->sizeAt(1);
+  const T* x = input->bufferAsT<T>();
+  const sd::LongType xRowStride = input->strideAt(0);
+  const sd::LongType xColStride = input->strideAt(1);
 
   auto func = PRAGMA_THREADS_FOR {
-    for (auto e = start; e < stop; e++) {
-      sd::LongType targetIdx = target->e<sd::LongType>(e);
-      T targetVal = input->e<T>(e, targetIdx);
-
-      // Count values strictly greater than targetVal in this row
-      sd::LongType countGreater = 0;
-      for (sd::LongType j = 0; j < width; j++) {
-        if (input->e<T>(e, j) > targetVal) {
-          countGreater++;
+    for (auto r = start; r < stop; r++) {
+      const sd::LongType targetIdx = target->e<sd::LongType>(r);
+      bool inTop = false;
+      if (targetIdx >= 0 && targetIdx < width && k > 0) {
+        const T* row = x + r * xRowStride;
+        const T targetVal = row[targetIdx * xColStride];
+        sd::LongType before = 0;
+        for (sd::LongType j = 0; j < width && before < k; j++) {
+          if (topKRanksBefore<T>(row[j * xColStride], j, targetVal, targetIdx)) before++;
         }
+        inTop = before < k;
       }
-
-      // Target is in top-k if fewer than k values are strictly greater
-      if (countGreater < k) {
-        result->p<bool>(e, true);
-      }
+      result->p<bool>(r, inTop);
     }
   };
 
@@ -183,10 +131,13 @@ static sd::Status inTopKFunctor_(sd::LaunchContext* context, NDArray* input, NDA
 
 sd::Status topKFunctor(sd::LaunchContext* context, NDArray* input, NDArray* values, NDArray* indices,
                        const sd::LongType k, bool needSort) {
-  BUILD_SINGLE_SELECTOR(input->dataType(), return topKFunctor_, (input, values, indices, k, needSort),
-                        SD_NUMERIC_TYPES);
-
-
+  if (values != nullptr && values->dataType() != input->dataType())
+    THROW_EXCEPTION("top_k: values output must have the input data type");
+  // The indices output is declared ALL_INDICES (INT32 / INT64). Without an indices output the
+  // index type only selects an instantiation.
+  const DataType indexType = indices != nullptr ? indices->dataType() : DataType::INT64;
+  BUILD_DOUBLE_SELECTOR(input->dataType(), indexType, return topKFunctor_, (input, values, indices, k, needSort),
+                        SD_COMMON_TYPES, SD_INDEXING_TYPES);
 }
 
 sd::Status inTopKFunctor(sd::LaunchContext* context, NDArray* input, NDArray* target, NDArray* result,
@@ -195,9 +146,6 @@ sd::Status inTopKFunctor(sd::LaunchContext* context, NDArray* input, NDArray* ta
                         SD_NUMERIC_TYPES);
 }
 
-BUILD_SINGLE_TEMPLATE( sd::Status topKFunctor_,
-                       (NDArray* input, NDArray* values, NDArray* indices, const sd::LongType k, bool needSort),
-                       SD_NUMERIC_TYPES);
 BUILD_SINGLE_TEMPLATE( sd::Status inTopKFunctor_,
                        (sd::LaunchContext * context, NDArray* input, NDArray* target, NDArray* result,
                            const sd::LongType k),

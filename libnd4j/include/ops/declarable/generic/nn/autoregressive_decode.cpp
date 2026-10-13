@@ -25,6 +25,7 @@
 #include <ops/declarable/helpers/autoregressive_decode.h>
 #include <graph/NativeDynamicShapePlan.h>
 #include <graph/Context.h>
+#include <system/Environment.h>
 
 #include <limits>
 #include <cmath>
@@ -107,7 +108,8 @@ namespace ops {
  * the KV buffers. The indices in iArgs tell the C++ code which entries in the
  * plan's external input array correspond to mutable decode-step inputs.
  */
-CUSTOM_OP_IMPL(autoregressive_decode, 3, 3, false, 3, 5) {
+// NATIVE_HOST_LOOP_OP_IMPL (not CUSTOM_OP_IMPL): see op_boilerplate.h.
+NATIVE_HOST_LOOP_OP_IMPL(autoregressive_decode, 3, 3, false, 3, 5) {
   auto prefillEmbeddings = INPUT_VARIABLE(0);  // [1, seqLen, hidden]
   auto embeddingTable = INPUT_VARIABLE(1);      // [vocabSize, hidden]
   auto inputIds = INPUT_VARIABLE(2);            // [1, seqLen] INT64
@@ -295,6 +297,8 @@ CUSTOM_OP_IMPL(autoregressive_decode, 3, 3, false, 3, 5) {
   decodeConfig.sampleConfig = sampleConfig;
   decodeConfig.planHandle = nullptr;
   decodeConfig.extInputContext = nullptr;
+  // Nested plan executions draw from this op's generator, as the eager graph would.
+  decodeConfig.randomGenerator = &block.randomGenerator();
   decodeConfig.planExternalInputs = nullptr;
   decodeConfig.numPlanExternalInputs = 0;
   decodeConfig.planOutputs = nullptr;
@@ -331,10 +335,11 @@ CUSTOM_OP_IMPL(autoregressive_decode, 3, 3, false, 3, 5) {
   decodeConfig.mtpRepairBatchPositionOffset = mtpRepairBatchPositionOffset;
   decodeConfig.mtpRepairBatchCachePosition = mtpRepairBatchCachePosition;
   // Multi-row commit is EXPERIMENTAL (breaks token-exact parity, see
-  // allowMultiRowCommit docs). Opt in per test run via -D in the pom's
-  // surefire env mapping; production default is OFF.
-  const char* mrc = std::getenv("SD_MTP_MULTI_ROW_COMMIT");
-  decodeConfig.allowMultiRowCommit = mrc != nullptr && mrc[0] == '1';
+  // allowMultiRowCommit docs); production default is OFF. The setting lives in
+  // sd::Environment (dsp().mtpMultiRowCommit(), initial value from
+  // SD_MTP_MULTI_ROW_COMMIT) and is settable at runtime through
+  // setMtpMultiRowCommit / Java Environment.setMtpMultiRowCommit.
+  decodeConfig.allowMultiRowCommit = sd::Environment::getInstance().dsp().mtpMultiRowCommit();
 
   if (hasMtpPlan) {
     REQUIRE_TRUE(speculatorType_arg == 2, 0,
@@ -1230,6 +1235,15 @@ CUSTOM_OP_IMPL(autoregressive_decode, 3, 3, false, 3, 5) {
 DECLARE_TYPES(autoregressive_decode) {
   getOpDescriptor()->addTraits(OP_TRAIT_DATA_DEPENDENT);
   getOpDescriptor()->addTraits(OP_TRAIT_FULLY_WRITING | (OP_TRAIT_DATA_DEPENDENT));
+  // Host-orchestrated decode loop: a variable number of backend-owned plan
+  // replays interleaved with per-step host branching (sampled-token readback,
+  // stop-sequence matching) - not a bounded tensor-math kernel. On SD_VULKAN
+  // builds this opts out of the per-op catalog/SPIR-V emitter requirement so
+  // VulkanEagerExecutor runs this op's own validateAndExecute() (which calls
+  // the shared helpers::autoregressiveDecode(), already compiled into
+  // libnd4jvulkan - see MainBuildFlow.cmake's SD_VULKAN _vulkan_host_generation_helpers
+  // allowlist) instead of requiring a VulkanKernelEmitterCatalog registration.
+  getOpDescriptor()->addTraits(OP_TRAIT_NATIVE_HOST_LOOP);
   // Allow INT8 for V2 quantized KV buffers (ADR 0107) and INT64 for token IDs.
   // ALL_FLOATS covers the embedding table, attention mask, and KV scale buffers.
   getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, INT64, INT8});

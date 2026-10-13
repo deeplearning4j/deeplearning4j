@@ -24,18 +24,17 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.nd4j.common.tests.tags.TagNames;
+import org.nd4j.linalg.factory.Nd4jBackend;
 
-import java.io.BufferedReader;
 import java.io.File;
-import java.io.InputStreamReader;
-import java.net.URL;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Enumeration;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
@@ -54,8 +53,9 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  *
  * hexagon-mlir is BSD-3 open source (Qualcomm, Dec 2025), so unlike libtpu the runtime can in
  * principle be built from source for CI. Until then the dlopen test skips when no library is
- * present. All nd4j-hexagon classes are accessed reflectively so this class compiles without the
- * nd4j-hexagon dependency on the classpath.
+ * present. The backend is reached through ServiceLoader discovery and the abstract
+ * {@link Nd4jBackend} API ({@code canRun()}, {@code getCapabilities()}), so this class compiles
+ * without the nd4j-hexagon dependency on the classpath.
  */
 @Slf4j
 @Tag(TagNames.HEXAGON)
@@ -64,42 +64,27 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 public class HexagonBackendSmokeTest {
 
     private static final String HEXAGON_BACKEND_CLASS = "org.nd4j.linalg.hexagon.HexagonBackend";
-    private static final String HEXAGON_ENV_CLASS = "org.nd4j.linalg.hexagon.HexagonEnvironment";
-    private static final String BACKEND_SERVICE = "META-INF/services/org.nd4j.linalg.factory.Nd4jBackend";
+    private static final String MISSING_HINT = "run from platform-tests with -Ptest-hexagon "
+            + "(and install it first: mvn install -DskipTests -Phexagon -pl :nd4j-hexagon-preset,:nd4j-hexagon)";
+
+    // HexagonBackend.CAPABILITY_* keys (string literals: this class must not import nd4j-hexagon)
+    private static final String CAP_NPU_VERSION = "hexagon.npuVersion";
+    private static final String CAP_HVX_VECTOR_WIDTH_BYTES = "hexagon.hvxVectorWidthBytes";
+    private static final String CAP_TCM_CAPACITY_BYTES = "hexagon.tcmCapacityBytes";
+    private static final String CAP_PREFERS_INT8 = "hexagon.prefersInt8";
 
     @Test
     @DisplayName("nd4j-hexagon is on the classpath and SPI-registered")
-    public void hexagonBackendOnClasspathAndRegistered() throws Exception {
-        Class<?> backendClass = assertDoesNotThrow(() -> Class.forName(HEXAGON_BACKEND_CLASS),
-                "nd4j-hexagon is not on the classpath — run from platform-tests with -Ptest-hexagon "
-                        + "(and install it first: mvn install -DskipTests -Phexagon -pl :nd4j-hexagon-preset,:nd4j-hexagon)");
+    public void hexagonBackendOnClasspathAndRegistered() {
+        // ServiceLoader discovery proves both classpath presence and SPI registration
+        Nd4jBackend backend = RegisteredBackends.require(HEXAGON_BACKEND_CLASS, MISSING_HINT);
 
-        boolean registered = false;
-        Enumeration<URL> serviceFiles = Thread.currentThread().getContextClassLoader().getResources(BACKEND_SERVICE);
-        while (serviceFiles.hasMoreElements() && !registered) {
-            URL url = serviceFiles.nextElement();
-            try (BufferedReader reader = new BufferedReader(
-                    new InputStreamReader(url.openStream(), StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    if (line.trim().equals(HEXAGON_BACKEND_CLASS)) {
-                        registered = true;
-                        log.info("HexagonBackend SPI registration found in {}", url);
-                        break;
-                    }
-                }
-            }
-        }
-        assertTrue(registered, "HexagonBackend is on the classpath but not registered in " + BACKEND_SERVICE
-                + " — Nd4jBackend discovery can never select it");
-
-        // Constructing and probing the backend must not throw even without NPU hardware
-        Object backend = backendClass.getDeclaredConstructor().newInstance();
-        Object canRun = backendClass.getMethod("canRun").invoke(backend);
-        Object priority = backendClass.getMethod("getPriority").invoke(backend);
+        // Probing the backend must not throw even without NPU hardware
+        boolean canRun = assertDoesNotThrow(backend::canRun, "HexagonBackend.canRun() must not throw");
+        int priority = backend.getPriority();
         log.info("HexagonBackend.canRun() = {} (stub returns false until hexagon-mlir bindings land), priority = {}",
                 canRun, priority);
-        assertEquals(Boolean.FALSE, canRun,
+        assertFalse(canRun,
                 "HexagonBackend.canRun() no longer returns the stub value — hexagon-mlir bindings appear to have "
                         + "landed. Extend this smoke test with real NPU enumeration and execution checks.");
     }
@@ -119,20 +104,18 @@ public class HexagonBackendSmokeTest {
 
     @Test
     @DisplayName("HexagonEnvironment device-info contract")
-    public void hexagonEnvironmentDeviceInfoContract() throws Exception {
-        Class<?> envClass;
-        try {
-            envClass = Class.forName(HEXAGON_ENV_CLASS);
-        } catch (ClassNotFoundException e) {
-            assumeTrue(false, "nd4j-hexagon not on the classpath — skipping environment contract check");
-            return;
-        }
+    public void hexagonEnvironmentDeviceInfoContract() {
+        Nd4jBackend backend = RegisteredBackends.require(HEXAGON_BACKEND_CLASS, MISSING_HINT);
+        Map<String, Object> capabilities = backend.getCapabilities();
 
-        Object env = envClass.getMethod("getInstance").invoke(null);
-        String npuVersion = (String) envClass.getMethod("getNpuVersion").invoke(env);
-        int hvxWidth = (Integer) envClass.getMethod("getHvxVectorWidth").invoke(env);
-        long tcm = (Long) envClass.getMethod("getTcmCapacity").invoke(env);
-        boolean int8 = (Boolean) envClass.getMethod("prefersInt8").invoke(env);
+        String npuVersion = assertInstanceOf(String.class, capabilities.get(CAP_NPU_VERSION),
+                CAP_NPU_VERSION + " capability missing");
+        int hvxWidth = assertInstanceOf(Integer.class, capabilities.get(CAP_HVX_VECTOR_WIDTH_BYTES),
+                CAP_HVX_VECTOR_WIDTH_BYTES + " capability missing");
+        long tcm = assertInstanceOf(Long.class, capabilities.get(CAP_TCM_CAPACITY_BYTES),
+                CAP_TCM_CAPACITY_BYTES + " capability missing");
+        boolean int8 = assertInstanceOf(Boolean.class, capabilities.get(CAP_PREFERS_INT8),
+                CAP_PREFERS_INT8 + " capability missing");
 
         log.info("HexagonEnvironment: npuVersion={}, hvxWidth={}B, tcm={}KB, prefersInt8={}",
                 npuVersion, hvxWidth, tcm / 1024, int8);

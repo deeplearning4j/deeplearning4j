@@ -36,22 +36,18 @@ namespace ops {
 CUSTOM_OP_IMPL(reduce_max, -1, 1, false, 0, 0) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
-  //numpy compat: default is 1 for 0 length arrays https://stackoverflow.com/questions/66746566/numpy-explanation-of-numpy-prod
-  if(input->lengthOf() == 0) {
-    int one = 1;
-    output->assign(one);
-    return sd::Status::OK;
-  }
+  // Do NOT special-case input->lengthOf() == 0 here: unlike reduce_prod (identity 1),
+  // reduce_max's identity is -infinity/minimum-representable-value (see Max's
+  // startingValue() in ops.h: DECLARE_REDUCE_OP(Max, MAX, -DataTypeUtils::infinityOrMax<X>(), ...)).
+  // reduceAlongDimension() -> the generic CPU/CUDA reduce loop already fills exactly that
+  // identity into every output slot when the (possibly zero-extent) reduced axis is empty
+  // -- see reduce_same.hpp's OpType::startingValue() handling. reduce_min has no analogous
+  // shortcut and relies on the same generic path; reduce_max must do likewise.
   std::vector<sd::LongType> dimensions = *block.getIArguments();
 
   if (block.width() > 1) {
     auto axesVector = INPUT_VARIABLE(1);
     helpers::adjustAxis(input->rankOf(), axesVector, dimensions);
-    // TF semantics: empty axis input means no reduction (return input unchanged)
-    if (dimensions.empty()) {
-      output->assign(input);
-      return sd::Status::OK;
-    }
   }
 
   REQUIRE_TRUE(
@@ -87,15 +83,13 @@ DECLARE_SHAPE_FN(reduce_max) {
   if (block.width() > 1) {
     auto axesVector = INPUT_VARIABLE(1);
     helpers::adjustAxis(shape::rank(inputShape->at(0)), axesVector, dimensions);
-    // TF semantics: empty axis input means no reduction (return input shape unchanged)
-    if (dimensions.empty()) {
-      return SHAPELIST(CONSTANT(inputShape->at(0)));
-    }
   }
 
-  // When dimensions are empty (no axes specified), this means "reduce all dimensions".
-  // The TF case where empty axis tensor means "no reduction" is already handled
-  // inside the (block.width() > 1) branch above.
+  // Empty dimensions (no axes specified, from either iArgs or an empty axis tensor)
+  // means "reduce all dimensions" at the native level -- matches evalReduceShapeInfo's
+  // dimsToExclude->size()==0 convention. TF's "explicit empty axis tensor means noop"
+  // semantic is resolved at the import layer (TensorflowReduceOps.kt's TFReduceMax),
+  // which emits sd.identity() instead of ever calling this op with an empty axis tensor.
 
   REQUIRE_TRUE(
       dimensions.size() <= static_cast<size_t>(inputShape->at(0)[0]), 0,

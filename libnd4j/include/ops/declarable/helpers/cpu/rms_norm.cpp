@@ -17,7 +17,7 @@
  ******************************************************************************/
 
 #include <system/op_boilerplate.h>
-#if NOT_EXCLUDED(OP_rms_norm) || NOT_EXCLUDED(OP_skip_rms_norm) || NOT_EXCLUDED(OP_rms_norm_linear)
+#if NOT_EXCLUDED(OP_rms_norm) || NOT_EXCLUDED(OP_skip_rms_norm) || NOT_EXCLUDED(OP_rms_norm_linear) || NOT_EXCLUDED(OP_fused_rms_norm_swiglu)
 #include <algorithm>
 #include <execution/Threads.h>
 #include <math/templatemath.h>
@@ -42,6 +42,12 @@ static LongType rmsRowOffset(LongType row, const LongType* info) {
     return offset;
 }
 
+// CPU row math runs in double for every storage dtype. The row sum of squares is a sequential
+// loop, and a FLOAT accumulator drifts O(rowLen) ulps (a 4097-wide row of 300s is off by 2e-5),
+// where the CUDA kernel's tree reduction stays within O(log rowLen). CPU has no bit-exact replay
+// partner to match, so it takes the most accurate accumulator; the store rounds once to Z.
+using RmsAccT = double;
+
 template <typename T, typename G, typename Z = T>
 static void rmsNorm_(NDArray* input, NDArray* gamma, NDArray* output, double epsilon) {
     if (input->isEmpty()) return;
@@ -52,7 +58,7 @@ static void rmsNorm_(NDArray* input, NDArray* gamma, NDArray* output, double eps
     const T* x = input->bufferAsT<T>();
     const G* g = gamma != nullptr ? gamma->bufferAsT<G>() : nullptr;
     Z* z = output->bufferAsT<Z>();
-    using AccT = typename simdOps::AggregateType<typename math::promote_type3<T, G, Z>::type>::type;
+    using AccT = RmsAccT;
     auto func = PRAGMA_THREADS_FOR {
         for (LongType row = start; row < stop; row += increment) {
             const LongType xo = rmsRowOffset(row, input->shapeInfo());
@@ -72,7 +78,7 @@ static void rmsNorm_(NDArray* input, NDArray* gamma, NDArray* output, double eps
     samediff::Threads::parallel_tad(func, 0, numRows);
 }
 
-#if NOT_EXCLUDED(OP_rms_norm)
+#if NOT_EXCLUDED(OP_rms_norm) || NOT_EXCLUDED(OP_fused_rms_norm_swiglu)
 void rmsNorm(LaunchContext* context, NDArray* input, NDArray* gamma, NDArray* output, double epsilon) {
     if (input->isEmpty()) return;
     NDArray::preparePrimaryUse({output}, {input, gamma});
@@ -83,7 +89,7 @@ void rmsNorm(LaunchContext* context, NDArray* input, NDArray* gamma, NDArray* ou
 }
 #endif
 
-#if NOT_EXCLUDED(OP_rms_norm_linear)
+#if NOT_EXCLUDED(OP_rms_norm_linear) || NOT_EXCLUDED(OP_fused_rms_norm_swiglu)
 template <typename T, typename G, typename W>
 static void rmsNormLinear_(LaunchContext* context, NDArray* input, NDArray* gamma, NDArray* weight,
                            NDArray* output, double epsilon) {
@@ -160,7 +166,7 @@ static void skipRmsNorm_(NDArray* input, NDArray* skip, NDArray* gamma, NDArray*
     const G* g = gamma->bufferAsT<G>();
     T* z = output->bufferAsT<T>();
     T* h = hiddenOut != nullptr ? hiddenOut->bufferAsT<T>() : nullptr;
-    using AccT = typename simdOps::AggregateType<typename math::promote_type<T, G>::type>::type;
+    using AccT = RmsAccT;
     auto func = PRAGMA_THREADS_FOR {
         for (LongType row = start; row < stop; row += increment) {
             const LongType xo = rmsRowOffset(row, input->shapeInfo());

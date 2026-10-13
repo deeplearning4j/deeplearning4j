@@ -317,7 +317,7 @@ public class TestSimPOTrainer {
 
         double diff = beta * (chosenLP - rejectedLP - gamma);   // = -1.25
         // Numerically stable: -log(sigmoid(x)) = log(1 + exp(-x))
-        double expectedLoss = Math.log(1.0 + Math.exp(-diff));  // log(1 + exp(1.25))
+        double expectedLoss = Math.log1p(Math.exp(-diff));  // log(1 + exp(1.25)), as log1p like simpo_loss
 
         // Build a single-batch SameDiff model that just returns pre-computed avg log probs
         SameDiff sd = SameDiff.create();

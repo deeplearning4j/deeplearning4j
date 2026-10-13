@@ -38,8 +38,8 @@
       "knowledgeBaseId" : "sdx-aot-knowledge",
       "graphPath" : "data/crawls/sdx-aot-knowledge/graph.kgraph",
       "codeProjectionVersion" : "4",
-      "codeProjectedAt" : "2026-09-11T08:40:16.084147448Z",
-      "codeIndexGeneration" : "2026-09-11T08:10:20.924660026Z",
+      "codeProjectedAt" : "2026-10-10T22:37:19.570707906Z",
+      "codeIndexGeneration" : "2026-10-10T21:35:43.820134774Z",
       "codeProjectionEntities" : "1053",
       "codeProjectionRelations" : "2503",
       "codeProjectionCodeEntities" : "624",
@@ -49,7 +49,7 @@
       "codeProjectionExcludes" : ""
     },
     "createdAt" : "2026-08-31T12:43:28.005795372Z",
-    "updatedAt" : "2026-09-11T08:40:16.084348096Z"
+    "updatedAt" : "2026-10-10T22:37:19.570917561Z"
   } ],
   "models" : [ ],
   "pipelines" : [ ],
@@ -58,5 +58,5 @@
   "workflows" : [ ],
   "metadata" : { },
   "createdAt" : "2026-08-31T12:43:28.006981374Z",
-  "updatedAt" : "2026-09-11T08:40:16.084709416Z"
+  "updatedAt" : "2026-10-10T22:37:19.571979650Z"
 }

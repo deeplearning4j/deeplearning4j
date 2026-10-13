@@ -24,20 +24,20 @@
 //
 
 #include <cuda_runtime.h>
-#include <curand_kernel.h>
 #include <helpers/DebugHelper.h>
 #include <helpers/MmulHelper.h>
+#include <helpers/shape.h>
+#include <memory/cuda/CudaMemoryPool.h>
 #include <array/NDArray.h>
 #include <execution/cuda/LaunchDims.h>
 #include <types/float16.h>
+#include <ops/declarable/helpers/dropout.h>
 #include <ops/declarable/helpers/fused_llm_ops.h>
 #include <ops/declarable/helpers/cuda/device_primitives.cuh>
 
 namespace sd {
 namespace ops {
 namespace helpers {
-
-constexpr int WARP_SIZE = 32;
 
 // Accumulator type: use double when T=double for full precision, float otherwise.
 template <typename T>
@@ -59,140 +59,82 @@ struct AccType<double> { using type = double; };
 // Fused GELU Kernel - x * sigmoid(1.702 * x)
 //////////////////////////////////////////////////////////////////////////////
 
+// fused_gelu is inplaceable, so input and output may alias: no __restrict__.
+// Every operand is addressed through its own shape and strides, so views and
+// mixed C/F layouts are handled without a contiguity assumption.
 template <typename T>
-static SD_KERNEL __launch_bounds__(256, 2) void fusedGELUKernel(
-    const T* __restrict__ input,
-    T* __restrict__ output,
-    const LongType totalElements) {
+static SD_KERNEL void fusedGELUKernel(
+    const T* input,
+    T* output,
+    const LongType totalElements,
+    const LongType xRank,
+    const LongType* xShape,
+    const LongType* xStrides,
+    const LongType zRank,
+    const LongType* zShape,
+    const LongType* zStrides) {
 
   using AccT = typename AccType<T>::type;
+  const AccT scale = static_cast<AccT>(1.702);
+  const AccT one = static_cast<AccT>(1);
 
-  const LongType idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= totalElements) return;
+  for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < totalElements;
+       i += static_cast<LongType>(gridDim.x) * blockDim.x) {
+    LongType coords[SD_MAX_RANK];
+    LongType xOffset = 0;
+    LongType zOffset = 0;
+    INDEX2COORDS(i, xRank, xShape, coords);
+    COORDS2INDEX(xRank, xStrides, coords, xOffset);
+    INDEX2COORDS(i, zRank, zShape, coords);
+    COORDS2INDEX(zRank, zStrides, coords, zOffset);
 
-  AccT x = static_cast<AccT>(input[idx]);
-  // Fast GELU approximation: x * sigmoid(1.702 * x)
-  AccT scale = static_cast<AccT>(1.702);
-  AccT expVal = sd::math::sd_exp<AccT, AccT>(-(scale * x));
-  AccT sig = static_cast<AccT>(1) / (static_cast<AccT>(1) + expVal);
-  AccT result = x * sig;
-  output[idx] = static_cast<T>(result);
+    // Fast GELU approximation: x * sigmoid(1.702 * x)
+    const AccT x = static_cast<AccT>(input[xOffset]);
+    const AccT sig = one / (one + sd::math::sd_exp<AccT, AccT>(-(scale * x)));
+    output[zOffset] = static_cast<T>(x * sig);
+  }
 }
 
 template <typename T>
-static SD_KERNEL __launch_bounds__(256, 2) void fusedGELUBackwardKernel(
-    const T* __restrict__ input,
-    const T* __restrict__ gradOut,
-    T* __restrict__ gradIn,
-    const LongType totalElements) {
+static SD_KERNEL void fusedGELUBackwardKernel(
+    const T* input,
+    const T* gradOut,
+    T* gradIn,
+    const LongType totalElements,
+    const LongType xRank,
+    const LongType* xShape,
+    const LongType* xStrides,
+    const LongType doRank,
+    const LongType* doShape,
+    const LongType* doStrides,
+    const LongType diRank,
+    const LongType* diShape,
+    const LongType* diStrides) {
 
   using AccT = typename AccType<T>::type;
+  const AccT scale = static_cast<AccT>(1.702);
+  const AccT one = static_cast<AccT>(1);
 
-  const LongType idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= totalElements) return;
+  for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < totalElements;
+       i += static_cast<LongType>(gridDim.x) * blockDim.x) {
+    LongType coords[SD_MAX_RANK];
+    LongType xOffset = 0;
+    LongType doOffset = 0;
+    LongType diOffset = 0;
+    INDEX2COORDS(i, xRank, xShape, coords);
+    COORDS2INDEX(xRank, xStrides, coords, xOffset);
+    INDEX2COORDS(i, doRank, doShape, coords);
+    COORDS2INDEX(doRank, doStrides, coords, doOffset);
+    INDEX2COORDS(i, diRank, diShape, coords);
+    COORDS2INDEX(diRank, diStrides, coords, diOffset);
 
-  AccT x = static_cast<AccT>(input[idx]);
-  AccT dout = static_cast<AccT>(gradOut[idx]);
-
-  // d/dx[x * sigmoid(1.702*x)] = sigmoid(1.702*x) + x * 1.702 * sigmoid(1.702*x) * (1 - sigmoid(1.702*x))
-  AccT scale = static_cast<AccT>(1.702);
-  AccT expVal = sd::math::sd_exp<AccT, AccT>(-(scale * x));
-  AccT sig = static_cast<AccT>(1) / (static_cast<AccT>(1) + expVal);
-  AccT grad = sig + x * scale * sig * (static_cast<AccT>(1) - sig);
-  gradIn[idx] = static_cast<T>(dout * grad);
-}
-
-//////////////////////////////////////////////////////////////////////////////
-// Fused Layer Norm Kernel with Welford's algorithm
-//////////////////////////////////////////////////////////////////////////////
-
-template <typename T>
-SD_KERNEL __launch_bounds__(256, 2) void fusedLayerNormKernel(
-    const T* __restrict__ input,
-    const T* __restrict__ gain,
-    const T* __restrict__ bias,
-    T* __restrict__ output,
-    const LongType numRows,
-    const LongType rowLen,
-    const float epsilon) {
-
-  using AccT = typename AccType<T>::type;
-
-  const LongType row = blockIdx.x;
-  if (row >= numRows) return;
-
-  extern __shared__ char sharedMem[];
-  AccT* sdata = reinterpret_cast<AccT*>(sharedMem);
-
-  const T* inputRow = input + row * rowLen;
-  T* outputRow = output + row * rowLen;
-
-  // Welford's online algorithm for mean and variance
-  AccT mean = static_cast<AccT>(0);
-  AccT M2 = static_cast<AccT>(0);
-  AccT count = static_cast<AccT>(0);
-
-  for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
-    AccT val = static_cast<AccT>(inputRow[i]);
-    count += static_cast<AccT>(1);
-    AccT delta = val - mean;
-    mean += delta / count;
-    AccT delta2 = val - mean;
-    M2 += delta * delta2;
-  }
-
-  // Parallel reduction for Welford's algorithm
-  AccT* sMean = sdata;
-  AccT* sM2 = sdata + blockDim.x;
-  AccT* sCount = sdata + 2 * blockDim.x;
-
-  sMean[threadIdx.x] = mean;
-  sM2[threadIdx.x] = M2;
-  sCount[threadIdx.x] = count;
-  __syncthreads();
-
-  // Combine Welford results in shared memory
-  for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-    if (threadIdx.x < s) {
-      AccT na = sCount[threadIdx.x];
-      AccT nb = sCount[threadIdx.x + s];
-      AccT delta = sMean[threadIdx.x + s] - sMean[threadIdx.x];
-      AccT nab = na + nb;
-      if (nab > static_cast<AccT>(0)) {
-        sMean[threadIdx.x] = (na * sMean[threadIdx.x] + nb * sMean[threadIdx.x + s]) / nab;
-        sM2[threadIdx.x] = sM2[threadIdx.x] + sM2[threadIdx.x + s] + delta * delta * na * nb / nab;
-        sCount[threadIdx.x] = nab;
-      }
-    }
-    __syncthreads();
-  }
-
-  __shared__ AccT finalMean;
-  __shared__ AccT finalInvStd;
-
-  if (threadIdx.x == 0) {
-    finalMean = sMean[0];
-    AccT variance = sM2[0] / sCount[0];
-    finalInvStd = static_cast<AccT>(1) / sd::math::sd_sqrt<AccT, AccT>(variance + static_cast<AccT>(epsilon));
-  }
-  __syncthreads();
-
-  // Normalize, scale and shift
-  if (bias != nullptr) {
-    for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
-      AccT val = static_cast<AccT>(inputRow[i]);
-      AccT normalized = (val - finalMean) * finalInvStd;
-      AccT g = static_cast<AccT>(gain[i]);
-      AccT b = static_cast<AccT>(bias[i]);
-      outputRow[i] = static_cast<T>(normalized * g + b);
-    }
-  } else {
-    for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
-      AccT val = static_cast<AccT>(inputRow[i]);
-      AccT normalized = (val - finalMean) * finalInvStd;
-      AccT g = static_cast<AccT>(gain[i]);
-      outputRow[i] = static_cast<T>(normalized * g);
-    }
+    // d/dx[x * sigmoid(1.702*x)] = sigmoid(1.702*x) + x * 1.702 * sigmoid(1.702*x) * (1 - sigmoid(1.702*x))
+    const AccT x = static_cast<AccT>(input[xOffset]);
+    const AccT dout = static_cast<AccT>(gradOut[doOffset]);
+    const AccT sig = one / (one + sd::math::sd_exp<AccT, AccT>(-(scale * x)));
+    gradIn[diOffset] = static_cast<T>(dout * (sig + x * scale * sig * (one - sig)));
   }
 }
 
@@ -377,111 +319,117 @@ SD_KERNEL __launch_bounds__(256, 2) void fusedRoPECachedKernel(
 
 //////////////////////////////////////////////////////////////////////////////
 // Fused Bias + Dropout + Residual Kernel
+// out = dropout(input + bias) + residual, bias broadcast along the last axis. Same
+// arithmetic and dropout family mask (helpers/dropout.h) as the CPU helper, so the
+// mask equals dropout(keepProb = 1 - dropoutProb, seed). The output may alias an
+// input, so no __restrict__; the RandomGenerator is passed by value.
 //////////////////////////////////////////////////////////////////////////////
 
 template <typename T>
-SD_KERNEL __launch_bounds__(256, 2) void fusedBiasDropoutResidualKernel(
-    const T* __restrict__ input,
-    const T* __restrict__ bias,
-    const T* __restrict__ residual,
-    T* __restrict__ output,
-    const LongType totalElements,
-    const LongType biasLen,
-    const float dropoutProb,
-    const LongType seed,
-    const bool training) {
+static SD_KERNEL void fusedBiasDropoutResidualKernel(
+    const T* input,
+    const LongType* inputStrides,
+    const T* bias,
+    const LongType biasStride,
+    const T* residual,
+    const LongType* residualStrides,
+    T* output,
+    const LongType* outputStrides,
+    const LongType* shapeOf,
+    const int rank,
+    const LongType length,
+    const LongType features,
+    const bool dense,
+    const bool dropout,
+    graph::RandomGenerator rng,
+    const double keepProb) {
 
-  const LongType idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= totalElements) return;
+  using AccT = typename AccType<T>::type;
+  const AccT scale = static_cast<AccT>(dropout && keepProb > 0.0 ? 1.0 / keepProb : 1.0);
+  LongType coords[SD_MAX_RANK];
 
-  float val = static_cast<float>(input[idx]);
-
-  // Add bias (broadcast along last dimension)
-  if (bias != nullptr) {
-    val += static_cast<float>(bias[idx % biasLen]);
-  }
-
-  // Apply dropout if training
-  if (training && dropoutProb > 0.0f) {
-    curandState state;
-    curand_init(seed, idx, 0, &state);
-    float rand = curand_uniform(&state);
-    if (rand < dropoutProb) {
-      val = 0.0f;
-    } else {
-      val /= (1.0f - dropoutProb);
+  for (LongType linear = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+       linear < length;
+       linear += static_cast<LongType>(gridDim.x) * blockDim.x) {
+    LongType xOffset = linear, rOffset = linear, zOffset = linear;
+    if (!dense) {
+      INDEX2COORDS(linear, rank, shapeOf, coords);
+      COORDS2INDEX(rank, inputStrides, coords, xOffset);
+      COORDS2INDEX(rank, residualStrides, coords, rOffset);
+      COORDS2INDEX(rank, outputStrides, coords, zOffset);
     }
+    AccT value = static_cast<AccT>(input[xOffset]) + static_cast<AccT>(bias[(linear % features) * biasStride]);
+    if (dropout) value = dropoutKeep(rng, linear, keepProb) ? value * scale : static_cast<AccT>(0);
+    output[zOffset] = static_cast<T>(value + static_cast<AccT>(residual[rOffset]));
   }
-
-  // Add residual
-  if (residual != nullptr) {
-    val += static_cast<float>(residual[idx]);
-  }
-
-  output[idx] = static_cast<T>(val);
 }
 
 //////////////////////////////////////////////////////////////////////////////
 // Launcher functions
 //////////////////////////////////////////////////////////////////////////////
 
+// Grid for an element-wise grid-stride kernel: one thread per element, capped
+// at the configured block count.
+static dim3 fusedGeluGrid(LongType totalElements) {
+  dim3 launchDims = getLaunchDims("fused_gelu");
+  if (launchDims.x == 0 || launchDims.y == 0) {
+    THROW_EXCEPTION("fused_gelu: launch dimensions must have non-zero grid and block sizes");
+  }
+  const LongType blocks = (totalElements + launchDims.y - 1) / launchDims.y;
+  if (blocks < static_cast<LongType>(launchDims.x)) launchDims.x = static_cast<unsigned int>(blocks);
+  return launchDims;
+}
+
 template <typename T>
-void launchFusedGELU(
-    const T* input,
-    T* output,
-    LongType totalElements,
-    cudaStream_t stream) {
+static void fusedGELU_(NDArray* input, NDArray* output, LaunchContext* context) {
+  const LongType totalElements = input->lengthOf();
+  if (totalElements == 0) return;
+  const dim3 launchDims = fusedGeluGrid(totalElements);
 
-  int threadsPerBlock = 256;
-  int numBlocks = (totalElements + threadsPerBlock - 1) / threadsPerBlock;
+  // Device shape info is [rank, shape..., strides..., ...].
+  const LongType xRank = input->rankOf();
+  const LongType zRank = output->rankOf();
+  const LongType* xShapeInfo = input->specialShapeInfo();
+  const LongType* zShapeInfo = output->specialShapeInfo();
 
-  fusedGELUKernel<T><<<numBlocks, threadsPerBlock, 0, stream>>>(
-      input, output, totalElements);
+  fusedGELUKernel<T><<<launchDims.x, launchDims.y, launchDims.z, *context->getCudaStream()>>>(
+      reinterpret_cast<const T*>(input->specialBuffer()), reinterpret_cast<T*>(output->specialBuffer()),
+      totalElements, xRank, xShapeInfo + 1, xShapeInfo + 1 + xRank, zRank, zShapeInfo + 1,
+      zShapeInfo + 1 + zRank);
   DebugHelper::checkGlobalErrorCode("fusedGELUKernel failed");
 }
 
 template <typename T>
-void launchFusedGELUBackward(
-    const T* input,
-    const T* gradOut,
-    T* gradIn,
-    LongType totalElements,
-    cudaStream_t stream) {
+static void fusedGELUBackward_(NDArray* input, NDArray* gradOut, NDArray* gradIn, LaunchContext* context) {
+  const LongType totalElements = input->lengthOf();
+  if (totalElements == 0) return;
+  const dim3 launchDims = fusedGeluGrid(totalElements);
 
-  int threadsPerBlock = 256;
-  int numBlocks = (totalElements + threadsPerBlock - 1) / threadsPerBlock;
+  const LongType xRank = input->rankOf();
+  const LongType doRank = gradOut->rankOf();
+  const LongType diRank = gradIn->rankOf();
+  const LongType* xShapeInfo = input->specialShapeInfo();
+  const LongType* doShapeInfo = gradOut->specialShapeInfo();
+  const LongType* diShapeInfo = gradIn->specialShapeInfo();
 
-  fusedGELUBackwardKernel<T><<<numBlocks, threadsPerBlock, 0, stream>>>(
-      input, gradOut, gradIn, totalElements);
+  fusedGELUBackwardKernel<T><<<launchDims.x, launchDims.y, launchDims.z, *context->getCudaStream()>>>(
+      reinterpret_cast<const T*>(input->specialBuffer()), reinterpret_cast<const T*>(gradOut->specialBuffer()),
+      reinterpret_cast<T*>(gradIn->specialBuffer()), totalElements, xRank, xShapeInfo + 1,
+      xShapeInfo + 1 + xRank, doRank, doShapeInfo + 1, doShapeInfo + 1 + doRank, diRank, diShapeInfo + 1,
+      diShapeInfo + 1 + diRank);
   DebugHelper::checkGlobalErrorCode("fusedGELUBackwardKernel failed");
 }
 
-template <typename T>
-void launchFusedLayerNorm(
-    const T* input,
-    const T* gain,
-    const T* bias,
-    T* output,
-    LongType numRows,
-    LongType rowLen,
-    float epsilon,
-    cudaStream_t stream) {
-
-  int threadsPerBlock = 256;
-  if (rowLen > 256) threadsPerBlock = 512;
-  if (rowLen > 512) threadsPerBlock = 1024;
-
-  if (rowLen < threadsPerBlock) {
-    threadsPerBlock = ((rowLen + WARP_SIZE - 1) / WARP_SIZE) * WARP_SIZE;
-    if (threadsPerBlock < WARP_SIZE) threadsPerBlock = WARP_SIZE;
+// Device-to-device pass-through copy for RoPE (pool memory): routed through the readiness-aware
+// CudaMemoryPool path on the launch stream.
+static void ropeCopyD2D(void* dst, const void* src, LongType totalBytes, cudaStream_t stream,
+                        const char* what) {
+  cudaError_t res = sd::memory::CudaMemoryPool::memcpyAsync(dst, src, static_cast<size_t>(totalBytes),
+                                                           cudaMemcpyDeviceToDevice, stream);
+  if (res != cudaSuccess) {
+    std::string msg = std::string(what) + ": D2D copy failed: " + cudaGetErrorString(res);
+    THROW_EXCEPTION(msg.c_str());
   }
-
-  // 3 arrays of AccT per thread (mean, M2, count for Welford)
-  size_t sharedMemSize = 3 * threadsPerBlock * sizeof(typename AccType<T>::type);
-
-  fusedLayerNormKernel<T><<<numRows, threadsPerBlock, sharedMemSize, stream>>>(
-      input, gain, bias, output, numRows, rowLen, epsilon);
-  DebugHelper::checkGlobalErrorCode("fusedLayerNormKernel failed");
 }
 
 template <typename T, typename P>
@@ -506,14 +454,14 @@ void launchFusedRoPE(
   // No pairs to rotate — just copy
   if (totalPairs == 0 || rotateDims < 2) {
     LongType totalBytes = totalElements * sizeof(T);
-    cudaMemcpyAsync(output, input, totalBytes, cudaMemcpyDeviceToDevice, stream);
+    ropeCopyD2D(output, input, totalBytes, stream, "fusedRoPE");
     return;
   }
 
   // When partial rotation, copy input to output first to preserve unrotated dims
   if (rotateDims < headDim) {
     LongType totalBytes = totalElements * sizeof(T);
-    cudaMemcpyAsync(output, input, totalBytes, cudaMemcpyDeviceToDevice, stream);
+    ropeCopyD2D(output, input, totalBytes, stream, "fusedRoPE");
   }
 
   int threadsPerBlock = 256;
@@ -546,14 +494,14 @@ void launchFusedRoPEBackward(
 
   if (totalPairs == 0 || rotateDims < 2) {
     LongType totalBytes = totalElements * sizeof(T);
-    cudaMemcpyAsync(gradIn, gradOut, totalBytes, cudaMemcpyDeviceToDevice, stream);
+    ropeCopyD2D(gradIn, gradOut, totalBytes, stream, "fusedRoPEBackward");
     return;
   }
 
   // When partial rotation, copy gradOut to gradIn first to preserve unrotated dims
   if (rotateDims < headDim) {
     LongType totalBytes = totalElements * sizeof(T);
-    cudaMemcpyAsync(gradIn, gradOut, totalBytes, cudaMemcpyDeviceToDevice, stream);
+    ropeCopyD2D(gradIn, gradOut, totalBytes, stream, "fusedRoPEBackward");
   }
 
   int threadsPerBlock = 256;
@@ -565,43 +513,37 @@ void launchFusedRoPEBackward(
   DebugHelper::checkGlobalErrorCode("fusedRoPEBackwardKernel failed");
 }
 
+// offset == logical C-order linear index for every element of this array.
+static bool cLinearLayout(NDArray* array) {
+  LongType* shapeInfo = array->shapeInfo();
+  if (!shape::strideDescendingCAscendingF(shapeInfo)) return false;
+  return shape::rank(shapeInfo) <= 1 || shape::order(shapeInfo) == 'c';
+}
+
 template <typename T>
-void launchFusedBiasDropoutResidual(
-    const T* input,
-    const T* bias,
-    const T* residual,
-    T* output,
-    LongType totalElements,
-    LongType biasLen,
-    float dropoutProb,
-    LongType seed,
-    bool training,
-    cudaStream_t stream) {
+static void fusedBiasDropoutResidual_(NDArray* input, NDArray* bias, NDArray* residual, NDArray* output,
+                                      double keepProb, LongType seed, bool dropout, LaunchContext* context) {
+  const LongType length = input->lengthOf();
+  const dim3 launchDims = fusedGeluGrid(length);
+  const int rank = input->rankOf();
+  const bool dense = cLinearLayout(input) && cLinearLayout(residual) && cLinearLayout(output);
 
-  int threadsPerBlock = 256;
-  int numBlocks = (totalElements + threadsPerBlock - 1) / threadsPerBlock;
+  // Device shape info is [rank, shape..., strides..., ...]; only the host rank is used here.
+  const LongType* xShapeInfo = input->specialShapeInfo();
+  const LongType* rShapeInfo = residual->specialShapeInfo();
+  const LongType* zShapeInfo = output->specialShapeInfo();
 
-  fusedBiasDropoutResidualKernel<T><<<numBlocks, threadsPerBlock, 0, stream>>>(
-      input, bias, residual, output, totalElements, biasLen,
-      dropoutProb, seed, training);
+  fusedBiasDropoutResidualKernel<T><<<launchDims.x, launchDims.y, 0, *context->getCudaStream()>>>(
+      reinterpret_cast<const T*>(input->specialBuffer()), xShapeInfo + 1 + rank,
+      reinterpret_cast<const T*>(bias->specialBuffer()), bias->strideAt(0),
+      reinterpret_cast<const T*>(residual->specialBuffer()), rShapeInfo + 1 + rank,
+      reinterpret_cast<T*>(output->specialBuffer()), zShapeInfo + 1 + rank, xShapeInfo + 1, rank, length,
+      input->sizeAt(-1), dense, dropout, graph::RandomGenerator(DROPOUT_ROOT_SEED, seed), keepProb);
   DebugHelper::checkGlobalErrorCode("fusedBiasDropoutResidualKernel failed");
 }
 
 // Explicit instantiations
-template void launchFusedGELU<float>(const float*, float*, LongType, cudaStream_t);
-template void launchFusedGELU<double>(const double*, double*, LongType, cudaStream_t);
-template void launchFusedGELU<float16>(const float16*, float16*, LongType, cudaStream_t);
-
-template void launchFusedGELUBackward<float>(const float*, const float*, float*, LongType, cudaStream_t);
-template void launchFusedGELUBackward<double>(const double*, const double*, double*, LongType, cudaStream_t);
-template void launchFusedGELUBackward<float16>(const float16*, const float16*, float16*, LongType, cudaStream_t);
-
-template void launchFusedLayerNorm<float>(const float*, const float*, const float*, float*,
-    LongType, LongType, float, cudaStream_t);
-template void launchFusedLayerNorm<double>(const double*, const double*, const double*, double*,
-    LongType, LongType, float, cudaStream_t);
-template void launchFusedLayerNorm<float16>(const float16*, const float16*, const float16*, float16*,
-    LongType, LongType, float, cudaStream_t);
+// fusedGELU_/fusedGELUBackward_: implicitly instantiated via BUILD_SINGLE_SELECTOR below.
 
 // launchFusedRoPE: implicitly instantiated via BUILD_SINGLE_SELECTOR in fusedRoPE().
 
@@ -612,12 +554,7 @@ template void launchFusedRoPEBackward<double>(const double*, double*, LongType, 
 template void launchFusedRoPEBackward<float16>(const float16*, float16*, LongType, LongType, LongType, LongType,
     int, float, float, int, cudaStream_t, int);
 
-template void launchFusedBiasDropoutResidual<float>(const float*, const float*, const float*, float*,
-    LongType, LongType, float, LongType, bool, cudaStream_t);
-template void launchFusedBiasDropoutResidual<double>(const double*, const double*, const double*, double*,
-    LongType, LongType, float, LongType, bool, cudaStream_t);
-template void launchFusedBiasDropoutResidual<float16>(const float16*, const float16*, const float16*, float16*,
-    LongType, LongType, float, LongType, bool, cudaStream_t);
+// fusedBiasDropoutResidual_: implicitly instantiated via BUILD_SINGLE_SELECTOR in fusedBiasDropoutResidual().
 
 //////////////////////////////////////////////////////////////////////////////
 // Public API implementations
@@ -625,99 +562,14 @@ template void launchFusedBiasDropoutResidual<float16>(const float16*, const floa
 
 void fusedGELU(NDArray* input, NDArray* output, LaunchContext* context) {
   NDArray::prepareSpecialUse({output}, {input});
-  auto stream = context->getCudaStream();
-  auto dtype = input->dataType();
-  auto totalElements = input->lengthOf();
-
-  if (dtype == DataType::FLOAT32) {
-    launchFusedGELU<float>(
-        reinterpret_cast<const float*>(input->specialBuffer()),
-        reinterpret_cast<float*>(output->specialBuffer()),
-        totalElements, *stream);
-  } else if (dtype == DataType::DOUBLE) {
-    launchFusedGELU<double>(
-        reinterpret_cast<const double*>(input->specialBuffer()),
-        reinterpret_cast<double*>(output->specialBuffer()),
-        totalElements, *stream);
-  } else if (dtype == DataType::HALF) {
-    launchFusedGELU<float16>(
-        reinterpret_cast<const float16*>(input->specialBuffer()),
-        reinterpret_cast<float16*>(output->specialBuffer()),
-        totalElements, *stream);
-  } else {
-    THROW_EXCEPTION("fusedGELU: Unsupported data type");
-  }
-
+  BUILD_SINGLE_SELECTOR(input->dataType(), fusedGELU_, (input, output, context), SD_FLOAT_TYPES);
   NDArray::registerSpecialUse({output}, {input});
 }
 
 void fusedGELUBackward(NDArray* input, NDArray* gradOut, NDArray* gradIn, LaunchContext* context) {
   NDArray::prepareSpecialUse({gradIn}, {input, gradOut});
-  auto stream = context->getCudaStream();
-  auto dtype = input->dataType();
-  auto totalElements = input->lengthOf();
-
-  if (dtype == DataType::FLOAT32) {
-    launchFusedGELUBackward<float>(
-        reinterpret_cast<const float*>(input->specialBuffer()),
-        reinterpret_cast<const float*>(gradOut->specialBuffer()),
-        reinterpret_cast<float*>(gradIn->specialBuffer()),
-        totalElements, *stream);
-  } else if (dtype == DataType::DOUBLE) {
-    launchFusedGELUBackward<double>(
-        reinterpret_cast<const double*>(input->specialBuffer()),
-        reinterpret_cast<const double*>(gradOut->specialBuffer()),
-        reinterpret_cast<double*>(gradIn->specialBuffer()),
-        totalElements, *stream);
-  } else if (dtype == DataType::HALF) {
-    launchFusedGELUBackward<float16>(
-        reinterpret_cast<const float16*>(input->specialBuffer()),
-        reinterpret_cast<const float16*>(gradOut->specialBuffer()),
-        reinterpret_cast<float16*>(gradIn->specialBuffer()),
-        totalElements, *stream);
-  } else {
-    THROW_EXCEPTION("fusedGELUBackward: Unsupported data type");
-  }
-
+  BUILD_SINGLE_SELECTOR(input->dataType(), fusedGELUBackward_, (input, gradOut, gradIn, context), SD_FLOAT_TYPES);
   NDArray::registerSpecialUse({gradIn}, {input, gradOut});
-}
-
-void fusedLayerNorm(NDArray* input, NDArray* gain, NDArray* bias, NDArray* output,
-                    float epsilon, LaunchContext* context) {
-  const int rank = input->rankOf();
-  const LongType numRows = input->lengthOf() / input->sizeAt(-1);
-  const LongType rowLen = input->sizeAt(-1);
-
-  NDArray::prepareSpecialUse({output}, {input, gain, bias});
-  auto stream = context->getCudaStream();
-  auto dtype = input->dataType();
-
-  if (dtype == DataType::FLOAT32) {
-    launchFusedLayerNorm<float>(
-        reinterpret_cast<const float*>(input->specialBuffer()),
-        reinterpret_cast<const float*>(gain->specialBuffer()),
-        bias != nullptr ? reinterpret_cast<const float*>(bias->specialBuffer()) : nullptr,
-        reinterpret_cast<float*>(output->specialBuffer()),
-        numRows, rowLen, epsilon, *stream);
-  } else if (dtype == DataType::DOUBLE) {
-    launchFusedLayerNorm<double>(
-        reinterpret_cast<const double*>(input->specialBuffer()),
-        reinterpret_cast<const double*>(gain->specialBuffer()),
-        bias != nullptr ? reinterpret_cast<const double*>(bias->specialBuffer()) : nullptr,
-        reinterpret_cast<double*>(output->specialBuffer()),
-        numRows, rowLen, epsilon, *stream);
-  } else if (dtype == DataType::HALF) {
-    launchFusedLayerNorm<float16>(
-        reinterpret_cast<const float16*>(input->specialBuffer()),
-        reinterpret_cast<const float16*>(gain->specialBuffer()),
-        bias != nullptr ? reinterpret_cast<const float16*>(bias->specialBuffer()) : nullptr,
-        reinterpret_cast<float16*>(output->specialBuffer()),
-        numRows, rowLen, epsilon, *stream);
-  } else {
-    THROW_EXCEPTION("fusedLayerNorm: Unsupported data type");
-  }
-
-  NDArray::registerSpecialUse({output}, {input, gain, bias});
 }
 
 template <typename T, typename P>
@@ -909,208 +761,13 @@ void fusedRoPEBackward(NDArray* gradOut, NDArray* gradIn, int positionOffset,
 void fusedBiasDropoutResidual(NDArray* input, NDArray* bias, NDArray* residual,
                               NDArray* output, float dropoutProb, LongType seed,
                               bool training, LaunchContext* context) {
-  auto totalElements = input->lengthOf();
-  auto biasLen = bias != nullptr ? bias->lengthOf() : 1;
-
+  if (input->lengthOf() == 0) return;
+  const bool dropout = training && dropoutProb > 0.0f;
+  const double keepProb = 1.0 - static_cast<double>(dropoutProb);
   NDArray::prepareSpecialUse({output}, {input, bias, residual});
-  auto stream = context->getCudaStream();
-  auto dtype = input->dataType();
-
-  if (dtype == DataType::FLOAT32) {
-    launchFusedBiasDropoutResidual<float>(
-        reinterpret_cast<const float*>(input->specialBuffer()),
-        bias != nullptr ? reinterpret_cast<const float*>(bias->specialBuffer()) : nullptr,
-        residual != nullptr ? reinterpret_cast<const float*>(residual->specialBuffer()) : nullptr,
-        reinterpret_cast<float*>(output->specialBuffer()),
-        totalElements, biasLen, dropoutProb, seed, training, *stream);
-  } else if (dtype == DataType::DOUBLE) {
-    launchFusedBiasDropoutResidual<double>(
-        reinterpret_cast<const double*>(input->specialBuffer()),
-        bias != nullptr ? reinterpret_cast<const double*>(bias->specialBuffer()) : nullptr,
-        residual != nullptr ? reinterpret_cast<const double*>(residual->specialBuffer()) : nullptr,
-        reinterpret_cast<double*>(output->specialBuffer()),
-        totalElements, biasLen, dropoutProb, seed, training, *stream);
-  } else if (dtype == DataType::HALF) {
-    launchFusedBiasDropoutResidual<float16>(
-        reinterpret_cast<const float16*>(input->specialBuffer()),
-        bias != nullptr ? reinterpret_cast<const float16*>(bias->specialBuffer()) : nullptr,
-        residual != nullptr ? reinterpret_cast<const float16*>(residual->specialBuffer()) : nullptr,
-        reinterpret_cast<float16*>(output->specialBuffer()),
-        totalElements, biasLen, dropoutProb, seed, training, *stream);
-  } else {
-    THROW_EXCEPTION("fusedBiasDropoutResidual: Unsupported data type");
-  }
-
+  BUILD_SINGLE_SELECTOR(input->dataType(), fusedBiasDropoutResidual_,
+                        (input, bias, residual, output, keepProb, seed, dropout, context), SD_FLOAT_TYPES);
   NDArray::registerSpecialUse({output}, {input, bias, residual});
-}
-
-//////////////////////////////////////////////////////////////////////////////
-// Fused RMS Norm + SwiGLU
-//////////////////////////////////////////////////////////////////////////////
-
-template <typename T>
-static SD_KERNEL __launch_bounds__(512, 1) void rmsNormGammaKernel(
-    T* __restrict__ output,
-    const T* __restrict__ input,
-    const T* __restrict__ gamma,
-    const LongType numRows,
-    const LongType rowLen,
-    const float epsilon) {
-
-  using AccT = typename AccType<T>::type;
-
-  const LongType row = blockIdx.x;
-  if (row >= numRows) return;
-
-  extern __shared__ char shmem[];
-  AccT* sdata = reinterpret_cast<AccT*>(shmem);
-
-  const T* inputRow = input + row * rowLen;
-  T* outputRow = output + row * rowLen;
-
-  // Compute sum of squares for RMS norm
-  AccT sumSq = static_cast<AccT>(0);
-  for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
-    AccT val = static_cast<AccT>(inputRow[i]);
-    sumSq += val * val;
-  }
-
-  // Block-level sum of squares (result on thread 0 -> sdata[0])
-  AccT blockSumSq = sd::device::blockReduceSum(sumSq, sdata);
-  if (threadIdx.x == 0) sdata[0] = blockSumSq;
-  __syncthreads();
-
-  // Compute RMS norm scale and apply gamma
-  AccT rms = static_cast<AccT>(1) / sd::math::sd_sqrt<AccT, AccT>(
-      sdata[0] / static_cast<AccT>(rowLen) + static_cast<AccT>(epsilon));
-
-  for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
-    AccT val = static_cast<AccT>(inputRow[i]);
-    AccT g = static_cast<AccT>(gamma[i]);
-    outputRow[i] = static_cast<T>(val * rms * g);
-  }
-}
-
-template <typename T>
-static SD_KERNEL __launch_bounds__(256, 2) void siluMultiplyKernel(
-    T* __restrict__ output,
-    const T* __restrict__ gate,
-    const T* __restrict__ up,
-    const LongType totalElements) {
-
-  const LongType idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= totalElements) return;
-
-  using AccT = typename AccType<T>::type;
-  AccT g = static_cast<AccT>(gate[idx]);
-  AccT u = static_cast<AccT>(up[idx]);
-
-  // SiLU(x) = x * sigmoid(x) = x / (1 + exp(-x))
-  AccT siluG = g / (static_cast<AccT>(1) + sd::math::sd_exp<AccT, AccT>(-g));
-
-  output[idx] = static_cast<T>(siluG * u);
-}
-
-void fusedRmsNormSwiGLU(NDArray* input, NDArray* gamma, NDArray* wGate, NDArray* wUp,
-                        NDArray* output, float epsilon, LaunchContext* context) {
-  // Fused RMS Norm + SwiGLU for LLaMA-style MLP
-  // Computes: silu(rms_norm(x) @ W_gate) * (rms_norm(x) @ W_up)
-
-  const auto batchSize = input->sizeAt(0);
-  const auto seqLen = input->sizeAt(1);
-  const auto hiddenDim = input->sizeAt(2);
-  const auto intermediateDim = wGate->sizeAt(1);
-
-  const LongType numRows = batchSize * seqLen;
-  const LongType totalElements = numRows * intermediateDim;
-
-  auto stream = context->getCudaStream();
-  auto dtype = input->dataType();
-
-  // Allocate temporary for normalized input
-  std::vector<LongType> normShape = {batchSize, seqLen, hiddenDim};
-  NDArray normalized('c', normShape, input->dataType(), context);
-
-  // Step 1: RMS norm + gamma scaling
-  // sharedMem must match AccType<T>::type size (double when T=double, float otherwise)
-  dim3 block(512);
-  dim3 grid(static_cast<unsigned int>(numRows));
-  size_t sharedMem = block.x * (dtype == DataType::DOUBLE ? sizeof(double) : sizeof(float));
-
-  if (dtype == DataType::FLOAT32) {
-    rmsNormGammaKernel<float><<<grid, block, sharedMem, *stream>>>(
-        reinterpret_cast<float*>(normalized.specialBuffer()),
-        reinterpret_cast<const float*>(input->specialBuffer()),
-        reinterpret_cast<const float*>(gamma->specialBuffer()),
-        numRows, hiddenDim, epsilon);
-  } else if (dtype == DataType::DOUBLE) {
-    rmsNormGammaKernel<double><<<grid, block, sharedMem, *stream>>>(
-        reinterpret_cast<double*>(normalized.specialBuffer()),
-        reinterpret_cast<const double*>(input->specialBuffer()),
-        reinterpret_cast<const double*>(gamma->specialBuffer()),
-        numRows, hiddenDim, epsilon);
-  } else if (dtype == DataType::HALF) {
-    rmsNormGammaKernel<float16><<<grid, block, sharedMem, *stream>>>(
-        reinterpret_cast<float16*>(normalized.specialBuffer()),
-        reinterpret_cast<const float16*>(input->specialBuffer()),
-        reinterpret_cast<const float16*>(gamma->specialBuffer()),
-        numRows, hiddenDim, epsilon);
-  } else {
-    THROW_EXCEPTION("fusedRmsNormSwiGLU: Unsupported data type");
-  }
-  DebugHelper::checkGlobalErrorCode("rmsNormGammaKernel failed");
-
-  // Step 2: Matmul normalized @ W_gate -> gate
-  std::vector<LongType> gateShape = {batchSize, seqLen, intermediateDim};
-  NDArray gate('c', gateShape, input->dataType(), context);
-  MmulHelper::mmul(&normalized, wGate, &gate);
-
-  // Step 3: Matmul normalized @ W_up -> up
-  std::vector<LongType> upShape = {batchSize, seqLen, intermediateDim};
-  NDArray up('c', upShape, input->dataType(), context);
-  MmulHelper::mmul(&normalized, wUp, &up);
-
-  // Step 4: Fused SiLU(gate) * up -> output
-  dim3 siluBlock(256);
-  dim3 siluGrid((static_cast<unsigned long long>(totalElements) + siluBlock.x - 1) / siluBlock.x);
-
-  if (dtype == DataType::FLOAT32) {
-    siluMultiplyKernel<float><<<siluGrid, siluBlock, 0, *stream>>>(
-        reinterpret_cast<float*>(output->specialBuffer()),
-        reinterpret_cast<const float*>(gate.specialBuffer()),
-        reinterpret_cast<const float*>(up.specialBuffer()),
-        totalElements);
-  } else if (dtype == DataType::DOUBLE) {
-    siluMultiplyKernel<double><<<siluGrid, siluBlock, 0, *stream>>>(
-        reinterpret_cast<double*>(output->specialBuffer()),
-        reinterpret_cast<const double*>(gate.specialBuffer()),
-        reinterpret_cast<const double*>(up.specialBuffer()),
-        totalElements);
-  } else if (dtype == DataType::HALF) {
-    siluMultiplyKernel<float16><<<siluGrid, siluBlock, 0, *stream>>>(
-        reinterpret_cast<float16*>(output->specialBuffer()),
-        reinterpret_cast<const float16*>(gate.specialBuffer()),
-        reinterpret_cast<const float16*>(up.specialBuffer()),
-        totalElements);
-  } else {
-    THROW_EXCEPTION("fusedRmsNormSwiGLU: Unsupported data type");
-  }
-  DebugHelper::checkGlobalErrorCode("siluMultiplyKernel failed");
-
-  NDArray::registerSpecialUse({output}, {&normalized, &gate, &up});
-}
-
-void fusedRmsNormSwiGLUBackward(NDArray* input, NDArray* gamma, NDArray* wGate, NDArray* wUp,
-                                 NDArray* gradOut, NDArray* gradInput, NDArray* gradGamma,
-                                 NDArray* gradWGate, NDArray* gradWUp, float epsilon,
-                                 LaunchContext* context) {
-  THROW_EXCEPTION("fusedRmsNormSwiGLUBackward: Full kernel not yet implemented");
-}
-
-void fusedLayerNormBackward(NDArray* input, NDArray* gain, NDArray* gradOut,
-                             NDArray* gradInput, NDArray* gradGain, NDArray* gradBias,
-                             float epsilon, LaunchContext* context) {
-  THROW_EXCEPTION("fusedLayerNormBackward: Full kernel not yet implemented");
 }
 
 //////////////////////////////////////////////////////////////////////////////

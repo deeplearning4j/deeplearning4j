@@ -98,7 +98,7 @@ void zeta(LaunchContext *context, NDArray&x, NDArray&q, NDArray &z) {
   // reference-counted and can be freed if evaluated lazily inside the
   // BUILD_SINGLE_SELECTOR argument list (C++ argument evaluation order is
   // unspecified).  Storing in locals keeps the device pointer valid through
-  // the launcher call and the cudaStreamSynchronize inside checkErrorCode.
+  // the launcher call (checkErrorCode is a non-blocking launch-error check).
   const LongType* xShapeInfoD = x.specialShapeInfo();
   const LongType* qShapeInfoD = q.specialShapeInfo();
   const LongType* zShapeInfoD = z.specialShapeInfo();

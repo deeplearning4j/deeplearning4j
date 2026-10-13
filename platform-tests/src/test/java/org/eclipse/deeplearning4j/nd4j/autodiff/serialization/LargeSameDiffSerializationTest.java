@@ -596,7 +596,7 @@ public class LargeSameDiffSerializationTest extends BaseND4JTest {
         long estimatedElements = ((long)layerSize * layerSize + layerSize) * numLayers + (long)layerSize * 10 + 10;
         long estimatedBytes = estimatedElements * bytesPerElement;
         double estimatedGB = estimatedBytes / (1024.0 * 1024.0 * 1024.0);
-        log.info("Estimated model size: {:.2f} GB", estimatedGB);
+        log.info("Estimated model size: {} GB", String.format("%.2f", estimatedGB));
         // Adjust memory check and assumption as needed
         assumeTrue("Skipping large ZIP test: Insufficient memory or model size requirement not met",
                 estimatedBytes > 1.5 * 1024 * 1024 * 1024 && hasEnoughMemory(estimatedBytes)); // Example: 1.5GB threshold
@@ -655,7 +655,7 @@ public class LargeSameDiffSerializationTest extends BaseND4JTest {
         assertTrue("Output ZIP file should exist", targetZipFile.exists());
         assertTrue("Output file should be a valid ZIP", isZipFile(targetZipFile));
         long zipSizeBytes = targetZipFile.length();
-        log.info("Actual ZIP file size: {:.2f} GB ({} bytes)", zipSizeBytes / (1024.0 * 1024.0 * 1024.0), zipSizeBytes);
+        log.info("Actual ZIP file size: {} GB ({} bytes)", String.format("%.2f", zipSizeBytes / (1024.0 * 1024.0 * 1024.0)), zipSizeBytes);
         assertTrue("ZIP file size should be substantial", zipSizeBytes > 1024 * 1024); // Basic sanity check
 
         // Verify internal structure (optional but good)

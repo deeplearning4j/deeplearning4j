@@ -22,6 +22,7 @@
 //
 #include <graph/DspDiagnostics.h>
 #include <atomic>
+#include <cstdint>
 #include <array/DataBuffer.h>
 #include <array/DataTypeUtils.h>
 #include <execution/AffinityManager.h>
@@ -36,8 +37,18 @@
 #if defined(SD_GCC_FUNCTRACE)
 #include <array/DataBufferLifecycleTracker.h>
 #endif
+#if defined(SD_VULKAN)
+#include <graph/vulkan/VulkanMemoryPool.h>
+#endif
 
 namespace sd {
+#if defined(SD_VULKAN)
+// Defined in array/vulkan/DataBuffer.cpp: the registry vulkanSuspend() sweeps
+// (every buffer that holds a device special) and its device-loss state.
+SD_LIB_EXPORT void vulkanDataBufferTrackSpecialHolder(DataBuffer* buffer);
+SD_LIB_EXPORT void vulkanDataBufferForget(DataBuffer* buffer);
+SD_LIB_EXPORT void vulkanDataBufferTransfer(DataBuffer* from, DataBuffer* to);
+#endif
 ///// IMPLEMENTATION OF COMMON METHODS /////
 
 ////////////////////////////////////////////////////////////////////////
@@ -144,6 +155,19 @@ DataBuffer::DataBuffer(void* primary, void* special, const size_t lenInBytes, co
   _isOwnerPrimary = isOwnerPrimary;
   _isOwnerSpecial = isOwnerSpecial;
   _deviceId = AffinityManager::currentDeviceId();
+#if defined(SD_VULKAN)
+  // An adopted Vulkan allocation belongs to the device the pool allocated it
+  // on, not to the caller's current device. setSpecial/replaceSpecialBuffer
+  // resolve it the same way; without it recordSpecialWriteEvent has no device.
+  if (special != nullptr) {
+    const int specialDevice = graph::VulkanMemoryPool::getInstance().getDeviceId(special);
+    if (specialDevice >= 0) {
+      _deviceId = specialDevice;
+      _specialDeviceId.store(specialDevice);
+    }
+    vulkanDataBufferTrackSpecialHolder(this);
+  }
+#endif
 #if defined(SD_GCC_FUNCTRACE)
   // - Stack trace capture via backward-cpp's backtrace() is NOT safe during early JVM initialization
   // - The JVM's memory mappings and signal handlers aren't fully set up yet
@@ -156,6 +180,28 @@ DataBuffer::DataBuffer(void* primary, void* special, const size_t lenInBytes, co
   creationStackTrace = nullptr;
 #endif
   setCountersToZero();
+
+  // deletePrimary discharges an owned non-workspace primary, so adopting one charges it (as allocatePrimary would).
+  if (_isOwnerPrimary && _primaryBuffer != nullptr && _workspace == nullptr) {
+    if (sd::env_isCPU()) memory::MemoryCounter::getInstance().countIn(_deviceId, getLenInBytes());
+    memory::MemoryCounter::getInstance().countIn(memory::MemoryType::HOST, getLenInBytes());
+  }
+#if defined(SD_VULKAN)
+  // Vulkan deleteSpecial()/freeGpuOnStream discharge an owned special its
+  // getLenInBytes() from the pool-recorded device, so adopting one takes that
+  // charge here, exactly as allocateSpecial() and setSpecial(owner) do. The DSP
+  // adopts pool allocations this way (cross-device input replicas and
+  // requested-output copies); without the charge their release drove the
+  // per-device counters negative.
+  if (_isOwnerSpecial && _specialBuffer != nullptr && getLenInBytes() != 0) {
+    const int specialDevice = _specialDeviceId.load();
+    if (specialDevice < 0) {
+      THROW_EXCEPTION("DataBuffer constructor: an adopted Vulkan special allocation has no pool device identity");
+    }
+    memory::MemoryCounter::getInstance().countIn(specialDevice, getLenInBytes());
+    memory::MemoryCounter::getInstance().countIn(memory::MemoryType::DEVICE, getLenInBytes());
+  }
+#endif
 
   if (primary != nullptr) {
     readPrimary();
@@ -361,6 +407,17 @@ DataBuffer::DataBuffer(DataBuffer&& other) {
   other._writeEvent = nullptr;
   other._writeEventRecorded.store(false, std::memory_order_release);
   other._writeEventDeviceId.store(-1, std::memory_order_release);
+  // A device->host copy still in flight into the primary travels with the primary.
+  _primaryPendingEvent = other._primaryPendingEvent;
+  _primaryPendingRecorded.store(other._primaryPendingRecorded.load(std::memory_order_acquire),
+                                std::memory_order_release);
+  _primaryPendingEventDeviceId.store(other._primaryPendingEventDeviceId.load(std::memory_order_acquire),
+                                     std::memory_order_release);
+  other._primaryPendingEvent = nullptr;
+  other._primaryPendingRecorded.store(false, std::memory_order_release);
+  other._primaryPendingEventDeviceId.store(-1, std::memory_order_release);
+  // The special buffer's pending uses travel with it, so its eventual free stays ordered.
+  moveUseStreamsFrom(other);
 #if defined(SD_GCC_FUNCTRACE)
   allocationStackTracePrimary = other.allocationStackTracePrimary;
   allocationStackTraceSpecial = other.allocationStackTraceSpecial;
@@ -375,6 +432,9 @@ DataBuffer::DataBuffer(DataBuffer&& other) {
   other._lenInBytes = 0;
   other._primaryAllocBytes = 0;
   other._specialAllocBytes = 0;
+#if defined(SD_VULKAN)
+  vulkanDataBufferTransfer(&other, this);
+#endif
 
 #if defined(SD_GCC_FUNCTRACE)
   // - Stack trace capture via backward-cpp's backtrace() is NOT safe during early JVM initialization
@@ -469,6 +529,19 @@ DataBuffer& DataBuffer::operator=(DataBuffer&& other) noexcept {
   other._writeEvent = nullptr;
   other._writeEventRecorded.store(false, std::memory_order_release);
   other._writeEventDeviceId.store(-1, std::memory_order_release);
+  // A device->host copy still in flight into the primary travels with the primary. This
+  // object's own event is retired first (deleteBuffers skips constant/closed buffers).
+  clearPrimaryPendingEvent();
+  _primaryPendingEvent = other._primaryPendingEvent;
+  _primaryPendingRecorded.store(other._primaryPendingRecorded.load(std::memory_order_acquire),
+                                std::memory_order_release);
+  _primaryPendingEventDeviceId.store(other._primaryPendingEventDeviceId.load(std::memory_order_acquire),
+                                     std::memory_order_release);
+  other._primaryPendingEvent = nullptr;
+  other._primaryPendingRecorded.store(false, std::memory_order_release);
+  other._primaryPendingEventDeviceId.store(-1, std::memory_order_release);
+  // The special buffer's pending uses travel with it, so its eventual free stays ordered.
+  moveUseStreamsFrom(other);
 
 #if defined(SD_GCC_FUNCTRACE)
   allocationStackTracePrimary = other.allocationStackTracePrimary;
@@ -485,6 +558,9 @@ DataBuffer& DataBuffer::operator=(DataBuffer&& other) noexcept {
   other._lenInBytes = 0;
   other._primaryAllocBytes = 0;
   other._specialAllocBytes = 0;
+#if defined(SD_VULKAN)
+  vulkanDataBufferTransfer(&other, this);
+#endif
 #if defined(SD_GCC_FUNCTRACE)
   // - Stack trace capture via backward-cpp's backtrace() is NOT safe during early JVM initialization
   // - The JVM's memory mappings and signal handlers aren't fully set up yet
@@ -529,6 +605,183 @@ void DataBuffer::throwIfFrozen(const char* op) const {
              static_cast<long long>(_lenInBytes));
     THROW_EXCEPTION(msg);
   }
+}
+
+void DataBuffer::addFrozenRef() {
+  std::lock_guard<std::mutex> lock(_deleteMutex);
+  _frozenRefCount.fetch_add(1, std::memory_order_relaxed);
+}
+
+void DataBuffer::addLifetimeRef() {
+  std::lock_guard<std::mutex> lock(_deleteMutex);
+  ++_lifetimeRefCount;
+}
+
+void DataBuffer::removeFrozenRef() { removePlanRef(true); }
+void DataBuffer::removeLifetimeRef() { removePlanRef(false); }
+
+void DataBuffer::removePlanRef(bool frozen) {
+  ReleaseKind kind = ReleaseKind::CLOSE;
+  LongType bytes = 0;
+  {
+    std::lock_guard<std::mutex> lock(_deleteMutex);
+    if (frozen) {
+      const int count = _frozenRefCount.load(std::memory_order_relaxed);
+      if (count <= 0) return;
+      _frozenRefCount.store(count - 1, std::memory_order_release);
+    } else {
+      if (_lifetimeRefCount <= 0) return;
+      --_lifetimeRefCount;
+    }
+    if (_frozenRefCount.load(std::memory_order_relaxed) != 0 || _lifetimeRefCount != 0 ||
+        !_releasePending.exchange(false, std::memory_order_acq_rel)) return;
+    kind = _pendingReleaseKind.load(std::memory_order_relaxed);
+    bytes = _lenInBytes;
+  }
+  // Never release storage/delete the object under its own mutex. The pending
+  // owner release was claimed above, so no other ref drain can delete it.
+#if defined(__cpp_exceptions)
+  try {
+    performRelease(kind, nullptr);
+  } catch (...) {
+    // Preserve the existing no-throw deferred-release contract at teardown.
+  }
+#else
+  performRelease(kind, nullptr);
+#endif
+  recordOwnerRelease(bytes);
+  delete this;
+}
+
+bool DataBuffer::releaseForOwner(ReleaseKind kind, void* stream) {
+  bool deferred = false;
+  {
+    // Serialize publishing owner release with the final reference drain.
+    // Publishing first and then reading a count without this handoff allowed
+    // a racing drain to delete this object before that read.
+    std::lock_guard<std::mutex> lock(_deleteMutex);
+    _pendingReleaseKind.store(kind, std::memory_order_relaxed);
+    _pendingReleaseStream.store(nullptr, std::memory_order_relaxed);
+    deferred = _frozenRefCount.load(std::memory_order_relaxed) > 0 || _lifetimeRefCount > 0;
+    _releasePending.store(deferred, std::memory_order_release);
+    if (deferred) ++_lifetimeRefCount;  // Retain identity through registry publication.
+  }
+  if (deferred) {
+    struct NotificationLifetime {
+      DataBuffer* buffer;
+      ~NotificationLifetime() { buffer->removeLifetimeRef(); }
+    } notificationLifetime{this};
+    // Notify outside _deleteMutex to preserve lock order. The temporary ref
+    // also prevents a delayed notification from marking a recycled address.
+    notifyFrozenPinTrackerOfOwnerRelease(this);
+    return false;
+  }
+  performRelease(kind, stream);
+  return true;
+}
+
+////////////////////////////////////////////////////////////////////////
+// Shared core of releaseForOwner() / removeFrozenRef()'s deferred drain-to-
+// zero path (see DataBuffer.h). Never throws and never consults
+// _frozenRefCount -- by the time either caller reaches this, it has already
+// established that doing the release now is safe.
+void DataBuffer::performRelease(ReleaseKind kind, void* stream) {
+  switch (kind) {
+    case ReleaseKind::FREE_GPU_ONLY:
+      freeGpuOnlyNoGuard();
+      break;
+    case ReleaseKind::FREE_GPU_ON_STREAM:
+      freeGpuOnStreamNoGuard(stream);
+      break;
+    case ReleaseKind::CLOSE:
+    default:
+      this->deleteBuffers();
+      break;
+  }
+}
+
+////////////////////////////////////////////////////////////////////////
+// Owner-release accounting shared by removeFrozenRef()'s deferred
+// drain-to-zero path and each backend's dbCloseGetDiagnostics()/
+// dbCloseResetDiagnostics() (see the doc comment on recordOwnerRelease() in
+// DataBuffer.h). Plain statics, not atomics in the header, so parsing this
+// header for JNI bindings never sees an atomic in the class interface --
+// exactly like the backends' own g_dbClose* counters, this file is compiled
+// once per backend .so, so each backend gets its own independent instance.
+namespace {
+std::atomic<int64_t> g_ownerReleaseDeletedCount{0};
+std::atomic<int64_t> g_ownerReleaseFreedBytes{0};
+}  // namespace
+
+void DataBuffer::recordOwnerRelease(sd::LongType bytes) {
+  g_ownerReleaseDeletedCount.fetch_add(1, std::memory_order_relaxed);
+  g_ownerReleaseFreedBytes.fetch_add(static_cast<int64_t>(bytes), std::memory_order_relaxed);
+}
+
+int64_t DataBuffer::ownerReleaseDeletedCount() {
+  return g_ownerReleaseDeletedCount.load(std::memory_order_relaxed);
+}
+
+int64_t DataBuffer::ownerReleaseFreedBytes() {
+  return g_ownerReleaseFreedBytes.load(std::memory_order_relaxed);
+}
+
+void DataBuffer::resetOwnerReleaseStats() {
+  g_ownerReleaseDeletedCount.store(0, std::memory_order_relaxed);
+  g_ownerReleaseFreedBytes.store(0, std::memory_order_relaxed);
+}
+
+////////////////////////////////////////////////////////////////////////
+// Host-read accounting (see recordHostRead() in DataBuffer.h). Same plain-static
+// pattern as the owner-release counters: one instance per backend .so.
+namespace {
+std::atomic<int64_t> g_hostReadCount{0};
+std::atomic<int64_t> g_hostReadBytes{0};
+std::atomic<int64_t> g_hostWideReadCount{0};
+std::atomic<int64_t> g_hostWideReadThreshold{INT64_MAX};
+}  // namespace
+
+void DataBuffer::recordHostRead(sd::LongType bytes, sd::LongType elements) {
+  g_hostReadCount.fetch_add(1, std::memory_order_relaxed);
+  g_hostReadBytes.fetch_add(static_cast<int64_t>(bytes), std::memory_order_relaxed);
+  if (static_cast<int64_t>(elements) >= g_hostWideReadThreshold.load(std::memory_order_relaxed))
+    g_hostWideReadCount.fetch_add(1, std::memory_order_relaxed);
+}
+
+int64_t DataBuffer::hostReadCount() { return g_hostReadCount.load(std::memory_order_relaxed); }
+
+int64_t DataBuffer::hostReadBytes() { return g_hostReadBytes.load(std::memory_order_relaxed); }
+
+int64_t DataBuffer::hostWideReadCount() { return g_hostWideReadCount.load(std::memory_order_relaxed); }
+
+void DataBuffer::setHostWideReadThreshold(sd::LongType elements) {
+  // Zero or negative switches wide counting off ("never"), the default.
+  g_hostWideReadThreshold.store(elements > 0 ? static_cast<int64_t>(elements) : INT64_MAX,
+                                std::memory_order_relaxed);
+}
+
+void DataBuffer::resetHostReadStats() {
+  g_hostReadCount.store(0, std::memory_order_relaxed);
+  g_hostReadBytes.store(0, std::memory_order_relaxed);
+  g_hostWideReadCount.store(0, std::memory_order_relaxed);
+}
+
+////////////////////////////////////////////////////////////////////////
+void DataBuffer::moveUseStreamsFrom(const DataBuffer& other) {
+  std::lock_guard<std::mutex> lockOther(other._useStreamsMutex);
+  std::lock_guard<std::mutex> lockThis(_useStreamsMutex);
+  for (int i = 0; i < kUseStreamSlots; i++) {
+    _useStreams[i] = other._useStreams[i];
+    _useStreamDevices[i] = other._useStreamDevices[i];
+    other._useStreams[i] = nullptr;
+    other._useStreamDevices[i] = -1;
+  }
+  _useStreamCount = other._useStreamCount;
+  other._useStreamCount = 0;
+  _lastUseStream.store(other._lastUseStream.load(std::memory_order_acquire), std::memory_order_release);
+  other._lastUseStream.store(nullptr, std::memory_order_release);
+  _untrackedUse.store(other._untrackedUse.load(std::memory_order_acquire), std::memory_order_release);
+  other._untrackedUse.store(false, std::memory_order_release);
 }
 
 ////////////////////////////////////////////////////////////////////////
@@ -582,7 +835,10 @@ void DataBuffer::validateIntegrity() const {
   // Validate canary values to detect buffer overruns.
   // FIX: Skip canary check for zero-length buffers - the canary would be at offset 0
   // (start of buffer), and any write to the buffer would corrupt it.
-  if (_workspace == nullptr && _lenInBytes > 0 && _primaryBuffer != nullptr && _primaryAllocBytes > _lenInBytes) {
+  // Only an owned padded allocation made at the current length has its canary at _lenInBytes: a borrowed
+  // primary has none, and after a length change (setSpecialBuffer) the canary is still at the old length.
+  if (_workspace == nullptr && _isOwnerPrimary && _lenInBytes > 0 && _primaryBuffer != nullptr &&
+      _primaryAllocBytes == _lenInBytes + HOST_ALLOC_PADDING) {
     const uint64_t* canary = reinterpret_cast<const uint64_t*>(
         static_cast<const int8_t*>(_primaryBuffer) + _lenInBytes);
     size_t numCanaries = (static_cast<size_t>(HOST_ALLOC_PADDING) / sizeof(uint64_t));
@@ -733,14 +989,18 @@ void DataBuffer::deletePrimary() {
   printPrimaryAllocationStackTraces();
 
 #endif
+  // The primary is about to be freed or detached: a device->host copy still in flight into it
+  // must land first (waits only when one was recorded and has not been waited on).
+  clearPrimaryPendingEvent();
   if (_isOwnerPrimary && _primaryBuffer != nullptr) {
     // Check canary values before freeing to detect buffer overruns.
     // allocatePrimary() writes 0xDEADBEEFCAFEBABE in the HOST_ALLOC_PADDING region
     // after the data. If any canary is corrupted, a C++ op wrote past this buffer.
     // FIX: Skip canary check for zero-length buffers - the canary would be at offset 0
     // (start of buffer), and any write to the buffer would corrupt it.
+    // The canary sits at _lenInBytes only while the length is the one the padded allocation was made for.
     bool canaryCorrupted = false;
-    if (_workspace == nullptr && _lenInBytes > 0 && _primaryAllocBytes > 0 && _primaryAllocBytes > _lenInBytes) {
+    if (_workspace == nullptr && _lenInBytes > 0 && _primaryAllocBytes == _lenInBytes + HOST_ALLOC_PADDING) {
       auto canary = reinterpret_cast<uint64_t*>(
           static_cast<int8_t*>(_primaryBuffer) + _lenInBytes);
       size_t paddingBytes = _primaryAllocBytes - _lenInBytes;
@@ -867,16 +1127,45 @@ DataBuffer::~DataBuffer() {
   if (isFrozenPlanRegistered()) {
     notifyFrozenPinTrackerOfDestruction(this);
   }
+#if defined(SD_VULKAN)
+  // Leave the vulkanSuspend registry before the storage goes away.
+  vulkanDataBufferForget(this);
+#endif
   // Clear magic number to detect use-after-free
   // If anyone tries to use this buffer after destruction, validateIntegrity() will catch it
   _magicNumber = MAGIC_DESTROYED;
   deleteBuffers();
+  // deleteBuffers skips constant/closed buffers; the pending-copy event must not outlive this object.
+  clearPrimaryPendingEvent();
 }
 
+
+// An owned non-workspace primary is charged getLenInBytes() and counted out at the length it has when it is
+// freed (deletePrimary), so changing the length while it stays owned moves the charge by the difference.
+static void moveOwnedPrimaryCharge(int deviceId, LongType oldCharge, LongType newCharge) {
+  auto& counter = memory::MemoryCounter::getInstance();
+  if (newCharge > oldCharge) {
+    if (sd::env_isCPU()) counter.countIn(deviceId, newCharge - oldCharge);
+    counter.countIn(memory::MemoryType::HOST, newCharge - oldCharge);
+  } else if (newCharge < oldCharge) {
+    if (sd::env_isCPU()) counter.countOut(deviceId, oldCharge - newCharge);
+    counter.countOut(memory::MemoryType::HOST, oldCharge - newCharge);
+  }
+}
 
 void DataBuffer::setPrimaryBuffer(void* buffer, size_t length) {
   throwIfFrozen("setPrimaryBuffer");
   std::lock_guard<std::mutex> lock(_deleteMutex);
+  const LongType newLenInBytes = static_cast<LongType>(length) * DataTypeUtils::sizeOf(_dataType);
+  // The length is shared with the special. Changing it under an owned special would leave that allocation
+  // mis-sized and its DEVICE charge (taken at the old length) wrong, so refuse before mutating anything.
+  // Compare charges, not raw lengths: allocateSpecial sizes a zero-length buffer as one element.
+  const LongType newCharge =
+      newLenInBytes > 0 ? newLenInBytes : static_cast<LongType>(DataTypeUtils::sizeOfElement(_dataType));
+  if (_isOwnerSpecial && _specialBuffer != nullptr && newCharge != static_cast<LongType>(getLenInBytes())) {
+    THROW_EXCEPTION("DataBuffer::setPrimaryBuffer: cannot change the length of a buffer that owns its special "
+                    "allocation; use expand");
+  }
 #if defined(SD_GCC_FUNCTRACE)
   // DataBufferLifecycleTracker already captures allocations for leak detection
   if(allocationStackTracePrimary != nullptr) {
@@ -884,16 +1173,35 @@ void DataBuffer::setPrimaryBuffer(void* buffer, size_t length) {
     allocationStackTracePrimary = nullptr;
   }
 #endif
+  const LongType oldCharge = static_cast<LongType>(getLenInBytes());
+  // Replacing an owned primary frees it (4608fae71b dropped this, orphaning every owned primary a caller
+  // swapped out); re-setting the current pointer keeps it and its ownership.
+  if (buffer != _primaryBuffer) {
+    deletePrimary();  // frees and counts out only an owned primary, sized by the old _lenInBytes
+    _isOwnerPrimary = false;  // External buffer - caller manages lifetime (JavaCPP Pointer, workspace, etc.)
+  }
   _primaryBuffer = buffer;
-  _isOwnerPrimary = false;  // External buffer - caller manages lifetime (JavaCPP Pointer, workspace, etc.)
-  _lenInBytes = length * DataTypeUtils::sizeOf(_dataType);
-  _primaryAllocBytes = _lenInBytes;
+  _lenInBytes = newLenInBytes;
+  if (_isOwnerPrimary && _primaryBuffer != nullptr) {
+    // The same owned allocation stays: keep its real size (expand and syncToPrimary trust _primaryAllocBytes)
+    // and move the charge deletePrimary will count out at the new length.
+    if (_workspace == nullptr) moveOwnedPrimaryCharge(_deviceId.load(), oldCharge, static_cast<LongType>(getLenInBytes()));
+  } else {
+    _primaryAllocBytes = _lenInBytes;
+  }
   renewContentGeneration();
 }
 
 void DataBuffer::setSpecialBuffer(void* buffer, size_t length) {
   throwIfFrozen("setSpecialBuffer");
   std::lock_guard<std::mutex> lock(_deleteMutex);
+  const LongType newLenInBytes = static_cast<LongType>(length) * DataTypeUtils::sizeOf(_dataType);
+  // Without device memory setSpecial stores nothing and the primary is the only storage, so a longer length
+  // would let readers and writers run past that allocation. Refuse before mutating anything; expand reallocates.
+  if (sd::env_isCPU() && _primaryBuffer != nullptr && newLenInBytes > _lenInBytes) {
+    THROW_EXCEPTION("DataBuffer::setSpecialBuffer: cannot grow a buffer whose primary is its only storage; use "
+                    "expand");
+  }
 #if defined(SD_GCC_FUNCTRACE)
   // DataBufferLifecycleTracker already captures allocations for leak detection
   if(allocationStackTraceSpecial != nullptr) {
@@ -902,8 +1210,13 @@ void DataBuffer::setSpecialBuffer(void* buffer, size_t length) {
   }
 #endif
   this->setSpecial(buffer, false);
-  _lenInBytes = length * DataTypeUtils::sizeOf(_dataType);
+  const LongType oldCharge = static_cast<LongType>(getLenInBytes());
+  _lenInBytes = newLenInBytes;
   _specialAllocBytes = _lenInBytes;
+  // An owned primary keeps its allocation (syncToPrimary replaces one that is now too small), but deletePrimary
+  // counts it out at the new length, so its charge moves with the length.
+  if (_isOwnerPrimary && _primaryBuffer != nullptr && _workspace == nullptr)
+    moveOwnedPrimaryCharge(_deviceId.load(), oldCharge, static_cast<LongType>(getLenInBytes()));
   renewContentGeneration();
 }
 

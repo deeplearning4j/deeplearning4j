@@ -67,6 +67,10 @@ class SD_LIB_EXPORT DspConfig {
   std::atomic<bool> _freezeMergeSegments{true};
   std::atomic<bool> _freezeRecompile{false};
 
+  // autoregressive_decode MTP multi-row commit (EXPERIMENTAL, default OFF; see
+  // AutoregressiveDecodeConfig::allowMultiRowCommit). Initial value: SD_MTP_MULTI_ROW_COMMIT.
+  std::atomic<bool> _mtpMultiRowCommit{false};
+
   // Capture buffer pool
   std::atomic<bool> _capturePoolEnabled{true};
   std::atomic<long long> _capturePoolMaxBytes{1073741824LL};
@@ -172,6 +176,12 @@ class SD_LIB_EXPORT DspConfig {
   void setFreezeMergeSegments(bool v) { _freezeMergeSegments.store(v); }
   bool freezeRecompile() { return _freezeRecompile.load(); }
   void setFreezeRecompile(bool v) { _freezeRecompile.store(v); }
+
+  // --- autoregressive_decode MTP multi-row commit ---
+  // Read by every autoregressive_decode call (CPU, CUDA, Vulkan-via-CPU loop) when it builds its
+  // decode config, so a change applies to the next decode call, not to one already running.
+  bool mtpMultiRowCommit() { return _mtpMultiRowCommit.load(); }
+  void setMtpMultiRowCommit(bool v) { _mtpMultiRowCommit.store(v); }
 
   // --- Capture buffer pool ---
   bool capturePoolEnabled() { return _capturePoolEnabled.load(); }

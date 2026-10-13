@@ -63,8 +63,8 @@ DECLARE_CUSTOM_OP(tensormmul_bp, 4, 2, false, 0, -1);
 #endif
 
 /**
- * This op is simple implementation of BLAS AXPY method.
- * Math is: y += a * x;
+ * Scaled add: z = a * INPUT1 + INPUT0 (inputs 0 and 1 of the same shape and dtype).
+ * a: scalar input 2 when present, else T_ARG(0), else 1.0.
  */
 #if NOT_EXCLUDED(OP_axpy)
 DECLARE_CONFIGURABLE_OP(axpy, 2, 1, false, -2, 0);

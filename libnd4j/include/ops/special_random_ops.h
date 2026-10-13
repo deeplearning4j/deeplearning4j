@@ -454,35 +454,54 @@ class BinomialDistributionEx {
 //////////////////////////////////////////////////////////////////////
 template <typename T>
 class TruncatedNormalDistribution {
- private:
-  static SD_INLINE SD_HOST_DEVICE T step(sd::graph::RandomGenerator *rng, T mean, T stddev, sd::LongType e,
-                                         sd::LongType middle, T &z) {
-    auto epm = e + middle;
+ public:
+  // Upper bound on fresh redraws per element. Each draw lands outside +-2 sigma with probability ~0.0455,
+  // so exhausting the budget has probability ~0.0455^32 (< 1e-42).
+  static constexpr int kMaxRedraws = 32;
+
+  /**
+   * One truncated-normal sample for linear element e; the single definition shared by the CPU loop, the
+   * CUDA kernel and the Vulkan lowering (VulkanOpLowerings.cpp, RANDOM_GENERIC legacy op 11), so all
+   * backends produce the same stream for the same RandomGenerator state.
+   *
+   * The first draw is exactly GaussianDistribution's value for element e (cos branch of Box-Muller pair e
+   * for e < middle, sin branch of pair e - middle otherwise). Every rejection then draws a FRESH normal
+   * from counters no other draw of this op touches: attempt k (k >= 1) uses
+   *   r0 = relativeT(2k * stride + e), r1 = relativeT((2k + 1) * stride + e), stride = 2 * middle,
+   * and keeps the cos branch. The Gaussian pass only reads counters below stride, and the attempt
+   * ranges [2k*stride, (2k+2)*stride) are disjoint, so a redraw can never repeat the rejected value.
+   * A value is accepted when it lies within [realMean - 2|stddev|, realMean + 2|stddev|].
+   */
+  static SD_INLINE SD_HOST_DEVICE T sample(sd::graph::RandomGenerator *rng, sd::LongType e, sd::LongType middle,
+                                           T realMean, T stddev, T ds) {
     const T two_pi = static_cast<T>(2.0f) * static_cast<T>(3.14159265358979323846);
-    const T epsilon = static_cast<T>(1.e-5f);
-    // we need to get random values
-    T r0 = rng->relativeT<T>(e, epsilon, static_cast<T>(1.0f));
-    T r1 = rng->relativeT<T>(epm, epsilon, static_cast<T>(1.0f));
+    const T epsilon = static_cast<T>(1e-5);
+    const T one = static_cast<T>(1.0f);
+    const T minusTwo = static_cast<T>(-2.0f);
 
-    T realMean0 = mean;
+    const bool sinBranch = e >= middle;
+    const sd::LongType pair = sinBranch ? e - middle : e;
+    T r0 = rng->relativeT<T>(pair, epsilon, one);
+    T r1 = rng->relativeT<T>(pair + middle, epsilon, one);
+    T radius = sd::math::sd_sqrt<T, T>(minusTwo * sd::math::sd_log<T, T>(r0));
+    T value = (radius * (sinBranch ? sd::math::sd_sin<T, T>(two_pi * r1) : sd::math::sd_cos<T, T>(two_pi * r1))) *
+                  stddev +
+              realMean;
 
-    auto z0 = (sd::math::sd_sqrt<T, T>(static_cast<T>(-2.0f) * sd::math::sd_log<T, T>(r0)) *
-               sd::math::sd_cos<T, T>(two_pi * r1)) *
-              stddev +
-              realMean0;
-    z = z0;
-    if (epm < middle) {
-      T realMean1 = mean;
-      auto z1 = (sd::math::sd_sqrt<T, T>(static_cast<T>(-2.0f) * sd::math::sd_log<T, T>(r0)) *
-                 sd::math::sd_sin<T, T>(two_pi * r1)) *
-                stddev +
-                realMean1;
-      z = z1;
+    const sd::LongType stride = middle * 2;
+    for (int k = 1; k <= kMaxRedraws && (value > realMean + ds || value < realMean - ds); k++) {
+      const sd::LongType base = static_cast<sd::LongType>(2 * k) * stride + e;
+      T q0 = rng->relativeT<T>(base, epsilon, one);
+      T q1 = rng->relativeT<T>(base + stride, epsilon, one);
+      value = (sd::math::sd_sqrt<T, T>(minusTwo * sd::math::sd_log<T, T>(q0)) *
+               sd::math::sd_cos<T, T>(two_pi * q1)) *
+                  stddev +
+              realMean;
     }
-    return z;
+    if (value > realMean + ds || value < realMean - ds) value = realMean;
+    return value;
   }
 
- public:
   method_XY method_X method_idx
 
   static const bool requiresSpecial = true;
@@ -491,10 +510,13 @@ class TruncatedNormalDistribution {
   static SD_INLINE SD_DEVICE void specialOpCuda(sd::Pointer state, T const *x, sd::LongType const *xShapeBuffer,
                                                 T const *y, sd::LongType const *yShapeBuffer, T *z,
                                                 sd::LongType const *zShapeBuffer, T *extraArguments) {
-    // First fill with Gaussian
-    GaussianDistribution<T>::specialOpCuda(state, x, xShapeBuffer, y, yShapeBuffer, z, zShapeBuffer, extraArguments);
-    __syncthreads();
-
+    // Single pass, no cross-thread dependency. The former two-phase form ran
+    // GaussianDistribution::specialOpCuda and then re-read z after __syncthreads(), but the
+    // Gaussian pass writes element e + middle from the thread that owns pair e, which can be in
+    // another block; __syncthreads() is block-local, so the fix-up pass raced those writes: it
+    // could read stale contents and have an untruncated Gaussian value land after it. Here each
+    // thread computes its own element through sample(), the same counter-based draw/redraw
+    // schedule the CPU loop and the Vulkan lowering use.
     sd::LongType zLength = shape::length(zShapeBuffer);
     sd::graph::RandomGenerator *rng = reinterpret_cast<sd::graph::RandomGenerator *>(state);
     T mean = extraArguments[0];
@@ -505,22 +527,21 @@ class TruncatedNormalDistribution {
     sd::LongType zRank = shape::rank(zShapeBuffer);
     sd::LongType *zShape = shape::shapeOf(zShapeBuffer);
     sd::LongType *zStride = shape::stride(zShapeBuffer);
+    sd::LongType yRank = shape::rank(yShapeBuffer);
+    sd::LongType *yStride = shape::stride(yShapeBuffer);
 
-    int tid = blockIdx.x * blockDim.x + threadIdx.x;
-    int gridStep = blockDim.x * gridDim.x;
+    const sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const sd::LongType gridStep = static_cast<sd::LongType>(blockDim.x) * gridDim.x;
 
     for (sd::LongType e = tid; e < zLength; e += gridStep) {
       sd::LongType coords[SD_MAX_RANK];
       INDEX2COORDS(e, zRank, zShape, coords);
       sd::LongType zOffset;
       COORDS2INDEX(zRank, zStride, coords, zOffset);
-
-      if (z[zOffset] > mean + ds || z[zOffset] < mean - ds) {
-        z[zOffset] = step(rng, mean, stddev, e, middle, z[zOffset]);
-        if (z[zOffset] > mean + ds || z[zOffset] < mean - ds) {
-          z[zOffset] = mean + sd::DataTypeUtils::min_positive<T>();
-        }
-      }
+      sd::LongType yOffset;
+      COORDS2INDEX(yRank, yStride, coords, yOffset);
+      T realMean = y == z ? mean : y[yOffset];
+      z[zOffset] = sample(rng, e, middle, realMean, stddev, ds);
     }
   }
 #endif
@@ -528,38 +549,38 @@ class TruncatedNormalDistribution {
   static inline void specialOp(sd::Pointer state, const T *x, const sd::LongType *xShapeBuffer, const T *y,
                                const sd::LongType *yShapeBuffer, T *z, const sd::LongType *zShapeBuffer,
                                T *extraArguments) {
-    GaussianDistribution<T>::specialOp(state, x, xShapeBuffer, y, yShapeBuffer, z, zShapeBuffer, extraArguments);
+    // Single pass through sample(), the draw/redraw schedule shared with CUDA and Vulkan. The former
+    // Gaussian fill + fix-up re-evaluated pair e's cos draw for every rejected e < middle, i.e. it
+    // regenerated the very value it had just rejected and collapsed ~2.3% of all samples onto
+    // mean + min_positive.
     sd::LongType zLength = shape::length(zShapeBuffer);
     auto rng = reinterpret_cast<sd::graph::RandomGenerator *>(state);
     T mean = extraArguments[0];
     T stddev = extraArguments[1];
     T ds = sd::math::sd_abs<T,T>(stddev) * (T)2.0f;
     sd::LongType middle = zLength / 2 + (zLength % 2);
-    int elementsPerThread = middle / TAD_THRESHOLD;
+    int elementsPerThread = zLength / TAD_THRESHOLD;
     int _threads = sd::math::sd_max(1, elementsPerThread);
     _threads = sd::math::sd_min(_threads, sd::env_maxThreads());
     sd::LongType zRank = shape::rank(zShapeBuffer);
     sd::LongType *zShape = shape::shapeOf(zShapeBuffer);
     sd::LongType *zStride = shape::stride(zShapeBuffer);
     sd::LongType yRank = shape::rank(yShapeBuffer);
-    sd::LongType *yShape = shape::shapeOf(yShapeBuffer);
     sd::LongType *yStride = shape::stride(yShapeBuffer);
-    sd::LongType  *xShape = shape::shapeOf(xShapeBuffer);
-    sd::LongType xRank = shape::rank(xShapeBuffer);
-    sd::LongType *xStride = shape::stride(xShapeBuffer);
 
     auto func = PRAGMA_THREADS_FOR {
       for (auto e = start; e < stop; e++) {
         sd::LongType coords[SD_MAX_RANK];
-        INDEX2COORDS(e, zRank,zShape, coords);
+        INDEX2COORDS(e, zRank, zShape, coords);
         sd::LongType zOffset;
         COORDS2INDEX(zRank, zStride, coords, zOffset);
-
-        if (z[zOffset] > mean + ds || z[zOffset] < mean - ds) {
-          z[zOffset] = step(rng, mean, stddev, e, middle, z[zOffset]);
-
-          if (z[zOffset] > mean + ds || z[zOffset] < mean - ds) z[zOffset] = mean + sd::DataTypeUtils::min_positive<T>();
+        T realMean = mean;
+        if (y != z) {
+          sd::LongType yOffset;
+          COORDS2INDEX(yRank, yStride, coords, yOffset);
+          realMean = y[yOffset];
         }
+        z[zOffset] = sample(rng, e, middle, realMean, stddev, ds);
       }
     };
 
@@ -585,7 +606,7 @@ class LogNormalDistribution {
     __shared__ sd::LongType zLength;
     __shared__ T mean;
     __shared__ T stddev;
-    __shared__ int step;
+    __shared__ sd::LongType step;
 
     __shared__ T *tZ;
 
@@ -622,7 +643,7 @@ class LogNormalDistribution {
       mean = extraArguments[0];
       stddev = extraArguments[1];
 
-      step = (blockDim.x * gridDim.x);
+      step = static_cast<sd::LongType>(blockDim.x) * gridDim.x;
       xRank = shape::rank(xShapeBuffer);
       xShape = shape::shapeOf(xShapeBuffer);
       xStride = shape::stride(xShapeBuffer);
@@ -641,9 +662,9 @@ class LogNormalDistribution {
 
     __syncthreads();
 
-    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
-    int middle = zLength % 2 == 0 ? zLength / 2 : zLength / 2 + 1;
+    const sd::LongType middle = zLength % 2 == 0 ? zLength / 2 : zLength / 2 + 1;
 
     for (sd::LongType e = tid; e < middle; e += step) {
       auto epm = e + middle;

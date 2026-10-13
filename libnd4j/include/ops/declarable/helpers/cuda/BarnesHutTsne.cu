@@ -61,13 +61,23 @@ static SD_KERNEL void countRowsKernel(int* pRowCounts, int const* pRows, int con
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // row counter caller
 LongType barnes_row_count(NDArray* rowP, NDArray* colP, LongType N, NDArray& rowCounts) {
+  auto stream = rowCounts.getContext()->getCudaStream();
+  // The row count is read back on the host to size the (data-dependent) outputs. Under graph
+  // capture the recorded kernels have not run, so the value would be stale: reject capture.
+  if (sd::DebugHelper::inGraphCapture(stream))
+    THROW_EXCEPTION("barnes_row_count: data-dependent host readback is not capturable in a CUDA graph");
+
+  // countRowsKernel atomically accumulates into rowCounts, so its current contents must be on
+  // the device; register the write so the host copy is marked stale.
+  NDArray::prepareSpecialUse({&rowCounts}, {rowP, colP}, true);
   int* pRowCounts = reinterpret_cast<int*>(rowCounts.specialBuffer());
   int const* pRows = reinterpret_cast<int const*>(rowP->specialBuffer());
   int const* pCols = reinterpret_cast<int const*>(colP->specialBuffer());
-  auto stream = rowCounts.getContext()->getCudaStream();
   countRowsKernel<<<1, 1, 128, *stream>>>(pRowCounts, pRows, pCols, N);
   sd::DebugHelper::checkErrorCode(stream, "countRows  failed");
+  NDArray::registerSpecialUse({&rowCounts}, {rowP, colP});
 
+  // e<T>() reads through DataBuffer::syncToPrimary (stream-scoped sync before the D2H).
   NDArray numElementsArr = rowCounts.sumNumber();
   auto numElements = numElementsArr.e<LongType>(0);
   return numElements;
@@ -151,6 +161,12 @@ static SD_KERNEL void symmetrizeKernel(int const* pRows, int const* pCols, T con
 template <typename T>
 static void barnes_symmetrize_(NDArray* rowP, NDArray* colP, NDArray* valP, LongType N,
                                NDArray* outputRows, NDArray* outputCols, NDArray* outputVals, NDArray* rowCounts) {
+  // Register device reads/writes instead of the former outputRows->syncToHost() (nothing on the
+  // host reads outputRows here; later host reads go through the stream-scoped syncToPrimary).
+  // symmetrizeKernel scatters into the outputs, so their current contents are kept on device.
+  // Allocate the offset scratch on the launch context so its use/free are tracked on `stream`.
+  auto offsetArr = NDArrayFactory::create<int>('c', {N}, outputCols->getContext());
+  NDArray::prepareSpecialUse({outputRows, outputCols, outputVals, offsetArr}, {rowP, colP, valP, rowCounts}, true);
   int const* pRows = reinterpret_cast<int const*>(rowP->specialBuffer());
   int* symRowP = reinterpret_cast<int*>(outputRows->specialBuffer());
   int* pRowCounts = reinterpret_cast<int*>(rowCounts->specialBuffer());
@@ -159,17 +175,18 @@ static void barnes_symmetrize_(NDArray* rowP, NDArray* colP, NDArray* valP, Long
   fillUpsymRow<<<1, N, 128, *stream>>>(pRowCounts, symRowP, N);
   sd::DebugHelper::checkErrorCode(stream, "fillUpsymRow  failed");
 
-  outputRows->syncToHost();
   int* symColP = reinterpret_cast<int*>(outputCols->specialBuffer());
   int const* pCols = reinterpret_cast<int const*>(colP->specialBuffer());
   T const* pVals = reinterpret_cast<T const*>(valP->specialBuffer());
   T* pOutput = reinterpret_cast<T*>(outputVals->specialBuffer());
-  auto offsetArr = NDArrayFactory::create<int>('c', {N});
   int* offset = reinterpret_cast<int*>(offsetArr->specialBuffer());
   // symmetrize itself
   symmetrizeKernel<T><<<1, 1, 1024, *stream>>>(pRows, pCols, pVals, symRowP, symColP, offset, pOutput, N);
   sd::DebugHelper::checkErrorCode(stream, "symmetrizeKernel  failed");
 
+  NDArray::registerSpecialUse({outputRows, outputCols, outputVals, offsetArr}, {rowP, colP, valP, rowCounts});
+  // The offset scratch was leaked before; its free is GPU-ordered after the kernel above.
+  delete offsetArr;
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -366,9 +383,9 @@ BUILD_SINGLE_TEMPLATE( void barnes_gains_, (NDArray * input, NDArray* gradX, NDA
 bool cell_contains(NDArray* corner, NDArray* width, NDArray* point, LongType dimension) {
   auto cornerMinusWidth = *corner - *width;
   auto cornerPlusWidth = *corner + *width;
-  // executes on host side, so sync all to host memory
-  cornerMinusWidth->syncToHost();
-  cornerPlusWidth->syncToHost();
+  // Executes on the host: e<double>() reads through DataBuffer::syncToPrimary (stream-scoped
+  // sync + D2H) because the pairwise ops registered their device writes, so no explicit
+  // syncToHost is needed.
   for (LongType i = 0; i < dimension; i++) {
     if (cornerMinusWidth->e<double>(i) > point->e<double>(i)) {
       delete cornerMinusWidth;

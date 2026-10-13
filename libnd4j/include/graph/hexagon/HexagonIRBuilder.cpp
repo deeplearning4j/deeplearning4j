@@ -32,24 +32,32 @@ namespace graph {
 
 // ---- Hexagon-mappable op whitelist ----
 // These ops can be compiled to HVX vector instructions via hexagon-mlir.
+//
+// Not admitted: log1p, elu, selu, softplus (and celu/mish, never listed). Native
+// defines them through sd_log1p / sd_expm1 (libm log1pf / expm1f with sd_exp's
+// [-88, 88] clamp and the sd_log(SD_EPSILON) pole at x == -1). buildModule
+// hands the SDK an opaque op name, so nothing here pins its HVX lowering to
+// that contract (a log(1 + x) / exp(x) - 1 lowering cancels catastrophically
+// near 0); these ops run natively until the emitter spells out the exact
+// sd_expm1 / sd_log1p contract.
 
 static const std::unordered_set<std::string>& buildMappableOps() {
   static const std::unordered_set<std::string> ops = {
       // Elementwise arithmetic
       "add", "subtract", "multiply", "divide",
-      "multiply_no_nan", "floormod", "floordiv",
+      "floormod", "floordiv",
 
       // Elementwise unary
       "abs", "neg", "sign",
       "sqrt", "rsqrt", "square",
-      "exp", "log", "log1p",
+      "exp", "log",
       "ceil", "floor", "round",
       "sin", "cos", "tan",
       "sinh", "cosh", "tanh",
       "sigmoid", "relu", "relu6",
-      "elu", "selu", "gelu",
+      "gelu",
       "silu", "swish",
-      "softplus", "softsign",
+      "softsign",
 
       // Elementwise comparison
       "maximum", "minimum",
@@ -230,7 +238,6 @@ std::vector<uint8_t> HexagonIRBuilder::buildModule(NativeSlot* slots, int start,
   mlirText += "func.func @hexagon_fused_kernel() {\n";
 
   int mappedOps = 0;
-  int skippedOps = 0;
 
   for (int i = start; i <= end; i++) {
     const auto& slot = slots[i];
@@ -239,9 +246,8 @@ std::vector<uint8_t> HexagonIRBuilder::buildModule(NativeSlot* slots, int start,
 
     if (!isHexagonMappable(opName)) {
       DSP_DIAG(COMPILE, "HexagonIRBuilder::buildModule: slot %d op '%s' not mappable, "
-               "skipping", i, opName);
-      skippedOps++;
-      continue;
+               "declining entire fused group", i, opName);
+      return {};
     }
 
     // Route to appropriate emitter
@@ -260,8 +266,8 @@ std::vector<uint8_t> HexagonIRBuilder::buildModule(NativeSlot* slots, int start,
   mlirText += "}\n";
   mlirText += "}\n";
 
-  DSP_DIAG(COMPILE, "HexagonIRBuilder::buildModule: [%d, %d] -> %d mapped, %d skipped, "
-           "%zu bytes MLIR text", start, end, mappedOps, skippedOps, mlirText.size());
+  DSP_DIAG(COMPILE, "HexagonIRBuilder::buildModule: [%d, %d] -> %d mapped, "
+           "%zu bytes MLIR text", start, end, mappedOps, mlirText.size());
 
   if (mappedOps == 0) {
     DSP_DIAG(COMPILE, "HexagonIRBuilder::buildModule: no ops mapped, returning empty");

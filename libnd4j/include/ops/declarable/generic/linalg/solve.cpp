@@ -58,18 +58,14 @@ CUSTOM_OP_IMPL(solve, 2, 1, false, 0, 0) {
 
   auto input = a;
   if (useAdjoint) {
-    auto adjointA = a->ulike();
-    helpers::adjointMatrix(block.launchContext(), a, adjointA);
-    input = new NDArray(adjointA);
+    input = a->ulike();
+    helpers::adjointMatrix(block.launchContext(), a, input);
   }
 
   auto res = helpers::solveFunctor(block.launchContext(), input, b, useAdjoint, z);
-  if(res != Status::OK)
-    return res;
-
   if (input != a) delete input;
 
-  return Status::OK;
+  return res;
 }
 
 DECLARE_SHAPE_FN(solve) {

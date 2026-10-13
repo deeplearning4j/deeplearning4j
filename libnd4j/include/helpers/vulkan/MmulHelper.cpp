@@ -92,7 +92,8 @@ void executeMatmulDescriptor(NDArray* a, NDArray* b, NDArray* c,
   ops::matmul descriptor;
   std::string error;
   const Status status = graph::VulkanEagerExecutor::execute(
-      descriptor.getOpHash(), opContext, *stream, &error);
+      descriptor.getOpHash(), opContext, *stream,
+      graph::GraphCompilationPolicy::standaloneEagerOp(), &error);
   if (status != Status::OK) {
     if (error.empty()) {
       error = "Vulkan MmulHelper descriptor execution failed";
@@ -430,8 +431,20 @@ bool MmulHelper::tryBlasStridedBatched(NDArray* a, NDArray* b, NDArray* c,
   }
 
   const int rank = a->rankOf();
-  if (rank != b->rankOf() || rank != c->rankOf() ||
-      (rank != 2 && rank != 3)) {
+  // Previously restricted to rank 2/3 only, forcing every same-rank batched
+  // matmul with >=2 leading batch dimensions (e.g. [batch, heads, M, K]
+  // attention-scores, rank 4) through MmulHelper::mmulNxN's generic
+  // executeSameRankBatched fold-to-rank-3/dispatch/unfold detour instead of
+  // reaching the Vulkan descriptor directly. That detour is unnecessary: the
+  // Vulkan catalog's matmul recordability check (VulkanSegmentRecorder.cpp
+  // opIsRecordableTyped<Policy::matmul>), dispatch-geometry computation
+  // (vulkanDispatchGeometry<Policy::matmul>, which now flattens every
+  // leading batch dimension into a single z block-id instead of only
+  // accepting rank 2/3), and MLIR emission (emitVulkanOp<Policy::matmul>'s
+  // generic linalg.generic fallback) already all genuinely support any
+  // same-dtype, same-rank batched matmul of rank >= 2. Route every matching
+  // rank directly to the descriptor instead of only rank 2/3.
+  if (rank != b->rankOf() || rank != c->rankOf() || rank < 2) {
     return false;
   }
   if (c->isEmpty()) {

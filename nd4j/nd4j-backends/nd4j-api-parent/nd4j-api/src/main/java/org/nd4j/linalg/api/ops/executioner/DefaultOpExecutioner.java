@@ -49,6 +49,7 @@ import org.nd4j.linalg.exception.ND4JIllegalStateException;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.common.primitives.AtomicBoolean;
 import org.nd4j.common.primitives.Optional;
+import org.nd4j.common.primitives.Pair;
 import org.nd4j.linalg.profiler.*;
 import org.nd4j.common.util.ArrayUtil;
 import org.nd4j.linalg.profiler.data.array.event.NDArrayEvent;
@@ -56,6 +57,11 @@ import org.nd4j.linalg.profiler.data.array.event.NDArrayEventType;
 import org.nd4j.linalg.profiler.data.array.event.NDArrayMetaData;
 import org.nd4j.linalg.profiler.data.array.eventlog.DefaultNd4jEventLog;
 import org.nd4j.linalg.profiler.data.array.eventlog.Nd4jEventLog;
+import org.nd4j.nativeblas.NativeBufferOwner;
+import org.nd4j.nativeblas.OpTraitCache;
+import org.nd4j.nativeblas.OpaqueContext;
+import org.nd4j.nativeblas.OpaqueNDArray;
+import org.nd4j.nativeblas.OpaqueRandomGenerator;
 import org.nd4j.nativeblas.OpaqueShapeList;
 import org.nd4j.nativeblas.OpaqueVariable;
 import org.nd4j.nativeblas.OpaqueVariablesSet;
@@ -177,9 +183,6 @@ public abstract class DefaultOpExecutioner implements OpExecutioner {
 
         context.markInplace(op.isInplaceCall());
 
-        // transferring rng state
-        context.setRngStates(Nd4j.getRandom().rootState(), Nd4j.getRandom().nodeState());
-
         //transferring input/output arrays
         context.setInputArrays(op.inputArguments());
         if(!op.isInplaceCall())
@@ -192,6 +195,73 @@ public abstract class DefaultOpExecutioner implements OpExecutioner {
         context.setTArguments(op.tArgs());
         context.setDArguments(op.dArgs());
         context.setSArguments(op.sArgs());
+    }
+
+    /** {@link #bindRandomGenerator}: the context draws from and advances the framework generator in place. */
+    public static final int RNG_BOUND = 1;
+    /** {@link #bindRandomGenerator}: the op draws no random numbers for these arguments; the generator is untouched. */
+    public static final int RNG_UNBOUND = 0;
+    /**
+     * {@link #bindRandomGenerator}: the backend bindings predate bindGraphContextRandomGenerator, so the
+     * generator's state was copied into the context and must be copied back with {@link #releaseRandomGenerator}.
+     */
+    public static final int RNG_COPIED = -1;
+
+    /**
+     * Connect an eager op context to the framework generator ({@code Nd4j.getRandom()}) for one execution.
+     * Call after the context's arguments are set ({@link #initOpContext}). Only ops that consume random state
+     * for these arguments (OP_TRAIT_STATEFUL honoring the op's argument gate - training dropout - plus every
+     * distribution and legacy random op) are bound, and they advance the generator in place: no state is
+     * copied in or out, so an eager op never reads the generator on the host. On CUDA a generator whose
+     * newest state lives on the device (after a captured plan replay) is read and advanced there, with no
+     * host round-trip and the same stream as eager execution. Non-random ops never touch the generator.
+     * Pair every call with {@link #releaseRandomGenerator} after execution.
+     * @return {@link #RNG_BOUND}, {@link #RNG_UNBOUND} or {@link #RNG_COPIED}
+     */
+    public static int bindRandomGenerator(CustomOp op, OpContext context) {
+        return bindRandomGenerator(op, context, Nd4j.getRandom());
+    }
+
+    /** {@link #bindRandomGenerator(CustomOp, OpContext)} against an explicit generator ({@code null}: unbound). */
+    public static int bindRandomGenerator(CustomOp op, OpContext context, Random random) {
+        OpaqueContext contextPointer = context.contextPointer();
+        if (random == null || contextPointer == null || contextPointer.isNull()) {
+            return RNG_UNBOUND;
+        }
+        Pointer state = random.getStatePointer();
+        int bound = state == null || state.isNull()
+                ? RNG_COPIED
+                : Nd4j.getNativeOps().bindGraphContextRandomGenerator(contextPointer, op.opHash(),
+                        new OpaqueRandomGenerator(state));
+        if (bound == RNG_COPIED) {
+            // Bindings without the native bind, or a generator with no native state: carry the state
+            // through the context and back.
+            context.setRngStates(random.rootState(), random.nodeState());
+        }
+        return bound;
+    }
+
+    /**
+     * Undo {@link #bindRandomGenerator} after execution: unbind a bound context (it must not keep a pointer to
+     * the framework generator past this call), or copy a carried state back. A no-op for unbound contexts.
+     */
+    public static void releaseRandomGenerator(OpContext context, int binding) {
+        releaseRandomGenerator(context, binding, Nd4j.getRandom());
+    }
+
+    /** {@link #releaseRandomGenerator(OpContext, int)} for the generator passed to the matching bind call. */
+    public static void releaseRandomGenerator(OpContext context, int binding, Random random) {
+        if (binding == RNG_BOUND) {
+            OpaqueContext contextPointer = context.contextPointer();
+            if (contextPointer != null && !contextPointer.isNull()) {
+                Nd4j.getNativeOps().bindGraphContextRandomGenerator(contextPointer, 0L, null);
+            }
+        } else if (binding == RNG_COPIED) {
+            if (random != null) {
+                Pair<Long, Long> states = context.getRngStates();
+                random.setStates(states.getFirst(), states.getSecond());
+            }
+        }
     }
 
 
@@ -365,6 +435,11 @@ public abstract class DefaultOpExecutioner implements OpExecutioner {
         this.profilerConfig = config;
     }
 
+    @Override
+    public ProfilerConfig getProfilingConfig() {
+        return profilerConfig;
+    }
+
     @Deprecated
     @Override
     public ProfilingMode getProfilingMode() {
@@ -419,6 +494,38 @@ public abstract class DefaultOpExecutioner implements OpExecutioner {
         val z = oc != null ? oc.getOutputArray(0) : op.z();
         if (z != null)
             checkWorkspace(op.opName(), z);
+    }
+
+    /**
+     * Operations with a runtime-sized output receive a capacity-sized array and narrow
+     * its native descriptor to the count they produced. Publish that logical shape on
+     * the Java arrays the caller holds, so the returned arrays are the bound arrays.
+     */
+    protected void publishRuntimeSizedOutputs(CustomOp op, OpContext context) {
+        if (!OpTraitCache.has(op.opName(), OpTraitCache.OP_TRAIT_DYNAMIC_OUTPUT_SIZE)) {
+            return;
+        }
+        OpaqueContext nativeContext = (OpaqueContext) context.contextPointer();
+        NativeBufferOwner owner = nativeContext.backendOwner();
+        List<INDArray> outputs = context.getOutputArrays();
+        for (int i = 0; i < outputs.size(); i++) {
+            INDArray out = outputs.get(i);
+            if (out == null) {
+                continue;
+            }
+            OpaqueNDArray nativeOutput = owner.nativeOps().getOutputArrayNative(nativeContext, i);
+            if (nativeOutput == null || nativeOutput.isNull()) {
+                throw new ND4JIllegalStateException("Op [" + op.opName() + "] has no native output " + i
+                        + " after execution");
+            }
+            long[] nativeShapeInfo = nativeOutput.attachOwner(owner).shapeInfo();
+            long[] javaShapeInfo = out.shapeInfoJava();
+            boolean sameExtent = Shape.isEmpty(nativeShapeInfo) == out.isEmpty()
+                    && Arrays.equals(Shape.shape(nativeShapeInfo), Shape.shape(javaShapeInfo));
+            if (!sameExtent) {
+                out.adoptNativeShapeInfo(nativeShapeInfo);
+            }
+        }
     }
 
     public static List<String> allOpenWorkspaces() {

@@ -29,6 +29,10 @@
 // and write to device output buffer using D2D cudaMemcpyAsync or simple kernels.
 // Both are fully capturable by CUDA graphs.
 //
+// The input is in neither prepareSpecialUse nor registerSpecialUse: these helpers
+// read only its shapeInfo, never its payload, and syncing it would migrate or
+// allocate that payload on this device (a metadata-only input has none at all).
+//
 
 #include <ops/declarable/helpers/shapeOpsHelper.h>
 #include <helpers/shape.h>
@@ -63,14 +67,14 @@ static void shapeOfCudaLauncher(LaunchContext* context, const LongType* deviceSh
 }
 
 void shapeOfHelper(LaunchContext* context, NDArray* x, NDArray* z, int rank) {
-  NDArray::prepareSpecialUse({z}, {x});
+  NDArray::prepareSpecialUse({z}, {});
 
   // Use kernel for all output types — reads directly from device specialShapeInfo
   BUILD_SINGLE_SELECTOR(z->dataType(), shapeOfCudaLauncher,
                         (context, x->specialShapeInfo(), z->specialBuffer(), rank),
                         SD_INTEGER_TYPES);
 
-  NDArray::registerSpecialUse({z}, {x});
+  NDArray::registerSpecialUse({z}, {});
 }
 
 ///////////////////////////////////////////////////////////////////
@@ -92,13 +96,13 @@ static void rankCudaLauncher(LaunchContext* context, const LongType* deviceShape
 }
 
 void rankHelper(LaunchContext* context, NDArray* input, NDArray* output) {
-  NDArray::prepareSpecialUse({output}, {input});
+  NDArray::prepareSpecialUse({output}, {});
 
   BUILD_SINGLE_SELECTOR(output->dataType(), rankCudaLauncher,
                         (context, input->specialShapeInfo(), output->specialBuffer()),
                         SD_COMMON_TYPES);
 
-  NDArray::registerSpecialUse({output}, {input});
+  NDArray::registerSpecialUse({output}, {});
 }
 
 ///////////////////////////////////////////////////////////////////
@@ -121,13 +125,13 @@ static void sizeCudaLauncher(LaunchContext* context, const LongType* deviceShape
 }
 
 void sizeHelper(LaunchContext* context, NDArray* input, NDArray* output) {
-  NDArray::prepareSpecialUse({output}, {input});
+  NDArray::prepareSpecialUse({output}, {});
 
   BUILD_SINGLE_SELECTOR(output->dataType(), sizeCudaLauncher,
                         (context, input->specialShapeInfo(), output->specialBuffer()),
                         SD_COMMON_TYPES);
 
-  NDArray::registerSpecialUse({output}, {input});
+  NDArray::registerSpecialUse({output}, {});
 }
 
 ///////////////////////////////////////////////////////////////////
@@ -150,13 +154,13 @@ static void sizeAtCudaLauncher(LaunchContext* context, const LongType* deviceSha
 }
 
 void sizeAtHelper(LaunchContext* context, NDArray* input, NDArray* output, int dim) {
-  NDArray::prepareSpecialUse({output}, {input});
+  NDArray::prepareSpecialUse({output}, {});
 
   BUILD_SINGLE_SELECTOR(output->dataType(), sizeAtCudaLauncher,
                         (context, input->specialShapeInfo(), output->specialBuffer(), dim),
                         SD_INTEGER_TYPES);
 
-  NDArray::registerSpecialUse({output}, {input});
+  NDArray::registerSpecialUse({output}, {});
 }
 
 }  // namespace helpers

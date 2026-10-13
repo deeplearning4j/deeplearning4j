@@ -51,6 +51,7 @@
 #endif
 
 #include <functional>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -65,11 +66,21 @@ struct MlirEmitPolicy {
   using SplatFn = std::function<mlir::Value(mlir::OpBuilder&, mlir::Location, mlir::Value /*typeExemplar*/, double)>;
 
   UnaryFn expFn, logFn, sqrtFn, tanhFn, sinFn, cosFn, erfFn, absFn, floorFn, ceilFn, roundFn;
+  // EXPM1 / LOG1P must be accurate near 0. Never wire them to math.expm1 /
+  // math.log1p on a pipeline that runs MathToLLVM or MathToSPIRV: both
+  // rewrite them to exp(x) - 1 / log(1 + x), the cancellation they exist to
+  // avoid. Use a libm/libdevice call or the default policy's Kahan forms.
+  UnaryFn expm1Fn, log1pFn;
   BinaryFn divFn, powFn;
   SplatFn splatFn;
   // Must be supplied explicitly by the caller, after resolving storage dtype.
   // A missing hook is an error, never an identity conversion.
   UnaryFn storageRoundFn;
+  // I2 compatibility additions; retain the existing field order. This dormant
+  // interpreter is not the backend-translator architecture from ADR-0125 §1.6.
+  UnaryFn erfcFn, rintFn, asinFn, acosFn, atanFn, sinhFn, coshFn;
+  UnaryFn asinhFn, acoshFn, atanhFn, truncFn;
+  BinaryFn atan2Fn, fmodFn;
 };
 
 // Splat/scalar float constant of the exemplar's type. Shaped exemplars must be
@@ -133,6 +144,9 @@ inline MlirEmitPolicy makeDefaultMlirEmitPolicy(mlir::Type storageElementType = 
   p.divFn = [](mlir::OpBuilder& b, mlir::Location loc, mlir::Value l, mlir::Value r) -> mlir::Value {
     return b.create<mlir::arith::DivFOp>(loc, l, r);
   };
+  p.fmodFn = [](mlir::OpBuilder& b, mlir::Location loc, mlir::Value l, mlir::Value r) -> mlir::Value {
+    return b.create<mlir::arith::RemFOp>(loc, l, r);
+  };
 #if defined(SD_KSPEC_HAS_MATH)
   p.expFn = [](mlir::OpBuilder& b, mlir::Location loc, mlir::Value v) -> mlir::Value {
     return b.create<mlir::math::ExpOp>(loc, v);
@@ -169,6 +183,74 @@ inline MlirEmitPolicy makeDefaultMlirEmitPolicy(mlir::Type storageElementType = 
   };
   p.powFn = [](mlir::OpBuilder& b, mlir::Location loc, mlir::Value l, mlir::Value r) -> mlir::Value {
     return b.create<mlir::math::PowFOp>(loc, l, r);
+  };
+  p.erfcFn = [](mlir::OpBuilder& b, mlir::Location loc, mlir::Value v) -> mlir::Value {
+    return b.create<mlir::math::ErfcOp>(loc, v);
+  };
+  p.atan2Fn = [](mlir::OpBuilder& b, mlir::Location loc, mlir::Value y, mlir::Value x) -> mlir::Value {
+    return b.create<mlir::math::Atan2Op>(loc, y, x);
+  };
+  p.rintFn = [](mlir::OpBuilder& b, mlir::Location loc, mlir::Value v) -> mlir::Value {
+    return b.create<mlir::math::RoundEvenOp>(loc, v);
+  };
+  p.asinFn = [](mlir::OpBuilder& b, mlir::Location loc, mlir::Value v) -> mlir::Value {
+    return b.create<mlir::math::AsinOp>(loc, v);
+  };
+  p.acosFn = [](mlir::OpBuilder& b, mlir::Location loc, mlir::Value v) -> mlir::Value {
+    return b.create<mlir::math::AcosOp>(loc, v);
+  };
+  p.atanFn = [](mlir::OpBuilder& b, mlir::Location loc, mlir::Value v) -> mlir::Value {
+    return b.create<mlir::math::AtanOp>(loc, v);
+  };
+  p.sinhFn = [](mlir::OpBuilder& b, mlir::Location loc, mlir::Value v) -> mlir::Value {
+    return b.create<mlir::math::SinhOp>(loc, v);
+  };
+  p.coshFn = [](mlir::OpBuilder& b, mlir::Location loc, mlir::Value v) -> mlir::Value {
+    return b.create<mlir::math::CoshOp>(loc, v);
+  };
+  p.asinhFn = [](mlir::OpBuilder& b, mlir::Location loc, mlir::Value v) -> mlir::Value {
+    return b.create<mlir::math::AsinhOp>(loc, v);
+  };
+  p.acoshFn = [](mlir::OpBuilder& b, mlir::Location loc, mlir::Value v) -> mlir::Value {
+    return b.create<mlir::math::AcoshOp>(loc, v);
+  };
+  p.atanhFn = [](mlir::OpBuilder& b, mlir::Location loc, mlir::Value v) -> mlir::Value {
+    return b.create<mlir::math::AtanhOp>(loc, v);
+  };
+  p.truncFn = [](mlir::OpBuilder& b, mlir::Location loc, mlir::Value v) -> mlir::Value {
+    return b.create<mlir::math::TruncOp>(loc, v);
+  };
+  // Kahan's expm1 from exp/log without cancellation (strict IEEE, no
+  // contraction): u = e^x; u == 1 ? x : u - 1 == -1 ? -1 : (u - 1) * (x / log u).
+  // u == +inf returns u (x / log u would be inf / inf). NaN propagates.
+  p.expm1Fn = [](mlir::OpBuilder& b, mlir::Location loc, mlir::Value x) -> mlir::Value {
+    using P = mlir::arith::CmpFPredicate;
+    auto one = kspecSplatConstant(b, loc, x, 1.0);
+    auto minusOne = kspecSplatConstant(b, loc, x, -1.0);
+    auto inf = kspecSplatConstant(b, loc, x, std::numeric_limits<double>::infinity());
+    mlir::Value u = b.create<mlir::math::ExpOp>(loc, x);
+    mlir::Value um1 = b.create<mlir::arith::SubFOp>(loc, u, one);
+    mlir::Value logU = b.create<mlir::math::LogOp>(loc, u);
+    mlir::Value scaled = b.create<mlir::arith::MulFOp>(
+        loc, um1, b.create<mlir::arith::DivFOp>(loc, x, logU).getResult());
+    mlir::Value r = b.create<mlir::arith::SelectOp>(
+        loc, b.create<mlir::arith::CmpFOp>(loc, P::OEQ, um1, minusOne), minusOne, scaled);
+    r = b.create<mlir::arith::SelectOp>(loc, b.create<mlir::arith::CmpFOp>(loc, P::OEQ, u, inf), u, r);
+    return b.create<mlir::arith::SelectOp>(loc, b.create<mlir::arith::CmpFOp>(loc, P::OEQ, u, one), x, r);
+  };
+  // Kahan's log1p: u = 1 + x; u == 1 ? x : log u == u ? log u : log u * (x / (u - 1)).
+  // log u == u catches u = +inf; u = 0 gives -inf and x < -1 NaN, as log1p.
+  p.log1pFn = [](mlir::OpBuilder& b, mlir::Location loc, mlir::Value x) -> mlir::Value {
+    using P = mlir::arith::CmpFPredicate;
+    auto one = kspecSplatConstant(b, loc, x, 1.0);
+    mlir::Value u = b.create<mlir::arith::AddFOp>(loc, one, x);
+    mlir::Value logU = b.create<mlir::math::LogOp>(loc, u);
+    mlir::Value um1 = b.create<mlir::arith::SubFOp>(loc, u, one);
+    mlir::Value scaled = b.create<mlir::arith::MulFOp>(
+        loc, logU, b.create<mlir::arith::DivFOp>(loc, x, um1).getResult());
+    mlir::Value r = b.create<mlir::arith::SelectOp>(
+        loc, b.create<mlir::arith::CmpFOp>(loc, P::OEQ, logU, u), logU, scaled);
+    return b.create<mlir::arith::SelectOp>(loc, b.create<mlir::arith::CmpFOp>(loc, P::OEQ, u, one), x, r);
   };
 #endif
   return p;
@@ -230,6 +312,14 @@ inline mlir::Value emitKernelExpr(mlir::OpBuilder& builder, mlir::Location loc,
         requireHook(policy.logFn, "log");
         memo[i] = policy.logFn(builder, loc, A());
         break;
+      case ExprOp::EXPM1:
+        requireHook(policy.expm1Fn, "expm1");
+        memo[i] = policy.expm1Fn(builder, loc, A());
+        break;
+      case ExprOp::LOG1P:
+        requireHook(policy.log1pFn, "log1p");
+        memo[i] = policy.log1pFn(builder, loc, A());
+        break;
       case ExprOp::SQRT:
         requireHook(policy.sqrtFn, "sqrt");
         memo[i] = policy.sqrtFn(builder, loc, A());
@@ -249,6 +339,50 @@ inline mlir::Value emitKernelExpr(mlir::OpBuilder& builder, mlir::Location loc,
       case ExprOp::ERF:
         requireHook(policy.erfFn, "erf");
         memo[i] = policy.erfFn(builder, loc, A());
+        break;
+      case ExprOp::ERFC:
+        requireHook(policy.erfcFn, "erfc");
+        memo[i] = policy.erfcFn(builder, loc, A());
+        break;
+      case ExprOp::RINT:
+        requireHook(policy.rintFn, "rint");
+        memo[i] = policy.rintFn(builder, loc, A());
+        break;
+      case ExprOp::ASIN:
+        requireHook(policy.asinFn, "asin");
+        memo[i] = policy.asinFn(builder, loc, A());
+        break;
+      case ExprOp::ACOS:
+        requireHook(policy.acosFn, "acos");
+        memo[i] = policy.acosFn(builder, loc, A());
+        break;
+      case ExprOp::ATAN:
+        requireHook(policy.atanFn, "atan");
+        memo[i] = policy.atanFn(builder, loc, A());
+        break;
+      case ExprOp::SINH:
+        requireHook(policy.sinhFn, "sinh");
+        memo[i] = policy.sinhFn(builder, loc, A());
+        break;
+      case ExprOp::COSH:
+        requireHook(policy.coshFn, "cosh");
+        memo[i] = policy.coshFn(builder, loc, A());
+        break;
+      case ExprOp::ASINH:
+        requireHook(policy.asinhFn, "asinh");
+        memo[i] = policy.asinhFn(builder, loc, A());
+        break;
+      case ExprOp::ACOSH:
+        requireHook(policy.acoshFn, "acosh");
+        memo[i] = policy.acoshFn(builder, loc, A());
+        break;
+      case ExprOp::ATANH:
+        requireHook(policy.atanhFn, "atanh");
+        memo[i] = policy.atanhFn(builder, loc, A());
+        break;
+      case ExprOp::TRUNC:
+        requireHook(policy.truncFn, "trunc");
+        memo[i] = policy.truncFn(builder, loc, A());
         break;
       case ExprOp::FLOOR:
         requireHook(policy.floorFn, "floor");
@@ -286,6 +420,14 @@ inline mlir::Value emitKernelExpr(mlir::OpBuilder& builder, mlir::Location loc,
       case ExprOp::POW:
         requireHook(policy.powFn, "pow");
         memo[i] = policy.powFn(builder, loc, A(), B());
+        break;
+      case ExprOp::ATAN2:
+        requireHook(policy.atan2Fn, "atan2");
+        memo[i] = policy.atan2Fn(builder, loc, A(), B());
+        break;
+      case ExprOp::FMOD:
+        requireHook(policy.fmodFn, "fmod");
+        memo[i] = policy.fmodFn(builder, loc, A(), B());
         break;
       case ExprOp::MIN:
         memo[i] = builder.create<mlir::arith::MinimumFOp>(loc, A(), B());

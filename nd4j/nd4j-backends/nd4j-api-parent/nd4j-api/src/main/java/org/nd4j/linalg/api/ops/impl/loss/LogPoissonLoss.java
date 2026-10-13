@@ -65,9 +65,9 @@ public class LogPoissonLoss extends BaseLoss {
 
     @Override
     public void configureFromArguments() {
-        if(!iArguments.isEmpty()) {
-            this.lossReduce = LossReduce.values()[iArguments.get(0).intValue()];
-        }
+        // iArguments: [lossReduce] or [lossReduce, 1] when full (see addArgs())
+        super.configureFromArguments();
+        this.full = iArguments.size() > 1 && iArguments.get(1) == 1;
     }
 
     @Override

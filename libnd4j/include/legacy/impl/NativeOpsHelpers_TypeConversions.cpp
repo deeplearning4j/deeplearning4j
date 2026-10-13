@@ -85,489 +85,334 @@ extern std::mutex g_dataBufferMutex;
 #include <array/DataType.h>
 #include <array/DataTypeUtils.h>
 
+#include <limits>
+#include <string>
 
-/*
- * TypeDef:
- *     void convertTypes(Pointer *extras, DataType srcType, Pointer hX, long N, DataType dstType, Pointer hZ);
- */
-void convertTypes(sd::Pointer *extras, int srcTypeInt, sd::Pointer hX, sd::LongType N, int destType, sd::Pointer hZ) {
-  sd::DataType srcType = sd::DataTypeUtils::fromInt(srcTypeInt);
-  sd::DataType dstType = sd::DataTypeUtils::fromInt(destType);
-  auto hx = reinterpret_cast<void *>(hX);
-  auto hz = reinterpret_cast<void *>(hZ);
 
-#ifdef HAS_FLOAT8
-  if (srcType == sd::DataType::FLOAT8) {
-    #ifdef HAS_FLOAT8
-    if (dstType == sd::DataType::FLOAT8) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), FLOAT8, float8, FLOAT8, float8);
-    } else
-    #endif
-    #ifdef HAS_INT8
-    if (dstType == sd::DataType::INT8) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), FLOAT8, float8, INT8, int8_t);
-    } else
-    #endif
-    #ifdef HAS_UINT8
-    if (dstType == sd::DataType::UINT8) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), FLOAT8, float8, UINT8, uint8_t);
-    } else
-    #endif
-    #ifdef HAS_FLOAT16
-    if (dstType == sd::DataType::HALF) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), FLOAT8, float8, HALF, float16);
-    } else
-    #endif
-    #ifdef HAS_INT16
-    if (dstType == sd::DataType::INT16) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), FLOAT8, float8, INT16, int16_t);
-    } else
-    #endif
-    #ifdef HAS_UINT16
-    if (dstType == sd::DataType::UINT16) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), FLOAT8, float8, UINT16, uint16_t);
-    } else
-    #endif
-    #ifdef HAS_FLOAT32
-    if (dstType == sd::DataType::FLOAT32) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), FLOAT8, float8, FLOAT32, float);
-    } else
-    #endif
-    #ifdef HAS_DOUBLE
-    if (dstType == sd::DataType::DOUBLE) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), FLOAT8, float8, DOUBLE, double);
-    } else
-    #endif
-    {
-      sd_debug("Unsupported types conversion: [%s] -> [%s]\n",
-               sd::DataTypeUtils::asString(srcType).c_str(),
-               sd::DataTypeUtils::asString(dstType).c_str());
-    }
-  } else
-#endif // HAS_FLOAT8
+namespace {
 
-#ifdef HAS_INT8
-  if (srcType == sd::DataType::INT8) {
-    #ifdef HAS_FLOAT8
-    if (dstType == sd::DataType::FLOAT8) {
-       _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), INT8, int8_t, FLOAT8, float8);
-    } else
-    #endif
-    #ifdef HAS_INT8
-    if (dstType == sd::DataType::INT8) {
-       _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), INT8, int8_t, INT8, int8_t);
-    } else
-    #endif
-    #ifdef HAS_UINT8
-    if (dstType == sd::DataType::UINT8) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), INT8, int8_t, UINT8, uint8_t);
-    } else
-    #endif
-    #ifdef HAS_FLOAT16
-    if (dstType == sd::DataType::HALF) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), INT8, int8_t, HALF, float16);
-    } else
-    #endif
-    #ifdef HAS_INT16
-    if (dstType == sd::DataType::INT16) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), INT8, int8_t, INT16, int16_t);
-    } else
-    #endif
-    #ifdef HAS_UINT16
-    if (dstType == sd::DataType::UINT16) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), INT8, int8_t, UINT16, uint16_t);
-    } else
-    #endif
-    #ifdef HAS_FLOAT32
-    if (dstType == sd::DataType::FLOAT32) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), INT8, int8_t, FLOAT32, float);
-    } else
-    #endif
-    #ifdef HAS_DOUBLE
-    if (dstType == sd::DataType::DOUBLE) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), INT8, int8_t, DOUBLE, double);
-    } else
-    #endif
-    {
-      sd_printf("Unsupported types conversion: [%s] -> [%s]\n",
-                sd::DataTypeUtils::asString(srcType).c_str(),
-                sd::DataTypeUtils::asString(dstType).c_str());
-    }
-  } else
-#endif // HAS_INT8
+// convertTypes() ordinals come from the JVM side's org.nd4j.linalg.api.buffer.DataTypeEx enum,
+// NOT sd::DataType. Decoding them with sd::DataTypeUtils::fromInt() (as if they were sd::DataType
+// ordinals) silently maps callers onto the wrong conversion (e.g. ordinal 7 is DataTypeEx.DOUBLE).
+//   FLOAT8=0 INT8=1 UINT8=2 FLOAT16=3 INT16=4 UINT16=5 FLOAT=6 DOUBLE=7 THRESHOLD=8 FTHRESHOLD=9
+constexpr int kExFloat8 = 0;
+constexpr int kExInt8 = 1;
+constexpr int kExUint8 = 2;
+constexpr int kExFloat16 = 3;
+constexpr int kExInt16 = 4;
+constexpr int kExUint16 = 5;
+constexpr int kExFloat32 = 6;
+constexpr int kExDouble = 7;
+constexpr int kExThreshold = 8;
+constexpr int kExFthreshold = 9;
 
-#ifdef HAS_UINT8
-  if (srcType == sd::DataType::UINT8) {
-    #ifdef HAS_FLOAT8
-    if (dstType == sd::DataType::FLOAT8) {
-       _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), UINT8, UnsignedChar, FLOAT8, float8);
-    } else
-    #endif
-    #ifdef HAS_INT8
-    if (dstType == sd::DataType::INT8) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), UINT8, UnsignedChar, INT8, int8_t);
-    } else
-    #endif
-    #ifdef HAS_UINT8
-    if (dstType == sd::DataType::UINT8) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), UINT8, UnsignedChar, UINT8, uint8_t);
-    } else
-    #endif
-    #ifdef HAS_FLOAT16
-    if (dstType == sd::DataType::HALF) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), UINT8, UnsignedChar, HALF, float16);
-    } else
-    #endif
-    #ifdef HAS_INT16
-    if (dstType == sd::DataType::INT16) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), UINT8, UnsignedChar, INT16, int16_t);
-    } else
-    #endif
-    #ifdef HAS_UINT16
-    if (dstType == sd::DataType::UINT16) {
-       _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), UINT8, UnsignedChar, UINT16, uint16_t);
-    } else
-    #endif
-    #ifdef HAS_FLOAT32
-    if (dstType == sd::DataType::FLOAT32) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), UINT8, UnsignedChar, FLOAT32, float);
-    } else
-    #endif
-    #ifdef HAS_DOUBLE
-    if (dstType == sd::DataType::DOUBLE) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), UINT8, UnsignedChar, DOUBLE, double);
-    } else
-    #endif
-    {
-      sd_printf("Unsupported types conversion: [%s] -> [%s]\n",
-                sd::DataTypeUtils::asString(srcType).c_str(),
-                sd::DataTypeUtils::asString(dstType).c_str());
-    }
-  } else
-#endif // HAS_UINT8
-
-#ifdef HAS_FLOAT16
-  if (srcType == sd::DataType::HALF) {
-    #ifdef HAS_FLOAT8
-    if (dstType == sd::DataType::FLOAT8) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), HALF, float16, FLOAT8, float8);
-    } else
-    #endif
-    #ifdef HAS_INT8
-    if (dstType == sd::DataType::INT8) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), HALF, float16, INT8, int8_t);
-    } else
-    #endif
-    #ifdef HAS_UINT8
-    if (dstType == sd::DataType::UINT8) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), HALF, float16, UINT8, uint8_t);
-    } else
-    #endif
-    #ifdef HAS_FLOAT16
-    if (dstType == sd::DataType::HALF) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), HALF, float16, HALF, float16);
-    } else
-    #endif
-    #ifdef HAS_INT16
-    if (dstType == sd::DataType::INT16) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), HALF, float16, INT16, int16_t);
-    } else
-    #endif
-    #ifdef HAS_UINT16
-    if (dstType == sd::DataType::UINT16) {
-       _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), HALF, float16, UINT16, uint16_t);
-    } else
-    #endif
-    #ifdef HAS_FLOAT32
-    if (dstType == sd::DataType::FLOAT32) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), HALF, float16, FLOAT32, float);
-    } else
-    #endif
-    #ifdef HAS_DOUBLE
-    if (dstType == sd::DataType::DOUBLE) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), HALF, float16, DOUBLE, double);
-    } else
-    #endif
-    {
-      sd_printf("Unsupported types conversion: [%s] -> [%s]\n",
-                sd::DataTypeUtils::asString(srcType).c_str(),
-                sd::DataTypeUtils::asString(dstType).c_str());
-    }
-  } else
-#endif // HAS_FLOAT16
-
-#ifdef HAS_INT16
-  if (srcType == sd::DataType::INT16) {
-    #ifdef HAS_FLOAT8
-    if (dstType == sd::DataType::FLOAT8) {
-       _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), INT16, int16_t, FLOAT8, float8);
-    } else
-    #endif
-    #ifdef HAS_INT8
-    if (dstType == sd::DataType::INT8) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), INT16, int16_t, INT8, int8_t);
-    } else
-    #endif
-    #ifdef HAS_UINT8
-    if (dstType == sd::DataType::UINT8) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), INT16, int16_t, UINT8, uint8_t);
-    } else
-    #endif
-    #ifdef HAS_FLOAT16
-    if (dstType == sd::DataType::HALF) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), INT16, int16_t, HALF, float16);
-    } else
-    #endif
-    #ifdef HAS_INT16
-    if (dstType == sd::DataType::INT16) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), INT16, int16_t, INT16, int16_t);
-    } else
-    #endif
-    #ifdef HAS_UINT16
-    if (dstType == sd::DataType::UINT16) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), INT16, int16_t, UINT16, uint16_t);
-    } else
-    #endif
-    #ifdef HAS_FLOAT32
-    if (dstType == sd::DataType::FLOAT32) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), INT16, int16_t, FLOAT32, float);
-    } else
-    #endif
-    #ifdef HAS_DOUBLE
-    if (dstType == sd::DataType::DOUBLE) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), INT16, int16_t, DOUBLE, double);
-    } else
-    #endif
-    {
-      printf("Unsupported types conversion: [%s] -> [%s]\n",
-             sd::DataTypeUtils::asString(srcType).c_str(),
-             sd::DataTypeUtils::asString(dstType).c_str());
-    }
-  } else
-#endif // HAS_INT16
-
-#ifdef HAS_FLOAT32
-  if (srcType == sd::DataType::FLOAT32) {
-    #ifdef HAS_FLOAT8
-    if (dstType == sd::DataType::FLOAT8) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), FLOAT32, float, FLOAT8, float8);
-    } else
-    #endif
-    #ifdef HAS_INT8
-    if (dstType == sd::DataType::INT8) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), FLOAT32, float, INT8, int8_t);
-    } else
-    #endif
-    #ifdef HAS_UINT8
-    if (dstType == sd::DataType::UINT8) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), FLOAT32, float, UINT8, uint8_t);
-    } else
-    #endif
-    #ifdef HAS_FLOAT16
-    if (dstType == sd::DataType::HALF) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), FLOAT32, float, HALF, float16);
-    } else
-    #endif
-    #ifdef HAS_INT16
-    if (dstType == sd::DataType::INT16) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), FLOAT32, float, INT16, int16_t);
-    } else
-    #endif
-    #ifdef HAS_UINT16
-    if (dstType == sd::DataType::UINT16) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), FLOAT32, float, UINT16, uint16_t);
-    } else
-    #endif
-    #ifdef HAS_FLOAT32
-    if (dstType == sd::DataType::FLOAT32) {
-      // No conversion needed - same type
-      if (hx != hz) {
-        _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), FLOAT32, float, FLOAT32, float);
-      }
-    } else
-    #endif
-    #ifdef HAS_DOUBLE
-    if (dstType == sd::DataType::DOUBLE) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), FLOAT32, float, DOUBLE, double);
-    } else
-    #endif
-    {
-      sd_printf("Unsupported types conversion: [%s] -> [%s]\n",
-                sd::DataTypeUtils::asString(srcType).c_str(),
-                sd::DataTypeUtils::asString(dstType).c_str());
-    }
-  } else
-#endif // HAS_FLOAT32
-
-#ifdef HAS_DOUBLE
-  if (srcType == sd::DataType::DOUBLE) {
-    #ifdef HAS_FLOAT8
-    if (dstType == sd::DataType::FLOAT8) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), DOUBLE, double, FLOAT8, float8);
-    } else
-    #endif
-    #ifdef HAS_INT8
-    if (dstType == sd::DataType::INT8) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), DOUBLE, double, INT8, int8_t);
-    } else
-    #endif
-    #ifdef HAS_UINT8
-    if (dstType == sd::DataType::UINT8) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), DOUBLE, double, UINT8, uint8_t);
-    } else
-    #endif
-    #ifdef HAS_FLOAT16
-    if (dstType == sd::DataType::HALF) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), DOUBLE, double, HALF, float16);
-    } else
-    #endif
-    #ifdef HAS_INT16
-    if (dstType == sd::DataType::INT16) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), DOUBLE, double, INT16, int16_t);
-    } else
-    #endif
-    #ifdef HAS_UINT16
-    if (dstType == sd::DataType::UINT16) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), DOUBLE, double, UINT16, uint16_t);
-    } else
-    #endif
-    #ifdef HAS_FLOAT32
-    if (dstType == sd::DataType::FLOAT32) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), DOUBLE, double, FLOAT32, float);
-    } else
-    #endif
-    #ifdef HAS_DOUBLE
-    if (dstType == sd::DataType::DOUBLE) {
-      // No conversion needed - same type
-      if (hx != hz) {
-        _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), DOUBLE, double, DOUBLE, double);
-      }
-    } else
-    #endif
-    {
-      sd_printf("Unsupported types conversion: [%s] -> [%s]\n",
-                sd::DataTypeUtils::asString(srcType).c_str(),
-                sd::DataTypeUtils::asString(dstType).c_str());
-    }
-  } else
-#endif // HAS_DOUBLE
-
-#ifdef HAS_BFLOAT16
-  if (srcType == sd::DataType::BFLOAT16) {
-    #ifdef HAS_FLOAT8
-    if (dstType == sd::DataType::FLOAT8) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), BFLOAT16, bfloat16, FLOAT8, float8);
-    } else
-    #endif
-    #ifdef HAS_INT8
-    if (dstType == sd::DataType::INT8) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), BFLOAT16, bfloat16, INT8, int8_t);
-    } else
-    #endif
-    #ifdef HAS_UINT8
-    if (dstType == sd::DataType::UINT8) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), BFLOAT16, bfloat16, UINT8, uint8_t);
-    } else
-    #endif
-    #ifdef HAS_FLOAT16
-    if (dstType == sd::DataType::HALF) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), BFLOAT16, bfloat16, HALF, float16);
-    } else
-    #endif
-    #ifdef HAS_INT16
-    if (dstType == sd::DataType::INT16) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), BFLOAT16, bfloat16, INT16, int16_t);
-    } else
-    #endif
-    #ifdef HAS_UINT16
-    if (dstType == sd::DataType::UINT16) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), BFLOAT16, bfloat16, UINT16, uint16_t);
-    } else
-    #endif
-    #ifdef HAS_FLOAT32
-    if (dstType == sd::DataType::FLOAT32) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), BFLOAT16, bfloat16, FLOAT32, float);
-    } else
-    #endif
-    #ifdef HAS_DOUBLE
-    if (dstType == sd::DataType::DOUBLE) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), BFLOAT16, bfloat16, DOUBLE, double);
-    } else
-    #endif
-    #ifdef HAS_BFLOAT16
-    if (dstType == sd::DataType::BFLOAT16) {
-      // No conversion needed - same type
-      if (hx != hz) {
-        _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), BFLOAT16, bfloat16, BFLOAT16, bfloat16);
-      }
-    } else
-    #endif
-    {
-      sd_printf("Unsupported types conversion: [%s] -> [%s]\n",
-                sd::DataTypeUtils::asString(srcType).c_str(),
-                sd::DataTypeUtils::asString(dstType).c_str());
-    }
-  } else
-#endif // HAS_BFLOAT16
-
-#ifdef HAS_UINT16
-  if (srcType == sd::DataType::UINT16) {
-    #ifdef HAS_FLOAT8
-    if (dstType == sd::DataType::FLOAT8) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), UINT16, uint16_t, FLOAT8, float8);
-    } else
-    #endif
-    #ifdef HAS_INT8
-    if (dstType == sd::DataType::INT8) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), UINT16, uint16_t, INT8, int8_t);
-    } else
-    #endif
-    #ifdef HAS_UINT8
-    if (dstType == sd::DataType::UINT8) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), UINT16, uint16_t, UINT8, uint8_t);
-    } else
-    #endif
-    #ifdef HAS_FLOAT16
-    if (dstType == sd::DataType::HALF) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), UINT16, uint16_t, HALF, float16);
-    } else
-    #endif
-    #ifdef HAS_INT16
-    if (dstType == sd::DataType::INT16) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), UINT16, uint16_t, INT16, int16_t);
-    } else
-    #endif
-    #ifdef HAS_UINT16
-    if (dstType == sd::DataType::UINT16) {
-      // No conversion needed - same type
-      if (hx != hz) {
-        _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), UINT16, uint16_t, UINT16, uint16_t);
-      }
-    } else
-    #endif
-    #ifdef HAS_FLOAT32
-    if (dstType == sd::DataType::FLOAT32) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), UINT16, uint16_t, FLOAT32, float);
-    } else
-    #endif
-    #ifdef HAS_DOUBLE
-    if (dstType == sd::DataType::DOUBLE) {
-      _CALL_DOUBLE2(sd::TypeCast::convertGeneric, (nullptr, hx, N, hz), UINT16, uint16_t, DOUBLE, double);
-    } else
-    #endif
-    {
-      sd_printf("Unsupported types conversion: [%s] -> [%s]\n",
-                sd::DataTypeUtils::asString(srcType).c_str(),
-                sd::DataTypeUtils::asString(dstType).c_str());
-    }
-  } else
-#endif // HAS_UINT16
-
-  {
-    sd_printf("Unsupported types conversion: [%s] -> [%s]\n",
-              sd::DataTypeUtils::asString(srcType).c_str(),
-              sd::DataTypeUtils::asString(dstType).c_str());
+const char *dataTypeExName(int ex) {
+  switch (ex) {
+    case kExFloat8: return "FLOAT8";
+    case kExInt8: return "INT8";
+    case kExUint8: return "UINT8";
+    case kExFloat16: return "FLOAT16";
+    case kExInt16: return "INT16";
+    case kExUint16: return "UINT16";
+    case kExFloat32: return "FLOAT";
+    case kExDouble: return "DOUBLE";
+    case kExThreshold: return "THRESHOLD";
+    case kExFthreshold: return "FTHRESHOLD";
+    default: return "UNKNOWN";
   }
 }
 
+void throwConversionError(int srcEx, int dstEx, const char *reason) {
+  std::string msg = std::string("convertTypes: DataTypeEx ") + dataTypeExName(srcEx) + "(" + std::to_string(srcEx) +
+                    ") -> " + dataTypeExName(dstEx) + "(" + std::to_string(dstEx) + "): " + reason;
+  THROW_EXCEPTION(msg.c_str());
+}
 
+bool isThresholdEx(int ex) { return ex == kExThreshold || ex == kExFthreshold; }
+
+// Plain element DataTypeEx -> sd::DataType. UNKNOWN for the threshold encodings.
+sd::DataType elementTypeOf(int ex) {
+  switch (ex) {
+#ifdef HAS_FLOAT8
+    // E4M3FN (1 sign, 4 exp bias=7, 3 mantissa, no Inf, NaN=0x7F/0xFF): sd::float8 /
+    // sd::DataType::FLOAT8, see types/float8.h. This is the only FP8 encoding DataTypeEx.FLOAT8
+    // (ordinal 0) maps to; there is no DataTypeEx ordinal for E5M2.
+    case kExFloat8: return sd::DataType::FLOAT8;
+#endif
+    case kExInt8: return sd::DataType::INT8;
+    case kExUint8: return sd::DataType::UINT8;
+    case kExFloat16: return sd::DataType::HALF;
+    case kExInt16: return sd::DataType::INT16;
+    case kExUint16: return sd::DataType::UINT16;
+    case kExFloat32: return sd::DataType::FLOAT32;
+    case kExDouble: return sd::DataType::DOUBLE;
+    default: return sd::DataType::UNKNOWN;
+  }
+}
+
+// Residency of both operands. On CUDA, device/managed memory converts on the device on the
+// caller's stream; host memory (e.g. CudaThreshold's host-side encode buffers) converts on the
+// host. Mixed residency is rejected rather than guessed. CPU and Vulkan always pass host memory
+// (VulkanDataBuffer::addressPointer() is the synchronized host primary).
+bool resolveDeviceResidency(int srcEx, int dstEx, void *hx, void *hz) {
+#if defined(SD_CUDA)
+  const bool xOnDevice = sd::TypeCast::isDeviceResident(hx, "source");
+  const bool zOnDevice = sd::TypeCast::isDeviceResident(hz, "target");
+  if (xOnDevice != zOnDevice) {
+    throwConversionError(srcEx, dstEx,
+                         xOnDevice ? "source is device memory but target is host memory; both buffers must be "
+                                     "device-resident or both host-resident"
+                                   : "source is host memory but target is device memory; both buffers must be "
+                                     "device-resident or both host-resident");
+  }
+  return xOnDevice;
+#else
+  (void)srcEx;
+  (void)dstEx;
+  (void)hx;
+  (void)hz;
+  return false;
+#endif
+}
+
+struct ConvertArgs {
+  sd::Pointer *extras = nullptr;
+  void *x = nullptr;
+  sd::LongType N = 0;
+  void *z = nullptr;
+  bool onDevice = false;
+  bool flexible = false;
+  bool dispatched = false;
+};
+
+// Selector targets. `dispatched` turns a pair/type filtered out by selective rendering (the
+// generated selector silently skips it) into a loud failure instead of a silent no-op.
+template <typename S, typename T>
+void convertElementsEx(ConvertArgs &a) {
+  a.dispatched = true;
+#if defined(SD_CUDA)
+  if (a.onDevice) {
+    sd::TypeCast::convertGenericCuda<S, T>(a.extras, a.x, a.N, a.z);
+    return;
+  }
+#endif
+  sd::TypeCast::convertGeneric<S, T>(nullptr, a.x, a.N, a.z);
+}
+
+#ifdef HAS_FLOAT8
+// FLOAT8 (E4M3) is deliberately excluded from SD_NUMERIC_TYPES/SD_COMMON_TYPES to avoid template
+// explosion across every op (see types.h), so it needs its own dispatch here -- the same scoping
+// ops/declarable/helpers/{cpu,cuda}/assign.cpp(.cu) already use for the cast op's FP8 branches.
+// convertElementsEx<S,T> itself is backend-generic (host convertGeneric is header-inline and
+// instantiates anywhere; the CUDA path requires convertGenericCuda<S,T> to have been explicitly
+// instantiated in loops/cuda/type_conversions.cu for these exact pairs).
+template <typename X>
+void convertToFloat8Ex(ConvertArgs &a) { convertElementsEx<X, sd::float8>(a); }
+
+template <typename Z>
+void convertFromFloat8Ex(ConvertArgs &a) { convertElementsEx<sd::float8, Z>(a); }
+
+// Returns true (with args.dispatched set by convertElementsEx) when either side is FLOAT8;
+// false when neither side is FLOAT8 so the caller falls through to the plain numeric dispatch.
+//
+// Deliberately NOT BUILD_SINGLE_SELECTOR(..., SD_NUMERIC_TYPES): that macro expands to a switch
+// with a case -- and therefore a convertToFloat8Ex<T>/convertFromFloat8Ex<T> instantiation -- for
+// every one of the 12 SD_NUMERIC_TYPES (including BFLOAT16/INT32/INT64/UINT32/UINT64, which
+// DataTypeEx has no ordinal for). On CUDA each case's device branch calls
+// TypeCast::convertGenericCuda<T, sd::float8>, which only has explicit instantiations (in
+// loops/cuda/type_conversions.cu) for the 7 types elementTypeOf() can actually produce; the other 5
+// would reference a never-defined symbol and fail to link even though no DataTypeEx value can ever
+// select them at runtime. A manual switch over exactly elementTypeOf()'s plain-type range keeps the
+// instantiation set and the link requirement identical.
+bool convertFp8Ex(sd::DataType srcType, sd::DataType dstType, ConvertArgs &args) {
+  if (srcType == sd::DataType::FLOAT8 && dstType == sd::DataType::FLOAT8) {
+    convertElementsEx<sd::float8, sd::float8>(args);
+    return true;
+  }
+  if (dstType == sd::DataType::FLOAT8) {
+    switch (srcType) {
+      case sd::DataType::INT8: convertToFloat8Ex<SignedChar>(args); return true;
+      case sd::DataType::UINT8: convertToFloat8Ex<UnsignedChar>(args); return true;
+      case sd::DataType::HALF: convertToFloat8Ex<float16>(args); return true;
+      case sd::DataType::INT16: convertToFloat8Ex<Int16Type>(args); return true;
+      case sd::DataType::UINT16: convertToFloat8Ex<UInt16Type>(args); return true;
+      case sd::DataType::FLOAT32: convertToFloat8Ex<float>(args); return true;
+      case sd::DataType::DOUBLE: convertToFloat8Ex<double>(args); return true;
+      default: return false;
+    }
+  }
+  if (srcType == sd::DataType::FLOAT8) {
+    switch (dstType) {
+      case sd::DataType::INT8: convertFromFloat8Ex<SignedChar>(args); return true;
+      case sd::DataType::UINT8: convertFromFloat8Ex<UnsignedChar>(args); return true;
+      case sd::DataType::HALF: convertFromFloat8Ex<float16>(args); return true;
+      case sd::DataType::INT16: convertFromFloat8Ex<Int16Type>(args); return true;
+      case sd::DataType::UINT16: convertFromFloat8Ex<UInt16Type>(args); return true;
+      case sd::DataType::FLOAT32: convertFromFloat8Ex<float>(args); return true;
+      case sd::DataType::DOUBLE: convertFromFloat8Ex<double>(args); return true;
+      default: return false;
+    }
+  }
+  return false;
+}
+#endif  // HAS_FLOAT8
+
+// FTHRESHOLD (host): z[2] carries a ratio; the effective threshold is max|x| - max|x| * ratio,
+// the CpuFlexibleThreshold boundary its element count was taken with. Compiled for every backend
+// that admits loops/impl/type_conversions.cpp (CPU, CUDA, and -- since MainBuildFlow.cmake adds it
+// to the Vulkan loop allowlist -- Vulkan); it is plain host scalar-loop code over raw pointers, the
+// same category as the TypeCast::convertGeneric host path every other Vulkan convertTypes element
+// conversion already uses.
+template <typename T>
+void resolveFlexibleThresholdHost(const void *dx, sd::LongType N, void *dz) {
+  auto x = reinterpret_cast<const T *>(dx);
+  auto z = reinterpret_cast<int *>(dz);
+  auto func = PRAGMA_REDUCE_DOUBLE {
+    double localMax = 0.0;
+    for (auto e = start; e < stop; e++) {
+      const double v = sd::math::sd_abs<double, double>(static_cast<double>(x[e]));
+      if (v > localMax) localMax = v;
+    }
+    return localMax;
+  };
+  const double amax = samediff::Threads::parallel_double(func, LAMBDA_AD { return _old > _new ? _old : _new; }, 0, N);
+  sd::FloatBits ratio, effective;
+  ratio.i_ = z[2];
+  const float famax = static_cast<float>(amax);
+  effective.f_ = famax - famax * ratio.f_;
+  z[2] = effective.i_;
+}
+
+template <typename T>
+void encodeThresholdEx(ConvertArgs &a) {
+  a.dispatched = true;
+#if defined(SD_CUDA)
+  if (a.onDevice) {
+    sd::TypeCast::convertToThresholdCuda<T>(a.extras, a.x, a.N, a.z, a.flexible);
+    return;
+  }
+#endif
+  if (a.flexible) resolveFlexibleThresholdHost<T>(a.x, a.N, a.z);
+  sd::TypeCast::convertToThreshold<T>(nullptr, a.x, a.N, a.z);
+}
+
+// THRESHOLD and FTHRESHOLD share the decoded format: the encoder stores the effective threshold.
+template <typename T>
+void decodeThresholdEx(ConvertArgs &a) {
+  a.dispatched = true;
+#if defined(SD_CUDA)
+  if (a.onDevice) {
+    sd::TypeCast::convertFromThresholdCuda<T>(a.extras, a.x, a.N, a.z);
+    return;
+  }
+#endif
+  sd::TypeCast::convertFromThreshold<T>(nullptr, a.x, a.N, a.z);
+}
+
+}  // namespace
+
+/*
+ * TypeDef:
+ *     void convertTypes(Pointer *extras, int srcType, Pointer hX, long N, int dstType, Pointer hZ);
+ *
+ * srcType/dstType are org.nd4j.linalg.api.buffer.DataTypeEx ordinals (see constants above), not
+ * sd::DataType ordinals. N is the element count of the plain (non-encoded) side.
+ *
+ * Contract:
+ *   - INT8/UINT8/FLOAT16/INT16/UINT16/FLOAT/DOUBLE: every pair converts element-wise (same type = copy).
+ *   - FLOAT8 (E4M3FN, sd::float8, see types/float8.h) converts element-wise with every type above,
+ *     round-to-nearest-even, via the same sd::float8_e4m3 encode/decode every other FLOAT8 use in
+ *     this codebase (assign/cast, fp8_quantize) shares. Requires HAS_FLOAT8 (always on unless a
+ *     selective build excludes DataType ordinal 2); otherwise FLOAT8 ordinals fail through the error
+ *     context same as any other not-compiled-in type.
+ *   - THRESHOLD/FTHRESHOLD encode from FLOAT16/FLOAT/DOUBLE (int32 wire format, residual updated in
+ *     the source) and decode into FLOAT16/FLOAT/DOUBLE (accumulated into the target).
+ *   - threshold<->threshold, unknown ordinals, null buffers, mixed host/device residency and
+ *     in-place conversion between different types fail through the error context (lastErrorCode).
+ *
+ * Backends:
+ *   - CPU:    extras == nullptr, host pointers, host loops / host threshold helpers.
+ *   - CUDA:   extras == {nullptr, cudaStream_t}; device (or managed) buffers convert on the device on
+ *             that stream without host synchronization; host buffers convert on the host. FLOAT8
+ *             pairs are explicitly instantiated in loops/cuda/type_conversions.cu (not part of the
+ *             SD_COMMON_TYPES x SD_COMMON_TYPES matrix); on-device FLOAT8 never falls back to host.
+ *   - Vulkan: extras == nullptr, host primary buffers; element (including FLOAT8) and threshold
+ *             conversions all run on the host -- the same TypeCast::convertGeneric /
+ *             convertToThreshold / convertFromThreshold path, now admitted into the Vulkan build via
+ *             the loops/impl allowlist in MainBuildFlow.cmake (previously loops/impl/*.cpp was fully
+ *             excluded, which is why THRESHOLD/FTHRESHOLD used to be rejected here).
+ */
+void convertTypes(sd::Pointer *extras, int srcTypeInt, sd::Pointer hX, sd::LongType N, int destType, sd::Pointer hZ) {
+  try {
+    auto hx = reinterpret_cast<void *>(hX);
+    auto hz = reinterpret_cast<void *>(hZ);
+
+    if (srcTypeInt < kExFloat8 || srcTypeInt > kExFthreshold || destType < kExFloat8 || destType > kExFthreshold)
+      throwConversionError(srcTypeInt, destType, "unknown DataTypeEx ordinal");
+    if (N < 0) throwConversionError(srcTypeInt, destType, "negative element count");
+    if (N == 0) return;
+    if (hx == nullptr || hz == nullptr) throwConversionError(srcTypeInt, destType, "null source or target buffer");
+#ifndef HAS_FLOAT8
+    if (srcTypeInt == kExFloat8 || destType == kExFloat8)
+      throwConversionError(srcTypeInt, destType, "FLOAT8 is not compiled into this build (selective types)");
+#endif
+
+    const bool srcEncoded = isThresholdEx(srcTypeInt);
+    const bool dstEncoded = isThresholdEx(destType);
+    if (srcEncoded && dstEncoded)
+      throwConversionError(srcTypeInt, destType, "conversion between threshold encodings is not defined");
+
+    if (srcEncoded || dstEncoded) {
+      if (N > static_cast<sd::LongType>(std::numeric_limits<int>::max()))
+        throwConversionError(srcTypeInt, destType, "threshold encoding is limited to 2^31-1 elements (int32 format)");
+      if (hx == hz) throwConversionError(srcTypeInt, destType, "threshold encode/decode cannot run in place");
+
+      const int plainEx = dstEncoded ? srcTypeInt : destType;
+      const sd::DataType plainType = elementTypeOf(plainEx);
+      if (plainType != sd::DataType::HALF && plainType != sd::DataType::FLOAT32 && plainType != sd::DataType::DOUBLE)
+        throwConversionError(srcTypeInt, destType, "threshold encodings require a FLOAT16, FLOAT or DOUBLE side");
+
+      ConvertArgs args;
+      args.extras = extras;
+      args.x = hx;
+      args.N = N;
+      args.z = hz;
+      args.onDevice = resolveDeviceResidency(srcTypeInt, destType, hx, hz);
+      args.flexible = srcTypeInt == kExFthreshold || destType == kExFthreshold;
+      if (dstEncoded) {
+        BUILD_SINGLE_SELECTOR(plainType, encodeThresholdEx, (args), SD_FLOAT_TYPES);
+      } else {
+        BUILD_SINGLE_SELECTOR(plainType, decodeThresholdEx, (args), SD_FLOAT_TYPES);
+      }
+      if (!args.dispatched)
+        throwConversionError(srcTypeInt, destType, "element type is not compiled into this build (selective types)");
+      return;
+    }
+
+    if (hx == hz) {
+      if (srcTypeInt == destType) return;
+      throwConversionError(srcTypeInt, destType, "in-place conversion between different types is not supported");
+    }
+
+    ConvertArgs args;
+    args.extras = extras;
+    args.x = hx;
+    args.N = N;
+    args.z = hz;
+    args.onDevice = resolveDeviceResidency(srcTypeInt, destType, hx, hz);
+
+    const sd::DataType srcDt = elementTypeOf(srcTypeInt);
+    const sd::DataType dstDt = elementTypeOf(destType);
+    bool fp8Handled = false;
+#ifdef HAS_FLOAT8
+    fp8Handled = convertFp8Ex(srcDt, dstDt, args);
+#endif
+    if (!fp8Handled) {
+      BUILD_DOUBLE_SELECTOR(srcDt, dstDt, convertElementsEx, (args), SD_NUMERIC_TYPES, SD_NUMERIC_TYPES);
+    }
+    if (!args.dispatched)
+      throwConversionError(srcTypeInt, destType, "type pair is not compiled into this build (selective types)");
+  } catch (std::exception &e) {
+    safeSetErrorContext(1, e.what());
+  }
+}

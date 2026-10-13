@@ -22,6 +22,7 @@
 #include <array/NDArrayFactory.h>
 #include <string>
 #include <graph/Context.h>
+#include <graph/RandomGeneratorDeviceState.h>
 #include <helpers/ConstantTadHelper.h>
 #include <helpers/PointersManager.h>
 #include <helpers/RandomLauncher.h>
@@ -207,16 +208,20 @@ static void fillRandomGamma_(LaunchContext* context, graph::RandomGenerator& rng
     NDArray alphaBroadcasted(broadcasted, alpha->dataType(), true, context);
     NDArray betaBroadcasted(broadcasted, beta->dataType(), true, context);
 
-    copyAlpha = new NDArray(alphaBroadcasted.applyTrueBroadcast(BroadcastOpsTuple::Assign(), alpha));
-    copyBeta = new NDArray(betaBroadcasted.applyTrueBroadcast(BroadcastOpsTuple::Assign(), beta));
+    // applyTrueBroadcast() already returns a freshly allocated, fully-populated NDArray*;
+    // take ownership of it directly. Wrapping it in `new NDArray(...)` would invoke NDArray's
+    // other-pointer constructor, which allocates its own *uninitialized* storage and never
+    // copies the broadcast result, leaving copyAlpha/copyBeta as garbage while leaking the
+    // real (correctly broadcast) result.
+    copyAlpha = alphaBroadcasted.applyTrueBroadcast(BroadcastOpsTuple::Assign(), alpha);
+    copyBeta = betaBroadcasted.applyTrueBroadcast(BroadcastOpsTuple::Assign(), beta);
   }
 
   auto stream = context->getCudaStream();
   auto uniform = NDArrayFactory::create<T>('c', {shift}, context);
-  uniform->syncToDevice();
-  // fill up uniform with given length
+  // fill up uniform with given length; fillUniform overwrites the whole buffer on the launch stream and
+  // registers the device write, so no host<->device staging of `uniform` is needed around it.
   RandomLauncher::fillUniform(context, rng, uniform, static_cast<T>(0.0000000001), static_cast<T>(0.9999999999));
-  uniform->syncToDevice();
   dim3 launchDims = getLaunchDims("random_gamma");
   auto uniformBuf = uniform->dataBuffer()->template specialAsT<T>();
   auto alphaBuf = copyAlpha->dataBuffer()->template specialAsT<T>();
@@ -324,7 +329,6 @@ static void fillRandomPoisson_(LaunchContext* context, graph::RandomGenerator& r
   auto shift = output->lengthOf() / lambda->lengthOf();
   std::vector<LongType> shape = {shift};
   NDArray uniform('c',shape, DOUBLE);
-  PointersManager manager(context, "fillRandomPoisson");
   auto stream = context->getCudaStream();
   // fill up uniform with given length
   std::unique_ptr<NDArray> tempOutputPtr(output->cast(DOUBLE));
@@ -334,16 +338,19 @@ static void fillRandomPoisson_(LaunchContext* context, graph::RandomGenerator& r
   NDArray::prepareSpecialUse({output, tempOutputPtr.get()}, {lambda, tempLambdaPtr.get()});
 
   dim3 launchDims = getLaunchDims("random_poisson");
-  fillPoissonKernel<T><<<launchDims.y, launchDims.x, launchDims.z, *stream>>>(uniform.dataBuffer()->template specialAsT<T>(), uniform.lengthOf(),
-                                                                              tempLambdaPtr->dataBuffer()->template specialAsT<T>(), tempLambdaPtr->specialShapeInfo(),
-                                                                              tempOutputPtr->dataBuffer()->template specialAsT<T>(), tempOutputPtr->specialShapeInfo());
+  // uniform, tempLambda and tempOutput are all DOUBLE buffers, so the kernel is instantiated for double
+  // (instantiating it for T would reinterpret the double buffers as T whenever T != double).
+  fillPoissonKernel<double><<<launchDims.y, launchDims.x, launchDims.z, *stream>>>(uniform.dataBuffer()->template specialAsT<double>(), uniform.lengthOf(),
+                                                                              tempLambdaPtr->dataBuffer()->template specialAsT<double>(), tempLambdaPtr->specialShapeInfo(),
+                                                                              tempOutputPtr->dataBuffer()->template specialAsT<double>(), tempOutputPtr->specialShapeInfo());
 
   sd::DebugHelper::checkErrorCode(stream, "fillPoissonKernel failed");
+  // Register the kernel's write to tempOutput before the cast reads it.
+  NDArray::registerSpecialUse({output, tempOutputPtr.get()}, {lambda, tempLambdaPtr.get()});
   std::unique_ptr<NDArray> retPtr(tempOutputPtr->cast(output->dataType()));
   output->assign(retPtr.get());
-  NDArray::registerSpecialUse({output, tempOutputPtr.get()}, {lambda, tempLambdaPtr.get()});
-
-  manager.synchronize();
+  // Temporaries (uniform, casts) are released through DataBuffer frees, which are ordered after
+  // their last device use; nothing is read on the host here.
 }
 
 void fillRandomPoisson(LaunchContext* context, graph::RandomGenerator& rng, NDArray* lambda, NDArray* output) {
@@ -392,7 +399,9 @@ template <typename T>
 static void fillRandomUniform_(LaunchContext* context, graph::RandomGenerator& rng, NDArray* min, NDArray* max,
                                NDArray* output) {
   T minVal = T(0);
-  T maxVal = DataTypeUtils::infOrMax<T>();
+  // Default upper bound: the largest FINITE value, as on CPU (cpu/random.cpp). +inf would make
+  // every draw from [0, +inf) inf (or NaN for u == 0).
+  T maxVal = DataTypeUtils::max<T>();
   if (min) minVal = min->t<T>(0);
   if (max) maxVal = max->t<T>(0);
 
@@ -400,27 +409,19 @@ static void fillRandomUniform_(LaunchContext* context, graph::RandomGenerator& r
     RandomLauncher::fillUniform(context, rng, output, minVal, maxVal);
   else {
     auto stream = context->getCudaStream();
-    int deviceId = 0;
-    cudaGetDevice(&deviceId);
-    graph::RandomGenerator* devRng = reinterpret_cast<graph::RandomGenerator*>(
-        memory::CudaMemoryPool::getInstance().allocate(sizeof(graph::RandomGenerator), deviceId, *stream));
-    if (devRng == nullptr) {
-      std::string msg = "fillRandomUniform_: Cannot allocate device memory for random generator; Error code: [" + std::to_string(cudaErrorMemoryAllocation) + "]";
-      THROW_EXCEPTION(msg.c_str());
-    }
-
-    auto err = cudaMemcpyAsync(devRng, &rng, sizeof(graph::RandomGenerator), cudaMemcpyHostToDevice, *stream);
-    if (err != 0) {
-      std::string msg = "fillRandomUniform_: Cannot copy random generator to device; Error code: [" + std::to_string(err) + "]";
-      THROW_EXCEPTION(msg.c_str());
-    }
+    // The kernel reads the generator through a device pointer: a transient upload, or under CUDA
+    // graph capture the generator's persistent device copy (graph/RandomGeneratorDeviceState.h).
+    auto lease = graph::randomStateAcquire(&rng, *stream);
+    NDArray::prepareSpecialUse({output}, {});
     auto outputBuf = output->dataBuffer()->template specialAsT<T>();
     auto outputShape = output->specialShapeInfo();
     dim3 launchDims = getLaunchDims("random_uniform");
-    fillUniformKernel<T><<<launchDims.x,launchDims.y, launchDims.z, *stream>>>(devRng, minVal, maxVal, outputBuf, outputShape);
+    fillUniformKernel<T><<<launchDims.x,launchDims.y, launchDims.z, *stream>>>(lease.device, minVal, maxVal, outputBuf, outputShape);
     sd::DebugHelper::checkErrorCode(stream, "fillUniformKernel failed");
-
-    memory::CudaMemoryPool::getInstance().free(devRng, deviceId, *stream);
+    // The integer branch does not advance the generator (same as cpu/random.cpp): zero repeats
+    // only releases the lease.
+    graph::randomStateAdvance(&rng, lease, *stream, 0, 0);
+    NDArray::registerSpecialUse({output}, {});
   }
 }
 
@@ -461,7 +462,9 @@ SD_KERNEL static void fillMultiNomialCuda_(graph::RandomGenerator* devRng, const
     Z* zTad = z + (nBatchIndex * zDimCstride);
     Z& arg = zTad[nSampleIndexInBatch * zDimAstride];
 
-    X Max = -minVal;
+    // argmax identity: logit + Gumbel noise is routinely negative for every class
+    // (log-probability logits), so starting near zero left arg at its nullified 0.
+    X Max = -DataTypeUtils::infinityOrMax<X>();
     LongType nSamplesPerBatch = nBatchIndex * numOfClassX * numOfSamples;
     LongType nClassPerSamples = nSampleIndexInBatch * numOfClassX;
 
@@ -505,32 +508,20 @@ void fillRandomMultiNomial(LaunchContext* context, graph::RandomGenerator& rng, 
   const int threadsPerBlock = SD_MAX_NUM_THREADS / 2;
   const int blocksPerGrid = (batchValue * numOfSamples + threadsPerBlock - 1) / threadsPerBlock;
 
-  PointersManager manager(context, "fillMultinomial");
-  int deviceId = 0;
-  cudaGetDevice(&deviceId);
-  graph::RandomGenerator* devRng = reinterpret_cast<graph::RandomGenerator*>(
-      memory::CudaMemoryPool::getInstance().allocate(sizeof(graph::RandomGenerator), deviceId, *context->getCudaStream()));
-  if (devRng == nullptr) {
-    std::string msg = "fillRandomMultiNomial: Cannot allocate device memory for random generator; Error code: [" + std::to_string(cudaErrorMemoryAllocation) + "]";
-    THROW_EXCEPTION(msg.c_str());
-  }
-  auto err = cudaMemcpyAsync(devRng, &rng, sizeof(graph::RandomGenerator), cudaMemcpyHostToDevice, *context->getCudaStream());
-  if (err != 0) {
-    std::string msg = "fillRandomMultiNomial: Cannot copy random generator to device; Error code: [" + std::to_string(err) + "]";
-    THROW_EXCEPTION(msg.c_str());
-  }
+  // The kernel reads the generator through a device pointer: a transient upload, or under CUDA graph
+  // capture the generator's persistent device copy, advanced inside the graph by the same amount the
+  // host advances eagerly (graph/RandomGeneratorDeviceState.h).
+  auto stream = context->getCudaStream();
+  auto lease = graph::randomStateAcquire(&rng, *stream);
 
   NDArray::prepareSpecialUse({&output}, {&input});
   BUILD_DOUBLE_SELECTOR(input.dataType(), output.dataType(), fillMultiNomialCudaLauncher,
-                        (blocksPerGrid, threadsPerBlock, context->getCudaStream(), devRng, input.specialBuffer(),
+                        (blocksPerGrid, threadsPerBlock, stream, lease.device, input.specialBuffer(),
                             input.specialShapeInfo(), output.specialBuffer(), output.specialShapeInfo(), batchValue,
                             numOfSamples, numOfClassX, dimA),
                         SD_FLOAT_TYPES, SD_INDEXING_TYPES);
+  graph::randomStateAdvance(&rng, lease, *stream, static_cast<uint64_t>(output.lengthOf() * numOfClassX));
   NDArray::registerSpecialUse({&output}, {&input});
-  manager.synchronize();
-
-  memory::CudaMemoryPool::getInstance().free(devRng, deviceId, *context->getCudaStream());
-  rng.rewindH(output.lengthOf() * numOfClassX);
 }
 
 }  // namespace helpers

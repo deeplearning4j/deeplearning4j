@@ -1,0 +1,75 @@
+name: Retain verified Maven payload
+description: Back up a verified merged repository in R2 before any Sonatype publication.
+inputs:
+  merged-root:
+    description: Directory containing maven-repository and repository-manifest.json.
+    required: true
+  release-version:
+    description: Exact version attested by the repository manifest.
+    required: true
+  source-commit:
+    description: Immutable source SHA attested by the repository manifest.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Install R2 transport dependency
+      shell: bash
+      run: python3 -m pip install 'boto3==1.40.76'
+    - name: Upload and read-back verify Maven payload
+      shell: bash
+      env:
+        MERGED_ROOT: ${{ inputs.merged-root }}
+        RELEASE_VERSION: ${{ inputs.release-version }}
+        SOURCE_COMMIT: ${{ inputs.source-commit }}
+        DL4J_CACHE_BACKEND: r2
+        DL4J_S3_ENDPOINT: https://318204901782458555a243ad96f80e3f.r2.cloudflarestorage.com
+        DL4J_S3_REGION: auto
+      run: |
+        set -Eeuo pipefail
+        [[ "$RELEASE_VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]
+        [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+        [[ "$GITHUB_RUN_ID" =~ ^[0-9]+$ && "$GITHUB_RUN_ATTEMPT" =~ ^[0-9]+$ ]]
+        python3 release/central/repository.py verify \
+          --repository "$MERGED_ROOT/maven-repository" \
+          --manifest "$MERGED_ROOT/repository-manifest.json" \
+          --release-version "$RELEASE_VERSION" --commit "$SOURCE_COMMIT"
+        (cd "$MERGED_ROOT" && sha256sum --check repository-manifest.json.sha256)
+        archive="$RUNNER_TEMP/maven-payload.tar"
+        verified="$RUNNER_TEMP/maven-payload-verified.tar"
+        trap 'rm -f "$archive" "$archive.sha256" "$verified"' EXIT
+        # Keep only one archive copy at a time and reserve space before packing.
+        python3 - <<'PY'
+        import os, pathlib, shutil
+        root = pathlib.Path(os.environ['MERGED_ROOT'])
+        paths = [root / 'maven-repository', root / 'repository-manifest.json',
+                 root / 'repository-manifest.json.sha256']
+        entries = paths + list(paths[0].rglob('*'))
+        required = sum(((p.lstat().st_size + 511) // 512 + 4) * 512 for p in entries)
+        required += 1024 ** 3  # Headroom for tar headers and subsequent publication.
+        free = shutil.disk_usage(os.environ['RUNNER_TEMP']).free
+        if free < required:
+            raise SystemExit(f'Insufficient R2 retention disk space: need {required}, available {free}')
+        PY
+        tar -cf "$archive" -C "$MERGED_ROOT" \
+          maven-repository repository-manifest.json repository-manifest.json.sha256
+        checksum=$(sha256sum "$archive")
+        checksum=${checksum%% *}
+        printf '%s  maven-payload.tar\n' "$checksum" >"$archive.sha256"
+        prefix="deeplearning4j/releases/maven-payloads/$RELEASE_VERSION/$SOURCE_COMMIT/github-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+        transport=(python3 release/aws/cloud-io.py)
+        "${transport[@]}" upload --bucket dl4j-cache \
+          --object "$prefix/maven-payload.tar" --file "$archive"
+        rm -f "$archive"
+        "${transport[@]}" download --bucket dl4j-cache \
+          --object "$prefix/maven-payload.tar" --file "$verified"
+        downloaded=$(sha256sum "$verified")
+        [[ "${downloaded%% *}" == "$checksum" ]]
+        "${transport[@]}" upload --bucket dl4j-cache \
+          --object "$prefix/maven-payload.tar.sha256" --file "$archive.sha256"
+        "${transport[@]}" upload --bucket dl4j-cache \
+          --object "$prefix/repository-manifest.json.sha256" --file "$MERGED_ROOT/repository-manifest.json.sha256"
+        # Manifest is the completion marker: never upload it before read-back verification.
+        "${transport[@]}" upload --bucket dl4j-cache \
+          --object "$prefix/repository-manifest.json" --file "$MERGED_ROOT/repository-manifest.json"
+        printf 'Verified R2 Maven payload: dl4j-cache/%s\n' "$prefix"

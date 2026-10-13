@@ -27,6 +27,7 @@ import org.apache.commons.lang3.RandomUtils;
 import org.bytedeco.javacpp.Pointer;
 import org.nd4j.jita.allocator.impl.AllocationShape;
 import org.nd4j.jita.allocator.impl.AtomicAllocator;
+import org.nd4j.jita.memory.CudaMemoryManager;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.device.DeviceDescriptor;
 import org.nd4j.linalg.api.device.DeviceMemoryManager;
@@ -58,6 +59,12 @@ import static org.nd4j.linalg.workspace.WorkspaceUtils.getAligned;
 public class CudaWorkspace extends Nd4jWorkspace {
 
     public final static long BASE_CUDA_DATA_BUFFER_OFFSET = RandomUtils.nextLong();
+
+    /**
+     * Assigned once: the deallocator service keys its reference map by this id and
+     * expects every call to {@link #getUniqueId()} to return the same value.
+     */
+    private final long uniqueId = BASE_CUDA_DATA_BUFFER_OFFSET + Nd4j.getDeallocatorService().nextValue();
 
     public CudaWorkspace(@NonNull WorkspaceConfiguration configuration) {
         super(configuration);
@@ -147,6 +154,16 @@ public class CudaWorkspace extends Nd4jWorkspace {
         return getAligned(arr.length() * arr.dataType().width());
     }
 
+    /**
+     * Under FULL mirroring every workspace array allocates DEVICE memory and then a HOST mirror of the same size
+     * (BaseCudaDataBuffer.initPointers, then initHostPointerAndIndexer). The workspace's spilled and pinned sizes
+     * count such an array once, through its device allocation, like requiredMemoryPerArray and the tracker's
+     * DEVICE counters; the tracker's per-kind calls still record the mirror.
+     */
+    private boolean hostAllocationsAreMirrors() {
+        return workspaceConfiguration.getPolicyMirroring() == MirroringPolicy.FULL;
+    }
+
 
     @Override
     public synchronized void destroyWorkspace(boolean extended) {
@@ -158,14 +175,29 @@ public class CudaWorkspace extends Nd4jWorkspace {
 
         clearPinnedAllocations(extended);
 
+        // A failed release still releases the other half and drops both pointers, so the
+        // failure is reported once and nothing is freed again later
+        RuntimeException failure = null;
         if (workspace.getHostPointer() != null) {
             DeviceMemoryManager.getInstance().recordDeallocation(resolveCpuDevice(), size + SAFETY_OFFSET);
-            NativeOpsHolder.getInstance().getDeviceNativeOps().freeHost(workspace.getHostPointer());
+            try {
+                memoryManager.release(workspace.getHostPointer(), MemoryKind.HOST);
+            } catch (RuntimeException e) {
+                failure = e;
+            }
         }
 
         if (workspace.getDevicePointer() != null) {
             DeviceMemoryManager.getInstance().recordDeallocation(resolveCudaDevice(), size + SAFETY_OFFSET);
-            NativeOpsHolder.getInstance().getDeviceNativeOps().freeDevice(workspace.getDevicePointer(), 0);
+            try {
+                memoryManager.release(workspace.getDevicePointer(), MemoryKind.DEVICE);
+            } catch (RuntimeException e) {
+                if (failure == null) {
+                    failure = e;
+                } else {
+                    failure.addSuppressed(e);
+                }
+            }
             AllocationsTracker.getInstance().markReleased(AllocationKind.GENERAL, Nd4j.getAffinityManager().getDeviceForCurrentThread(), size + SAFETY_OFFSET);
             AllocationsTracker.getInstance().getTracker(id).deallocatePinned(MemoryKind.DEVICE,size + SAFETY_OFFSET);
 
@@ -175,6 +207,9 @@ public class CudaWorkspace extends Nd4jWorkspace {
         workspace.setDevicePointer(null);
         workspace.setHostPointer(null);
 
+        if (failure != null) {
+            throw failure;
+        }
     }
 
 
@@ -229,8 +264,7 @@ public class CudaWorkspace extends Nd4jWorkspace {
                     val context = AtomicAllocator.getInstance().getDeviceContext();
 
                     int ret = NativeOpsHolder.getInstance().getDeviceNativeOps().memsetAsync(ptr, 0, requiredMemory, 0, context.getSpecialStream());
-                    if (ret == 0)
-                        throw new ND4JIllegalStateException("memset failed device_" + Nd4j.getAffinityManager().getDeviceForCurrentThread());
+                    CudaMemoryManager.checkMemset(ret, requiredMemory + " bytes of workspace [" + id + "] DEVICE memory");
 
                     context.syncSpecialStream();
                 }
@@ -319,7 +353,8 @@ public class CudaWorkspace extends Nd4jWorkspace {
                     case REALLOCATE:
                     case EXTERNAL:
                         if (!trimmer) {
-                            spilledAllocationsSize.addAndGet(requiredMemory);
+                            if (!hostAllocationsAreMirrors())
+                                spilledAllocationsSize.addAndGet(requiredMemory);
                             AllocationsTracker.getInstance().getTracker(id).allocateSpilled(type,kind,numElements,requiredMemory);
                             externalCount.incrementAndGet();
                             PagedPointer pointer = new PagedPointer(memoryManager.allocate(requiredMemory, MemoryKind.HOST, initialize), numElements);
@@ -334,7 +369,8 @@ public class CudaWorkspace extends Nd4jWorkspace {
                             pointer.isLeaked();
 
                             pinnedCount.incrementAndGet();
-                            pinnedAllocationsSize.addAndGet(requiredMemory);
+                            if (!hostAllocationsAreMirrors())
+                                pinnedAllocationsSize.addAndGet(requiredMemory);
                             AllocationsTracker.getInstance().getTracker(id).allocatePinned(type,kind,numElements,requiredMemory);
                             DeviceMemoryManager.getInstance().recordAllocation(resolveCpuDevice(), requiredMemory);
                             pinnedAllocations.add(new PointersPair(stepsCount.get(), requiredMemory, pointer, null));
@@ -374,7 +410,7 @@ public class CudaWorkspace extends Nd4jWorkspace {
                     if (pair.getRequiredMemory() != null) {
                         DeviceMemoryManager.getInstance().recordDeallocation(resolveCudaDevice(), pair.getRequiredMemory());
                     }
-                    NativeOpsHolder.getInstance().getDeviceNativeOps().freeDevice(pair.getDevicePointer(), 0);
+                    memoryManager.release(pair.getDevicePointer(), MemoryKind.DEVICE);
                     MemoryTracker.getInstance().decrementWorkspaceAmount(Nd4j.getAffinityManager().getDeviceForCurrentThread(), pair.getRequiredMemory());
                     AllocationsTracker.getInstance().getTracker(id).deallocatePinned(MemoryKind.DEVICE,pair.getRequiredMemory());
 
@@ -386,14 +422,15 @@ public class CudaWorkspace extends Nd4jWorkspace {
                     if (pair.getRequiredMemory() != null) {
                         DeviceMemoryManager.getInstance().recordDeallocation(resolveCpuDevice(), pair.getRequiredMemory());
                     }
-                    NativeOpsHolder.getInstance().getDeviceNativeOps().freeHost(pair.getHostPointer());
+                    memoryManager.release(pair.getHostPointer(), MemoryKind.HOST);
                     AllocationsTracker.getInstance().getTracker(id).deallocatePinned(MemoryKind.HOST,pair.getRequiredMemory());
 
                     if (isDebug.get())
                         log.info("deleting external host allocation ");
                 }
 
-                if (pair.getRequiredMemory() != null) {
+                // a host mirror was never added to the pinned size (hostAllocationsAreMirrors)
+                if (pair.getRequiredMemory() != null && (pair.getDevicePointer() != null || !hostAllocationsAreMirrors())) {
                     pinnedAllocationsSize.addAndGet(-pair.getRequiredMemory());
                 }
 
@@ -416,7 +453,7 @@ public class CudaWorkspace extends Nd4jWorkspace {
                     if (pair.getRequiredMemory() != null) {
                         DeviceMemoryManager.getInstance().recordDeallocation(resolveCpuDevice(), pair.getRequiredMemory());
                     }
-                    NativeOpsHolder.getInstance().getDeviceNativeOps().freeHost(pair.getHostPointer());
+                    memoryManager.release(pair.getHostPointer(), MemoryKind.HOST);
 
                     if (isDebug.get())
                         log.info("deleting external host allocation... ");
@@ -426,7 +463,7 @@ public class CudaWorkspace extends Nd4jWorkspace {
                     if (pair.getRequiredMemory() != null) {
                         DeviceMemoryManager.getInstance().recordDeallocation(resolveCudaDevice(), pair.getRequiredMemory());
                     }
-                    NativeOpsHolder.getInstance().getDeviceNativeOps().freeDevice(pair.getDevicePointer(), 0);
+                    memoryManager.release(pair.getDevicePointer(), MemoryKind.DEVICE);
 
                     if (isDebug.get())
                         log.info("deleting external device allocation... ");
@@ -471,7 +508,7 @@ public class CudaWorkspace extends Nd4jWorkspace {
 
     @Override
     public long getUniqueId() {
-        return BASE_CUDA_DATA_BUFFER_OFFSET + Nd4j.getDeallocatorService().nextValue();
+        return uniqueId;
     }
 
     @Override

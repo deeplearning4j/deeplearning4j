@@ -28,6 +28,7 @@ import org.nd4j.autodiff.samediff.serde.SameDiffSerializer;
 import org.nd4j.linalg.api.concurrency.AffinityManager;
 import org.nd4j.linalg.api.device.DeviceMemoryManager;
 import org.nd4j.linalg.api.ops.executioner.DefaultOpExecutioner;
+import org.nd4j.linalg.api.ops.impl.controlflow.Select;
 import org.nd4j.linalg.api.ops.impl.controlflow.WhereNumpy;
 import org.nd4j.linalg.api.ops.impl.shape.Repeat;
 import org.nd4j.linalg.api.ops.impl.shape.ReshapeNoCopy;
@@ -1445,6 +1446,53 @@ public abstract class BaseNDArray implements INDArray, Iterable {
     }
 
     @Override
+    public void adoptNativeShapeInfo(long[] nativeShapeInfo) {
+        if (nativeShapeInfo == null || nativeShapeInfo.length < 1 || nativeShapeInfo[0] < 0
+                || nativeShapeInfo.length < 2 * nativeShapeInfo[0] + 4) {
+            throw new ND4JIllegalStateException("Native output descriptor is malformed: "
+                    + Arrays.toString(nativeShapeInfo));
+        }
+        DataType nativeType = Shape.dataType(nativeShapeInfo);
+        if (nativeType != dataType()) {
+            throw new ND4JIllegalStateException("Native output descriptor changed the data type of array "
+                    + getId() + " from " + dataType() + " to " + nativeType + ": "
+                    + Arrays.toString(nativeShapeInfo));
+        }
+        if (!Shape.isEmpty(nativeShapeInfo)) {
+            // The descriptor must address only storage this array already owns.
+            long[] newShape = Shape.shape(nativeShapeInfo);
+            long[] newStride = Shape.stride(nativeShapeInfo);
+            long lastElement = offset();
+            for (int d = 0; d < newShape.length; d++) {
+                if (newShape[d] <= 0 || newStride[d] < 0) {
+                    throw new ND4JIllegalStateException("Native output descriptor has an invalid extent: "
+                            + Arrays.toString(nativeShapeInfo));
+                }
+                lastElement += (newShape[d] - 1) * newStride[d];
+            }
+            if (data == null || lastElement >= data.length()) {
+                throw new ND4JIllegalStateException("Native output descriptor " + Arrays.toString(nativeShapeInfo)
+                        + " exceeds the storage of array " + getId() + " (offset=" + offset()
+                        + ", bufferLength=" + (data == null ? 0 : data.length()) + ")");
+            }
+        }
+        Pair<DataBuffer, long[]> adopted = Nd4j.getShapeInfoProvider().createShapeInformation(nativeShapeInfo);
+        synchronized (opaqueNDArrayLock) {
+            // Native execution rewrote the sd::NDArray bound in the operation context. When
+            // that is this array's cached wrapper it already carries the adopted descriptor and
+            // must stay alive: the context still references it. A cached wrapper that kept the
+            // old descriptor is a different native array and is rebuilt on next use.
+            if (opaqueNDArray != null && !opaqueNDArray.isNull()
+                    && !Arrays.equals(opaqueNDArray.shapeInfo(), nativeShapeInfo)) {
+                opaqueNDArray.close();
+                opaqueNDArray = null;
+            }
+            this.jvmShapeInfo = new JvmShapeInfo(adopted.getSecond());
+            this.shapeInfoDataBuffer = adopted.getFirst();
+        }
+    }
+
+    @Override
     public INDArray cumsumi(int dimension) {
         validateNumericalArray("cumsumi", true);
 
@@ -1585,9 +1633,12 @@ public abstract class BaseNDArray implements INDArray, Iterable {
             return 0.0;
         if(isScalar())
             return getNumber(0);
-        val scalar = sum();
-        Nd4j.getExecutioner().commit();
-        return scalar.getDouble(0);
+        // The number-returning API owns this temporary; no caller receives
+        // the scalar array to close it. Release it after the value is read.
+        try (INDArray scalar = sum()) {
+            Nd4j.getExecutioner().commit();
+            return scalar.getDouble(0);
+        }
     }
 
     @Override
@@ -1643,7 +1694,8 @@ public abstract class BaseNDArray implements INDArray, Iterable {
         // rank == 1 shortcut must include the array's offset() to handle views correctly
         if (isScalar()) {
             autoProcessScalarCall();
-            data.put(i, value);
+            // A scalar view's single element is at offset() (getDouble reads it there).
+            data.put(offset() + i, value);
             return this;
         } else if (rank() == 1) {
             data.put(offset() + i * stride(0), value);
@@ -1700,7 +1752,9 @@ public abstract class BaseNDArray implements INDArray, Iterable {
             return putScalar(indexes[0], indexes[1], indexes[2], indexes[3], value);
         } else {
             autoProcessScalarCall();
-            long offset = Shape.getOffset(jvmShapeInfo.javaShapeInformation, indexes);
+            // Shape.getOffset is relative to the view; add the view's own offset
+            // like getDouble (Shape.getDouble) does when reading it back.
+            long offset = Shape.getOffset(jvmShapeInfo.javaShapeInformation, indexes) + offset();
             data.put(offset, value);
         }
 
@@ -1760,7 +1814,8 @@ public abstract class BaseNDArray implements INDArray, Iterable {
             return putScalar(indexes[0], indexes[1], indexes[2], indexes[3], value);
         } else {
             autoProcessScalarCall();
-            long offset = Shape.getOffset(jvmShapeInfo.javaShapeInformation, indexes);
+            // Relative to the view, like the rank-1/rank-2 paths: add offset().
+            long offset = Shape.getOffset(jvmShapeInfo.javaShapeInformation, indexes) + offset();
             data.put(offset, value);
         }
 
@@ -1810,7 +1865,9 @@ public abstract class BaseNDArray implements INDArray, Iterable {
         if (size_2 != 1)
             offset += dim2 * jvmShapeInfo.javaShapeInformation[1 + 2 + 3];
 
-        data.put(offset, value);
+        // The strides address the view; its elements start at offset() in the
+        // shared buffer (putScalar(row, col) and getDouble add it the same way).
+        data.put(offset + offset(), value);
 
         logPutIfNeccessary();
 
@@ -1828,7 +1885,7 @@ public abstract class BaseNDArray implements INDArray, Iterable {
         if (rank() != 4)
             throw new IllegalStateException(
                     "Cannot use putScalar(int,int,int,int,double) on a rank " + rank() + " INDArray");
-        long offset = Shape.getOffsetUnsafe(jvmShapeInfo.javaShapeInformation, dim0, dim1, dim2, dim3);
+        long offset = Shape.getOffsetUnsafe(jvmShapeInfo.javaShapeInformation, dim0, dim1, dim2, dim3) + offset();
         data.put(offset, value);
         logPutIfNeccessary();
         return this;
@@ -2132,8 +2189,13 @@ public abstract class BaseNDArray implements INDArray, Iterable {
         // 1. Views may reference only a subset of the buffer
         // 2. Changing ordering requires data rearrangement (e.g., row-major to column-major)
         // 3. The view's strides/offset don't make sense with a copied buffer when serialized
+        // 4. A dense, non-view array may still carry permuted strides (e.g. conv2d_bp's gradI,
+        //    whose shape function lays memory out [iC, bS, iH, iW] behind a [bS, iC, iH, iW]
+        //    shape). Duplicating its buffer verbatim keeps those strides, so dup(order) would
+        //    not be in `order`'s canonical layout and flat readers (toFloatVector, data())
+        //    would see physical rather than logical order.
         INDArray z;
-        if (isView() || this.ordering() != order) {
+        if (isView() || this.ordering() != order || !Shape.hasDefaultStridesForShape(this)) {
             // Create a new contiguous array with the proper shape and ordering
             z = Nd4j.create(dataType(), shape(), order);
             // Copy all elements from this array to the new contiguous array
@@ -2312,8 +2374,8 @@ public abstract class BaseNDArray implements INDArray, Iterable {
 
     @Override
     public INDArray match(Number comp, Condition condition) {
-        condition.setValue(comp);
-        return Nd4j.getExecutioner().exec(new MatchConditionTransform(this, EPS_THRESHOLD, condition));
+        // Most conditions ignore setValue, so comp must be the op's own compare value.
+        return Nd4j.getExecutioner().exec(MatchConditionTransform.against(this, comp.doubleValue(), condition));
     }
 
     @Override
@@ -2329,18 +2391,10 @@ public abstract class BaseNDArray implements INDArray, Iterable {
     @Override
     public INDArray putWhere(INDArray comp, INDArray put, Condition condition) {
         Nd4j.getCompressor().autoDecompress(this);
-        MatchConditionTransform matchCondition = new MatchConditionTransform(this,comp,condition);
-        try {
-            Nd4j.getExecutioner().exec(matchCondition);
-            return putWhereWithMask(matchCondition.z(),put);
-        } finally {
-            // Clean up MatchConditionTransform operation (closes internal arrays)
-            try {
-                matchCondition.clearArrays();
-            } catch (Exception e) {
-                // Ignore errors
-            }
-        }
+        // comp is a comparison operand, never the mask output: a scalar comp is the
+        // condition's compare value, an array comp is compared element-wise.
+        INDArray mask = comp.isScalar() ? match(comp.getDouble(0), condition) : match(comp, condition);
+        return putWhereWithMask(mask, put);
     }
 
     @Override
@@ -2356,8 +2410,21 @@ public abstract class BaseNDArray implements INDArray, Iterable {
 
     @Override
     public INDArray putWhereWithMask(INDArray mask, INDArray put) {
-        INDArray output = dup();
-        Nd4j.getExecutioner().execAndReturn(new WhereNumpy(new INDArray[]{mask,this,put},new INDArray[]{output}));
+        // The native ops read every operand as this array's storage type.
+        if (put.dataType() != dataType()) {
+            put = put.castTo(dataType());
+        }
+        if (put.isScalar()) {
+            put = Nd4j.valueArrayOf(shape(), put.getDouble(0), dataType());
+        }
+        INDArray output = ulike();
+        if (Arrays.equals(put.shape(), shape())) {
+            // Element-wise: output[i] = mask[i] ? put[i] : this[i].
+            Nd4j.getExecutioner().execAndReturn(new Select(new INDArray[]{mask, put, this}, new INDArray[]{output}));
+        } else {
+            // A shorter put is consumed in order, one element per masked position.
+            Nd4j.getExecutioner().execAndReturn(new WhereNumpy(new INDArray[]{mask, this, put}, new INDArray[]{output}));
+        }
         return output;
     }
 
@@ -3542,7 +3609,10 @@ public abstract class BaseNDArray implements INDArray, Iterable {
         }
         int len = (int) length();
         // Single bulk GPU→host sync instead of `len` per-element getDouble(i) syncs on CUDA.
-        if (!isView() && offset() == 0 && localData.length() == length()) {
+        // Flat read is only the logical vector when the strides are this ordering's
+        // canonical ones; a dense permuted-stride array goes through dup(ordering()).
+        if (!isView() && offset() == 0 && localData.length() == length()
+                && Shape.hasDefaultStridesForShape(this)) {
             Nd4j.getAffinityManager().ensureLocation(this, AffinityManager.Location.HOST);
             double[] full = localData.asDouble();
             if (full.length == len)
@@ -3551,7 +3621,12 @@ public abstract class BaseNDArray implements INDArray, Iterable {
             System.arraycopy(full, 0, result, 0, len);
             return result;
         }
-        return dup(ordering()).data().asDouble();
+        INDArray dense = dup(ordering());
+        try {
+            return dense.data().asDouble();
+        } finally {
+            dense.close();
+        }
     }
 
     @Override
@@ -3566,7 +3641,10 @@ public abstract class BaseNDArray implements INDArray, Iterable {
         // The old per-element getFloat(i) loop re-entered AtomicAllocator.synchronizeHostData
         // (→ CudaExecutioner.commit) on EVERY element for CUDA buffers — an O(n) GPU-sync
         // footgun (~n device syncs per call).
-        if (!isView() && offset() == 0 && localData.length() == length()) {
+        // Flat read is only the logical vector when the strides are this ordering's
+        // canonical ones; a dense permuted-stride array goes through dup(ordering()).
+        if (!isView() && offset() == 0 && localData.length() == length()
+                && Shape.hasDefaultStridesForShape(this)) {
             Nd4j.getAffinityManager().ensureLocation(this, AffinityManager.Location.HOST);
             float[] full = localData.asFloat();
             if (full.length == len)
@@ -3576,8 +3654,14 @@ public abstract class BaseNDArray implements INDArray, Iterable {
             return result;
         }
         // View / non-contiguous: densify in this array's ordering (one device copy) then a
-        // single bulk sync, instead of `len` per-element getFloat() syncs.
-        return dup(ordering()).data().asFloat();
+        // single bulk sync, instead of `len` per-element getFloat() syncs. The dense copy is
+        // ours, so it is freed here rather than left to leak one native buffer per call.
+        INDArray dense = dup(ordering());
+        try {
+            return dense.data().asFloat();
+        } finally {
+            dense.close();
+        }
     }
 
     @Override
@@ -3594,9 +3678,18 @@ public abstract class BaseNDArray implements INDArray, Iterable {
         // Single bulk GPU→host sync via a C-ordered dense copy, then host-side reshape —
         // replaces nRows*nCols per-element getFloat(i,j) calls (each a device sync on CUDA).
         INDArray cOrdered = (!isView() && ordering() == 'c' && offset() == 0
-                && data.length() == length()) ? this : dup('c');
-        Nd4j.getAffinityManager().ensureLocation(cOrdered, AffinityManager.Location.HOST);
-        float[] flat = cOrdered.data().asFloat();
+                && data.length() == length() && Shape.hasDefaultStridesForShape(this))
+                ? this : dup('c');
+        float[] flat;
+        try {
+            Nd4j.getAffinityManager().ensureLocation(cOrdered, AffinityManager.Location.HOST);
+            flat = cOrdered.data().asFloat();
+        } finally {
+            // The C-ordered copy is ours to free; this array is the caller's
+            if (cOrdered != this) {
+                cOrdered.close();
+            }
+        }
         float[][] ret = new float[nRows][nCols];
         for(int i = 0; i < nRows; i++) {
             int base = i * nCols;
@@ -3616,7 +3709,10 @@ public abstract class BaseNDArray implements INDArray, Iterable {
         }
         int len = (int) length();
         // Single bulk GPU→host sync instead of `len` per-element getInt(i) syncs on CUDA.
-        if (!isView() && offset() == 0 && localData.length() == length()) {
+        // Flat read is only the logical vector when the strides are this ordering's
+        // canonical ones; a dense permuted-stride array goes through dup(ordering()).
+        if (!isView() && offset() == 0 && localData.length() == length()
+                && Shape.hasDefaultStridesForShape(this)) {
             Nd4j.getAffinityManager().ensureLocation(this, AffinityManager.Location.HOST);
             int[] full = localData.asInt();
             if (full.length == len)
@@ -3625,7 +3721,12 @@ public abstract class BaseNDArray implements INDArray, Iterable {
             System.arraycopy(full, 0, result, 0, len);
             return result;
         }
-        return dup(ordering()).data().asInt();
+        INDArray dense = dup(ordering());
+        try {
+            return dense.data().asInt();
+        } finally {
+            dense.close();
+        }
     }
 
     @Override
@@ -3636,7 +3737,10 @@ public abstract class BaseNDArray implements INDArray, Iterable {
         }
         int len = (int) length();
         // Single bulk GPU→host sync instead of `len` per-element getLong(i) syncs on CUDA.
-        if (!isView() && offset() == 0 && localData.length() == length()) {
+        // Flat read is only the logical vector when the strides are this ordering's
+        // canonical ones; a dense permuted-stride array goes through dup(ordering()).
+        if (!isView() && offset() == 0 && localData.length() == length()
+                && Shape.hasDefaultStridesForShape(this)) {
             Nd4j.getAffinityManager().ensureLocation(this, AffinityManager.Location.HOST);
             long[] full = localData.asLong();
             if (full.length == len)
@@ -3645,7 +3749,12 @@ public abstract class BaseNDArray implements INDArray, Iterable {
             System.arraycopy(full, 0, result, 0, len);
             return result;
         }
-        return dup(ordering()).data().asLong();
+        INDArray dense = dup(ordering());
+        try {
+            return dense.data().asLong();
+        } finally {
+            dense.close();
+        }
     }
 
     @Override
@@ -4646,6 +4755,17 @@ public abstract class BaseNDArray implements INDArray, Iterable {
     public Number stdNumber(boolean biasCorrected) {
         validateNumericalArray("stdNumber", false);
         INDArray result = Nd4j.getExecutioner().exec(new StandardDeviation(this, biasCorrected));
+        try {
+            return result.getDouble(0);
+        } finally {
+            result.close();
+        }
+    }
+
+    @Override
+    public Number varNumber(boolean biasCorrected) {
+        validateNumericalArray("varNumber", false);
+        INDArray result = Nd4j.getExecutioner().exec(new Variance(this, biasCorrected));
         try {
             return result.getDouble(0);
         } finally {

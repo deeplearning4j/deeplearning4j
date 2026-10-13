@@ -173,9 +173,6 @@ BUILD_SINGLE_TEMPLATE(void nadamUpdaterCudaLauncher, (const int blocksPerGrid, c
 void updaterNadam(LaunchContext* context, NDArray& gradient, NDArray& initStateV,
                   NDArray& initStateM, NDArray& update, NDArray& stateV, NDArray& stateM, const double dLr,
                   const double dBeta1, const double dBeta2, const double dEpsilon, const int nIteration) {
-  PointersManager manager(context, "nadamUpdater");
-
-
   dim3 launchDims = updaterDims(gradient.lengthOf());
   NDArray::prepareSpecialUse({&update, &stateV, &stateM}, {&gradient, &initStateV, &initStateM});
   BUILD_SINGLE_SELECTOR(gradient.dataType(), nadamUpdaterCudaLauncher,
@@ -186,8 +183,6 @@ void updaterNadam(LaunchContext* context, NDArray& gradient, NDArray& initStateV
                             stateM.specialBuffer(), stateM.specialShapeInfo(), dLr, dBeta1, dBeta2, dEpsilon, nIteration),
                         SD_FLOAT_TYPES);
   NDArray::registerSpecialUse({&update, &stateV, &stateM}, {&gradient, &initStateV, &initStateM});
-
-  manager.synchronize();
 }
 
 }  // namespace helpers

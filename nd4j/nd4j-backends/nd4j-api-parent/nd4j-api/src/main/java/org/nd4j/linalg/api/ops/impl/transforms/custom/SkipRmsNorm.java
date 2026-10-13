@@ -47,6 +47,11 @@ import java.util.List;
  * Float args:
  *   0: epsilon (default 1e-5)
  *
+ * Boolean args:
+ *   0: return the pre-norm hidden states as output 1 (set by the numOutputs constructor;
+ *      the native shape function needs it because planned execution infers output shapes
+ *      before any output array is bound)
+ *
  * Outputs:
  *   0: normalized tensor [batch, ..., features]
  *   1: pre-norm hidden states (input + skip [+ bias]) - optional
@@ -78,9 +83,13 @@ public class SkipRmsNorm extends DynamicCustomOp {
         super(null, sameDiff, bias != null
                 ? new SDVariable[]{input, skip, gamma, bias}
                 : new SDVariable[]{input, skip, gamma}, false);
+        if (numOutputs != 1 && numOutputs != 2) {
+            throw new IllegalArgumentException("skip_rms_norm produces 1 or 2 outputs, got " + numOutputs);
+        }
         this.epsilon = epsilon;
         this.numOutputs = numOutputs;
         addTArgument(epsilon);
+        addBArgument(numOutputs == 2);
     }
 
     public SkipRmsNorm(INDArray input, INDArray skip, INDArray gamma, INDArray output, double epsilon) {
@@ -95,6 +104,9 @@ public class SkipRmsNorm extends DynamicCustomOp {
         super.configureFromArguments();
         if (!tArguments.isEmpty()) {
             this.epsilon = tArguments.get(0);
+        }
+        if (!bArguments.isEmpty()) {
+            this.numOutputs = bArguments.get(0) ? 2 : 1;
         }
     }
 

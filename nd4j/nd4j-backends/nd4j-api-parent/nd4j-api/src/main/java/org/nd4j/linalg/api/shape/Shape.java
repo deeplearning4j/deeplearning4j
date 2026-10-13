@@ -1751,7 +1751,7 @@ public class Shape {
         }
 
         // 0D edge case
-        if (hasZero || shape.length == 0 || stride == null && stride.length == 0)
+        if (hasZero || shape.length == 0 || stride == null || stride.length == 0)
             return 1;
 
         if (shape.length == 1 && stride.length == 1)

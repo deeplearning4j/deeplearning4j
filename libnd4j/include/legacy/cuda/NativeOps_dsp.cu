@@ -29,6 +29,7 @@
 
 #include <cuda.h>
 #include <dsp/NativeOpsDsp.h>
+#include <execution/LaunchContext.h>
 #include <graph/DspBufferPool.h>
 #include <graph/DspSegmentLifecycle.h>
 #include <graph/DspDiagnostics.h>
@@ -41,11 +42,16 @@
 #include <graph/NativePlanCache.h>
 #include <graph/Context.h>
 #include <graph/cuda/CudaGraphReplayHandle.h>
+#include <graph/CaptureStateGuard.h>
 #include <graph/NativePlanCompiler.h>
 #include <graph/SdnbReader.h>
 #include <graph/SdzReader.h>
 #include <system/common.h>
+#include <memory/Workspace.h>
 #include <memory/cuda/CudaMemoryPool.h>
+#include <memory/cuda/DeviceAllocationFailureCounters.h>
+#include <memory/cuda/CudaCopyRoute.h>
+#include <helpers/DebugHelper.h>
 #include <execution/AffinityManager.h>
 
 #include <config.h>
@@ -53,8 +59,11 @@
 #include <graph/gpu/TritonGraphBackend.h>
 #endif
 
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <string>
+#include <vector>
 #include <fstream>
 #include <thread>
 #include <algorithm>
@@ -87,6 +96,7 @@ sd::Pointer compileDynamicShapePlan(sd::Pointer serializedPlan, sd::LongType pla
 
     return reinterpret_cast<sd::Pointer>(plan);
   } catch (const std::exception& e) {
+    safeSetErrorContext(1, e.what());
     DSP_DIAG(COMPILE, "compileDynamicShapePlan: exception: %s", e.what());
     return nullptr;
   }
@@ -98,6 +108,12 @@ static int executePlanContext(
     OpaqueContext* opContext,
     sd::Pointer stream, bool steadyState) {
   const char* entryPoint = steadyState ? "executeSteadyStatePlan" : "executeDynamicShapePlan";
+  // Native execute() publishes/disarms on its own exits. JNI validation can return
+  // before reaching it; those exits must also discard the borrowed generator.
+  struct RandomBindingReset {
+    NativeDynamicShapePlan* plan;
+    ~RandomBindingReset() { if (plan != nullptr) plan->bindRandomGenerator(nullptr); }
+  } randomBindingReset{reinterpret_cast<NativeDynamicShapePlan*>(planHandle)};
   // Helper to set error on LaunchContext so Java can read via lastErrorMessage()
   auto setError = [](int code, const char* msg) {
     sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(code);
@@ -192,7 +208,7 @@ static int executePlanContext(
     // WS-N4 NOTE: an attempt to skip this in frozen sealed steady state
     // regressed testCachedPlanReuseAfterDonorCloseWithPoison (NVRTC borrower
     // exec #4 read a stale pointer with the historical 1e-2 drift): the
-    // setSpecialBuffer(nullptr) recovery below is LOAD-BEARING for cached-plan
+    // invalid-pointer drop below is LOAD-BEARING for cached-plan
     // checkout — it heals freed device pointers carried by borrowed plans.
     // Do not gate this loop until borrowed-plan inputs are sanitized ONCE at
     // checkout time instead of per-exec here.
@@ -220,8 +236,10 @@ static int executePlanContext(
             cudaGetLastError();  // clear error from GetErrorString
           }
           badCount++;
-          // Null out the invalid pointer so syncToSpecial can reallocate
-          db->setSpecialBuffer(nullptr, 0);
+          // Drop the invalid pointer so syncToSpecial reallocates it. replaceSpecialBuffer frees nothing
+          // (setSpecialBuffer's deleteSpecial freed an owned invalid pointer again) and keeps the length
+          // (setSpecialBuffer(nullptr, 0) re-allocated the input as one element).
+          db->replaceSpecialBuffer(nullptr, false);
         }
       }
       if (badCount > 0) {
@@ -349,6 +367,23 @@ static int executePlanContext(
       cudaStream_t dspStream = syncStreamStorage != nullptr
           ? *static_cast<cudaStream_t*>(syncStreamStorage)
           : *sd::LaunchContext::defaultContext()->getCudaStream();
+      // Class (c) host-readback barrier, scoped to the plan execution stream only (never the
+      // device): this entry point's contract is "outputs are host-readable on return" —
+      // InferenceSession skips commit() for frozen DSP steps on that basis, and on the
+      // null-JNI-stream path platformEndExecution publishes no GPU event handoff at all.
+      // A host wait cannot be recorded into a CUDA graph; plan->execute() ends every capture it
+      // begins, so a stream still capturing here is a broken capture and is rejected explicitly
+      // rather than invalidated by a sync.
+      if (sd::DebugHelper::streamIsCapturing(&dspStream)) {
+        char buf[512];
+        snprintf(buf, sizeof(buf),
+                 "%s: the DSP execution stream is still in CUDA graph capture after plan execution; "
+                 "a host-readable result cannot be produced during capture",
+                 entryPoint);
+        DSP_DIAG(EXECUTE, "%s", buf);
+        setError(static_cast<int>(cudaErrorStreamCaptureUnsupported), buf);
+        return static_cast<int>(cudaErrorStreamCaptureUnsupported);
+      }
       cudaError_t syncErr = cudaStreamSynchronize(dspStream);
       if (syncErr != cudaSuccess) {
         char buf[512];
@@ -421,7 +456,7 @@ sd::Pointer createNativePlanCache() {
   try {
     return reinterpret_cast<sd::Pointer>(new sd::graph::NativePlanCache());
   } catch (const std::exception& e) {
-    sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
+    safeSetErrorContext(1, e.what());
     return nullptr;
   }
 }
@@ -440,12 +475,37 @@ void freeNativePlanCache(sd::Pointer cacheHandle) {
 }
 
 void clearNativePlanCacheHandle(sd::Pointer cacheHandle) {
-  fprintf(stderr, "[DSP-JNI] clearNativePlanCacheHandle enter cache=%p\n", cacheHandle);
-  fflush(stderr);
   if (!cacheHandle) return;
   reinterpret_cast<sd::graph::NativePlanCache*>(cacheHandle)->clear();
-  fprintf(stderr, "[DSP-JNI] clearNativePlanCacheHandle exit cache=%p\n", cacheHandle);
-  fflush(stderr);
+  DSP_DIAG(MEMORY, "clearNativePlanCacheHandle: cleared cache=%p", cacheHandle);
+}
+
+void releaseOrphanedNativePlanCache(sd::Pointer cacheHandle) {
+  if (!cacheHandle) return;
+  if (sd::graph::NativePlanCache::isShutdownInProgress()) return;
+  try {
+    auto* cache = reinterpret_cast<sd::graph::NativePlanCache*>(cacheHandle);
+    // The owning SameDiff is unreachable, so every Java borrower of these leases
+    // is unreachable too: drop them and run the normal teardown (per-plan cuBLAS
+    // workspaces, CUDA graphs, intermediates) before deleting the cache.
+    cache->releaseOrphanedLeasesAndClear();
+    if (cache->size() != 0 || cache->pinnedCount() != 0) {
+      DSP_DIAG(MEMORY, "releaseOrphanedNativePlanCache: cache=%p retained size=%zu pinned=%zu",
+               cacheHandle, cache->size(), cache->pinnedCount());
+      return;
+    }
+    delete cache;
+  } catch (const std::exception& e) {
+    safeSetErrorContext(1, e.what());
+  }
+}
+
+sd::LongType getDirectAllocationFailureCount(int deviceId) {
+  return static_cast<sd::LongType>(sd::memory::directAllocationFailureCount(deviceId));
+}
+
+sd::LongType getCublasWorkspaceAllocationFailureCount(int deviceId) {
+  return static_cast<sd::LongType>(sd::memory::cublasWorkspaceAllocationFailureCount(deviceId));
 }
 
 sd::Pointer dispatchNativePlan(sd::Pointer cacheHandle,
@@ -536,7 +596,7 @@ sd::Pointer dispatchNativePlan(sd::Pointer cacheHandle,
     }
     return reinterpret_cast<sd::Pointer>(plan);
   } catch (const std::exception& e) {
-    sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
+    safeSetErrorContext(1, e.what());
     return nullptr;
   }
 }
@@ -837,11 +897,26 @@ const char* getPlanCaptureStats(sd::Pointer planHandle) {
 
   snprintf(buf, sizeof(buf),
            "captured=%d(%dslots)|oomRetrying=%d(%dslots,maxRetry=%d)|permFailed=%d(%dslots)|nonCapt=%d(%dslots)|total=%d"
-           "|gpuFree=%zuMB|poolUsed=%zuMB|poolRes=%zuMB",
+           "|gpuFree=%zuMB|poolUsed=%zuMB|poolRes=%zuMB|hostWaits=%llu"
+           "|reboundCopies=%llu|reboundCopyBytes=%llu|reboundWritebacks=%llu|reboundWritebackBytes=%llu"
+           "|stateCopies=%llu|stateCopyBytes=%llu|stateWritebacks=%llu|stateWritebackBytes=%llu"
+           "|rngHostSyncs=%llu",
            captured, captSlots, oomRetrying, oomSlots, maxOomRetries,
            permFailed, permSlots, nonCapt, nonCaptSlots,
            static_cast<int>(segs.size()),
-           gpuFree / (1024*1024), poolUsed / (1024*1024), poolReserved / (1024*1024));
+           gpuFree / (1024*1024), poolUsed / (1024*1024), poolReserved / (1024*1024),
+           static_cast<unsigned long long>(plan->getHostWaitCount()),
+           static_cast<unsigned long long>(plan->getReboundCopyCount()),
+           static_cast<unsigned long long>(plan->getReboundCopyBytes()),
+           static_cast<unsigned long long>(plan->getReboundWritebackCount()),
+           static_cast<unsigned long long>(plan->getReboundWritebackBytes()),
+           static_cast<unsigned long long>(plan->getStateCopyCount()),
+           static_cast<unsigned long long>(plan->getStateCopyBytes()),
+           static_cast<unsigned long long>(plan->getStateWritebackCount()),
+           static_cast<unsigned long long>(plan->getStateWritebackBytes()),
+           // Process-wide device->host random-state read-backs (RandomGeneratorDeviceState.h):
+           // eager ops after a replay must not add any.
+           static_cast<unsigned long long>(sd::graph::randomStateHostSyncCount()));
   return buf;
 }
 
@@ -1032,6 +1107,16 @@ int getPlanSlotFlags(sd::Pointer planHandle, int slotIdx) {
   if (slot.shapeCache.shapeStatic)                   flags |= (1 << 9);
   if (slot.slotPhase.isSealed() && slot.slotPhase.isConstant) flags |= (1 << 10);
   return flags;
+}
+
+int getPlanSlotTargetDevice(sd::Pointer planHandle, int slotIdx) {
+  if (planHandle == nullptr) return -2;
+  return reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->getSlotTargetDevice(slotIdx);
+}
+
+int getPlanSegmentTargetDevice(sd::Pointer planHandle, int segmentIdx) {
+  if (planHandle == nullptr) return -2;
+  return reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->getSegmentTargetDevice(segmentIdx);
 }
 
 int getPlanSlotIOCounts(sd::Pointer planHandle, int slotIdx,
@@ -1735,6 +1820,70 @@ void resetTritonCounters() {
 #endif
 }
 
+// Vulkan pipeline-cache compile counters: no Vulkan pipeline cache in the
+// CUDA backend, reported as -1 (not applicable) so callers cannot mistake
+// this backend for a Vulkan runtime that compiled nothing.
+sd::LongType getVulkanPipelineCompileCount() { return -1; }
+sd::LongType getVulkanSpirvCompileCount() { return -1; }
+void resetVulkanPipelineCompileCount() {}
+
+// Triton CUmodule bytes resident on `deviceId` (what the residency LRU
+// enforces the budget against); -1 without Triton.
+sd::LongType getModuleResidencyBytes(int deviceId) {
+#if HAVE_TRITON
+  if (deviceId < 0 || deviceId >= sd::graph::TritonGraphBackend::kMaxTritonDevices) {
+    return -1;
+  }
+  return static_cast<sd::LongType>(
+      sd::graph::TritonGraphBackend::getInstance().getResidentModuleBytes(deviceId));
+#else
+  return -1;
+#endif
+}
+
+// Bytes of the shared Triton CUmodules on `deviceId` that a live capture
+// handle still references (unevictable); -1 without Triton.
+sd::LongType getModuleResidencyPinnedBytes(int deviceId) {
+#if HAVE_TRITON
+  if (deviceId < 0 || deviceId >= sd::graph::TritonGraphBackend::kMaxTritonDevices) {
+    return -1;
+  }
+  return static_cast<sd::LongType>(
+      sd::graph::TritonGraphBackend::getInstance().getPinnedModuleBytes(deviceId));
+#else
+  return -1;
+#endif
+}
+
+// The Triton LRU sweep with no module excluded (the load path excludes the
+// module it just loaded); returns the device's resident bytes afterwards.
+sd::LongType enforceModuleResidencyBudget(int deviceId) {
+#if HAVE_TRITON
+  if (deviceId < 0 || deviceId >= sd::graph::TritonGraphBackend::kMaxTritonDevices) {
+    return -1;
+  }
+  auto& backend = sd::graph::TritonGraphBackend::getInstance();
+  backend.evictIfOverBudget(deviceId, nullptr);
+  return static_cast<sd::LongType>(backend.getResidentModuleBytes(deviceId));
+#else
+  return -1;
+#endif
+}
+
+// Content hashes of the loaded shared Triton CUmodules on `deviceId`.
+const char* getModuleResidencyKeys(int deviceId) {
+#if HAVE_TRITON
+  if (deviceId < 0 || deviceId >= sd::graph::TritonGraphBackend::kMaxTritonDevices) {
+    return nullptr;
+  }
+  static thread_local std::string keys;
+  keys = sd::graph::TritonGraphBackend::getInstance().getResidentModuleKeys(deviceId);
+  return keys.c_str();
+#else
+  return nullptr;
+#endif
+}
+
 void invalidateTritonCache() {
 #if HAVE_TRITON
     sd::graph::TritonGraphBackend::getInstance().invalidateCache();
@@ -1857,6 +2006,14 @@ bool getDspFreezeRecompile() {
     return sd::Environment::getInstance().dspFreezeRecompile();
 }
 
+void setMtpMultiRowCommit(bool enable) {
+    sd::Environment::getInstance().dsp().setMtpMultiRowCommit(enable);
+}
+
+bool getMtpMultiRowCommit() {
+    return sd::Environment::getInstance().dsp().mtpMultiRowCommit();
+}
+
 const char* getPlanSegmentsSummaryJson(sd::Pointer planHandle) {
     static thread_local std::string result;
     if (planHandle == nullptr) { result = "[]"; return result.c_str(); }
@@ -1973,9 +2130,13 @@ void configurePlanKvScatter(sd::Pointer planHandle,
                              sd::LongType dstSeqLen,
                              sd::LongType dim,
                              sd::LongType* kvPositionPtr) {
+    auto* error = sd::LaunchContext::defaultContext()->errorReference();
+    error->setErrorCode(0);
+    error->setErrorMessage("");
+    try {
     if (planHandle == nullptr || presentSlotIndices == nullptr ||
-        staticKvBufferPtrs == nullptr || numPairs <= 0 || kvPositionPtr == nullptr) {
-        return;
+        staticKvBufferPtrs == nullptr || numPairs <= 0 || numPairs > 2147483647LL || kvPositionPtr == nullptr) {
+        THROW_EXCEPTION("configurePlanKvScatter: missing plan, KV buffers or position / invalid pair count");
     }
 
     // Collect NDArray* from opaque Pointer array
@@ -1990,14 +2151,26 @@ void configurePlanKvScatter(sd::Pointer planHandle,
                               static_cast<int>(numPairs),
                               dtype, heads, srcSeqLen, dstSeqLen, dim,
                               kvPositionPtr);
+    } catch (const std::exception& failure) {
+        error->setErrorCode(1);
+        error->setErrorMessage(failure.what());
+    }
 }
 
 /**
  * Reset the KV cache position managed by the plan (e.g., after prefill).
  */
 void resetPlanKvCachePosition(sd::Pointer planHandle, sd::LongType position) {
-    if (planHandle == nullptr) return;
-    reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->resetKvCachePosition(position);
+    auto* error = sd::LaunchContext::defaultContext()->errorReference();
+    error->setErrorCode(0);
+    error->setErrorMessage("");
+    try {
+        if (planHandle == nullptr) THROW_EXCEPTION("resetPlanKvCachePosition: missing plan");
+        reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->resetKvCachePosition(position);
+    } catch (const std::exception& failure) {
+        error->setErrorCode(1);
+        error->setErrorMessage(failure.what());
+    }
 }
 
 /**
@@ -2005,8 +2178,17 @@ void resetPlanKvCachePosition(sd::Pointer planHandle, sd::LongType position) {
  * Returns -1 if KV scatter is not configured.
  */
 sd::LongType getPlanKvCachePosition(sd::Pointer planHandle) {
-    if (planHandle == nullptr) return -1LL;
-    return reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->getKvCachePosition();
+    auto* error = sd::LaunchContext::defaultContext()->errorReference();
+    error->setErrorCode(0);
+    error->setErrorMessage("");
+    try {
+        if (planHandle == nullptr) THROW_EXCEPTION("getPlanKvCachePosition: missing plan");
+        return reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->getKvCachePosition();
+    } catch (const std::exception& failure) {
+        error->setErrorCode(1);
+        error->setErrorMessage(failure.what());
+        return -1LL;
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -2121,6 +2303,12 @@ long long getPlanStagingBufferAddress(sd::Pointer planHandle, int extIdx) {
   return reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->getStagingBufferAddress(extIdx);
 }
 
+long long getPlanStagingBufferAddressOnDevice(sd::Pointer planHandle, int extIdx, int deviceId) {
+  if (planHandle == nullptr) return 0;
+  if (deviceId < 0) deviceId = sd::AffinityManager::currentDeviceId();
+  return reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->getStagingBufferAddressOnDevice(extIdx, deviceId);
+}
+
 long long getPlanEffectiveExternalAddress(sd::Pointer planHandle, int extIdx) {
   if (planHandle == nullptr) return 0;
   return reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->getEffectiveExternalAddress(extIdx);
@@ -2158,18 +2346,35 @@ OpaqueNDArray getPlanSlotOutputArray(sd::Pointer planHandle, int slotIdx) {
   } else if (DSP_DIAG_ENABLED(MEMORY)) {
     // Buffer-state fingerprint at Java read time: distinguishes a truly-null
     // slot from a live wrapper whose underlying buffer is closed/zero-length
-    // (dead ext-fed view) — the Java side only sees "length 0" for both.
-    auto* rdb = result->dataBuffer();
-    DSP_DIAG(MEMORY,
-             "GET_SLOT_OUTPUT: slot=%d arr=%p db=%p dbValid=%d dbClosed=%d lenBytes=%zu "
-             "wrapperLen=%lld plan=%p",
-             slotIdx, (void*)result, (void*)rdb,
-             rdb != nullptr && rdb->isValid() ? 1 : 0,
-             rdb != nullptr && rdb->isClosed() ? 1 : 0,
-             rdb != nullptr ? rdb->getLenInBytes() : 0,
-             (long long)result->lengthOf(), (void*)plan);
+    // — the Java side only sees "length 0" for both. Read only what the plan
+    // owns: between calls a slot may hold a caller's input or a view of one,
+    // which the caller may already have freed.
+    if (!plan->ownsSlotArray(slotIdx)) {
+      DSP_DIAG(MEMORY, "GET_SLOT_OUTPUT: slot=%d arr=%p caller-owned array, not read plan=%p",
+               slotIdx, (void*)result, (void*)plan);
+    } else if (!plan->slotBufferIsPlanOwned(slotIdx)) {
+      DSP_DIAG(MEMORY,
+               "GET_SLOT_OUTPUT: slot=%d arr=%p db=%p borrowed buffer, not read "
+               "wrapperLen=%lld plan=%p",
+               slotIdx, (void*)result, (void*)result->dataBuffer(),
+               (long long)result->lengthOf(), (void*)plan);
+    } else {
+      auto* rdb = result->dataBuffer();
+      DSP_DIAG(MEMORY,
+               "GET_SLOT_OUTPUT: slot=%d arr=%p db=%p dbValid=%d dbClosed=%d lenBytes=%zu "
+               "wrapperLen=%lld plan=%p",
+               slotIdx, (void*)result, (void*)rdb,
+               rdb->isValid() ? 1 : 0, rdb->isClosed() ? 1 : 0, rdb->getLenInBytes(),
+               (long long)result->lengthOf(), (void*)plan);
+    }
   }
   return result;
+}
+
+sd::LongType getPlanOwnedArrayBytes(sd::Pointer planHandle) {
+  if (planHandle == nullptr) return 0;
+  return static_cast<sd::LongType>(
+      reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->estimatedOwnedBytes(false));
 }
 
 int getTotalPlanOutputSlots(sd::Pointer planHandle) {
@@ -2189,6 +2394,31 @@ int getPlanSlotGeneration(sd::Pointer planHandle, int slotIdx) {
 int getPlanSegmentReplayMode(sd::Pointer planHandle, int segIdx) {
   if (planHandle == nullptr) return 0;
   return reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->getSegmentReplayMode(segIdx);
+}
+
+int getPlanSegmentGapUnitCount(sd::Pointer planHandle, int segIdx) {
+  if (planHandle == nullptr) return 0;
+  return reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->getSegmentGapUnitCount(segIdx);
+}
+
+int getPlanSegmentIslandUnitCount(sd::Pointer planHandle, int segIdx) {
+  if (planHandle == nullptr) return 0;
+  return reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->getSegmentIslandUnitCount(segIdx);
+}
+
+int getPlanSegmentGapSlotCount(sd::Pointer planHandle, int segIdx) {
+  if (planHandle == nullptr) return 0;
+  return reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->getSegmentGapSlotCount(segIdx);
+}
+
+int getPlanSegmentIslandHandleReady(sd::Pointer planHandle, int segIdx, int islandIdx) {
+  if (planHandle == nullptr) return -1;
+  return reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->getSegmentIslandHandleReady(segIdx, islandIdx);
+}
+
+int getPlanSegmentMonolithicHandleReady(sd::Pointer planHandle, int segIdx) {
+  if (planHandle == nullptr) return -1;
+  return reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->getSegmentMonolithicHandleReady(segIdx);
 }
 
 long long getPlanSegmentArgGeneration(sd::Pointer planHandle, int segIdx) {
@@ -2264,16 +2494,25 @@ int getLastExecConsecutiveUnchangedCount(sd::Pointer planHandle) {
 // Cross-Stream Testing API
 // =============================================================================
 
+// Test streams use the JNI entry-point representation (a heap cudaStream_t*), like
+// lcExecutionStream and dspGetExecutionStream, so one can be handed to any entry point.
+// executeSteadyStatePlan dereferences its stream; a raw cudaStream_t passed there was
+// read as a host pointer and gave cudaStreamWaitEvent a garbage stream.
 sd::Pointer dspCreateTestStream() {
-  cudaStream_t stream;
+  cudaStream_t stream = nullptr;
   auto err = cudaStreamCreate(&stream);
-  if (err != cudaSuccess) return nullptr;
-  return reinterpret_cast<sd::Pointer>(stream);
+  if (err != cudaSuccess) {
+    cudaGetLastError();
+    return nullptr;
+  }
+  return reinterpret_cast<sd::Pointer>(new cudaStream_t(stream));
 }
 
 void dspDestroyTestStream(sd::Pointer streamPtr) {
   if (streamPtr != nullptr) {
-    cudaStreamDestroy(reinterpret_cast<cudaStream_t>(streamPtr));
+    auto* stream = reinterpret_cast<cudaStream_t*>(streamPtr);
+    cudaStreamDestroy(*stream);
+    delete stream;
   }
 }
 
@@ -2285,12 +2524,14 @@ int dspWriteDeviceBufferOnDefaultStream(sd::Pointer planHandle, int extIdx, sd::
 
 int dspWriteDeviceBufferOnExplicitStream(sd::Pointer planHandle, int extIdx, sd::Pointer srcHost, long long numBytes, sd::Pointer streamPtr) {
   if (planHandle == nullptr) return -1;
+  // The plan's stream helpers consume a stream value.
+  void* stream = streamPtr == nullptr ? nullptr : static_cast<void*>(*reinterpret_cast<cudaStream_t*>(streamPtr));
   return reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->writeDeviceBufferOnExplicitStream(
-      extIdx, reinterpret_cast<void*>(srcHost), numBytes, reinterpret_cast<void*>(streamPtr));
+      extIdx, reinterpret_cast<void*>(srcHost), numBytes, stream);
 }
 
 int dspSyncStream(sd::Pointer streamPtr) {
-  cudaStream_t src = streamPtr == nullptr ? nullptr : reinterpret_cast<cudaStream_t>(streamPtr);
+  cudaStream_t src = streamPtr == nullptr ? nullptr : *reinterpret_cast<cudaStream_t*>(streamPtr);
   cudaEvent_t event = nullptr;
   auto err = cudaEventCreateWithFlags(&event, cudaEventDisableTiming);
   if (err != cudaSuccess) {
@@ -2357,18 +2598,13 @@ void dbAsyncCrossDeviceCopy(OpaqueDataBuffer *dstBuffer, OpaqueDataBuffer *srcBu
   size_t bytes = std::min(dst->getLenInBytes(), src->getLenInBytes());
   if (bytes == 0) return;
 
-  // Resolve device IDs from CUDA pointer attributes — metadata can be stale
-  int srcDevice = -1, dstDevice = -1;
-  {
-    cudaPointerAttributes srcAttrs, dstAttrs;
-    auto srcRes = cudaPointerGetAttributes(&srcAttrs, srcPtr);
-    auto dstRes = cudaPointerGetAttributes(&dstAttrs, dstPtr);
-    if (srcRes != cudaSuccess || dstRes != cudaSuccess) {
-      cudaGetLastError();
-      THROW_EXCEPTION("dbAsyncCrossDeviceCopy: cudaPointerGetAttributes failed");
-    }
-    srcDevice = srcAttrs.device;
-    dstDevice = dstAttrs.device;
+  // Resolve pointer attributes — metadata can be stale
+  cudaPointerAttributes srcAttrs{}, dstAttrs{};
+  auto srcRes = cudaPointerGetAttributes(&srcAttrs, srcPtr);
+  auto dstRes = cudaPointerGetAttributes(&dstAttrs, dstPtr);
+  if (srcRes != cudaSuccess || dstRes != cudaSuccess) {
+    cudaGetLastError();
+    THROW_EXCEPTION("dbAsyncCrossDeviceCopy: cudaPointerGetAttributes failed");
   }
 
   // Resolve the stream to use for the copy
@@ -2387,30 +2623,49 @@ void dbAsyncCrossDeviceCopy(OpaqueDataBuffer *dstBuffer, OpaqueDataBuffer *srcBu
     }
   }
 
-  cudaError_t copyRes;
-  if (srcDevice == dstDevice) {
-    // Same device — async D2D on the stream
-    int currentDevice = -1;
-    cudaGetDevice(&currentDevice);
-    if (currentDevice != dstDevice) cudaSetDevice(dstDevice);
-    copyRes = cudaMemcpyAsync(dstPtr, srcPtr, bytes, cudaMemcpyDeviceToDevice, stream);
-    if (currentDevice != dstDevice) cudaSetDevice(currentDevice);
-  } else {
-    // Cross-device — cudaMemcpyPeerAsync handles P2P or host staging internally.
-    // The copy is ordered on `stream` which must belong to dstDevice.
-    // Ensure we're on the destination device for the stream to be valid.
-    int currentDevice = -1;
-    cudaGetDevice(&currentDevice);
-    if (currentDevice != dstDevice) cudaSetDevice(dstDevice);
-    copyRes = cudaMemcpyPeerAsync(dstPtr, dstDevice, srcPtr, srcDevice, bytes, stream);
-    if (currentDevice != dstDevice) cudaSetDevice(currentDevice);
+  // Route exactly like NativeOps.cu's raw copies (routeRawCopy/issueRawCopy):
+  // issue from the side that is device memory, through the peer API only when
+  // both sides are device memory on two different devices
+  // (sd::memory::routeCudaCopy — see its header comment for the probed 4090 +
+  // 3070 Ti behavior without P2P). The prior direct cudaMemcpyAsync/
+  // cudaMemcpyPeerAsync calls here skipped both that routing and the
+  // CudaMemoryPool allocation-readiness wait memcpyAsync/memcpyPeerAsync
+  // perform, so a destination or source that was still a pending stream-
+  // ordered (cudaMallocAsync) allocation on another stream could be read or
+  // written before it was actually ready on `stream`.
+  int currentDevice = -1;
+  cudaGetDevice(&currentDevice);
+  const auto route = sd::memory::routeCudaCopy(dstAttrs, &srcAttrs, currentDevice);
+
+  // A peer copy cannot be recorded under stream capture (it invalidates the
+  // capture), and a pseudo-stream (null/per-thread/legacy) names a different
+  // physical stream once the device switches, so it cannot stand in for the
+  // captured stream either. Follow the same DSP rule as every other capture-
+  // aware copy path in this codebase (NativeOps.cu memcpyAsync): refuse
+  // rather than silently corrupt or break the capture.
+  const bool pseudoStream = stream == nullptr || stream == cudaStreamPerThread || stream == cudaStreamLegacy;
+  const bool routedAway = route.device >= 0 && route.device != currentDevice;
+  if (sd::DebugHelper::inGraphCapture(&stream) && (route.peer || (routedAway && pseudoStream))) {
+    THROW_EXCEPTION("dbAsyncCrossDeviceCopy: a copy between device memory on two devices, or "
+                     "routed off a per-thread/legacy stream, cannot be recorded under stream "
+                     "capture");
   }
 
+  const bool switchedDevice = routedAway;
+  if (switchedDevice) cudaSetDevice(route.device);
+
+  cudaError_t copyRes = route.peer
+      ? sd::memory::CudaMemoryPool::memcpyPeerAsync(dstPtr, route.device, srcPtr, srcAttrs.device, bytes, stream)
+      : sd::memory::CudaMemoryPool::memcpyAsync(dstPtr, srcPtr, bytes, cudaMemcpyDeviceToDevice, stream);
+
+  if (switchedDevice) cudaSetDevice(currentDevice);
+
   if (copyRes != cudaSuccess) {
+    cudaGetLastError();
     std::string err = "dbAsyncCrossDeviceCopy failed: " + std::string(cudaGetErrorString(copyRes))
         + " bytes=" + std::to_string(bytes)
-        + " src(dev=" + std::to_string(srcDevice) + " ptr=" + std::to_string((uintptr_t)srcPtr) + ")"
-        + " dst(dev=" + std::to_string(dstDevice) + " ptr=" + std::to_string((uintptr_t)dstPtr) + ")";
+        + " src(dev=" + std::to_string(srcAttrs.device) + " ptr=" + std::to_string((uintptr_t)srcPtr) + ")"
+        + " dst(dev=" + std::to_string(dstAttrs.device) + " ptr=" + std::to_string((uintptr_t)dstPtr) + ")";
     THROW_EXCEPTION(err.c_str());
   }
 
@@ -2418,8 +2673,532 @@ void dbAsyncCrossDeviceCopy(OpaqueDataBuffer *dstBuffer, OpaqueDataBuffer *srcBu
   // flows directly device-to-device (or via driver-managed host staging).
   dst->writeSpecial();
 
-  DSP_DIAG(TRANSFER, "ASYNC_CROSS_DEVICE: %zu bytes src(dev=%d) -> dst(dev=%d) stream=%p",
-           bytes, srcDevice, dstDevice, (void*)stream);
+  DSP_DIAG(TRANSFER, "ASYNC_CROSS_DEVICE: %zu bytes src(dev=%d) -> dst(dev=%d) stream=%p "
+           "route_device=%d peer=%d",
+           bytes, srcAttrs.device, dstAttrs.device, (void*)stream, route.device, route.peer ? 1 : 0);
+}
+
+// ── DataBuffer capture/replay test hook ──────────────────────────────────────
+
+namespace {
+// Everything dbCaptureAndReplay creates, released on every exit path. A failed launch may leave
+// replay work queued, so the stream is synchronized before the graph and its staging are freed.
+struct CapturedTransferReplay {
+  int originalDevice = -1;
+  int captureDevice = -1;
+  cudaStream_t stream = nullptr;
+  // False for the capture device's per-thread stream, which belongs to the thread.
+  bool ownsStream = true;
+  void* hostWorkspace = nullptr;
+  // Only an upload and an expansion get a device workspace. Unregistering it frees what the capture retired.
+  void* deviceWorkspace = nullptr;
+  std::vector<void*> capturedHostPtrs;
+  cudaGraph_t graph = nullptr;
+  cudaGraphExec_t exec = nullptr;
+  bool capturing = false;
+
+  // Ends a capture an exception left open, discarding the partial graph. A per-thread handle names the
+  // current device's stream, so the capture device is made current first.
+  void abandonCapture() noexcept {
+    if (!capturing) return;
+    capturing = false;
+    if (captureDevice >= 0) cudaSetDevice(captureDevice);
+    cudaGraph_t partial = nullptr;
+    cudaStreamEndCapture(stream, &partial);
+    if (partial != nullptr) cudaGraphDestroy(partial);
+    cudaGetLastError();
+  }
+
+  ~CapturedTransferReplay() {
+    abandonCapture();
+    if (captureDevice >= 0) cudaSetDevice(captureDevice);
+    // Scoped to the private replay stream, never the device. On success every launch was already
+    // drained (the replay loop's readback barrier), so this returns immediately; it only waits on
+    // the failure path, where a launch may still be queued that reads the graph exec, the capture
+    // device workspace and the pinned staging released right below with stream-oblivious
+    // cudaGraphExecDestroy / cudaFreeHost. The capture was ended by abandonCapture() above, so
+    // this is never issued on a capturing stream.
+    if (stream != nullptr) cudaStreamSynchronize(stream);
+    if (exec != nullptr) cudaGraphExecDestroy(exec);
+    if (graph != nullptr) cudaGraphDestroy(graph);
+    if (stream != nullptr && ownsStream) cudaStreamDestroy(stream);
+    // Released once the graph is gone, as CudaGraphReplayHandle does.
+    if (deviceWorkspace != nullptr) {
+      try {
+        auto& pool = sd::memory::CudaMemoryPool::getInstance();
+        pool.unregisterCaptureWorkspace(deviceWorkspace);
+        pool.free(deviceWorkspace, captureDevice);
+      } catch (const std::exception& e) {
+        safeSetErrorContext(1, e.what());
+        fprintf(stderr, "dbCaptureAndReplay: capture workspace release failed: %s\n", e.what());
+      }
+    }
+    for (auto* ptr : capturedHostPtrs) {
+      if (ptr != nullptr) cudaFreeHost(ptr);
+    }
+    if (hostWorkspace != nullptr) cudaFreeHost(hostWorkspace);
+    cudaGetLastError();
+    if (originalDevice >= 0) cudaSetDevice(originalDevice);
+  }
+};
+
+void throwIfCaptureReplayFailed(cudaError_t err, const char* step) {
+  if (err == cudaSuccess) return;
+  cudaGetLastError();
+  std::string msg = std::string("dbCaptureAndReplay: ") + step + " failed: " + cudaGetErrorString(err) + " (" +
+                    std::to_string(static_cast<int>(err)) + ")";
+  THROW_EXCEPTION(msg.c_str());
+}
+
+// Initializes this thread's launch context on every device and drains the streams this thread's
+// DataBuffer transfers run on there. A context initializes lazily with pool and pinned
+// allocations, which a capture must not record, and the transfer may switch to any device.
+// The drain is a host-access barrier (class c), scoped to THIS thread's streams — never
+// device-wide: the caller (and overwriteHostCopy right after) rewrites host copies that queued
+// H2D/D2H transfers may still be reading or writing. On each device those transfers are on the
+// thread's LaunchContext exec stream (same-device path) or that device's per-thread stream
+// (DataBuffer asyncTransferStream's switched-device path); allocation readiness is handled by
+// the pool's event waits, so nothing else needs draining. Always called outside capture (before
+// cudaStreamBeginCapture and between replays); a capturing stream makes cudaStreamSynchronize
+// fail, which throwIfCaptureReplayFailed reports — capture is rejected, never silently invalidated.
+// Leaves the last device current.
+void prepareAllDevicesForCapture(const char* step) {
+  int count = 0;
+  throwIfCaptureReplayFailed(cudaGetDeviceCount(&count), step);
+  for (int device = 0; device < count; device++) {
+    throwIfCaptureReplayFailed(cudaSetDevice(device), step);
+    auto* execStream = sd::LaunchContext::defaultContext()->getCudaStream();
+    if (execStream != nullptr && *execStream != nullptr)
+      throwIfCaptureReplayFailed(cudaStreamSynchronize(*execStream), step);
+    throwIfCaptureReplayFailed(cudaStreamSynchronize(cudaStreamPerThread), step);
+  }
+}
+
+// A replay must reproduce what the capture saw, not re-read host memory: overwrites a host copy the
+// capture may have recorded. Never touches a special allocation, or the canary past `bytes`.
+void overwriteHostCopy(void* host, size_t bytes, const void* special) {
+  if (host == nullptr || bytes == 0 || host == special) return;
+  std::memset(host, 0x5A, bytes);
+}
+
+void runCapturedTransfer(sd::DataBuffer* dst, sd::DataBuffer* src, int operation, cudaStream_t stream) {
+  switch (operation) {
+    case 0: sd::DataBuffer::memcpy(dst, src, 0, 0, 0); break;
+    case 1: dst->copyBufferFrom(*src, 0, 0, 0); break;
+    case 2: dst->setToZeroBuffers(false); break;
+    case 3: dst->syncToSpecial(false); break;
+    case 4: {
+      // The host-data constructor, as an op building an array from host values runs it under capture:
+      // the special comes from the capture workspace, and copyBufferFromHost uploads src's host copy.
+      sd::DataBuffer uploaded(static_cast<const void*>(src->primary()), src->getDataType(),
+                              static_cast<size_t>(src->getLenInBytes()));
+      sd::DataBuffer::memcpy(dst, &uploaded, 0, 0, 0);
+      break;
+    }
+    case 5: dst->expand(static_cast<uint64_t>(src->getLenInBytes())); break;
+    case 6:
+    case 7:
+      // The raw device-to-device copy (flags 3) between the special allocations, onto the capture stream.
+      if (memcpyAsync(dst->special(), src->special(), src->getLenInBytes(), 3, &stream) == 0)
+        THROW_EXCEPTION(sd::LaunchContext::defaultContext()->errorReference()->errorMessage());
+      break;
+    case 8: {
+      // Exercises dbAsyncCrossDeviceCopy itself — a separate NativeOps entry point from the
+      // legacy memcpyAsync path operations 6/7 drive — so its own routeCudaCopy/CudaMemoryPool
+      // routing and its capture-refusal check are what gets recorded (or correctly refused)
+      // here. Wrapping already-owned DataBuffers in a non-owning OpaqueDataBuffer is safe:
+      // InteropDataBuffer(DataBuffer*) always sets owner=false.
+      OpaqueDataBuffer dstWrap(dst);
+      OpaqueDataBuffer srcWrap(src);
+      dbAsyncCrossDeviceCopy(&dstWrap, &srcWrap, &stream);
+      break;
+    }
+    default: THROW_EXCEPTION("dbCaptureAndReplay: unknown operation");
+  }
+}
+
+// ── Workspace storage ledger scenarios (operations 9 to 12) ──────────────────
+
+// Holds a stream at a host function until opened, so the work queued behind it stays pending while
+// the host proves what a workspace reuse does. A reuse that waited for the held stream on the host
+// would never return; the gate gives up at its deadline instead and records that it expired.
+struct StreamGate {
+  std::atomic<bool> open{false};
+  std::atomic<bool> expired{false};
+
+  static void CUDART_CB hold(void* data) {
+    auto* gate = static_cast<StreamGate*>(data);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (!gate->open.load(std::memory_order_acquire)) {
+      if (std::chrono::steady_clock::now() >= deadline) {
+        gate->expired.store(true, std::memory_order_release);
+        return;
+      }
+      std::this_thread::yield();
+    }
+  }
+};
+
+// Everything a ledger scenario creates, released on every exit path in dependency order: the gate
+// opens so nothing stays held, an open capture ends, the private stream drains (class c: the graph
+// and the workspace storage below are released stream-obliviously), the graph goes before the pin
+// on the address it bakes, and the workspace goes before the stream its accesses were recorded on.
+struct WorkspaceLedgerScenario {
+  int originalDevice = -1;
+  int device = -1;
+  cudaStream_t stream = nullptr;
+  StreamGate gate;
+  bool capturing = false;
+  cudaGraph_t graph = nullptr;
+  cudaGraphExec_t exec = nullptr;
+  sd::memory::Workspace* workspace = nullptr;
+  void* bakedAddress = nullptr;
+
+  void abandonCapture() noexcept {
+    if (!capturing) return;
+    capturing = false;
+    if (device >= 0) cudaSetDevice(device);
+    cudaGraph_t partial = nullptr;
+    cudaStreamEndCapture(stream, &partial);
+    if (partial != nullptr) cudaGraphDestroy(partial);
+    cudaGetLastError();
+  }
+
+  ~WorkspaceLedgerScenario() {
+    gate.open.store(true, std::memory_order_release);
+    abandonCapture();
+    if (device >= 0) cudaSetDevice(device);
+    if (stream != nullptr) cudaStreamSynchronize(stream);
+    if (exec != nullptr) cudaGraphExecDestroy(exec);
+    if (graph != nullptr) cudaGraphDestroy(graph);
+    try {
+      // The last lease returns the storage the workspace swapped away from.
+      if (bakedAddress != nullptr) sd::memory::CudaMemoryPool::getInstance().unpinGraphBakedAddress(bakedAddress, device);
+    } catch (const std::exception& e) {
+      safeSetErrorContext(1, e.what());
+      fprintf(stderr, "dbCaptureAndReplay: graph pin release failed: %s\n", e.what());
+    }
+    delete workspace;
+    if (stream != nullptr) cudaStreamDestroy(stream);
+    cudaGetLastError();
+    if (originalDevice >= 0) cudaSetDevice(originalDevice);
+  }
+};
+
+// The stream a workspace on the current device orders its allocations and scope fences on.
+cudaStream_t workspaceStream() {
+  auto* stream = sd::LaunchContext::defaultContext()->getCudaStream();
+  if (stream == nullptr || *stream == nullptr) THROW_EXCEPTION("dbCaptureAndReplay: the launch context has no stream");
+  return *stream;
+}
+
+bool insideStorage(const void* ptr, const void* base, size_t bytes) {
+  auto address = reinterpret_cast<uintptr_t>(ptr);
+  auto start = reinterpret_cast<uintptr_t>(base);
+  return address >= start && address - start < bytes;
+}
+
+// Copies src's special into workspace host storage. Class (c) readback barrier on the private stream:
+// the host owns the staged bytes once it returns.
+void stageOnHost(WorkspaceLedgerScenario& scenario, void* staged, sd::DataBuffer* src, size_t bytes) {
+  throwIfCaptureReplayFailed(sd::memory::CudaMemoryPool::memcpyAsync(staged, src->special(), bytes,
+                                                                     cudaMemcpyDeviceToHost, scenario.stream),
+                             "host staging");
+  throwIfCaptureReplayFailed(cudaStreamSynchronize(scenario.stream), "host staging readback");
+}
+
+// Records one copy through the pool's copy wrapper under capture of the private stream, as a DSP
+// segment records a transfer, and instantiates it.
+void captureCopy(WorkspaceLedgerScenario& scenario, void* dst, const void* src, size_t bytes, cudaMemcpyKind kind) {
+  {
+    CaptureStateGuard guard(scenario.stream, nullptr, 0, nullptr, 0);
+    // Declared after the guard so it runs first: an open capture ends before the thread state is restored.
+    struct EndOpenCapture {
+      WorkspaceLedgerScenario& scenario;
+      ~EndOpenCapture() { scenario.abandonCapture(); }
+    } endOpenCapture{scenario};
+    throwIfCaptureReplayFailed(cudaStreamBeginCapture(scenario.stream, cudaStreamCaptureModeThreadLocal),
+                               "cudaStreamBeginCapture");
+    scenario.capturing = true;
+    throwIfCaptureReplayFailed(sd::memory::CudaMemoryPool::memcpyAsync(dst, src, bytes, kind, scenario.stream),
+                               "captured copy");
+    scenario.capturing = false;
+    throwIfCaptureReplayFailed(cudaStreamEndCapture(scenario.stream, &scenario.graph), "cudaStreamEndCapture");
+    guard.commit();
+  }
+  if (scenario.graph == nullptr) THROW_EXCEPTION("dbCaptureAndReplay: the capture produced no graph");
+  throwIfCaptureReplayFailed(cudaGraphInstantiateWithFlags(&scenario.exec, scenario.graph, 0),
+                             "cudaGraphInstantiateWithFlags");
+}
+
+// A stream ordered after the held read cannot complete while the gate holds it; one that is not
+// finishes its own short copy at once. The window only bounds how long a correct run is observed.
+void requireHeldBehindGate(cudaStream_t stream, const char* failure) {
+  const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+  while (std::chrono::steady_clock::now() < until) {
+    auto status = cudaStreamQuery(stream);
+    if (status == cudaSuccess) THROW_EXCEPTION(failure);
+    if (status != cudaErrorNotReady) throwIfCaptureReplayFailed(status, "held stream query");
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+}
+
+// Opens the gate and drains the streams the scenario queued on (class c readback barriers: the
+// caller inspects dst on return).
+void openGateAndDrain(WorkspaceLedgerScenario& scenario, cudaStream_t other) {
+  scenario.gate.open.store(true, std::memory_order_release);
+  throwIfCaptureReplayFailed(cudaStreamSynchronize(scenario.stream), "held stream drain");
+  if (other != nullptr) throwIfCaptureReplayFailed(cudaStreamSynchronize(other), "reuse stream drain");
+  if (scenario.gate.expired.load(std::memory_order_acquire))
+    THROW_EXCEPTION("dbCaptureAndReplay: the stream gate expired: the host waited for the held stream");
+}
+
+// Operation 9. Device storage read on the private stream behind the gate, then reused by the next
+// scope: the allocation must order the workspace stream after the held read on the GPU, so the
+// overwrite with refill cannot finish first and the read still delivers src.
+void runDeviceReuseAfterHeldRead(WorkspaceLedgerScenario& scenario, sd::DataBuffer* dst, sd::DataBuffer* src,
+                                 sd::DataBuffer* refill, size_t bytes) {
+  scenario.workspace = new sd::memory::Workspace(static_cast<sd::LongType>(bytes), 0);
+  auto* workspace = scenario.workspace;
+  workspace->scopeIn();
+  void* staged = workspace->allocateBytes(sd::memory::DEVICE, static_cast<sd::LongType>(bytes));
+  throwIfCaptureReplayFailed(sd::memory::CudaMemoryPool::memcpyAsync(staged, src->special(), bytes,
+                                                                     cudaMemcpyDeviceToDevice, scenario.stream),
+                             "device staging");
+  throwIfCaptureReplayFailed(cudaLaunchHostFunc(scenario.stream, StreamGate::hold, &scenario.gate), "stream gate");
+  throwIfCaptureReplayFailed(sd::memory::CudaMemoryPool::memcpyAsync(dst->special(), staged, bytes,
+                                                                     cudaMemcpyDeviceToDevice, scenario.stream),
+                             "held read");
+  workspace->scopeOut();
+  workspace->scopeIn();
+  void* reused = workspace->allocateBytes(sd::memory::DEVICE, static_cast<sd::LongType>(bytes));
+  if (reused != staged) THROW_EXCEPTION("dbCaptureAndReplay: the next scope did not reuse the device workspace storage");
+  cudaStream_t reuseStream = workspaceStream();
+  throwIfCaptureReplayFailed(sd::memory::CudaMemoryPool::memcpyAsync(reused, refill->special(), bytes,
+                                                                     cudaMemcpyDeviceToDevice, reuseStream),
+                             "reuse overwrite");
+  requireHeldBehindGate(reuseStream, "dbCaptureAndReplay: the reusing stream ran ahead of the earlier scope's held read");
+  openGateAndDrain(scenario, reuseStream);
+}
+
+// Operation 10. Device storage whose address a captured graph bakes: the pin's lease makes the next
+// scope continue on fresh storage, so overwriting the next allocation with refill never reaches
+// what the replays read.
+void runDeviceLeasedByCapture(WorkspaceLedgerScenario& scenario, sd::DataBuffer* dst, sd::DataBuffer* src,
+                              sd::DataBuffer* refill, size_t bytes, int launches) {
+  scenario.workspace = new sd::memory::Workspace(static_cast<sd::LongType>(bytes), 0);
+  auto* workspace = scenario.workspace;
+  workspace->scopeIn();
+  void* staged = workspace->allocateBytes(sd::memory::DEVICE, static_cast<sd::LongType>(bytes));
+  throwIfCaptureReplayFailed(sd::memory::CudaMemoryPool::memcpyAsync(staged, src->special(), bytes,
+                                                                     cudaMemcpyDeviceToDevice, scenario.stream),
+                             "device staging");
+  captureCopy(scenario, dst->special(), staged, bytes, cudaMemcpyDeviceToDevice);
+  sd::memory::CudaMemoryPool::getInstance().pinGraphBakedAddress(staged, scenario.device);
+  scenario.bakedAddress = staged;
+  for (int launch = 0; launch < launches; launch++) {
+    workspace->scopeOut();
+    workspace->scopeIn();
+    void* next = workspace->allocateBytes(sd::memory::DEVICE, static_cast<sd::LongType>(bytes));
+    if (insideStorage(next, staged, bytes))
+      THROW_EXCEPTION("dbCaptureAndReplay: device workspace storage a captured graph addresses was handed out again");
+    if (refill != nullptr)
+      throwIfCaptureReplayFailed(sd::memory::CudaMemoryPool::memcpyAsync(next, refill->special(), bytes,
+                                                                         cudaMemcpyDeviceToDevice, workspaceStream()),
+                                 "reuse overwrite");
+    throwIfCaptureReplayFailed(cudaGraphLaunch(scenario.exec, scenario.stream), "cudaGraphLaunch");
+    throwIfCaptureReplayFailed(cudaStreamSynchronize(scenario.stream), "replay synchronization");
+  }
+  throwIfCaptureReplayFailed(cudaStreamSynchronize(workspaceStream()), "reuse stream drain");
+}
+
+// Operation 11. Pinned host storage an upload behind the gate still reads: the scope end cannot
+// prove the bytes free without waiting, so the workspace continues on fresh pinned storage, and the
+// host's overwrite of the next allocation never reaches what the upload reads.
+void runPinnedReuseAfterHeldRead(WorkspaceLedgerScenario& scenario, sd::DataBuffer* dst, sd::DataBuffer* src,
+                                 size_t bytes) {
+  scenario.workspace = new sd::memory::Workspace(0, static_cast<sd::LongType>(bytes));
+  auto* workspace = scenario.workspace;
+  workspace->scopeIn();
+  void* staged = workspace->allocateBytes(sd::memory::HOST, static_cast<sd::LongType>(bytes));
+  stageOnHost(scenario, staged, src, bytes);
+  throwIfCaptureReplayFailed(cudaLaunchHostFunc(scenario.stream, StreamGate::hold, &scenario.gate), "stream gate");
+  throwIfCaptureReplayFailed(sd::memory::CudaMemoryPool::memcpyAsync(dst->special(), staged, bytes,
+                                                                     cudaMemcpyHostToDevice, scenario.stream),
+                             "held upload");
+  workspace->scopeOut();
+  workspace->scopeIn();
+  void* next = workspace->allocateBytes(sd::memory::HOST, static_cast<sd::LongType>(bytes));
+  if (insideStorage(next, staged, bytes + sd::memory::Workspace::CANARY_SIZE))
+    THROW_EXCEPTION("dbCaptureAndReplay: pinned workspace storage a pending upload reads was handed out again");
+  std::memset(next, 0x5A, bytes);
+  openGateAndDrain(scenario, nullptr);
+}
+
+// Operation 12. Pinned host storage a captured upload bakes: the lease swaps the workspace to fresh
+// pinned storage at the next scope end, so the host's overwrite never reaches what the replays upload.
+void runPinnedLeasedByCapture(WorkspaceLedgerScenario& scenario, sd::DataBuffer* dst, sd::DataBuffer* src,
+                              size_t bytes, int launches) {
+  scenario.workspace = new sd::memory::Workspace(0, static_cast<sd::LongType>(bytes));
+  auto* workspace = scenario.workspace;
+  workspace->scopeIn();
+  void* staged = workspace->allocateBytes(sd::memory::HOST, static_cast<sd::LongType>(bytes));
+  stageOnHost(scenario, staged, src, bytes);
+  captureCopy(scenario, dst->special(), staged, bytes, cudaMemcpyHostToDevice);
+  sd::memory::CudaMemoryPool::getInstance().pinGraphBakedAddress(staged, scenario.device);
+  scenario.bakedAddress = staged;
+  for (int launch = 0; launch < launches; launch++) {
+    workspace->scopeOut();
+    workspace->scopeIn();
+    void* next = workspace->allocateBytes(sd::memory::HOST, static_cast<sd::LongType>(bytes));
+    if (insideStorage(next, staged, bytes + sd::memory::Workspace::CANARY_SIZE))
+      THROW_EXCEPTION("dbCaptureAndReplay: pinned workspace storage a captured graph addresses was handed out again");
+    std::memset(next, 0x5A, bytes);
+    throwIfCaptureReplayFailed(cudaGraphLaunch(scenario.exec, scenario.stream), "cudaGraphLaunch");
+    throwIfCaptureReplayFailed(cudaStreamSynchronize(scenario.stream), "replay synchronization");
+  }
+}
+
+void runWorkspaceLedgerScenario(sd::DataBuffer* dst, sd::DataBuffer* src, sd::DataBuffer* refill, int device,
+                                int operation, int launches) {
+  if (src == nullptr || src->special() == nullptr || dst->special() == nullptr)
+    THROW_EXCEPTION("dbCaptureAndReplay: operations 9 to 12 need source and destination special allocations");
+  const size_t bytes = static_cast<size_t>(src->getLenInBytes());
+  if (bytes == 0 || bytes > static_cast<size_t>(dst->getLenInBytes()))
+    THROW_EXCEPTION("dbCaptureAndReplay: operations 9 to 12 need a non-empty source no longer than the destination");
+  const bool deviceOverwrite = operation == 9 || (operation == 10 && refill != nullptr);
+  if (deviceOverwrite && (refill == nullptr || refill->special() == nullptr ||
+                          static_cast<size_t>(refill->getLenInBytes()) < bytes))
+    THROW_EXCEPTION("dbCaptureAndReplay: operations 9 and 10 overwrite from a refill special at least as long as the source");
+  if ((operation == 9 || operation == 11) && launches != 1)
+    THROW_EXCEPTION("dbCaptureAndReplay: operations 9 and 11 run one held read, so launches must be 1");
+
+  WorkspaceLedgerScenario scenario;
+  throwIfCaptureReplayFailed(cudaGetDevice(&scenario.originalDevice), "current device query");
+  // The buffers' uploads were queued on this thread's streams; the private stream reads them.
+  prepareAllDevicesForCapture("pre-scenario device preparation");
+  scenario.device = device;
+  throwIfCaptureReplayFailed(cudaSetDevice(device), "scenario device switch");
+  throwIfCaptureReplayFailed(cudaStreamCreateWithFlags(&scenario.stream, cudaStreamNonBlocking),
+                             "scenario stream creation");
+  switch (operation) {
+    case 9: runDeviceReuseAfterHeldRead(scenario, dst, src, refill, bytes); break;
+    case 10: runDeviceLeasedByCapture(scenario, dst, src, refill, bytes, launches); break;
+    case 11: runPinnedReuseAfterHeldRead(scenario, dst, src, bytes); break;
+    case 12: runPinnedLeasedByCapture(scenario, dst, src, bytes, launches); break;
+    default: THROW_EXCEPTION("dbCaptureAndReplay: unknown workspace scenario");
+  }
+  dst->writeSpecial();
+}
+}  // namespace
+
+void dbCaptureAndReplay(OpaqueDataBuffer *dstBuffer, OpaqueDataBuffer *srcBuffer, OpaqueDataBuffer *refillBuffer,
+                        int captureDevice, int operation, int launches) {
+  if (dstBuffer == nullptr || dstBuffer->dataBuffer() == nullptr)
+    THROW_EXCEPTION("dbCaptureAndReplay: destination buffer is null");
+  if (operation < 0 || operation > 12) THROW_EXCEPTION("dbCaptureAndReplay: operation must be 0 to 12");
+  const bool rawCopy = operation == 6 || operation == 7 || operation == 8;
+  const bool copies = operation <= 1 || rawCopy;
+  const bool needsSource = operation != 2 && operation != 3;
+  if (needsSource && (srcBuffer == nullptr || srcBuffer->dataBuffer() == nullptr))
+    THROW_EXCEPTION("dbCaptureAndReplay: every operation but 2 and 3 needs a source buffer");
+  if (launches < 1) THROW_EXCEPTION("dbCaptureAndReplay: launches must be at least 1");
+  auto* dst = dstBuffer->dataBuffer();
+  auto* src = needsSource ? srcBuffer->dataBuffer() : nullptr;
+  auto* refill = refillBuffer != nullptr ? refillBuffer->dataBuffer() : nullptr;
+  if (operation == 4 && (src->primary() == nullptr || src->getLenInBytes() > dst->getLenInBytes()))
+    THROW_EXCEPTION("dbCaptureAndReplay: operation 4 needs a host source no longer than the destination");
+  if (operation == 5 && src->getLenInBytes() <= dst->getLenInBytes())
+    THROW_EXCEPTION("dbCaptureAndReplay: operation 5 needs a source longer than the destination");
+  if (rawCopy && (src->special() == nullptr || src->getLenInBytes() > dst->getLenInBytes()))
+    THROW_EXCEPTION("dbCaptureAndReplay: operations 6, 7 and 8 need a source special no longer than the destination");
+  // Only an expansion allocates the destination's special (from the device workspace), so every special
+  // another operation writes must exist already.
+  if (operation != 5 && dst->special() == nullptr)
+    THROW_EXCEPTION("dbCaptureAndReplay: the destination has no special allocation, and a capture cannot allocate one");
+  int deviceCount = 0;
+  throwIfCaptureReplayFailed(cudaGetDeviceCount(&deviceCount), "device count query");
+  if (captureDevice < 0 || captureDevice >= deviceCount)
+    THROW_EXCEPTION("dbCaptureAndReplay: captureDevice is not a CUDA device");
+  if (operation >= 9) {
+    runWorkspaceLedgerScenario(dst, src, refill, captureDevice, operation, launches);
+    return;
+  }
+
+  CapturedTransferReplay replay;
+  throwIfCaptureReplayFailed(cudaGetDevice(&replay.originalDevice), "current device query");
+  prepareAllDevicesForCapture("pre-capture device preparation");
+  replay.captureDevice = captureDevice;
+  throwIfCaptureReplayFailed(cudaSetDevice(captureDevice), "capture device switch");
+  if (operation == 7) {
+    // The capture device's per-thread stream, the handle a caller without a stream of its own passes.
+    replay.stream = cudaStreamPerThread;
+    replay.ownsStream = false;
+  } else {
+    throwIfCaptureReplayFailed(cudaStreamCreateWithFlags(&replay.stream, cudaStreamNonBlocking),
+                               "capture stream creation");
+  }
+  // Snapshots and staging never need more than both buffers twice over, plus their alignment.
+  const size_t srcBytes = src != nullptr ? static_cast<size_t>(src->getLenInBytes()) : 0;
+  const size_t hostWorkspaceBytes = 2 * (srcBytes + static_cast<size_t>(dst->getLenInBytes())) + 4096;
+  throwIfCaptureReplayFailed(cudaMallocHost(&replay.hostWorkspace, hostWorkspaceBytes),
+                             "capture host workspace allocation");
+  // The upload's or expansion's capture allocation: the source length plus 8, rounded up to 256.
+  const bool allocatesUnderCapture = operation == 4 || operation == 5;
+  const size_t deviceWorkspaceBytes = allocatesUnderCapture ? static_cast<size_t>(src->getLenInBytes()) + 512 : 0;
+  if (allocatesUnderCapture) {
+    auto& pool = sd::memory::CudaMemoryPool::getInstance();
+    replay.deviceWorkspace = pool.allocateDirect(deviceWorkspaceBytes, captureDevice);
+    if (replay.deviceWorkspace == nullptr) THROW_EXCEPTION("dbCaptureAndReplay: capture workspace allocation failed");
+    pool.registerCaptureWorkspace(replay.deviceWorkspace, deviceWorkspaceBytes);
+  }
+  // An expansion retires this host copy into the workspace, which keeps it alive for the replays.
+  void* const capturedPrimary = dst->primary();
+  const size_t capturedPrimaryBytes = static_cast<size_t>(dst->getLenInBytes());
+
+  {
+    CaptureStateGuard guard(replay.stream, replay.deviceWorkspace, deviceWorkspaceBytes, replay.hostWorkspace,
+                            hostWorkspaceBytes);
+    // Declared after the guard so it runs first: an open capture ends before the guard frees the
+    // capture's host pointers and restores the thread state.
+    struct EndOpenCapture {
+      CapturedTransferReplay& replay;
+      ~EndOpenCapture() { replay.abandonCapture(); }
+    } endOpenCapture{replay};
+    throwIfCaptureReplayFailed(cudaStreamBeginCapture(replay.stream, cudaStreamCaptureModeThreadLocal),
+                               "cudaStreamBeginCapture");
+    replay.capturing = true;
+    runCapturedTransfer(dst, src, operation, replay.stream);
+    replay.capturing = false;
+    throwIfCaptureReplayFailed(cudaStreamEndCapture(replay.stream, &replay.graph), "cudaStreamEndCapture");
+    // The replays still use whatever the capture registered for release.
+    replay.capturedHostPtrs.swap(tl_capturedHostPtrs);
+    guard.commit();
+  }
+  if (replay.graph == nullptr) THROW_EXCEPTION("dbCaptureAndReplay: the capture produced no graph");
+  throwIfCaptureReplayFailed(cudaGraphInstantiateWithFlags(&replay.exec, replay.graph, 0),
+                             "cudaGraphInstantiateWithFlags");
+
+  sd::DataBuffer* refillTarget = copies ? src : dst;
+  for (int launch = 0; launch < launches; launch++) {
+    if (launch > 0 && refill != nullptr) {
+      sd::DataBuffer::memcpy(refillTarget, refill, 0, 0, 0);
+      prepareAllDevicesForCapture("refill synchronization");
+      throwIfCaptureReplayFailed(cudaSetDevice(captureDevice), "capture device switch");
+    }
+    overwriteHostCopy(dst->primary(), static_cast<size_t>(dst->getLenInBytes()), dst->special());
+    if (src != nullptr) overwriteHostCopy(src->primary(), static_cast<size_t>(src->getLenInBytes()), src->special());
+    if (capturedPrimary != dst->primary()) overwriteHostCopy(capturedPrimary, capturedPrimaryBytes, dst->special());
+    throwIfCaptureReplayFailed(cudaGraphLaunch(replay.exec, replay.stream), "cudaGraphLaunch");
+    // Class (c) readback barrier on the replay stream only: the next iteration overwrites the host
+    // copies on the host, and the caller inspects dst on return. Issued after the capture ended.
+    throwIfCaptureReplayFailed(cudaStreamSynchronize(replay.stream), "replay synchronization");
+  }
+  // The replays wrote the special; the host copy holds the overwrite pattern.
+  dst->writeSpecial();
+  // Moves the destination out of the workspace `replay` frees, by expanding it eagerly by one element.
+  if (operation == 5)
+    dst->expand(static_cast<uint64_t>(dst->getLenInBytes()) + sd::DataTypeUtils::sizeOfElement(dst->getDataType()));
 }
 
 // ── Buffer coloring introspection ────────────────────────────────────────────

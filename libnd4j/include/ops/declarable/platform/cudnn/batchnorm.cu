@@ -107,110 +107,8 @@ static void batchnormCUDNN(const LaunchContext* context, NDArray* input, NDArray
           input->specialBuffer(), z, output->specialBuffer(), params, gamma->specialBuffer(), beta->specialBuffer(),
           mean->specialBuffer(), variance->specialBuffer(), epsilon));
 
-  if (!tl_graphExecutionActive && !tl_dspReplayActive) {
-    auto cudaErr = cudaStreamSynchronize(stream);
-    if (cudaErr != 0) { std::string msg = "batchnormCUDNN: cudaStreamSynchronize failed !; Error code: [" + std::to_string(cudaErr) + "]"; THROW_EXCEPTION(msg.c_str()); }
-  }
 
   NDArray::registerSpecialUse({output}, {input, mean, variance, gamma, beta});
-}
-
-//////////////////////////////////////////////////////////////////////////
-static void batchnormBpCUDNN(const LaunchContext* context, NDArray* input, NDArray* mean,
-                             NDArray* variance, NDArray* gamma, NDArray* gradO, NDArray* gradI,
-                             NDArray* gradG, NDArray* gradB, const double epsilon, const bool isSpatialMode) {
-  // input, gradO, gradI -> 4D:nchw, 5D:ncdhw
-  // mean, variance, gamma, beta, gradM, gradV, gradG, gradB -> 1xCx1x1 for 4D and 1xCx1x1x1 for 5D for
-  // BATCHNORM_MODE_SPATIAL mode
-  //                                                         -> 1xCxHxW for 4D and 1xCxDxHxW for 5D for
-  //                                                         BATCHNORM_MODE_PER_ACTIVATION mode
-
-  const cudnnDataType_t dataType = cudnnDataType(input->dataType());
-
-  const int xRank = input->rankOf();
-
-  auto handle = reinterpret_cast<cudnnHandle_t*>(context->getCuDnnHandle());
-  auto stream = cudnnCaptureAwareStream(context->getCudaStream());
-  cudnnStatus_t err = cudnnSetStream(*handle, stream);
-
-  auto* xShapePtr2 = input->getShapeAsVectorInt();
-  const std::vector<int> xShape = *xShapePtr2;  // input and output have same shapes
-  delete xShapePtr2;
-
-  std::vector<int> paramsShape, paramsStrides;  // mean, variance, gamma and beta have same shapes
-  if (isSpatialMode) {                          // 1xCx1x1
-    const int iC = static_cast<int>(mean->lengthOf());
-    const int stride0 = static_cast<int>(mean->strideAt(0));
-    paramsShape = xRank == 4 ? std::vector<int>({1, iC, 1, 1}) : std::vector<int>({1, iC, 1, 1, 1});
-    paramsStrides = xRank == 4 ? std::vector<int>({iC * stride0, stride0, 1, 1})
-                               : std::vector<int>({iC * stride0, stride0, 1, 1, 1});
-  } else {
-    auto* meanShapePtr = mean->getShapeAsVector();
-    paramsShape = std::vector<int>(meanShapePtr->begin(), meanShapePtr->end());
-    delete meanShapePtr;
-    paramsStrides = xRank == 4
-                    ? std::vector<int>({static_cast<int>(mean->strideAt(0)), static_cast<int>(mean->strideAt(1)), static_cast<int>(mean->strideAt(2)),
-                                        static_cast<int>(mean->strideAt(3))})
-                    : std::vector<int>({static_cast<int>(mean->strideAt(0)), static_cast<int>(mean->strideAt(1)), static_cast<int>(mean->strideAt(2)),
-                                        static_cast<int>(mean->strideAt(3)), static_cast<int>(mean->strideAt(4))});
-  }
-
-  std::vector<int> xStrides = {static_cast<int>(input->strideAt(0)), static_cast<int>(input->strideAt(1)), static_cast<int>(input->strideAt(2)),
-                               static_cast<int>(input->strideAt(3))};
-  std::vector<int> dxStrides = {static_cast<int>(gradI->strideAt(0)), static_cast<int>(gradI->strideAt(1)), static_cast<int>(gradI->strideAt(2)),
-                                static_cast<int>(gradI->strideAt(3))};
-  std::vector<int> dzStrides = {static_cast<int>(gradO->strideAt(0)), static_cast<int>(gradO->strideAt(1)), static_cast<int>(gradO->strideAt(2)),
-                                static_cast<int>(gradO->strideAt(3))};
-
-  if (xRank > 4) {  // 5D
-    xStrides.push_back(static_cast<int>(input->strideAt(4)));
-    dxStrides.push_back(static_cast<int>(gradI->strideAt(4)));
-    dzStrides.push_back(static_cast<int>(gradO->strideAt(4)));
-  }
-  cudnnTensorFormat_t format = CUDNN_TENSOR_NCHW;
-
-  // input descriptor
-  CudnnTensor x;
-
-    x.set(dataType, xRank, xShape.data(), xStrides.data());
-
-  // gradO descriptor
-  CudnnTensor dz;
-    dz.set(dataType, xRank, xShape.data(), dzStrides.data());
-
-  // gradI descriptor
-  CudnnTensor dx;
-    dx.set(dataType, xRank, xShape.data(), dxStrides.data());
-
-  // mean, variance, gamma, gradG and gradB descriptor, the same descriptor for all of them
-  CudnnTensor params;
-    params.set(dataType, xRank, paramsShape.data(), paramsStrides.data());
-
-  // provide scaling parameters
-  static const float alpha32(1), beta32(0);
-  double alpha64(1), beta64(0);
-  const void* ptrAlpha =
-      input->sizeOfT() <= 4 ? reinterpret_cast<const void*>(&alpha32) : reinterpret_cast<const void*>(&alpha64);
-  const void* ptrBeta =
-      input->sizeOfT() <= 4 ? reinterpret_cast<const void*>(&beta32) : reinterpret_cast<const void*>(&beta64);
-
-  NDArray::prepareSpecialUse({gradI, gradG, gradB}, {input, mean, variance, gamma, gradO});
-
-  // calculations
-  CHECK_CUDNN_FAILURE_MSG(
-      STRINGIZE(cudnnBatchNormalizationBackward),
-      cudnnBatchNormalizationBackward(*handle, isSpatialMode ? CUDNN_BATCHNORM_SPATIAL : CUDNN_BATCHNORM_PER_ACTIVATION,
-                                      ptrAlpha, ptrBeta, ptrAlpha, ptrBeta, x, input->specialBuffer(), dz,
-                                      gradO->specialBuffer(), dx, gradI->specialBuffer(), params,
-                                      gamma->specialBuffer(), gradG->specialBuffer(), gradB->specialBuffer(), epsilon,
-                                      nullptr /*mean->specialBuffer()*/, nullptr /*variance->specialBuffer()*/));
-
-  if (!tl_graphExecutionActive && !tl_dspReplayActive) {
-    auto cudaErr = cudaStreamSynchronize(stream);
-    if (cudaErr != 0) { std::string msg = "batchnormBpCUDNN: cudaStreamSynchronize failed !; Error code: [" + std::to_string(cudaErr) + "]"; THROW_EXCEPTION(msg.c_str()); }
-  }
-
-  NDArray::registerSpecialUse({gradI, gradG, gradB}, {input, mean, variance, gamma, gradO});
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -278,8 +176,10 @@ PLATFORM_IMPL(batchnorm, ENGINE_CUDA) {
   REQUIRE_TRUE(INPUT_VARIABLE(0)->dataType() == INPUT_VARIABLE(i)->dataType(), 0,
                "BATCHNORM CUDNN op: types of all input arrays should be the same !");
 
-  // cudnn supports NCHW format only
-  const bool needPermut = axes.size() == 1 && mean->lengthOf() == input->sizeAt(-1);
+  // cuDNN describes the channel as axis 1; a channels-last request (single axis rank-1, admitted by the CHECK) is
+  // handed over as a permuted view of the same buffers, so no data moves. Decided from the axis, not from the
+  // extents: a [N,C,H,C] input normalized over axis 1 must not be permuted.
+  const bool needPermut = numOfAxes == 1 && axes[0] == inRank - 1;
 
   std::unique_ptr<NDArray> tmpGamma = {}, tmpBeta = {}, tmpInput = {}, tmpOutput = {};
   if (needPermut) {  // if NHWC
@@ -310,6 +210,30 @@ PLATFORM_IMPL(batchnorm, ENGINE_CUDA) {
 }
 
 //////////////////////////////////////////////////////////////////////////
+// cudnnBatchNormalizationForwardInference computes gamma * (x - mean) / sqrt(variance + eps) + beta, the native
+// batchnorm formula, for the two parameter layouts it can describe:
+//  - SPATIAL: one channel axis. Axis 1 is NC...; axis rank-1 is N...C and reaches cuDNN as a permuted view.
+//    Native expects params of shape [C] for a single axis.
+//  - PER_ACTIVATION: every non-batch axis. Native expects params of shape [1, d1, ..., dn].
+// Any other axis set (for example {2} or {1, 3}) has no cuDNN mode and stays on native.
+static bool batchnormCudnnAxesUsable(NDArray* input, NDArray* mean, const std::vector<int>& axes) {
+  const int xRank = input->rankOf();
+  if (axes.size() == 1) {
+    const int axis = axes[0];
+    return (axis == 1 || axis == xRank - 1) && mean->rankOf() == 1 && mean->lengthOf() == input->sizeAt(axis);
+  }
+  if (static_cast<int>(axes.size()) != xRank - 1 || mean->rankOf() != xRank || mean->sizeAt(0) != 1) return false;
+  std::vector<bool> seen(xRank, false);
+  for (const int axis : axes) {
+    if (axis < 1 || axis >= xRank || seen[axis]) return false;
+    seen[axis] = true;
+  }
+  for (int i = 1; i < xRank; ++i)
+    if (mean->sizeAt(i) != input->sizeAt(i)) return false;
+  return true;
+}
+
+//////////////////////////////////////////////////////////////////////////
 PLATFORM_CHECK(batchnorm, ENGINE_CUDA) {
   const bool applyScale = (bool)INT_ARG(0);
   const bool applyOffset = (bool)INT_ARG(1);
@@ -319,6 +243,7 @@ PLATFORM_CHECK(batchnorm, ENGINE_CUDA) {
   NDArray* variance = INPUT_VARIABLE(2);
   NDArray* gamma = applyScale ? INPUT_VARIABLE(3) : nullptr;
   NDArray* beta = applyOffset ? INPUT_VARIABLE(3 + (int)applyScale) : nullptr;
+  NDArray* output = OUTPUT_VARIABLE(0);
 
   const int numOfIntArgs = block.getIArguments()->size();
   const int xRank = input->rankOf();
@@ -330,242 +255,49 @@ PLATFORM_CHECK(batchnorm, ENGINE_CUDA) {
     for (int i = 2; i < numOfIntArgs; ++i) axes.push_back(INT_ARG(i));
   else
     axes.push_back(xRank - 1);  // default dimension to reduce along is last dimension
+
+  // Native normalizes every input with the same dtype as x (generic/nn/batchnorm.cpp). cuDNN wants FLOAT
+  // scale/bias/mean/variance for HALF x, so HALF is left to native rather than failing inside the IMPL.
+  bool sameTypes = output->dataType() == input->dataType();
+  for (int i = 1; i < static_cast<int>(block.width()); ++i)
+    sameTypes = sameTypes && INPUT_VARIABLE(i)->dataType() == input->dataType();
 
   Requirements req("CUDNN BATCHNORM OP");
   req.expectIn(makeInfoVariable(xRank, RANK_MSG_INPUT0), {4, 5}) &&
-  req.expectIn(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0),
-               {HALF, FLOAT32, DOUBLE}) &&
-  req.expectIn(makeInfoVariable(axes.size(), "axes.size()"), {1, 3, 4}) &&
+  req.expectIn(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0), {FLOAT32, DOUBLE}) &&
+  req.expectTrue(makeInfoVariable(sameTypes, "SAME_TYPES"), "inputs and output share the input dtype") &&
+  req.expectTrue(makeInfoVariable(output->isSameShape(input), SHAPE_MSG_OUTPUT_ "#0"), "output shaped like input") &&
+  req.expectTrue(makeInfoVariable(block.numT() > 0 && T_ARG(0) >= CUDNN_BN_MIN_EPSILON, "EPSILON"),
+                 "epsilon >= CUDNN_BN_MIN_EPSILON") &&
+  req.expectTrue(makeInfoVariable(batchnormCudnnAxesUsable(input, mean, axes), "BATCHNORM_AXES"),
+                 "one channel axis (1 or rank-1) with params [C], or every non-batch axis with params [1, d1, ...]") &&
+  // One params descriptor, built from mean, describes mean, variance, gamma and beta (and the default gamma/beta
+  // the IMPL allocates in C order), so mean must be dense C and the others must share its shape and strides.
+  req.expectTrue(makeInfoVariable(cudnnIsDenseC(mean), SHAPE_MSG_INPUT1), "mean dense C") &&
   req.expect(
       makeShapeInfoVariable(mean, SHAPE_MSG_INPUT1), makeShapeInfoVariable(variance, SHAPE_MSG_INPUT2),
       [](const decltype(mean)& l, const decltype(variance)& r) {
         return shape::haveSameShapeAndStrides(l->shapeInfo(), r->shapeInfo());
       },
-      EXPECTED_EQ_MSG);
-  if (gamma) {
-    req.expect(
-        makeShapeInfoVariable(gamma, SHAPE_MSG_INPUT_ "#gamma"), makeShapeInfoVariable(mean, SHAPE_MSG_INPUT1),
-        [](const decltype(gamma)& l, const decltype(mean)& r) {
-          return shape::haveSameShapeAndStrides(l->shapeInfo(), r->shapeInfo());
-        },
-        EXPECTED_EQ_MSG);
-  }
-  if (beta) {
-    req.expect(
-        makeShapeInfoVariable(beta, SHAPE_MSG_INPUT_ "#beta"), makeShapeInfoVariable(mean, SHAPE_MSG_INPUT1),
-        [](const decltype(beta)& l, const decltype(mean)& r) {
-          return shape::haveSameShapeAndStrides(l->shapeInfo(), r->shapeInfo());
-        },
-        EXPECTED_EQ_MSG);
-  }
-  if (axes.size() == 1) {
-    req.expectIn(makeInfoVariable(mean->lengthOf(), LENGTH_MSG_INPUT1), {-1, 1});
-  } else {
-    auto* inputShapeModifPtr = input->getShapeAsVector();
-    std::vector<LongType> inputShapeModif = *inputShapeModifPtr;
-    delete inputShapeModifPtr;
-    inputShapeModif[0] = 1;
-    // mean [1,dim1,dim2,dim3] 4D or [1,dim1,dim2,dim3,dim4]
-    req.expect(
-        makeShapeInfoVariable(mean, SHAPE_MSG_INPUT1),
-        makeShapeInfoVariable(inputShapeModif, SHAPE_MSG_INPUT_ "#expect"),
-        [](const decltype(mean)& l, const decltype(inputShapeModif)& r) { return l->isSameShape(r); }, EXPECTED_EQ_MSG);
-  }
-  req.logTheSuccess();
-  return req;
-}
-
-//////////////////////////////////////////////////////////////////////////
-PLATFORM_IMPL(batchnorm_bp, ENGINE_CUDA) {
-  NDArray* input = INPUT_VARIABLE(0);
-  NDArray* mean = INPUT_VARIABLE(1);
-  NDArray* variance = INPUT_VARIABLE(2);
-  NDArray* gamma = nullptr;
-  NDArray* beta = nullptr;
-  NDArray* gradO = INPUT_VARIABLE(block.width() - 1);  // next epsilon
-
-  NDArray* gradI = OUTPUT_VARIABLE(0);
-  NDArray* gradM = OUTPUT_VARIABLE(1);
-  NDArray* gradV = OUTPUT_VARIABLE(2);
-  NDArray* gradG = nullptr;
-  NDArray* gradB = nullptr;
-
-  const bool applyScale = (bool)INT_ARG(0);
-  const bool applyOffset = (bool)INT_ARG(1);
-  const float epsilon = T_ARG(0);
-
-  if (applyScale) {
-    gamma = INPUT_VARIABLE(3);
-    gradG = OUTPUT_VARIABLE(3);
-  }
-  if (applyOffset) {
-    beta = INPUT_VARIABLE(3 + (int)applyScale);
-    gradB = OUTPUT_VARIABLE(3 + (int)applyScale);
-  }
-
-  const int numOfIntArgs = block.getIArguments()->size();
-  const int inRank = input->rankOf();
-
-  // get axes args to normalize input array over
-  std::vector<int> axes;
-  if (numOfIntArgs > 2)
-    for (int i = 2; i < numOfIntArgs; ++i) axes.push_back(INT_ARG(i));
-  else
-    axes.push_back(inRank - 1);  // default dimension to reduce along is last dimension
-
-  const int numOfAxes = axes.size();
-  REQUIRE_TRUE(numOfAxes <= inRank, 0,
-               "BATCHNORM_BP CUDNN op: too big number of input axes to normalize over, expected number should be less "
-               "or equal to rank of input array, but got %i and %i correspondingly !",
-               numOfAxes, inRank);
-
-  // evaluate expected shape for mean, variance and gamma. These 3 arrays should have identical shapes
-  // for example if input shape is {2,3,4,5,6} and axes = {1,3}, then expected shape would be {1,3,1,5,1}, and if axes =
-  // {3}, then expected shape would be {5}
-  std::vector<LongType> expShape;
-  if (numOfAxes == 1)
-    expShape.push_back(input->sizeAt(axes[0]));
-  else {  // get, for example, something like {1, inputDim1, 1, inputDim3, 1} if axes = {1, 3}
-    expShape = std::vector<LongType>(inRank, 1);
-    for (LongType i = 0; i < numOfAxes; ++i) expShape[axes[i]] = input->sizeAt(axes[i]);
-  }
-
-  REQUIRE_TRUE(mean->isSameShape(expShape), 0,
-               "BATCHNORM_BP CUDNN op: wrong shape of mean array, expected is %s, but got %s instead !",
-               ShapeUtils::shapeAsString(expShape).c_str(), ShapeUtils::shapeAsString(mean).c_str());
-  REQUIRE_TRUE(variance->isSameShape(expShape), 0,
-               "BATCHNORM_BP CUDNN op: wrong shape of variance array, expected is %s, but got %s instead !",
-               ShapeUtils::shapeAsString(expShape).c_str(), ShapeUtils::shapeAsString(variance).c_str());
-  if (gamma)
-  REQUIRE_TRUE(gamma->isSameShape(expShape), 0,
-               "BATCHNORM_BP CUDNN op: wrong shape of gamma array, expected is %s, but got %s instead !",
-               ShapeUtils::shapeAsString(expShape).c_str(), ShapeUtils::shapeAsString(gamma).c_str());
-  if (beta)
-  REQUIRE_TRUE(beta->isSameShape(expShape), 0,
-               "BATCHNORM_BP CUDNN op: wrong shape of beta array, expected is %s, but got %s instead !",
-               ShapeUtils::shapeAsString(expShape).c_str(), ShapeUtils::shapeAsString(beta).c_str());
-
-  REQUIRE_TRUE(input->isSameShape(gradO), 0,
-               "BATCHNORM_BP CUDNN op: wrong shape of output gradients array, expected is %s, but got %s instead !",
-               ShapeUtils::shapeAsString(input).c_str(), ShapeUtils::shapeAsString(gradO).c_str());
-
-  // types of all input arrays should be the same (except gradO)
-  for (int i = 1; i < block.width() - 2; ++i)
-  REQUIRE_TRUE(INPUT_VARIABLE(0)->dataType() == INPUT_VARIABLE(i)->dataType(), 0,
-               "BATCHNORM_BP CUDNN op: types of arrays (input, mean, variance, gamma, beta) should be the same !");
-
-  // cudnn supports NCHW format only
-  const bool needPermut = axes.size() == 1 && mean->lengthOf() != input->sizeAt(1);
-  std::unique_ptr<NDArray> tmpGamma = {}, tmpGradG = {}, tmpGradB = {}, tmpInput = {}, tmpGradI = {}, tmpGradO = {};
-  if (needPermut) {  // if NHWC
-    std::vector<LongType> perm =
-        inRank == 4 ? std::vector<LongType>({0, 3, 1, 2}) : std::vector<LongType>({0, 4, 1, 2, 3});  // NHWC -> NCHW
-    tmpInput.reset(input->permute(perm, false, false));
-    tmpGradO.reset(gradO->permute(perm, false, false));
-    tmpGradI.reset(gradI->permute(perm, false, false));
-    input = tmpInput.get();
-    gradO = tmpGradO.get();
-    gradI = tmpGradI.get();
-  }
-
-  // cudnn requires gamma, gradG, gradB to be non-nullptr
-  if (!applyScale) {
-    tmpGamma.reset(new NDArray(mean));
-    tmpGradG.reset(new NDArray(mean));
-    gamma = tmpGamma.get();
-    gradG = tmpGradG.get();
-    *gamma = 1;
-  }
-  if (!applyOffset) {
-    tmpGradB.reset(new NDArray(mean));
-    gradB = tmpGradB.get();
-  }
-
-  // calculations
-  batchnormBpCUDNN(block.launchContext(), input, mean, variance, gamma, gradO, gradI, gradG, gradB, epsilon,
-                   axes.size() == 1);
-
-  *gradM = 0;  // put zeros so far
-  *gradV = 0;  // put zeros so far
-
-  return Status::OK;
-}
-
-PLATFORM_CHECK(batchnorm_bp, ENGINE_CUDA) {
-  NDArray* input = INPUT_VARIABLE(0);
-  NDArray* mean = INPUT_VARIABLE(1);
-  NDArray* variance = INPUT_VARIABLE(2);
-  NDArray* gamma = nullptr;
-  NDArray* beta = nullptr;
-  NDArray* gradO = INPUT_VARIABLE(block.width() - 1);  // next epsilon
-
-  NDArray* gradI = OUTPUT_VARIABLE(0);
-  NDArray* gradM = OUTPUT_VARIABLE(1);
-  NDArray* gradV = OUTPUT_VARIABLE(2);
-  NDArray* gradG = nullptr;
-  NDArray* gradB = nullptr;
-
-  const int numOfIntArgs = block.getIArguments()->size();
-  const int xRank = input->rankOf();
-
-  // *********************************** //
-  // get axes args to normalize input array over
-  std::vector<int> axes;
-  if (numOfIntArgs > 2)
-    for (int i = 2; i < numOfIntArgs; ++i) axes.push_back(INT_ARG(i));
-  else
-    axes.push_back(xRank - 1);  // default dimension to reduce along is last dimension
-
-  Requirements req("CUDNN BATCHNORM_BP OP");
-  req.expectIn(makeInfoVariable(xRank, RANK_MSG_INPUT0), {4, 5}) &&
-  req.expectIn(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0),
-               {HALF, FLOAT32, DOUBLE}) &&
-  req.expectIn(makeInfoVariable(axes.size(), "axes.size()"), {1, 3, 4}) &&
+      EXPECTED_EQ_MSG) &&
   req.expect(
-      makeShapeInfoVariable(mean, SHAPE_MSG_INPUT1), makeShapeInfoVariable(variance, SHAPE_MSG_INPUT2),
-      [](const decltype(mean)& l, const decltype(variance)& r) {
+      makeShapeInfoVariable(gamma != nullptr ? gamma : mean, SHAPE_MSG_INPUT_ "#gamma"),
+      makeShapeInfoVariable(mean, SHAPE_MSG_INPUT1),
+      [](const decltype(gamma)& l, const decltype(mean)& r) {
         return shape::haveSameShapeAndStrides(l->shapeInfo(), r->shapeInfo());
       },
-      EXPECTED_EQ_MSG);
-  if (gamma) {
-    req.expect(
-        makeShapeInfoVariable(gamma, SHAPE_MSG_INPUT_ "#gamma"), makeShapeInfoVariable(mean, SHAPE_MSG_INPUT1),
-        [](const decltype(gamma)& l, const decltype(mean)& r) {
-          return shape::haveSameShapeAndStrides(l->shapeInfo(), r->shapeInfo());
-        },
-        EXPECTED_EQ_MSG);
-  }
-  if (gradG) {
-    req.expect(
-        makeShapeInfoVariable(gradG, SHAPE_MSG_INPUT_ "#gradG"), makeShapeInfoVariable(mean, SHAPE_MSG_INPUT1),
-        [](const decltype(gradG)& l, const decltype(mean)& r) {
-          return shape::haveSameShapeAndStrides(l->shapeInfo(), r->shapeInfo());
-        },
-        EXPECTED_EQ_MSG);
-  }
-  if (gradB) {
-    req.expect(
-        makeShapeInfoVariable(gradB, SHAPE_MSG_INPUT_ "#gradB"), makeShapeInfoVariable(mean, SHAPE_MSG_INPUT1),
-        [](const decltype(gradB)& l, const decltype(mean)& r) {
-          return shape::haveSameShapeAndStrides(l->shapeInfo(), r->shapeInfo());
-        },
-        EXPECTED_EQ_MSG);
-  }
-  if (axes.size() == 1) {
-    //     isFormatGood = mean->lengthOf() == input->sizeAt(1) || mean->lengthOf() == input->sizeAt(-1);   // mean [C]
-    req.expectIn(makeInfoVariable(mean->lengthOf(), LENGTH_MSG_INPUT1), {-1, 1});
-  } else {
-    auto* inputShapeModifPtr = input->getShapeAsVector();
-    std::vector<LongType> inputShapeModif = *inputShapeModifPtr;
-    delete inputShapeModifPtr;
-    inputShapeModif[0] = 1;
-    //     isFormatGood = mean->isSameShape(inputShapeModif);    // mean [1,dim1,dim2,dim3] 4D or
-    //     [1,dim1,dim2,dim3,dim4]
-    req.expect(
-        makeShapeInfoVariable(mean, SHAPE_MSG_INPUT1),
-        makeShapeInfoVariable(inputShapeModif, SHAPE_MSG_INPUT_ "#expect"),
-        [](const decltype(mean)& l, const decltype(inputShapeModif)& r) { return l->isSameShape(r); }, EXPECTED_EQ_MSG);
-  }
+      EXPECTED_EQ_MSG) &&
+  req.expect(
+      makeShapeInfoVariable(beta != nullptr ? beta : mean, SHAPE_MSG_INPUT_ "#beta"),
+      makeShapeInfoVariable(mean, SHAPE_MSG_INPUT1),
+      [](const decltype(beta)& l, const decltype(mean)& r) {
+        return shape::haveSameShapeAndStrides(l->shapeInfo(), r->shapeInfo());
+      },
+      EXPECTED_EQ_MSG) &&
+  // x and z keep their own strides (a channels-last request becomes a permuted view); they only need to fit int.
+  req.expectTrue(makeInfoVariable(cudnnStridesRepresentable(input), SHAPE_MSG_INPUT0), "input extents and strides within int") &&
+  req.expectTrue(makeInfoVariable(cudnnStridesRepresentable(output), SHAPE_MSG_OUTPUT_ "#0"),
+                 "output extents and strides within int");
   req.logTheSuccess();
   return req;
 }

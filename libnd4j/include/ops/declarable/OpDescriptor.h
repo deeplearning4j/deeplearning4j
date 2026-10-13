@@ -83,6 +83,40 @@ enum OpTraits : uint64_t {
   OP_TRAIT_EXTERNAL_WORKSPACE    = 1 << 30,  // op uses external library workspace (cuBLAS, etc.) — capture-unsafe by default
   OP_TRAIT_DYNAMIC_OUTPUT_SIZE   = 1ULL << 31, // output size depends on runtime data (Where, NonZero) — non-capturable in CUDA graphs
   OP_TRAIT_STATEFUL              = 1ULL << 32, // observes or mutates implicit execution state — never constant-fold
+  OP_TRAIT_ONEHOT                = 1ULL << 33, // one_hot: depth is EITHER a frozen iArg OR INPUT_VARIABLE(1), mutually exclusive by width
+  // Op implements a host-orchestrated control loop around backend-owned plan/
+  // kernel execution (variable-length, data-dependent branching driven by
+  // per-step host readback) instead of a single bounded tensor-math kernel.
+  // Such ops cannot be expressed as a Vulkan catalog/SPIR-V emitter recipe.
+  // VulkanEagerExecutor::execute() special-cases this trait the same way it
+  // already special-cases OP_TRAIT_VIEW_PRODUCING|OP_TRAIT_IDENTITY: instead
+  // of requiring a catalog entry, it calls the op's own validateAndExecute()
+  // directly (DeclarableOp grants VulkanEagerExecutor friend access for this).
+  // This is a GENERIC, reusable escape hatch — any future host-orchestrated
+  // op (not just autoregressive_decode) can opt in by adding this trait.
+  OP_TRAIT_NATIVE_HOST_LOOP       = 1ULL << 34,
+  // The op's OP_TRAIT_VALUE_DEPENDENT_SHAPE comes only from an OPTIONAL trailing
+  // shape-control tensor (INPUT_VARIABLE(1), e.g. resize_* size): when that tensor
+  // is wired (width > 1) the shape function reads its values, otherwise it reads the
+  // same controls from frozen iArgs. A width==1 invocation with iArgs therefore has
+  // an output shape determined by input shapes + arguments only. Plan compilers
+  // resolve this per slot exactly like OP_TRAIT_ONEHOT; ops whose shape tensor is
+  // mandatory (resize_bicubic) must not carry it.
+  OP_TRAIT_OPTIONAL_SHAPE_TENSOR  = 1ULL << 35,
+  // The op's CUDA/GPU implementation reads device-produced tensor data on the host
+  // during execution: a branch, size, prefix or validation decision is made on the
+  // host from values the stream has just produced. That host decision cannot be
+  // recorded into a device graph capture (recorded work has not run, and a replay
+  // would freeze the captured decision), so such an op can NEVER be captured and must
+  // always execute live as a gap slot. Its output SIZE stays shape-function driven
+  // (unlike OP_TRAIT_DYNAMIC_OUTPUT_SIZE), so it still participates in shape freezing
+  // and functional replay, which re-executes the op live every step.
+  // NativeSlot::requiresLiveHostExecution() is the single consumer.
+  OP_TRAIT_HOST_READBACK          = 1ULL << 36,
+  // HOST_READBACK is conditional on an optional tensor being wired beyond the
+  // descriptor's minimum input count. Static argument forms (e.g. prefix scans)
+  // remain device-capturable. NativeSlot resolves this from the actual wiring.
+  OP_TRAIT_OPTIONAL_HOST_TENSOR   = 1ULL << 37,
 };
 #endif
 
@@ -245,6 +279,23 @@ class SD_LIB_EXPORT OpDescriptor {
   bool _shapeValueInputsSpecified = false;
   std::vector<int> _shapeValueInputs;
 
+  // Inputs whose buffers the op mutates in place (e.g. KV caches written at
+  // cache_position). The write only happens when the op is wired with at least
+  // _inPlaceWrittenMinInputs inputs (the input that enables the in-place mode
+  // must be present); below that width the same indices may carry other roles.
+  // A positive _inPlaceWrittenGroupStride repeats the pattern for every group of
+  // that many inputs (index % stride is matched), e.g. batched (static, present)
+  // pairs.
+  std::vector<int> _inPlaceWrittenInputs;
+  int _inPlaceWrittenMinInputs = 0;
+  int _inPlaceWrittenGroupStride = 0;
+
+  // Argument gate of a conditionally random OP_TRAIT_STATEFUL op (see
+  // setRandomStateArgumentGate). -1 leaves that half of the gate open; with both
+  // at -1 a STATEFUL op consumes its context generator on every call.
+  int _randomStateProbabilityTArg = -1;
+  int _randomStateEnableBArg = -1;
+
   bool checkDataTypesMatch(DataType needle, std::vector<DataType>& haystack) const;
 
  public:
@@ -366,7 +417,31 @@ class SD_LIB_EXPORT OpDescriptor {
   OpDescriptor* setShapeValueInputs(const std::initializer_list<int>& indices);
   bool usesInputValuesForShape(int index) const;
 
+#ifndef __JAVACPP_HACK__
+  // Backend-generic in-place-write metadata: `indices` are inputs whose buffers
+  // this op writes in place whenever it is wired with at least
+  // `minWiredInputs` inputs. Execution plans use this to know which external
+  // inputs a captured graph mutates (write-device bookkeeping, write-back of
+  // relocated captures) without hardcoding op names. `groupStride` > 0 repeats
+  // the positions for every consecutive group of that many inputs.
+  OpDescriptor* setInPlaceWrittenInputs(const std::initializer_list<int>& indices, int minWiredInputs,
+                                        int groupStride = 0);
+  bool writesInputInPlace(int index, int wiredInputs) const;
+  bool hasInPlaceWrittenInputs() const;
 
+  // Conditionally random ops. An OP_TRAIT_STATEFUL op that draws from (and then
+  // advances) its context RandomGenerator only for some argument values - training
+  // dropout - declares the gate here: the call consumes the generator iff
+  // T-argument `probabilityTArg` is > 0 and B-argument `enableBArg` is true. An
+  // absent argument reads as 0 / false; a negative index leaves that half of the
+  // gate open. Plan compilers and eager executors resolve OP_TRAIT_STATEFUL per
+  // call from the frozen arguments through consumesRandomState
+  // (NativeSlot::resolveArgumentGatedRandomState), so a gated-off call stays
+  // device-capturable and constant-foldable while a gated-on call always runs
+  // against the live, advancing generator.
+  OpDescriptor* setRandomStateArgumentGate(int probabilityTArg, int enableBArg);
+  bool consumesRandomState(const double* tArgs, int numTArgs, const bool* bArgs, int numBArgs) const;
+#endif
 };
 SD_BACKEND_OPS_INLINE_NAMESPACE_END
 }  // namespace ops

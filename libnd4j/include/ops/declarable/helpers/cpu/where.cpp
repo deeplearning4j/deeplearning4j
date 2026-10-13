@@ -23,6 +23,7 @@
 #include <system/op_boilerplate.h>
 #include <array/NDArrayFactory.h>
 #include <array/ArrayOptions.h>
+#include <execution/Threads.h>
 #include <helpers/shape.h>
 
 #if NOT_EXCLUDED(OP_Where)
@@ -31,207 +32,124 @@
 namespace sd {
 namespace ops {
 namespace helpers {
-inline bool evaluateConditionValue(NDArray& condition, LongType index) {
-  switch (condition.dataType()) {
-    case DataType::BOOL:
-    case DataType::INT8:
-      return condition.e<int8_t>(index) != 0;
-    case DataType::UINT8:
-      return condition.e<uint8_t>(index) != 0;
-    case DataType::INT16:
-      return condition.e<int16_t>(index) != 0;
-    case DataType::INT32:
-      return condition.e<int32_t>(index) != 0;
-    case DataType::INT64:
-      return condition.e<LongType>(index) != 0;
-    case DataType::FLOAT32:
-      return condition.e<float>(index) != 0.0f;
-    case DataType::DOUBLE:
-      return condition.e<double>(index) != 0.0;
-    default:
-      return condition.e<int32_t>(index) != 0;
-  }
+// A condition element is true when it is non-zero in its own dtype (NaN included), exactly like
+// the CUDA kernels' `cond != (T)0`. `index` is a LOGICAL index (e() maps it through the strides).
+template <typename C>
+static bool conditionAt(NDArray& condition, LongType index) {
+  return condition.e<C>(index) != static_cast<C>(0);
 }
 
-template <typename T>
-static void __where(NDArray &condition, NDArray &output, memory::Workspace *workspace) {
-  // Early return if output is empty - check multiple ways for robustness
-  // 1. Check isEmpty() which looks at ARRAY_EMPTY flag
-  // 2. Check lengthOf() == 0 for zero-size arrays
-  // 3. Check ARRAY_EMPTY flag directly as backup
-  bool outputIsEmpty = output.isEmpty() || output.lengthOf() == 0;
-  if (!outputIsEmpty) {
-    // Direct flag check as additional safety
-    auto* outShapeInfo = output.shapeInfo();
-    if (outShapeInfo != nullptr) {
-      outputIsEmpty = ArrayOptions::hasPropertyBitSet(outShapeInfo, ARRAY_EMPTY);
-    }
-  }
-  if (outputIsEmpty) {
-    return;
-  }
-
-  // Early return if condition is empty or invalid
-  bool conditionIsEmpty = condition.isEmpty() || condition.lengthOf() == 0;
-  if (!conditionIsEmpty) {
-    auto* condShapeInfo = condition.shapeInfo();
-    if (condShapeInfo != nullptr) {
-      conditionIsEmpty = ArrayOptions::hasPropertyBitSet(condShapeInfo, ARRAY_EMPTY);
-    }
-  }
-  if (conditionIsEmpty) {
-    return;
-  }
-
-  NDArrayList list(0, true);
-  sd::LongType cnt = 0;
-
-  // Ensure condition data is accessible before iteration
-  condition.syncToHost();
-
-  for (sd::LongType e = 0; e < condition.lengthOf(); e++) {
-    sd::LongType coords[SD_MAX_RANK];
-
-    INDEX2COORDS(e, condition.rankOf(), condition.shapeOf(), coords);
-    sd::LongType offset;
-    COORDS2INDEX(condition.rankOf(), shape::stride(condition.shapeInfo()), coords, offset);
-
-    if (evaluateConditionValue(condition, offset)) {
-      std::vector<sd::LongType> arrShape = {1, condition.rankOf()};
-      auto array = NDArrayFactory::create_('c', arrShape, output.dataType(), output.getContext());
-      for (sd::LongType f = 0; f < condition.rankOf(); f++)  {
-        array->p(f, (T)coords[f]);
-      }
-      list.write(cnt++, array);
-    }
-  }
-
-  // Only assign if we have elements to assign
-  if (list.elements() > 0) {
-    auto s = list.stack();
-    output.assign(s);
-    delete s;
-  }
+static bool evaluateConditionValue(NDArray& condition, LongType index) {
+  BUILD_SINGLE_SELECTOR(condition.dataType(), return conditionAt, (condition, index), SD_COMMON_TYPES);
 }
-BUILD_SINGLE_TEMPLATE( void __where, (NDArray & condition, NDArray &output, memory::Workspace *workspace),
-                      SD_COMMON_TYPES);
+
+// Single input where: row r of the [numTrue, rank] output holds the coordinates of the r-th true
+// element in C (row-major) logical order, numpy.nonzero's order and the CUDA prefix-sum order.
+// Every operand is read and written through its own shape and strides.
+template <typename C, typename Z>
+static void whereCoordinatesTyped(NDArray& condition, NDArray& output) {
+  const auto cond = condition.bufferAsT<C>();
+  auto z = output.bufferAsT<Z>();
+  const LongType rank = condition.rankOf();
+  const LongType* condShape = shape::shapeOf(condition.shapeInfo());
+  const LongType* condStride = shape::stride(condition.shapeInfo());
+  const LongType* zStride = shape::stride(output.shapeInfo());
+  const LongType rows = output.sizeAt(0);
+  const LongType length = condition.lengthOf();
+  LongType row = 0;
+  for (LongType linearIndex = 0; linearIndex < length; linearIndex++) {
+    LongType coords[SD_MAX_RANK];
+    LongType offset;
+    INDEX2COORDS(linearIndex, rank, condShape, coords);
+    COORDS2INDEX(rank, condStride, coords, offset);
+    if (cond[offset] == static_cast<C>(0)) continue;
+    if (row >= rows) THROW_EXCEPTION("where: the condition has more true elements than the output has rows");
+    for (LongType f = 0; f < rank; f++) z[row * zStride[0] + f * zStride[1]] = static_cast<Z>(coords[f]);
+    row++;
+  }
+  if (row != rows) THROW_EXCEPTION("where: the condition has fewer true elements than the output has rows");
+}
 
 void _where(sd::LaunchContext *context, NDArray &condition, NDArray &output, memory::Workspace *workspace) {
-  // Early return if output is empty - check multiple ways for robustness
-  bool outputIsEmpty = output.isEmpty() || output.lengthOf() == 0;
-  if (!outputIsEmpty) {
-    auto* outShapeInfo = output.shapeInfo();
-    if (outShapeInfo != nullptr) {
-      outputIsEmpty = ArrayOptions::hasPropertyBitSet(outShapeInfo, ARRAY_EMPTY);
-    }
-  }
-  if (outputIsEmpty) {
-    return;
-  }
+  if (output.isEmpty() || output.lengthOf() == 0) return;
+  if (condition.isEmpty() || condition.lengthOf() == 0) return;
+  if (output.rankOf() != 2 || output.sizeAt(1) != condition.rankOf())
+    THROW_EXCEPTION("where: the single-input output must be [numTrue, conditionRank]");
 
-  // Early return if condition is empty or invalid
-  bool conditionIsEmpty = condition.isEmpty() || condition.lengthOf() == 0;
-  if (!conditionIsEmpty) {
-    auto* condShapeInfo = condition.shapeInfo();
-    if (condShapeInfo != nullptr) {
-      conditionIsEmpty = ArrayOptions::hasPropertyBitSet(condShapeInfo, ARRAY_EMPTY);
-    }
-  }
-  if (conditionIsEmpty) {
-    return;
-  }
-
-  condition.syncToHost();
-  BUILD_SINGLE_SELECTOR(output.dataType(), __where, (condition, output, workspace), SD_COMMON_TYPES);
-  output.syncToDevice();
+  NDArray::preparePrimaryUse({&output}, {&condition});
+  BUILD_DOUBLE_SELECTOR(condition.dataType(), output.dataType(), whereCoordinatesTyped, (condition, output),
+                        SD_COMMON_TYPES, SD_NUMERIC_TYPES);
+  NDArray::registerPrimaryUse({&output}, {&condition});
 }
 
 //////////////////////////////////////////////////////////////////////////
-// Helper for 3-input where (condition, x, y) - CPU implementation
+// 3-input where: z = condition ? x : y with right-aligned broadcasting of every operand into z
+// (the op validates that each one broadcasts into z). x, y and z share one dtype X, the CUDA
+// kernel's contract. Each element is located through its own operand's shape and strides, so
+// views of any layout are exact.
+template <typename C, typename X>
+static void whereElementWiseTyped(NDArray& condition, NDArray& x, NDArray& y, NDArray& output) {
+  const auto cond = condition.bufferAsT<C>();
+  const auto xBuf = x.bufferAsT<X>();
+  const auto yBuf = y.bufferAsT<X>();
+  auto zBuf = output.bufferAsT<X>();
+
+  const LongType* condShapeInfo = condition.shapeInfo();
+  const LongType* xShapeInfo = x.shapeInfo();
+  const LongType* yShapeInfo = y.shapeInfo();
+  const LongType* zShapeInfo = output.shapeInfo();
+  const LongType condRank = shape::rank(condShapeInfo);
+  const LongType xRank = shape::rank(xShapeInfo);
+  const LongType yRank = shape::rank(yShapeInfo);
+  const LongType zRank = shape::rank(zShapeInfo);
+  const LongType* condShape = shape::shapeOf(condShapeInfo);
+  const LongType* xShape = shape::shapeOf(xShapeInfo);
+  const LongType* yShape = shape::shapeOf(yShapeInfo);
+  const LongType* zShape = shape::shapeOf(zShapeInfo);
+  const LongType* condStride = shape::stride(condShapeInfo);
+  const LongType* xStride = shape::stride(xShapeInfo);
+  const LongType* yStride = shape::stride(yShapeInfo);
+  const LongType* zStride = shape::stride(zShapeInfo);
+  const bool sameShapes = shape::equalsSoft(condShapeInfo, xShapeInfo) && shape::equalsSoft(xShapeInfo, yShapeInfo) &&
+                          shape::equalsSoft(xShapeInfo, zShapeInfo);
+
+  auto func = PRAGMA_THREADS_FOR {
+    for (auto i = start; i < stop; i++) {
+      LongType zCoords[SD_MAX_RANK];
+      LongType zOffset, condOffset, xOffset, yOffset;
+      INDEX2COORDS(i, zRank, zShape, zCoords);
+      COORDS2INDEX(zRank, zStride, zCoords, zOffset);
+      if (sameShapes) {
+        COORDS2INDEX(condRank, condStride, zCoords, condOffset);
+        COORDS2INDEX(xRank, xStride, zCoords, xOffset);
+        COORDS2INDEX(yRank, yStride, zCoords, yOffset);
+      } else {
+        // Operand dim k is output dim k + (zRank - rank); a size-1 dim always reads coordinate 0.
+        LongType condCoords[SD_MAX_RANK];
+        LongType xCoords[SD_MAX_RANK];
+        LongType yCoords[SD_MAX_RANK];
+        for (LongType k = 0; k < condRank; k++)
+          condCoords[k] = condShape[k] == 1 ? 0 : zCoords[k + zRank - condRank];
+        for (LongType k = 0; k < xRank; k++) xCoords[k] = xShape[k] == 1 ? 0 : zCoords[k + zRank - xRank];
+        for (LongType k = 0; k < yRank; k++) yCoords[k] = yShape[k] == 1 ? 0 : zCoords[k + zRank - yRank];
+        COORDS2INDEX(condRank, condStride, condCoords, condOffset);
+        COORDS2INDEX(xRank, xStride, xCoords, xOffset);
+        COORDS2INDEX(yRank, yStride, yCoords, yOffset);
+      }
+      zBuf[zOffset] = cond[condOffset] != static_cast<C>(0) ? xBuf[xOffset] : yBuf[yOffset];
+    }
+  };
+  samediff::Threads::parallel_for(func, 0, shape::length(zShapeInfo));
+}
+
 void _whereElementWise(LaunchContext* context, NDArray& condition, NDArray& x, NDArray& y,
                         NDArray& output) {
-  // Early return if output is empty
-  if (output.isEmpty() || output.lengthOf() == 0) {
-    return;
-  }
+  if (output.isEmpty() || output.lengthOf() == 0) return;
 
-  // Sync inputs to host for CPU processing
-  condition.syncToHost();
-  x.syncToHost();
-  y.syncToHost();
-
-  auto zLen = output.lengthOf();
-  auto condRank = condition.rankOf();
-  auto xRank = x.rankOf();
-  auto yRank = y.rankOf();
-  auto zRank = output.rankOf();
-
-  auto condShape = condition.shapeOf();
-  auto xShape = x.shapeOf();
-  auto yShape = y.shapeOf();
-  auto zShape = output.shapeOf();
-
-  auto condStride = shape::stride(condition.shapeInfo());
-  auto xStride = shape::stride(x.shapeInfo());
-  auto yStride = shape::stride(y.shapeInfo());
-  auto zStride = shape::stride(output.shapeInfo());
-
-  bool sameShapes = condition.isSameShape(x) && x.isSameShape(y) && x.isSameShape(output);
-
-  for (LongType i = 0; i < zLen; i++) {
-    LongType zCoords[SD_MAX_RANK];
-    LongType zOffset, condOffset, xOffset, yOffset;
-
-    INDEX2COORDS(i, zRank, zShape, zCoords);
-    COORDS2INDEX(zRank, zStride, zCoords, zOffset);
-
-    if (sameShapes) {
-      // Fast path: all arrays have same shape
-      COORDS2INDEX(condRank, condStride, zCoords, condOffset);
-      COORDS2INDEX(xRank, xStride, zCoords, xOffset);
-      COORDS2INDEX(yRank, yStride, zCoords, yOffset);
-    } else {
-      // Slow path: handle broadcasting
-      LongType condCoords[SD_MAX_RANK];
-      LongType xCoords[SD_MAX_RANK];
-      LongType yCoords[SD_MAX_RANK];
-
-      // Map z coordinates to each input with broadcasting
-      for (LongType d = 0; d < zRank; d++) {
-        LongType condDim = d - (zRank - condRank);
-        LongType xDim = d - (zRank - xRank);
-        LongType yDim = d - (zRank - yRank);
-
-        if (condDim >= 0 && condDim < condRank) {
-          condCoords[condDim] = (condShape[condDim] == 1) ? 0 : zCoords[d];
-        }
-        if (xDim >= 0 && xDim < xRank) {
-          xCoords[xDim] = (xShape[xDim] == 1) ? 0 : zCoords[d];
-        }
-        if (yDim >= 0 && yDim < yRank) {
-          yCoords[yDim] = (yShape[yDim] == 1) ? 0 : zCoords[d];
-        }
-      }
-
-      COORDS2INDEX(condRank, condStride, condCoords, condOffset);
-      COORDS2INDEX(xRank, xStride, xCoords, xOffset);
-      COORDS2INDEX(yRank, yStride, yCoords, yOffset);
-    }
-
-    // Select x or y based on condition
-    bool condVal = evaluateConditionValue(condition, condOffset);
-    if (output.isR()) {
-#ifdef HAS_DOUBLE
-      output.p(zOffset, condVal ? x.e<double>(xOffset) : y.e<double>(yOffset));
-#elif defined(HAS_FLOAT32)
-      output.p(zOffset, condVal ? x.e<float>(xOffset) : y.e<float>(yOffset));
-#endif
-    } else {
-      output.p(zOffset, condVal ? x.e<LongType>(xOffset) : y.e<LongType>(yOffset));
-    }
-  }
-
-  output.syncToDevice();
+  NDArray::preparePrimaryUse({&output}, {&condition, &x, &y});
+  BUILD_DOUBLE_SELECTOR(condition.dataType(), x.dataType(), whereElementWiseTyped, (condition, x, y, output),
+                        SD_COMMON_TYPES, SD_COMMON_TYPES);
+  NDArray::registerPrimaryUse({&output}, {&condition, &x, &y});
 }
 
 //////////////////////////////////////////////////////////////////////////

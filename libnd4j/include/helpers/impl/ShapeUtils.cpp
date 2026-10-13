@@ -165,17 +165,26 @@ std::vector<LongType> ShapeUtils::evalShapeForTensorDot(NDArray* a, NDArray* b,
 LongType* ShapeUtils::evalReduceShapeInfoEmpty(const char order, std::vector<LongType>* dimsToExclude,
                                                LongType* shapeInfo, const DataType dataType,
                                                const bool keepDims, memory::Workspace* workspace) {
-  if (dimsToExclude->size() == 0) {  // return copy of input shape
-    LongType* outShapeInfo = ShapeBuilders::copyShapeInfoAndType(shapeInfo, dataType, true, workspace);
-    auto ret = ConstantShapeHelper::getInstance().bufferForShapeInfo(outShapeInfo)->primary();
-    delete[] outShapeInfo;
-    return ret;
-  }
-
   const LongType rank = shape::rank(shapeInfo);
   LongType* outShapeInfo = nullptr;
 
-  if (static_cast<sd::LongType>(dimsToExclude->size()) == rank) {  // return scalar or shape filled with unities
+  // dimsToExclude->size() == 0 means "no axis argument was given at all" -> reduce
+  // over ALL dimensions, exactly like the non-empty-input overload of
+  // evalReduceShapeInfo() below (dimsToExclude->size() == 0 there also means
+  // "reduce all" -> scalar/all-ones). This must NOT be confused with the ONNX/TF
+  // "explicit empty axis TENSOR means noop_with_empty_axes passthrough" semantic:
+  // only reduceMean.cpp and reduce_logsumexp.cpp still intercept that case inside
+  // their own exec()/shape fn, early-returning a copy of the input before ever
+  // calling evalReduceShapeInfo/evalReduceShapeInfoEmpty. The other declarable
+  // reductions (reduce_sum.cpp, reduce_max.cpp, reduce_min.cpp, reduce_prod.cpp,
+  // reduce_norm1.cpp, reduce_norm2.cpp) were migrated (D7) to reduce all
+  // dimensions at the native level instead, matching the ONNX default; their TF
+  // no-op case is now resolved at the import layer instead (TensorflowReduceOps.kt's
+  // TFReduceSum/TFReduceMax/TFReduceMin/TFReduceProd emit sd.identity() directly).
+  // This function is only ever reached with a genuinely empty dimsToExclude when
+  // no axis was supplied at all (block.width() == 1, no iArgs), so it must agree
+  // with the size()==rank case directly below -- both mean "reduce everything".
+  if (dimsToExclude->size() == 0 || static_cast<sd::LongType>(dimsToExclude->size()) == rank) {  // return scalar or shape filled with unities
 
     if (!keepDims)
       outShapeInfo = ShapeBuilders::createScalarShapeInfo(dataType, workspace);
@@ -189,8 +198,11 @@ LongType* ShapeUtils::evalReduceShapeInfoEmpty(const char order, std::vector<Lon
     if (keepDims) {
       outShape.assign(shapeInfo + 1, shapeInfo + 1 + rank);
       for (const auto dim : *dimsToExclude) {
-        // FIX: Preserve zero dimensions - reducing over an empty dimension should keep it empty
-        outShape[dim] = outShape[dim] == 0 ? 0 : 1;
+        // Reducing a (possibly zero-extent) axis with keepDims always collapses
+        // it to extent 1, exactly like NumPy/ONNX/TF. A zero-extent reduced axis
+        // is NOT preserved as 0: the reduction still executes (writing the op's
+        // identity value into the surviving slot), so the output axis is 1, not 0.
+        outShape[dim] = 1;
       }
     } else {
       for (LongType i = 0, j = 0; i < rank; ++i) {
@@ -333,8 +345,9 @@ LongType* ShapeUtils::evalReduceShapeInfo(const char order, std::vector<LongType
     for (LongType i = 0; i < rank; ++i) {
       if (std::binary_search(dimsToExclude->begin(), dimsToExclude->end(),
                              i))  // dimsToExclude is already sorted after shape::checkDimensions() has been applied
-        // FIX: Preserve zero dimensions - reducing over an empty dimension should keep it empty
-        newShapeInfo[i + 1] = shapeInfo[i + 1] == 0 ? 0 : 1;
+        // Reducing a (possibly zero-extent) axis with keepDims always collapses it
+        // to extent 1 -- see evalReduceShapeInfoEmpty() above for the full rationale.
+        newShapeInfo[i + 1] = 1;
       else
         newShapeInfo[i + 1] = shapeInfo[i + 1];
     }

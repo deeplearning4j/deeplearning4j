@@ -28,7 +28,9 @@
 // Optimization patterns drawn from cuLA (la_decode.py):
 //   1. State is tiled in the V-dimension; each block handles one (batch, head) pair.
 //   2. Warp butterfly shuffle reduction accumulates the q·state[v,:] dot product.
-//   3. __expf() is used for all exponentials (maps to ~4 ULP hardware instruction).
+//   3. The per-head decay uses sd::math::sd_exp, the same clamped exponential as
+//      the eager CPU helper: decay rates are unbounded, so the approximate
+//      __expf intrinsic (error grows with |x|) would not match eager.
 //   4. State is always float32 regardless of input dtype to prevent precision
 //      degradation from accumulating across decode steps.
 //   5. __launch_bounds__ hints to the compiler for register allocation.
@@ -43,9 +45,9 @@
 
 #include <cuda_runtime.h>
 #include <helpers/DebugHelper.h>
+#include <helpers/PointersManager.h>
 #include <array/NDArray.h>
 #include <math/templatemath.h>
-#include <math/cuda_fast_math.h>
 #include <memory/cuda/CudaMemoryPool.h>
 #include <types/float16.h>
 #include <ops/declarable/helpers/linear_attention_decode.h>
@@ -134,10 +136,12 @@ SD_KERNEL __launch_bounds__(LA_BLOCK_SIZE, 2) void linearAttentionDecodeKernel(
 
     // -----------------------------------------------------------------
     // Per-head decay scalar: decay = exp(-decayRates[h]).
-    // Using __expf for the fast hardware path (~4 ULP, ~5x faster).
+    // decayRates are unbounded, so this is sd_exp (clamped to [-88, 88]),
+    // matching linear_attention_decode.cpp; it runs once per block, so the
+    // accurate path costs nothing measurable.
     // State is always float32 by design; decay stays float.
     // -----------------------------------------------------------------
-    const float decay = __expf(-decayRates[h]);
+    const float decay = sd::math::sd_exp<float, float>(-decayRates[h]);
 
     // -----------------------------------------------------------------
     // Shared memory for warp-leader partial sums during block reduction.
@@ -302,7 +306,9 @@ void linearAttentionDecode(
     NDArray::prepareSpecialUse({output, state}, {query, key, value, decayRates});
 
     auto stream   = context->getCudaStream();
-    int  deviceId = sd::AffinityManager::currentDeviceId();
+    // Float32 state scratch: stream-ordered on the launch stream (capture workspace under
+    // capture), released when the manager leaves scope.
+    PointersManager manager(context, "linearAttentionDecode");
 
     // Determine whether we need a float32 temporary for the state.
     // If state is already FLOAT32, operate directly in-place.
@@ -313,10 +319,7 @@ void linearAttentionDecode(
     if (stateIsFloat32) {
         workingState = reinterpret_cast<float*>(state->specialBuffer());
     } else {
-        // Allocate float32 scratch via pool (stream-ordered, no sync required).
-        workingState = reinterpret_cast<float*>(
-            sd::memory::CudaMemoryPool::getInstance().allocate(
-                stateElems * sizeof(float), deviceId, *stream));
+        workingState = reinterpret_cast<float*>(manager.allocateDevMem(stateElems * sizeof(float)));
 
         // Convert in-typed state to float32.
         const int initBlocks = static_cast<int>((stateElems + 255) / 256);
@@ -396,10 +399,8 @@ void linearAttentionDecode(
                 reinterpret_cast<double*>(state->specialBuffer()),
                 stateElems);
         }
-
-        // Return scratch to the pool.
-        sd::memory::CudaMemoryPool::getInstance().free(workingState, deviceId, *stream);
     }
+    DebugHelper::checkErrorCode(stream, "linearAttentionDecode failed");
 
     NDArray::registerSpecialUse({output, state}, {query, key, value, decayRates});
 }

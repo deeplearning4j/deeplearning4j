@@ -26,13 +26,12 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.nd4j.common.primitives.Pair;
 import org.nd4j.common.tests.tags.NativeTag;
 import org.nd4j.common.tests.tags.TagNames;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
 
-import java.lang.reflect.Field;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -129,11 +128,10 @@ public class BatchedInferenceObservableTest extends BaseDL4JTest {
             observable.addInput(new INDArray[]{t0.reshape(1, t0.length()), t1.reshape(1, t1.length())}, null);
         }
 
-        Field f = BatchedInferenceObservable.class.getDeclaredField("outputBatchInputArrays");
-        f.setAccessible(true);
-        List<int[]> l = new ArrayList<>();
-        l.add(new int[]{0,31});
-        f.set(observable, l);
+        // Batching the 32 same-shaped inputs records the single input range [0, 31] that
+        // setOutputBatches uses to split the batched output back per input.
+        List<Pair<INDArray[], INDArray[]>> batches = observable.getInputBatches();
+        assertEquals(1, batches.size());
 
         observable.setCounter(32);
         observable.setOutputBatches(Collections.singletonList(new INDArray[]{output0, output1}));

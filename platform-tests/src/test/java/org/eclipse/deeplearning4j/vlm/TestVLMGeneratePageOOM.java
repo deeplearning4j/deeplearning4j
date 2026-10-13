@@ -34,8 +34,8 @@ import static org.junit.jupiter.api.Assertions.*;
 @TestMethodOrder(MethodOrderer.OrderAnnotation.class)
 public class TestVLMGeneratePageOOM {
 
-    private static final File MODEL_DIR = new File(
-            System.getProperty("user.home") + "/.kompile/models/vlm/smoldocling-256m-pipeline");
+    private static final File MODEL_DIR = new File(System.getProperty("vlm.test.modelDir",
+            System.getProperty("user.home") + "/.kompile/models/vlm/smoldocling-256m"));
     private static final int TARGET_SIZE = 512;
     private static final int MAX_NEW_TOKENS = 50;
 
@@ -44,7 +44,7 @@ public class TestVLMGeneratePageOOM {
     @BeforeAll
     public static void setup() throws Exception {
         Assumptions.assumeTrue(MODEL_DIR.isDirectory(),
-                "Model dir not found: " + MODEL_DIR + " — skip test");
+                "Model dir not found: " + MODEL_DIR + " (set -Dvlm.test.modelDir) — skip test");
 
         logGpuMemory("Before model load");
         log.info("Loading VisionLanguageModel from {}", MODEL_DIR);
@@ -60,7 +60,8 @@ public class TestVLMGeneratePageOOM {
 
     private static void logGpuMemory(String label) {
         try {
-            var nativeOps = org.nd4j.nativeblas.NativeOpsHolder.getInstance().getDeviceNativeOps();
+            // Nd4j first: NativeOpsHolder cannot initialize before the Nd4j backend has loaded.
+            var nativeOps = Nd4j.getNativeOps();
             int numDevices = Nd4j.getAffinityManager().getNumberOfDevices();
             for (int d = 0; d < numDevices; d++) {
                 long freeMem = nativeOps.getDeviceFreeMemory(d);
@@ -117,10 +118,10 @@ public class TestVLMGeneratePageOOM {
                 results[0].getGeneratedTokenCount(),
                 results[0].getText(),
                 results[0].getFinishReason());
-        log.info("Page 1 timing: firstTokenLatency={}ms, totalTime={}ms, {:.1f} tok/s",
+        log.info("Page 1 timing: firstTokenLatency={}ms, totalTime={}ms, {} tok/s",
                 results[0].getFirstTokenLatencyMs(),
                 results[0].getGenerationTimeMs(),
-                results[0].getTokensPerSecond());
+                String.format("%.1f", results[0].getTokensPerSecond()));
 
         // Reset sessions like VlmDocumentPipeline does
         vlm.resetSessions();

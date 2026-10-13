@@ -22,6 +22,7 @@ package org.eclipse.deeplearning4j.nd4j.linalg.workspace;
 
 import lombok.extern.slf4j.Slf4j;
 import lombok.val;
+import org.bytedeco.javacpp.Pointer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
@@ -49,8 +50,11 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.factory.Nd4jBackend;
+import org.nd4j.linalg.ops.transforms.Transforms;
+import org.nd4j.nativeblas.NativeOps;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -74,6 +78,11 @@ public class WorkspaceInferenceSessionTest extends BaseNd4jTestWithBackends {
         return 'c';
     }
 
+    // Graphs a test created. Closing one frees its sessions and DSP plans, and each plan holds
+    // its own cuBLAS workspace on the device: left open, they ran the GPU out of memory part-way
+    // through this class.
+    private final List<SameDiff> graphs = new ArrayList<>();
+
     @BeforeEach
     public void setUp() {
         Nd4j.getWorkspaceManager().destroyAllWorkspacesForCurrentThread();
@@ -81,8 +90,22 @@ public class WorkspaceInferenceSessionTest extends BaseNd4jTestWithBackends {
 
     @AfterEach
     public void tearDown() {
-        Nd4j.getMemoryManager().setCurrentWorkspace(null);
-        Nd4j.getWorkspaceManager().destroyAllWorkspacesForCurrentThread();
+        try {
+            for (SameDiff sd : graphs) {
+                sd.close();
+            }
+        } finally {
+            graphs.clear();
+            Nd4j.getMemoryManager().setCurrentWorkspace(null);
+            Nd4j.getWorkspaceManager().destroyAllWorkspacesForCurrentThread();
+        }
+    }
+
+    /** Creates a graph that {@link #tearDown()} closes. */
+    private SameDiff newGraph() {
+        SameDiff sd = SameDiff.create();
+        graphs.add(sd);
+        return sd;
     }
 
     // ========================================================================
@@ -92,7 +115,7 @@ public class WorkspaceInferenceSessionTest extends BaseNd4jTestWithBackends {
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testBasicSameDiffWithWorkspace(Nd4jBackend backend) {
-        SameDiff sd = SameDiff.create();
+        SameDiff sd = newGraph();
         SDVariable a = sd.placeHolder("a", DataType.FLOAT, -1, 4);
         SDVariable b = sd.placeHolder("b", DataType.FLOAT, -1, 4);
         SDVariable sum = a.add("sum", b);
@@ -119,13 +142,13 @@ public class WorkspaceInferenceSessionTest extends BaseNd4jTestWithBackends {
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testWorkspaceVsDefaultOutputsMatch(Nd4jBackend backend) {
-        SameDiff sdDefault = SameDiff.create();
+        SameDiff sdDefault = newGraph();
         SDVariable a1 = sdDefault.placeHolder("a", DataType.FLOAT, -1, 4);
         SDVariable b1 = sdDefault.placeHolder("b", DataType.FLOAT, -1, 4);
         SDVariable sum1 = a1.add("sum", b1);
         SDVariable result1 = sum1.mul("result", a1);
 
-        SameDiff sdWorkspace = SameDiff.create();
+        SameDiff sdWorkspace = newGraph();
         SDVariable a2 = sdWorkspace.placeHolder("a", DataType.FLOAT, -1, 4);
         SDVariable b2 = sdWorkspace.placeHolder("b", DataType.FLOAT, -1, 4);
         SDVariable sum2 = a2.add("sum", b2);
@@ -154,7 +177,7 @@ public class WorkspaceInferenceSessionTest extends BaseNd4jTestWithBackends {
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testWorkspaceOutputArraysSurviveScope(Nd4jBackend backend) {
-        SameDiff sd = SameDiff.create();
+        SameDiff sd = newGraph();
         SDVariable input = sd.placeHolder("input", DataType.FLOAT, -1, 4);
         SDVariable doubled = input.mul("doubled", 2.0);
 
@@ -226,7 +249,7 @@ public class WorkspaceInferenceSessionTest extends BaseNd4jTestWithBackends {
                 .policySpill(SpillPolicy.REALLOCATE)
                 .build();
 
-        SameDiff sd = SameDiff.create();
+        SameDiff sd = newGraph();
         SDVariable input = sd.placeHolder("input", DataType.FLOAT, -1, 4);
         SDVariable out = input.add("out", 1.0);
 
@@ -337,7 +360,7 @@ public class WorkspaceInferenceSessionTest extends BaseNd4jTestWithBackends {
         // This simulates a production scenario where workspace size is known upfront
         long workspaceSize = 256L * 1024 * 1024; // 256MB
 
-        SameDiff sd = SameDiff.create();
+        SameDiff sd = newGraph();
         SDVariable input = sd.placeHolder("input", DataType.FLOAT, -1, 1024);
         SDVariable w1 = sd.var("w1", Nd4j.randn(DataType.FLOAT, 1024, 2048));
         SDVariable w2 = sd.var("w2", Nd4j.randn(DataType.FLOAT, 2048, 1024));
@@ -367,7 +390,7 @@ public class WorkspaceInferenceSessionTest extends BaseNd4jTestWithBackends {
         // Test that workspace handles varying batch sizes across inference calls.
         // First call with batch=1, then batch=32, then back to batch=1.
         // This exercises the REALLOCATE spill path and learning.
-        SameDiff sd = SameDiff.create();
+        SameDiff sd = newGraph();
         SDVariable input = sd.placeHolder("input", DataType.FLOAT, -1, 64);
         SDVariable w = sd.var("w", Nd4j.randn(DataType.FLOAT, 64, 64));
         SDVariable out = sd.mmul("out", input, w);
@@ -398,7 +421,7 @@ public class WorkspaceInferenceSessionTest extends BaseNd4jTestWithBackends {
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testAutoRegressiveInferenceWithWorkspace(Nd4jBackend backend) {
-        SameDiff sd = SameDiff.create();
+        SameDiff sd = newGraph();
         SDVariable input = sd.placeHolder("input", DataType.FLOAT, -1, 8);
         SDVariable w = sd.var("w", Nd4j.randn(DataType.FLOAT, 8, 8));
         SDVariable mm = sd.mmul("mm", input, w);
@@ -431,7 +454,7 @@ public class WorkspaceInferenceSessionTest extends BaseNd4jTestWithBackends {
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testWorkspaceIntermediateArraysRecycled(Nd4jBackend backend) {
         // Create a graph with many intermediate nodes to exercise workspace recycling
-        SameDiff sd = SameDiff.create();
+        SameDiff sd = newGraph();
         SDVariable input = sd.placeHolder("input", DataType.FLOAT, -1, 16);
         SDVariable current = input;
         for (int i = 0; i < 20; i++) {
@@ -493,7 +516,7 @@ public class WorkspaceInferenceSessionTest extends BaseNd4jTestWithBackends {
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testWorkspaceWithMultipleOutputs(Nd4jBackend backend) {
-        SameDiff sd = SameDiff.create();
+        SameDiff sd = newGraph();
         SDVariable input = sd.placeHolder("input", DataType.FLOAT, -1, 4);
         SDVariable added = input.add("added", 1.0);
         SDVariable multiplied = input.mul("multiplied", 2.0);
@@ -524,7 +547,7 @@ public class WorkspaceInferenceSessionTest extends BaseNd4jTestWithBackends {
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testEnableWorkspaceMode(Nd4jBackend backend) {
-        SameDiff sd = SameDiff.create();
+        SameDiff sd = newGraph();
         SDVariable input = sd.placeHolder("input", DataType.FLOAT, 2, 3);
         SDVariable out = input.add("out", 1.0);
 
@@ -572,18 +595,26 @@ public class WorkspaceInferenceSessionTest extends BaseNd4jTestWithBackends {
                 .build();
 
         WorkspaceSessionMemMgr mgr = new WorkspaceSessionMemMgr(config);
-        InferenceSession session = new InferenceSession(sd, mgr);
+        try {
+            // output() runs on the graph's own per-thread session, so a session constructed beside
+            // the graph is never used: bind the factory to make output() run in this workspace.
+            sd.bindInferenceFactory(graph -> new InferenceSession(graph, mgr));
 
-        // Run 50 cycles to verify CUDA memory is properly recycled
-        for (int i = 0; i < 50; i++) {
-            Map<String, INDArray> ph = new HashMap<>();
-            ph.put("input", Nd4j.randn(DataType.FLOAT, 8, 256));
-            Map<String, INDArray> result = sd.output(ph, "out");
+            // Run 50 cycles to verify CUDA memory is properly recycled
+            for (int i = 0; i < 50; i++) {
+                Map<String, INDArray> ph = new HashMap<>();
+                ph.put("input", Nd4j.randn(DataType.FLOAT, 8, 256));
+                Map<String, INDArray> result = sd.output(ph, "out");
 
-            INDArray output = result.get("out");
-            assertNotNull(output, "Output null at CUDA cycle " + i);
-            assertFalse(output.wasClosed(), "Output closed at CUDA cycle " + i);
-            assertArrayEquals(new long[]{8, 256}, output.shape());
+                INDArray output = result.get("out");
+                assertNotNull(output, "Output null at CUDA cycle " + i);
+                assertFalse(output.wasClosed(), "Output closed at CUDA cycle " + i);
+                assertArrayEquals(new long[]{8, 256}, output.shape());
+            }
+        } finally {
+            // The graph's session allocates from mgr, so the graph closes first.
+            sd.close();
+            mgr.close();
         }
     }
 
@@ -595,7 +626,7 @@ public class WorkspaceInferenceSessionTest extends BaseNd4jTestWithBackends {
 
         // Verify host/device pointer correctness within workspace-backed inference.
         // This catches the bug where workspace arrays have stale device buffers.
-        SameDiff sd = SameDiff.create();
+        SameDiff sd = newGraph();
         SDVariable input = sd.placeHolder("input", DataType.FLOAT, -1, 100);
         SDVariable doubled = input.mul("doubled", 2.0);
         SDVariable summed = doubled.sum("summed");
@@ -676,7 +707,7 @@ public class WorkspaceInferenceSessionTest extends BaseNd4jTestWithBackends {
 
         // Create a graph and run inference on different devices via thread affinity.
         // Each thread gets its own workspace and device.
-        SameDiff sd = SameDiff.create();
+        SameDiff sd = newGraph();
         SDVariable input = sd.placeHolder("input", DataType.FLOAT, -1, 32);
         SDVariable w = sd.var("w", Nd4j.randn(DataType.FLOAT, 32, 32));
         SDVariable out = sd.mmul("out", input, w);
@@ -866,7 +897,7 @@ public class WorkspaceInferenceSessionTest extends BaseNd4jTestWithBackends {
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testWorkspaceFactoryThreadSafety(Nd4jBackend backend) throws Exception {
-        SameDiff sd = SameDiff.create();
+        SameDiff sd = newGraph();
         SDVariable input = sd.placeHolder("input", DataType.FLOAT, -1, 4);
         SDVariable w = sd.var("w", Nd4j.randn(DataType.FLOAT, 4, 4));
         SDVariable out = sd.mmul("out", input, w);
@@ -1107,11 +1138,11 @@ public class WorkspaceInferenceSessionTest extends BaseNd4jTestWithBackends {
     public void testNativeWorkspaceCreateDestroyCycle(Nd4jBackend backend) {
         // Minimal test: just create and destroy native workspaces in a loop
         // to isolate whether the crash is in CudaMemoryPool or elsewhere
-        org.nd4j.nativeblas.NativeOps nativeOps = org.nd4j.nativeblas.NativeOpsHolder.getInstance().getDeviceNativeOps();
+        NativeOps nativeOps = Nd4j.getNativeOps();
         for (int i = 0; i < 10; i++) {
             log.info("Native workspace cycle {}", i);
             Nd4j.getExecutioner().commit();
-            org.bytedeco.javacpp.Pointer wsPtr = nativeOps.createNativeWorkspace(1024L * 1024);
+            Pointer wsPtr = nativeOps.createNativeWorkspace(1024L * 1024);
             assertNotNull(wsPtr, "Native workspace should not be null at cycle " + i);
             assertFalse(wsPtr.isNull(), "Native workspace pointer should not be null at cycle " + i);
 
@@ -1130,10 +1161,10 @@ public class WorkspaceInferenceSessionTest extends BaseNd4jTestWithBackends {
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testNativeWorkspaceWithNd4jOps(Nd4jBackend backend) {
         // Test native workspace create/destroy alongside ND4J operations
-        org.nd4j.nativeblas.NativeOps nativeOps = org.nd4j.nativeblas.NativeOpsHolder.getInstance().getDeviceNativeOps();
+        NativeOps nativeOps = Nd4j.getNativeOps();
         for (int i = 0; i < 10; i++) {
             log.info("Native workspace + ND4J ops cycle {}", i);
-            org.bytedeco.javacpp.Pointer wsPtr = nativeOps.createNativeWorkspace(1024L * 1024);
+            Pointer wsPtr = nativeOps.createNativeWorkspace(1024L * 1024);
             assertNotNull(wsPtr);
 
             // Do some ND4J operations while native workspace exists
@@ -1144,12 +1175,16 @@ public class WorkspaceInferenceSessionTest extends BaseNd4jTestWithBackends {
 
             // Run SameDiff too
             SameDiff sd = SameDiff.create();
-            SDVariable input = sd.placeHolder("input", DataType.FLOAT, -1, 4);
-            SDVariable out = input.add("out", 1.0);
-            Map<String, INDArray> ph = new HashMap<>();
-            ph.put("input", Nd4j.zeros(DataType.FLOAT, 2, 4));
-            Map<String, INDArray> result = sd.output(ph, "out");
-            assertEquals(1.0f, result.get("out").getFloat(0, 0), 1e-5f);
+            try {
+                SDVariable input = sd.placeHolder("input", DataType.FLOAT, -1, 4);
+                SDVariable out = input.add("out", 1.0);
+                Map<String, INDArray> ph = new HashMap<>();
+                ph.put("input", Nd4j.zeros(DataType.FLOAT, 2, 4));
+                Map<String, INDArray> result = sd.output(ph, "out");
+                assertEquals(1.0f, result.get("out").getFloat(0, 0), 1e-5f);
+            } finally {
+                sd.close();
+            }
 
             Nd4j.getExecutioner().commit();
             nativeOps.destroyNativeWorkspace(wsPtr);
@@ -1164,7 +1199,7 @@ public class WorkspaceInferenceSessionTest extends BaseNd4jTestWithBackends {
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testWorkspaceWithEmptyArrays(Nd4jBackend backend) {
-        SameDiff sd = SameDiff.create();
+        SameDiff sd = newGraph();
         SDVariable input = sd.placeHolder("input", DataType.FLOAT, -1, 4);
         SDVariable out = input.add("out", 1.0);
 
@@ -1234,7 +1269,7 @@ public class WorkspaceInferenceSessionTest extends BaseNd4jTestWithBackends {
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testViewSafetyWithWorkspace(Nd4jBackend backend) {
         // Graph with reshape/slice producing views - verify outputs aren't views after workspace cycling
-        SameDiff sd = SameDiff.create();
+        SameDiff sd = newGraph();
         SDVariable input = sd.placeHolder("input", DataType.FLOAT, -1, 8);
         SDVariable reshaped = sd.reshape("reshaped", input, -1, 2, 4);
         SDVariable sliced = sd.slice("sliced", reshaped, new int[]{0, 0, 0}, new int[]{-1, 1, 4});
@@ -1312,7 +1347,7 @@ public class WorkspaceInferenceSessionTest extends BaseNd4jTestWithBackends {
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testAutoRegressiveWithViewOps(Nd4jBackend backend) {
         // Autoregressive loop with view-producing ops (reshape, slice)
-        SameDiff sd = SameDiff.create();
+        SameDiff sd = newGraph();
         SDVariable input = sd.placeHolder("input", DataType.FLOAT, 1, 8);
         SDVariable w = sd.var("w", Nd4j.randn(DataType.FLOAT, 8, 8));
         SDVariable mm = sd.mmul("mm", input, w);
@@ -1345,7 +1380,7 @@ public class WorkspaceInferenceSessionTest extends BaseNd4jTestWithBackends {
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testDisableWorkspaceMode(Nd4jBackend backend) {
-        SameDiff sd = SameDiff.create();
+        SameDiff sd = newGraph();
         SDVariable input = sd.placeHolder("input", DataType.FLOAT, 2, 3);
         SDVariable out = input.add("out", 1.0);
 
@@ -1361,5 +1396,93 @@ public class WorkspaceInferenceSessionTest extends BaseNd4jTestWithBackends {
 
         assertNotNull(output);
         assertEquals(2.0f, output.getFloat(0, 0), 1e-5);
+    }
+
+    // ========================================================================
+    // Standard path with the array cache enabled
+    // ========================================================================
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testStandardPathKeepsSessionWorkspaceWhenArrayCacheEnabled(Nd4jBackend backend) {
+        // ArrayCacheMemoryMgr's cache flag is process-wide: a DSP session on an array-cache
+        // manager turns it on for every session in the JVM. The standard path's end-of-call
+        // cleanup then closed a workspace-backed manager too, destroying the session workspace
+        // the outputs were still attached to before output() could detach them, and the
+        // native workspace for good.
+        boolean cacheWasEnabled = ArrayCacheMemoryMgr.isCacheEnabled();
+        WorkspaceSessionMemMgr mgr = new WorkspaceSessionMemMgr(1024 * 1024);
+        SameDiff sd = SameDiff.create();
+        try {
+            ArrayCacheMemoryMgr.setEnableCache(true);
+            SDVariable input = sd.placeHolder("input", DataType.FLOAT, 2, 4);
+            INDArray weights = Nd4j.linspace(DataType.FLOAT, -1.0, 0.125, 16).reshape(4, 4);
+            SDVariable w = sd.var("w", weights);
+            sd.nn.relu("out", sd.mmul("mm", input, w), 0);
+            sd.bindInferenceFactory(graph -> new InferenceSession(graph, mgr));
+            // Keep this instance on executeOperations(): without auto-compile there is no plan.
+            sd.setDspAutoCompileEnabled(false);
+
+            Pointer nativeWorkspace = mgr.getNativeWorkspacePointer();
+            assertNotNull(nativeWorkspace, "Session manager created no native workspace");
+            for (int i = 0; i < 5; i++) {
+                INDArray in = Nd4j.linspace(DataType.FLOAT, -1.0 + i, 0.25, 8).reshape(2, 4);
+                INDArray expected = Transforms.relu(in.mmul(weights));
+                INDArray output = sd.output(Collections.singletonMap("input", in), "out").get("out");
+
+                assertNotNull(output, "Output null at call " + i);
+                assertFalse(output.isAttached(), "Output attached at call " + i);
+                assertEquals(expected, output, "Output mismatch at call " + i);
+                assertSame(output, sd.getArrForVarName("out"), "getArr() and output() disagree at call " + i);
+                assertSame(nativeWorkspace, mgr.getNativeWorkspacePointer(),
+                        "Native workspace destroyed by call " + i);
+                assertTrue(Nd4j.getWorkspaceManager().checkIfWorkspaceExists(mgr.getWorkspaceId()),
+                        "Session workspace destroyed by call " + i);
+            }
+        } finally {
+            ArrayCacheMemoryMgr.setEnableCache(cacheWasEnabled);
+            sd.close();
+            mgr.close();
+        }
+    }
+
+    // ========================================================================
+    // Binding an inference factory
+    // ========================================================================
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testBindInferenceFactoryAppliesToThreadWithSession(Nd4jBackend backend) {
+        // A thread keeps its inference session for the life of the SameDiff instance. Binding a
+        // factory used to replace only the field, so a thread that already had a session (one
+        // that had run inference, or had associated a variable array) never used the bound
+        // factory.
+        WorkspaceSessionMemMgr mgr = new WorkspaceSessionMemMgr(1024 * 1024);
+        SameDiff sd = SameDiff.create();
+        try {
+            SDVariable input = sd.placeHolder("input", DataType.FLOAT, 2, 4);
+            INDArray weights = Nd4j.linspace(DataType.FLOAT, -1.0, 0.125, 16).reshape(4, 4);
+            SDVariable w = sd.var("w", weights);
+            assertTrue(sd.getSessions().isEmpty(), "Associating a variable array created an inference session");
+            sd.mmul("out", input, w);
+
+            INDArray in = Nd4j.linspace(DataType.FLOAT, -1.0, 0.25, 8).reshape(2, 4);
+            INDArray expected = in.mmul(weights);
+            INDArray firstOut = sd.output(Collections.singletonMap("input", in), "out").get("out");
+            InferenceSession first = sd.getSessions().get(Thread.currentThread().getId());
+            assertNotNull(first, "Inference created no session for this thread");
+
+            sd.bindInferenceFactory(graph -> new InferenceSession(graph, mgr));
+            assertEquals(expected, firstOut, "Closing the previous factory's session changed an output the caller holds");
+
+            INDArray secondOut = sd.output(Collections.singletonMap("input", in), "out").get("out");
+            InferenceSession bound = sd.getSessions().get(Thread.currentThread().getId());
+            assertNotSame(first, bound, "bindInferenceFactory left the thread on the previous factory's session");
+            assertSame(mgr, bound.getMmgr(), "The thread's session does not use the bound factory's memory manager");
+            assertEquals(expected, secondOut, "Output mismatch after binding the factory");
+        } finally {
+            sd.close();
+            mgr.close();
+        }
     }
 }

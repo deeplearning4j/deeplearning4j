@@ -26,19 +26,18 @@ import org.nd4j.linalg.api.blas.params.MMulTranspose;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.executioner.DefaultOpExecutioner;
-import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
 import org.nd4j.linalg.api.ops.executioner.OpExecutionerUtil;
 import org.nd4j.linalg.api.ops.impl.reduce.Mmul;
 import org.nd4j.linalg.exception.ND4JArraySizeException;
 import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.linalg.profiler.ProfilerConfig;
 
 public abstract class BaseLevel2 extends BaseLevel implements Level2 {
 
+    // The config, not the deprecated mode: setProfilingConfig leaves the mode untouched
     private static boolean isNanInfCheckEnabled() {
-        OpExecutioner.ProfilingMode mode = Nd4j.getExecutioner().getProfilingMode();
-        return mode == OpExecutioner.ProfilingMode.NAN_PANIC
-                || mode == OpExecutioner.ProfilingMode.INF_PANIC
-                || mode == OpExecutioner.ProfilingMode.ANY_PANIC;
+        ProfilerConfig config = Nd4j.getExecutioner().getProfilingConfig();
+        return config != null && (config.isCheckForNAN() || config.isCheckForINF());
     }
     /**
      * gemv computes a matrix-vector product using a general matrix and performs one of the following matrix-vector operations:

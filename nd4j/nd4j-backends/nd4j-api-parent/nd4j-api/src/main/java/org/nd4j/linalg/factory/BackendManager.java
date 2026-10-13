@@ -22,6 +22,7 @@ package org.nd4j.linalg.factory;
 
 import lombok.extern.slf4j.Slf4j;
 import org.nd4j.linalg.api.buffer.DataBuffer;
+import org.nd4j.linalg.api.concurrency.AffinityManager;
 import org.nd4j.linalg.api.device.DeviceDescriptor;
 import org.nd4j.linalg.api.device.DeviceMemoryManager;
 import org.nd4j.linalg.api.device.DeviceRoutingConfiguration;
@@ -218,11 +219,28 @@ public class BackendManager {
                 return;
             }
 
-            String execClassName = currentExecutioner.getClass().getName().toLowerCase();
-            boolean isPrimaryGpu = execClassName.contains("cuda") ||
-                    execClassName.contains("gpu") ||
-                    execClassName.contains("rocm") ||
-                    execClassName.contains("zluda");
+            // Determine GPU-ness through the canonical DeviceType model instead of
+            // guessing from the executioner's class name. Every accelerator backend
+            // (CUDA, ROCm, Vulkan, ...) already reports its real type through
+            // AffinityManager.getDeviceType(), and DeviceType.isGpu() is the single
+            // place that enumerates which types count as GPU-class — reusing it here
+            // keeps this check centralized instead of re-deriving it per backend.
+            AffinityManager affinityManager = Nd4j.getAffinityManager();
+            int numDevices = affinityManager.getNumberOfDevices();
+            boolean isPrimaryGpu = false;
+            if (numDevices > 0) {
+                List<Integer> deviceIds = affinityManager.getAvailableDeviceIds();
+                if (!deviceIds.isEmpty()) {
+                    isPrimaryGpu = affinityManager.getDeviceType(deviceIds.get(0)).isGpu();
+                } else {
+                    // The backend reports devices but didn't enumerate their ids;
+                    // ask the AffinityManager for its own notion of the current
+                    // device rather than guessing a literal index.
+                    isPrimaryGpu = affinityManager
+                            .getDeviceType(affinityManager.getDeviceForCurrentThread())
+                            .isGpu();
+                }
+            }
 
             if (!isPrimaryGpu) {
                 log.debug("Primary backend is CPU, no need for DeviceAwareOpExecutioner");
@@ -232,7 +250,6 @@ public class BackendManager {
             // Install DeviceAwareOpExecutioner for cross-device routing.
             // Multi-GPU: ops must execute on the device where data lives.
             // GPU+CPU: ops can spill to CPU when GPU is full.
-            int numDevices = Nd4j.getAffinityManager().getNumberOfDevices();
             if (numDevices > 1) {
                 // Multi-GPU: always install for cross-device op routing
                 DeviceAwareOpExecutioner.install();
@@ -1192,7 +1209,7 @@ public class BackendManager {
             log.info("    Allocated: {} MB", stats.allocated / (1024 * 1024));
             log.info("    Available: {} MB", stats.available / (1024 * 1024));
             log.info("    Cap: {} MB", stats.cap > 0 ? stats.cap / (1024 * 1024) : "unlimited");
-            log.info("    Utilization: {:.1f}%", stats.utilization * 100);
+            log.info("    Utilization: {}%", String.format("%.1f", stats.utilization * 100));
         }
 
         log.info("");

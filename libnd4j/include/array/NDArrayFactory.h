@@ -40,6 +40,12 @@ class SD_LIB_EXPORT NDArrayFactory {
   template <typename T>
   static void memcpyFromVector(void *ptr, const std::vector<T> &vector);
 
+#ifndef __JAVACPP_HACK__
+  // Wraps a buffer this factory just allocated; the returned array owns it, and the buffer is
+  // deleted if the wrap throws.
+  static NDArray *wrapOwned(DataBuffer *buffer, LongType *shapeInfo, LaunchContext *context);
+#endif
+
  public:
   template <typename T>
   static NDArray *empty_(LaunchContext *context = LaunchContext ::defaultContext());

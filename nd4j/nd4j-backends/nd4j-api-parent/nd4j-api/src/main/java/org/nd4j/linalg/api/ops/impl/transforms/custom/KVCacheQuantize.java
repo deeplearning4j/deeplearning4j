@@ -100,14 +100,13 @@ public class KVCacheQuantize extends DynamicCustomOp {
         addIArgument(quantFormat);
     }
 
-    public KVCacheQuantize(SameDiff sd, SDVariable input, int quantType, int groupSize) {
+    /**
+     * SameDiff form of {@link #KVCacheQuantize(INDArray, int, boolean)}. The native op reads INT_ARG(0) as the
+     * format and INT_ARG(1) as the row-inline flag; quantization is per row, so there is no group size argument.
+     */
+    public KVCacheQuantize(SameDiff sd, SDVariable input, int quantFormat, boolean inline) {
         super(null, sd, new SDVariable[]{input}, false);
-        addIArgument(quantType, groupSize);
-    }
-
-    public KVCacheQuantize(INDArray input, int quantType, int groupSize) {
-        super(new INDArray[]{input}, null);
-        addIArgument(quantType, groupSize);
+        addIArgument(quantFormat, inline ? 1 : 0);
     }
 
     @Override

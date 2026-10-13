@@ -23,6 +23,7 @@
 #include <helpers/DebugHelper.h>
 #include <helpers/PointersManager.h>
 #include <legacy/NativeOpExecutioner.h>
+#include <ops/declarable/OpRegistrator.h>
 #include <loops/broadcasting.h>
 #include <loops/broadcasting_bool.h>
 #include <loops/broadcasting_int.h>
@@ -56,6 +57,9 @@ void NativeOpExecutioner::execTransformSame(sd::LaunchContext* lc, int opNum, vo
                                             void* hZ, sd::LongType const* hZShapeInfo, void* dZ,
                                             sd::LongType const* dZShapeInfo, void* extraParams,
                                             sd::LongType const* tadShapeInfo, sd::LongType const* tadOffsets) {
+  if (sd::ops::OpRegistrator::getInstance().tryInvokeHelperLegacy(
+          sd::ops::platforms::LegacyOpFamily::TRANSFORM_SAME, opNum, lc,
+          hX, hXShapeInfo, dX, hZ, hZShapeInfo, dZ, extraParams)) return;
   auto stream = lc->getCudaStream();
 
   auto xRank = shape::rank(hXShapeInfo);
@@ -84,6 +88,9 @@ void NativeOpExecutioner::execTransformFloat(sd::LaunchContext *lc, int opNum, c
                                              const void *dX, const sd::LongType *dXShapeInfo, void *hZ,
                                              const sd::LongType *hZShapeInfo, void *dZ, const sd::LongType *dZShapeInfo,
                                              void *extraParams) {
+  if (sd::ops::OpRegistrator::getInstance().tryInvokeHelperLegacy(
+          sd::ops::platforms::LegacyOpFamily::TRANSFORM_FLOAT, opNum, lc,
+          hX, hXShapeInfo, dX, hZ, hZShapeInfo, dZ, extraParams)) return;
   auto stream = lc->getCudaStream();
 
   auto xRank = shape::rank(hXShapeInfo);
@@ -95,25 +102,26 @@ void NativeOpExecutioner::execTransformFloat(sd::LaunchContext *lc, int opNum, c
         "NativeOpExecutioner::execTransformFloat:: unable to execute on strings. Please write logic higher level in "
         "each op for the string data type.")
   }
-
-  if (xType != zType) {
-    THROW_EXCEPTION("NativeOpExecutioner::execTransformSame requires X & Z to have same type");
-  }
+  if (!sd::DataTypeUtils::isR(zType))
+    THROW_EXCEPTION("NativeOpExecutioner::execTransformFloat requires a floating output type");
 
   dim3 launchDims = getLaunchDims("transformScan");
-  BUILD_DOUBLE_SELECTOR(xType,xType, functions::transform::TransformFloat,
+  BUILD_DOUBLE_SELECTOR(xType,zType, functions::transform::TransformFloat,
                         ::executeTransformShaped(launchDims, stream,  opNum, dX,
                                                  dXShapeInfo, xRank,extraParams, dZ,
                                                  dZShapeInfo, zRank,
                                                  nullptr,nullptr,
                                                  nullptr,nullptr),
-                        SD_COMMON_TYPES,SD_COMMON_TYPES);
+                        SD_COMMON_TYPES,SD_FLOAT_TYPES);
 }
 
 void NativeOpExecutioner::execTransformStrict(sd::LaunchContext *lc, int opNum, const void *hX, const sd::LongType *hXShapeInfo,
                                               const void *dX, const sd::LongType *dXShapeInfo, void *hZ,
                                               const sd::LongType *hZShapeInfo, void *dZ, const sd::LongType *dZShapeInfo,
                                               void *extraParams) {
+  if (sd::ops::OpRegistrator::getInstance().tryInvokeHelperLegacy(
+          sd::ops::platforms::LegacyOpFamily::TRANSFORM_STRICT, opNum, lc,
+          hX, hXShapeInfo, dX, hZ, hZShapeInfo, dZ, extraParams)) return;
   auto stream = lc->getCudaStream();
   auto xType = sd::ArrayOptions::dataType(hXShapeInfo);
   auto zType = sd::ArrayOptions::dataType(hZShapeInfo);
@@ -123,14 +131,14 @@ void NativeOpExecutioner::execTransformStrict(sd::LaunchContext *lc, int opNum, 
         "each op for the string data type.")
   }
 
-  if (xType != zType) {
-    THROW_EXCEPTION("NativeOpExecutioner::execTransformStrict requires X & Z to have same type");
+  if (!sd::DataTypeUtils::isR(xType) || xType != zType) {
+    THROW_EXCEPTION("NativeOpExecutioner::execTransformStrict requires matching floating types");
   }
 
   dim3 launchDims = getLaunchDims("transformScan");
   BUILD_SINGLE_SELECTOR(xType, functions::transform::TransformStrict,
                         ::executeTransformShaped(launchDims, stream, opNum, dX, dXShapeInfo, shape::rank(hXShapeInfo), extraParams, dZ, dZShapeInfo, shape::rank(hZShapeInfo), nullptr, nullptr, nullptr, nullptr),
-                        SD_COMMON_TYPES);
+                        SD_FLOAT_TYPES);
 
 }
 

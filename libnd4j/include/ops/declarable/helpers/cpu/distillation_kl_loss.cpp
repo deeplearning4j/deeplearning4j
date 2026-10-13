@@ -18,6 +18,8 @@
  *  *****************************************************************************
  */
 
+#include <system/op_boilerplate.h>
+#if NOT_EXCLUDED(OP_distillation_kl_loss)
 #include <ops/declarable/helpers/distillation_kl_loss.h>
 #include <math/templatemath.h>
 #include <system/openmp_pragmas.h>
@@ -223,3 +225,4 @@ void distillationKLLossBp(NDArray* studentLogits, NDArray* teacherLogits,
 }  // namespace helpers
 }  // namespace ops
 }  // namespace sd
+#endif

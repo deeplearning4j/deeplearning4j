@@ -30,7 +30,9 @@ namespace helpers {
 template <typename T>
 static sd::Status _randomCropFunctor(graph::Context& context, NDArray* input, NDArray* shape, NDArray* output,
                                      int seed) {
-  graph::RandomGenerator rngX(context.getRng());
+  // Root state only (the node state is reseeded below); the root never advances, so no
+  // device read-back is needed.
+  graph::RandomGenerator rngX(context.randomGenerator());
   // functions::random::RandomFunction<T>::template execTransform<randomOps::UniformDistribution<T>>(rng,
   // output->buffer(), output->shapeInfo(), std::vector<T>({T(0.), shape->e(last)}).data());
   // NativeOpExecutioner::execRandom(random::UniformDistribution, rng, output->buffer(), output->shapeInfo(),

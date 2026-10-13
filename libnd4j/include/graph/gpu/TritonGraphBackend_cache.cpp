@@ -113,7 +113,10 @@ std::string TritonGraphBackend::computeDiskCacheHash(const std::string& ttirText
                                                      int numWarps, int numStages) const {
   auto& env = sd::Environment::getInstance();
   uint64_t hash = FNV1A64_OFFSET_BASIS;
-  static constexpr const char* TRITON_DISK_CACHE_ABI = "triton-disk-cache-v2";
+  // v3: FP contraction no longer reaches linked libdevice bodies, so PTX
+  // cached under v2 rounds differently and must not be reused.
+  // v4: libdevice bodies are inlined; v3 PTX still calls them as .func.
+  static constexpr const char* TRITON_DISK_CACHE_ABI = "triton-disk-cache-v4";
   mixFNV1a(hash, TRITON_DISK_CACHE_ABI, std::strlen(TRITON_DISK_CACHE_ABI));
   const char* nativeBuildInfo = buildInfo();
   if (nativeBuildInfo != nullptr) {

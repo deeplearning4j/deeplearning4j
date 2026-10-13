@@ -34,10 +34,7 @@ import org.nd4j.linalg.indexing.conditions.Conditions;
 import org.nd4j.linalg.lossfunctions.impl.LossMCXENT;
 import org.nd4j.common.tests.tags.NativeTag;
 
-import java.lang.reflect.Method;
-
 import static org.junit.jupiter.api.Assertions.*;
-import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 @NativeTag
 public class CompareAndSetIsolationTest extends BaseNd4jTestWithBackends {
@@ -69,114 +66,79 @@ public class CompareAndSetIsolationTest extends BaseNd4jTestWithBackends {
     }
 
     /**
-     * Unwrap a DeviceAwareOpExecutioner to its underlying delegate if present,
-     * otherwise return the object as-is.
-     *
-     * <p>DeviceAwareOpExecutioner is a pure delegation wrapper installed on top of the real
-     * executioner (NativeOpExecutioner on CPU, CudaExecutioner on CUDA). It does not extend
-     * the wrapped class — it only implements the OpExecutioner interface — so reflective
-     * getDeclaredMethod on the wrapper class will miss private methods declared on the delegate.
-     * This method reaches through the wrapper to return the actual executioner instance so that
-     * hierarchy-walking reflection can find methods like {@code getPointerForExtraArgs}.</p>
+     * The executioner resolves CompareAndSet's extra args from the same cached
+     * {@link CompareAndSet#extraArgsDataBuff(DataType)} buffer, but which pointer of it reaches native
+     * code is backend specific:
+     * <ul>
+     *   <li>CPU passes the realized host {@link DataBuffer#pointer()} straight to JNI (and throws when it
+     *       is uninitialized), so it must carry its element count.</li>
+     *   <li>CUDA passes the device (special) pointer of the constant buffer, which
+     *       {@link DataBuffer#platformAddress()} exposes; the host primary is a separate allocation.</li>
+     *   <li>Vulkan passes {@link DataBuffer#addressPointer()}, i.e. the host view.</li>
+     * </ul>
+     * Every backend materializes a host copy of the constant, so the host pointer is asserted
+     * everywhere. The op is then executed: the compare/set values only take effect if the marshalled
+     * extra args were read correctly.
      */
-    private static Object unwrapExecutioner(Object executioner) {
-        Class<?> cls = executioner.getClass();
-        while (cls != null) {
-            if (cls.getSimpleName().equals("DeviceAwareOpExecutioner")) {
-                try {
-                    java.lang.reflect.Field delegateField = cls.getDeclaredField("delegate");
-                    delegateField.setAccessible(true);
-                    return delegateField.get(executioner);
-                } catch (NoSuchFieldException | IllegalAccessException e) {
-                    // Could not unwrap — fall through and search as-is
-                    break;
-                }
-            }
-            cls = cls.getSuperclass();
-        }
-        return executioner;
-    }
-
-    /**
-     * Walk the class hierarchy of the given object to find a declared method with
-     * the given name and parameter types. Unlike {@link Class#getDeclaredMethod},
-     * this searches superclasses as well. If the object is a DeviceAwareOpExecutioner
-     * wrapper, it first unwraps to the underlying delegate before searching.
-     */
-    private static Method findDeclaredMethodInHierarchy(Object obj, String methodName, Class<?>... paramTypes)
-            throws NoSuchMethodException {
-        Object target = unwrapExecutioner(obj);
-        Class<?> cls = target.getClass();
-        while (cls != null) {
-            try {
-                return cls.getDeclaredMethod(methodName, paramTypes);
-            } catch (NoSuchMethodException e) {
-                cls = cls.getSuperclass();
-            }
-        }
-        throw new NoSuchMethodException("Method " + methodName + " not found in class hierarchy of "
-                + obj.getClass().getName());
-    }
-
     @Test
-    public void testNativeExecutionerResolvesCompareAndSetExtraArgsPointerForFloat() throws Exception {
+    public void testNativeExecutionerResolvesCompareAndSetExtraArgsPointerForFloat() {
         Nd4j.setDefaultDataTypes(DataType.FLOAT, DataType.FLOAT);
-        CompareAndSet op = new CompareAndSet(
-                Nd4j.create(new float[]{1.0e-7f, 0.8f, 0.2f}, new long[]{1, 3}, DataType.FLOAT),
-                1.0e-6,
-                Conditions.lessThan(1.0e-6));
+        INDArray x = Nd4j.create(new float[]{1.0e-7f, 0.8f, 0.2f}, new long[]{1, 3}, DataType.FLOAT);
+        CompareAndSet op = new CompareAndSet(x, 1.0e-6, Conditions.lessThan(1.0e-6));
 
-        OpExecutioner executioner = Nd4j.getExecutioner();
-        // Unwrap DeviceAwareOpExecutioner to reach the actual executioner that
-        // may declare getPointerForExtraArgs (NativeOpExecutioner on CPU).
-        // On CUDA, CudaExecutioner uses AtomicAllocator instead and does not have
-        // this method, so we skip gracefully.
-        Object delegate = unwrapExecutioner(executioner);
-        Method method;
-        try {
-            method = findDeclaredMethodInHierarchy(executioner, "getPointerForExtraArgs",
-                    org.nd4j.linalg.api.ops.Op.class, DataType.class);
-        } catch (NoSuchMethodException e) {
-            assumeTrue(false, "getPointerForExtraArgs not available on this backend (" +
-                    delegate.getClass().getSimpleName() + ") — CPU-only test");
-            return;
-        }
-        method.setAccessible(true);
-        Pointer pointer = (Pointer) method.invoke(delegate, op, DataType.FLOAT);
+        assertExecutionerExtraArgsPointer(op.extraArgsDataBuff(DataType.FLOAT));
 
-        assertNotNull(pointer, "NativeOpExecutioner should resolve a pointer for CompareAndSet extra args");
-        assertTrue(pointer.address() != 0L, "NativeOpExecutioner should resolve a non-zero pointer for CompareAndSet extra args");
-        assertTrue(pointer.limit() > 0, "Extra args pointer should retain element count metadata for JNI marshalling");
+        Nd4j.getExecutioner().exec(op);
+
+        assertEquals(1.0e-6f, x.getFloat(0), 1.0e-7f);
+        assertEquals(0.8f, x.getFloat(1), 1.0e-7f);
+        assertEquals(0.2f, x.getFloat(2), 1.0e-7f);
     }
 
     @Test
-    public void testNativeExecutionerResolvesCompareAndSetExtraArgsPointerForDouble() throws Exception {
+    public void testNativeExecutionerResolvesCompareAndSetExtraArgsPointerForDouble() {
         Nd4j.setDefaultDataTypes(DataType.DOUBLE, DataType.DOUBLE);
-        CompareAndSet op = new CompareAndSet(
-                Nd4j.create(new double[]{1.0, 2.0, 0.0, 4.0, 5.0}, new long[]{1, 5}, DataType.DOUBLE),
-                3.0,
-                Conditions.lessThan(2.0));
+        INDArray x = Nd4j.create(new double[]{1.0, 2.0, 0.0, 4.0, 5.0}, new long[]{1, 5}, DataType.DOUBLE);
+        CompareAndSet op = new CompareAndSet(x, 3.0, Conditions.lessThan(2.0));
 
-        OpExecutioner executioner = Nd4j.getExecutioner();
-        // Unwrap DeviceAwareOpExecutioner to reach the actual executioner that
-        // may declare getPointerForExtraArgs (NativeOpExecutioner on CPU).
-        // On CUDA, CudaExecutioner uses AtomicAllocator instead and does not have
-        // this method, so we skip gracefully.
-        Object delegate = unwrapExecutioner(executioner);
-        Method method;
-        try {
-            method = findDeclaredMethodInHierarchy(executioner, "getPointerForExtraArgs",
-                    org.nd4j.linalg.api.ops.Op.class, DataType.class);
-        } catch (NoSuchMethodException e) {
-            assumeTrue(false, "getPointerForExtraArgs not available on this backend (" +
-                    delegate.getClass().getSimpleName() + ") — CPU-only test");
-            return;
+        assertExecutionerExtraArgsPointer(op.extraArgsDataBuff(DataType.DOUBLE));
+
+        Nd4j.getExecutioner().exec(op);
+
+        assertEquals(Nd4j.create(new double[]{3.0, 2.0, 3.0, 4.0, 5.0}, new long[]{1, 5}, DataType.DOUBLE), x);
+    }
+
+    /** Asserts the pointer the active executioner hands to native code for these extra args. */
+    private static void assertExecutionerExtraArgsPointer(DataBuffer extraArgs) {
+        assertNotNull(extraArgs, "CompareAndSet must materialize an extra-args buffer");
+        Pointer host = extraArgs.pointer();
+        assertNotNull(host, "Extra args must have a host pointer");
+        assertTrue(host.address() != 0L, "Extra args host pointer must be non-zero");
+        OpExecutioner.ExecutionerType type = Nd4j.getExecutioner().type();
+        switch (type) {
+            case NATIVE_CPU:
+                // NativeOpExecutioner.getPointerForExtraArgs hands this host pointer straight to JNI.
+                assertTrue(host.limit() > 0, "Extra args pointer should retain element count metadata for JNI marshalling");
+                break;
+            case CUDA:
+                // CudaExecutioner passes AtomicAllocator.getPointer(buffer), i.e. dbSpecialBuffer: the
+                // replicated device copy of the constant, exposed generically as platformAddress().
+                long special = assertDoesNotThrow(() -> extraArgs.platformAddress(),
+                        "CUDA extra args must have a special (device) buffer");
+                assertTrue(special != 0L, "CUDA extra args special pointer must be non-zero");
+                assertNotEquals(host.address(), special,
+                        "CUDA must pass the replicated special buffer, not the host primary");
+                break;
+            case VULKAN:
+                // VulkanExecutioner passes addressPointer(), the host view.
+                assertNotNull(extraArgs.addressPointer(), "Vulkan extra args addressPointer() must exist");
+                assertEquals(host.address(), extraArgs.addressPointer().address(),
+                        "Vulkan extra args addressPointer() must be the host view");
+                break;
+            default:
+                // Other executioners: the host pointer asserted above is the shared requirement.
+                break;
         }
-        method.setAccessible(true);
-        Pointer pointer = (Pointer) method.invoke(delegate, op, DataType.DOUBLE);
-
-        assertNotNull(pointer, "NativeOpExecutioner should resolve a pointer for CompareAndSet extra args");
-        assertTrue(pointer.address() != 0L, "NativeOpExecutioner should resolve a non-zero pointer for CompareAndSet extra args");
     }
 
     @Test

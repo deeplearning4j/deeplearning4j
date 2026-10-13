@@ -77,7 +77,7 @@ ConstantShapeBuffer::ConstantShapeBuffer(ConstantShapeBuffer&& other) noexcept
       _specialShapeInfo(other._specialShapeInfo),
       _refCount(other._refCount.load(std::memory_order_relaxed)),
       _isOwner(other._isOwner),
-      _neverDelete(other._neverDelete) {
+      _neverDelete(other._neverDelete.load(std::memory_order_relaxed)) {
   // Invalidate source to prevent double-delete
   other._magic = 0;
   other._primaryShapeInfo = nullptr;
@@ -105,7 +105,7 @@ ConstantShapeBuffer& ConstantShapeBuffer::operator=(ConstantShapeBuffer&& other)
     _specialShapeInfo = other._specialShapeInfo;
     _refCount.store(other._refCount.load(std::memory_order_relaxed), std::memory_order_relaxed);
     _isOwner = other._isOwner;
-    _neverDelete = other._neverDelete;
+    _neverDelete.store(other._neverDelete.load(std::memory_order_relaxed), std::memory_order_relaxed);
 
     // Invalidate source to prevent double-delete
     other._magic = 0;

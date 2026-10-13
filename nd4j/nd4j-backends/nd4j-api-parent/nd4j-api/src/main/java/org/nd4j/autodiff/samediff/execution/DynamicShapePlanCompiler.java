@@ -57,10 +57,9 @@ import org.nd4j.linalg.api.ops.random.BaseRandomOp;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.layers.ExternalErrorsFunction;
 import org.nd4j.linalg.factory.Nd4j;
-import org.nd4j.nativeblas.NativeOpsHolder;
+import org.nd4j.nativeblas.OpTraitCache;
 
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Compiles a {@link DynamicShapePlan} from a {@link ForwardExecutionDAG}.
@@ -84,29 +83,19 @@ import java.util.concurrent.ConcurrentHashMap;
 @Slf4j
 public class DynamicShapePlanCompiler {
 
-    // Mirror of libnd4j/include/ops/declarable/OpDescriptor.h. Each op
-    // publishes these traits from its own DECLARE_TYPES/addTraits registration;
+    // Each op publishes these traits from its own DECLARE_TYPES/addTraits registration;
     // Java queries the resolved descriptor through JNI so both compilers use the
     // same semantic metadata.
-    private static final int OP_TRAIT_TERNARY_ELEMENTWISE    = 1 << 2;
-    private static final int OP_TRAIT_REDUCTION              = 1 << 3;
-    private static final int OP_TRAIT_VIEW_PRODUCING         = 1 << 7;
-    private static final int OP_TRAIT_VALUE_DEPENDENT_SHAPE  = 1 << 8;
-    private static final int OP_TRAIT_DATA_DEPENDENT         = 1 << 9;
-    private static final int OP_TRAIT_CONCAT                 = 1 << 20;
-    private static final int OP_TRAIT_DYNAMIC_OUTPUT_SIZE    = 1 << 31;
-
-    // Cache: op-name → immutable descriptor trait bitmask. Memoise per name to
-    // avoid JNI round-trips during plan compilation.
-    private static final Map<String, Integer> OP_TRAIT_CACHE = new ConcurrentHashMap<>();
+    private static final int OP_TRAIT_TERNARY_ELEMENTWISE    = OpTraitCache.OP_TRAIT_TERNARY_ELEMENTWISE;
+    private static final int OP_TRAIT_REDUCTION              = OpTraitCache.OP_TRAIT_REDUCTION;
+    private static final int OP_TRAIT_VIEW_PRODUCING         = OpTraitCache.OP_TRAIT_VIEW_PRODUCING;
+    private static final int OP_TRAIT_VALUE_DEPENDENT_SHAPE  = OpTraitCache.OP_TRAIT_VALUE_DEPENDENT_SHAPE;
+    private static final int OP_TRAIT_DATA_DEPENDENT         = OpTraitCache.OP_TRAIT_DATA_DEPENDENT;
+    private static final int OP_TRAIT_CONCAT                 = OpTraitCache.OP_TRAIT_CONCAT;
+    private static final int OP_TRAIT_DYNAMIC_OUTPUT_SIZE    = OpTraitCache.OP_TRAIT_DYNAMIC_OUTPUT_SIZE;
 
     private static int opTraitsOf(String opName) {
-        if (opName == null) return 0;
-        Integer cached = OP_TRAIT_CACHE.get(opName);
-        if (cached != null) return cached;
-        int traits = NativeOpsHolder.getInstance().getDeviceNativeOps().getOpTraits(opName);
-        OP_TRAIT_CACHE.put(opName, traits);
-        return traits;
+        return OpTraitCache.traitsOf(opName);
     }
 
     /**
@@ -1261,7 +1250,9 @@ public class DynamicShapePlanCompiler {
         log.debug("DynamicShapePlan compiled: {} ops, {} output slots, {} external inputs, {} final outputs, {} root slots",
                 slots.length, totalOutputSlots, externalInputKeys.size(), requestedOutputs.size(), rootSlots.length);
 
-        // Log external input discovery for frozen tracking / lineage diagnostics
+        // Log external input discovery for frozen tracking / lineage diagnostics. The scan looks up
+        // every external input's array, so it runs only when the diagnostics are logged.
+        if (log.isDebugEnabled()) {
         int placeholderCount = 0, constantCount = 0, variableCount = 0;
         for (int i = 0; i < externalInputKeys.size(); i++) {
             byte srcType = externalInputSourceTypes.get(i);
@@ -1269,20 +1260,20 @@ public class DynamicShapePlanCompiler {
             else if (srcType == DynamicShapeSlot.SOURCE_CONSTANT) constantCount++;
             else if (srcType == DynamicShapeSlot.SOURCE_VARIABLE) variableCount++;
         }
-        log.info("EXT_INPUT_DISCOVER: {} total ({} constants, {} variables, {} placeholders)",
+        log.debug("EXT_INPUT_DISCOVER: {} total ({} constants, {} variables, {} placeholders)",
                 externalInputKeys.size(), constantCount, variableCount, placeholderCount);
-        // Log all external input names (always at info level for diagnostics)
+        // Log all external input names
         for (int i = 0; i < externalInputKeys.size(); i++) {
             byte srcType = externalInputSourceTypes.get(i);
             String typeStr = srcType == DynamicShapeSlot.SOURCE_CONSTANT ? "CONSTANT" :
                     srcType == DynamicShapeSlot.SOURCE_VARIABLE ? "VARIABLE" :
                     srcType == DynamicShapeSlot.SOURCE_PLACEHOLDER ? "PLACEHOLDER" : "UNKNOWN";
-            log.info("EXT_INPUT_DISCOVER: {} idx={} name=\"{}\"", typeStr, i, externalInputKeys.get(i));
+            log.debug("EXT_INPUT_DISCOVER: {} idx={} name=\"{}\"", typeStr, i, externalInputKeys.get(i));
         }
         // Log placeholder names (these are the dynamic inputs that change per step)
         for (int i = 0; i < externalInputKeys.size(); i++) {
             if (externalInputSourceTypes.get(i) == DynamicShapeSlot.SOURCE_PLACEHOLDER) {
-                log.info("EXT_INPUT_DISCOVER: placeholder idx={} name=\"{}\"", i, externalInputKeys.get(i));
+                log.debug("EXT_INPUT_DISCOVER: placeholder idx={} name=\"{}\"", i, externalInputKeys.get(i));
             }
         }
         // Log CONSTANT and VARIABLE ext inputs that have empty/null arrays (these are problematic
@@ -1298,11 +1289,12 @@ public class DynamicShapePlanCompiler {
                 }
                 if (arr == null || arr.isEmpty() || arr.length() == 0) {
                     String typeStr = srcType == DynamicShapeSlot.SOURCE_CONSTANT ? "CONSTANT" : "VARIABLE";
-                    log.info("EXT_INPUT_DISCOVER: EMPTY_{} idx={} name=\"{}\" shape={}",
+                    log.debug("EXT_INPUT_DISCOVER: EMPTY_{} idx={} name=\"{}\" shape={}",
                             typeStr, i, extName,
                             arr != null ? java.util.Arrays.toString(arr.shape()) : "[]");
                 }
             }
+        }
         }
 
         // Log op type histogram

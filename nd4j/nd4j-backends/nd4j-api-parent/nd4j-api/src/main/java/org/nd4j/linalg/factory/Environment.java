@@ -66,6 +66,68 @@ public interface Environment extends CoreEnvironmentConfig, CudaEnvironmentConfi
         CUDA_LIMIT_PERSISTING_L2_CACHE_SIZE = 6;
 
     /**
+     * Whether the loaded native library was compiled with {@code HAVE_MLIR=1}, i.e. it
+     * carries the MLIR/LLVM compiler stack (MLIR CPU helpers, the Vulkan MLIR-to-SPIR-V
+     * JIT, MLIR-lowered DSP segments). This is a build capability of the native
+     * artifact, not a runtime toggle: when it returns false no MLIR-lowered path
+     * exists in the loaded library.
+     *
+     * @return true when the loaded native library was compiled with HAVE_MLIR=1
+     */
+    boolean isMlirEnabled();
+
+    /**
+     * Whole-line check of a native {@code buildInfo()} report for a compiled-in
+     * capability flag. libnd4j's buildInfo() emits one bare {@code HAVE_*} line per
+     * capability compiled into the library; matching whole lines keeps a flag that is
+     * a prefix of another (HAVE_TRITON vs HAVE_TRITON_CPU) from false-matching.
+     *
+     * @param buildInfo the multi-line report returned by the native buildInfo()
+     * @param flag      the capability line to look for, e.g. {@code HAVE_MLIR}
+     * @return true when the report contains {@code flag} as a line of its own
+     */
+    static boolean buildInfoDeclares(String buildInfo, String flag) {
+        if (buildInfo == null || flag == null || flag.isEmpty()) {
+            return false;
+        }
+        for (String line : buildInfo.split("\\R")) {
+            if (line.trim().equals(flag)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether this backend's native GEMM path honours {@link #setCublasTf32Enabled(boolean)}:
+     * the flag is read by libnd4j's cuBLAS handle policy (cublasHelper.cu), which selects
+     * {@code CUBLAS_TF32_TENSOR_OP_MATH} (reduced-mantissa fp32 inputs, fp32 accumulate) on
+     * devices that report compute capability 8.0 or newer, and which also lets the TF32 opt-in
+     * override the deterministic (PEDANTIC) cuBLAS window. Only the cuBLAS-backed backends
+     * (CUDA, and ZLUDA which runs the same CUDA libnd4j artifact) read it; on every other
+     * backend the knob either has no native reader or the setter rejects it, so callers must
+     * not apply it there.
+     *
+     * @return true when the backend's native cuBLAS path reads the cuBLAS TF32 flag
+     */
+    default boolean isCublasTf32Supported() {
+        return false;
+    }
+
+    /**
+     * Whether this backend's native graph-capture path honours
+     * {@link #setCublasCaptureWorkspace(boolean)}: the flag gates cuBLAS workspace reuse during
+     * CUDA graph capture (NativeDynamicShapePlan_cublas.cu / _gpubackend.cu). Only the
+     * cuBLAS-backed backends (CUDA, ZLUDA) read it; elsewhere the shared native field is stored
+     * but nothing reads it.
+     *
+     * @return true when the backend's native capture path reads the cuBLAS capture-workspace flag
+     */
+    default boolean isCublasCaptureWorkspaceSupported() {
+        return false;
+    }
+
+    /**
      * Whether to enable blas library or not.
      * Disabling this should mainly be used for debugging
      * purposes.
@@ -291,6 +353,122 @@ public interface Environment extends CoreEnvironmentConfig, CudaEnvironmentConfi
      * @return
      */
     long getDeviceCounter(int deviceId);
+
+    /**
+     * This method returns current allocated amount for a specific group of devices. I.e. 0 = HOST, 10 = DEVICE
+     * @param group
+     * @return
+     */
+    long getGroupCounter(int group);
+
+    // ============== Native MemoryCounter accounting (sd::memory::MemoryCounter) ==============
+    //
+    // Direct access to the process-wide native allocation ledger behind
+    // getDeviceCounter/getGroupCounter/get*Limit. These are low-level accounting
+    // primitives (preflight/commit of charges, synthetic charge injection for
+    // accounting tests); allocators call them natively, so ordinary Java code never
+    // needs them. Only the CUDA JavaCPP binding (Nd4jCuda.MemoryCounter) maps the
+    // native class, so the defaults throw and CUDA-binding environments override.
+    // Read the per-group charge with getGroupCounter(int) and the per-device charge
+    // with getDeviceCounter(int) (MemoryCounter::allocatedGroup/allocatedDevice).
+
+    /**
+     * Proactive system-RAM soft limit enforced by the native MemoryCounter
+     * ({@code MemoryCounter::getSoftLimitPercent}). Distinct from the CPU/CUDA config
+     * soft limits: the counter is seeded from {@code cpuSoftLimitPercent} once, at
+     * construction, and then owns its own value.
+     * @return 0 when disabled, otherwise the active threshold in percent (1-100)
+     * @throws UnsupportedOperationException if this backend's binding does not map MemoryCounter
+     */
+    default int memoryCounterSoftLimitPercent() {
+        throw new UnsupportedOperationException(
+                "memoryCounterSoftLimitPercent is only available on the CUDA backend");
+    }
+
+    /**
+     * Set the native MemoryCounter's system-RAM soft limit
+     * ({@code MemoryCounter::setSoftLimitPercent}); clamped natively to 0-100, 0 disables it.
+     * @param percent threshold percentage
+     * @throws UnsupportedOperationException if this backend's binding does not map MemoryCounter
+     */
+    default void setMemoryCounterSoftLimitPercent(int percent) {
+        throw new UnsupportedOperationException(
+                "setMemoryCounterSoftLimitPercent is only available on the CUDA backend");
+    }
+
+    /**
+     * Add {@code numBytes} (may be negative) to the per-device charge of {@code deviceId}
+     * ({@code MemoryCounter::countIn(int, LongType)}). Performs no allocation and no limit
+     * check; it only mutates the ledger.
+     * @throws UnsupportedOperationException if this backend's binding does not map MemoryCounter
+     */
+    default void memoryCounterCountIn(int deviceId, long numBytes) {
+        throw new UnsupportedOperationException(
+                "memoryCounterCountIn is only available on the CUDA backend");
+    }
+
+    /**
+     * Add {@code numBytes} (may be negative) to the charge of memory group {@code group}
+     * (0 = HOST, 10 = DEVICE; {@code MemoryCounter::countIn(MemoryType, LongType)}).
+     * Performs no allocation and no limit check.
+     * @throws UnsupportedOperationException if this backend's binding does not map MemoryCounter
+     */
+    default void memoryCounterCountInGroup(int group, long numBytes) {
+        throw new UnsupportedOperationException(
+                "memoryCounterCountInGroup is only available on the CUDA backend");
+    }
+
+    /**
+     * Subtract {@code numBytes} from the charge of memory group {@code group}
+     * ({@code MemoryCounter::countOut(MemoryType, LongType)}). Performs no free and no check.
+     * @throws UnsupportedOperationException if this backend's binding does not map MemoryCounter
+     */
+    default void memoryCounterCountOutGroup(int group, long numBytes) {
+        throw new UnsupportedOperationException(
+                "memoryCounterCountOutGroup is only available on the CUDA backend");
+    }
+
+    /**
+     * Validate and atomically replace a DEVICE allocation charge
+     * ({@code MemoryCounter::transferDeviceAllocation}): debit {@code fromBytes} from
+     * {@code fromDevice} and charge {@code toBytes} to {@code toDevice}. Zero bytes means no
+     * charge (its device id is ignored). Device and DEVICE-group limits apply only to positive
+     * net deltas. With {@code commit=false} this is a preflight only. Corrupt accounting or
+     * invalid arguments throw (as a RuntimeException) before any limit check.
+     * @return true if the transfer fits (and, when committing, was applied); false leaves every
+     *         counter unchanged
+     * @throws UnsupportedOperationException if this backend's binding does not map MemoryCounter
+     */
+    default boolean memoryCounterTransferDeviceAllocation(int fromDevice, long fromBytes,
+                                                          int toDevice, long toBytes, boolean commit) {
+        throw new UnsupportedOperationException(
+                "memoryCounterTransferDeviceAllocation is only available on the CUDA backend");
+    }
+
+    /**
+     * Atomically check and reserve logical HOST growth
+     * ({@code MemoryCounter::reserveHostGrowth}). {@code ownedBytes} is the caller's existing
+     * HOST charge, validated against the ledger (not debited); {@code growth} is the additional
+     * charge requested. Invalid accounting throws (as a RuntimeException) before soft/group cap
+     * checks. With {@code commit=false} this is a preflight only.
+     * @return true if the growth fits (and, when committing, was charged); false changes nothing
+     * @throws UnsupportedOperationException if this backend's binding does not map MemoryCounter
+     */
+    default boolean memoryCounterReserveHostGrowth(long ownedBytes, long growth, boolean commit) {
+        throw new UnsupportedOperationException(
+                "memoryCounterReserveHostGrowth is only available on the CUDA backend");
+    }
+
+    /**
+     * Undo a HOST reservation or release a retired HOST charge without cap checks
+     * ({@code MemoryCounter::releaseHostGrowth}). Negative or over-large debits throw
+     * (as a RuntimeException) without mutating the ledger.
+     * @throws UnsupportedOperationException if this backend's binding does not map MemoryCounter
+     */
+    default void memoryCounterReleaseHostGrowth(long bytes) {
+        throw new UnsupportedOperationException(
+                "memoryCounterReleaseHostGrowth is only available on the CUDA backend");
+    }
 
     /**
      * This function returns whether functrace deallocate is on or not.
@@ -933,7 +1111,10 @@ public interface Environment extends CoreEnvironmentConfig, CudaEnvironmentConfi
     /**
      * Set the Triton module residency budget in bytes. {@code 0} means
      * unlimited. Non-zero values enable LRU eviction when aggregate module
-     * memory exceeds the budget.
+     * memory exceeds the budget. The budget is per device and backend-neutral:
+     * it bounds Triton CUmodules on CUDA and resident SPIR-V VkPipelines on
+     * Vulkan. Modules referenced by a live captured graph / recorded replay are
+     * pinned and never evicted.
      */
     default void setTritonModuleResidencyBudgetBytes(long bytes) {}
 
@@ -948,6 +1129,8 @@ public interface Environment extends CoreEnvironmentConfig, CudaEnvironmentConfi
     /**
      * Set the Triton module residency warn threshold in bytes. Emits a
      * diagnostic when aggregate module memory crosses this threshold.
+     * The threshold is backend-neutral: it covers Triton CUmodules on CUDA and
+     * compiled SPIR-V pipelines on Vulkan (one shared native warn latch).
      */
     default void setTritonModuleResidencyWarnBytes(long bytes) {}
 
@@ -964,9 +1147,91 @@ public interface Environment extends CoreEnvironmentConfig, CudaEnvironmentConfi
     }
 
     /**
-     * Reset the Triton module residency warn fire count to zero.
+     * Reset the Triton module residency warn fire count to zero. This also
+     * starts a new warn epoch, re-arming the per-device warn latches of every
+     * backend so the next threshold crossing is reported again.
      */
     default void clearTritonModuleResidencyWarnFireCount() {}
+
+    /**
+     * Number of compiled device modules evicted by the module-residency LRU to get
+     * back under {@link #tritonModuleResidencyBudgetBytes()} since process start (or
+     * {@link #clearModuleResidencyEvictionCounters()}). Backend-neutral: counts Triton
+     * CUmodules unloaded on CUDA and VkPipelines destroyed on Vulkan. Modules pinned
+     * by a live captured graph / recorded replay are never evicted.
+     */
+    default long moduleResidencyEvictionCount() {
+        return 0L;
+    }
+
+    /** Total compiled-module bytes evicted by the module-residency LRU. */
+    default long moduleResidencyEvictedBytes() {
+        return 0L;
+    }
+
+    /**
+     * Number of evicted modules rebuilt from their retained binary (the Triton disk
+     * cache on CUDA, the in-memory evicted SPIR-V tier on Vulkan) instead of being
+     * compiled again.
+     */
+    default long moduleResidencyReloadCount() {
+        return 0L;
+    }
+
+    /**
+     * Number of times the modules pinned by live captures/recordings alone exceeded
+     * the residency budget, leaving nothing evictable (fires at most once per device
+     * per warn epoch; also logged natively as a module-residency warning).
+     */
+    default long moduleResidencyPinnedOverBudgetCount() {
+        return 0L;
+    }
+
+    /**
+     * Number of compiled device modules a DSP segment obtained by a real compile:
+     * a TTIR to binary compile of a Triton kernel on CUDA, an MLIR to SPIR-V lowering
+     * of a compute pipeline on Vulkan. A module whose content (the Triton disk-cache key /
+     * the pipeline content key) is already resident on the device is shared and counts
+     * under {@link #moduleResidencySharedHitCount()} instead. Reloads after an LRU
+     * eviction count under {@link #moduleResidencyReloadCount()} only.
+     *
+     * @return the count, or {@code -1} when the backend has no compiled device modules
+     *         (CPU, TPU, Hexagon, Metal, CUDA without Triton) -- "not applicable", never
+     *         a count that merely reads 0
+     */
+    default long moduleResidencyCompileCount() {
+        return -1L;
+    }
+
+    /**
+     * Number of compiled device modules loaded from a persisted binary instead of being
+     * compiled: the Triton disk cache on CUDA (a binary compiled earlier, not resident on
+     * the device), a bundle artifact or the Tier-1 SPIR-V disk cache on Vulkan.
+     *
+     * @return the count, or {@code -1} when the backend has no compiled device modules
+     */
+    default long moduleResidencyDiskLoadCount() {
+        return -1L;
+    }
+
+    /**
+     * Number of module requests served by the resident module of identical content on the
+     * same device, with neither a compile nor a disk read -- e.g. an equivalent plan built
+     * after another was destroyed. CUDA: Triton kernels sharing a module by disk-cache key;
+     * Vulkan: pipeline-cache hits by content key.
+     *
+     * @return the count, or {@code -1} when the backend has no compiled device modules
+     */
+    default long moduleResidencySharedHitCount() {
+        return -1L;
+    }
+
+    /**
+     * Zero the module-residency LRU counters and the module-source counters (compiles,
+     * disk loads, shared hits). Also starts a new warn epoch, so the per-device
+     * pinned-over-budget latches report the next crossing again.
+     */
+    default void clearModuleResidencyEvictionCounters() {}
 
     /**
      * Returns whether batched Triton module preload is enabled during
@@ -1377,10 +1642,11 @@ public interface Environment extends CoreEnvironmentConfig, CudaEnvironmentConfi
      * Whether matmul segmentation is enabled in frozen-shapes rebuild.
      * Breaks mega-segments at matmul boundaries so element-wise chains between
      * matmuls get separate Triton fusion.
-     * @return true if matmul segmentation is enabled (default: true)
+     * @return true if matmul segmentation is enabled (default: false, matching
+     *         sd::config::DspConfig; ND4J_DSP_MATMUL_SEGMENTATION overrides natively)
      */
     default boolean dspMatmulSegmentation() {
-        return true;
+        return false;
     }
 
     default void setDspMatmulSegmentation(boolean enabled) {}
@@ -1509,9 +1775,23 @@ public interface Environment extends CoreEnvironmentConfig, CudaEnvironmentConfi
     default int dspCublasWorkspaceMb() { return 256; }
     default void setDspCublasWorkspaceMb(int mb) {}
 
-    /** Post-alloc safety margin in MB for CUDA driver graph metadata (default: 16) */
-    default int dspGraphMetadataSafetyMb() { return 16; }
+    /**
+     * Post-alloc safety margin in MB for CUDA driver graph metadata, used by the capture
+     * admission gate (sd::Environment::dspGraphMetadataSafetyMb; native default: 256).
+     */
+    default int dspGraphMetadataSafetyMb() { return 256; }
     default void setDspGraphMetadataSafetyMb(int mb) {}
+
+    /**
+     * Whether DSP gap capture keeps gaps that use an external (cuBLAS) workspace live instead
+     * of capturing them (sd::Environment::dspGapCaptureBlockExternalWorkspace; native
+     * default: true). Set false to capture external-workspace gaps in isolation.
+     */
+    default boolean dspGapCaptureBlockExternalWorkspace() { return true; }
+    default void setDspGapCaptureBlockExternalWorkspace(boolean block) {
+        throw new UnsupportedOperationException(
+                "setDspGapCaptureBlockExternalWorkspace is not supported by " + getClass().getName());
+    }
 
     /** Enable proactive eviction of LRU graphs before capture (default: true) */
     default boolean dspProactiveEvictBeforeCapture() { return true; }
@@ -1531,6 +1811,18 @@ public interface Environment extends CoreEnvironmentConfig, CudaEnvironmentConfi
     default boolean dspFreezeRecompile() { return false; }
     default void setDspFreezeRecompile(boolean enabled) {}
 
+    // ============== autoregressive_decode MTP ==============
+
+    /**
+     * Whether autoregressive_decode commits a multi-token accepted MTP prefix in one window-plan
+     * re-execution (EXPERIMENTAL; default false = one token per speculative step through the
+     * scalar plan, token-exact greedy parity). Initial value from the
+     * {@code SD_MTP_MULTI_ROW_COMMIT} environment variable (on iff it starts with '1'); a change
+     * applies to the next decode call.
+     */
+    default boolean mtpMultiRowCommit() { return false; }
+    default void setMtpMultiRowCommit(boolean enabled) {}
+
     // ============== LLM Benchmark Config Presets ==============
 
     /**
@@ -1542,6 +1834,13 @@ public interface Environment extends CoreEnvironmentConfig, CudaEnvironmentConfi
      * GenerationPipeline applies this profile automatically when no explicit
      * benchmark config is supplied. This method remains useful as an explicit
      * reset hook after tests or tools intentionally modify environment flags.
+     *
+     * <p>The profile is backend-honest: the cuBLAS-only knobs (TF32 math mode and the
+     * graph-capture workspace) are applied only when {@link #isCublasTf32Supported()} /
+     * {@link #isCublasCaptureWorkspaceSupported()} report a native reader, so the profile
+     * applies cleanly on every backend (a backend that rejects a cuBLAS knob is never asked
+     * to set it). The Triton and DSP knobs live in the backend-neutral native
+     * TritonConfig/DspConfig compiled into every libnd4j artifact and are always applied.</p>
      *
      * @see "BenchmarkConfig.optimal() in the model benchmark module"
      */
@@ -1595,21 +1894,28 @@ public interface Environment extends CoreEnvironmentConfig, CudaEnvironmentConfi
         setTritonMergedCaptureThroughViews(true);
         setTritonNumWarps(4);
         setTritonNumStages(1);
-        setCublasTf32Enabled(true);
+        if (isCublasTf32Supported()) {
+            setCublasTf32Enabled(true);
+        }
         setTritonTf32Enabled(true);
         setDspBatchedGemm(true);
         setDspFreezeMergeSegments(true);
         setDspFreezeRecompile(false);
-        setCublasCaptureWorkspace(true);
+        if (isCublasCaptureWorkspaceSupported()) {
+            setCublasCaptureWorkspace(true);
+        }
     }
 
     /**
      * Apply a conservative configuration suitable for LLM inference on
      * systems where Triton/CUDA graph capture may not be available.
-     * Enables cuBLAS TF32 and basic DSP optimizations only.
+     * Enables basic DSP optimizations, plus cuBLAS TF32 where the backend's
+     * native cuBLAS path reads it ({@link #isCublasTf32Supported()}).
      */
     default void applyBasicLLMConfig() {
-        setCublasTf32Enabled(true);
+        if (isCublasTf32Supported()) {
+            setCublasTf32Enabled(true);
+        }
         setDspBatchedGemm(true);
         setDspCastElimination(true);
     }

@@ -134,8 +134,10 @@ void lstmTimeLoop(sd::LaunchContext* context, NDArray* x, NDArray* h0, NDArray* 
 
   const int time = x->sizeAt(0);
 
-  NDArray currentH(*h0);
-  NDArray currentC(*c0);
+  // dup, not the copy constructor: that makes views of h0/c0, and the per-step assigns below
+  // would overwrite the h0/c0 inputs with the cell outputs and states.
+  auto currentH = h0->dup();
+  auto currentC = c0->dup();
 
   // loop through time steps
   for (int t = 0; t < time; ++t) {
@@ -143,12 +145,16 @@ void lstmTimeLoop(sd::LaunchContext* context, NDArray* x, NDArray* h0, NDArray* 
     auto ht = (*h)({t, t + 1, 0, 0, 0, 0});
     auto ct = (*c)({t, t + 1, 0, 0, 0, 0});
 
-    helpers::lstmCell(context, xt, &currentH, &currentC, Wx, Wh, Wc, Wp, b, ht, ct, params);
-    currentH.assign(ht);
-    currentC.assign(ct);
+    helpers::lstmCell(context, xt, currentH, currentC, Wx, Wh, Wc, Wp, b, ht, ct, params);
+    currentH->assign(ht);
+    currentC->assign(ct);
+    delete xt;
     delete ht;
     delete ct;
   }
+
+  delete currentH;
+  delete currentC;
 }
 
 }  // namespace helpers

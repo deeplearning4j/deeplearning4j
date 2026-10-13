@@ -254,20 +254,20 @@ class Xlogy {
   SD_OP_DEF static SD_HOST_DEVICE X startingValue() { return static_cast<X>(0); }
 };
 
-// Xlog1py: returns 0 where x == 0, otherwise x * log(1 + y)
+// Xlog1py: returns 0 where x == 0, otherwise x * log1p(y)
 template <typename X, typename Y, typename Z>
 class Xlog1py {
  public:
   no_op_exec_special no_op_exec_special_cuda;
   SD_OP_DEF static SD_HOST_DEVICE Z op(X d1, Y d2) {
-    return d1 == static_cast<X>(0) ? static_cast<Z>(0) : static_cast<Z>(d1) * sd::math::sd_log<Y, Z>(static_cast<Y>(1) + d2);
+    return d1 == static_cast<X>(0) ? static_cast<Z>(0) : static_cast<Z>(d1) * sd::math::sd_log1p<Y, Z>(d2);
   }
   SD_OP_DEF static SD_HOST_DEVICE Z op(X d1, Y d2, Z *params) {
     return op(d1, d2);
   }
   SD_OP_DEF static SD_HOST_DEVICE Z op(X d1) { return static_cast<Z>(d1); }
   SD_OP_DEF static SD_HOST_DEVICE Z op(X d1, Y *params) {
-    return d1 == static_cast<X>(0) ? static_cast<Z>(0) : static_cast<Z>(d1) * sd::math::sd_log<Y, Z>(static_cast<Y>(1) + params[0]);
+    return d1 == static_cast<X>(0) ? static_cast<Z>(0) : static_cast<Z>(d1) * sd::math::sd_log1p<Y, Z>(params[0]);
   }
   SD_OP_DEF static SD_HOST_DEVICE X startingValue() { return static_cast<X>(0); }
 };
@@ -411,11 +411,11 @@ DECLARE_UNARY_MATH_OP(Cosh, sd_cosh)
 DECLARE_UNARY_MATH_OP(Tan, sd_tan)
 DECLARE_UNARY_MATH_OP(SoftSign, sd_softsign)
 
-// Log1p - simple math expression
-DECLARE_UNARY_SIMPLE_OP(Log1p, sd::math::sd_log<X COMMA X>(1 + d1))
+// Log1p - true log1p (sd_log1p: no cancellation near 0; sd_log's epsilon at x == -1)
+DECLARE_UNARY_SIMPLE_OP(Log1p, sd::math::sd_log1p<X COMMA X>(d1))
 
-// Expm1 - simple math expression
-DECLARE_UNARY_SIMPLE_OP(Expm1, sd::math::sd_exp<X COMMA X>(d1) - static_cast<X>(1))
+// Expm1 - true expm1 (sd_expm1: no cancellation near 0; sd_exp's [-88, 88] clamp)
+DECLARE_UNARY_SIMPLE_OP(Expm1, sd::math::sd_expm1<X COMMA X>(d1))
 
 // StabilizeFP16 - conditional operation
 DECLARE_UNARY_CONDITIONAL_OP(StabilizeFP16,
@@ -1034,7 +1034,7 @@ DECLARE_UNARY_SIMD_SAFE_OP(HardSigmoid,
 DECLARE_UNARY_SIMD_SAFE_OP(SELU,
                            return d1 > static_cast<X>(0.0f)
                                   ? static_cast<X>(SELU_LAMBDA) * static_cast<X>(d1)
-                                  : static_cast<X>(SELU_LAMBDA) * (static_cast<X>(SELU_ALPHA) * sd::math::sd_exp<X COMMA X>(d1) - static_cast<X>(SELU_ALPHA));
+                                  : static_cast<X>(SELU_LAMBDA) * (static_cast<X>(SELU_ALPHA) * sd::math::sd_expm1<X COMMA X>(d1));
 )
 
 
@@ -1092,8 +1092,13 @@ DECLARE_UNARY_SIMD_SAFE_OP(PreciseGELUDerivative,
                                return static_cast<X>(0.5) + (x39 + x05) * (scz * scz) + static_cast<X>(0.5) * sd::math::sd_tanh<X COMMA X>(x79 + x03);
 )
 
+// log(sigmoid(x)) = -log1p(e^-x): log1p keeps the -e^-x tail for x > 0 that
+// log(1 / (1 + e^-x)) rounded to 0, and sd_exp's clamp keeps the x < -88
+// saturation. HALF/BFLOAT16 evaluate in float with one storage rounding.
 DECLARE_UNARY_SIMD_SAFE_OP(LogSigmoid,
-                           return sd::math::sd_log<X COMMA X>(sd::math::sd_sigmoid<X COMMA X>(d1));
+                           using AccT = typename AggregateType<X>::type;
+                           const AccT x = static_cast<AccT>(d1);
+                           return static_cast<X>(-sd::math::sd_log1p<AccT COMMA AccT>(sd::math::sd_exp<AccT COMMA AccT>(-x)));
 )
 
 DECLARE_UNARY_SIMD_SAFE_OP(LogSigmoidDerivative,
@@ -1283,8 +1288,11 @@ DECLARE_COMPLEX_ACCUMULATION_SIMD_SAFE_OP(AMax,
                                           return sd::math::sd_abs<X COMMA X>(d1);,
                                           return sd::math::sd_max<X>(sd::math::sd_abs<X COMMA X>(d1) COMMA sd::math::sd_abs<X COMMA X>(d2));,
                                           return sd::math::sd_abs<X COMMA X>(d1) > sd::math::sd_abs<X COMMA X>(d2) ? d1 : d2;,
-                                          AMAX, input[0],
-                                          sd::math::sd_max<X>(sd::math::sd_abs<X COMMA X>(old) COMMA sd::math::sd_abs<X COMMA X>(opOutput)),
+                                          // Identity 0 (|x| >= 0), not input[0]: a raw first element can be
+                                          // negative or NaN. opOutput goes first in both combines so a NaN
+                                          // element or partial keeps the running value, as Max does.
+                                          AMAX, static_cast<X>(0),
+                                          sd::math::sd_max<X>(sd::math::sd_abs<X COMMA X>(opOutput) COMMA sd::math::sd_abs<X COMMA X>(old)),
                                           sd::math::sd_max<X>(sd::math::sd_abs<X COMMA X>(opOutput) COMMA sd::math::sd_abs<X COMMA X>(old)),
                                           sd::math::sd_abs<X COMMA X>(reduction)
 )
@@ -1293,8 +1301,9 @@ DECLARE_COMPLEX_ACCUMULATION_SIMD_SAFE_OP(AMin,
                                           return sd::math::sd_abs<X COMMA X>(d1);,
                                           return sd::math::sd_min<X>(sd::math::sd_abs<X COMMA X>(d1) COMMA sd::math::sd_abs<X COMMA X>(d2));,
                                           return sd::math::sd_min<X>(sd::math::sd_abs<X COMMA X>(d1) COMMA sd::math::sd_abs<X COMMA X>(d2));,
-                                          AMIN, input[0],
-                                          sd::math::sd_min<X>(sd::math::sd_abs<X COMMA X>(old) COMMA sd::math::sd_abs<X COMMA X>(opOutput)),
+                                          // Identity +inf (type max for integers), skipping NaN like AMax.
+                                          AMIN, sd::DataTypeUtils::infinityOrMax<X>(),
+                                          sd::math::sd_min<X>(sd::math::sd_abs<X COMMA X>(opOutput) COMMA sd::math::sd_abs<X COMMA X>(old)),
                                           sd::math::sd_min<X>(sd::math::sd_abs<X COMMA X>(opOutput) COMMA sd::math::sd_abs<X COMMA X>(old)),
                                           sd::math::sd_abs<X COMMA X>(reduction)
 )
@@ -1345,12 +1354,15 @@ DECLARE_MIXED_ACCUMULATION_SIMD_SAFE_OP(NormP,
 
 
 
+// max(|x|), ignoring NaN like Max: sd_max(a, b) returns b unless a > b, so a NaN
+// element never replaces the accumulator. Partials start at 0 and stay
+// non-negative, so merging per-thread or per-block partials is also a max.
 DECLARE_MIXED_ACCUMULATION_SIMD_SAFE_OP(NormMax,
                                         return static_cast<Z>(d1);,
-                                        SUM, static_cast<X>(0),
-                                        opOutput + old,
-                                        sd::math::sd_max<Z>(sd::math::sd_abs<Z COMMA Z>(old) COMMA sd::math::sd_abs<Z COMMA Z>(opOutput)),
-                                        sd::math::sd_max<Z>(sd::math::sd_abs<Z COMMA Z>(reduction) COMMA sd::math::sd_abs<Z COMMA Z>(reduction))
+                                        MAX, static_cast<X>(0),
+                                        sd::math::sd_max<Z>(sd::math::sd_abs<Z COMMA Z>(opOutput) COMMA sd::math::sd_abs<Z COMMA Z>(old)),
+                                        sd::math::sd_max<Z>(sd::math::sd_abs<Z COMMA Z>(opOutput) COMMA sd::math::sd_abs<Z COMMA Z>(old)),
+                                        reduction
 )
 
 // --- Generic Assign Template ---
@@ -1610,7 +1622,7 @@ class Celu {
   static SD_HOST_DEVICE SD_INLINE X op_logic(X d1, X *params) {
     X alpha = params[0];
     return sd::math::sd_max<X>(static_cast<X>(0), d1) +
-           sd::math::sd_min<X>(static_cast<X>(0), alpha * (sd::math::sd_exp<X, X>(d1/alpha) - static_cast<X>(1)));
+           sd::math::sd_min<X>(static_cast<X>(0), alpha * sd::math::sd_expm1<X, X>(d1/alpha));
   }
   static X op_simd(X d1, X *params) { return op_logic(d1, params); }
 
@@ -1630,7 +1642,7 @@ class Celu {
 // ELUAlpha - simple conditional with parameter
 DECLARE_UNARY_CLIPPING_OP(ELUAlpha,
                           X alpha = params[0];
-                              return d1 > static_cast<X>(0) ? d1 : alpha * (sd::math::sd_exp<X COMMA X>(d1) - static_cast<X>(1));
+                              return d1 > static_cast<X>(0) ? d1 : alpha * sd::math::sd_expm1<X COMMA X>(d1);
 )
 
 // PReLU - simple conditional with parameter
@@ -2423,9 +2435,10 @@ class BinaryMinimumAbsoluteRelativeError {
 
 DECLARE_REDUCE_OP(Sum, SUM, static_cast<X>(0.0f), opOutput + old, opOutput + old, reduction)
 DECLARE_REDUCE_OP(Prod, PRODUCT, static_cast<X>(1), opOutput * old, opOutput * old, reduction)
-DECLARE_REDUCE_OP(Max, MAX, -sd::DataTypeUtils::infOrMax<X>(),
+// infinityOrMax: a float16/bfloat16 identity of -max would beat a -inf element.
+DECLARE_REDUCE_OP(Max, MAX, -sd::DataTypeUtils::infinityOrMax<X>(),
                   sd::math::sd_max<X>(old, opOutput), sd::math::sd_max<X>(opOutput, old), reduction)
-DECLARE_REDUCE_OP(Min, MIN, sd::DataTypeUtils::infOrMax<X>(),
+DECLARE_REDUCE_OP(Min, MIN, sd::DataTypeUtils::infinityOrMax<X>(),
                   sd::math::sd_min<X>(old, opOutput), sd::math::sd_min<X>(opOutput, old), reduction)
 
 DECLARE_ACCUMULATION_SIMD_SAFE_OP(Mean,

@@ -33,12 +33,18 @@ OP_IMPL(scatter_min, 3, 1, true) {
   auto input = INPUT_VARIABLE(0);
   auto indices = INPUT_VARIABLE(1);
   auto updates = INPUT_VARIABLE(2);
-  if(indices->isEmpty())
-    return Status::OK;
-
   auto output = OUTPUT_VARIABLE(0);
 
-  if (!block.isInplace()) output->assign(input);
+  // z is the input combined with the scattered rows; with no index rows it is the input alone.
+  // z is seeded only after the shapes and (with checkIndices) every index have been
+  // validated, so a rejected call leaves z untouched -- the scatter_nd contract.
+  // The op runs on empty inputs (EMPTY_EXECUTE); an empty z has nothing to write -- the
+  // zero-length no-op every backend takes.
+  if (output->isEmpty()) return Status::OK;
+  if(indices->isEmpty()) {
+    if (!block.isInplace()) output->assign(input);
+    return Status::OK;
+  }
 
   const bool lock = block.getBArguments()->empty() ? false : B_ARG(0);
   const bool checkIndices = block.getBArguments()->size() <= 1 ? false : B_ARG(1);
@@ -71,10 +77,14 @@ OP_IMPL(scatter_min, 3, 1, true) {
     auto* indShapeVec = indices->getShapeAsVector();
     std::vector<LongType> expectedUpdShape = *indShapeVec;
     expectedUpdShape.insert(expectedUpdShape.end(), inShapeVec->begin() + 1, inShapeVec->end());
+    const bool updShapeMatches = expectedUpdShape == *updShapeVec;
+    const std::string updShapeText = ShapeUtils::shapeAsString(*updShapeVec);
     delete updShapeVec;
     delete inShapeVec;
     delete indShapeVec;
-
+    REQUIRE_TRUE(updShapeMatches, 0,
+                 "SCATTER_MIN OP: wrong shape of updates array, expected is %s, but got %s instead !",
+                 ShapeUtils::shapeAsString(expectedUpdShape).c_str(), updShapeText.c_str());
   }
 
   if (!indices->isEmpty()) {
@@ -85,6 +95,7 @@ OP_IMPL(scatter_min, 3, 1, true) {
                    numOfBadIndx);
     }
 
+    if (!block.isInplace()) output->assign(input);
     helpers::scatter(block.launchContext(), pairwise::MinPairwise, *indices, *updates, *output, lock);
   }
 

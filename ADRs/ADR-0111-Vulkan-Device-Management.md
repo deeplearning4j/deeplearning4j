@@ -38,9 +38,17 @@ DataBuffers retain the normal primary/special actuality contract, with special
 storage backed by the selected Vulkan device and transfers performed through
 Vulkan commands.
 
-Host-visible and device-local memory are Vulkan memory types, not backend
-fallbacks. Unified-memory devices may expose a placement that satisfies both
-roles. Discrete devices use explicit staging where required by the Vulkan API.
+Host-visible and device-local memory are Vulkan memory types, never a means of
+emulating missing backend support. Unified-memory devices may expose a
+placement that satisfies both roles. Discrete devices use explicit staging
+where required by the Vulkan API.
+
+Genuine out-of-memory follows CUDA's failover policy through the shared
+`DeviceFailoverPolicy`: trim and retry on the device, then other devices, then
+pinned host memory within its limits. The configured device budget and soft
+limit route into the same policy. Every placement is recorded on the
+allocation and reported; when no placement is admitted, the allocation fails
+with the cause.
 
 ### Constant, shape, TAD, and RNG state
 

@@ -30,6 +30,7 @@ import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.NDArrayIndex;
 import org.eclipse.deeplearning4j.llm.generation.ModelIOConfig;
 import org.eclipse.deeplearning4j.llm.generation.SameDiffMemoryUtils;
+import org.eclipse.deeplearning4j.llm.generation.sampling.SampledTokenContract;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplerUtils;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.SpeculativeKVCacheManager;
 
@@ -243,14 +244,18 @@ public class DraftModelSpeculator implements Speculator, AutoCloseable {
 
     @Override
     public SpeculationResult verify(int[] speculativeTokens, INDArray logitsPerPosition) {
+        // Greedy selection follows the native token_sample contract: a fully masked row yields the
+        // no-candidate id V, which never matches a draft and is terminal as a correction/bonus.
+        final long vocabSize = logitsPerPosition.size(logitsPerPosition.rank() - 1);
         if (speculativeTokens == null || speculativeTokens.length == 0) {
-            int token = argmax(logitsPerPosition, 0);
+            int token = SampledTokenContract.requireCandidate(
+                    greedyToken(logitsPerPosition, 0), vocabSize, "DraftModelSpeculator verify", 0);
             return new SpeculationResult(0, token);
         }
 
         int accepted = 0;
         for (int i = 0; i < speculativeTokens.length; i++) {
-            int modelToken = argmax(logitsPerPosition, i);
+            long modelToken = greedyToken(logitsPerPosition, i);
             if (modelToken == speculativeTokens[i]) {
                 accepted++;
             } else {
@@ -258,7 +263,9 @@ public class DraftModelSpeculator implements Speculator, AutoCloseable {
             }
         }
 
-        int correctionToken = argmax(logitsPerPosition, accepted);
+        int correctionToken = SampledTokenContract.requireCandidate(
+                greedyToken(logitsPerPosition, accepted), vocabSize,
+                "DraftModelSpeculator verify", accepted);
 
         saveDraftCheckpoint(accepted);
 
@@ -483,7 +490,8 @@ public class DraftModelSpeculator implements Speculator, AutoCloseable {
         }
     }
 
-    private static int argmax(INDArray logits, int position) {
+    /** Contract greedy token at {@code position}; {@code V} when that row is fully masked. */
+    private static long greedyToken(INDArray logits, int position) {
         INDArray posLogits;
         if (logits.rank() == 3) {
             posLogits = logits.get(NDArrayIndex.point(0), NDArrayIndex.point(position), NDArrayIndex.all());
@@ -492,7 +500,7 @@ public class DraftModelSpeculator implements Speculator, AutoCloseable {
         } else {
             posLogits = logits;
         }
-        return SamplerUtils.argmax(posLogits);
+        return SamplerUtils.greedyToken(posLogits);
     }
 
     /**

@@ -24,8 +24,8 @@ public class CudaFileUpdater implements FileUpdater {
             return false;
         }
         String name = inputPath.getName();
-        return name.equals("pom.xml") || name.equals("release-plan.json")
-                || name.endsWith(".yml") || name.endsWith(".yaml");
+        // Select one source build without rewriting immutable multi-version release lanes.
+        return name.equals("pom.xml");
     }
 
     @Override
@@ -39,14 +39,7 @@ public class CudaFileUpdater implements FileUpdater {
         // native payload and generated binding, so their Maven identity must move
         // with the selected CUDA version as well.
         ret.put("nd4j-zluda-[0-9]+(?:\\.[0-9]+)+", String.format("nd4j-zluda-%s", cudaVersion));
-        // Release-plan variants use classifierSuffix values such as
-        // -cuda-12.9-compile rather than the artifact-id token above.
-        ret.put("-cuda-[0-9]+(?:\\.[0-9]+)+(?=-|\")", String.format("-cuda-%s", cudaVersion));
-        // Keep the machine-readable plan's selected CUDA version in sync with
-        // the POMs.  This is deliberately scoped to the camel-case JSON key so
-        // image tags and unrelated text are not rewritten.
-        ret.put("\"cudaVersion\"\\s*:\\s*\"[0-9]+(?:\\.[0-9]+)+\"",
-                String.format("\"cudaVersion\": \"%s\"", cudaVersion));
+
         ret.put( "\\<cuda.version\\>[0-9\\.]*<\\/cuda.version\\>",String.format("<cuda.version>%s</cuda.version>",cudaVersion));
         ret.put( "\\<cudnn.version\\>[0-9\\.]*\\<\\/cudnn.version\\>",String.format("<cudnn.version>%s</cudnn.version>",cudnnVersion));
         ret.put( "\\<javacpp-presets.cuda.version\\>[0-9\\.]*<\\/javacpp-presets.cuda.version\\>",String.format("<javacpp-presets.cuda.version>%s</javacpp-presets.cuda.version>",javacppVersion));

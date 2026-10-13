@@ -153,8 +153,8 @@ void concat(LaunchContext* context, const std::vector<NDArray*>& inArrs, NDArray
                          output.specialBuffer(), output.specialShapeInfo(), axis),
                         SD_COMMON_TYPES);
 
-  manager.synchronize();
-
+  // Pointer tables were staged by replicatePointer and are freed stream-ordered at scope
+  // exit, so the host vectors may die here without a host sync.
   NDArray::registerSpecialUse({&output}, inArrs);
 }
 

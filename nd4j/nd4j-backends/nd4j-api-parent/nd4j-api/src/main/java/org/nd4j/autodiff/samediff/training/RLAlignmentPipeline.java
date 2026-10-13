@@ -282,11 +282,11 @@ public class RLAlignmentPipeline {
         }
         SameDiff policyModel = trainer.getPolicyModel();
         this.peftModel = PeftModel.fromPretrained(policyModel, peftConfig);
-        log.info("Wrapped policy model with PEFT ({}). Trainable: {}/{} params ({:.4f}%)",
+        log.info("Wrapped policy model with PEFT ({}). Trainable: {}/{} params ({}%)",
                 peftConfig.getPeftType(),
                 peftModel.getTrainableParameterCount(),
                 peftModel.getTotalParameterCount(),
-                peftModel.getTrainablePercentage());
+                String.format("%.4f", peftModel.getTrainablePercentage()));
     }
 
     // -------------------------------------------------------------------------
@@ -332,7 +332,7 @@ public class RLAlignmentPipeline {
 
                 if (globalStep % pipelineConfig.getLogEveryNSteps() == 0) {
                     losses.add(loss);
-                    log.info("  step={} loss={:.6f}", globalStep, loss);
+                    log.info("  step={} loss={}", globalStep, String.format("%.6f", loss));
                 }
 
                 if (pipelineConfig.getEvaluateEveryNSteps() > 0
@@ -473,7 +473,7 @@ public class RLAlignmentPipeline {
 
                 if (globalStep % pipelineConfig.getLogEveryNSteps() == 0) {
                     losses.add(loss);
-                    log.info("  step={} loss={:.6f}", globalStep, loss);
+                    log.info("  step={} loss={}", globalStep, String.format("%.6f", loss));
                 }
 
                 if (pipelineConfig.getEvaluateEveryNSteps() > 0

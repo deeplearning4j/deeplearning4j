@@ -25,6 +25,7 @@
 #include <helpers/ConstantTadHelper.h>
 #include <helpers/PointersManager.h>
 #include <helpers/ShapeUtils.h>
+#include <memory/cuda/CudaMemoryPool.h>
 #include <ops/declarable/helpers/where.h>
 #include <system/op_boilerplate.h>
 
@@ -401,13 +402,24 @@ void _where(LaunchContext* context, NDArray& condition, NDArray& output, memory:
         return;
     }
 
-    PointersManager manager(context, "where");
     auto stream = context->getCudaStream();
-    LongType xLen = condition.lengthOf();
 
-    // Allocate temporary buffers for flags and positions via CudaMemoryPool
-    LongType* dBuffer = nullptr;
-    ALLOCATE_SPECIAL(dBuffer, workspace, xLen, LongType);
+    // Single-input WHERE has a data-dependent output: the shape function counts the true
+    // elements on the host, and the positions table below is an exclusive prefix sum computed
+    // on the host from the device flags. Under CUDA graph capture the recorded D2H has not run
+    // when the host would read it, so the op cannot be captured; reject it explicitly instead of
+    // producing coordinates from an unread buffer.
+    if (DebugHelper::inGraphCapture(stream)) {
+        THROW_EXCEPTION("where (single input): data-dependent output requires a host readback of the "
+                        "condition flags and cannot run under CUDA graph capture");
+    }
+
+    PointersManager manager(context, "where");
+    LongType xLen = condition.lengthOf();
+    const size_t tableBytes = static_cast<size_t>(xLen) * sizeof(LongType);
+
+    // Flags temporary: pool memory on the launch stream, freed stream-ordered at scope exit.
+    LongType* dBuffer = reinterpret_cast<LongType*>(manager.allocateDevMem(tableBytes));
 
     NDArray::prepareSpecialUse({&output}, {&condition});
 
@@ -419,12 +431,16 @@ void _where(LaunchContext* context, NDArray& condition, NDArray& output, memory:
                           (stream, condition.specialBuffer(), condition.specialShapeInfo(), dBuffer, xLen),
                           SD_COMMON_TYPES);
 
-    // Step 2: Copy flags to host and compute exclusive prefix sum.
-    // WHERE is always executed slot-by-slot (data-dependent, never inside a CUDA graph),
-    // so we must always sync here before reading hBuffer on the CPU.
+    // Step 2: Copy flags to host and compute exclusive prefix sum (genuine host readback).
     std::vector<LongType> hBuffer(xLen);
-    cudaMemcpyAsync(hBuffer.data(), dBuffer, xLen * sizeof(LongType), cudaMemcpyDeviceToHost, *stream);
-    cudaStreamSynchronize(*stream);
+    const cudaError_t readStatus = sd::memory::CudaMemoryPool::memcpyAsync(
+        hBuffer.data(), dBuffer, tableBytes, cudaMemcpyDeviceToHost, *stream);
+    if (readStatus != cudaSuccess) {
+        std::string error = "where: reading the condition flags back failed: ";
+        error += cudaGetErrorString(readStatus);
+        THROW_EXCEPTION(error.c_str());
+    }
+    DebugHelper::syncForHostRead(stream, "where: condition flags for the host prefix sum");
 
     // Exclusive prefix sum: positions[i] = number of true elements before index i
     LongType sum = 0;
@@ -434,15 +450,11 @@ void _where(LaunchContext* context, NDArray& condition, NDArray& output, memory:
         sum += flag;
     }
 
-    // Allocate positions buffer and copy prefix sum to device
-    LongType* dPositions = nullptr;
-    ALLOCATE_SPECIAL(dPositions, workspace, xLen, LongType);
-    cudaMemcpyAsync(dPositions, hBuffer.data(), xLen * sizeof(LongType), cudaMemcpyHostToDevice, *stream);
-
-    // Recompute flags on GPU (since we overwrote hBuffer with positions)
-    BUILD_SINGLE_SELECTOR(xType, computeFlagsLauncher,
-                          (stream, condition.specialBuffer(), condition.specialShapeInfo(), dBuffer, xLen),
-                          SD_COMMON_TYPES);
+    // Upload the positions table through event-tracked pinned staging on the launch stream; the
+    // device copy lives until `manager` leaves scope and hBuffer may be released on return.
+    // dBuffer still holds the device flags (only the host copy was overwritten above).
+    const LongType* dPositions = reinterpret_cast<const LongType*>(
+        manager.replicatePointer(hBuffer.data(), tableBytes));
 
     // Step 3: Write coordinates at deterministic positions
     BUILD_DOUBLE_SELECTOR(xType, zType, writeOrderedCoordinatesLauncher,
@@ -452,10 +464,6 @@ void _where(LaunchContext* context, NDArray& condition, NDArray& output, memory:
                           SD_COMMON_TYPES, SD_NUMERIC_TYPES);
 
     NDArray::registerSpecialUse({&output}, {&condition});
-
-    RELEASE_SPECIAL(dBuffer, workspace);
-    RELEASE_SPECIAL(dPositions, workspace);
-    manager.synchronize();
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -493,8 +501,6 @@ void _whereTad(LaunchContext* context, NDArray& condition, NDArray& x, NDArray& 
         return;
     }
 
-    PointersManager manager(context, "whereTad");
-
     // Get TAD info for x, y, z along the given axis
     auto axisMutable = axis;
     auto packX = ConstantTadHelper::getInstance().tadForDimensions(x.shapeInfo(), &axisMutable);
@@ -520,8 +526,6 @@ void _whereTad(LaunchContext* context, NDArray& condition, NDArray& x, NDArray& 
                           SD_COMMON_TYPES, SD_COMMON_TYPES);
 
     NDArray::registerSpecialUse({&output}, {&condition, &x, &y});
-
-    manager.synchronize();
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -531,11 +535,16 @@ LongType countTrue(LaunchContext* context, NDArray& condition) {
         return 0;
     }
 
-    PointersManager manager(context, "countTrue");
+    // The count is returned to the host, so this cannot run under CUDA graph capture (the
+    // recorded kernel would not have executed when the host reads the result).
+    if (DebugHelper::inGraphCapture(context->getCudaStream())) {
+        THROW_EXCEPTION("where countTrue: host read of the true-element count cannot run under CUDA graph capture");
+    }
 
     // Allocate and initialize counter on device
+    // Not assign(0): a literal 0 binds to assign(NDArray*) as a null source (see gather_bp.cpp).
     NDArray countArr(INT64, context, true);  // scalar
-    countArr.assign(0);
+    countArr.nullify();
 
     NDArray::prepareSpecialUse({&countArr}, {&condition});
 
@@ -546,9 +555,9 @@ LongType countTrue(LaunchContext* context, NDArray& condition) {
                            reinterpret_cast<LongType*>(countArr.specialBuffer()), condition.lengthOf()),
                           SD_COMMON_TYPES);
 
+    // countArr is registered device-newer above, so e<>() reads it back through
+    // DataBuffer::syncToPrimary (stream-scoped sync + D2H); no separate barrier is needed.
     NDArray::registerSpecialUse({&countArr}, {&condition});
-
-    manager.synchronize();
 
     return countArr.e<LongType>(0);
 }

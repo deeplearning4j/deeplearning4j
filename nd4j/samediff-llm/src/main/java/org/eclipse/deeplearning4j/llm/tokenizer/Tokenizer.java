@@ -89,18 +89,51 @@ public interface Tokenizer extends AutoCloseable {
      * @return encoded prompt
      */
     default Encoding encodePrompt(String prompt, String chatTemplateOverride) {
+        return encodePrompt(prompt, chatTemplateOverride, null, null, -1);
+    }
+
+    /**
+     * Encode a raw user prompt for generation, with full control over chat-template
+     * arguments and the BOS decision.
+     *
+     * <p>The BOS decision is resolved via {@link #resolveAddBos(Boolean)}: an explicit
+     * {@code metadataAddBos} wins, then the tokenizer's own configured
+     * {@code add_bos_token} (e.g. {@code tokenizer_config.json}), then the post-processor
+     * probe {@link #addsLeadingBos()}. The BOS id itself prefers the tokenizer's own
+     * {@link #getBosTokenId()}; when the tokenizer does not declare one, {@code metadataBosId}
+     * is used instead so container-format metadata (e.g. GGUF) is not silently discarded.</p>
+     *
+     * @param prompt raw user prompt
+     * @param chatTemplateOverride template to use instead of the tokenizer configuration, or null
+     * @param templateArgs extra chat-template render arguments (e.g. {@code bos_token}/
+     *        {@code eos_token} overrides sourced from container metadata), or null
+     * @param metadataAddBos explicit {@code add_bos_token} declaration from model/container
+     *        metadata, or null when the metadata does not declare it
+     * @param metadataBosId fallback BOS token id to use when the tokenizer itself has none
+     * @return encoded prompt, with exactly one leading BOS when the resolved decision calls for it
+     */
+    default Encoding encodePrompt(
+            String prompt,
+            String chatTemplateOverride,
+            Map<String, Object> templateArgs,
+            Boolean metadataAddBos,
+            int metadataBosId) {
         String template = chatTemplateOverride == null || chatTemplateOverride.isBlank()
                 ? getChatTemplate()
                 : chatTemplateOverride;
+        boolean addBos = resolveAddBos(metadataAddBos);
+        int bosId = getBosTokenId() >= 0 ? getBosTokenId() : metadataBosId;
         if (template != null && !template.isBlank()) {
-            ChatTemplate.Request request = ChatTemplate.Request.builder()
-                    .messages(java.util.Collections.singletonList(ChatTemplate.Message.user(prompt)))
-                    .addGenerationPrompt(true)
-                    .build();
-            String formatted = applyChatTemplate(request, chatTemplateOverride);
-            return ensureLeadingBos(encode(formatted, false));
+            ChatTemplate.Request.Builder requestBuilder = ChatTemplate.Request.builder()
+                    .messages(Collections.singletonList(ChatTemplate.Message.user(prompt)))
+                    .addGenerationPrompt(true);
+            if (templateArgs != null && !templateArgs.isEmpty()) {
+                requestBuilder.templateArguments(templateArgs);
+            }
+            String formatted = applyChatTemplate(requestBuilder.build(), chatTemplateOverride);
+            return ensureLeadingBos(encode(formatted, false), bosId, addBos);
         }
-        return encode(prompt, true);
+        return ensureLeadingBos(encode(prompt, true), bosId, addBos);
     }
 
     /**
@@ -117,13 +150,62 @@ public interface Tokenizer extends AutoCloseable {
     }
 
     /**
+     * Tokenizer-declared {@code add_bos_token} flag (e.g. parsed from {@code tokenizer_config.json}),
+     * independent of the empirical post-processor probe. Implementations that load such config
+     * should override this; the default reports "not declared" so callers fall through to
+     * {@link #addsLeadingBos()}.
+     *
+     * @return {@code Boolean.TRUE}/{@code Boolean.FALSE} when explicitly configured, or
+     *         {@code null} when the tokenizer has no such declaration
+     */
+    default Boolean getConfiguredAddBosToken() {
+        return null;
+    }
+
+    /**
+     * Resolve whether a leading BOS token should be added, using a fixed precedence: an
+     * explicit container/model-metadata declaration wins outright; otherwise the tokenizer's
+     * own configured {@code add_bos_token} wins; otherwise fall back to the empirical
+     * post-processor probe. This is the single authority for the BOS decision so no caller
+     * has to re-implement the precedence order.
+     *
+     * @param metadataAddBos explicit declaration from model/container metadata, or null
+     * @return whether a leading BOS token should be present
+     */
+    default boolean resolveAddBos(Boolean metadataAddBos) {
+        if (metadataAddBos != null) {
+            return metadataAddBos;
+        }
+        Boolean configured = getConfiguredAddBosToken();
+        if (configured != null) {
+            return configured;
+        }
+        return addsLeadingBos();
+    }
+
+    /**
      * Prepend the BOS token to an encoding when this tokenizer's convention requires a
      * leading BOS and the encoding does not already start with one (a BOS literal present
      * in the prompt text encodes to its id and is detected here, so no double-BOS).
      */
     default Encoding ensureLeadingBos(Encoding enc) {
-        int bosId = getBosTokenId();
-        if (bosId < 0 || !addsLeadingBos()) return enc;
+        return ensureLeadingBos(enc, getBosTokenId(), addsLeadingBos());
+    }
+
+    /**
+     * Prepend {@code bosId} to an encoding when {@code addBos} is true and the encoding does
+     * not already start with it (a BOS literal present in the prompt text encodes to its id
+     * and is detected here, so no double-BOS). Unlike {@link #ensureLeadingBos(Encoding)},
+     * the BOS id and the add-decision are supplied by the caller, so container-format
+     * metadata can resolve both even when the tokenizer itself has no BOS id or no
+     * post-processor-driven opinion.
+     *
+     * @param enc the encoding to patch
+     * @param bosId the BOS token id to insert, or negative when none is resolvable
+     * @param addBos whether a leading BOS token should be present
+     */
+    default Encoding ensureLeadingBos(Encoding enc, int bosId, boolean addBos) {
+        if (!addBos || bosId < 0) return enc;
         int[] ids = enc.getIds();
         if (ids == null || (ids.length > 0 && ids[0] == bosId)) return enc;
 
@@ -137,9 +219,15 @@ public interface Tokenizer extends AutoCloseable {
         if (mask != null) System.arraycopy(mask, 0, newMask, 1, mask.length);
         else java.util.Arrays.fill(newMask, 1);
 
+        String bosToken;
+        try {
+            bosToken = getToken(bosId);
+        } catch (Exception e) {
+            bosToken = null;
+        }
         String[] tokens = enc.getTokens();
         String[] newTokens = new String[newIds.length];
-        newTokens[0] = getBosToken();
+        newTokens[0] = bosToken != null ? bosToken : "";
         if (tokens != null) System.arraycopy(tokens, 0, newTokens, 1, tokens.length);
 
         int[] typeIds = enc.getTypeIds();

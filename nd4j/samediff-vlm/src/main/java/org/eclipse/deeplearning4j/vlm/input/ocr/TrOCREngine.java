@@ -20,6 +20,7 @@
 
 package org.eclipse.deeplearning4j.vlm.input.ocr;
 
+import org.eclipse.deeplearning4j.llm.generation.sampling.SamplerUtils;
 import org.eclipse.deeplearning4j.vlm.output.BoundingBox;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.linalg.api.ndarray.INDArray;
@@ -453,8 +454,9 @@ public class TrOCREngine extends AbstractOCREngine {
                         NDArrayIndex.all()
                 );
 
-                // Argmax to get next token
-                int nextToken = Nd4j.argMax(lastLogits).getInt(0);
+                // Greedy token under the token_sample contract (one launch, one readback); a
+                // fully masked row raises NoValidCandidateException instead of yielding token 0.
+                int nextToken = SamplerUtils.greedyCandidate(lastLogits, "TrOCREngine", step);
 
                 if (nextToken == eosTokenId) {
                     break;

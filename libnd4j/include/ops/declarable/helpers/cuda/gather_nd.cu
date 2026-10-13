@@ -31,6 +31,7 @@
 #include <numeric>
 
 #include "execution/cuda/LaunchDims.h"
+#include "gather_index_cast.cuh"
 
 
 namespace sd {
@@ -60,7 +61,7 @@ SD_KERNEL static void gatherNDCuda(const void *vx, const LongType *xShapeInfo, c
     zLen = shape::length(zShapeInfo);
     yLastDim = shape::shapeOf(yShapeInfo)[yRank - 1];
 
-    totalThreads = gridDim.x * blockDim.x;
+    totalThreads = static_cast<LongType>(gridDim.x) * blockDim.x;
 
     xShapePtr = shape::shapeOf(xShapeInfo);
     xStridePtr = shape::stride(xShapeInfo);
@@ -87,7 +88,7 @@ SD_KERNEL static void gatherNDCuda(const void *vx, const LongType *xShapeInfo, c
     xCoordStart = coord;
   }
 
-  const auto tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
 
   for (LongType i = tid; i < zLen; i += totalThreads) {
     // Compute z coordinates and offset
@@ -126,14 +127,16 @@ SD_KERNEL static void gatherNDCuda(const void *vx, const LongType *xShapeInfo, c
 
 ///////////////////////////////////////////////////////////////////
 template <typename X, typename Y>
-static void gatherNDCudaLauncher(const int blocksPerGrid, const int threadsPerBlock, const int sharedMem,
-                                 const cudaStream_t *stream, const void *vx, const LongType *xShapeInfo,
-                                 const void *vy, const LongType *yShapeInfo, void *vz,
+static void gatherNDCudaLauncher(const unsigned int blocksPerGrid, const unsigned int threadsPerBlock,
+                                 const unsigned int sharedMem, cudaStream_t *stream, const void *vx,
+                                 const LongType *xShapeInfo, const void *vy, const LongType *yShapeInfo, void *vz,
                                  const LongType *zShapeInfo) {
   gatherNDCuda<X, Y>
       <<<blocksPerGrid, threadsPerBlock, sharedMem, *stream>>>(vx, xShapeInfo, vy, yShapeInfo, vz, zShapeInfo);
-  DebugHelper::checkErrorCode(const_cast<cudaStream_t *>(stream),"gatherNDCuda failed");
-
+  // capture-aware sticky launch-error check; the gather stays asynchronous on the op stream
+  if (!DebugHelper::inGraphCapture(stream)) {
+    DebugHelper::checkGlobalErrorCode("gatherNDCuda failed");
+  }
 }
 
 ///////////////////////////////////////////////////////////////////
@@ -150,21 +153,27 @@ void gatherND(LaunchContext *context, NDArray &input, NDArray &indices, NDArray 
   const int maxRank = sd::math::sd_max<int>(indices.rankOf(), sd::math::sd_max<int>(input.rankOf(), output.rankOf()));
 
 
-  dim3 gatherNdDims = getGatherNd(output.lengthOf(),maxRank);
+  // x = blocks, y = threads, z = dynamic shared memory (validated, see LaunchDims getGatherNd)
+  const dim3 gatherNdDims = getGatherNd(output.lengthOf(), maxRank);
   const auto xType = input.dataType();
-  const auto yType = indices.dataType();
 
-  PointersManager manager(context, "gatherND");
-
+  // gather_nd declares its indices as every integer dtype (ALL_INTS). INT32/INT64 run in place;
+  // INT8/UINT8/INT16/UINT16/UINT32/UINT64 are widened on device, on the op stream, to a dense
+  // C-order INT64 temporary (gatherResolveDeviceIndices: static_cast<LongType> semantics, so a
+  // uint64 above INT64_MAX becomes negative and clamps to 0 below, exactly as on CPU). The
+  // temporary is stream-ordered and owned by `manager`, which outlives the launch: no sync.
   NDArray::prepareSpecialUse({&output}, {&input, &indices});
+  PointersManager manager(context, "gatherND");
+  const void* yBuffer = nullptr;
+  const LongType* yShapeInfo = nullptr;
+  DataType yType = indices.dataType();
+  gatherResolveDeviceIndices(context, manager, &indices, yBuffer, yShapeInfo, yType, "gather_nd");
   BUILD_DOUBLE_SELECTOR(xType, yType, gatherNDCudaLauncher,
                         (gatherNdDims.x, gatherNdDims.y, gatherNdDims.z, context->getCudaStream(), input.specialBuffer(),
-                         input.specialShapeInfo(), indices.specialBuffer(), indices.specialShapeInfo(),
-                         output.specialBuffer(), output.specialShapeInfo()),
+                         input.specialShapeInfo(), yBuffer, yShapeInfo, output.specialBuffer(),
+                         output.specialShapeInfo()),
                         SD_COMMON_TYPES, SD_INDEXING_TYPES);
   NDArray::registerSpecialUse({&output}, {&input, &indices});
-
-  manager.synchronize();
 }
 }  // namespace helpers
 }  // namespace ops

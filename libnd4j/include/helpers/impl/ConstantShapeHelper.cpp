@@ -189,6 +189,32 @@ ConstantShapeBuffer* ConstantShapeHelper::bufferForShapeInfo(LongType* shapeInfo
 
  return buffer;
 }
+// The raw-pointer-returning convenience methods below (createShapeInfo, emptyShapeInfo,
+// scalarShapeInfo, vectorShapeInfo, createFromExisting, castToDataType, ...) hand back a
+// LongType* into a cache-owned ConstantShapeBuffer without ever releasing the reference that
+// bufferForShapeInfo() / DirectShapeTrie::getOrCreate() takes on *every* call, hit or miss.
+// That means every such call - not just every distinct shape - permanently inflates the
+// buffer's refcount: unbounded growth risks int overflow on a hot shape (~2^31 calls), and it
+// also defeats clearCache(), since a buffer whose refcount never reaches zero is never actually
+// destroyed even after the trie drops its own entry for it.
+//
+// A plain extra release() here would be unsafe: a concurrent clearCache() could drop the
+// trie's own reference and delete the buffer in the window between bufferForShapeInfo()
+// returning it and this function releasing it, racing whoever still holds the raw primary()
+// pointer we are about to hand back. Instead we pin the buffer with setNeverDelete(true)
+// (the same mechanism already used for view buffers) before releasing: release() then becomes
+// a pure refcount decrement that never calls `delete this`, so the pointer stays valid no
+// matter what clearCache() does concurrently, while the artificial per-call refcount growth is
+// undone immediately. This does not regress clearCache()'s ability to reclaim memory for these
+// shapes - it already couldn't, because of the very leak this pins instead - but it keeps the
+// refcount a bounded, meaningful number again.
+static inline LongType* pinAndExtractPrimary(ConstantShapeBuffer* buffer) {
+  buffer->setNeverDelete(true);
+  LongType* primary = buffer->primary();
+  buffer->release();
+  return primary;
+}
+
 ConstantShapeBuffer* ConstantShapeHelper::createSubArrShapeInfo( sd::LongType* inShapeInfo,  LongType* dims,
                                                                  sd::LongType dimsSize) {
  sd::LongType* newShapeInfo = ShapeBuilders::createSubArrShapeInfo(inShapeInfo, dims, dimsSize, nullptr);
@@ -224,7 +250,7 @@ LongType* ConstantShapeHelper::emptyShapeInfoWithShape(DataType dataType, std::v
 LongType* ConstantShapeHelper::createShapeInfo(DataType dataType, char order,
                                               const std::vector<LongType>& shape) {
  auto descriptor = ShapeBuilders::createShapeInfo(dataType, order, shape);
- auto result = bufferForShapeInfo(descriptor)->primary();
+ auto result = pinAndExtractPrimary(bufferForShapeInfo(descriptor));
  delete[] descriptor;
  return result;
 }
@@ -240,7 +266,7 @@ LongType* ConstantShapeHelper::createShapeInfo(DataType dataType, char order, in
 
  auto descriptor = ShapeBuilders::createShapeInfo(dataType, order, rank, shape, strides.get(),
                                                   nullptr, extraProperties);
- auto ret = bufferForShapeInfo(descriptor)->primary();
+ auto ret = pinAndExtractPrimary(bufferForShapeInfo(descriptor));
  ArrayOptions::validateSingleDataType(ArrayOptions::dataType(ret));
 
  delete[] descriptor;
@@ -252,7 +278,7 @@ LongType* ConstantShapeHelper::createShapeInfo(DataType dataType, LongType* shap
  if (shape::isEmptyConst(shapeInfo)) {
    auto descriptor = ShapeBuilders::emptyShapeInfo(dataType, shape::order(shapeInfo), shape::rank(shapeInfo),
                                                    shape::shapeOf(shapeInfo));
-   auto result = bufferForShapeInfo(descriptor)->primary();
+   auto result = pinAndExtractPrimary(bufferForShapeInfo(descriptor));
    delete[] descriptor;
    return result;
  }
@@ -263,7 +289,7 @@ LongType* ConstantShapeHelper::createShapeInfo(DataType dataType, LongType* shap
 
 LongType* ConstantShapeHelper::emptyShapeInfo(DataType dataType) {
  auto descriptor = ShapeBuilders::emptyShapeInfo(dataType);
- auto result = bufferForShapeInfo(descriptor)->primary();
+ auto result = pinAndExtractPrimary(bufferForShapeInfo(descriptor));
  delete[] descriptor;
  return result;
 }
@@ -271,14 +297,14 @@ LongType* ConstantShapeHelper::emptyShapeInfo(DataType dataType) {
 
 LongType* ConstantShapeHelper::scalarShapeInfo(DataType dataType) {
  auto descriptor = ShapeBuilders::createScalarShapeInfo(dataType);
- auto result = bufferForShapeInfo(descriptor)->primary();
+ auto result = pinAndExtractPrimary(bufferForShapeInfo(descriptor));
  delete[] descriptor;  // Fix memory leak - descriptor was never freed
  return result;
 }
 
 LongType* ConstantShapeHelper::vectorShapeInfo(LongType length, DataType dataType) {
  auto descriptor = ShapeBuilders::createVectorShapeInfo(dataType, length);
- auto result = bufferForShapeInfo(descriptor)->primary();
+ auto result = pinAndExtractPrimary(bufferForShapeInfo(descriptor));
  delete[] descriptor;
  return result;
 }
@@ -286,7 +312,7 @@ LongType* ConstantShapeHelper::vectorShapeInfo(LongType length, DataType dataTyp
 
 LongType* ConstantShapeHelper::createShapeInfo(ShapeDescriptor* descriptor) {
  auto shapeInfo = descriptor->toShapeInfo();
- auto result = bufferForShapeInfo(shapeInfo)->primary();
+ auto result = pinAndExtractPrimary(bufferForShapeInfo(shapeInfo));
  delete[] shapeInfo;
  return result;
 }
@@ -483,7 +509,7 @@ LongType* ConstantShapeHelper::createFromExisting(LongType* shapeInfo) {
    THROW_EXCEPTION("Null shape info");
  }
  auto buffer = bufferForShapeInfo(shapeInfo);
- return buffer->primary();
+ return pinAndExtractPrimary(buffer);
 }
 
 
@@ -501,7 +527,7 @@ LongType* ConstantShapeHelper::castToDataType(LongType* shapeInfo, DataType newT
  }
 
  auto buffer = bufferForShapeInfo(tempShapeInfo);
- auto result = buffer->primary();
+ auto result = pinAndExtractPrimary(buffer);
  delete[] tempShapeInfo;
  if(ArrayOptions::dataType(result) != newType) {
    std::string errorMessage;
@@ -515,11 +541,35 @@ LongType* ConstantShapeHelper::castToDataType(LongType* shapeInfo, DataType newT
  return result;
 }
 
+// Without dimensions, min is aligned to max from the right, so each min dim must be a unity or
+// equal max's, and dims beyond max's rank must be unities. The broadcast kernels index min with
+// max's coordinates: a longer dim makes them read past min's buffer, and a dropped leading dim
+// repeats min's first slice across the whole target. Stride-0 dims hold one value and stay valid.
+static void validateRightAlignedBroadcast(const sd::LongType* maxShapeInfo, const sd::LongType* minShapeInfo) {
+ const int maxRank = shape::rank(maxShapeInfo);
+ for (int i = 0; i < maxRank; ++i) {
+   if (shape::shapeOf(maxShapeInfo)[i] == 0) return;  // an empty target receives nothing
+ }
+ for (int j = shape::rank(minShapeInfo) - 1, i = maxRank - 1; j >= 0; --j, --i) {
+   const sd::LongType minDim = shape::shapeOf(minShapeInfo)[j];
+   if (minDim == 1 || shape::stride(minShapeInfo)[j] == 0) continue;
+   if (i < 0 || minDim != shape::shapeOf(maxShapeInfo)[i]) {
+     std::string errorMessage = "ConstantShapeHelper::createShapeInfoWithUnitiesForBroadcast: shape ";
+     errorMessage += ShapeUtils::shapeAsString(minShapeInfo);
+     errorMessage += " cannot be broadcast to ";
+     errorMessage += ShapeUtils::shapeAsString(maxShapeInfo);
+     errorMessage += ": aligned from the right, each dimension must be 1 or equal the target's, and dimensions"
+                     " beyond the target's rank must be 1";
+     THROW_EXCEPTION(errorMessage.c_str());
+   }
+ }
+}
 
 ConstantShapeBuffer* ConstantShapeHelper::createShapeInfoWithUnitiesForBroadcast(sd::LongType* maxShapeInfo,
                                                                                 sd::LongType* minShapeInfo,
                                                                                 sd::memory::Workspace* workspace,
                                                                                 const std::vector<LongType>& dimensions) {
+ if (dimensions.empty()) validateRightAlignedBroadcast(maxShapeInfo, minShapeInfo);
  sd::LongType* newShapeInfo = nullptr;
  ALLOCATE(newShapeInfo, workspace, shape::shapeInfoLength(shape::rank(maxShapeInfo)), sd::LongType);
 

@@ -724,6 +724,9 @@ if [ "$VALIDATION_TOKENS" -gt 10 ]; then
 fi
 
 # ─── Backend resolution ──────────────────────────────────────────────
+# CUDA artifact follows platform-tests/pom.xml <cuda.version> (override: CUDA_VERSION=...), so the
+# benchmark runs the same CUDA lane that was built and installed.
+CUDA_VERSION="${CUDA_VERSION:-$(sed -n 's:.*<cuda.version>\(.*\)</cuda.version>.*:\1:p' "$SCRIPT_DIR/pom.xml" | head -1)}"
 if [ "$BACKEND" = "cpu" ]; then
     BACKEND_ARTIFACT="nd4j-native"
     TRITON_FLAG=""
@@ -738,14 +741,14 @@ if [ "$BACKEND" = "cpu" ]; then
     NO_TRITON=false
     echo "[backend] CPU mode: artifact=$BACKEND_ARTIFACT"
 elif [ "$BACKEND" = "cuda" ]; then
-    BACKEND_ARTIFACT="nd4j-cuda-13.1"
+    BACKEND_ARTIFACT="nd4j-cuda-${CUDA_VERSION}"
     TRITON_FLAG="-Dlibnd4j.triton=ON"
     echo "[backend] CUDA mode: artifact=$BACKEND_ARTIFACT"
 elif [ "$BACKEND" = "vulkan" ]; then
     # The Vulkan profile adds Vulkan alongside the default CUDA artifact. This
     # preserves a true multi-backend classpath while Vulkan's higher backend
     # priority selects it for the benchmark.
-    BACKEND_ARTIFACT="nd4j-cuda-13.1"
+    BACKEND_ARTIFACT="nd4j-cuda-${CUDA_VERSION}"
     TRITON_FLAG="-Dlibnd4j.triton=ON"
     EXTRA_ARGS="$EXTRA_ARGS -Ptest-vulkan,test-cuda-vulkan-coexistence"
     echo "[backend] Vulkan mode: CUDA + Vulkan classpath, shared Triton/DSP enabled"
@@ -760,6 +763,7 @@ if ! $AUDIT_ONLY; then
 echo ""
 echo "Running benchmark..."
 
+RUN_START=$(date +%s)
 set +e
 $MVN test \
   -Dtest="${TEST_CLASS}#${TEST_METHOD}" \
@@ -802,6 +806,22 @@ if grep -q "Filtered to 0 configs via vlm.test.configs" "$LOG_FILE"; then
     exit 1
 fi
 
+# Maven's aggregate "Tests run:" line is the authority on whether the -Dtest
+# selector matched anything. Surefire reports BUILD SUCCESS for a selector that
+# matches the class but none of its methods, so a zero count must fail here.
+MAVEN_TESTS_RUN=$(awk '/^\[[A-Z]+\] Tests run: [0-9]+, Failures: [0-9]+, Errors: [0-9]+, Skipped: [0-9]+ *$/ { n = $4 + 0 } END { print n + 0 }' "$LOG_FILE")
+if [ $BUILD_RESULT -eq 0 ] && [ "$MAVEN_TESTS_RUN" -eq 0 ]; then
+    echo "  STATUS: FAILED (Maven ran 0 tests — -Dtest=${TEST_CLASS}#${TEST_METHOD} matched nothing)"
+    exit 1
+fi
+
+# Surefire reports are only evidence for this run if they were written after
+# RUN_START. A report left by an earlier invocation must never be summarized
+# as this run's metrics or correctness.
+is_fresh() {
+    [ -f "$1" ] && [ "$(stat -c %Y "$1")" -ge "$RUN_START" ]
+}
+
 # Early abort on crash — no point checking content if JVM died
 if $JVM_CRASHED; then
     echo "  Skipping content check — JVM crashed before generating text"
@@ -817,7 +837,7 @@ fi
 # 4. Surefire XML (has full stdout with all generated text)
 # Do NOT grep the full surefire .txt — it contains "pathfinder-mythic" in config lines.
 MYTHIC_FOUND=false
-if ! $JVM_CRASHED && [ "$MAX_TOKENS" -ge 200 ] && [ -f "$SUREFIRE_OUT" ]; then
+if ! $JVM_CRASHED && [ "$MAX_TOKENS" -ge 200 ] && is_fresh "$SUREFIRE_OUT"; then
     # Method 1: Token-by-token output lines
     if grep "id=" "$SUREFIRE_OUT" | grep -qi "mythic\|hero\|character\|creating\|ability\|tier"; then
         MYTHIC_FOUND=true
@@ -832,7 +852,7 @@ if ! $JVM_CRASHED && [ "$MAX_TOKENS" -ge 200 ] && [ -f "$SUREFIRE_OUT" ]; then
     fi
     # Method 4: Surefire XML has full stdout — search for mythic content in generated text
     # Exclude lines with 'pathfinder-mythic.pdf' to avoid false positives from config lines
-    if ! $MYTHIC_FOUND && [ -f "$SUREFIRE_XML" ]; then
+    if ! $MYTHIC_FOUND && is_fresh "$SUREFIRE_XML"; then
         if grep -v "pathfinder-mythic" "$SUREFIRE_XML" | grep -qi "mythic heroes\|mythic character\|mythic champion\|creating a mythic\|moment of ascension"; then
             MYTHIC_FOUND=true
         fi
@@ -846,16 +866,22 @@ fi
 # Extract metrics from surefire XML (has full stdout) or text fallback.
 # The .txt file is just a summary line — actual test output is in the XML.
 REPORT=""
-if [ -f "$SUREFIRE_XML" ]; then
+if is_fresh "$SUREFIRE_XML"; then
     REPORT="$SUREFIRE_XML"
-elif [ -f "$SUREFIRE_OUT" ] && [ -s "$SUREFIRE_OUT" ]; then
+elif is_fresh "$SUREFIRE_OUT" && [ -s "$SUREFIRE_OUT" ]; then
     REPORT="$SUREFIRE_OUT"
 fi
 
 CRASH_FLAG=""
 if $JVM_CRASHED; then CRASH_FLAG="CRASHED"; fi
 
+# Non-zero when the generated text fails the correctness check or no report
+# from this run exists. Folded into the script's exit status below so a
+# benchmark with wrong output can never read as a green run.
+CORRECTNESS_RESULT=0
+
 if [ -n "$REPORT" ]; then
+    set +e
     python3 - "$REPORT" "$MAX_TOKENS" "$CRASH_FLAG" "$BUILD_RESULT" <<'PYEOF'
 import sys, re, xml.etree.ElementTree as ET
 
@@ -1132,9 +1158,12 @@ repeat_lt = sum(1 for t in generated_tokens if t == '<') > 10
 # Token count sanity: if we asked for 250 and got < 10, something went wrong
 expected_min_tokens = max(1, max_tokens // 5)  # at least 20% of requested
 
+correctness_failed = False
 if jvm_crashed:
+    correctness_failed = True
     print(f"  CORRECTNESS: CRASH — JVM killed (only {token_count_actual} tokens generated)")
 elif build_result != 0:
+    correctness_failed = True
     print(f"  CORRECTNESS: FAIL — benchmark/JUnit failed (exit code {build_result})")
 elif token_count_actual == 0 and not generated_text_block:
     if full_text_block and has_mythic_content:
@@ -1147,10 +1176,13 @@ elif token_count_actual == 0 and not generated_text_block:
         print(f"  CORRECTNESS: UNKNOWN — no generated text found in output")
         print(f"    (looked for decode step lines, generated text blocks, and [FULL_TEXT])")
 elif garbage:
+    correctness_failed = True
     print("  CORRECTNESS: FAIL — repeating garbage (UserT)")
 elif repeat_lt:
+    correctness_failed = True
     print("  CORRECTNESS: FAIL — repeating '<' tokens (stale replay)")
 elif token_count_actual > 0 and token_count_actual < expected_min_tokens:
+    correctness_failed = True
     print(f"  CORRECTNESS: FAIL — only {token_count_actual}/{max_tokens} tokens generated (early EOS or crash)")
 elif has_mythic_content:
     source = "FULL_TEXT" if full_text_block else "generated tokens"
@@ -1212,13 +1244,17 @@ else:
     print("")
     print("  Health: OK")
 
+sys.exit(1 if correctness_failed else 0)
 PYEOF
+    CORRECTNESS_RESULT=$?
+    set -e
 else
+    CORRECTNESS_RESULT=1
     if $JVM_CRASHED; then
         echo "  CORRECTNESS: CRASH — JVM died before producing surefire report"
     else
-        echo "  No surefire report found at: $SUREFIRE_OUT"
-        echo "  CORRECTNESS: UNKNOWN — cannot verify (no report file)"
+        echo "  No surefire report written by this run at: $SUREFIRE_XML or $SUREFIRE_OUT"
+        echo "  CORRECTNESS: FAIL — cannot verify (no report from this run)"
     fi
     echo "  Check benchmark log: $LOG_FILE"
 fi
@@ -1444,9 +1480,11 @@ fi  # end of AUDIT_ENTRIES check
 fi  # end of ! SKIP_AUDIT
 
 # ─── Final exit ──────────────────────────────────────────────────────
-# Non-zero if either benchmark OR audit failed
+# Non-zero if the benchmark, its output correctness, OR the audit failed
 if [ $BUILD_RESULT -ne 0 ]; then
     exit $BUILD_RESULT
+elif [ "${CORRECTNESS_RESULT:-0}" -ne 0 ]; then
+    exit 1
 elif [ "${AUDIT_RESULT:-0}" -ne 0 ]; then
     exit 1
 fi

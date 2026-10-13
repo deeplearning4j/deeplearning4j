@@ -100,6 +100,27 @@ public class DspMemoryPressureOomTest {
         }
     }
 
+    /**
+     * Total device memory through the standard NativeOps query. Device backends report it
+     * (CUDA: cudaMemGetInfo; Vulkan: the largest DEVICE_LOCAL heap from
+     * vkGetPhysicalDeviceMemoryProperties, with free memory from VK_EXT_memory_budget), so a
+     * non-positive value there is a failure. Only a host-memory backend (no device memory,
+     * {@code Environment.isCPU()}) skips, with the backend named in the reason.
+     */
+    private long requireDeviceTotalMemory(int device) {
+        long totalMem = nativeOps.getDeviceTotalMemory(device);
+        String backend = Nd4j.getBackend().getClass().getSimpleName();
+        if (Nd4j.getEnvironment().isCPU()) {
+            Assumptions.assumeTrue(totalMem > 0, "Backend " + backend
+                    + " is a host-memory backend with no device memory to measure (getDeviceTotalMemory("
+                    + device + ") = " + totalMem + ")");
+        } else {
+            assertTrue(totalMem > 0, "Device-memory backend " + backend + " reported getDeviceTotalMemory("
+                    + device + ") = " + totalMem + "; device backends must report their device memory");
+        }
+        return totalMem;
+    }
+
     // =========================================================================
     // Test 1: Dead-output elimination — unconsumed multi-output ops get slot -1
     // =========================================================================
@@ -226,11 +247,7 @@ public class DspMemoryPressureOomTest {
     @DisplayName("Pool-vs-actual GPU usage gap stays bounded after DSP execution + trim")
     void testPoolActualDiscrepancyBoundedAfterDspExecution() {
         int device = Nd4j.getAffinityManager().getDeviceForCurrentThread().intValue();
-        long totalMem = nativeOps.getDeviceTotalMemory(device);
-        if (totalMem <= 0) {
-            log.info("Skipping pool-vs-actual test on non-CUDA backend");
-            return;
-        }
+        long totalMem = requireDeviceTotalMemory(device);
 
         // Clean baseline
         Nd4j.getExecutioner().commit();
@@ -322,11 +339,7 @@ public class DspMemoryPressureOomTest {
     @DisplayName("Pool trim after execution reclaims reserved memory")
     void testPoolTrimReclaimsReservedMemoryAfterExecution() {
         int device = Nd4j.getAffinityManager().getDeviceForCurrentThread().intValue();
-        long totalMem = nativeOps.getDeviceTotalMemory(device);
-        if (totalMem <= 0) {
-            log.info("Skipping pool trim test on non-CUDA backend");
-            return;
-        }
+        long totalMem = requireDeviceTotalMemory(device);
 
         // Build and execute a graph that creates many intermediates
         SameDiff sd = SameDiff.create();
@@ -562,11 +575,7 @@ public class DspMemoryPressureOomTest {
     @DisplayName("Repeated DSP execution iterations do not cause unbounded memory growth")
     void testRepeatedDspExecutionMemoryGrowthBounded() {
         int device = Nd4j.getAffinityManager().getDeviceForCurrentThread().intValue();
-        long totalMem = nativeOps.getDeviceTotalMemory(device);
-        if (totalMem <= 0) {
-            log.info("Skipping memory growth test on non-CUDA backend");
-            return;
-        }
+        long totalMem = requireDeviceTotalMemory(device);
 
         // Build a multi-layer graph with dead outputs (attention pattern)
         SameDiff sd = SameDiff.create();

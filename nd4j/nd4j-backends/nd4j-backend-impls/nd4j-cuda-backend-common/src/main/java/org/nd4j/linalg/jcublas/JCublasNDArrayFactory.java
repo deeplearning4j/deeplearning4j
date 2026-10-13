@@ -25,7 +25,6 @@ import lombok.val;
 import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.buffer.DataTypeEx;
-import org.nd4j.linalg.api.memory.enums.MemoryKind;
 import org.nd4j.linalg.api.ops.custom.Flatten;
 import org.nd4j.linalg.api.ops.impl.shape.Concat;
 import org.nd4j.linalg.api.shape.LongShapeDescriptor;
@@ -836,131 +835,133 @@ public class JCublasNDArrayFactory extends BaseNativeNDArrayFactory {
 
     @Override
     public void convertDataEx(DataTypeEx typeSrc, Pointer source, DataTypeEx typeDst, DataBuffer buffer) {
-        Pointer srcPtr = null;
-        Pointer dstPtr = null;
-        long size = 0;
-        long ssize = 0;
-        val stream = AtomicAllocator.getInstance().getDeviceContext().getOldStream();
-        if (buffer instanceof CompressedDataBuffer) {
-            // compressing
-            size = ((CompressedDataBuffer) buffer).getCompressionDescriptor().getCompressedLength();
-            ssize = ((CompressedDataBuffer) buffer).getCompressionDescriptor().getOriginalLength();
+        if (!(buffer instanceof CompressedDataBuffer))
+            throw new UnsupportedOperationException("convertDataEx(Pointer, DataBuffer) only supports compressing into a CompressedDataBuffer");
 
-            srcPtr = nativeOps.mallocDevice(ssize, 0, 0);
-            dstPtr = nativeOps.mallocDevice(size, 0, 0);
+        // Both sides are host memory here (raw source pointer, host-resident compressed payload):
+        // native convertTypes classifies residency and converts on the host, so no device staging
+        // round trip is needed. A device-resident source is rejected natively as mixed residency.
+        convertDataEx(typeSrc, source, typeDst, buffer.addressPointer(), buffer.length());
+    }
 
-            if (nativeOps.lastErrorCode() != 0)
-                throw new RuntimeException(nativeOps.lastErrorMessage());
-
-            nativeOps.memcpyAsync(srcPtr, source, ssize, CudaConstants.cudaMemcpyHostToDevice, stream);
-
-            if (nativeOps.lastErrorCode() != 0)
-                throw new RuntimeException(nativeOps.lastErrorMessage());
-        } else {
-            // decompressing
-            throw new UnsupportedOperationException();
-        }
-
-        convertDataEx(typeSrc, srcPtr, typeDst, dstPtr, buffer.length());
-        nativeOps.memcpyAsync(buffer.addressPointer(), dstPtr, size, CudaConstants.cudaMemcpyHostToHost, stream);
-
-        stream.synchronize();
-
+    private void checkNativeError() {
         if (nativeOps.lastErrorCode() != 0)
             throw new RuntimeException(nativeOps.lastErrorMessage());
+    }
 
-        if (buffer instanceof CompressedDataBuffer) {
-            nativeOps.freeDevice(srcPtr, 0);
-            nativeOps.freeDevice(dstPtr, 0);
+    /**
+     * Device pointer of a plain buffer, with the device copy made current first (the device copy
+     * is not refreshed by getPointer() itself).
+     */
+    private Pointer currentDevicePointer(DataBuffer buffer) {
+        val allocator = AtomicAllocator.getInstance();
+        AllocationPoint point = allocator.getAllocationPoint(buffer);
+        if (!point.isActualOnDeviceSide())
+            allocator.getFlowController().synchronizeToDevice(point);
 
-            if (nativeOps.lastErrorCode() != 0)
-                throw new RuntimeException(nativeOps.lastErrorMessage());
+        Pointer ptr = allocator.getPointer(buffer);
+        if (ptr == null)
+            throw new IllegalStateException("convertDataEx: buffer has no device allocation");
+        return ptr;
+    }
+
+    private static boolean isThresholdEncoding(DataTypeEx type) {
+        return type == DataTypeEx.THRESHOLD || type == DataTypeEx.FTHRESHOLD;
+    }
+
+    /**
+     * Element DataType of a plain (non-encoded) DataTypeEx.
+     */
+    private static DataType plainDataType(DataTypeEx type) {
+        switch (type) {
+            case INT8:
+                return DataType.BYTE;
+            case UINT8:
+                return DataType.UBYTE;
+            case FLOAT16:
+                return DataType.HALF;
+            case INT16:
+                return DataType.SHORT;
+            case UINT16:
+                return DataType.UINT16;
+            case FLOAT:
+                return DataType.FLOAT;
+            case DOUBLE:
+                return DataType.DOUBLE;
+            default:
+                throw new UnsupportedOperationException("No plain element type for DataTypeEx " + type);
         }
     }
 
     @Override
     public void convertDataEx(DataTypeEx typeSrc, DataBuffer source, DataTypeEx typeDst, DataBuffer target) {
 
-        val stream = AtomicAllocator.getInstance().getDeviceContext().getOldStream();
-        Pointer srcPtr = null;
-        Pointer dstPtr = null;
+        val allocator = AtomicAllocator.getInstance();
+        val stream = allocator.getDeviceContext().getOldStream();
+        // staging buffers live on the device this thread is bound to, which is where the kernels run
+        final int deviceId = Nd4j.getAffinityManager().getDeviceForCurrentThread();
+        final boolean srcCompressed = source instanceof CompressedDataBuffer;
+        final boolean dstCompressed = target instanceof CompressedDataBuffer;
 
-        // we have to replace pointer here, temporary
-        if (Nd4j.getWorkspaceManager().anyWorkspaceActiveForCurrentThread()) {
-            val ws = Nd4j.getMemoryManager().getCurrentWorkspace();
-            // if true - we're decompressing from host memory
-            if (source instanceof CompressedDataBuffer) {
+        Pointer stagedSrc = null;
+        Pointer stagedDst = null;
+        try {
+            Pointer srcPtr;
+            Pointer dstPtr;
+
+            // compressed payloads are host memory: stage them on the current device
+            if (srcCompressed) {
                 val size = ((CompressedDataBuffer) source).getCompressionDescriptor().getCompressedLength();
-                srcPtr = ws.alloc(size, MemoryKind.DEVICE, DataType.HALF, false);
-                nativeOps.memcpyAsync(srcPtr, source.addressPointer(), size, CudaConstants.cudaMemcpyHostToHost, stream);
-
-                if (nativeOps.lastErrorCode() != 0)
-                    throw new RuntimeException(nativeOps.lastErrorMessage());
+                stagedSrc = nativeOps.mallocDevice(size, deviceId, 0);
+                checkNativeError();
+                nativeOps.memcpyAsync(stagedSrc, source.addressPointer(), size, CudaConstants.cudaMemcpyHostToDevice, stream);
+                checkNativeError();
+                srcPtr = stagedSrc;
+            } else {
+                srcPtr = currentDevicePointer(source);
             }
 
-            // if true - we're compressing into host memory
-            if (target instanceof CompressedDataBuffer) {
-                val size = ((CompressedDataBuffer) target).getCompressionDescriptor().getCompressedLength();
-                dstPtr = ws.alloc(size, MemoryKind.DEVICE, DataType.HALF, false);
+            long dstSize = 0;
+            if (dstCompressed) {
+                dstSize = ((CompressedDataBuffer) target).getCompressionDescriptor().getCompressedLength();
+                stagedDst = nativeOps.mallocDevice(dstSize, deviceId, 0);
+                checkNativeError();
+                // threshold encoders read their header (capacity, threshold) from the target
+                if (isThresholdEncoding(typeDst)) {
+                    nativeOps.memcpyAsync(stagedDst, target.addressPointer(), dstSize, CudaConstants.cudaMemcpyHostToDevice, stream);
+                    checkNativeError();
+                }
+                dstPtr = stagedDst;
+            } else {
+                dstPtr = currentDevicePointer(target);
             }
-        } else {
-            // if true - we're decompressing from host memory
-            if (source instanceof CompressedDataBuffer) {
-                log.info("Replacing source ptr");
-                val size = ((CompressedDataBuffer) source).getCompressionDescriptor().getCompressedLength();
-                srcPtr = nativeOps.mallocDevice(size, 0, 0);
-                nativeOps.memcpyAsync(srcPtr, source.addressPointer(), size, CudaConstants.cudaMemcpyHostToHost, stream);
+
+            // device-to-device conversion, asynchronous on this thread's stream
+            convertDataEx(typeSrc, srcPtr, typeDst, dstPtr, target.length());
+
+            if (dstCompressed) {
+                nativeOps.memcpyAsync(target.addressPointer(), stagedDst, dstSize, CudaConstants.cudaMemcpyDeviceToHost, stream);
+                checkNativeError();
+            } else {
+                allocator.getAllocationPoint(target).tickDeviceWrite();
+            }
+
+            // threshold encoding subtracts the encoded part from the source (residual) on the device
+            if (isThresholdEncoding(typeDst) && !srcCompressed)
+                allocator.getAllocationPoint(source).tickDeviceWrite();
+        } finally {
+            // Host-resident compressed results must be complete before returning, and staging memory
+            // must not be released while queued work still references it. Plain device-to-device
+            // conversions never reach this synchronization.
+            if (stagedSrc != null || stagedDst != null) {
                 stream.synchronize();
-
-                if (nativeOps.lastErrorCode() != 0)
-                    throw new RuntimeException(nativeOps.lastErrorMessage());
-            } else
-                srcPtr = AtomicAllocator.getInstance().getPointer(source);
-
-            // if true - we're compressing into host memory
-            if (target instanceof CompressedDataBuffer) {
-                log.info("Replacing target ptr");
-                val size = ((CompressedDataBuffer) target).getCompressionDescriptor().getCompressedLength();
-                dstPtr = nativeOps.mallocDevice(size, 0, 0);
-
-                if (nativeOps.lastErrorCode() != 0)
-                    throw new RuntimeException(nativeOps.lastErrorMessage());
-            } else
-                dstPtr = AtomicAllocator.getInstance().getPointer(target);
+                if (stagedSrc != null)
+                    nativeOps.freeDevice(stagedSrc, deviceId);
+                if (stagedDst != null)
+                    nativeOps.freeDevice(stagedDst, deviceId);
+            }
         }
-
-
-        convertDataEx(typeSrc, srcPtr, typeDst, dstPtr, target.length());
-
-        if (nativeOps.lastErrorCode() != 0)
-            throw new RuntimeException(nativeOps.lastErrorMessage());
-
-        Nd4j.getExecutioner().commit();
-
-
-        // we were compressing something into temporary buffer
-        if (target instanceof CompressedDataBuffer) {
-            nativeOps.memcpyAsync(target.addressPointer(), dstPtr, target.capacity(),  CudaConstants.cudaMemcpyHostToHost, stream);
-
-            if (Nd4j.getWorkspaceManager().anyWorkspaceActiveForCurrentThread()) {
-                // no-op, workspace was used
-            } else
-                nativeOps.freeDevice(dstPtr, 0);
-        }
-
-        // we were decompressing something from host memory
-        if (source instanceof CompressedDataBuffer) {
-            if (Nd4j.getWorkspaceManager().anyWorkspaceActiveForCurrentThread()) {
-                // no-op, workspace was used
-            } else
-                nativeOps.freeDevice(srcPtr, 0);
-
-        }
-
-        if (nativeOps.lastErrorCode() != 0)
-            throw new RuntimeException(nativeOps.lastErrorMessage());
-
-        Nd4j.getExecutioner().commit();
+        checkNativeError();
     }
 
     @Override
@@ -977,13 +978,9 @@ public class JCublasNDArrayFactory extends BaseNativeNDArrayFactory {
         else
             throw new UnsupportedOperationException("Unknown target TypeEx: " + typeDst.name());
 
-        // flushQueue should be blocking here, because typeConversion happens on cpu side
         Nd4j.getExecutioner().commit();
 
         DataBuffer buffer = null;
-
-        if (!(source instanceof CompressedDataBuffer))
-            AtomicAllocator.getInstance().synchronizeHostData(source);
 
         if (CompressionUtils.goingToCompress(typeSrc, typeDst)) {
             // all types below 8 are compression modes
@@ -995,11 +992,10 @@ public class JCublasNDArrayFactory extends BaseNativeNDArrayFactory {
         } else {
             CompressedDataBuffer compressed = (CompressedDataBuffer) source;
             CompressionDescriptor descriptor = compressed.getCompressionDescriptor();
-            // decompression mode
-            buffer = Nd4j.createBuffer(descriptor.getNumberOfElements(), false);
-
-            AllocationPoint point = AtomicAllocator.getInstance().getAllocationPoint(buffer);
-            point.tickDeviceWrite();
+            // decompression mode: typeDst's element width (not the global default dtype), zeroed
+            // because threshold decoding accumulates into the target; the conversion below writes
+            // the device copy and ticks it.
+            buffer = Nd4j.createBuffer(plainDataType(typeDst), descriptor.getNumberOfElements(), true);
         }
 
         convertDataEx(typeSrc, source, typeDst, buffer);

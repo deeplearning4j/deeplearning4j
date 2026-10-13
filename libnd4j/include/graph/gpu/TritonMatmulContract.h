@@ -41,23 +41,14 @@ inline NDArray* resolve(int src, NDArray** outputs, int nOutputs,
   return a && a->hasValidShapeInfo() ? a : nullptr;
 }
 
-// Initial compiled layout domain: nonempty rank>=2 matrices/equal-rank batches
-// and ND/2D combinations, positive-stride inputs, dense C-order output. Reject
-// vectors, aliasing, unavailable metadata and oversized indices. Explicit FLOAT
-// output admits independent HALF/BFLOAT16/FLOAT input storage.
+// Layout domain the per-element matmul K-loop projects in every arithmetic mode:
+// nonempty rank>=2 matrices/equal-rank batches and ND/2D combinations whose
+// shapes agree after transZ, positive strides inside the int32 index range, and
+// an output that does not share a buffer with either input. Reject vectors,
+// aliasing, unavailable metadata and oversized indices.
 // Buffer pointers already include the view base; strides below are relative.
-inline bool supports(const NativeSlot& slot, NDArray* a, NDArray* b, NDArray* c) {
-  if (!supportsArguments(slot) || !a || !b || !c) return false;
-  const auto dt = a->dataType();
-  const auto outputType = slot.args.numDArgs > 0 ? slot.args.dArgs[0] : dt;
-  if (c->dataType() != outputType) return false;
-  auto floatStorage = [](DataType type) {
-    return type == DataType::HALF || type == DataType::BFLOAT16 || type == DataType::FLOAT32;
-  };
-  if (slot.args.numDArgs > 0 && outputType == DataType::FLOAT32) {
-    if (!floatStorage(dt) || !floatStorage(b->dataType())) return false;
-  } else if (b->dataType() != dt || outputType != dt ||
-             (!floatStorage(dt) && dt != DataType::DOUBLE)) return false;
+inline bool supportsLayout(const NativeSlot& slot, NDArray* a, NDArray* b, NDArray* c) {
+  if (!a || !b || !c) return false;
   if (a->getDataBuffer() == c->getDataBuffer() || b->getDataBuffer() == c->getDataBuffer()) return false;
   const LongType limit = std::numeric_limits<int>::max() - 16384;
   for (auto* array : {a, b, c}) {
@@ -70,13 +61,9 @@ inline bool supports(const NativeSlot& slot, NDArray* a, NDArray* b, NDArray* c)
       span += (size - 1) * stride;
     }
   }
-  LongType stride = 1;
-  for (int d = c->rankOf() - 1; d >= 0; --d) {
-    if (c->sizeAt(d) > 1 && c->stridesOf()[d] != stride) return false;
-    stride *= c->sizeAt(d);
-  }
-  bool tx = slot.args.iArgs[0] != 0, ty = slot.args.iArgs[1] != 0;
-  if (slot.args.iArgs[2]) {
+  const auto& args = slot.args;
+  bool tx = args.numIArgs > 0 && args.iArgs[0] != 0, ty = args.numIArgs > 1 && args.iArgs[1] != 0;
+  if (args.numIArgs > 2 && args.iArgs[2]) {
     std::swap(a, b);
     const bool oldTx = tx;
     tx = !ty;
@@ -90,6 +77,28 @@ inline bool supports(const NativeSlot& slot, NDArray* a, NDArray* b, NDArray* c)
   for (int d = 0; d < cr - 2; ++d) {
     if ((ar > 2 && a->sizeAt(d) != c->sizeAt(d)) ||
         (br > 2 && b->sizeAt(d) != c->sizeAt(d))) return false;
+  }
+  return true;
+}
+
+// SERIAL_FMA domain: the layout domain with a dense C-order output. Explicit
+// FLOAT output admits independent HALF/BFLOAT16/FLOAT input storage.
+inline bool supports(const NativeSlot& slot, NDArray* a, NDArray* b, NDArray* c) {
+  if (!supportsArguments(slot) || !supportsLayout(slot, a, b, c)) return false;
+  const auto dt = a->dataType();
+  const auto outputType = slot.args.numDArgs > 0 ? slot.args.dArgs[0] : dt;
+  if (c->dataType() != outputType) return false;
+  auto floatStorage = [](DataType type) {
+    return type == DataType::HALF || type == DataType::BFLOAT16 || type == DataType::FLOAT32;
+  };
+  if (slot.args.numDArgs > 0 && outputType == DataType::FLOAT32) {
+    if (!floatStorage(dt) || !floatStorage(b->dataType())) return false;
+  } else if (b->dataType() != dt || outputType != dt ||
+             (!floatStorage(dt) && dt != DataType::DOUBLE)) return false;
+  LongType stride = 1;
+  for (int d = c->rankOf() - 1; d >= 0; --d) {
+    if (c->sizeAt(d) > 1 && c->stridesOf()[d] != stride) return false;
+    stride *= c->sizeAt(d);
   }
   return true;
 }

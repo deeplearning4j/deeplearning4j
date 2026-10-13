@@ -55,16 +55,28 @@ T local_log(T x) {
   return (negative_infinity<T>());
 }
 
+// log(1 + e^d) for d <= 0 through log1p, which keeps the e^d tail that
+// log(1 + e^d) rounded away. A NaN d (both log-probabilities -inf) gives -inf,
+// as local_log does for its non-positive argument.
+template <typename T>
+T local_log1p_exp(T d) {
+  T e = math::p_exp<T>(d);
+  if (e >= 0) {
+    return (math::p_log1p<T>(e));
+  }
+  return (negative_infinity<T>());
+}
+
 template <typename T>
 T log_sum_exp(T x1, T x2) {
   // substituting this : std::log(std::exp(arg1 - cMax) + std::exp(arg2 - cMax)) + cMax
-  // if arg1==cMax : std::log(1 + std::exp(arg2 - cMax)) + cMax
+  // if arg1==cMax : std::log1p(std::exp(arg2 - cMax)) + cMax
   if (x1 >= x2) {
     // x1 is max
-    return (x1 + local_log(1 + math::p_exp<T>(x2 - x1)));
+    return (x1 + local_log1p_exp(x2 - x1));
   }
   // x2 is max
-  return (x2 + local_log(1 + math::p_exp<T>(x1 - x2)));
+  return (x2 + local_log1p_exp(x1 - x2));
 }
 
 template <typename T>

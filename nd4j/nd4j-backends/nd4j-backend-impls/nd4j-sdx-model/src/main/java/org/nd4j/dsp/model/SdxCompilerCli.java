@@ -72,6 +72,19 @@ public final class SdxCompilerCli {
                 return hexagonFinalize(options, output);
             case "hexagon-verify":
                 return hexagonVerify(options, output);
+            case "vulkan-sampler-generate":
+            case "vulkan-sampler-qualify":
+                Path samplerDirectory = Path.of(options.required("artifact-dir"));
+                List<SdxVulkanSamplerCompiler.Spec> specs = SdxVulkanSamplerCompiler.loadSpecs(
+                        Path.of(options.required("sampler-config")));
+                if ("vulkan-sampler-generate".equals(command))
+                    SdxVulkanSamplerCompiler.generate(samplerDirectory, specs);
+                SdxVulkanSamplerCompiler.qualify(samplerDirectory, specs);
+                output.println("samplerArtifactDirectory=" + samplerDirectory.toAbsolutePath().normalize());
+                output.println("samplerConfigurations=" + specs.size());
+                output.println("qualification=cold-precompiled-only compilerCalls=0 exactOutputs=true");
+                output.println("scope=sampler-only; target-device qualification receipt still required");
+                return 0;
             default:
                 throw new IllegalStateException("unhandled command: " + command);
         }
@@ -84,7 +97,9 @@ public final class SdxCompilerCli {
                 || "validate-quantization".equals(command)
                 || "hexagon-plan".equals(command)
                 || "hexagon-finalize".equals(command)
-                || "hexagon-verify".equals(command);
+                || "hexagon-verify".equals(command)
+                || "vulkan-sampler-generate".equals(command)
+                || "vulkan-sampler-qualify".equals(command);
     }
 
     private static Arguments parseArguments(String command, String[] args) {
@@ -96,7 +111,7 @@ public final class SdxCompilerCli {
                         "compiler-arg", "compiler-fingerprint", "tokenizer",
                         "tokenizer-config",
                         "llm-config", "quantization-config", "model-id",
-                        "cache-key-option", "package-output"),
+                        "cache-key-option", "package-output", "sampler-config"),
                         Set.of("compiler-arg", "cache-key-option"), Set.of());
             case "package":
                 return Arguments.parse(command, args,
@@ -119,6 +134,10 @@ public final class SdxCompilerCli {
             case "hexagon-verify":
                 return Arguments.parse(command, args,
                         Set.of("request", "kernel-dir"), Set.of(), Set.of());
+            case "vulkan-sampler-generate":
+            case "vulkan-sampler-qualify":
+                return Arguments.parse(command, args,
+                        Set.of("sampler-config", "artifact-dir"), Set.of(), Set.of());
             default:
                 throw new IllegalArgumentException("Unknown command: " + command);
         }
@@ -151,6 +170,10 @@ public final class SdxCompilerCli {
                     compilerId,
                     compilerVersion,
                     args.required("compiler-fingerprint"));
+        }
+
+        if (args.has("sampler-config")) {
+            compiler = new SdxVulkanSamplerCompiler(compiler, Path.of(args.required("sampler-config")));
         }
 
         SdxModelCompiler.CompileOptions.Builder compileOptions =
@@ -277,12 +300,15 @@ public final class SdxCompilerCli {
 
     private static void usage(PrintStream output) {
         output.println("Usage:");
+        output.println("  SdxCompilerCli vulkan-sampler-generate|vulkan-sampler-qualify");
+        output.println("      --sampler-config <properties> --artifact-dir <dir> (sampler-only, Vulkan classpath required)");
         output.println("  SdxCompilerCli compile --source model.sdz --target <profile>");
         output.println("      --cache <dir> --compiler-id <id> --compiler-version <version>");
         output.println("      (--compiler-command <exe> --compiler-fingerprint <digest>");
         output.println("       [--compiler-arg <arg> ...] | --prepared-artifact <path>)");
         output.println("      [--tokenizer <file>] [--tokenizer-config <file>]");
-        output.println("      [--llm-config <file>]");
+        output.println("      [--llm-config <file>] [--sampler-config <properties>]");
+        output.println("      Sampler generation needs the installed Vulkan backend on the runtime classpath.");
         output.println("      [--quantization-config <file>] [--cache-key-option k=v]");
         output.println("      [--package-output compiled-model.sdz]");
         output.println("  SdxCompilerCli package --source model.sdz --cache <dir>");

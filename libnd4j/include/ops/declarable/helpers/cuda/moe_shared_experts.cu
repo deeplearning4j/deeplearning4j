@@ -26,6 +26,7 @@
 #include <helpers/PointersManager.h>
 #include <helpers/DebugHelper.h>
 #include <execution/cuda/LaunchDims.h>
+#include <math/templatemath.h>
 #include <ops/declarable/helpers/moe_shared_experts.h>
 #include <system/selective_rendering.h>
 
@@ -42,6 +43,9 @@ SD_DEVICE static void deviceSoftmaxMoe(T* data, int size) {
         if (data[i] > maxVal) maxVal = data[i];
     }
     T sum = static_cast<T>(0);
+    // Max-subtracted softmax: data[i] - maxVal <= 0, so every term is in (0, 1]
+    // with the max term exactly 1, and __expf's (2 + 1.16|x|) ulp error scales
+    // with exp(x); the normalized probabilities stay within a few ulp of eager.
     for (int i = 0; i < size; i++) {
         data[i] = static_cast<T>(__expf(static_cast<float>(data[i] - maxVal)));
         sum += data[i];
@@ -70,9 +74,12 @@ SD_DEVICE static void deviceTopKMoe(T* data, int size, int k, int* indices, T* v
     }
 }
 
+// SiLU over an unbounded pre-activation: the eager contract (moe_shared_experts.cpp)
+// is sd_exp, which clamps to [-88, 88]. The approximate __expf intrinsic diverges
+// from it for large |x|, so the device path uses the same sd_exp<T, T>.
 template <typename T>
 SD_DEVICE SD_INLINE static T deviceSilu(T x) {
-    return x / (static_cast<T>(1) + static_cast<T>(__expf(static_cast<float>(-x))));
+    return x / (static_cast<T>(1) + sd::math::sd_exp<T, T>(-x));
 }
 
 /**
@@ -277,8 +284,6 @@ static void moeSharedExpertsCuda_(sd::LaunchContext* context,
     // Shared memory: routerLogits + selectedExperts + expertScores
     size_t sharedMemSize = numRoutedExperts * sizeof(T) + topK * sizeof(int) + topK * sizeof(T);
 
-    PointersManager manager(context, "moeSharedExperts");
-
     NDArray::prepareSpecialUse({output, routerProbs, expertIndices},
                                 {input, routerWeights, routedExpertWeights,
                                  sharedGateProj, sharedUpProj, sharedDownProj, routedExpertBias});
@@ -338,8 +343,6 @@ static void moeSharedExpertsCuda_(sd::LaunchContext* context,
     NDArray::registerSpecialUse({output, routerProbs, expertIndices},
                                  {input, routerWeights, routedExpertWeights,
                                   sharedGateProj, sharedUpProj, sharedDownProj, routedExpertBias});
-
-    manager.synchronize();
 }
 
 BUILD_SINGLE_TEMPLATE(void moeSharedExpertsCuda_,

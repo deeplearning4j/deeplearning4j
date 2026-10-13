@@ -75,7 +75,9 @@ public abstract class BaseReduceLongOp extends BaseReduceOp implements ReduceLon
     }
 
     public BaseReduceLongOp(INDArray x, INDArray z, long... dimensions) {
-        super(x, z, dimensions);
+        // super(x, z, dimensions) would bind BaseReduceOp(x, y, dimensions) and
+        // silently treat the caller's output as a second input.
+        super(x, null, z, dimensions);
     }
 
     public BaseReduceLongOp(INDArray x, INDArray y, INDArray z, long... dimensions) {

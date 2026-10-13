@@ -358,7 +358,12 @@ public class VulkanNDArray extends BaseNDArray {
             temporarySource = true;
         }
 
-        if (!copySource.isView() && copySource.ordering() == order) {
+        // A verbatim replica keeps the source strides, so it is only a dup(order) when those
+        // strides are already `order`'s canonical ones. Dense permuted-stride arrays (e.g.
+        // conv2d_bp gradI, memory [iC, bS, iH, iW] behind shape [bS, iC, iH, iW]) take the
+        // strided Assign below, matching BaseNDArray.dup(order).
+        if (!copySource.isView() && copySource.ordering() == order
+                && Shape.hasDefaultStridesForShape(copySource)) {
             return temporarySource
                     ? copySource
                     : affinity.replicateToDevice(destinationDevice, copySource);

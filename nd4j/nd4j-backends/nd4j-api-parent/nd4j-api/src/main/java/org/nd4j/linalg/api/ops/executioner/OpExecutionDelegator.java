@@ -266,6 +266,27 @@ public class OpExecutionDelegator {
             return overrideDevice;
         }
 
+        // A pre-existing, non-empty output (e.g. an explicit z supplied by the caller,
+        // as with in-place ops or comparison ops like INDArray.equalsWithEps) is
+        // authoritative over input-location routing. Backends that enforce strict
+        // single-device locality for a dispatch (e.g. VulkanExecutioner.customOpTargetDevice)
+        // resolve their own target device from the output first, falling back to inputs
+        // only when no output exists yet. If the router picked a device from the inputs
+        // alone while a differently-placed output already existed, it would migrate the
+        // inputs to the wrong place: the backend's own output-first check would then
+        // reject an input that disagrees with the output's device, since this routing
+        // step never re-examined the output. Checking the output first, before input
+        // routing, keeps this decision in agreement with that backend authority for
+        // every input-cardinality case, not just the previously-handled no-input case
+        // (e.g. Linspace with a pre-allocated output).
+        List<INDArray> existingOutputs = op.outputArguments();
+        if (existingOutputs != null && !existingOutputs.isEmpty()) {
+            DeviceDescriptor outputDevice = determineInputDevice(existingOutputs);
+            if (outputDevice != null) {
+                return outputDevice;
+            }
+        }
+
         // Route by input location
         if (config.isRouteOpsByInputLocation() && !inputs.isEmpty()) {
             DeviceDescriptor inputDevice = determineInputDevice(inputs);
@@ -277,18 +298,6 @@ public class OpExecutionDelegator {
                 // Below size threshold: still run on the input's device.
                 // See comment in the Op overload for rationale.
                 return inputDevice;
-            }
-        }
-
-        // When no inputs exist but outputs do (e.g., Linspace with pre-allocated output),
-        // route to the output's device to avoid a second device switch inside CudaExecutioner.
-        if (inputs.isEmpty()) {
-            List<INDArray> outputs = op.outputArguments();
-            if (outputs != null && !outputs.isEmpty()) {
-                DeviceDescriptor outputDevice = determineInputDevice(outputs);
-                if (outputDevice != null) {
-                    return outputDevice;
-                }
             }
         }
 
@@ -784,7 +793,7 @@ public class OpExecutionDelegator {
         log.info("=== Op Execution Delegator Statistics ===");
         log.info("Total transfers: {}", totalTransfers.get());
         log.info("Total bytes transferred: {} MB", totalBytesTransferred.get() / (1024 * 1024));
-        log.info("Cache hit rate: {:.1f}%", getCacheHitRate() * 100);
+        log.info("Cache hit rate: {}%", String.format("%.1f", getCacheHitRate() * 100));
         log.info("Pending transfers: {}", pendingTransfers.size());
 
         // Also log detailed transfer metrics

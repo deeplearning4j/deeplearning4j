@@ -10,16 +10,21 @@
 #if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
 
 #include <array/NDArray.h>
+#include <execution/AffinityManager.h>
 #include <execution/LaunchContext.h>
+#include <execution/vulkan/VulkanDeviceScope.h>
 #include <execution/vulkan/VulkanExecutionStream.h>
 #include <execution/vulkan/VulkanLaunchContext.h>
 #include <graph/Context.h>
 #include <graph/vulkan/VulkanEagerExecutor.h>
+#include <helpers/ShuffleSlotPlan.h>
 #include <helpers/shape.h>
 #include <legacy/NativeOps.h>
 #include <ops/declarable/headers/legacy_indexing.h>
 
+#include <algorithm>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -68,24 +73,21 @@ void requireLogicalShapeMatch(sd::NDArray* source,
   }
 }
 
-void requireExactAlias(sd::NDArray* source,
-                       sd::NDArray* destination,
-                       const char* operation) {
-  requireLogicalShapeMatch(source, destination, operation);
+// The shuffle's in-place form: x and z are one view (same storage, offset,
+// shape and strides) - exactly the legacy_shuffle descriptor's one-payload
+// test (VulkanSegmentRecorder sameExactView), so the composed slot ids and the
+// recorded stages agree. Callers have already matched the logical shapes.
+bool sameStorageView(sd::NDArray* source, sd::NDArray* destination) {
   if (source->getDataBuffer() != destination->getDataBuffer() ||
       source->offset() != destination->offset()) {
-    std::string message(operation);
-    message += ": source and destination must alias the exact same storage";
-    THROW_EXCEPTION(message.c_str());
+    return false;
   }
-
   for (int dimension = 0; dimension < source->rankOf(); ++dimension) {
     if (source->strideAt(dimension) != destination->strideAt(dimension)) {
-      std::string message(operation);
-      message += ": source and destination alias strides differ";
-      THROW_EXCEPTION(message.c_str());
+      return false;
     }
   }
+  return true;
 }
 
 void requireDeviceArray(sd::NDArray* array, int deviceId, const char* role) {
@@ -214,7 +216,8 @@ void executeIndexingDescriptor(
   Op descriptor;
   std::string errorMessage;
   const auto status = sd::graph::VulkanEagerExecutor::execute(
-      descriptor.getOpHash(), context, *stream, &errorMessage);
+      descriptor.getOpHash(), context, *stream,
+      sd::graph::GraphCompilationPolicy::standaloneEagerOp(), &errorMessage);
   if (status != sd::Status::OK) {
     if (errorMessage.empty()) {
       errorMessage = "Vulkan indexed-TAD emitter execution failed";
@@ -292,63 +295,128 @@ void pullRows(sd::Pointer* extraPointers, OpaqueNDArray x, OpaqueNDArray z,
   });
 }
 
+// Same contract as CPU and CUDA (helpers/ShuffleSlotPlan.h): for r in order,
+// when map[r] >= 0, slot r of x is swapped with slot map[r] of z. When x and z
+// are one view this is the in-place shuffle; otherwise it is the legacy
+// two-array swap, which writes BOTH x and z exactly like the CPU
+// shuffleGeneric and the CUDA pack/unpackShuffleSlots kernels. The ordered
+// swaps of ANY valid map (overlapping or chained included) are composed on
+// the host over the map (index metadata only) into per-array slot moves over
+// [x slots..., z slots...]; the legacy_shuffle descriptor (inputs x, z, moves;
+// outputs x, z - here the very same arrays, so both are written on the
+// device) packs every moved slot into device scratch and unpacks it into its
+// destination with grid-stride stages over all moved TAD elements, so no two
+// invocations ever touch the same slot in an order-dependent way.
 void shuffle(sd::Pointer* extras, OpaqueNDArrayArr x, OpaqueNDArrayArr z,
              int N, OpaqueNDArray dimension, OpaqueNDArray shuffleMap) {
   withIndexingErrors([&] {
-    if (N <= 0 || x == nullptr || z == nullptr || shuffleMap == nullptr) {
-      THROW_EXCEPTION(
-          "Vulkan shuffle requires non-null arrays and a positive array count");
-    }
-    if (shuffleMap->dataType() != sd::DataType::INT32) {
-      THROW_EXCEPTION("Vulkan shuffle map must use INT32 storage");
+    if (N <= 0) return;
+    if (x == nullptr || z == nullptr || shuffleMap == nullptr) {
+      THROW_EXCEPTION("shuffle requires non-null arrays");
     }
 
+    std::string error;
+    std::vector<int> map;
+    if (!sd::shuffle_plan::readShuffleMap(shuffleMap, map, error)) {
+      THROW_EXCEPTION(error.c_str());
+    }
     const auto dimensions = sharedDimensions(dimension);
-    std::vector<sd::NDArray*> inputs;
-    std::vector<sd::NDArray*> outputs;
-    std::vector<sd::LongType> integerArguments;
-    inputs.reserve(static_cast<size_t>(N + 1));
-    outputs.reserve(static_cast<size_t>(N));
-    integerArguments.push_back(N);
 
-    sd::LongType commonItemCount = -1;
+    // Validate and plan every array before any device work, so a rejected map
+    // leaves all arrays untouched.
+    std::vector<std::vector<sd::LongType>> plannedMoves(static_cast<size_t>(N));
     for (int arrayIndex = 0; arrayIndex < N; ++arrayIndex) {
       auto* source = x[arrayIndex];
       auto* destination = z[arrayIndex];
       if (source == nullptr || destination == nullptr) {
-        THROW_EXCEPTION("Vulkan shuffle received a null payload array");
+        THROW_EXCEPTION("shuffle requires non-null arrays");
       }
       if (source->dataType() != destination->dataType()) {
-        THROW_EXCEPTION(
-            "Vulkan shuffle source and destination data types must match per array");
+        THROW_EXCEPTION("shuffle source and destination data types differ");
       }
-
-      requireExactAlias(source, destination, "Vulkan shuffle");
+      requireLogicalShapeMatch(source, destination, "Vulkan shuffle");
       requireDimensions(source, dimensions, "Vulkan shuffle");
-      requireDimensions(destination, dimensions, "Vulkan shuffle");
+      if (source->lengthOf() == 0) continue;
 
-      const auto itemCount = indexedItemCount(source, dimensions);
-      if (commonItemCount < 0) {
-        commonItemCount = itemCount;
-      } else if (itemCount != commonItemCount) {
-        THROW_EXCEPTION(
-            "Vulkan shuffle arrays must expose the same indexed item count");
+      const auto slots = indexedItemCount(source, dimensions);
+      const bool inPlace = sameStorageView(source, destination);
+      if (!sd::shuffle_plan::composeShuffleMoves(
+              map, slots, inPlace,
+              plannedMoves[static_cast<size_t>(arrayIndex)], error)) {
+        THROW_EXCEPTION(error.c_str());
+      }
+      for (const auto slot : plannedMoves[static_cast<size_t>(arrayIndex)]) {
+        if (slot > static_cast<sd::LongType>(std::numeric_limits<int>::max())) {
+          THROW_EXCEPTION(
+              "Vulkan shuffle slot id exceeds the INT32 move-vector range");
+        }
+      }
+    }
+
+    // Every moved array goes into ONE legacy_shuffle descriptor execution, so
+    // the whole shuffle is one recorded capture and one submission whatever
+    // the array count. legacy_shuffle is a GENERAL_STAGES op
+    // (VulkanGeneralPlanner::buildShuffle): it records per-array pack/unpack
+    // stages that each bind at most four storage buffers, so the array count
+    // is bounded by neither an input cap nor the device's descriptor limit.
+    std::vector<std::unique_ptr<sd::NDArray>> moveArrays;
+    std::vector<int> movedArrays;
+    for (int arrayIndex = 0; arrayIndex < N; ++arrayIndex) {
+      const auto& planned = plannedMoves[static_cast<size_t>(arrayIndex)];
+      if (planned.empty()) continue;
+      auto* source = x[arrayIndex];
+      if (source->getDataBuffer() == nullptr) {
+        THROW_EXCEPTION("Vulkan shuffle requires a valid source array");
       }
 
-      integerArguments.push_back(
-          static_cast<sd::LongType>(dimensions.size()));
+      // The move vector is allocated on the source's device so the descriptor
+      // binds it next to the payload; the constructor syncs it to the device.
+      std::vector<sd::LongType> moveShape(
+          1, static_cast<sd::LongType>(planned.size()));
+      std::vector<double> moveValues(planned.begin(), planned.end());
+      auto* launchContext = source->getContext() != nullptr
+                                ? source->getContext()
+                                : sd::LaunchContext::defaultContext();
+      {
+        sd::VulkanDeviceScope device(source->getDataBuffer()->deviceId(),
+                                     "Vulkan shuffle");
+        moveArrays.emplace_back(new sd::NDArray('c', moveShape, moveValues,
+                                                sd::DataType::INT32,
+                                                launchContext));
+      }
+      movedArrays.push_back(arrayIndex);
+    }
+
+    if (movedArrays.empty()) return;
+
+    const size_t movedCount = movedArrays.size();
+    std::vector<sd::NDArray*> xs;
+    std::vector<sd::NDArray*> zs;
+    std::vector<sd::NDArray*> moves;
+    xs.reserve(movedCount);
+    zs.reserve(movedCount);
+    moves.reserve(movedCount);
+    std::vector<sd::LongType> integerArguments(
+        1, static_cast<sd::LongType>(movedCount));
+    integerArguments.reserve(1 + movedCount * (1 + dimensions.size()));
+    for (size_t index = 0; index < movedCount; ++index) {
+      const int arrayIndex = movedArrays[index];
+      xs.push_back(x[arrayIndex]);
+      zs.push_back(z[arrayIndex]);
+      moves.push_back(moveArrays[index].get());
+      integerArguments.push_back(static_cast<sd::LongType>(dimensions.size()));
       integerArguments.insert(integerArguments.end(), dimensions.begin(),
                               dimensions.end());
-      inputs.push_back(source);
-      outputs.push_back(destination);
     }
 
-    if (shuffleMap->lengthOf() < commonItemCount) {
-      THROW_EXCEPTION(
-          "Vulkan shuffle map is shorter than the indexed item count");
-    }
-
-    inputs.push_back(shuffleMap);
+    // Inputs x, z, moves; outputs x, z - the same arrays, so the device
+    // writes both in place (the in-place form leaves output z untouched: it
+    // is x itself).
+    std::vector<sd::NDArray*> inputs(xs);
+    inputs.insert(inputs.end(), zs.begin(), zs.end());
+    inputs.insert(inputs.end(), moves.begin(), moves.end());
+    std::vector<sd::NDArray*> outputs(xs);
+    outputs.insert(outputs.end(), zs.begin(), zs.end());
     executeIndexingDescriptor<sd::ops::legacy_shuffle>(
         extras, inputs, outputs, integerArguments);
   });

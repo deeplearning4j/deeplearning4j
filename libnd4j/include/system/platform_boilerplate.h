@@ -25,6 +25,7 @@
 #include <ConstMessages.h>
 #include <execution/Engine.h>
 #include <system/BackendNamespace.h>
+#include <ops/declarable/PlatformHelperLegacy.h>
 
 #define CONCATP(A, B) A##_##B
 
@@ -59,16 +60,13 @@
   bool SD_BACKEND_PLATFORMS_CLASS(PLATFORM_##CNAME)::isUsable(graph::Context &block)
 #define PLATFORM_CHECK(NAME, ENGINE) PLATFORM_CHECK_F(NAME, ENGINE, NAME##_##ENGINE)
 
-#define DECLARE_PLATFORM_LEGACY_F(PREFIX, OPNUM, ENGINE, CNAME)                                                       \
+#define DECLARE_PLATFORM_LEGACY_F(FAMILY, OPNUM, ENGINE, CNAME)                                                       \
   SD_BACKEND_PLATFORMS_INLINE_NAMESPACE_BEGIN                                                                       \
   class SD_LIB_EXPORT PLATFORM_LEGACY_##CNAME : public PlatformHelperLegacy {                                         \
    public:                                                                                                            \
-    PLATFORM_LEGACY_##CNAME() : PlatformHelperLegacy(PREFIX, OPNUM, samediff::Engine::ENGINE) {}                      \
-    bool isUsable(void *extraParams, const sd::LongType *outShapeInfo, const sd::LongType *inArg0ShapeInfo,           \
-                  const sd::LongType *inArg1ShapeInfo) override;                                                      \
-    sd::Status invokeHelper(void *extraParams, const sd::LongType *outShapeInfo, sd::InteropDataBuffer *outputBuffer, \
-                            const sd::LongType *inArg0ShapeInfo, const sd::InteropDataBuffer *inArg0Buffer,           \
-                            const sd::LongType *inArg1ShapeInfo, const sd::InteropDataBuffer *inArg1Buffer) override; \
+    PLATFORM_LEGACY_##CNAME() : PlatformHelperLegacy(#CNAME, LegacyOpFamily::FAMILY, OPNUM, samediff::Engine::ENGINE) {} \
+    bool isUsable(graph::Context &block) override;                                                                       \
+    sd::Status invokeHelper(graph::Context &block) override;                                                             \
   };                                                                                                                  \
   SD_BACKEND_PLATFORMS_INLINE_NAMESPACE_END
 
@@ -83,29 +81,46 @@
   static __registratorPlatformHelper_##CNAME platformHelper_##CNAME;                            \
   SD_BACKEND_PLATFORMS_INLINE_NAMESPACE_END                                                    \
   sd::Status SD_BACKEND_PLATFORMS_CLASS(PLATFORM_LEGACY_##CNAME)::invokeHelper(                 \
-      void *extraParams, const sd::LongType *outShapeInfo, sd::InteropDataBuffer *outputBuffer, \
-      const sd::LongType *inArg0ShapeInfo, const sd::InteropDataBuffer *inArg0Buffer,           \
-      const sd::LongType *inArg1ShapeInfo, const sd::InteropDataBuffer *inArg1Buffer)
+      sd::graph::Context &block)
 
 #define PLATFORM_LEGACY_CHECK_F(CNAME)                                                        \
   bool SD_BACKEND_PLATFORMS_CLASS(PLATFORM_LEGACY_##CNAME)::isUsable(                        \
-      void *extraParams, const sd::LongType *outShapeInfo,                                    \
-      const sd::LongType *inArg0ShapeInfo, const sd::LongType *inArg1ShapeInfo)
+      sd::graph::Context &block)
 
 #define DECLARE_PLATFORM_TRANSFORM_STRICT(OP_ENUM_ENTRY, ENGINE)                                         \
-  DECLARE_PLATFORM_LEGACY_F(UNIQUE_TRANSFORM_STRICT_PREFIX, transform::StrictOps::OP_ENUM_ENTRY, ENGINE, \
+  DECLARE_PLATFORM_LEGACY_F(TRANSFORM_STRICT, transform::StrictOps::OP_ENUM_ENTRY, ENGINE, \
                             TRANSFORM_STRICT##_##OP_ENUM_ENTRY##_##ENGINE)
 #define PLATFORM_TRANSFORM_STRICT_IMPL(OP_ENUM_ENTRY, ENGINE) \
   PLATFORM_LEGACY_IMPL_F(TRANSFORM_STRICT##_##OP_ENUM_ENTRY##_##ENGINE)
 #define PLATFORM_TRANSFORM_STRICT_CHECK(OP_ENUM_ENTRY, ENGINE) \
   PLATFORM_LEGACY_CHECK_F(TRANSFORM_STRICT##_##OP_ENUM_ENTRY##_##ENGINE)
 
-  #define DECLARE_PLATFORM_SCALAR_OP(OP_ENUM_ENTRY, ENGINE)                                         \
-  DECLARE_PLATFORM_LEGACY_F(UNIQUE_SCALAROP_PREFIX, scalar::Ops::OP_ENUM_ENTRY, ENGINE, \
-                            SCALAR_OP##_##OP_ENUM_ENTRY##_##ENGINE)
-#define PLATFORM_SCALAR_OP_IMPL(OP_ENUM_ENTRY, ENGINE) \
-  PLATFORM_LEGACY_IMPL_F(SCALAR_OP##_##OP_ENUM_ENTRY##_##ENGINE)
-#define PLATFORM_SCALAR_OP_CHECK(OP_ENUM_ENTRY, ENGINE) \
-  PLATFORM_LEGACY_CHECK_F(SCALAR_OP##_##OP_ENUM_ENTRY##_##ENGINE)
+#define DECLARE_PLATFORM_TRANSFORM_SAME(OP_ENUM_ENTRY, ENGINE) \
+  DECLARE_PLATFORM_LEGACY_F(TRANSFORM_SAME, transform::SameOps::OP_ENUM_ENTRY, ENGINE, \
+                            TRANSFORM_SAME##_##OP_ENUM_ENTRY##_##ENGINE)
+#define PLATFORM_TRANSFORM_SAME_IMPL(OP_ENUM_ENTRY, ENGINE) \
+  PLATFORM_LEGACY_IMPL_F(TRANSFORM_SAME##_##OP_ENUM_ENTRY##_##ENGINE)
+#define PLATFORM_TRANSFORM_SAME_CHECK(OP_ENUM_ENTRY, ENGINE) \
+  PLATFORM_LEGACY_CHECK_F(TRANSFORM_SAME##_##OP_ENUM_ENTRY##_##ENGINE)
+
+#define DECLARE_PLATFORM_TRANSFORM_FLOAT(OP_ENUM_ENTRY, ENGINE) \
+  DECLARE_PLATFORM_LEGACY_F(TRANSFORM_FLOAT, transform::FloatOps::OP_ENUM_ENTRY, ENGINE, \
+                            TRANSFORM_FLOAT##_##OP_ENUM_ENTRY##_##ENGINE)
+#define PLATFORM_TRANSFORM_FLOAT_IMPL(OP_ENUM_ENTRY, ENGINE) \
+  PLATFORM_LEGACY_IMPL_F(TRANSFORM_FLOAT##_##OP_ENUM_ENTRY##_##ENGINE)
+#define PLATFORM_TRANSFORM_FLOAT_CHECK(OP_ENUM_ENTRY, ENGINE) \
+  PLATFORM_LEGACY_CHECK_F(TRANSFORM_FLOAT##_##OP_ENUM_ENTRY##_##ENGINE)
+
+// Full reduce3 to a scalar (CPU execReduce3Scalar). The helper's Context carries
+// x as input 0, y as input 1 and the scalar z as output 0; admission
+// (OpRegistrator::tryInvokeHelperLegacyReduce3) guarantees packed x/y of the same
+// shape, order and FLOAT32/DOUBLE dtype, a same-dtype length-1 z, host buffers
+// and no overlap.
+#define DECLARE_PLATFORM_REDUCE3(OP_ENUM_ENTRY, ENGINE) \
+  DECLARE_PLATFORM_LEGACY_F(REDUCE3, sd::reduce3::Ops::OP_ENUM_ENTRY, ENGINE, REDUCE3##_##OP_ENUM_ENTRY##_##ENGINE)
+#define PLATFORM_REDUCE3_IMPL(OP_ENUM_ENTRY, ENGINE) \
+  PLATFORM_LEGACY_IMPL_F(REDUCE3##_##OP_ENUM_ENTRY##_##ENGINE)
+#define PLATFORM_REDUCE3_CHECK(OP_ENUM_ENTRY, ENGINE) \
+  PLATFORM_LEGACY_CHECK_F(REDUCE3##_##OP_ENUM_ENTRY##_##ENGINE)
 
 #endif  // SD_PLATFORM_BOILERPLATE_H

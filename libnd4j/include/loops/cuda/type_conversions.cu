@@ -19,28 +19,82 @@
 //
 //
 //
+#include <execution/LaunchContext.h>
+#include <execution/cuda/LaunchDims.h>
 #include <helpers/DebugHelper.h>
 #include <loops/type_conversions.h>
+#include <memory/cuda/CudaMemoryPool.h>
 #include <types/types.h>
 
+#include <string>
+#include <type_traits>
+
 namespace sd {
+namespace {
+// convertTypes contract: work runs on the caller's stream and falls back to the default
+// LaunchContext stream when none is supplied. extras[1] is the Java CudaContext.getOldStream()
+// pointer, which addresses a cell HOLDING the cudaStream_t (getCublasStream() dereferences it),
+// so it already is a cudaStream_t* - the same reading as prescanArrayRecursive.
+SD_HOST cudaStream_t *convertTypesStream(Pointer *extras) {
+  if (extras != nullptr && extras[1] != nullptr) return reinterpret_cast<cudaStream_t *>(extras[1]);
+  return LaunchContext::defaultContext()->getCudaStream();
+}
+
+// 1-D grid-stride launch shape from the LaunchDims registry: GRID is a cap, shrunk to the work.
+SD_HOST dim3 convertTypesDims(const char *key, LongType work) {
+  dim3 dims = getLaunchDims(key);
+  int device = 0;
+  int maxThreads = 0;
+  cudaGetDevice(&device);
+  cudaDeviceGetAttribute(&maxThreads, cudaDevAttrMaxThreadsPerBlock, device);
+  if (dims.x == 0 || dims.y == 0 || (maxThreads > 0 && dims.y > static_cast<unsigned int>(maxThreads))) {
+    std::string msg = std::string("convertTypes: invalid launch dims for '") + key + "': grid=" +
+                      std::to_string(dims.x) + " block=" + std::to_string(dims.y) +
+                      " (max threads per block " + std::to_string(maxThreads) + ")";
+    THROW_EXCEPTION(msg.c_str());
+  }
+  const LongType needed = (work + dims.y - 1) / dims.y;
+  if (needed < static_cast<LongType>(dims.x)) dims.x = needed < 1 ? 1u : static_cast<unsigned int>(needed);
+  return dims;
+}
+}  // namespace
+
 template <typename S, typename T>
 void TypeCast::convertGenericCuda(Pointer *extras, void *dx, LongType N, void *dz) {
-  auto stream = reinterpret_cast<cudaStream_t *>(&extras[1]);
+  if (N <= 0) return;
+  auto stream = convertTypesStream(extras);
 
-  sd::convertKernel<S, T><<<256, 1024, 1024, *stream>>>(dx, N, dz);
-  DebugHelper::checkErrorCode(stream, "convertGeneric(...) failed");
-};
+  if constexpr (std::is_same<S, T>::value) {
+    // Same-type conversion is a copy; stream-ordered, no host synchronization.
+    if (dx == dz) return;
+    // Through CudaMemoryPool: either side may be pool memory, whose readiness the copy must honour.
+    cudaError_t res = memory::CudaMemoryPool::memcpyAsync(dz, dx, static_cast<size_t>(N) * sizeof(T),
+                                                          cudaMemcpyDefault, *stream);
+    if (res != cudaSuccess) {
+      std::string msg = std::string("convertTypes: same-type device copy failed: ") + cudaGetErrorString(res);
+      THROW_EXCEPTION(msg.c_str());
+    }
+  } else {
+    dim3 dims = convertTypesDims("convert_types", N);
+    sd::convertKernel<S, T><<<dims.x, dims.y, dims.z, *stream>>>(dx, N, dz);
+    // Launch-error check only (capture-aware): the conversion stays asynchronous on the stream.
+    DebugHelper::checkGlobalErrorCode("convertTypes: convertKernel launch failed ");
+  }
+}
 
 template <typename S, typename T>
 SD_DEVICE void convertKernelGeneric(S *x, LongType N, T *z) {
-  int tid = blockIdx.x * blockDim.x + threadIdx.x;
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const LongType step = static_cast<LongType>(blockDim.x) * gridDim.x;
+  // Narrow dtypes (fp16, bf16, ints) go through float; any double side goes through double so
+  // FLOAT<->DOUBLE (and DOUBLE<->DOUBLE) stay exact.
+  using Mid = typename std::conditional<std::is_same<S, double>::value || std::is_same<T, double>::value, double,
+                                        float>::type;
 
-  for (LongType i = tid; i < N; i += blockDim.x * gridDim.x) {
-    // through-float conversion simplifies handling of narrow dtypes (fp16, bf16, etc.)
-    z[i] = static_cast<T>(static_cast<float>(x[i]));
+  for (LongType i = tid; i < N; i += step) {
+    z[i] = static_cast<T>(static_cast<Mid>(x[i]));
   }
-};
+}
 
   // Define this to more rigorously avoid bank conflicts, even at the lower (root) levels of the tree
   //#define ZERO_BANK_CONFLICTS
@@ -335,9 +389,12 @@ SD_KERNEL void execDecoderKernel(const void *dx, LongType N, void *dz) {
   }
   __syncthreads();
 
-  for (int e = tid; e < limit; e += blockDim.x * gridDim.x) {
+  const LongType step = static_cast<LongType>(blockDim.x) * gridDim.x;
+  for (LongType e = tid; e < limit; e += step) {
     int el = x[e + 4];
     int ael = sd::math::sd_abs<int,int>(el) - 1;
+    // Entries are 1-based signed indices; never let a corrupt message write out of bounds.
+    if (ael < 0 || static_cast<LongType>(ael) >= N) continue;
 
     z[ael] += el > 0 ? threshold : -threshold;
   }
@@ -352,6 +409,166 @@ SD_HOST void decoderKernelGeneric(dim3 &launchDims, cudaStream_t *stream, const 
 BUILD_SINGLE_TEMPLATE( void decoderKernelGeneric,
                       (dim3 & launchDims, cudaStream_t *stream, const void *dx, sd::LongType N, void *dz),
                       SD_FLOAT_TYPES);
+
+//////////////////////////////////////////////////////////////////////////
+// convertTypes THRESHOLD decode on the device: stream-ordered accumulation into dz, no sync.
+template <typename T>
+void TypeCast::convertFromThresholdCuda(Pointer *extras, const void *dx, LongType N, void *dz) {
+  if (N <= 0) return;
+  auto stream = convertTypesStream(extras);
+  // The entry count lives on the device (dx[0]); a valid message never carries more than N
+  // entries, so N bounds the useful grid.
+  dim3 dims = convertTypesDims("threshold_decode", N);
+  execDecoderKernel<T><<<dims.x, dims.y, dims.z, *stream>>>(dx, N, dz);
+  DebugHelper::checkGlobalErrorCode("convertTypes: threshold decode launch failed ");
+}
+BUILD_SINGLE_TEMPLATE( void TypeCast::convertFromThresholdCuda,
+                      (sd::Pointer * extras, const void *dx, sd::LongType N, void *dz), SD_FLOAT_TYPES);
+
+//////////////////////////////////////////////////////////////////////////
+// convertTypes THRESHOLD / FTHRESHOLD encode on the device. Same int32 wire format and residual
+// semantics as the host TypeCast::convertToThreshold:
+//   z[0] = capacity on entry, entries written on exit; z[1] = N; z[2] = float threshold bits;
+//   z[3] = scratch (0 on exit); z[4..] = +-(index + 1). Encoded elements get the threshold
+//   subtracted from x (residual). z[3] is the atomic slot counter, zeroed on the stream first.
+
+// FTHRESHOLD pass 1: max |x| into z[3] as float bits. Non-negative IEEE floats order like their
+// int bit patterns, so integer atomicMax is an exact float max here.
+template <typename T>
+SD_KERNEL void execThresholdAbsMaxKernel(const void *dx, LongType N, void *dz) {
+  auto x = reinterpret_cast<const T *>(dx);
+  auto z = reinterpret_cast<int *>(dz);
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const LongType step = static_cast<LongType>(blockDim.x) * gridDim.x;
+  float localMax = 0.f;
+  for (LongType e = tid; e < N; e += step) {
+    const float v = fabsf(static_cast<float>(x[e]));
+    if (v > localMax) localMax = v;
+  }
+  FloatBits fb;
+  fb.f_ = localMax;
+  atomicMax(&z[3], fb.i_);
+}
+
+// FTHRESHOLD pass 2: z[2] carries the ratio on entry; replace it with max - max * ratio
+// (the CpuFlexibleThreshold boundary) and reset the scratch counter.
+SD_KERNEL void execThresholdFlexibleResolveKernel(void *dz) {
+  if (blockIdx.x != 0 || threadIdx.x != 0) return;
+  auto z = reinterpret_cast<int *>(dz);
+  FloatBits ratio, amax, eff;
+  ratio.i_ = z[2];
+  amax.i_ = z[3];
+  eff.f_ = amax.f_ - amax.f_ * ratio.f_;
+  z[2] = eff.i_;
+  z[3] = 0;
+}
+
+template <typename T>
+SD_KERNEL void execThresholdEncodeKernel(void *dx, LongType N, void *dz) {
+  auto x = reinterpret_cast<T *>(dx);
+  auto z = reinterpret_cast<int *>(dz);
+
+  __shared__ int limit;
+  __shared__ float threshold;
+  if (threadIdx.x == 0) {
+    FloatBits fb;
+    limit = z[0];
+    fb.i_ = z[2];
+    threshold = fb.f_;
+  }
+  __syncthreads();
+
+  const T tt = static_cast<T>(threshold);
+  const T mtt = static_cast<T>(-threshold);
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const LongType step = static_cast<LongType>(blockDim.x) * gridDim.x;
+  for (LongType e = tid; e < N; e += step) {
+    const T cUpd = x[e];
+    int sign = 0;
+    if (cUpd >= tt)
+      sign = 1;
+    else if (cUpd <= mtt)
+      sign = -1;
+    if (sign == 0) continue;
+
+    const int idx = atomicAdd(&z[3], 1);
+    // Capacity exhausted: leave the residual untouched, exactly like the host encoder.
+    if (idx >= limit) continue;
+
+    z[4 + idx] = sign * static_cast<int>(e + 1);
+    x[e] = sign > 0 ? static_cast<T>(cUpd - tt) : static_cast<T>(cUpd + tt);
+  }
+}
+
+// Publish the entry count (min(slots claimed, capacity)), N, and clear the scratch counter.
+SD_KERNEL void execThresholdEncodeFinalizeKernel(void *dz, LongType N) {
+  if (blockIdx.x != 0 || threadIdx.x != 0) return;
+  auto z = reinterpret_cast<int *>(dz);
+  const int limit = z[0];
+  const int written = z[3];
+  z[0] = written < limit ? written : limit;
+  z[1] = static_cast<int>(N);
+  z[3] = 0;
+}
+
+template <typename T>
+void TypeCast::convertToThresholdCuda(Pointer *extras, void *dx, LongType N, void *dz, bool flexible) {
+  auto stream = convertTypesStream(extras);
+  auto z = reinterpret_cast<int *>(dz);
+
+  cudaError_t res = memory::CudaMemoryPool::memsetAsync(z + 3, 0, sizeof(int), *stream);
+  if (res != cudaSuccess) {
+    std::string msg = std::string("convertTypes: threshold encode scratch reset failed: ") + cudaGetErrorString(res);
+    THROW_EXCEPTION(msg.c_str());
+  }
+
+  if (N > 0) {
+    dim3 dims = convertTypesDims("threshold_encode", N);
+    if (flexible) {
+      execThresholdAbsMaxKernel<T><<<dims.x, dims.y, dims.z, *stream>>>(dx, N, dz);
+      execThresholdFlexibleResolveKernel<<<1, 1, 0, *stream>>>(dz);
+    }
+    execThresholdEncodeKernel<T><<<dims.x, dims.y, dims.z, *stream>>>(dx, N, dz);
+  }
+  execThresholdEncodeFinalizeKernel<<<1, 1, 0, *stream>>>(dz, N);
+  DebugHelper::checkGlobalErrorCode("convertTypes: threshold encode launch failed ");
+}
+BUILD_SINGLE_TEMPLATE( void TypeCast::convertToThresholdCuda,
+                      (sd::Pointer * extras, void *dx, sd::LongType N, void *dz, bool flexible), SD_FLOAT_TYPES);
+
+//////////////////////////////////////////////////////////////////////////
+bool TypeCast::isDeviceResident(const void *ptr, const char *operandName) {
+  cudaPointerAttributes attr;
+  cudaError_t err = cudaPointerGetAttributes(&attr, ptr);
+  if (err != cudaSuccess) {
+    cudaGetLastError();
+    // Pre-CUDA-11 drivers report plain pageable host memory as cudaErrorInvalidValue.
+    if (err == cudaErrorInvalidValue) return false;
+    std::string msg = std::string("convertTypes: cannot classify ") + operandName +
+                      " pointer residency: " + cudaGetErrorString(err);
+    THROW_EXCEPTION(msg.c_str());
+  }
+
+  switch (attr.type) {
+    case cudaMemoryTypeManaged:
+      return true;
+    case cudaMemoryTypeDevice: {
+      int current = -1;
+      cudaGetDevice(&current);
+      if (attr.device != current) {
+        std::string msg = std::string("convertTypes: ") + operandName + " is device memory on device " +
+                          std::to_string(attr.device) + " but the calling thread is bound to device " +
+                          std::to_string(current) +
+                          "; bind the thread to the buffer's device (AffinityManager) before converting";
+        THROW_EXCEPTION(msg.c_str());
+      }
+      return true;
+    }
+    default:
+      // cudaMemoryTypeHost (pinned) and cudaMemoryTypeUnregistered (pageable) are host memory.
+      return false;
+  }
+}
 
 //////////////////////////////////////////////////////////////////////////
 template <typename T>
@@ -520,6 +737,35 @@ SD_KERNEL SD_INLINE void convertKernel(void *dx, LongType N, void *dz) {
 BUILD_DOUBLE_TEMPLATE( void TypeCast::convertGenericCuda,
                       (sd::Pointer * extras, void *dx, sd::LongType N, void *dz), SD_COMMON_TYPES,
                       SD_COMMON_TYPES);
+
+#ifdef HAS_FLOAT8
+// FLOAT8 (E4M3, sd::float8 -- see types/float8.h) support for convertTypes/DataTypeEx (ordinal
+// FLOAT8=0, see legacy/impl/NativeOpsHelpers_TypeConversions.cpp). FLOAT8 is deliberately excluded
+// from SD_COMMON_TYPES/SD_NUMERIC_TYPES ("NOT added to SD_COMMON_TYPES_ALL_L to avoid template
+// explosion across all ops", types.h) so it is not covered by the BUILD_DOUBLE_TEMPLATE call above.
+// Explicit (non-macro) instantiation for exactly the DataTypeEx plain numeric element types
+// (INT8/UINT8/FLOAT16/INT16/UINT16/FLOAT/DOUBLE -- SignedChar/UnsignedChar/float16/Int16Type/
+// UInt16Type/float/double are always-defined C++ aliases regardless of selective rendering, see
+// types/types.h), matching the FLOAT8 scoping convention already used in
+// ops/declarable/helpers/cuda/assign.cu for the cast op.
+template void TypeCast::convertGenericCuda<SignedChar, sd::float8>(sd::Pointer *extras, void *dx, sd::LongType N, void *dz);
+template void TypeCast::convertGenericCuda<UnsignedChar, sd::float8>(sd::Pointer *extras, void *dx, sd::LongType N, void *dz);
+template void TypeCast::convertGenericCuda<float16, sd::float8>(sd::Pointer *extras, void *dx, sd::LongType N, void *dz);
+template void TypeCast::convertGenericCuda<Int16Type, sd::float8>(sd::Pointer *extras, void *dx, sd::LongType N, void *dz);
+template void TypeCast::convertGenericCuda<UInt16Type, sd::float8>(sd::Pointer *extras, void *dx, sd::LongType N, void *dz);
+template void TypeCast::convertGenericCuda<float, sd::float8>(sd::Pointer *extras, void *dx, sd::LongType N, void *dz);
+template void TypeCast::convertGenericCuda<double, sd::float8>(sd::Pointer *extras, void *dx, sd::LongType N, void *dz);
+
+template void TypeCast::convertGenericCuda<sd::float8, SignedChar>(sd::Pointer *extras, void *dx, sd::LongType N, void *dz);
+template void TypeCast::convertGenericCuda<sd::float8, UnsignedChar>(sd::Pointer *extras, void *dx, sd::LongType N, void *dz);
+template void TypeCast::convertGenericCuda<sd::float8, float16>(sd::Pointer *extras, void *dx, sd::LongType N, void *dz);
+template void TypeCast::convertGenericCuda<sd::float8, Int16Type>(sd::Pointer *extras, void *dx, sd::LongType N, void *dz);
+template void TypeCast::convertGenericCuda<sd::float8, UInt16Type>(sd::Pointer *extras, void *dx, sd::LongType N, void *dz);
+template void TypeCast::convertGenericCuda<sd::float8, float>(sd::Pointer *extras, void *dx, sd::LongType N, void *dz);
+template void TypeCast::convertGenericCuda<sd::float8, double>(sd::Pointer *extras, void *dx, sd::LongType N, void *dz);
+
+template void TypeCast::convertGenericCuda<sd::float8, sd::float8>(sd::Pointer *extras, void *dx, sd::LongType N, void *dz);
+#endif  // HAS_FLOAT8
 
 // Explicit template instantiations for prescanLauncher with boolean non-type template parameters
 template SD_HOST void prescanLauncher<false, false>(dim3 &blocks, dim3 &threads, int shmem, cudaStream_t *stream,

@@ -379,37 +379,6 @@ function(setup_accelerate)
 endfunction()
 
 # ============================================================================
-# VLM HELPER SETUP (Vision-Language Model Operations)
-# ============================================================================
-
-function(setup_vlm)
-    if(NOT HELPERS_vlm)
-        message(STATUS "VLM helper is disabled (HELPERS_vlm=${HELPERS_vlm})")
-        set(HAVE_VLM FALSE PARENT_SCOPE)
-        return()
-    endif()
-
-    # VLM is a source-only helper, no external library needed
-    # Just check that the source files exist
-    file(GLOB VLM_CHECK_FILES ${CMAKE_CURRENT_SOURCE_DIR}/include/ops/declarable/platform/vlm/*.cpp)
-    if(VLM_CHECK_FILES)
-        message(STATUS "VLM helper sources found")
-        set(HAVE_VLM TRUE PARENT_SCOPE)
-
-        # Register the helper
-        sd_register_helper("vlm")
-
-        # Add compile definitions
-        add_compile_definitions(HAVE_VLM=1)
-
-        message(STATUS "VLM helper setup complete")
-    else()
-        message(WARNING "VLM helper sources not found")
-        set(HAVE_VLM FALSE PARENT_SCOPE)
-    endif()
-endfunction()
-
-# ============================================================================
 # HELPER INITIALIZATION
 # ============================================================================
 
@@ -515,14 +484,6 @@ function(sd_initialize_helpers)
             endif()
         else()
             message(WARNING "MIOpen requested but ZLUDA AMD is not configured")
-        endif()
-    endif()
-
-    # VLM (Vision-Language Model operations)
-    if(HELPERS_vlm)
-        setup_vlm()
-        if(HAVE_VLM)
-            list(APPEND enabled_helpers "vlm")
         endif()
     endif()
 
@@ -697,17 +658,6 @@ function(sd_print_helper_summary)
         message(STATUS "║ MIOpen            │    NO     │    -      │ Disabled            ║")
     endif()
 
-    # VLM
-    if(HELPERS_vlm)
-        if(HAVE_VLM)
-            message(STATUS "║ VLM               │    YES    │    YES    │ Active              ║")
-        else()
-            message(STATUS "║ VLM               │    YES    │    NO     │ Not Found           ║")
-        endif()
-    else()
-        message(STATUS "║ VLM               │    NO     │    -      │ Disabled            ║")
-    endif()
-
     message(STATUS "╠══════════════════════════════════════════════════════════════════╣")
     message(STATUS "║ CPU Fallback      │   AUTO    │    YES    │ Always Active       ║")
     message(STATUS "╚══════════════════════════════════════════════════════════════════╝")
@@ -788,14 +738,6 @@ function(sd_collect_helper_sources out_source_list)
             ${CMAKE_CURRENT_SOURCE_DIR}/include/ops/declarable/platform/miopen/*.cpp
         )
         list(APPEND helper_sources ${MIOPEN_SOURCES})
-    endif()
-
-    # VLM sources
-    if(HAVE_VLM)
-        file(GLOB_RECURSE VLM_SOURCES
-            ${CMAKE_CURRENT_SOURCE_DIR}/include/ops/declarable/platform/vlm/*.cpp
-        )
-        list(APPEND helper_sources ${VLM_SOURCES})
     endif()
 
     # Multi-platform dispatcher sources (always included when dynamic selection is enabled)

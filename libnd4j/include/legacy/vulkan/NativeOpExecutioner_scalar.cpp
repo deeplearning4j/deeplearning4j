@@ -9,6 +9,7 @@
 
 #if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
 
+#include <array/ArrayOptions.h>
 #include <legacy/NativeOpExecutioner.h>
 #include <legacy/vulkan/VulkanLegacyExecutor.h>
 
@@ -29,14 +30,6 @@ graph::VulkanLegacyTensor outputTensor(void* hostData, void* deviceData,
                                        const sd::LongType* hostShapeInfo,
                                        const sd::LongType* deviceShapeInfo) {
   return {hostData, deviceData, hostShapeInfo, deviceShapeInfo};
-}
-
-void requireNoOpaqueExtraParameters(const void* extraParameters) {
-  if (extraParameters != nullptr) {
-    THROW_EXCEPTION(
-        "Vulkan legacy scalar descriptor execution cannot infer the typed "
-        "argument count from non-null extra parameters");
-  }
 }
 
 void appendDimensions(graph::VulkanLegacyInvocation& invocation,
@@ -80,22 +73,43 @@ void executeScalar(
     const sd::LongType* dimensions, sd::LongType dimensionLength,
     const sd::LongType* tadShapeInfo, const sd::LongType* tadOffsets,
     const sd::LongType* tadShapeInfoZ, const sd::LongType* tadOffsetsZ) {
-  requireNoOpaqueExtraParameters(extraParameters);
-  validateDerivedTadPair(tadShapeInfo, tadOffsets, "input");
-  validateDerivedTadPair(tadShapeInfoZ, tadOffsetsZ, "output");
-
-  graph::VulkanLegacyInvocation invocation(family, opNum);
-  invocation.inputs.emplace_back(
-      inputTensor(hX, dX, hXShapeInfo, dXShapeInfo));
-  invocation.inputs.emplace_back(
-      inputTensor(hScalars, dScalars, hScalarShapeInfo, dScalarShapeInfo));
-  invocation.outputs.emplace_back(
-      outputTensor(hZ, dZ, hZShapeInfo, dZShapeInfo));
-  appendDimensions(invocation, dimensions, dimensionLength);
-  graph::requireVulkanLegacyExecution(launchContext, invocation);
+  graph::executeVulkanLegacyScalar(
+      launchContext, family, opNum,
+      inputTensor(hX, dX, hXShapeInfo, dXShapeInfo),
+      inputTensor(hScalars, dScalars, hScalarShapeInfo, dScalarShapeInfo),
+      outputTensor(hZ, dZ, hZShapeInfo, dZShapeInfo), extraParameters,
+      dimensions, dimensionLength, tadShapeInfo, tadOffsets, tadShapeInfoZ,
+      tadOffsetsZ);
 }
 
 }  // namespace
+
+namespace graph {
+
+void executeVulkanLegacyScalar(
+    sd::LaunchContext* launchContext, VulkanLegacyOpFamily family, int opNum,
+    const VulkanLegacyTensor& x, const VulkanLegacyTensor& scalars,
+    const VulkanLegacyTensor& z, void* extraParameters,
+    const sd::LongType* dimensions, sd::LongType dimensionLength,
+    const sd::LongType* tadShapeInfo, const sd::LongType* tadOffsets,
+    const sd::LongType* tadShapeInfoZ, const sd::LongType* tadOffsetsZ) {
+  validateDerivedTadPair(tadShapeInfo, tadOffsets, "input");
+  validateDerivedTadPair(tadShapeInfoZ, tadOffsetsZ, "output");
+
+  VulkanLegacyInvocation invocation(family, opNum);
+  invocation.inputs.emplace_back(x);
+  invocation.inputs.emplace_back(scalars);
+  invocation.outputs.emplace_back(z);
+  appendDimensions(invocation, dimensions, dimensionLength);
+  // extraParams is allocated by the caller to match X's dtype (the Scalar
+  // family's "y" operand is a genuine NDArray here, not an extraParams slot).
+  appendVulkanLegacyFloatingArguments(
+      family, opNum, extraParameters,
+      sd::ArrayOptions::dataType(x.hostShapeInfo), invocation);
+  requireVulkanLegacyExecution(launchContext, invocation);
+}
+
+}  // namespace graph
 
 void NativeOpExecutioner::execScalar(
     sd::LaunchContext* lc, int opNum, const void* hX,

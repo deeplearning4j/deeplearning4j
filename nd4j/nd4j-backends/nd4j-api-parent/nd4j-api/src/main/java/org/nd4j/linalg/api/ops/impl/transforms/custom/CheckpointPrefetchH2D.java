@@ -41,7 +41,7 @@ import java.util.List;
  *
  * <p>Integer arguments:
  * <ol>
- *   <li>streamIndex – CUDA stream index to use for the async transfer (0 = default)</li>
+ *   <li>targetDeviceId – device that receives the data (0 = the current device)</li>
  * </ol>
  *
  * @author Adam Gibson
@@ -52,7 +52,7 @@ public class CheckpointPrefetchH2D extends DynamicCustomOp {
 
     /**
      * Construct an H2D prefetch op for the given host tensor.
-     * Uses the default CUDA stream (index 0).
+     * Targets the current device (INT_ARG(0) = 0).
      *
      * @param input the host tensor to prefetch to device
      */
@@ -73,15 +73,15 @@ public class CheckpointPrefetchH2D extends DynamicCustomOp {
     }
 
     /**
-     * Construct an H2D prefetch op with an explicit stream index and output buffer.
+     * Construct an H2D prefetch op with an explicit target device and output buffer.
      *
      * @param input       the host tensor to prefetch
      * @param output      pre-allocated device buffer to receive the data (may be null)
-     * @param streamIndex CUDA stream index for the async DMA transfer
+     * @param targetDeviceId device that receives the data (0 = the current device); the native op reads it as INT_ARG(0)
      */
-    public CheckpointPrefetchH2D(INDArray input, INDArray output, int streamIndex) {
+    public CheckpointPrefetchH2D(INDArray input, INDArray output, int targetDeviceId) {
         super(new INDArray[]{input}, wrapOrNull(output));
-        addIArgument(streamIndex);
+        addIArgument(targetDeviceId);
     }
 
     /**

@@ -1509,6 +1509,127 @@ TEST_F(DeclarableOpsTests15, gru_1) {
 }
 
 //////////////////////////////////////////////////////////////////////
+// Small non-uniform GRU fixture shared by the linearBeforeReset / reset-before-linear / bRc tests below.
+// Expected values come from an independent float64 loop over the formulas (gate order r, u, c):
+//   r = sigmoid(x Wxr + h Whr + br), u = sigmoid(x Wxu + h Whu + bu)
+//   linearBeforeReset = true : c = tanh(x Wxc + bc + r * (h Whc + bRc))
+//   linearBeforeReset = false: c = tanh(x Wxc + bc + (r * h) Whc + bRc)
+//   h = (1 - u) * c + u * h
+// The values differ between the two modes, so each test pins exactly one formula.
+namespace {
+NDArray gruDoubleArray(std::vector<LongType> shape, std::vector<double> data) {
+  return NDArray('c', shape, data, DOUBLE);
+}
+
+NDArray gruDoubleZeros(std::vector<LongType> shape) { return NDArray('c', shape, DOUBLE); }
+
+struct GruFixture {
+  static constexpr LongType sL = 2, bS = 2, nIn = 3, nOut = 2;
+  NDArray x = gruDoubleArray({sL, bS, nIn}, {0.1, -0.2, 0.3, 0.4, 0.5, -0.6, -0.7, 0.8, 0.9, 1.0, -1.1, 0.2});
+  NDArray hI = gruDoubleArray({bS, nOut}, {0.3, -0.5, -0.2, 0.6});
+  NDArray Wx = gruDoubleArray(
+      {nIn, 3 * nOut}, {0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7, -0.1, 0.2, -0.3, 0.4, -0.5, 0.6, -0.7, 0.15, -0.25, 0.35, -0.45});
+  NDArray Wh = gruDoubleArray({nOut, 3 * nOut}, {0.2, -0.3, 0.4, -0.5, 0.6, -0.7, -0.15, 0.25, -0.35, 0.45, -0.55, 0.65});
+  NDArray b = gruDoubleArray({3 * nOut}, {0.1, -0.1, 0.2, -0.2, 0.3, -0.3});
+  NDArray bRc = gruDoubleArray({nOut}, {0.4, -0.6});
+};
+
+void expectGruOutput(const std::vector<NDArray *> &inputs, const std::vector<bool> &bArgs,
+                     std::vector<double> expected) {
+  NDArray expH = gruDoubleArray({GruFixture::sL, GruFixture::bS, GruFixture::nOut}, expected);
+  ops::gru op;
+  auto results = op.evaluate(inputs, {}, {}, bArgs);
+  ASSERT_EQ(sd::Status::OK, results.status());
+  auto *h = results.at(0);
+  ASSERT_TRUE(expH.isSameShape(h));
+  ASSERT_TRUE(expH.equalsTo(h, 1e-7));
+}
+}  // namespace
+
+//////////////////////////////////////////////////////////////////////
+TEST_F(DeclarableOpsTests15, gru_linear_before_reset_default_and_explicit) {
+  GruFixture f;
+  const std::vector<double> expected = {0.39680894, -0.52130999, 0.02489406, 0.20201766,
+                                        0.52334993, -0.64297248, 0.17782994, -0.11969280};
+  // no B arg keeps the historical linear-before-reset math
+  expectGruOutput({&f.x, &f.hI, &f.Wx, &f.Wh, &f.b}, {}, expected);
+  expectGruOutput({&f.x, &f.hI, &f.Wx, &f.Wh, &f.b}, {true}, expected);
+}
+
+//////////////////////////////////////////////////////////////////////
+TEST_F(DeclarableOpsTests15, gru_reset_before_linear) {
+  GruFixture f;
+  expectGruOutput({&f.x, &f.hI, &f.Wx, &f.Wh, &f.b}, {false},
+                  {0.38248836, -0.54041308, 0.00988514, 0.19543751, 0.48984511, -0.69245924, 0.16706907, -0.12046847});
+}
+
+//////////////////////////////////////////////////////////////////////
+TEST_F(DeclarableOpsTests15, gru_linear_before_reset_recurrent_cell_bias) {
+  GruFixture f;
+  const std::vector<double> expected = {0.44739351, -0.61311415, 0.11073463, 0.04807755,
+                                        0.59311162, -0.73219034, 0.28911578, -0.33783551};
+  expectGruOutput({&f.x, &f.hI, &f.Wx, &f.Wh, &f.b, &f.bRc}, {}, expected);
+  expectGruOutput({&f.x, &f.hI, &f.Wx, &f.Wh, &f.b, &f.bRc}, {true}, expected);
+}
+
+//////////////////////////////////////////////////////////////////////
+TEST_F(DeclarableOpsTests15, gru_reset_before_linear_recurrent_cell_bias) {
+  GruFixture f;
+  expectGruOutput({&f.x, &f.hI, &f.Wx, &f.Wh, &f.b, &f.bRc}, {false},
+                  {0.46786086, -0.72459539, 0.17226641, -0.03340053, 0.59754961, -0.87377659, 0.38756010, -0.49586085});
+}
+
+//////////////////////////////////////////////////////////////////////
+TEST_F(DeclarableOpsTests15, gru_wrong_recurrent_cell_bias_shape_throws) {
+  GruFixture f;
+  NDArray badBRc = gruDoubleZeros({GruFixture::nOut + 1});
+  ops::gru op;
+  bool rejected = false;
+  try {
+    auto results = op.evaluate({&f.x, &f.hI, &f.Wx, &f.Wh, &f.b, &badBRc}, {}, {}, {true});
+    rejected = results.status() != sd::Status::OK;
+  } catch (...) {
+    rejected = true;
+  }
+  ASSERT_TRUE(rejected);
+}
+
+//////////////////////////////////////////////////////////////////////
+// gru_bp numeric gradient checks: every gradient (dLdx, dLdhI, dLdWx, dLdWh, dLdb and dLdbRc) against central
+// differences of the gru forward, for both cell forms, with and without the recurrent cell bias.
+namespace {
+void checkGruBpGrad(bool linearBeforeReset, bool withBRc) {
+  GruFixture f;
+  NDArray dLdh = gruDoubleZeros({GruFixture::sL, GruFixture::bS, GruFixture::nOut});
+
+  std::vector<NDArray *> ffInputs = {&f.x, &f.hI, &f.Wx, &f.Wh, &f.b};
+  if (withBRc) ffInputs.push_back(&f.bRc);
+  std::vector<NDArray *> bpInputs = ffInputs;
+  bpInputs.push_back(&dLdh);
+
+  const OpArgsHolder argsHolderFF(ffInputs, {}, {}, {linearBeforeReset});
+  const OpArgsHolder argsHolderBP(bpInputs, {}, {}, {linearBeforeReset});
+
+  ops::gru opFF;
+  ops::gru_bp opBP;
+
+  ASSERT_TRUE(GradCheck::checkGrad(opFF, opBP, argsHolderFF, argsHolderBP));
+}
+}  // namespace
+
+TEST_F(DeclarableOpsTests15, gru_bp_reset_before_linear_gradcheck) { checkGruBpGrad(false, false); }
+
+TEST_F(DeclarableOpsTests15, gru_bp_reset_before_linear_recurrent_cell_bias_gradcheck) {
+  checkGruBpGrad(false, true);
+}
+
+TEST_F(DeclarableOpsTests15, gru_bp_linear_before_reset_gradcheck) { checkGruBpGrad(true, false); }
+
+TEST_F(DeclarableOpsTests15, gru_bp_linear_before_reset_recurrent_cell_bias_gradcheck) {
+  checkGruBpGrad(true, true);
+}
+
+//////////////////////////////////////////////////////////////////////
 TEST_F(DeclarableOpsTests15, sqrtm_1) {
   NDArray x1('c', {1, 1}, {4.}, DOUBLE);
   NDArray x2('c', {2, 2}, {1.3, 2, 0.3, .5}, DOUBLE);

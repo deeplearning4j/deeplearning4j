@@ -113,12 +113,19 @@ public class DistillationKLLoss extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> grad) {
+        // distillation_kl_loss_grad returns dL/dStudent and dL/dTeacher for L itself; chain the
+        // upstream gradient of the scalar loss into both. Hard labels are class indices and have
+        // no gradient.
+        SDVariable dLdOut = grad.get(0);
+        SDVariable[] bp = args().length > 2
+                ? new DistillationKLLossBp(sameDiff, arg(0), arg(1), arg(2), temperature, alpha).outputVariables()
+                : new DistillationKLLossBp(sameDiff, arg(0), arg(1), temperature, alpha).outputVariables();
+        SDVariable dStudent = bp[0].mul(dLdOut.castTo(arg(0).dataType()));
+        SDVariable dTeacher = bp[1].mul(dLdOut.castTo(arg(1).dataType()));
         if (args().length > 2) {
-            return Arrays.asList(new DistillationKLLossBp(sameDiff, arg(0), arg(1), arg(2),
-                temperature, alpha).outputVariables());
+            return Arrays.asList(dStudent, dTeacher, sameDiff.zerosLike(arg(2)));
         }
-        return Arrays.asList(new DistillationKLLossBp(sameDiff, arg(0), arg(1),
-            temperature, alpha).outputVariables());
+        return Arrays.asList(dStudent, dTeacher);
     }
 
     @Override

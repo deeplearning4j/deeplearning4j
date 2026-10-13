@@ -185,6 +185,33 @@ void NativePlanCache::clear() {
 }
 
 // ---------------------------------------------------------------------------
+// releaseOrphanedLeasesAndClear
+// ---------------------------------------------------------------------------
+
+size_t NativePlanCache::releaseOrphanedLeasesAndClear() {
+  // During JVM shutdown clear() skips CUDA teardown; keep the leases too so the
+  // cache stays internally consistent for the (skipped) destruction.
+  if (isShutdownInProgress()) return 0;
+
+  size_t droppedLeases = 0;
+  size_t leasedPlans = 0;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    leasedPlans = pinCounts_.size();
+    for (const auto& entry : pinCounts_) droppedLeases += entry.second;
+    pinCounts_.clear();
+    clearPending_ = false;
+  }
+
+  DSP_DIAG(MEMORY, "PLAN_CACHE_ORPHAN_RELEASE: cache=%p leasedPlans=%zu droppedLeases=%zu",
+           (void*)this, leasedPlans, droppedLeases);
+
+  // Same release-all-then-delete teardown as an explicit SameDiff.close().
+  clear();
+  return droppedLeases;
+}
+
+// ---------------------------------------------------------------------------
 // getOrInsert
 // ---------------------------------------------------------------------------
 

@@ -26,6 +26,10 @@
 #define SD_MPS_VERSION_PROVIDER_H
 
 #include <helpers/HelperVersionRegistry.h>
+#include <cstdio>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 
 // MPS version is tied to macOS/iOS version
 // We detect features based on the deployment target
@@ -74,25 +78,15 @@ class SD_LIB_EXPORT MpsVersionProvider {
    * Get macOS version (MPS version is tied to OS)
    */
   static HelperVersion getMacOSVersion() {
-#ifdef HAVE_MPS
-#if defined(__APPLE__)
-    // Get macOS version from deployment target
-#if __MAC_OS_X_VERSION_MIN_REQUIRED >= 150000
-    return HelperVersion(15, 0, 0);
-#elif __MAC_OS_X_VERSION_MIN_REQUIRED >= 140000
-    return HelperVersion(14, 0, 0);
-#elif __MAC_OS_X_VERSION_MIN_REQUIRED >= 130000
-    return HelperVersion(13, 0, 0);
-#elif __MAC_OS_X_VERSION_MIN_REQUIRED >= 120000
-    return HelperVersion(12, 0, 0);
-#elif __MAC_OS_X_VERSION_MIN_REQUIRED >= 110000
-    return HelperVersion(11, 0, 0);
-#else
-    return HelperVersion(10, 15, 0);
-#endif
-#else
-    return HelperVersion(0, 0, 0);
-#endif
+#if defined(HAVE_MPS) && defined(__APPLE__)
+    // A deployment target is not the runtime OS version. Unknown runtimes
+    // decline version-sensitive helpers rather than claiming compatibility.
+    char version[64] = {};
+    size_t length = sizeof(version);
+    int major = 0, minor = 0, patch = 0;
+    if (sysctlbyname("kern.osproductversion", version, &length, nullptr, 0) != 0 ||
+        std::sscanf(version, "%d.%d.%d", &major, &minor, &patch) < 2) return HelperVersion(0, 0, 0);
+    return HelperVersion(major, minor, patch);
 #else
     return HelperVersion(0, 0, 0);
 #endif
@@ -165,17 +159,9 @@ class SD_LIB_EXPORT MpsVersionProvider {
       info.capabilities = info.capabilities | HelperCapability::FLASH_ATTENTION;
     }
 
-    // Standard neural network operations
-    info.capabilities = info.capabilities | HelperCapability::DEPTHWISE_CONV;
-    info.capabilities = info.capabilities | HelperCapability::LAYER_NORM;
-    info.capabilities = info.capabilities | HelperCapability::INSTANCE_NORM;
-    info.capabilities = info.capabilities | HelperCapability::GROUP_NORM;
-
-    // Activation functions
-    info.capabilities = info.capabilities | HelperCapability::GELU;
-    info.capabilities = info.capabilities | HelperCapability::SWISH;
-    info.capabilities = info.capabilities | HelperCapability::MISH;
-    info.capabilities = info.capabilities | HelperCapability::SOFTPLUS;
+    // No per-op capability bits: the MPS helpers are matmul, batched_gemm, conv2d and
+    // attention only. Depthwise conv, layer/group norm and the activation helpers were
+    // removed (host-only or memory-bound), so advertising them would be false.
 
     info.statusMessage = "MPS (macOS " + info.runtime.toString() + ", " + getGpuFamily() + ")";
 #else

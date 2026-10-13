@@ -29,10 +29,12 @@ import org.eclipse.deeplearning4j.llm.eval.GenerationQualityValidator;
 import org.eclipse.deeplearning4j.llm.eval.GenerationQualityValidator.QualityReport;
 import org.eclipse.deeplearning4j.llm.eval.PerplexityEvaluator;
 import org.eclipse.deeplearning4j.llm.eval.PerplexityEvaluator.PerplexityResult;
+import org.eclipse.deeplearning4j.llm.generation.ChatGenerationResult;
 import org.eclipse.deeplearning4j.llm.generation.GenerationResult;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
 import org.eclipse.deeplearning4j.llm.generation.GenerationPipeline;
 import org.eclipse.deeplearning4j.llm.generation.GenerationPipelineConfig;
+import org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate;
 import org.eclipse.deeplearning4j.llm.tokenizer.HuggingFaceTokenizer;
 import org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer;
 import org.eclipse.deeplearning4j.model.benchmark.BenchmarkConfig;
@@ -56,6 +58,7 @@ import java.io.IOException;
 import java.io.PrintWriter;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -161,6 +164,8 @@ public class TestLLMBenchmarkSuite {
         long firstTokenMs;
         double steadyStateTokPerSec;
         GenerationResult.FinishReason finishReason;
+        /** Generated token IDs, used for cross-config greedy-agreement checks. */
+        int[] tokenIds;
         // Quality
         double diversityRatio;
         double coherenceScore;
@@ -232,6 +237,14 @@ public class TestLLMBenchmarkSuite {
     private final Map<String, Tokenizer> loadedTokenizers = new LinkedHashMap<>();
     private final Map<String, Long> importTimings = new LinkedHashMap<>();
     private final Map<String, String> architectures = new LinkedHashMap<>();
+    /** GGUF-derived generation metadata (BOS/EOS/pad/add_bos_token/chat template) per model key. */
+    private final Map<String, GenerationPipeline.ModelMetadata> loadedMetadata = new LinkedHashMap<>();
+    /**
+     * Display names of gated models most recently filtered out of {@link #getSelectedModels()}
+     * for missing credentials, so {@link #printReport} can surface them as SKIPPED rows instead
+     * of silently omitting them.
+     */
+    private final List<String> lastSkippedGatedModels = new ArrayList<>();
 
     // ─── Prompts ────────────────────────────────────────────────────────
 
@@ -243,6 +256,16 @@ public class TestLLMBenchmarkSuite {
         BENCHMARK_PROMPTS.put("Explain photosynthesis in one sentence.", new String[]{"sun", "light", "plant"});
         BENCHMARK_PROMPTS.put("Count from 1 to 10.", new String[]{"1", "2", "3", "4", "5"});
     }
+
+    /**
+     * JSON-extraction system instruction for LFM2-Extract. Passed as a system message through
+     * {@link GenerationPipeline#generateChat} so the model's own imported chat template renders
+     * the ChatML wrapper exactly once, instead of hand-formatting ChatML text and sending it
+     * through {@code generate(prompt)}, which re-applies the imported template on top and
+     * double-wraps the prompt.
+     */
+    private static final String EXTRACTION_SYSTEM_PROMPT =
+            "Return data as a JSON object. Extract all key entities, attributes, and values from the input text.";
 
     /**
      * Extraction prompts for LFM2-350M-Extract: structured data extraction from unstructured text.
@@ -294,38 +317,77 @@ public class TestLLMBenchmarkSuite {
         }
         loadedTokenizers.clear();
         loadedModels.clear();
+        loadedMetadata.clear();
     }
 
     // ─── Model Selection ────────────────────────────────────────────────
 
     private List<ModelSpec> getSelectedModels() {
         String filter = System.getProperty("bench.models");
+        List<ModelSpec> candidates;
         if (filter == null || filter.isEmpty()) {
             // Default: smallest models only (qwen, gemma)
-            return List.of(MODEL_REGISTRY.get("qwen"), MODEL_REGISTRY.get("gemma"));
+            candidates = List.of(MODEL_REGISTRY.get("qwen"), MODEL_REGISTRY.get("gemma"));
+        } else if (filter.equalsIgnoreCase("all")) {
+            candidates = new ArrayList<>(MODEL_REGISTRY.values());
+        } else {
+            candidates = new ArrayList<>();
+            for (String key : filter.split(",")) {
+                String k = key.trim().toLowerCase();
+                ModelSpec spec = MODEL_REGISTRY.get(k);
+                if (spec != null) {
+                    candidates.add(spec);
+                } else {
+                    log.warn("Unknown model key '{}', available: {}", k, MODEL_REGISTRY.keySet());
+                }
+            }
+            assertTrue(!candidates.isEmpty(), "No models matched filter: " + filter +
+                    ". Available: " + MODEL_REGISTRY.keySet());
         }
-        if (filter.equalsIgnoreCase("all")) {
-            return new ArrayList<>(MODEL_REGISTRY.values());
-        }
+
+        // Gated models without credentials are filtered out here rather than attempted and
+        // caught per-test: the test should report a genuine JUnit SKIP (via Assumptions) when
+        // every selected model is gated and unreachable, not a silently-passing empty run.
         List<ModelSpec> selected = new ArrayList<>();
-        for (String key : filter.split(",")) {
-            String k = key.trim().toLowerCase();
-            ModelSpec spec = MODEL_REGISTRY.get(k);
-            if (spec != null) {
-                selected.add(spec);
+        List<String> skippedGated = new ArrayList<>();
+        for (ModelSpec spec : candidates) {
+            if (spec.requiresAuth && !hasHfToken()) {
+                skippedGated.add(spec.displayName());
             } else {
-                log.warn("Unknown model key '{}', available: {}", k, MODEL_REGISTRY.keySet());
+                selected.add(spec);
             }
         }
-        assertTrue(!selected.isEmpty(), "No models matched filter: " + filter +
-                ". Available: " + MODEL_REGISTRY.keySet());
+        lastSkippedGatedModels.clear();
+        lastSkippedGatedModels.addAll(skippedGated);
+        if (!skippedGated.isEmpty()) {
+            log.warn("Skipping gated model(s) without HF_TOKEN env var or -Dhf.token: {}", skippedGated);
+        }
+        Assumptions.assumeFalse(selected.isEmpty(),
+                "All selected models are gated and require HF_TOKEN env var or -Dhf.token: " + skippedGated);
         return selected;
+    }
+
+    /** Never invents or hardcodes a token; only recognizes credentials the caller supplied. */
+    private static boolean hasHfToken() {
+        String hfToken = System.getenv("HF_TOKEN");
+        if (hfToken == null || hfToken.isEmpty()) {
+            hfToken = System.getProperty("hf.token");
+        }
+        return hfToken != null && !hfToken.isEmpty();
     }
 
     // ─── Config Builders ────────────────────────────────────────────────
 
     private static final String COMPILE_ALL_TYPES = "CONST_GEN,GATHER,CONCAT,SPLIT,STACK";
     private static final String FULL_TRITON_TYPES = "ELEMENTWISE,REDUCTION,NORMALIZATION,GATHER,STACK,ATTENTION";
+
+    /**
+     * Number of leading greedy-decoded tokens that must agree across every execution-mode
+     * config for the same model and prompt in {@link #testFullConfigMatrix()}. Execution-mode
+     * changes (SLOT_BY_SLOT, CUDA_GRAPHS, TRITON, ...) are expected to change throughput only,
+     * never the generated tokens under greedy sampling.
+     */
+    private static final int GREEDY_AGREEMENT_TOKEN_COUNT = 5;
 
     private List<BenchmarkConfig> getBaselineConfigs() {
         int maxTokens = getMaxTokens();
@@ -426,37 +488,57 @@ public class TestLLMBenchmarkSuite {
         log.info("  Download: {}ms (cached={}), size={}",
                 downloadMs, !download.isDownloadedNow(), formatBytes(download.getFileSizeBytes()));
 
-        // Inspect metadata before import
-        GGMLMetadata metadata = GGMLModelImport.inspectModel(download.getModelFile());
-        String arch = metadata.getArchitecture();
-        architectures.put(key, arch != null ? arch : "unknown");
-        log.info("  Architecture: {}", arch);
-
+        // Import together with GGUF metadata so tokenizer protocol state (BOS/EOS/pad,
+        // add_bos_token, chat template) survives the import boundary instead of being
+        // dropped between a separate inspectModel()+importModel() pair.
         log.info("Importing model: {}", key);
         t0 = System.currentTimeMillis();
-        SameDiff model = GGMLModelImport.importModel(download.getModelFile().getAbsolutePath(),
-                ConversionOptions.forInference());
+        GGMLModelImport.ImportedModel imported = GGMLModelImport.importModelWithMetadata(
+                download.getModelFile(), ConversionOptions.forInference());
         long importMs = System.currentTimeMillis() - t0;
         importTimings.put(key, importMs);
-        log.info("  Import: {}ms, {} ops", importMs, model.ops().length);
+
+        SameDiff model = imported.getModel();
+        GGMLMetadata metadata = imported.getMetadata();
+        String arch = metadata.getArchitecture();
+        architectures.put(key, arch != null ? arch : "unknown");
+        log.info("  Architecture: {}, Import: {}ms, {} ops", arch, importMs, model.ops().length);
 
         loadedModels.put(key, model);
+        loadedMetadata.put(key, toModelMetadata(metadata));
         return model;
+    }
+
+    /**
+     * Bridge GGUF-owned metadata to the generation-pipeline metadata contract. Lives here
+     * (not in nd4j-ggml or samediff-llm) because platform-tests is the first place both
+     * {@code GGMLMetadata} and {@code GenerationPipeline.ModelMetadata} are visible together;
+     * samediff-llm depends on nd4j-ggml only in test scope, so no new production module edge
+     * is introduced by this translation.
+     */
+    private static GenerationPipeline.ModelMetadata toModelMetadata(GGMLMetadata metadata) {
+        if (metadata == null || metadata.getTokenizerInfo() == null) {
+            return GenerationPipeline.ModelMetadata.empty();
+        }
+        GGMLMetadata.TokenizerInfo tokInfo = metadata.getTokenizerInfo();
+        return GenerationPipeline.ModelMetadata.of(
+                tokInfo.getBosTokenId(),
+                tokInfo.getEosTokenId(),
+                tokInfo.getPadTokenId(),
+                tokInfo.getAddBosToken(),
+                tokInfo.getChatTemplate(),
+                Collections.emptySet(),
+                Collections.emptySet());
     }
 
     private Tokenizer loadTokenizer(ModelSpec spec) throws Exception {
         String key = spec.displayName();
         if (loadedTokenizers.containsKey(key)) return loadedTokenizers.get(key);
 
-        // Skip gated models when no HF token is configured
-        if (spec.requiresAuth) {
-            String hfToken = System.getenv("HF_TOKEN");
-            if (hfToken == null || hfToken.isEmpty()) {
-                hfToken = System.getProperty("hf.token");
-            }
-            if (hfToken == null || hfToken.isEmpty()) {
-                throw new IOException("Skipping " + spec.displayName() + ": gated model requires HF_TOKEN env var or -Dhf.token");
-            }
+        // Defense in depth for callers that bypass getSelectedModels()'s upfront filtering
+        // (e.g. direct MODEL_REGISTRY lookups): still refuse gated models without credentials.
+        if (spec.requiresAuth && !hasHfToken()) {
+            throw new IOException("Skipping " + spec.displayName() + ": gated model requires HF_TOKEN env var or -Dhf.token");
         }
 
         log.info("Downloading tokenizer for: {}", key);
@@ -503,6 +585,9 @@ public class TestLLMBenchmarkSuite {
                             .samplingConfig(SamplingConfig.greedy())
                             .graphOptimizerEnabled(optimizerEnabled)
                             .maxNewTokens(maxTokens)
+                            .benchmarkConfig(config)
+                            .modelMetadata(loadedMetadata.getOrDefault(
+                                    spec.displayName(), GenerationPipeline.ModelMetadata.empty()))
                             .build())) {
                 t0 = System.currentTimeMillis();
                 GenerationResult genResult = pipeline.generate(prompt, maxTokens);
@@ -513,18 +598,26 @@ public class TestLLMBenchmarkSuite {
                 result.firstTokenMs = genResult.getFirstTokenLatencyMs();
                 result.steadyStateTokPerSec = genResult.getSteadyStateTokensPerSecond();
                 result.finishReason = genResult.getFinishReason();
+                result.tokenIds = genResult.getTokenIds();
 
-                log.info("[{}] {} → {} tokens at {:.2f} tok/s: {}",
-                        config.getName(), modelName, result.tokenCount, result.tokPerSec,
+                log.info("[{}] {} → {} tokens at {} tok/s: {}",
+                        config.getName(), modelName, result.tokenCount, String.format("%.2f", result.tokPerSec),
                         truncate(genResult.getText(), 100));
 
-                // Quality validation
-                QualityReport quality = GenerationQualityValidator.validate(genResult);
+                // Quality validation: use the known expected substrings when this is one of
+                // the standard benchmark prompts, otherwise fall back to a diversity-only check.
+                String[] expected = BENCHMARK_PROMPTS.get(prompt);
+                QualityReport quality = (expected != null && expected.length > 0)
+                        ? GenerationQualityValidator.validateWithExpected(genResult, expected)
+                        : GenerationQualityValidator.validateDiversity(genResult, 0.3);
                 result.diversityRatio = quality.getDiversityRatio();
                 result.coherenceScore = quality.getCoherenceScore();
+
+                assertTrue(result.tokenCount > 0, "Should generate at least 1 token");
+                assertTrue(quality.isPassed(), "Quality check failed for " + modelName + "/"
+                        + config.getName() + ": " + quality.summary());
             }
 
-            assertTrue(result.tokenCount > 0, "Should generate at least 1 token");
             result.passed = true;
 
         } catch (Exception | AssertionError e) {
@@ -898,8 +991,9 @@ public class TestLLMBenchmarkSuite {
             BenchmarkResult withF = results.get(results.size() - 1);
             if (noF.passed && withF.passed && noF.tokPerSec > 0) {
                 double delta = ((withF.tokPerSec - noF.tokPerSec) / noF.tokPerSec) * 100;
-                log.info("  {} fusion impact: {:.1f}% ({:.2f} → {:.2f} tok/s)",
-                        spec.llmModel.getName(), delta, noF.tokPerSec, withF.tokPerSec);
+                log.info("  {} fusion impact: {}% ({} → {} tok/s)",
+                        spec.llmModel.getName(), String.format("%.1f", delta),
+                        String.format("%.2f", noF.tokPerSec), String.format("%.2f", withF.tokPerSec));
             }
         }
 
@@ -945,8 +1039,9 @@ public class TestLLMBenchmarkSuite {
             BenchmarkResult withO = results.get(results.size() - 1);
             if (noO.passed && withO.passed && noO.tokPerSec > 0) {
                 double delta = ((withO.tokPerSec - noO.tokPerSec) / noO.tokPerSec) * 100;
-                log.info("  {} optimizer impact: {:.1f}% ({:.2f} → {:.2f} tok/s)",
-                        spec.llmModel.getName(), delta, noO.tokPerSec, withO.tokPerSec);
+                log.info("  {} optimizer impact: {}% ({} → {} tok/s)",
+                        spec.llmModel.getName(), String.format("%.1f", delta),
+                        String.format("%.2f", noO.tokPerSec), String.format("%.2f", withO.tokPerSec));
             }
         }
 
@@ -977,9 +1072,13 @@ public class TestLLMBenchmarkSuite {
         log.info("  Configs: {}", configs.stream().map(BenchmarkConfig::getName).collect(Collectors.joining(", ")));
 
         for (ModelSpec spec : models) {
+            List<BenchmarkResult> perModelResults = new ArrayList<>();
             for (BenchmarkConfig config : configs) {
-                results.add(runBenchmark(spec, config, prompt));
+                BenchmarkResult result = runBenchmark(spec, config, prompt);
+                perModelResults.add(result);
+                results.add(result);
             }
+            assertGreedyTokenAgreement(spec.llmModel.getName(), perModelResults);
         }
 
         printReport("FULL CONFIG MATRIX", results);
@@ -996,12 +1095,44 @@ public class TestLLMBenchmarkSuite {
         if (!fastest.isEmpty()) {
             log.info("──── Fastest config per model ────");
             for (Map.Entry<String, BenchmarkResult> e : fastest.entrySet()) {
-                log.info("  {} → {} at {:.2f} tok/s", e.getKey(), e.getValue().configName, e.getValue().tokPerSec);
+                log.info("  {} → {} at {} tok/s", e.getKey(), e.getValue().configName, String.format("%.2f", e.getValue().tokPerSec));
             }
         }
 
         long failures = results.stream().filter(r -> !r.passed && !r.skipped).count();
         assertEquals(0, failures, failures + " config(s) failed. See log for details.");
+    }
+
+    /**
+     * Assert that greedy sampling produced identical leading tokens across every passing
+     * config for one model. The first passing config becomes the reference; every other
+     * passing config's first {@link #GREEDY_AGREEMENT_TOKEN_COUNT} tokens must match it
+     * exactly, since execution-mode selection must change throughput only, not output.
+     */
+    private void assertGreedyTokenAgreement(String modelName, List<BenchmarkResult> perModelResults) {
+        BenchmarkResult reference = null;
+        for (BenchmarkResult r : perModelResults) {
+            if (r.passed && r.tokenIds != null && r.tokenIds.length > 0) {
+                reference = r;
+                break;
+            }
+        }
+        if (reference == null) {
+            return; // Nothing passed to compare; runBenchmark's own assertions already cover this.
+        }
+        int n = Math.min(GREEDY_AGREEMENT_TOKEN_COUNT, reference.tokenIds.length);
+        int[] referencePrefix = Arrays.copyOf(reference.tokenIds, n);
+        for (BenchmarkResult r : perModelResults) {
+            if (r == reference || !r.passed || r.tokenIds == null || r.tokenIds.length == 0) {
+                continue;
+            }
+            int compareLen = Math.min(n, r.tokenIds.length);
+            int[] expectedPrefix = Arrays.copyOf(referencePrefix, compareLen);
+            int[] candidatePrefix = Arrays.copyOf(r.tokenIds, compareLen);
+            assertArrayEquals(expectedPrefix, candidatePrefix,
+                    modelName + ": greedy token-id mismatch between " + reference.configName
+                            + " and " + r.configName + " in the first " + compareLen + " token(s)");
+        }
     }
 
     /**
@@ -1046,8 +1177,8 @@ public class TestLLMBenchmarkSuite {
                 result.architecture = architectures.getOrDefault(spec.displayName(), "unknown");
                 result.passed = true;
 
-                log.info("  {} → perplexity={:.4f}, bits/byte={:.4f}, tokens={}, time={}ms",
-                        spec.displayName(), ppl.getPerplexity(), ppl.getBitsPerByte(),
+                log.info("  {} → perplexity={}, bits/byte={}, tokens={}, time={}ms",
+                        spec.displayName(), String.format("%.4f", ppl.getPerplexity()), String.format("%.4f", ppl.getBitsPerByte()),
                         ppl.getNumTokens(), ppl.getEvaluationTimeMs());
 
                 assertTrue(ppl.getPerplexity() > 0, "Perplexity must be positive");
@@ -1108,11 +1239,14 @@ public class TestLLMBenchmarkSuite {
                 DownloadResult download = LLMModelDownloader.download(qwenSpec.llmModel, quant);
                 long downloadMs = System.currentTimeMillis() - t0;
 
-                // Import
+                // Import together with metadata so BOS/EOS/add_bos_token/chat template are
+                // available to the generation pipeline for this quant's own GGUF file.
                 t0 = System.currentTimeMillis();
-                SameDiff model = GGMLModelImport.importModel(download.getModelFile().getAbsolutePath(),
-                        ConversionOptions.forInference());
+                GGMLModelImport.ImportedModel imported = GGMLModelImport.importModelWithMetadata(
+                        download.getModelFile(), ConversionOptions.forInference());
                 result.importMs = System.currentTimeMillis() - t0;
+                SameDiff model = imported.getModel();
+                GenerationPipeline.ModelMetadata quantMetadata = toModelMetadata(imported.getMetadata());
                 result.opCount = model.ops().length;
 
                 // Load tokenizer (shared across quants)
@@ -1129,6 +1263,7 @@ public class TestLLMBenchmarkSuite {
                                 .tokenizer(tokenizer)
                                 .samplingConfig(SamplingConfig.greedy())
                                 .maxNewTokens(maxTokens)
+                                .modelMetadata(quantMetadata)
                                 .build())) {
                     t0 = System.currentTimeMillis();
                     GenerationResult genResult = pipeline.generate(prompt, maxTokens);
@@ -1143,8 +1278,8 @@ public class TestLLMBenchmarkSuite {
                     result.coherenceScore = quality.getCoherenceScore();
                     result.passed = true;
 
-                    log.info("  {} → {} tokens, {:.2f} tok/s, import={}ms, size={}, output: {}",
-                            quant, result.tokenCount, result.tokPerSec, result.importMs,
+                    log.info("  {} → {} tokens, {} tok/s, import={}ms, size={}, output: {}",
+                            quant, result.tokenCount, String.format("%.2f", result.tokPerSec), result.importMs,
                             formatBytes(download.getFileSizeBytes()),
                             truncate(genResult.getText(), 80));
                 }
@@ -1202,9 +1337,6 @@ public class TestLLMBenchmarkSuite {
                 String promptText = entry.getKey();
                 String[] expected = entry.getValue();
 
-                // For extraction models, wrap in ChatML-style template with JSON schema
-                String prompt = isExtraction ? formatExtractionPrompt(promptText) : promptText;
-
                 BenchmarkResult result = new BenchmarkResult(spec.llmModel.getName(),
                         "PROMPT:" + truncate(promptText, 30));
                 try {
@@ -1223,8 +1355,28 @@ public class TestLLMBenchmarkSuite {
                                     .tokenizer(tokenizer)
                                     .samplingConfig(SamplingConfig.greedy())
                                     .maxNewTokens(maxTokens)
+                                    .benchmarkConfig(config)
+                                    .modelMetadata(loadedMetadata.getOrDefault(
+                                            spec.displayName(), GenerationPipeline.ModelMetadata.empty()))
                                     .build())) {
-                        GenerationResult genResult = pipeline.generate(prompt, maxTokens);
+                        // Extraction models go through generateChat with a structured system+user
+                        // request so the model's own imported chat template is applied exactly
+                        // once. Non-extraction models have no system-prompt contract, so they keep
+                        // the raw generate(prompt) path unchanged.
+                        GenerationResult genResult;
+                        if (isExtraction) {
+                            ChatTemplate.Request request = ChatTemplate.Request.builder()
+                                    .messages(List.of(
+                                            ChatTemplate.Message.system(EXTRACTION_SYSTEM_PROMPT),
+                                            ChatTemplate.Message.user(promptText)))
+                                    .addGenerationPrompt(true)
+                                    .build();
+                            ChatGenerationResult chatResult = pipeline.generateChat(
+                                    request, maxTokens, SamplingConfig.greedy());
+                            genResult = chatResult.getGeneration();
+                        } else {
+                            genResult = pipeline.generate(promptText, maxTokens);
+                        }
                         result.tokenCount = genResult.getGeneratedTokenCount();
                         result.tokPerSec = genResult.getTokensPerSecond();
                         result.firstTokenMs = genResult.getFirstTokenLatencyMs();
@@ -1243,22 +1395,31 @@ public class TestLLMBenchmarkSuite {
                             result.failureMessage = "Quality check failed: " + quality.summary();
                         }
 
-                        log.info("  [{}] {} → {} | {} tokens, {:.2f} tok/s: {}",
+                        log.info("  [{}] {} → {} | {} tokens, {} tok/s: {}",
                                 result.passed ? "PASS" : "FAIL", spec.llmModel.getName(),
-                                truncate(promptText, 40), result.tokenCount, result.tokPerSec,
+                                truncate(promptText, 40), result.tokenCount, String.format("%.2f", result.tokPerSec),
                                 truncate(genResult.getText(), 80));
                     }
 
                 } catch (Exception e) {
-                    result.passed = false;
-                    result.failureMessage = e.getClass().getSimpleName() + ": " + truncate(e.getMessage(), 120);
-                    log.error("  {} → FAILED on '{}': {}", spec.llmModel.getName(), truncate(promptText, 30), e.getMessage());
+                    if (e.getMessage() != null && e.getMessage().contains("gated model requires HF_TOKEN")) {
+                        result.skipped = true;
+                        result.passed = false;
+                        result.failureMessage = "Skipped: no HF_TOKEN for gated model";
+                        log.info("  {} → SKIPPED: {}", spec.llmModel.getName(), e.getMessage());
+                    } else {
+                        result.passed = false;
+                        result.failureMessage = e.getClass().getSimpleName() + ": " + truncate(e.getMessage(), 120);
+                        log.error("  {} → FAILED on '{}': {}", spec.llmModel.getName(), truncate(promptText, 30), e.getMessage());
+                    }
                 }
                 results.add(result);
             }
         }
 
         printReport("REFERENCE PROMPT ACCURACY", results);
+        long failures = results.stream().filter(r -> !r.passed && !r.skipped).count();
+        assertEquals(0, failures, failures + " reference prompt(s) failed. See log for details.");
     }
 
     private boolean isExtractionModel(ModelSpec spec) {
@@ -1267,25 +1428,6 @@ public class TestLLMBenchmarkSuite {
 
     private Map<String, String[]> getPromptsForModel(ModelSpec spec) {
         return isExtractionModel(spec) ? EXTRACTION_PROMPTS : BENCHMARK_PROMPTS;
-    }
-
-    /**
-     * Formats an extraction prompt using the LFM2-Extract ChatML template.
-     * Uses a generic JSON extraction system prompt that works across input types.
-     */
-    private String formatExtractionPrompt(String inputText) {
-        // LFM2 REQUIRES the leading <|startoftext|> BOS token: the model card's chat
-        // template begins with {{- bos_token -}} and llama.cpp injects it from GGUF
-        // add_bos_token metadata. Our pre-formatted-prompt encode path adds no specials,
-        // so it must appear literally. Without it the model degenerates into repetition
-        // loops (this exact test failing its quality gate).
-        return "<|startoftext|><|im_start|>system\n" +
-                "Return data as a JSON object. Extract all key entities, attributes, and values from the input text.\n" +
-                "<|im_end|>\n" +
-                "<|im_start|>user\n" +
-                inputText + "\n" +
-                "<|im_end|>\n" +
-                "<|im_start|>assistant\n";
     }
 
     /**
@@ -1358,14 +1500,27 @@ public class TestLLMBenchmarkSuite {
     // ─── Reporting ──────────────────────────────────────────────────────
 
     private void printReport(String title, List<BenchmarkResult> results) {
-        long passed = results.stream().filter(r -> r.passed).count();
-        long failed = results.size() - passed;
+        // Gated models filtered out of getSelectedModels() for missing credentials never ran
+        // and never produced a BenchmarkResult; without this they vanish from the report
+        // entirely instead of showing up as an explicit SKIPPED row.
+        List<BenchmarkResult> withSkippedGated = new ArrayList<>(results);
+        for (String displayName : lastSkippedGatedModels) {
+            BenchmarkResult skipped = new BenchmarkResult(displayName, "SKIPPED");
+            skipped.skipped = true;
+            skipped.failureMessage = "no HF_TOKEN for gated model";
+            withSkippedGated.add(skipped);
+        }
+
+        long passed = withSkippedGated.stream().filter(r -> r.passed && !r.skipped).count();
+        long skipped = withSkippedGated.stream().filter(r -> r.skipped).count();
+        long failed = withSkippedGated.stream().filter(r -> !r.passed && !r.skipped).count();
+        long executed = passed + failed;
 
         log.info("");
         log.info("═══════════════════════════════════════════════════════");
-        log.info("  {} RESULTS: {}/{} passed", title, passed, results.size());
+        log.info("  {} RESULTS: {}/{} executed passed, {} skipped", title, passed, executed, skipped);
         log.info("═══════════════════════════════════════════════════════");
-        for (BenchmarkResult r : results) {
+        for (BenchmarkResult r : withSkippedGated) {
             log.info(r.summary());
         }
 
@@ -1380,7 +1535,8 @@ public class TestLLMBenchmarkSuite {
             long minFirstToken = genResults.stream().mapToLong(r -> r.firstTokenMs).min().orElse(0);
 
             log.info("──── Summary ────");
-            log.info("  Throughput: min={:.2f}  avg={:.2f}  max={:.2f} tok/s", minTokPerSec, avgTokPerSec, maxTokPerSec);
+            log.info("  Throughput: min={}  avg={}  max={} tok/s", String.format("%.2f", minTokPerSec),
+                    String.format("%.2f", avgTokPerSec), String.format("%.2f", maxTokPerSec));
             log.info("  First token latency: min={}ms", minFirstToken);
         }
         if (failed > 0) {

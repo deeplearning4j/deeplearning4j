@@ -305,6 +305,26 @@ public class CpuLapack extends BaseLapack {
      */
     @Override
     public void getri(int N, INDArray A, int lda, int[] IPIV, INDArray WORK, int lwork, int INFO) {
-        throw new UnsupportedOperationException();
+        if (IPIV == null) {
+            throw new NullPointerException("getri: IPIV must not be null");
+        }
+        // LAPACKE_{s,d}getri's "simple" driver allocates its own workspace internally, matching
+        // the sgetrf/dgetrf pattern above: no separate workspace query/allocation is needed.
+        try (IntPointer ipiv = new IntPointer(IPIV)) {
+            int status;
+            if (A.data().dataType() == DataType.DOUBLE) {
+                status = Nd4j.getBlasLapackDelegator().LAPACKE_dgetri(getColumnOrder(A), N, doublePtr(A), lda, ipiv);
+            } else if (A.data().dataType() == DataType.FLOAT) {
+                status = Nd4j.getBlasLapackDelegator().LAPACKE_sgetri(getColumnOrder(A), N, floatPtr(A), lda, ipiv);
+            } else {
+                throw new UnsupportedOperationException();
+            }
+            if (status < 0) {
+                throw new BlasException("Failed to execute getri", status);
+            } else if (status > 0) {
+                throw new BlasException("getri: U(" + status + "," + status
+                        + ") is exactly zero; the matrix is singular and its inverse could not be computed.", status);
+            }
+        }
     }
 }

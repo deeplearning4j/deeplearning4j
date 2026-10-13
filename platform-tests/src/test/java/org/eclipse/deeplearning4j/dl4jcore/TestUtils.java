@@ -21,18 +21,12 @@
 package org.eclipse.deeplearning4j.dl4jcore;
 
 import org.apache.commons.compress.utils.IOUtils;
-import org.deeplearning4j.nn.api.Layer;
 import org.deeplearning4j.nn.conf.ComputationGraphConfiguration;
 import org.deeplearning4j.nn.conf.MultiLayerConfiguration;
 import org.deeplearning4j.nn.conf.RNNFormat;
 import org.deeplearning4j.nn.conf.layers.BaseLayer;
 import org.deeplearning4j.nn.conf.layers.samediff.AbstractSameDiffLayer;
 import org.deeplearning4j.nn.graph.ComputationGraph;
-import org.deeplearning4j.nn.layers.convolution.ConvolutionLayer;
-import org.deeplearning4j.nn.layers.convolution.subsampling.SubsamplingLayer;
-import org.deeplearning4j.nn.layers.normalization.BatchNormalization;
-import org.deeplearning4j.nn.layers.normalization.LocalResponseNormalization;
-import org.deeplearning4j.nn.layers.recurrent.LSTM;
 import org.deeplearning4j.nn.multilayer.MultiLayerNetwork;
 import org.deeplearning4j.util.ModelSerializer;
 import org.nd4j.linalg.api.buffer.DataType;
@@ -45,7 +39,6 @@ import org.nd4j.linalg.learning.regularization.Regularization;
 import org.nd4j.linalg.learning.regularization.WeightDecay;
 
 import java.io.*;
-import java.lang.reflect.Field;
 import java.util.List;
 import java.util.Random;
 
@@ -277,41 +270,5 @@ public class TestUtils {
         if(wd == null) return 0.0;
         return wd.getCoeff().valueAt(0,0);
     }
-
-    public static void removeHelper(Layer layer) throws Exception {
-        removeHelpers(new Layer[]{layer});
-    }
-
-    public static void removeHelpers(Layer[] layers) throws Exception {
-        for(Layer l : layers){
-
-            if(l instanceof ConvolutionLayer){
-                Field f1 = ConvolutionLayer.class.getDeclaredField("helper");
-                f1.setAccessible(true);
-                f1.set(l, null);
-            } else if(l instanceof SubsamplingLayer){
-                Field f2 = SubsamplingLayer.class.getDeclaredField("helper");
-                f2.setAccessible(true);
-                f2.set(l, null);
-            } else if(l instanceof BatchNormalization) {
-                Field f3 = BatchNormalization.class.getDeclaredField("helper");
-                f3.setAccessible(true);
-                f3.set(l, null);
-            } else if(l instanceof LSTM){
-                Field f4 = LSTM.class.getDeclaredField("helper");
-                f4.setAccessible(true);
-                f4.set(l, null);
-            } else if(l instanceof LocalResponseNormalization){
-                Field f5 = LocalResponseNormalization.class.getDeclaredField("helper");
-                f5.setAccessible(true);
-                f5.set(l, null);
-            }
-
-
-        }
-    }
-
-
-
 
 }

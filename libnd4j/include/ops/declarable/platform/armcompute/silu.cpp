@@ -31,7 +31,7 @@ namespace platforms {
 //////////////////////////////////////////////////////////////////////////
 // SiLU (Sigmoid Linear Unit) = x * sigmoid(x) = x / (1 + exp(-x))
 // Also known as Swish activation
-PLATFORM_IMPL(silu, ENGINE_CPU) {
+PLATFORM_IMPL(silu, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 
@@ -46,7 +46,7 @@ PLATFORM_IMPL(silu, ENGINE_CPU) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(silu, ENGINE_CPU) {
+PLATFORM_CHECK(silu, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 

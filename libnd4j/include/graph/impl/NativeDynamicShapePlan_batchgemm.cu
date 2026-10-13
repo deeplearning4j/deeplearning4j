@@ -30,6 +30,7 @@
 // (reshapes, relus, etc.) that consume earlier members' outputs.
 
 #include <graph/NativeDynamicShapePlan.h>
+#include <graph/DspAnalysisUtils.h>
 #include <graph/DspDiagnostics.h>
 #include <graph/OpDetection.h>
 #include <execution/LaunchContext.h>
@@ -56,14 +57,25 @@ namespace graph {
 
 using namespace op_detection;  // isMatmulOp, extractMatmulDims, hasTransitiveDependency, allInputsAvailableBefore
 
-// Vectorized float→half conversion kernel for batched GEMM mixed-type support.
+// Float→half conversion kernel for batched GEMM mixed-type support.
 // Used when cublasGemmBatchedEx rejects mixed FLOAT32×HALF inputs (it only
 // supports HALF×HALF→FLOAT32 with CUBLAS_COMPUTE_32F).
-SD_KERNEL void batchedGemmCastFloat2Half(const float* __restrict__ src,
-                                          __half* __restrict__ dst,
+// One launch covers every batch member (blockIdx.y): member b reads the FLOAT32
+// operand named by srcPtrs[b], writes n halves at dstBase + b * n, and publishes
+// that address in dstPtrs[b] for the cuBLAS call queued behind it. Building the
+// pointer table on the device keeps a host-to-device copy out of every step.
+SD_KERNEL void batchedGemmCastFloat2Half(const void* const* __restrict__ srcPtrs,
+                                          __half* __restrict__ dstBase,
+                                          void** __restrict__ dstPtrs,
                                           int n) {
-  int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx < n) {
+  const int member = blockIdx.y;
+  __half* dst = dstBase + static_cast<LongType>(member) * n;
+  if (blockIdx.x == 0 && threadIdx.x == 0) {
+    dstPtrs[member] = dst;
+  }
+  const float* src = static_cast<const float*>(srcPtrs[member]);
+  for (LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n;
+       idx += static_cast<LongType>(gridDim.x) * blockDim.x) {
     dst[idx] = __float2half_rn(src[idx]);
   }
 }
@@ -173,21 +185,27 @@ static bool singleMatrixRowMajor(NDArray* arr, int rows, int cols) {
 }  // namespace
 
 // Resolve shape info for a matmul input given its source index.
-// Priority: NDArray* (outputSlots_ / outputSlots_ / external) -> cachedOutputShapes on source slot.
+// Priority: live NDArray (outputSlots_ / external) -> the producing step's cached output shape.
+// srcIdx is a flat output-slot index, not a step index: multi-output producers shift the
+// two apart, so the producer and its output position are resolved from the output wiring.
 const LongType* NativeDynamicShapePlan::resolveInputShapeInfo(
     int srcIdx, NDArray** externalArrays, int numExt) const {
-  if (srcIdx >= 0 && srcIdx < numSlots_) {
-    if (srcIdx < totalOutputSlots_) {
-      NDArray* arr = outputSlots_[srcIdx];
-      if (arr == nullptr) arr = outputSlots_[srcIdx];
-      if (arr != nullptr) return arr->shapeInfo();
+  if (srcIdx >= 0) {
+    if (srcIdx < totalOutputSlots_ && outputSlots_[srcIdx] != nullptr) {
+      return outputSlots_[srcIdx]->shapeInfo();
     }
-    const NativeSlot& srcSlot = slots_[srcIdx];
-    if (srcSlot.shapeCacheValid() && !srcSlot.shapeCache.cachedOutputShapes.empty() &&
-        srcSlot.shapeCache.cachedOutputShapes[0] != nullptr) {
-      return srcSlot.shapeCache.cachedOutputShapes[0];
+    const int producerStep = dsp::findProducingStepForOutputSlot(slots_, numSlots_, srcIdx);
+    if (producerStep < 0) return nullptr;
+    const NativeSlot& srcSlot = slots_[producerStep];
+    if (!srcSlot.shapeCacheValid()) return nullptr;
+    for (int o = 0; o < srcSlot.wiring.numOutputs; o++) {
+      if (srcSlot.wiring.outputSlotIndices[o] != srcIdx) continue;
+      if (o < static_cast<int>(srcSlot.shapeCache.cachedOutputShapes.size())) {
+        return srcSlot.shapeCache.cachedOutputShapes[o];
+      }
+      return nullptr;
     }
-  } else if (srcIdx < 0) {
+  } else {
     int extIdx = -(srcIdx + 1);
     if (extIdx < numExt && externalArrays[extIdx] != nullptr) {
       return externalArrays[extIdx]->shapeInfo();
@@ -886,28 +904,20 @@ Status NativeDynamicShapePlan::executeBatchedGemmGroup(
     // as persistent buffers (group.castScratch, group.d_castPtrs). This eliminates
     // 4 CUDA memory operations per group per step (was cudaMalloc×2 + cudaFreeAsync×2).
     if (group.needsCast && group.castScratch != nullptr && group.d_castPtrs != nullptr) {
-      const bool castA = (group.aType == FLOAT32 && (group.bType == HALF || group.bType == BFLOAT16));
-      const DataType targetType = castA ? group.bType : group.aType;
+      // needsCast excludes BFLOAT16, so the cast target is always HALF.
+      const bool castA = (group.aType == FLOAT32 && group.bType == HALF);
       const int castElem = castA ? (group.M * group.K) : (group.K * group.N);
-      const size_t elemSize = (targetType == HALF) ? sizeof(__half) : sizeof(__nv_bfloat16);
-      const size_t perMemberBytes = castElem * elemSize;
 
       // (gemm fingerprinting removed — staging fingerprints in cudagraph.cu cover inputs)
 
-      // Launch float→half cast kernel per batch member using persistent scratch
-      void* h_castPtrs_host[64] = {};
-      for (int b = 0; b < batchCount; b++) {
-        char* dst = static_cast<char*>(group.castScratch) + perMemberBytes * b;
-        const void* src = castA ? group.h_A_ptrs[b] : group.h_B_ptrs[b];
-        const int blocks = (castElem + 255) / 256;
-        batchedGemmCastFloat2Half<<<blocks, 256, 0, stream>>>(
-            reinterpret_cast<const float*>(src),
-            reinterpret_cast<__half*>(dst),
-            castElem);
-        h_castPtrs_host[b] = dst;
-      }
-      cudaMemcpyAsync(group.d_castPtrs, h_castPtrs_host, batchCount * sizeof(void*),
-                       cudaMemcpyHostToDevice, stream);
+      // Cast every member into the persistent scratch in one launch. The FLOAT32
+      // operand addresses come from the device table refreshed above (or left
+      // current by an earlier execution when pointers are stable).
+      const int blocks = (castElem + 255) / 256;
+      batchedGemmCastFloat2Half<<<dim3(blocks, batchCount), 256, 0, stream>>>(
+          castA ? group.d_A_ptrs : group.d_B_ptrs,
+          reinterpret_cast<__half*>(group.castScratch),
+          group.d_castPtrs, castElem);
 
       // Call cuBLAS with uniform HALF A × HALF B → FLOAT32 C
       cudaDataType halfType = CUDA_R_16F;
@@ -960,19 +970,11 @@ Status NativeDynamicShapePlan::executeBatchedGemmGroup(
         }
       }
 
-      void* h_castPtrs_host[64] = {};
-      for (int b = 0; b < batchCount; b++) {
-        char* dst = static_cast<char*>(fallbackScratch) + perMemberBytes * b;
-        const void* src = castA ? group.h_A_ptrs[b] : group.h_B_ptrs[b];
-        const int blocks = (castElem + 255) / 256;
-        batchedGemmCastFloat2Half<<<blocks, 256, 0, stream>>>(
-            reinterpret_cast<const float*>(src),
-            reinterpret_cast<__half*>(dst),
-            castElem);
-        h_castPtrs_host[b] = dst;
-      }
-      cudaMemcpyAsync(fallbackPtrs, h_castPtrs_host, ptrArrayBytes,
-                       cudaMemcpyHostToDevice, stream);
+      const int blocks = (castElem + 255) / 256;
+      batchedGemmCastFloat2Half<<<dim3(blocks, batchCount), 256, 0, stream>>>(
+          castA ? group.d_A_ptrs : group.d_B_ptrs,
+          reinterpret_cast<__half*>(fallbackScratch),
+          fallbackPtrs, castElem);
 
       cudaDataType halfType = CUDA_R_16F;
       cudaDataType cCudaUniform = CUDA_R_32F;

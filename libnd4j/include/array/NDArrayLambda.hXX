@@ -21,9 +21,12 @@
 
 #include <cuda.h>
 #include <cuda_runtime.h>
+#include <helpers/DebugHelper.h>
 #include <helpers/shape.h>
 #include <system/op_boilerplate.h>
 
+// Launchers enqueue on the caller's stream and return; outputs are consumed in stream order.
+// sd::DebugHelper::checkErrorCode reports launch/execution errors without waiting for the stream.
 
 
 static sd::LongType SD_DEVICE  length(const sd::LongType *shapeInfo) { return shape::length(shapeInfo); }
@@ -58,16 +61,14 @@ class LambdaHelper {
   SD_INLINE static void lambdaLauncher(cudaStream_t *stream, const void *vx, const sd::LongType *xShapeInfo, void *vz,
                                        const sd::LongType *zShapeInfo, Lambda lambda) {
     lambdaKernel<T, Lambda><<<256, 512, 1024, *stream>>>(vx, xShapeInfo, vz, zShapeInfo, lambda);
-    auto err = cudaStreamSynchronize(*stream);
-    if (err != 0) THROW_EXCEPTION("NDArray::applyLambda execution failed");
+    sd::DebugHelper::checkErrorCode(stream, "NDArray::applyLambda execution failed");
   }
 
   template <typename Lambda>
   SD_INLINE static void lambdaIndexedLauncher(cudaStream_t *stream, const void *vx, const sd::LongType *xShapeInfo,
                                               void *vz, const sd::LongType *zShapeInfo, Lambda lambda) {
     lambdaIndexedKernel<T, Lambda><<<256, 512, 1024, *stream>>>(vx, xShapeInfo, vz, zShapeInfo, lambda);
-    auto err = cudaStreamSynchronize(*stream);
-    if (err != 0) THROW_EXCEPTION("NDArray::applyIndexedLambda execution failed");
+    sd::DebugHelper::checkErrorCode(stream, "NDArray::applyIndexedLambda execution failed");
   }
 
   template <typename Lambda>
@@ -80,8 +81,7 @@ class LambdaHelper {
       lambdaPairwiseKernel<T, Lambda>
       <<<256, 512, 1024, *stream>>>(vx, xShapeInfo, vy, yShapeInfo, vz, zShapeInfo, lambda);
     }
-    auto err = cudaStreamSynchronize(*stream);
-    if (err != 0) THROW_EXCEPTION("NDArray::applyPairwiseLambda execution failed");
+    sd::DebugHelper::checkErrorCode(stream, "NDArray::applyPairwiseLambda execution failed");
   }
 
   template <typename Lambda>
@@ -91,8 +91,7 @@ class LambdaHelper {
                                                       const sd::LongType *zShapeInfo, Lambda lambda) {
     lambdaIndexedPairwiseKernel<T, Lambda>
     <<<256, 512, 1024, *stream>>>(vx, xShapeInfo, vy, yShapeInfo, vz, zShapeInfo, lambda);
-    auto err = cudaStreamSynchronize(*stream);
-    if (err != 0) THROW_EXCEPTION("NDArray::applyIndexedPairwiseLambda execution failed");
+    sd::DebugHelper::checkErrorCode(stream, "NDArray::applyIndexedPairwiseLambda execution failed");
   }
 
   template <typename Lambda>
@@ -102,8 +101,7 @@ class LambdaHelper {
                                                  const sd::LongType *zShapeInfo, Lambda lambda) {
     lambdaTriplewiseKernel<T, Lambda>
     <<<256, 512, 1024, *stream>>>(vw, wShapeInfo, vx, xShapeInfo, vy, yShapeInfo, vz, zShapeInfo, lambda);
-    auto err = cudaStreamSynchronize(*stream);
-    if (err != 0) THROW_EXCEPTION("NDArray::applyTriplewiseLambda execution failed");
+    sd::DebugHelper::checkErrorCode(stream, "NDArray::applyTriplewiseLambda execution failed");
   }
 };
 

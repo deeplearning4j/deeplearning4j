@@ -51,6 +51,7 @@ function(setup_vulkan_build)
         VulkanResourceBinder.cpp
         VulkanMemoryPool.cpp
         NativeDynamicShapePlan.cpp
+        NativeDynamicShapePlan_multidevice.cpp
         legacy/vulkan/NativeOps.cpp
         legacy/vulkan/NativeOps_indexing.cpp
         legacy/vulkan/NativeOps_dsp_plan.cpp

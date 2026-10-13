@@ -1118,13 +1118,7 @@ public class TestReductionOpValidation extends BaseOpValidation {
                 assertArrayEquals( expShape, out.shape(),msg);
                 assertArrayEquals(expShape, expOut.shape(),msg);
 
-                // Hamming: legacy reduce3 postProcess divides by total element count instead of
-                // per-slice count for partial dimension reductions. Full reduction is correct.
-                if (i == 4 && reduceDims.length < 3) {
-                    log.info("Skipping value check for hamming partial reduction: " + msg);
-                } else {
-                    assertEquals(expOut, out, msg);
-                }
+                assertEquals(expOut, out, msg);
 
                 closeAndReclaimGpuMemory(sd);
             }
@@ -1281,9 +1275,9 @@ public class TestReductionOpValidation extends BaseOpValidation {
         SDVariable out = sd.linalg().matmul(sdV,softmax);
         SDVariable loss = out.norm1("out");
         loss.markAsLoss();
-        // DSP is kept enabled: GradCheckUtil calls sd.invalidateAllPlanCaches() after each
-        // putScalar perturbation, so the plan is rebuilt from scratch on every sd.output() call
-        // and sees the perturbed host values. No workaround needed.
+        // DSP is kept enabled: GradCheckUtil marks every checked input mutable before the
+        // first execution, so the cached plan never freezes them and syncs each putScalar
+        // perturbation on the next sd.output() call. No workaround needed.
         String err = OpValidation.validate(new TestCase(sd)
                 .gradientCheck(true));
         assertNull(err);
@@ -1306,7 +1300,8 @@ public class TestReductionOpValidation extends BaseOpValidation {
         SDVariable sdK = sd.var("k", keys);
         SDVariable sdV = sd.var("v", values);
 
-        SDVariable t = sd.nn.dotProductAttentionV2(sdQ,sdV,sdK,sd.constant(Nd4j.ones(query.dataType(),10,3)),sd.constant(Nd4j.ones(query.dataType(),10,3)),0.5,0.5,true,true);
+        // queryMask is [batch, numQueries] = [10, 1]; valueMask is [batch, numValues] = [10, 3]
+        SDVariable t = sd.nn.dotProductAttentionV2(sdQ,sdV,sdK,sd.constant(Nd4j.ones(query.dataType(),10,1)),sd.constant(Nd4j.ones(query.dataType(),10,3)),0.5,0.5,true,true);
 
         SDVariable loss = t.norm1("out");
         loss.markAsLoss();
@@ -1361,8 +1356,8 @@ public class TestReductionOpValidation extends BaseOpValidation {
         SDVariable out = sd.linalg().matmul("weightsTimesValue",softmaxDroppedOut,sdV);
         SDVariable loss = out.norm1("out");
         loss.markAsLoss();
-        // DSP is kept enabled: GradCheckUtil calls sd.invalidateAllPlanCaches() after each
-        // putScalar perturbation, so the plan rebuilds on every sd.output() call.
+        // DSP is kept enabled: GradCheckUtil marks every checked input mutable up front and
+        // reuses the cached plan; each putScalar perturbation is synced on the next execute.
         // Use higher tolerance for the stochastic dropout op (fixed seed 12345 makes it
         // deterministic per call, but numerical gradients are inherently noisy for dropout).
         String err = OpValidation.validate(new TestCase(sd)

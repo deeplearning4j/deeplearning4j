@@ -98,7 +98,7 @@ static void polyGammaCudaLauncher(const int blocksPerGrid, const int threadsPerB
                                   const void *vx, const LongType *xShapeInfo, void *vz,
                                   const LongType *zShapeInfo) {
   polyGammaCuda<T><<<blocksPerGrid, threadsPerBlock, sharedMemory, *stream>>>(vn, nShapeInfo, vx, xShapeInfo, vz, zShapeInfo);
-  sd::DebugHelper::checkErrorCode(const_cast<cudaStream_t *>(stream), "print_device failed");
+  sd::DebugHelper::checkErrorCode(const_cast<cudaStream_t *>(stream), "polyGammaCuda failed");
 
 }
 
@@ -112,7 +112,7 @@ void polyGamma(LaunchContext *context, NDArray&n, NDArray&x, NDArray &z) {
   // reference-counted and can be freed if evaluated lazily inside the
   // BUILD_SINGLE_SELECTOR argument list (C++ argument evaluation order is
   // unspecified).  Storing in locals keeps the device pointer valid through
-  // the launcher call and the cudaStreamSynchronize inside checkErrorCode.
+  // the launcher call (checkErrorCode is a non-blocking error check, not a sync).
   const LongType* nShapeInfoD = n.specialShapeInfo();
   const LongType* xShapeInfoD = x.specialShapeInfo();
   const LongType* zShapeInfoD = z.specialShapeInfo();

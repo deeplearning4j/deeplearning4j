@@ -16,7 +16,24 @@
  ******************************************************************************/
 
 //
-// MLIR-accelerated extended activation functions
+// MLIR-accelerated extended activation functions.
+//
+// The lowerings (MLIREngine.cpp, simple createModuleForOp) reproduce the native scalar ops:
+// HardSigmoid = sd_min(1, sd_max(0, 0.2x + 0.5)), SoftSign = x / (1 + |x|),
+// SoftPlus = max(x, 0) + sd_log1p(sd_exp(-|x|)), RELU6 with cutoff 0, SELU = L * (A * sd_expm1(x)) for
+// x <= 0 with the native constants. sd_expm1 / sd_log1p are lowered with Kahan's expm1 / log1p (sdExpm1 /
+// sdLog1p in MLIREngine.cpp createModuleForOp), relative-accurate at tiny |x| like the native true
+// functions -- never math.expm1 / math.log1p, which MathToLLVM / MathToSPIRV rewrite to exp(x) - 1 and
+// log(1 + x). On Vulkan these ops are declined (lowersThroughKahanExpLog): GLSL Exp/Log cannot meet them.
+// Admission: FLOAT32/DOUBLE, output dense with the input's exact layout, kernel compiled.
+//
+// Removed registrations (they never produced native results):
+//  - prelu: "prelu" maps to BINARY_ELEMENTWISE, which had no prelu lowering and fell into the
+//    default add (x + alpha); alpha also broadcasts, which the flat kernel cannot express.
+//  - prelu_bp: its CHECK was hard-wired false (dead registration).
+//  - thresholdedrelu: asked for "thresholded_relu", not an OpCategoryTable key (never compiled);
+//    theta was never passed to the engine (and its assumed default 1.0 differs from native 0).
+//  - log_softmax lives in activations.cpp next to softmax (same whole-tensor restriction).
 //
 
 #include <ops/declarable/PlatformHelper.h>
@@ -24,430 +41,50 @@
 #include <system/platform_boilerplate.h>
 #include <ops/declarable/platform/mlir/mlirUtils.h>
 
-#if defined(HAVE_MLIR)
+#if defined(HAVE_MLIR) && HAVE_MLIR
 
 namespace sd {
 namespace ops {
 namespace platforms {
 
-//////////////////////////////////////////////////////////////////////////
-// hardswish MLIR implementation: x * relu6(x + 3) / 6
-//////////////////////////////////////////////////////////////////////////
-
-DECLARE_PLATFORM(hardswish, ENGINE_CPU)
-
-PLATFORM_IMPL(hardswish, ENGINE_CPU) {
-    auto* input = INPUT_VARIABLE(0);
-    auto* output = OUTPUT_VARIABLE(0);
-
-    std::vector<NDArray*> inputs = {input};
+static Status mlirRunUnaryExt(const char* kernel, graph::Context& block, NDArray* output) {
+    std::vector<NDArray*> inputs = {block.array(0)};
     std::vector<NDArray*> outputs = {output};
+    return executeMlir(kernel, block, inputs, outputs) == Status::OK ? Status::OK : Status::BAD_ARGUMENTS;
+}
 
-    auto status = executeMlir("hardswish", block, inputs, outputs);
-
-    if (status != Status::OK) {
-        return Status::BAD_ARGUMENTS;
+#define SD_MLIR_UNARY_ACTIVATION(OP, KERNEL)                                                    \
+    DECLARE_PLATFORM(OP, ENGINE_MLIR)                                                           \
+    PLATFORM_IMPL(OP, ENGINE_MLIR) { return mlirRunUnaryExt(KERNEL, block, OUTPUT_VARIABLE(0)); } \
+    PLATFORM_CHECK(OP, ENGINE_MLIR) {                                                           \
+        Requirements req("MLIR " #OP);                                                          \
+        req.expectTrue(mlirEnabled(), "MLIR enabled") &&                                        \
+        req.expectTrue(mlirUnaryFloatUsable(KERNEL, INPUT_VARIABLE(0), OUTPUT_VARIABLE(0)),     \
+                       "float dense same-layout operands, kernel compiles");                    \
+        return req;                                                                             \
     }
 
-    return Status::OK;
-}
+SD_MLIR_UNARY_ACTIVATION(hardsigmoid, "hardsigmoid")
+SD_MLIR_UNARY_ACTIVATION(softplus, "softplus")
+SD_MLIR_UNARY_ACTIVATION(softsign, "softsign")
+SD_MLIR_UNARY_ACTIVATION(selu, "selu")
 
-PLATFORM_CHECK(hardswish, ENGINE_CPU) {
-    auto* input = INPUT_VARIABLE(0);
-
-    Requirements req("MLIR HARDSWISH");
-
-    req.expectTrue(mlirEnabled(), "MLIR enabled") &&
-    req.expectIn(input->dataType(), {FLOAT32, DOUBLE, HALF, BFLOAT16}) &&
-    req.expectTrue(input->lengthOf() >= MLIR_MIN_TENSOR_SIZE, "Size threshold") &&
-    req.expectTrue(shape::strideDescendingCAscendingF(input->shapeInfo()), "Contiguous memory");
-
-    return req;
-}
+#undef SD_MLIR_UNARY_ACTIVATION
 
 //////////////////////////////////////////////////////////////////////////
-// hardsigmoid MLIR implementation: relu6(x + 3) / 6
+// relu6: native applyScalar(RELU6, cutoff = T_ARG(0)); the lowering is cutoff 0.
 //////////////////////////////////////////////////////////////////////////
 
-DECLARE_PLATFORM(hardsigmoid, ENGINE_CPU)
+DECLARE_PLATFORM(relu6, ENGINE_MLIR)
 
-PLATFORM_IMPL(hardsigmoid, ENGINE_CPU) {
-    auto* input = INPUT_VARIABLE(0);
-    auto* output = OUTPUT_VARIABLE(0);
+PLATFORM_IMPL(relu6, ENGINE_MLIR) { return mlirRunUnaryExt("relu6", block, OUTPUT_VARIABLE(0)); }
 
-    std::vector<NDArray*> inputs = {input};
-    std::vector<NDArray*> outputs = {output};
-
-    auto status = executeMlir("hardsigmoid", block, inputs, outputs);
-
-    if (status != Status::OK) {
-        return Status::BAD_ARGUMENTS;
-    }
-
-    return Status::OK;
-}
-
-PLATFORM_CHECK(hardsigmoid, ENGINE_CPU) {
-    auto* input = INPUT_VARIABLE(0);
-
-    Requirements req("MLIR HARDSIGMOID");
-
-    req.expectTrue(mlirEnabled(), "MLIR enabled") &&
-    req.expectIn(input->dataType(), {FLOAT32, DOUBLE, HALF, BFLOAT16}) &&
-    req.expectTrue(input->lengthOf() >= MLIR_MIN_TENSOR_SIZE, "Size threshold");
-
-    return req;
-}
-
-//////////////////////////////////////////////////////////////////////////
-// mish MLIR implementation: x * tanh(softplus(x))
-//////////////////////////////////////////////////////////////////////////
-
-DECLARE_PLATFORM(mish, ENGINE_CPU)
-
-PLATFORM_IMPL(mish, ENGINE_CPU) {
-    auto* input = INPUT_VARIABLE(0);
-    auto* output = OUTPUT_VARIABLE(0);
-
-    std::vector<NDArray*> inputs = {input};
-    std::vector<NDArray*> outputs = {output};
-
-    auto status = executeMlir("mish", block, inputs, outputs);
-
-    if (status != Status::OK) {
-        return Status::BAD_ARGUMENTS;
-    }
-
-    return Status::OK;
-}
-
-PLATFORM_CHECK(mish, ENGINE_CPU) {
-    auto* input = INPUT_VARIABLE(0);
-
-    Requirements req("MLIR MISH");
-
-    req.expectTrue(mlirEnabled(), "MLIR enabled") &&
-    req.expectIn(input->dataType(), {FLOAT32, DOUBLE, HALF, BFLOAT16}) &&
-    req.expectTrue(input->lengthOf() >= MLIR_MIN_TENSOR_SIZE, "Size threshold");
-
-    return req;
-}
-
-//////////////////////////////////////////////////////////////////////////
-// softplus MLIR implementation: log(1 + exp(x))
-//////////////////////////////////////////////////////////////////////////
-
-DECLARE_PLATFORM(softplus, ENGINE_CPU)
-
-PLATFORM_IMPL(softplus, ENGINE_CPU) {
-    auto* input = INPUT_VARIABLE(0);
-    auto* output = OUTPUT_VARIABLE(0);
-
-    std::vector<NDArray*> inputs = {input};
-    std::vector<NDArray*> outputs = {output};
-
-    auto status = executeMlir("softplus", block, inputs, outputs);
-
-    if (status != Status::OK) {
-        return Status::BAD_ARGUMENTS;
-    }
-
-    return Status::OK;
-}
-
-PLATFORM_CHECK(softplus, ENGINE_CPU) {
-    auto* input = INPUT_VARIABLE(0);
-
-    Requirements req("MLIR SOFTPLUS");
-
-    req.expectTrue(mlirEnabled(), "MLIR enabled") &&
-    req.expectIn(input->dataType(), {FLOAT32, DOUBLE, HALF, BFLOAT16}) &&
-    req.expectTrue(input->lengthOf() >= MLIR_MIN_TENSOR_SIZE, "Size threshold");
-
-    return req;
-}
-
-//////////////////////////////////////////////////////////////////////////
-// softsign MLIR implementation: x / (1 + |x|)
-//////////////////////////////////////////////////////////////////////////
-
-DECLARE_PLATFORM(softsign, ENGINE_CPU)
-
-PLATFORM_IMPL(softsign, ENGINE_CPU) {
-    auto* input = INPUT_VARIABLE(0);
-    auto* output = OUTPUT_VARIABLE(0);
-
-    std::vector<NDArray*> inputs = {input};
-    std::vector<NDArray*> outputs = {output};
-
-    auto status = executeMlir("softsign", block, inputs, outputs);
-
-    if (status != Status::OK) {
-        return Status::BAD_ARGUMENTS;
-    }
-
-    return Status::OK;
-}
-
-PLATFORM_CHECK(softsign, ENGINE_CPU) {
-    auto* input = INPUT_VARIABLE(0);
-
-    Requirements req("MLIR SOFTSIGN");
-
-    req.expectTrue(mlirEnabled(), "MLIR enabled") &&
-    req.expectIn(input->dataType(), {FLOAT32, DOUBLE, HALF, BFLOAT16}) &&
-    req.expectTrue(input->lengthOf() >= MLIR_MIN_TENSOR_SIZE, "Size threshold");
-
-    return req;
-}
-
-//////////////////////////////////////////////////////////////////////////
-// relu6 MLIR implementation: min(max(x, 0), 6)
-//////////////////////////////////////////////////////////////////////////
-
-DECLARE_PLATFORM(relu6, ENGINE_CPU)
-
-PLATFORM_IMPL(relu6, ENGINE_CPU) {
-    auto* input = INPUT_VARIABLE(0);
-    auto* output = OUTPUT_VARIABLE(0);
-
-    std::vector<NDArray*> inputs = {input};
-    std::vector<NDArray*> outputs = {output};
-
-    auto status = executeMlir("relu6", block, inputs, outputs);
-
-    if (status != Status::OK) {
-        return Status::BAD_ARGUMENTS;
-    }
-
-    return Status::OK;
-}
-
-PLATFORM_CHECK(relu6, ENGINE_CPU) {
-    auto* input = INPUT_VARIABLE(0);
-
+PLATFORM_CHECK(relu6, ENGINE_MLIR) {
     Requirements req("MLIR RELU6");
-
     req.expectTrue(mlirEnabled(), "MLIR enabled") &&
-    req.expectIn(input->dataType(), {FLOAT32, DOUBLE, HALF, BFLOAT16}) &&
-    req.expectTrue(input->lengthOf() >= MLIR_MIN_TENSOR_SIZE, "Size threshold") &&
-    req.expectTrue(shape::strideDescendingCAscendingF(input->shapeInfo()), "Contiguous memory");
-
-    return req;
-}
-
-//////////////////////////////////////////////////////////////////////////
-// prelu (parametric relu) MLIR implementation
-//////////////////////////////////////////////////////////////////////////
-
-DECLARE_PLATFORM(prelu, ENGINE_CPU)
-
-PLATFORM_IMPL(prelu, ENGINE_CPU) {
-    auto* input = INPUT_VARIABLE(0);
-    auto* alpha = INPUT_VARIABLE(1);  // learnable parameter
-    auto* output = OUTPUT_VARIABLE(0);
-
-    std::vector<NDArray*> inputs = {input, alpha};
-    std::vector<NDArray*> outputs = {output};
-
-    auto status = executeMlir("prelu", block, inputs, outputs);
-
-    if (status != Status::OK) {
-        return Status::BAD_ARGUMENTS;
-    }
-
-    return Status::OK;
-}
-
-PLATFORM_CHECK(prelu, ENGINE_CPU) {
-    auto* input = INPUT_VARIABLE(0);
-
-    Requirements req("MLIR PRELU");
-
-    req.expectTrue(mlirEnabled(), "MLIR enabled") &&
-    req.expectIn(input->dataType(), {FLOAT32, DOUBLE, HALF, BFLOAT16}) &&
-    req.expectTrue(input->lengthOf() >= MLIR_MIN_TENSOR_SIZE, "Size threshold");
-
-    return req;
-}
-
-//////////////////////////////////////////////////////////////////////////
-// prelu_bp MLIR implementation
-//////////////////////////////////////////////////////////////////////////
-
-DECLARE_PLATFORM(prelu_bp, ENGINE_CPU)
-
-PLATFORM_IMPL(prelu_bp, ENGINE_CPU) {
-    auto* input = INPUT_VARIABLE(0);
-    auto* alpha = INPUT_VARIABLE(1);
-    auto* gradO = INPUT_VARIABLE(2);
-
-    auto* gradI = OUTPUT_VARIABLE(0);
-    auto* gradA = OUTPUT_VARIABLE(1);
-
-    std::vector<NDArray*> inputs = {input, alpha, gradO};
-    std::vector<NDArray*> outputs = {gradI, gradA};
-
-    auto status = executeMlir("prelu_bp", block, inputs, outputs);
-
-    if (status != Status::OK) {
-        return Status::BAD_ARGUMENTS;
-    }
-
-    return Status::OK;
-}
-
-PLATFORM_CHECK(prelu_bp, ENGINE_CPU) {
-    auto* input = INPUT_VARIABLE(0);
-
-    Requirements req("MLIR PRELU_BP");
-
-    // Backward ops fall through to native C++ — no MLIR backward support
-    req.expectTrue(false, "Backward ops use native C++ implementation");
-
-    return req;
-}
-
-//////////////////////////////////////////////////////////////////////////
-// thresholded_relu MLIR implementation: x if x > theta else 0
-//////////////////////////////////////////////////////////////////////////
-
-DECLARE_PLATFORM(thresholdedrelu, ENGINE_CPU)
-
-PLATFORM_IMPL(thresholdedrelu, ENGINE_CPU) {
-    auto* input = INPUT_VARIABLE(0);
-    auto* output = OUTPUT_VARIABLE(0);
-
-    double theta = block.numT() > 0 ? T_ARG(0) : 1.0;
-
-    std::vector<NDArray*> inputs = {input};
-    std::vector<NDArray*> outputs = {output};
-
-    auto status = executeMlir("thresholded_relu", block, inputs, outputs);
-
-    if (status != Status::OK) {
-        return Status::BAD_ARGUMENTS;
-    }
-
-    return Status::OK;
-}
-
-PLATFORM_CHECK(thresholdedrelu, ENGINE_CPU) {
-    auto* input = INPUT_VARIABLE(0);
-
-    Requirements req("MLIR THRESHOLDED_RELU");
-
-    req.expectTrue(mlirEnabled(), "MLIR enabled") &&
-    req.expectIn(input->dataType(), {FLOAT32, DOUBLE, HALF, BFLOAT16}) &&
-    req.expectTrue(input->lengthOf() >= MLIR_MIN_TENSOR_SIZE, "Size threshold");
-
-    return req;
-}
-
-//////////////////////////////////////////////////////////////////////////
-// selu MLIR implementation
-//////////////////////////////////////////////////////////////////////////
-
-DECLARE_PLATFORM(selu, ENGINE_CPU)
-
-PLATFORM_IMPL(selu, ENGINE_CPU) {
-    auto* input = INPUT_VARIABLE(0);
-    auto* output = OUTPUT_VARIABLE(0);
-
-    std::vector<NDArray*> inputs = {input};
-    std::vector<NDArray*> outputs = {output};
-
-    auto status = executeMlir("selu", block, inputs, outputs);
-
-    if (status != Status::OK) {
-        return Status::BAD_ARGUMENTS;
-    }
-
-    return Status::OK;
-}
-
-PLATFORM_CHECK(selu, ENGINE_CPU) {
-    auto* input = INPUT_VARIABLE(0);
-
-    Requirements req("MLIR SELU");
-
-    req.expectTrue(mlirEnabled(), "MLIR enabled") &&
-    req.expectIn(input->dataType(), {FLOAT32, DOUBLE, HALF, BFLOAT16}) &&
-    req.expectTrue(input->lengthOf() >= MLIR_MIN_TENSOR_SIZE, "Size threshold");
-
-    return req;
-}
-
-//////////////////////////////////////////////////////////////////////////
-// log_softmax MLIR implementation
-//////////////////////////////////////////////////////////////////////////
-
-DECLARE_PLATFORM(log_softmax, ENGINE_CPU)
-
-PLATFORM_IMPL(log_softmax, ENGINE_CPU) {
-    auto* input = INPUT_VARIABLE(0);
-    auto* output = OUTPUT_VARIABLE(0);
-
-    int axis = block.numI() > 0 ? INT_ARG(0) : -1;
-
-    std::vector<NDArray*> inputs = {input};
-    std::vector<NDArray*> outputs = {output};
-
-    auto status = executeMlir("log_softmax", block, inputs, outputs);
-
-    if (status != Status::OK) {
-        return Status::BAD_ARGUMENTS;
-    }
-
-    return Status::OK;
-}
-
-PLATFORM_CHECK(log_softmax, ENGINE_CPU) {
-    auto* input = INPUT_VARIABLE(0);
-
-    Requirements req("MLIR LOG_SOFTMAX");
-
-    req.expectTrue(mlirEnabled(), "MLIR enabled") &&
-    req.expectIn(input->dataType(), {FLOAT32, DOUBLE, HALF, BFLOAT16}) &&
-    req.expectTrue(input->lengthOf() >= MLIR_MIN_TENSOR_SIZE, "Size threshold") &&
-    req.expectTrue(shape::strideDescendingCAscendingF(input->shapeInfo()), "Contiguous memory");
-
-    return req;
-}
-
-//////////////////////////////////////////////////////////////////////////
-// celu MLIR implementation
-//////////////////////////////////////////////////////////////////////////
-
-DECLARE_PLATFORM(celu, ENGINE_CPU)
-
-PLATFORM_IMPL(celu, ENGINE_CPU) {
-    auto* input = INPUT_VARIABLE(0);
-    auto* output = OUTPUT_VARIABLE(0);
-
-    double alpha = block.numT() > 0 ? T_ARG(0) : 1.0;
-
-    std::vector<NDArray*> inputs = {input};
-    std::vector<NDArray*> outputs = {output};
-
-    auto status = executeMlir("celu", block, inputs, outputs);
-
-    if (status != Status::OK) {
-        return Status::BAD_ARGUMENTS;
-    }
-
-    return Status::OK;
-}
-
-PLATFORM_CHECK(celu, ENGINE_CPU) {
-    auto* input = INPUT_VARIABLE(0);
-
-    Requirements req("MLIR CELU");
-
-    req.expectTrue(mlirEnabled(), "MLIR enabled") &&
-    req.expectIn(input->dataType(), {FLOAT32, DOUBLE}) &&
-    req.expectTrue(input->lengthOf() >= MLIR_MIN_TENSOR_SIZE, "Size threshold");
-
+    req.expectTrue(block.numT() > 0 && T_ARG(0) == 0.0, "cutoff 0") &&
+    req.expectTrue(mlirUnaryFloatUsable("relu6", INPUT_VARIABLE(0), OUTPUT_VARIABLE(0)),
+                   "float dense same-layout operands, kernel compiles");
     return req;
 }
 

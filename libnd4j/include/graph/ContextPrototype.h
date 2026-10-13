@@ -26,6 +26,9 @@
 #include <execution/Engine.h>
 #include <execution/ExecutionMode.h>
 #include <graph/RandomGenerator.h>
+#ifndef __JAVACPP_HACK__
+#include <graph/RandomGeneratorDeviceState.h>
+#endif
 #include <ops/declarable/OpDescriptor.h>
 #include <system/env_functions.h>
 
@@ -53,11 +56,26 @@ class SD_LIB_EXPORT ContextPrototype {
   bool _isInplace;
 
   bool _useMPS = sd::env_isUseMPS();
+  bool _useAccelerate = sd::env_isUseAccelerate();
 
   // opNum for legacy XYZ ops
   int _opNum = -1;
-  uint64_t _rootSeed;
+  // The RNG state of this op call. Executioners bind the framework generator (Nd4j.getRandom())
+  // to the context for ops that consume random state (OP_TRAIT_STATEFUL, honoring the op's
+  // argument gate; bindGraphContextRandomGenerator), so random ops draw from and advance it in
+  // place with no state copy in or out; other ops never touch a generator. Stateless seeded
+  // draws (dot_product_attention_v2's dropout) take their seed from its node state. There is no
+  // separate seed field.
+  //
+  // On CUDA the generator may also own a device-resident copy (graph/RandomGeneratorDeviceState.h)
+  // that captured CUDA graphs read and advance: host reads go through getRng()/randomSeed(), which
+  // catch the host value up on demand, and host writes go through setRng()/setRandomGenerator()/
+  // setRandomSeed(), which schedule an ordered device write before the next use.
   RandomGenerator _randomGenerator;
+  // Non-owning: when set (NativeDynamicShapePlan binds its slot contexts to the framework
+  // generator), every accessor below resolves to this generator instead of _randomGenerator, so
+  // plan slots draw from and advance the same stream as eager execution.
+  RandomGenerator* _boundRandomGenerator = nullptr;
 
   std::vector<DataType> _dataTypes;
 
@@ -71,7 +89,7 @@ class SD_LIB_EXPORT ContextPrototype {
 
  public:
   explicit ContextPrototype(ops::OpDescriptor* opDescriptor = nullptr, int nodeId = 1, bool inPlace = false);
-  ~ContextPrototype() = default;
+  ~ContextPrototype() { randomStateRelease(&_randomGenerator); }
 
   int getNodeId();
   int nodeId();
@@ -124,6 +142,9 @@ class SD_LIB_EXPORT ContextPrototype {
   bool isUseMPS() { return _useMPS; }
   void setUseMPS(bool useMPS) { _useMPS = useMPS; }
 
+  bool isUseAccelerate() { return _useAccelerate; }
+  void setUseAccelerate(bool useAccelerate) { _useAccelerate = useAccelerate; }
+
   /**
    * This method returns number of inputs available in this block
    * @return
@@ -136,12 +157,43 @@ class SD_LIB_EXPORT ContextPrototype {
   template <typename N>
   ContextPrototype* asT();
 
-  RandomGenerator& randomGenerator() { return _randomGenerator; }
-  RandomGenerator const& getRng() const { return _randomGenerator; }
-  void setRng(RandomGenerator const& anotherRng) { _randomGenerator = anotherRng; }
-  void setRandomGenerator(RandomGenerator const& anotherRng) { _randomGenerator = anotherRng; }
-  uint64_t randomSeed() const { return _rootSeed; }
-  void setRandomSeed(uint64_t seed) { _rootSeed = seed; }
+  // The active generator, as device consumers use it: no host catch-up, so random kernels keep
+  // reading the device-resident state without a stream wait (NativeOpExecutioner::execRandom).
+  RandomGenerator& randomGenerator() {
+    return _boundRandomGenerator != nullptr ? *_boundRandomGenerator : _randomGenerator;
+  }
+  // Host read of the active generator: brings the host value up to date with any advance made by
+  // captured CUDA graph replays first (an on-demand read; a no-op off CUDA or when nothing is ahead).
+  RandomGenerator const& getRng() const {
+    RandomGenerator& active = const_cast<ContextPrototype*>(this)->randomGenerator();
+    randomStateSyncToHost(&active);
+    return active;
+  }
+  // Host writes replace this context's own generator (and drop any plan binding).
+  void setRng(RandomGenerator const& anotherRng) {
+    _boundRandomGenerator = nullptr;
+    _randomGenerator = anotherRng;
+    randomStateHostWritten(&_randomGenerator);
+  }
+  void setRandomGenerator(RandomGenerator const& anotherRng) { setRng(anotherRng); }
+  // Seed of a stateless seeded draw = the generator's current node state (the value
+  // FlashAttentionHelper::forwardMasked passes to helpers/dropout.h); setRandomSeed sets it.
+  uint64_t randomSeed() { return static_cast<uint64_t>(getRng().nodeState()); }
+  void setRandomSeed(uint64_t seed) {
+    // setSeed replaces the node state and keeps the root state, which never advances (rewindH
+    // moves the node state only): the host root is current without a device catch-up.
+    RandomGenerator& active = randomGenerator();
+    active.setSeed(seed);
+    randomStateHostWritten(&active);
+  }
+
+#ifndef __JAVACPP_HACK__
+  // Plan binding (see _boundRandomGenerator). nullptr restores this context's own generator.
+  void bindRandomGenerator(RandomGenerator* generator) {
+    _boundRandomGenerator = generator == &_randomGenerator ? nullptr : generator;
+  }
+  RandomGenerator* boundRandomGenerator() const { return _boundRandomGenerator; }
+#endif
 };
 }  // namespace graph
 }  // namespace sd

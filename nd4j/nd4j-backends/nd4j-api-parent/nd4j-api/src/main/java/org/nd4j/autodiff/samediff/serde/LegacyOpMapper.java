@@ -25,8 +25,15 @@ package org.nd4j.autodiff.samediff.serde;
 import org.nd4j.linalg.api.ops.Op;
 import org.nd4j.linalg.api.ops.impl.broadcast.BroadcastAMax;
 import org.nd4j.linalg.api.ops.impl.broadcast.BroadcastAMin;
+import org.nd4j.linalg.api.ops.impl.broadcast.BroadcastAddOp;
+import org.nd4j.linalg.api.ops.impl.broadcast.BroadcastCopyOp;
+import org.nd4j.linalg.api.ops.impl.broadcast.BroadcastDivOp;
 import org.nd4j.linalg.api.ops.impl.broadcast.BroadcastMax;
 import org.nd4j.linalg.api.ops.impl.broadcast.BroadcastMin;
+import org.nd4j.linalg.api.ops.impl.broadcast.BroadcastMulOp;
+import org.nd4j.linalg.api.ops.impl.broadcast.BroadcastRDivOp;
+import org.nd4j.linalg.api.ops.impl.broadcast.BroadcastRSubOp;
+import org.nd4j.linalg.api.ops.impl.broadcast.BroadcastSubOp;
 import org.nd4j.linalg.api.ops.impl.indexaccum.*;
 import org.nd4j.linalg.api.ops.impl.reduce.bool.All;
 import org.nd4j.linalg.api.ops.impl.reduce.bool.Any;
@@ -75,12 +82,32 @@ public class LegacyOpMapper {
     }
 
     public static Class<?> getLegacyOpClassForId(Op.Type opType, int opNum) {
+        return getLegacyOpClassForId(opType, opNum, -1);
+    }
+
+    /**
+     * @param numInputs the node's input count, or -1 when unknown. A TRANSFORM_SAME op with a second
+     *                  operand executes as a native pairwise transform and carries its
+     *                  PAIRWISE_TRANSFORM_OPS number, which overlaps the unary TRANSFORM_SAME_OPS numbers
+     *                  (CopyOp 1 vs Sign 1, Max 7 vs OneMinus 7, CompareAndReplace 13 vs CompareAndSet 13).
+     */
+    public static Class<?> getLegacyOpClassForId(Op.Type opType, int opNum, int numInputs) {
         switch (opType) {
             case SCALAR:
                 return scalarOpClass(opNum);
             case SCALAR_BOOL:
                 return scalarBoolOpClass(opNum);
             case TRANSFORM_SAME:
+                if (numInputs >= 2) {
+                    return pairwiseTransformSameOpClass(opNum);
+                }
+                if (numInputs < 0) {
+                    try {
+                        return transformSameOpClass(opNum);
+                    } catch (UnsupportedOperationException unary) {
+                        return pairwiseTransformSameOpClass(opNum);
+                    }
+                }
                 return transformSameOpClass(opNum);
             case TRANSFORM_STRICT:
                 return transformStrictOpClass(opNum);
@@ -132,21 +159,23 @@ public class LegacyOpMapper {
 
 
     public static Class<?> broadcastOpClass(int opNum) {
+        // 0-6 must be the BaseBroadcastOp classes that serialize as (BROADCAST, n); the same-named
+        // pairwise arithmetic classes are custom ops and would not deserialize as a broadcast.
         switch (opNum) {
             case 0:
-                return AddOp.class;
+                return BroadcastAddOp.class;
             case 1:
-                return SubOp.class;
+                return BroadcastSubOp.class;
             case 2:
-                return MulOp.class;
+                return BroadcastMulOp.class;
             case 3:
-                return DivOp.class;
+                return BroadcastDivOp.class;
             case 4:
-                return RDivOp.class;
+                return BroadcastRDivOp.class;
             case 5:
-                return RSubOp.class;
+                return BroadcastRSubOp.class;
             case 6:
-                return CopyOp.class;
+                return BroadcastCopyOp.class;
             case 7:
                 return EqualTo.class;
             case 8:
@@ -234,6 +263,40 @@ public class LegacyOpMapper {
         }
     }
 
+    /**
+     * TRANSFORM_SAME classes that take a second operand; their opNum indexes PAIRWISE_TRANSFORM_OPS.
+     */
+    public static Class<?> pairwiseTransformSameOpClass(int opNum) {
+        switch (opNum) {
+            case 1:
+                return CopyOp.class;
+            case 7:
+                return org.nd4j.linalg.api.ops.impl.transforms.same.Max.class;
+            case 8:
+                return org.nd4j.linalg.api.ops.impl.transforms.same.Min.class;
+            case 10:
+                return Axpy.class;
+            case 12:
+                return CompareAndSet.class;
+            case 13:
+                return CompareAndReplace.class;
+            case 15:
+                return FModOp.class;
+            case 24:
+                return RelativeError.class;
+            case 25:
+                return BinaryRelativeError.class;
+            case 26:
+                return BinaryMinimalRelativeError.class;
+            case 34:
+                return org.nd4j.linalg.api.ops.impl.transforms.same.AMax.class;
+            case 35:
+                return org.nd4j.linalg.api.ops.impl.transforms.same.AMin.class;
+            default:
+                throw new UnsupportedOperationException("No known pairwise transform same op for op number: " + opNum);
+        }
+    }
+
     public static Class<?> transformStrictOpClass(int opNum){
         switch (opNum){
             case 0:
@@ -249,7 +312,7 @@ public class LegacyOpMapper {
             case 7:
                 return SoftSignDerivative.class;
             case 8:
-                return TanhDerivative.class;
+                return TanDerivative.class;
             case 9:
                 return SELUDerivative.class;
             case 10:
@@ -409,11 +472,13 @@ public class LegacyOpMapper {
             case 4:
                 return ScalarGreaterThanOrEqual.class;
             case 5:
-                return MatchCondition.class;
+                // Native SCALAR_BOOL MatchCondition has no Java scalar-bool class; the
+                // REDUCE_LONG MatchCondition is a different op.
+                throw new UnsupportedOperationException("No Java scalar bool MatchCondition (op number " + opNum + ")");
             case 6:
                 return ScalarNotEquals.class;
             case 7:
-                return ScalarAdd.class;
+                return ScalarAnd.class;
             case 8:
                 return ScalarOr.class;
             case 9:
@@ -554,6 +619,10 @@ public class LegacyOpMapper {
                 return TruncatedNormalDistribution.class;
             case 12:
                 return AlphaDropOut.class;
+            case 15:
+                return PoissonDistribution.class;
+            case 16:
+                return GammaDistribution.class;
             default:
                 throw new UnsupportedOperationException("No known random op for op number: " + opNum);
 //            case 13:
@@ -621,11 +690,11 @@ public class LegacyOpMapper {
                 throw new UnsupportedOperationException("OldATan2 (op number " + opNum + ") is no longer supported.");
         case 20:
                 throw new UnsupportedOperationException("OldFloorDivOp (op number " + opNum + ") is no longer supported.");
-        case 26:
+        case 24:
                 return RelativeError.class;
-        case 27:
+        case 25:
                 return BinaryRelativeError.class;
-        case 28:
+        case 26:
                 return BinaryMinimalRelativeError.class;
         case 92:
                 return PowDerivative.class;
@@ -636,6 +705,8 @@ public class LegacyOpMapper {
 
     public static Class<?> pairwiseBoolOpClass(int opNum){
         switch (opNum){
+            case 3:
+                return Eps.class;
             case 7:
                 return And.class;
             case 8:

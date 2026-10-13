@@ -626,8 +626,8 @@ public class LoopTerminationAnalyzer {
                 loopInfo.getTerminationPredictions().add(prediction);
 
                 if (enableDetailedTracing) {
-                    log.info("LOOP_ANALYSIS: Early termination prediction for frame '{}': {} (confidence: {:.2f})",
-                            frameName, prediction.getReasoning(), prediction.getConfidence());
+                    log.info("LOOP_ANALYSIS: Early termination prediction for frame '{}': {} (confidence: {})",
+                            frameName, prediction.getReasoning(), String.format("%.2f", prediction.getConfidence()));
                 }
             }
         }

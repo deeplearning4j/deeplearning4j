@@ -423,9 +423,14 @@ public class CudaExecutioner extends DefaultOpExecutioner {
      * Sets the CUDA context to the target device and migrates any inputs
      * that are not on the target device.
      *
+     * Inputs the op writes in place ({@link CustomOp#writesInputInPlace(int, int)}) are never
+     * replicated: the replica is closed after the op, so the op's writes would be lost. The
+     * native op owns their cross-device access exactly as it does for its outputs.
+     *
+     * @param op the op being executed, or null when it declares no in-place inputs
      * @return the target device ID, or -1 if no device change was needed
      */
-    private int ensureDeviceCoherency(List<INDArray> inputs, List<INDArray> outputs, OpContext oc) {
+    private int ensureDeviceCoherency(List<INDArray> inputs, List<INDArray> outputs, OpContext oc, CustomOp op) {
         int numDevices = getDeviceCount();
         if (numDevices <= 1) return 0;
 
@@ -438,8 +443,10 @@ public class CudaExecutioner extends DefaultOpExecutioner {
         if (previousDevice == targetDeviceId) {
             boolean needsMigration = false;
             if (inputs != null) {
-                for (INDArray input : inputs) {
-                    if (input != null && input.data() != null) {
+                for (int i = 0; i < inputs.size(); i++) {
+                    INDArray input = inputs.get(i);
+                    if (input != null && input.data() != null
+                            && (op == null || !op.writesInputInPlace(i, inputs.size()))) {
                         int inputDeviceId = AtomicAllocator.getInstance().getDeviceId(input);
                         if (inputDeviceId >= 0 && inputDeviceId != targetDeviceId) {
                             needsMigration = true;
@@ -469,11 +476,12 @@ public class CudaExecutioner extends DefaultOpExecutioner {
                 List<DataBuffer> replicaPending = pendingReplicaClose.get();
                 for (int i = 0; i < inputs.size(); i++) {
                     INDArray input = inputs.get(i);
-                    if (input != null && input.data() != null) {
+                    if (input != null && input.data() != null
+                            && (op == null || !op.writesInputInPlace(i, inputs.size()))) {
                         int inputDeviceId = AtomicAllocator.getInstance().getDeviceId(input);
                         if (inputDeviceId >= 0 && inputDeviceId != targetDeviceId) {
                             log.warn("DIAG-MIGRATE: input[{}] shape={} dtype={} const={} devId={} → target={} id={} identityHash={}",
-                                    i, java.util.Arrays.toString(input.shape()), input.dataType(),
+                                    i, Arrays.toString(input.shape()), input.dataType(),
                                     input.data().isConstant(), inputDeviceId, targetDeviceId,
                                     input.getId(), System.identityHashCode(input));
                             MultiGpuTracer.traceDataTransfer(inputDeviceId, targetDeviceId,
@@ -1131,7 +1139,8 @@ public class CudaExecutioner extends DefaultOpExecutioner {
             // strand a switched device or pending input replicas.
             if (!skipDeviceCoherency.get()) {
                 if (oc != null) {
-                    ensureDeviceCoherency(oc.getInputArrays(), oc.getOutputArrays(), oc);
+                    ensureDeviceCoherency(oc.getInputArrays(), oc.getOutputArrays(), oc,
+                            op instanceof CustomOp ? (CustomOp) op : null);
                 } else {
                     ensureDeviceCoherencyForOp(op);
                 }
@@ -2126,7 +2135,8 @@ public class CudaExecutioner extends DefaultOpExecutioner {
         try {
             if (!skipDeviceCoherency.get()) {
                 if (oc != null) {
-                    ensureDeviceCoherency(oc.getInputArrays(), oc.getOutputArrays(), oc);
+                    ensureDeviceCoherency(oc.getInputArrays(), oc.getOutputArrays(), oc,
+                            op instanceof CustomOp ? (CustomOp) op : null);
                 } else {
                     ensureDeviceCoherencyForOp(op);
                 }
@@ -2349,12 +2359,15 @@ public class CudaExecutioner extends DefaultOpExecutioner {
             long start = profilingConfigurableHookIn(op,context);
             initOpContext(op, shapeOverride, context);
 
-            val result = exec(op, context);
-            val states = context.getRngStates();
-
-
-            // pulling states back
-            Nd4j.getRandom().setStates(states.getFirst(), states.getSecond());
+            // Random ops advance Nd4j.getRandom() in place (a device-resident state is read and
+            // advanced on the device, no host round-trip); other ops never touch it.
+            int rngBinding = bindRandomGenerator(op, context);
+            INDArray[] result;
+            try {
+                result = exec(op, context);
+            } finally {
+                releaseRandomGenerator(context, rngBinding);
+            }
             // NOTE: Do NOT call profilingConfigurableHookOut here.
             // exec(op, context) already calls hookOut internally (at line 2453) and then
             // calls closeReplicatedBuffers() in its finally block. If we call hookOut here
@@ -2412,7 +2425,7 @@ public class CudaExecutioner extends DefaultOpExecutioner {
     public INDArray[] exec(CustomOp op, OpContext context) {
         try {
             if (!skipDeviceCoherency.get()) {
-                ensureDeviceCoherency(context.getInputArrays(), context.getOutputArrays(), context);
+                ensureDeviceCoherency(context.getInputArrays(), context.getOutputArrays(), context, op);
             }
             if (MultiGpuTracer.ENABLED) {
                 int currentDev = Nd4j.getAffinityManager().getDeviceForCurrentThread();
@@ -2467,12 +2480,18 @@ public class CudaExecutioner extends DefaultOpExecutioner {
                     ((BaseCudaDataBuffer) in.data()).actualizePointerAndIndexer();
             }
 
+            // Host-writing ops (async device-to-host offload) already left their outputs host-current
+            // with a pending-copy event the next host read waits on; a device-write tick here would
+            // make that read copy the never-written device buffer instead.
+            final boolean outputsOnHost = op.outputsWrittenOnHost();
             for (val out : context.getOutputArrays()) {
                 if (out != null && !out.isEmpty() && out.data() != null) {
                     ((BaseCudaDataBuffer) out.data()).actualizePointerAndIndexer();
-                    AtomicAllocator.getInstance().tickDeviceWrite(out);
+                    if (!outputsOnHost)
+                        AtomicAllocator.getInstance().tickDeviceWrite(out);
                 }
             }
+            publishRuntimeSizedOutputs(op, context);
 
             profilingConfigurableHookOut(op, context, st);
 

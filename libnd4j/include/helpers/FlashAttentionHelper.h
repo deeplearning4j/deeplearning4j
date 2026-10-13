@@ -27,6 +27,7 @@
 #define LIBND4J_FLASHATTENTIONHELPER_H
 
 #include "array/NDArray.h"
+#include <graph/RandomGenerator.h>
 #include <vector>
 #include <memory>
 
@@ -152,7 +153,11 @@ class SD_LIB_EXPORT FlashAttentionHelper {
   struct Config {
     float scale = 0.0f;         // Attention scale (0 = auto: 1/sqrt(head_dim or dim))
     bool isCausal = true;       // Apply causal mask
-    float dropout = 0.0f;       // Dropout probability
+    // DROP probability p of the attention weights (the op's T_ARG(1), Java "dropoutProbability"):
+    // a weight is kept with probability 1 - p and a kept weight is scaled by 1 / (1 - p). Only
+    // backward() reads it (0 = the forward ran without dropout); forwardMasked takes p directly.
+    // double, so the backward's 1 / (1 - p) is the forward's exactly (a float p is off by ~1e-8).
+    double dropout = 0.0;
     int blockSizeQ = 64;        // Tile size for queries
     int blockSizeKV = 64;       // Tile size for keys/values
     int numHeads = 8;           // Number of query heads (used for 4D, ignored for 3D)
@@ -200,6 +205,88 @@ class SD_LIB_EXPORT FlashAttentionHelper {
                       NDArray* attentionBias = nullptr);
 
   /**
+   * Whether a non-empty tensor is an additive attention bias the helpers read for an attention of
+   * batch x numHeads x seqQ x seqKV - the one detection rule of dot_product_attention_v2's bias
+   * input, shared by the generic op and the oneDNN platform helper so that every bias the
+   * forward/backward helpers accept is detected as one. The read contract: a [..., seqKV, seqQ]
+   * bias (seqQ != seqKV) is the ONNX transposed form and is read flipped; then rank 4
+   * [b|1, h|1, seqQ|1, key], rank 3 [b|1, seqQ|1, key], rank 2 [seqQ|1, key], where key is 1 or
+   * at least seqKV (a cache-sized bias; only its leading seqKV entries are read). Rank 0/1 and
+   * rank > 4 tensors are never detected (a rank < 2 input is a placeholder).
+   */
+  static bool isAttentionBiasShape(NDArray* bias, LongType batch, LongType numHeads,
+                                   LongType seqQ, LongType seqKV);
+
+  /**
+   * Attention with a key (value) mask, a query mask, an additive bias and/or dropout - the one
+   * route dot_product_attention_v2 takes whenever masks or training dropout are present, with
+   * or without an in-place KV cache (config.currentKeyWindow/currentValueWindow/
+   * currentKvPosition). Contract, identical on CPU and CUDA:
+   *  - logits = scale * Q K^T + attentionBias + exclusion(valueMask); the value mask becomes an
+   *    additive bias that is 0 for a kept key (non-zero mask) and -inf for a masked key, added
+   *    to the user bias BEFORE the causal exclusion and the softmax (the same order as the
+   *    in-place route and the CUDA flash-with-bias kernels). Causal is right-aligned (query row
+   *    qi sees keys < qi + max(seqKV - seqQ, 0) + 1); an in-place call further bounds every row
+   *    to the written cache prefix.
+   *  - attentionLogits receive those masked logits (-inf where excluded); P = softmax(logits)
+   *    with an excluded key weighing exactly 0 and a fully excluded row giving P = 0 (zero
+   *    scores and zero output, never NaN).
+   *  - dropout is the DROP probability p. When training && p > 0, a binary keep mask M
+   *    (1 = kept, probability 1 - p) is drawn, the weights become
+   *    Pd = P * M / (1 - p) (all zero for p >= 1), attentionScores receive Pd, dropoutMask
+   *    receives M and output = Pd @ V. Otherwise attentionScores = P, output = P @ V and a
+   *    present dropoutMask is written all ones (every weight kept, the identity mask).
+   *    Seed contract (CPU, CUDA and Vulkan alike): M(n) for n = ((b * H + h) * seqQ + q) *
+   *    seqKV + k is helpers/dropout.h's keep draw with seed = dropoutRng.nodeState(), i.e.
+   *    RandomGenerator(DROPOUT_ROOT_SEED, nodeState).relativeT<float>(n) < 1 - p, where
+   *    dropoutRng is the op context's generator - the framework RNG state the executioner
+   *    copies in from Nd4j.getRandom() and copies back after the op. After the draw the
+   *    generator advances by rewindH(batch * heads * seqQ * seqKV) (one step per draw, as
+   *    every framework random op does), so the same RNG state gives the same mask and the
+   *    next call draws a fresh one. Without dropout the generator is left untouched.
+   *  - queryMask multiplies attentionScores afterwards (rank 2 [batch, seqQ]); it never changes
+   *    the output, as before.
+   * Rank 3 [batch, seq, features] or rank 4 BSHD; for an in-place call key/value are the caches.
+   */
+  static void forwardMasked(NDArray* query, NDArray* key, NDArray* value,
+                            NDArray* output, const Config& config,
+                            NDArray* queryMask, NDArray* valueMask,
+                            double dropout, bool training, graph::RandomGenerator& dropoutRng,
+                            NDArray* attentionScores, NDArray* attentionLogits,
+                            NDArray* dropoutMask, LaunchContext* context,
+                            NDArray* attentionBias = nullptr);
+
+  /**
+   * INT8 KV caches of dot_product_attention_v2's in-place quantised route. A null scale cache
+   * means the row-inline layout (ADR 0107 V2: INT8 [b, seqKV, kvH, headDim + 4], each row's
+   * float32 scale in its trailing 4 bytes); otherwise the caches are INT8 [b, seqKV, kvH, headDim]
+   * with FLOAT32 [b, seqKV, kvH] scales. Both scale caches are set or both are null.
+   */
+  struct QuantisedKv {
+    NDArray* keyCache = nullptr;
+    NDArray* keyScaleCache = nullptr;
+    NDArray* valueCache = nullptr;
+    NDArray* valueScaleCache = nullptr;
+  };
+
+  /**
+   * forwardMasked over INT8 KV caches: the same contract (key/query mask, additive bias,
+   * dropout, attentionScores/attentionLogits/dropoutMask outputs) for a rank-4 single-token
+   * decode query [b, 1, qH, headDim]. config.currentKeyWindow/currentValueWindow/
+   * currentKvPosition carry the current step's pre-quantization K/V rows (in the query dtype)
+   * and their cache position, exactly as for the float in-place route. Masked logits come from
+   * the fused quantised decode kernel; without dropout the output does too (one kernel), with
+   * dropout the output is Pd @ dequant(V) bounded to the written prefix.
+   */
+  static void forwardMaskedQuantised(NDArray* query, const QuantisedKv& kv,
+                                     NDArray* output, const Config& config,
+                                     NDArray* queryMask, NDArray* valueMask,
+                                     double dropout, bool training, graph::RandomGenerator& dropoutRng,
+                                     NDArray* attentionScores, NDArray* attentionLogits,
+                                     NDArray* dropoutMask, LaunchContext* context,
+                                     NDArray* attentionBias = nullptr);
+
+  /**
    * Compute flash attention backward pass
    *
    * Supports both 3D and 4D tensors (same as forward).
@@ -213,14 +300,40 @@ class SD_LIB_EXPORT FlashAttentionHelper {
    * @param gradQuery Gradient w.r.t. query (output)
    * @param gradKey Gradient w.r.t. key (output)
    * @param gradValue Gradient w.r.t. value (output)
-   * @param config Attention configuration
+   * @param config Attention configuration; config.dropout is the forward's drop probability p
+   *               (0 when the forward applied no dropout)
    * @param context Launch context
+   * @param forwardLogits Optional masked logits from the forward ([batch, heads, seqQ, seqKV] for
+   *               rank 4, [batch, seqQ, seqKV] for rank 3). They already carry the scale, the
+   *               bias, the key-mask exclusion and the causal exclusion as -inf, so P is
+   *               softmax(forwardLogits) exactly as the forward computed it. Without them the
+   *               logits are recomputed as scale * Q K^T + exclusion(valueMask) with the causal
+   *               exclusion.
+   * @param dropoutKeepMask The forward's binary keep mask M, required when config.dropout > 0.
+   *               The forward used Pd = P * M / (1 - p), so dV = Pd^T dO and the weight gradient
+   *               dP = (dO V^T) * M / (1 - p) - the same mask, the same scale.
+   * @param valueMask Optional key mask (zero = masked key) for the recompute path; ignored when
+   *               forwardLogits are supplied.
+   * @param attentionBias Optional additive bias in the query dtype, the forward's bias with the
+   *               forward's shapes and broadcasting (rank 4 [b|1, h|1, seqQ|1, seqKV|1], rank 3
+   *               [b, seqQ, seqKV], rank 2 [seqQ, seqKV]; [..., seqKV, seqQ] when seqQ != seqKV is
+   *               the ONNX transposed form). The recompute path adds it to the logits; with
+   *               forwardLogits it is already inside them.
+   * @param gradBias Optional dL/dBias, the bias's shape and dtype: dL/dlogits = P * (dP -
+   *               rowsum(dP * P)) summed over the bias's broadcast dimensions. Requires
+   *               attentionBias (its shape gives the reduction).
+   * A fully excluded row has P = 0, so it contributes no gradient anywhere (dS = 0), never NaN.
    */
   static void backward(NDArray* gradOutput, NDArray* query, NDArray* key, NDArray* value,
                        NDArray* output, NDArray* softmaxLse,
                        NDArray* gradQuery, NDArray* gradKey, NDArray* gradValue,
                        const Config& config,
-                       LaunchContext* context = LaunchContext::defaultContext());
+                       LaunchContext* context = LaunchContext::defaultContext(),
+                       NDArray* forwardLogits = nullptr,
+                       NDArray* dropoutKeepMask = nullptr,
+                       NDArray* valueMask = nullptr,
+                       NDArray* attentionBias = nullptr,
+                       NDArray* gradBias = nullptr);
 
   /**
    * Compute attention with KV cache for autoregressive generation
@@ -315,7 +428,9 @@ class SD_LIB_EXPORT FlashAttentionHelper {
   static void backward3D(NDArray* gradOutput, NDArray* query, NDArray* key, NDArray* value,
                          NDArray* output, NDArray* softmaxLse,
                          NDArray* gradQuery, NDArray* gradKey, NDArray* gradValue,
-                         const Config& config, LaunchContext* context);
+                         const Config& config, LaunchContext* context,
+                         NDArray* forwardLogits, NDArray* dropoutKeepMask, NDArray* valueMask,
+                         NDArray* attentionBias, NDArray* gradBias);
 
   /**
    * Backward implementation for 4D tensors
@@ -323,7 +438,21 @@ class SD_LIB_EXPORT FlashAttentionHelper {
   static void backward4D(NDArray* gradOutput, NDArray* query, NDArray* key, NDArray* value,
                          NDArray* output, NDArray* softmaxLse,
                          NDArray* gradQuery, NDArray* gradKey, NDArray* gradValue,
-                         const Config& config, LaunchContext* context);
+                         const Config& config, LaunchContext* context,
+                         NDArray* forwardLogits, NDArray* dropoutKeepMask, NDArray* valueMask,
+                         NDArray* attentionBias, NDArray* gradBias);
+
+  /**
+   * Shared body of forwardMasked (quantised == nullptr: float key/value) and
+   * forwardMaskedQuantised (key/value are the INT8 caches described by *quantised).
+   */
+  static void forwardMaskedImpl(NDArray* query, NDArray* key, NDArray* value,
+                                NDArray* output, const Config& config,
+                                NDArray* queryMask, NDArray* valueMask,
+                                double dropout, bool training, graph::RandomGenerator& dropoutRng,
+                                NDArray* attentionScores, NDArray* attentionLogits,
+                                NDArray* dropoutMask, LaunchContext* context,
+                                NDArray* attentionBias, const QuantisedKv* quantised);
 
   /**
    * Batched attention implementation using MmulHelper (for short sequences)
@@ -380,18 +509,6 @@ class SD_LIB_EXPORT FlashAttentionHelper {
                           float* outputTile, SoftmaxState* states,
                           int tileQ, int tileKV, int headDim,
                           float scale, bool isCausal, int queryOffset, int keyOffset);
-
-  /**
-   * Check if OneDNN Graph SDPA is available and usable for given inputs
-   */
-  static bool canUseOneDnnSdpa(NDArray* query, NDArray* key, NDArray* value,
-                               const Config& config);
-
-  /**
-   * Check if cuDNN SDPA is available and usable for given inputs
-   */
-  static bool canUseCudnnSdpa(NDArray* query, NDArray* key, NDArray* value,
-                              const Config& config);
 };
 
 // Forward declarations for CUDA fused attention (implemented in cuda/FlashAttentionHelper.cu).
@@ -413,15 +530,6 @@ extern void fusedGQAAttentionCudaWithScores(
     NDArray* currentKeyWindow = nullptr,
     NDArray* currentValueWindow = nullptr,
     const void* currentKvPosition = nullptr);
-
-// Fused attention that also outputs attention scores and logits
-extern void fusedAttentionCudaWithScores(NDArray* query, NDArray* key, NDArray* value,
-                                         NDArray* output, NDArray* attentionLogits,
-                                         NDArray* attentionScores, double scale, bool isCausal,
-                                         LaunchContext* context);
-
-// In-place causal mask application - replaces create+nullify+fill+add with single kernel
-extern void applyCausalMaskCuda(NDArray* scores, LaunchContext* context);
 
 // Fused causal mask + softmax - replaces mask kernel + softmax kernel with single kernel
 extern void fusedCausalMaskSoftmaxCuda(NDArray* input, NDArray* output, NDArray* logitsOut,
@@ -470,6 +578,18 @@ extern void fusedGQADecodeQuantisedCuda(
     const void* currentKvPosition = nullptr,   // device LongType scalar or nullptr
     NDArray* attentionScores = nullptr,        // T [batch, qHeads, 1, seqKV] or nullptr
     NDArray* attentionLogits = nullptr);       // T [batch, qHeads, 1, seqKV] or nullptr
+
+// In place on a floating-point (query-dtype) array holding a key mask, any layout (read and
+// written through its shape/strides): non-zero (kept) -> 0, zero (masked) -> -inf, the additive
+// exclusion bias the attention kernels weigh as exactly 0.
+extern void attentionMaskExclusionBiasCuda(NDArray* maskInQueryType, LaunchContext* context);
+
+// output [batch, seqQ, qHeads, headDim] = weights [batch, qHeads, seqQ, seqKV] @ V under the
+// in-place KV bound of fusedGQAAttentionCudaWithScores (rows past the written prefix / causal
+// cap are never read; current-window rows come from currentValueWindow).
+extern void boundedWeightedValueSumCuda(NDArray* weights, NDArray* value, NDArray* output, bool isCausal,
+                                        LaunchContext* context, NDArray* currentValueWindow,
+                                        const void* currentKvPosition);
 #else  // CPU build — provide no-op stubs so impl/*.cpp files need no #ifdef SD_CUDA
 static inline void fusedAttentionCuda(NDArray*, NDArray*, NDArray*, NDArray*,
                                       double, bool, LaunchContext*, NDArray* = nullptr) {}
@@ -477,9 +597,6 @@ static inline void fusedGQAAttentionCudaWithScores(
     NDArray*, NDArray*, NDArray*, NDArray*, NDArray*, NDArray*,
     double, bool, LaunchContext*, NDArray* = nullptr,
     NDArray* = nullptr, NDArray* = nullptr, const void* = nullptr) {}
-static inline void fusedAttentionCudaWithScores(NDArray*, NDArray*, NDArray*, NDArray*,
-                                                NDArray*, NDArray*, double, bool, LaunchContext*) {}
-static inline void applyCausalMaskCuda(NDArray*, LaunchContext*) {}
 static inline void fusedCausalMaskSoftmaxCuda(NDArray*, NDArray*, NDArray*,
                                                bool, LaunchContext*) {}
 static inline void fusedGQADecodeCuda(NDArray*, NDArray*, NDArray*, NDArray*,
@@ -492,6 +609,9 @@ static inline void fusedGQADecodeQuantisedCuda(NDArray*, NDArray*, NDArray*,
                                                 NDArray* = nullptr, NDArray* = nullptr,
                                                 const void* = nullptr, NDArray* = nullptr,
                                                 NDArray* = nullptr) {}
+static inline void attentionMaskExclusionBiasCuda(NDArray*, LaunchContext*) {}
+static inline void boundedWeightedValueSumCuda(NDArray*, NDArray*, NDArray*, bool, LaunchContext*,
+                                               NDArray*, const void*) {}
 #endif
 
 }  // namespace sd

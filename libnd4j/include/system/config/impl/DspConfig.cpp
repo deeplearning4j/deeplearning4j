@@ -18,6 +18,8 @@
 #include <system/config/DspConfig.h>
 #include <system/config/EnvHelper.h>
 
+#include <cstdlib>
+
 namespace sd {
 namespace config {
 
@@ -112,6 +114,14 @@ void DspConfig::initFromEnvironment() {
   {
     int v = readBoolEnvTriState("ND4J_DSP_FREEZE_RECOMPILE");
     if (v >= 0) setFreezeRecompile(v == 1);
+  }
+
+  // autoregressive_decode MTP multi-row commit. Keeps the historical parse exactly (on iff the
+  // value starts with '1'; unset or anything else = the OFF default) - it is NOT the tri-state
+  // parser, so e.g. "true" stays OFF as it always was.
+  {
+    const char* mrc = std::getenv("SD_MTP_MULTI_ROW_COMMIT");
+    setMtpMultiRowCommit(mrc != nullptr && mrc[0] == '1');
   }
 
   // Capture buffer pool

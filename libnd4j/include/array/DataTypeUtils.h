@@ -64,6 +64,13 @@ class SD_LIB_EXPORT DataTypeUtils {
   template <typename T>
   SD_INLINE static SD_HOST_DEVICE T infOrMax();
 
+  // +inf for every floating type with an infinity (float16 and bfloat16 included), max for
+  // everything else. Reduction identities need this: with infOrMax, -max<float16> is not below
+  // a -inf element. infOrMax keeps the finite float16/bfloat16 max, the token-sampling mask
+  // sentinel shared by the CPU, CUDA and Vulkan samplers.
+  template <typename T>
+  SD_INLINE static SD_HOST_DEVICE T infinityOrMax();
+
   template <typename T>
   SD_INLINE static SD_HOST_DEVICE T nanOrZero();
 
@@ -513,7 +520,10 @@ SD_INLINE SD_HOST_DEVICE UnsignedLong DataTypeUtils::max<UnsignedLong>() {
 #ifdef HAS_FLOAT32
 template <>
 SD_INLINE SD_HOST_DEVICE float DataTypeUtils::max<float>() {
-  return 3.402823e+38;
+  // FLT_MAX exactly (0x7F7FFFFF). The former 3.402823e+38 rounded to a float two ulps below
+  // it, so -max<float>() was not the lowest finite float: a running max seeded with it never
+  // took a -FLT_MAX element, and a value saturated to it was not the largest finite float.
+  return 3.402823466e+38f;
 }
 #endif
 
@@ -555,6 +565,25 @@ SD_INLINE SD_HOST_DEVICE double DataTypeUtils::infOrMax<double>() {
 template <typename T>
 SD_INLINE SD_HOST_DEVICE T DataTypeUtils::infOrMax() {
   return DataTypeUtils::max<T>();
+}
+
+#ifdef HAS_FLOAT16
+template <>
+SD_INLINE SD_HOST_DEVICE float16 DataTypeUtils::infinityOrMax<float16>() {
+  return float16::infinity();
+}
+#endif
+
+#ifdef HAS_BFLOAT16
+template <>
+SD_INLINE SD_HOST_DEVICE bfloat16 DataTypeUtils::infinityOrMax<bfloat16>() {
+  return bfloat16::infinity();
+}
+#endif
+
+template <typename T>
+SD_INLINE SD_HOST_DEVICE T DataTypeUtils::infinityOrMax() {
+  return DataTypeUtils::infOrMax<T>();
 }
 
 #ifdef HAS_FLOAT32

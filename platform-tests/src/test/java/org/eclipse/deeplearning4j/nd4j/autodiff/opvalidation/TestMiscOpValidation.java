@@ -787,12 +787,18 @@ public class TestMiscOpValidation extends BaseOpValidation {
         SDVariable B1 = sd.var("B1", B);
         SDVariable B2 = sd.var("B2", B);
 
-        SDVariable[] batchMul = sd.batchMmul(sd.zero(null,M,N),sd.one(null,N,K),
+        // alpha and beta hold one value, or one value per batch entry: here the plain product
+        SDVariable[] batchMul = sd.batchMmul(sd.constant(Nd4j.scalar(DataType.DOUBLE, 1.0)),
+                sd.constant(Nd4j.scalar(DataType.DOUBLE, 0.0)),
                 new SDVariable[] {A1, A2}, new SDVariable[] {B1, B2});
         Map<String,INDArray> m = sd.output(Collections.emptyMap(),Arrays.stream(batchMul).map(input -> input.name()).collect(Collectors.toList()));
 
-        INDArray resultingMatrix = m.get(batchMul[0].name());
-        assertArrayEquals(new long[]{5,4},resultingMatrix.shape());
+        INDArray expected = A.mmul(B);
+        for (SDVariable product : batchMul) {
+            INDArray resultingMatrix = m.get(product.name());
+            assertArrayEquals(new long[]{5,4},resultingMatrix.shape());
+            assertEquals(expected, resultingMatrix);
+        }
     }
 
 
@@ -835,31 +841,34 @@ public class TestMiscOpValidation extends BaseOpValidation {
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
 
     public void testBatchMMul(Nd4jBackend backend) {
-        Nd4j.getExecutioner().enableVerboseMode(true);
-        Nd4j.getExecutioner().enableDebugMode(true);
         INDArray a = Nd4j.ones(2, 6);
         INDArray b = Nd4j.ones(6, 4);
+        // alpha and beta hold one value, or one value per batch entry: here the plain product
+        INDArray alpha = Nd4j.scalar(a.dataType(), 1.0);
+        INDArray beta = Nd4j.scalar(a.dataType(), 0.0);
         // 1. batchMmul in Nd4j causes an error in LibND4J
         INDArray assertion = a.mmul(b);
-        INDArray[] res1 = Nd4j.base.batchMmul(a,b,new INDArray[]{a,a},  new INDArray[]{b,b}); // throws exception
+        INDArray[] res1 = Nd4j.base.batchMmul(alpha,beta,new INDArray[]{a,a},  new INDArray[]{b,b});
         assertEquals(assertion,res1[0]);
+        assertEquals(assertion,res1[1]);
         assertEquals(2,res1.length);
 
-        // 2. batchMmul in SameDiff produces a wrong result and sometimes even crashes (harder to reproduce; crash log linked below)
+        // 2. batchMmul in SameDiff produces a wrong result and sometimes even crashes
         SameDiff sd = SameDiff.create();
-        SDVariable[] res2 = sd.batchMmul(sd.constant(a),
-                sd.constant(b),
+        SDVariable[] res2 = sd.batchMmul(sd.constant(alpha),
+                sd.constant(beta),
                 new SDVariable[]{sd.constant(a),
                         sd.constant(a)},
                 new SDVariable[]{sd.constant(b),sd.constant(b)});
-        assertEquals(assertion,res2[0].eval()); // wrong result (or crash)
+        assertEquals(assertion,res2[0].eval());
+        assertEquals(assertion,res2[1].eval());
 
-
-// 3. batchMmul in SameDiff on SDVariables of type ARRAY causes a NullPointerException
+        // 3. batchMmul in SameDiff on SDVariables of type ARRAY causes a NullPointerException
         sd = SameDiff.create();
-        SDVariable[] res3 = sd.batchMmul(sd.constant(a).add(0),sd.constant(b).add(0),
-                new SDVariable[]{sd.constant(a).add(0),sd.constant(a).add(0)}, new SDVariable[]{sd.constant(b).add(0),sd.constant(b).add(0)}); // throws exception
+        SDVariable[] res3 = sd.batchMmul(sd.constant(alpha).add(0),sd.constant(beta).add(0),
+                new SDVariable[]{sd.constant(a).add(0),sd.constant(a).add(0)}, new SDVariable[]{sd.constant(b).add(0),sd.constant(b).add(0)});
         assertEquals(assertion,res3[0].eval());
+        assertEquals(assertion,res3[1].eval());
     }
 
 
@@ -1332,8 +1341,8 @@ public class TestMiscOpValidation extends BaseOpValidation {
             SDVariable indices = sd.constant(indicesArr);
             SDVariable oneHot = sd.oneHot(indices, depth, i, 1.0, 0.0, DataType.DOUBLE);
 
-            // The oneHot op currently returns FLOAT even when DOUBLE is requested; cast expected to match actual dtype.
-            INDArray exp = Nd4j.eye(3).castTo(FLOAT);
+            // The output has the requested dtype (D_ARG(0)).
+            INDArray exp = Nd4j.eye(3).castTo(DataType.DOUBLE);
 
             String msg = "Axis: " + i;
             log.info("Test case: " + msg);
@@ -1378,8 +1387,8 @@ public class TestMiscOpValidation extends BaseOpValidation {
         int axis = -1;
         SDVariable oneHot = sd.oneHot("oneHot", indices, depth, axis, 5.0, 0.0, DataType.DOUBLE);
 
-        // The oneHot op currently returns FLOAT even when DOUBLE is requested; cast expected to match actual dtype.
-        INDArray exp = Nd4j.create(new float[][]{{5, 0, 0}, {0,0,5}, {0,0,0}, {0, 5, 0}});
+        // The output has the requested dtype (D_ARG(0)).
+        INDArray exp = Nd4j.create(new double[][]{{5, 0, 0}, {0,0,5}, {0,0,0}, {0, 5, 0}});
 
         String err = OpValidation.validate(new TestCase(sd)
                 .expected(oneHot, exp)
@@ -1400,8 +1409,8 @@ public class TestMiscOpValidation extends BaseOpValidation {
         int axis = -1;
         SDVariable oneHot = sd.oneHot("oneHot", indices, depth, axis, 5.0, 0.0, INT32);
 
-        // The oneHot op currently returns FLOAT even when INT32 is requested; cast expected to match actual dtype.
-        INDArray exp = Nd4j.create(new float[][]{{5, 0, 0}, {0,0,5}, {0,0,0}, {0, 5, 0}});
+        // The output has the requested dtype (D_ARG(0)).
+        INDArray exp = Nd4j.createFromArray(new int[][]{{5, 0, 0}, {0,0,5}, {0,0,0}, {0, 5, 0}});
 
         String err = OpValidation.validate(new TestCase(sd)
                 .expected(oneHot, exp)
@@ -2116,7 +2125,7 @@ public class TestMiscOpValidation extends BaseOpValidation {
         INDArray in2 = Nd4j.linspace(1, 12, 12).reshape(3, 4);
 
         INDArray expected = Nd4j.createFromArray(new double[]{
-                0.63212055,0.59399414,0.5768099,0.56652874,0.5595013,0.5542634,0.5501591,0.5463888,0.54329145,0.54048204,0.5378594,0.53233755
+                0.632120559,0.59399415,0.576809919,0.56652988,0.559506715,0.554320359,0.550288944,0.547039191,0.544347396,0.542070286,0.540111297,0.538402667
         }).reshape(3,4);
 
         val tc = new OpTestCase(new Igamma(in1, in2)).expectedOutput(0, expected);
@@ -2134,7 +2143,7 @@ public class TestMiscOpValidation extends BaseOpValidation {
 
 
         INDArray expected = Nd4j.createFromArray(new double[]{
-                0.36787945,0.40600586,0.42319012,0.43347126,0.4404987,0.44573656,0.4498409,0.45361117,0.45670855,0.459518,0.46214062,0.46766248
+                0.367879441,0.40600585,0.423190081,0.43347012,0.440493285,0.445679641,0.449711056,0.452960809,0.455652604,0.457929714,0.459888703,0.461597333
         }).reshape(3,4);
 
         val tc = new OpTestCase(new Igammac(in1, in2)).expectedOutput(0, expected);

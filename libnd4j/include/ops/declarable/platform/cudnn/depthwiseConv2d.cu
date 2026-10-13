@@ -52,52 +52,29 @@ static void depthwiseConv2dCUDNN(const LaunchContext* context, NDArray* input, N
   auto stream = cudnnCaptureAwareStream(context->getCudaStream());
   CHECK_CUDNN_FAILURE_MSG(STRINGIZE(cudnnSetStream), cudnnSetStream(*handle, stream));
 
-  cudnnTensorFormat_t format = isNCHW ? CUDNN_TENSOR_NCHW : CUDNN_TENSOR_NHWC;
   PointersManager manager(context, __func__);
-  // input descriptor
+  // input / output descriptors: real strides, cuDNN dimension order N, C, H, W
+  const std::vector<int> dataAxes = cudnnChannelFirstAxes(4, isNCHW);
   CudnnTensor x;
-  if (input->ordering() == 'c')
-    x.set4D(format, cudnnDataType(input->dataType()), bS, iC, iH, iW);
-  else
-    x.set4DEx(cudnnDataType(input->dataType()), bS, iC, iH, iW, input->strideAt(0), input->strideAt(indIOioC),
-              input->strideAt(indIiH), input->strideAt(indIiH + 1));
+  setCudnnTensorFromArray(x, cudnnDataType(input->dataType()), *input, dataAxes);
 
-  // weights descriptor
+  // weights descriptor: the IMPL repacks the weights into a 'c' {iC, mC, kH, kW} buffer
   FilterDesc w;
   w.set4D(cudnnDataType(weights->dataType()), CUDNN_TENSOR_NCHW, iC, mC, kH, kW);
 
-  // output descriptor
   CudnnTensor z;
-  if (output->ordering() == 'c')
-    z.set4D(format, cudnnDataType(output->dataType()), bS, oC, oH, oW);
-  else
-    z.set4DEx(cudnnDataType(output->dataType()), bS, oC, oH, oW, output->strideAt(0), output->strideAt(indIOioC),
-              output->strideAt(indOoH), output->strideAt(indOoH + 1));
+  setCudnnTensorFromArray(z, cudnnDataType(output->dataType()), *output, dataAxes);
 
   // description of convolution
   ConvolutionDesc conv;
-  conv.set2D(pH, pW, sH, sW, dH, dW, CUDNN_CROSS_CORRELATION, cudnnDataType(output->dataType()));
+  conv.set2D(pH, pW, sH, sW, dH, dW, CUDNN_CROSS_CORRELATION, cudnnConvComputeType(output->dataType()));
+  setCudnnConvMathType(conv);
   CHECK_CUDNN_FAILURE_MSG(
       STRINGIZE(cudnnSetConvolutionGroupCount),
       cudnnSetConvolutionGroupCount(
           conv, iC));  // set number of groups (depthwise mode) in description of convolution, groupCount == iC
 
-  // algorithm description
-  cudnnConvolutionFwdAlgo_t algo;
-  cudnnConvolutionFwdAlgoPerf_t algoPerf;
-  int count = 0;
-  // During CUDA graph capture, cudnnFindConvolutionForwardAlgorithm runs GPU benchmarks on internal
-  // cuDNN streams that escape from the capture graph, invalidating it. Use heuristic _v7 instead.
-  if (tl_graphExecutionActive) {
-    CHECK_CUDNN_FAILURE_MSG(STRINGIZE(cudnnGetConvolutionForwardAlgorithm_v7),
-                            cudnnGetConvolutionForwardAlgorithm_v7(*handle, x, w, conv, z, 1, &count, &algoPerf));
-  } else {
-    CHECK_CUDNN_FAILURE_MSG(STRINGIZE(cudnnFindConvolutionForwardAlgorithm),
-                            cudnnFindConvolutionForwardAlgorithm(*handle, x, w, conv, z, 1, &count, &algoPerf));
-  }
-  if (count == 0)
-    THROW_EXCEPTION("depthwiseConv2dCUDNN: cudnnGetConvolutionForwardAlgorithm failed");
-  algo = algoPerf.algo;
+  const cudnnConvolutionFwdAlgo_t algo = cudnnConvForwardAlgo(*handle, x, w, conv, z);
 
   // allocate auxiliary device memory, abbreviation ws means workspace
   size_t wsSize;
@@ -132,6 +109,7 @@ static void depthwiseConv2dCUDNN(const LaunchContext* context, NDArray* input, N
                                                                       z, output->specialBuffer()));
   }
 
+  NDArray::registerSpecialUse({output}, {input, weights, bias});
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -158,78 +136,30 @@ static void depthwiseConv2dBpCUDNN(const LaunchContext* context, NDArray* input,
   auto stream = cudnnCaptureAwareStream(context->getCudaStream());
   CHECK_CUDNN_FAILURE_MSG(STRINGIZE(cudnnSetStream), cudnnSetStream(*handle, stream));
 
-  cudnnTensorFormat_t format = isNCHW ? CUDNN_TENSOR_NCHW : CUDNN_TENSOR_NHWC;
   PointersManager manager(context, __func__);
-  // input descriptor
-  CudnnTensor x;
-  if (input->ordering() == 'c')
-    x.set4D(format, cudnnDataType(input->dataType()), bS, iC, iH, iW);
-  else
-    x.set4DEx(cudnnDataType(input->dataType()), bS, iC, iH, iW, input->strideAt(0), input->strideAt(indIOioC),
-              input->strideAt(indIiH), input->strideAt(indIiH + 1));
+  // input, gradO and gradI descriptors: real strides, cuDNN dimension order N, C, H, W
+  const std::vector<int> dataAxes = cudnnChannelFirstAxes(4, isNCHW);
+  CudnnTensor x, dz, dx;
+  setCudnnTensorFromArray(x, cudnnDataType(input->dataType()), *input, dataAxes);
+  setCudnnTensorFromArray(dz, cudnnDataType(gradO->dataType()), *gradO, dataAxes);
+  setCudnnTensorFromArray(dx, cudnnDataType(gradI->dataType()), *gradI, dataAxes);
 
-  // gradO descriptor
-  CudnnTensor dz;
-  if (gradO->ordering() == 'c')
-    dz.set4D(format, cudnnDataType(gradO->dataType()), bS, oC, oH, oW);
-  else
-    dz.set4DEx(cudnnDataType(gradO->dataType()), bS, oC, oH, oW, gradO->strideAt(0), gradO->strideAt(indIOioC),
-               gradO->strideAt(indOoH), gradO->strideAt(indOoH + 1));
-
-  // gradI descriptor
-  CudnnTensor dx;
-  if (gradI->ordering() == 'c')
-    dx.set4D(format, cudnnDataType(gradI->dataType()), bS, iC, iH, iW);
-  else
-    dx.set4DEx(cudnnDataType(gradI->dataType()), bS, iC, iH, iW, gradI->strideAt(0), gradI->strideAt(indIOioC),
-               gradI->strideAt(indIiH), gradI->strideAt(indIiH + 1));
-
-  // gradW descriptor
+  // gradW descriptor: the IMPL hands in a 'c' {iC, mC, kH, kW} buffer
   FilterDesc dw;
   dw.set4D(cudnnDataType(gradW->dataType()), CUDNN_TENSOR_NCHW, iC, mC, kH, kW);
 
   // description of convolution
   ConvolutionDesc conv;
-  conv.set2D(pH, pW, sH, sW, dH, dW, CUDNN_CROSS_CORRELATION, cudnnDataType(gradO->dataType()));
+  conv.set2D(pH, pW, sH, sW, dH, dW, CUDNN_CROSS_CORRELATION, cudnnConvComputeType(gradO->dataType()));
+  setCudnnConvMathType(conv);
   CHECK_CUDNN_FAILURE_MSG(
       STRINGIZE(cudnnSetConvolutionGroupCount),
       cudnnSetConvolutionGroupCount(
           conv, iC));  // set number of groups (depthwise mode) in description of convolution, groupCount == iC
 
-  // gradW algorithm description
-  cudnnConvolutionBwdFilterAlgo_t algoGradW;
-  cudnnConvolutionBwdFilterAlgoPerf_t algoGradWPerf;
-  int count = 0;
-  // During CUDA graph capture, use heuristic _v7 to avoid capture invalidation.
-  if (tl_graphExecutionActive) {
-    CHECK_CUDNN_FAILURE_MSG(
-        STRINGIZE(cudnnGetConvolutionBackwardFilterAlgorithm_v7),
-        cudnnGetConvolutionBackwardFilterAlgorithm_v7(*handle, x, dz, conv, dw, 1, &count, &algoGradWPerf));
-  } else {
-    CHECK_CUDNN_FAILURE_MSG(
-        STRINGIZE(cudnnFindConvolutionBackwardFilterAlgorithm),
-        cudnnFindConvolutionBackwardFilterAlgorithm(*handle, x, dz, conv, dw, 1, &count, &algoGradWPerf));
-  }
-  if (count == 0)
-    THROW_EXCEPTION("depthwiseConv2dBpCUDNN: cudnnGetConvolutionBackwardFilterAlgorithm failed as the count is 0 ");
-  algoGradW = algoGradWPerf.algo;
-
-  // gradI algorithm description
-  cudnnConvolutionBwdDataAlgo_t algoGradI;
-  cudnnConvolutionBwdDataAlgoPerf_t algoGradIPerf;
-
-  if (tl_graphExecutionActive) {
-    CHECK_CUDNN_FAILURE_MSG(
-        STRINGIZE(cudnnGetConvolutionBackwardDataAlgorithm_v7),
-        cudnnGetConvolutionBackwardDataAlgorithm_v7(*handle, dw, dz, conv, x, 1, &count, &algoGradIPerf));
-  } else {
-    CHECK_CUDNN_FAILURE_MSG(
-        STRINGIZE(cudnnFindConvolutionBackwardDataAlgorithm),
-        cudnnFindConvolutionBackwardDataAlgorithm(*handle, dw, dz, conv, x, 1, &count, &algoGradIPerf));
-  }
-  if (count == 0)
-    THROW_EXCEPTION("depthwiseConv2dBpCUDNN: cudnnGetConvolutionBackwardDataAlgorithm failed as the count is 0 ");
-  algoGradI = algoGradIPerf.algo;
+  // the gradI algorithm is chosen for the gradI descriptor it writes (dx), not the input's
+  const cudnnConvolutionBwdFilterAlgo_t algoGradW = cudnnConvBackwardFilterAlgo(*handle, x, dz, conv, dw);
+  const cudnnConvolutionBwdDataAlgo_t algoGradI = cudnnConvBackwardDataAlgo(*handle, dw, dz, conv, dx);
 
   // allocate auxiliary device memory for gradW calculation, abbreviation ws means workspace
   size_t wsGradWSize;
@@ -344,11 +274,12 @@ PLATFORM_IMPL(depthwise_conv2d, ENGINE_CUDA) {
   else
     wPermut = {3, 0, 1, 2};  // mC, kH, kW, iC -> iC, mC, kH, kW
 
-  std::vector<sd::LongType > perm =  {iC, mC, kH, kW};
-  NDArray * uNewWeights =  new NDArray(weights->ordering(),perm, weights->dataType(), weights->getContext());
+  // the filter descriptor is packed, so the repacked weights are always 'c', whatever the source order
+  std::vector<sd::LongType> newWeightsShape = {iC, mC, kH, kW};
+  NDArray newWeights('c', newWeightsShape, weights->dataType(), weights->getContext());
 
-  NDArray* assign = weights->permute(wPermut,false,false);
-  uNewWeights->assign(assign);
+  NDArray* assign = weights->permute(wPermut, false, false);
+  newWeights.assign(assign);
   delete assign;
   std::unique_ptr<NDArray> tmpInput = {};
 
@@ -357,7 +288,7 @@ PLATFORM_IMPL(depthwise_conv2d, ENGINE_CUDA) {
     tmpInput = std::move(std::get<0>(ret));
     if (tmpInput) input = tmpInput.get();
   }
-  depthwiseConv2dCUDNN(block.launchContext(), input, uNewWeights, bias, output, kH, kW, sH, sW, pH, pW, dH, dW,
+  depthwiseConv2dCUDNN(block.launchContext(), input, &newWeights, bias, output, kH, kW, sH, sW, pH, pW, dH, dW,
                        paddingMode, isNCHW);
 
   return Status::OK;
@@ -374,17 +305,17 @@ PLATFORM_CHECK(depthwise_conv2d, ENGINE_CUDA) {
                       ? INT_ARG(10)
                       : 0;  // 0 - [kH, kW, iC, mC], 1 - [mC, iC, kH, kW], 2 - [mC, kH, kW, iC]
 
+  auto output = OUTPUT_VARIABLE(0);
+
+  // input/output: one dtype, real strides (strided descriptors); weights are repacked into a 'c' buffer by the IMPL;
+  // bias is read through a packed {1, oC, 1, 1} descriptor, so it must be dense
   Requirements req("CUDNN DEPTHWISE_CONV2d OP");
   req.expectNotEq(makeInfoVariable(paddingMode, "paddingMode"), 2) &&
+  req.expectEq(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT0), 4) &&
+  req.expectEq(makeInfoVariable(weights->rankOf(), RANK_MSG_INPUT1), 4) &&
   req.expectEq(makeInfoVariable(weights->sizeAt(0 == wFormat ? 3 : 0), "weights#mC"), 1) &&
-  req.expectIn(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0),
-               {HALF, FLOAT32, DOUBLE}) &&
-  req.expectIn(makeInfoVariable(weights->dataType(), TYPE_MSG_INPUT1),
-               {HALF, FLOAT32, DOUBLE});
-  if (bias) {
-    req.expectIn(makeInfoVariable(bias->dataType(), TYPE_MSG_INPUT_ "#bias"),
-                 {HALF, FLOAT32, DOUBLE});
-  }
+  req.expectTrue(makeInfoVariable(convCudnnOperandsUsable({input, output, weights}, {bias}), "CUDNN_OPERANDS"),
+                 "one dtype in {HALF, FLOAT32, DOUBLE}, non-empty, representable strides, dense bias");
   req.logTheSuccess();
   return req;
 }
@@ -469,14 +400,13 @@ PLATFORM_IMPL(depthwise_conv2d_bp, ENGINE_CUDA) {
   }
 
   std::unique_ptr<NDArray> tmpGradI = {}, tmpInput = {};
-  std::vector<sd::LongType> shape =  {iC, mC, kH, kW};
-  NDArray * uNewGradW  =
-      new NDArray(gradW->ordering(),shape, gradW->dataType(), gradW->getContext());
-  NDArray * uNewWeights =
-      new NDArray(weights->ordering(),shape, weights->dataType(), weights->getContext());
+  // the filter descriptors are packed, so the repacked weights / gradW buffers are always 'c'
+  std::vector<sd::LongType> shape = {iC, mC, kH, kW};
+  NDArray newGradW('c', shape, gradW->dataType(), gradW->getContext());
+  NDArray newWeights('c', shape, weights->dataType(), weights->getContext());
 
-  NDArray* assign = weights->permute(wPermut,false,false);
-  uNewWeights->assign(assign);
+  NDArray* assign = weights->permute(wPermut, false, false);
+  newWeights.assign(assign);
   delete assign;
 
   NDArray* newInput = input;
@@ -488,11 +418,11 @@ PLATFORM_IMPL(depthwise_conv2d_bp, ENGINE_CUDA) {
     if (tmpInput) newInput = tmpInput.get();
     if (tmpGradI) newGradI = tmpGradI.get();
   }
-  depthwiseConv2dBpCUDNN(block.launchContext(), newInput, uNewWeights, gradO, newGradI, uNewGradW, gradB,
+  depthwiseConv2dBpCUDNN(block.launchContext(), newInput, &newWeights, gradO, newGradI, &newGradW, gradB,
                          kH, kW, sH, sW, pH, pW, dH, dW, paddingMode, isNCHW);
 
-  uNewGradW->permutei(gradWPermut,false,false);
-  gradW->assign(uNewGradW);
+  newGradW.permutei(gradWPermut, false, false);
+  gradW->assign(&newGradW);
 
   if (newInput != input) {
     if (isNCHW) {
@@ -515,32 +445,26 @@ PLATFORM_CHECK(depthwise_conv2d_bp, ENGINE_CUDA) {
                ? INPUT_VARIABLE(3)
                : INPUT_VARIABLE(2);  // [bS, oH, oW, oC] (NDHWC) or [bS, oC, oH, oW] (NCDHW), epsilon_next
 
-  const int paddingMode = INT_ARG(8);                                      // 0-VALID, 1-SAME, 2-CAUSAL
-  const int isNCHW = block.getIArguments()->size() > 9 ? !INT_ARG(9) : 1;  // INT_ARG(9): 0-NCHW, 1-NHWC
+  const int paddingMode = INT_ARG(8);  // 0-VALID, 1-SAME, 2-CAUSAL
   const int wFormat = block.getIArguments()->size() > 10
                       ? INT_ARG(10)
                       : 0;  // 0 - [kH, kW, iC, mC], 1 - [mC, iC, kH, kW], 2 - [mC, kH, kW, iC]
 
+  auto gradI = OUTPUT_VARIABLE(0);
+  auto gradW = OUTPUT_VARIABLE(1);
+  auto gradB = block.width() > 3 ? OUTPUT_VARIABLE(2) : nullptr;
+
+  // input/gradO/gradI: one dtype, real strides in either data format (strided descriptors); weights and gradW go
+  // through 'c' repack buffers; gradB is written through a packed {1, oC, 1, 1} descriptor, so it must be dense
   Requirements req("CUDNN DEPTHWISE_CONV2d_BP OP");
-  const auto inType = input->dataType();
-  const auto wType = weights->dataType();
-  const auto gType = gradO->dataType();
   req.expectNotEq(makeInfoVariable(paddingMode, "paddingMode"), 2) &&
-  req.expectTrue(makeInfoVariable(isNCHW, "isNCHW")) &&
+  req.expectEq(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT0), 4) &&
+  req.expectEq(makeInfoVariable(weights->rankOf(), RANK_MSG_INPUT1), 4) &&
+  req.expectEq(makeInfoVariable(gradO->rankOf(), "rank of gradO"), 4) &&
   req.expectEq(makeInfoVariable(weights->sizeAt(0 == wFormat ? 3 : 0), "weights#mC"), 1) &&
-  req.expectIn(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0),
-               {HALF, FLOAT32, DOUBLE}) &&
-  req.expectIn(makeInfoVariable(weights->dataType(), TYPE_MSG_INPUT1),
-               {HALF, FLOAT32, DOUBLE});
-  if (bias) {
-    req.expectIn(makeInfoVariable(bias->dataType(), TYPE_MSG_INPUT_ "#bias"),
-                 {HALF, FLOAT32, DOUBLE}) &&
-    req.expectIn(makeInfoVariable(gradO->dataType(), TYPE_MSG_INPUT3),
-                 {HALF, FLOAT32, DOUBLE});
-  } else {
-    req.expectIn(makeInfoVariable(gradO->dataType(), TYPE_MSG_INPUT2),
-                 {HALF, FLOAT32, DOUBLE});
-  }
+  req.expectTrue(makeInfoVariable(convCudnnOperandsUsable({input, gradO, gradI, weights, gradW, bias}, {gradB}),
+                                  "CUDNN_OPERANDS"),
+                 "one dtype in {HALF, FLOAT32, DOUBLE}, non-empty, representable strides, dense gradB");
   req.logTheSuccess();
   return req;
 }

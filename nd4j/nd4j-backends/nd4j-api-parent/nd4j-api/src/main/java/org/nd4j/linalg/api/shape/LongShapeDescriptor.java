@@ -223,6 +223,10 @@ public class LongShapeDescriptor {
             ret[i + 1 + rank()] = stride[i];
         }
 
+        // ews is derived from the shape and strides, not copied from the ews field: descriptors are built with
+        // placeholder values (fromShape passes 1 for any strides, Nd4j.create passes 0). Left at 0, an array made
+        // here and the same array rebuilt by Nd4j.read, which computes it, get different shape info.
+        Shape.setElementWiseStride(ret, (int) Shape.elementWiseStride(shape, stride, order == 'f'));
         Shape.setOrder(ret, order);
         Shape.setExtras(ret, extras);
         return ret;

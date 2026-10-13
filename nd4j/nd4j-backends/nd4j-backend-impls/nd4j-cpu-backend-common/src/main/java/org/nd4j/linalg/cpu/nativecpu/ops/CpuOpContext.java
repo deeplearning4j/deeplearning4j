@@ -42,9 +42,10 @@ import java.util.Arrays;
 import java.util.List;
 
 public class CpuOpContext extends BaseOpContext implements OpContext, Deallocatable {
-    // we might want to have configurable
-    private NativeOps nativeOps =Nd4j.getNativeOps();
-    private volatile OpaqueContext context = nativeOps.createGraphContext(1);
+    // The native context carries its owner so arrays read back from it can be resolved.
+    private final NativeBufferOwner backendOwner = OpaqueDataBuffer.primaryOwner();
+    private final NativeOps nativeOps = backendOwner.nativeOps();
+    private volatile OpaqueContext context = OpaqueContext.create(backendOwner, 1);
     private final transient long id = Nd4j.getDeallocatorService().nextValue();
     public final static long BASE_CPU_OP_CONTEXT_OFFSET = RandomUtils.nextLong();
 
@@ -84,9 +85,8 @@ public class CpuOpContext extends BaseOpContext implements OpContext, Deallocata
             outputOpaqueArrayRefs.clear();
             Nd4j.getDeallocatorService().getReferenceMap().remove(this.deallocationId);
 
-            if (context != null && !context.isNull()) {
-                nativeOps.deleteGraphContext(context);
-                context.setNull();
+            if (context != null) {
+                context.close();
             }
 
             closed = true;
@@ -125,7 +125,7 @@ public class CpuOpContext extends BaseOpContext implements OpContext, Deallocata
 
     @Override
     public int numIntermediateResults() {
-        return Nd4j.getNativeOps().numIntermediateResults(context);
+        return nativeOps.numIntermediateResults(context);
     }
 
     @Override
@@ -133,7 +133,7 @@ public class CpuOpContext extends BaseOpContext implements OpContext, Deallocata
         if(arr == null) {
             throw new IllegalArgumentException("Unable to set intermediate result for index " + index + " with null array");
         }
-        Nd4j.getNativeOps().setIntermediateResult(
+        nativeOps.setIntermediateResult(
                 context,
                 index,
                 arr.data().opaqueBuffer(),
@@ -166,7 +166,7 @@ public class CpuOpContext extends BaseOpContext implements OpContext, Deallocata
 
     @Override
     public void addIntermediateResult(INDArray arr) {
-        Nd4j.getNativeOps().pushIntermediateResult(context,
+        nativeOps.pushIntermediateResult(context,
                 arr.data().opaqueBuffer(),
                 arr.shapeInfoDataBuffer().opaqueBuffer(),
                 arr.offset());

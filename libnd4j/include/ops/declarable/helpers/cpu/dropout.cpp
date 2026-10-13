@@ -19,214 +19,148 @@
 //
 //  @author raver119@gmail.com
 //
+// Host implementation of the dropout family. The contract (RNG indexing, noise-shape mapping, binary
+// mask, unscaled output, alpha affine map and the exact gradients) lives in helpers/dropout.h and is
+// shared verbatim with helpers/cuda/dropout.cu, so both backends draw the same mask for the same seed.
+//
+// Every operand is addressed through its own shape/strides from bufferAsT() (already shifted to the
+// view base): logical C-order index -> coordinates -> per-operand strided offset. The linear shortcut
+// (offset == logical index) is taken only when every operand is PROVEN a gap-free c-run by
+// shape::strideDescendingCAscendingF plus c order, and only when no noise shape needs the coordinates.
 #include <execution/Threads.h>
-#include <legacy/NativeOps.h>
+#include <helpers/shape.h>
 #include <ops/declarable/helpers/dropout.h>
+#include <ops/op_types.h>
 
-#include <memory>
-#include <vector>
 #if NOT_EXCLUDED(OP_dropout)
 namespace sd {
 namespace ops {
 namespace helpers {
 
+// offset == logical C-order linear index for every element of this array.
+static bool dropoutCLinear(NDArray* array) {
+  if (array == nullptr) return true;
+  LongType* shapeInfo = array->shapeInfo();
+  if (!shape::strideDescendingCAscendingF(shapeInfo)) return false;
+  return shape::rank(shapeInfo) <= 1 || shape::order(shapeInfo) == 'c';
+}
+
 template <typename T>
-static void dropoutSimple(NDArray* input, NDArray* output, double probValue, int seed, NDArray* mask) {
-  sd::graph::RandomGenerator nodeRng(3019L, seed);
-  int inLen = input->lengthOf();
-  std::vector<sd::LongType> inShape = {inLen};
-  std::vector<sd::LongType> outShape = {output->lengthOf()};
-  auto flattenedInput = input->reshape('c',inShape,false);
-  auto flattenedOutput = output->reshape('c',outShape,false);
+static void dropoutForward_(NDArray* input, NDArray* output, NDArray* mask, const DropoutNoiseShape& noise,
+                            LongType seed, double keepProb, bool alphaMode, double alpha, double beta,
+                            double alphaPrime) {
+  using AccT = typename simdOps::AggregateType<T>::type;
+  const LongType length = input->lengthOf();
+  const T* x = input->bufferAsT<T>();
+  T* z = output->bufferAsT<T>();
+  T* m = mask != nullptr ? mask->bufferAsT<T>() : nullptr;
 
-  // Flatten mask to properly use linear indexing
-  NDArray* flattenedMask = nullptr;
-  if (mask != nullptr) {
-    std::vector<sd::LongType> maskShape = {mask->lengthOf()};
-    flattenedMask = mask->reshape('c', maskShape, false);
-  }
+  const int rank = input->rankOf();
+  const LongType* shapeOf = input->shapeOf();
+  const LongType* xStrides = input->stridesOf();
+  const LongType* zStrides = output->stridesOf();
+  const LongType* mStrides = mask != nullptr ? mask->stridesOf() : nullptr;
+  const bool dense = dropoutCLinear(input) && dropoutCLinear(output) && dropoutCLinear(mask);
+  const bool needCoords = !dense || noise.rank != 0;
 
-  // Get typed buffer pointers once to avoid O(n^2) sync overhead from per-element p()/e() calls.
-  // getOffset() in the loop returns ABSOLUTE offsets (they include the view offset),
-  // so pair them with the DataBuffer base — bufferAsT() is already offset-shifted.
-  NDArray::preparePrimaryUse({flattenedOutput, flattenedMask}, {flattenedInput});
-  auto inputBuf = reinterpret_cast<T*>(flattenedInput->getDataBuffer()->primary());
-  auto outputBuf = reinterpret_cast<T*>(flattenedOutput->getDataBuffer()->primary());
-  T* maskBuf = (flattenedMask != nullptr) ? reinterpret_cast<T*>(flattenedMask->getDataBuffer()->primary()) : nullptr;
+  const AccT a = static_cast<AccT>(alpha);
+  const AccT b = static_cast<AccT>(beta);
+  const T dropped = alphaMode ? static_cast<T>(a * static_cast<AccT>(alphaPrime) + b) : static_cast<T>(0);
+  const graph::RandomGenerator baseRng(DROPOUT_ROOT_SEED, seed);
 
   auto func = PRAGMA_THREADS_FOR {
-    for (auto e = start; e < stop; e++) {
-      float val = nodeRng.relativeT<T>(e, T(0.f), T(1.f));
-      // Keep the value if val < probValue (probValue is keep probability)
-      bool keep = val < probValue;
-      // Store binary mask: 1 if kept, 0 if dropped
-      if (maskBuf != nullptr && e < flattenedMask->lengthOf()) {
-        auto maskOffset = flattenedMask->getOffset(e);
-        maskBuf[maskOffset] = keep ? static_cast<T>(1) : static_cast<T>(0);
+    graph::RandomGenerator rng = baseRng;
+    LongType coords[SD_MAX_RANK];
+    for (auto linear = start; linear < stop; linear++) {
+      LongType xOffset = linear, zOffset = linear, mOffset = linear;
+      if (needCoords) INDEX2COORDS(linear, rank, shapeOf, coords);
+      if (!dense) {
+        COORDS2INDEX(rank, xStrides, coords, xOffset);
+        COORDS2INDEX(rank, zStrides, coords, zOffset);
+        if (m != nullptr) COORDS2INDEX(rank, mStrides, coords, mOffset);
       }
-      // Output is input when kept, 0 otherwise (OUTPUT_NULLIFIED already zeros it)
-      if (keep) {
-        auto outOffset = flattenedOutput->getOffset(e);
-        auto inOffset = flattenedInput->getOffset(e);
-        outputBuf[outOffset] = inputBuf[inOffset];
-      }
+      const bool keep = dropoutKeep(rng, dropoutNoiseIndex(noise, rank, coords, linear), keepProb);
+      // read before write: input and output may alias (in-place dropout)
+      const T xValue = x[xOffset];
+      if (keep)
+        z[zOffset] = alphaMode ? static_cast<T>(a * static_cast<AccT>(xValue) + b) : xValue;
+      else
+        z[zOffset] = dropped;
+      if (m != nullptr) m[mOffset] = keep ? static_cast<T>(1) : static_cast<T>(0);
     }
   };
 
-  samediff::Threads::parallel_for(func, 0, inLen);
-
-  NDArray::registerPrimaryUse({flattenedOutput, flattenedMask}, {flattenedInput});
-
-  delete flattenedInput;
-  delete flattenedOutput;
-  if (flattenedMask != nullptr) {
-    delete flattenedMask;
-  }
+  samediff::Threads::parallel_for(func, 0, length);
 }
-BUILD_SINGLE_TEMPLATE( void dropoutSimple, (NDArray* input, NDArray* output, double probValue, int seed,NDArray *mask),
-                      SD_FLOAT_TYPES);
 
+// gradIn = scale * gradOut * mask (mask == nullptr: scale * gradOut). scale == 1 is exact.
 template <typename T>
-sd::Status dropOutFunctor_(graph::Context& context, NDArray* input, NDArray* output, NDArray* reduceShape, int seed,
-                           double probValue, NDArray* mask) {
+static void dropoutGrad_(NDArray* gradOut, NDArray* mask, NDArray* gradIn, double scale) {
+  using AccT = typename simdOps::AggregateType<T>::type;
+  const LongType length = gradIn->lengthOf();
+  const T* g = gradOut->bufferAsT<T>();
+  const T* m = mask != nullptr ? mask->bufferAsT<T>() : nullptr;
+  T* z = gradIn->bufferAsT<T>();
 
-  if (reduceShape == nullptr) {
-    dropoutSimple<T>(input, output, probValue, seed, mask);
-  } else {
-    REQUIRE_TRUE(reduceShape->lengthOf() <= input->rankOf(), 0, "dropout: Noise shape should be fittable to input");
+  const int rank = gradIn->rankOf();
+  const LongType* shapeOf = gradIn->shapeOf();
+  const LongType* gStrides = gradOut->stridesOf();
+  const LongType* mStrides = mask != nullptr ? mask->stridesOf() : nullptr;
+  const LongType* zStrides = gradIn->stridesOf();
+  const bool dense = dropoutCLinear(gradOut) && dropoutCLinear(mask) && dropoutCLinear(gradIn);
+  const AccT s = static_cast<AccT>(scale);
 
-    std::vector<sd::LongType> dims(reduceShape->lengthOf());
-
-    bool fit = true;
-    for (size_t i = 0; i < dims.size(); i++) {
-      if (fit) {
-        dims[i] = reduceShape->e<sd::LongType>(i);
-        for (int e = 0; e < input->rankOf(); ++e)
-          if (fit)
-            if (input->sizeAt(e) % dims[i]) {
-              fit = false;
-            }
+  auto func = PRAGMA_THREADS_FOR {
+    LongType coords[SD_MAX_RANK];
+    for (auto linear = start; linear < stop; linear++) {
+      LongType gOffset = linear, mOffset = linear, zOffset = linear;
+      if (!dense) {
+        INDEX2COORDS(linear, rank, shapeOf, coords);
+        COORDS2INDEX(rank, gStrides, coords, gOffset);
+        COORDS2INDEX(rank, zStrides, coords, zOffset);
+        if (m != nullptr) COORDS2INDEX(rank, mStrides, coords, mOffset);
       }
+      AccT value = s * static_cast<AccT>(g[gOffset]);
+      if (m != nullptr) value *= static_cast<AccT>(m[mOffset]);
+      z[zOffset] = static_cast<T>(value);
     }
+  };
 
-    // check dims to fit input
-    REQUIRE_TRUE(fit, 0, "dropout: Noise shape should fit to input rank.");
-    std::unique_ptr<NDArray> chunk(new NDArray('c', dims, output->dataType(), output->getContext()));
-    float assign = 1.f;
-    chunk->assign(assign);
-    dropoutSimple<T>(chunk.get(), chunk.get(), probValue, seed, nullptr);
-    // broadcast chunk to full matrix
-    mask->assign(assign);
-
-    *mask += *chunk;
-    NDArray *assign5 = *input * *mask;
-    output->assign(assign5);
-    delete assign5;
-  }
-
-  return sd::Status::OK;
+  samediff::Threads::parallel_for(func, 0, length);
 }
 
-sd::Status dropOutFunctor(graph::Context& context, NDArray* input, NDArray* output, NDArray* reduceShape, int seed,
-                          double probValue, NDArray* mask) {
-  auto xType = input->dataType();
-
-  BUILD_SINGLE_SELECTOR(xType, return dropOutFunctor_, (context, input, output, reduceShape, seed, probValue,mask),
-                        SD_FLOAT_TYPES);
-}
-
-BUILD_SINGLE_TEMPLATE( sd::Status dropOutFunctor_, (graph::Context & context, NDArray* input, NDArray* output,
-    NDArray* reduceShape, int seed, double probValue,NDArray *mask);
-, SD_FLOAT_TYPES);
-
-/////////////////////////////////// backprpopagations ///////////////////////////////////////////////
-template <typename T>
-static Status dropOutFunctorBP_(graph::Context& context, NDArray* input, NDArray* gradOut, NDArray* output,
-                                NDArray* reduceShape, int seed, double probValue, NDArray* mask) {
-  // Use assign and in-place multiply to avoid temporary NDArray creation
-  // which can cause ownership issues with the assignment operator
-  output->assign(gradOut);
-  *output *= *mask;
-  return sd::Status::OK;
-}
-
-template <typename T>
-static Status alphaDropOutFunctor_(graph::Context& context, NDArray* input, NDArray* output, NDArray* reduceShape,
-                                   int seed, double probValue, double alpha, double alpha1, double beta,
-                                   NDArray* mask) {
-
-  sd::graph::RandomGenerator nodeRng(3019L, seed);
-
-  // Get typed buffer pointers once to avoid O(n^2) sync overhead from per-element p()/e() calls.
-  // getOffset() in the loop returns ABSOLUTE offsets (they include the view offset),
-  // so pair them with the DataBuffer base — bufferAsT() is already offset-shifted.
+void dropOutFunctor(LaunchContext* context, NDArray* input, NDArray* output, NDArray* mask,
+                    const DropoutNoiseShape& noise, LongType seed, double keepProb) {
+  if (input->lengthOf() == 0) return;
   NDArray::preparePrimaryUse({output, mask}, {input});
-  auto inputBuf = reinterpret_cast<T*>(input->getDataBuffer()->primary());
-  auto outputBuf = reinterpret_cast<T*>(output->getDataBuffer()->primary());
-  auto maskBuf = reinterpret_cast<T*>(mask->getDataBuffer()->primary());
-
-  auto func = PRAGMA_THREADS_FOR {
-    for (auto e = start; e < stop; e++) {
-      T randVal = nodeRng.relativeT(e, T(0.f), T(1.f));
-      auto inOffset = input->getOffset(e);
-      T xVal = inputBuf[inOffset];
-      T maskVal = randVal >= static_cast<T>(probValue) ? static_cast<T>(alpha * beta + alpha1) : static_cast<T>(alpha + alpha1);
-      auto maskOffset = mask->getOffset(e);
-      maskBuf[maskOffset] = maskVal;
-      auto outOffset = output->getOffset(e);
-      outputBuf[outOffset] = randVal >= static_cast<T>(probValue) ? static_cast<T>(alpha * beta + alpha1) : static_cast<T>(alpha * static_cast<double>(xVal) + alpha1);
-    }
-  };
-
-  samediff::Threads::parallel_for(func, 0, input->lengthOf());
-
+  BUILD_SINGLE_SELECTOR(input->dataType(), dropoutForward_,
+                        (input, output, mask, noise, seed, keepProb, false, 1.0, 0.0, 0.0), SD_FLOAT_TYPES);
   NDArray::registerPrimaryUse({output, mask}, {input});
-
-  return sd::Status::OK;
 }
 
-template <typename T>
-sd::Status alphaDropOutFunctorBP_(graph::Context& context, NDArray* input, NDArray* gradOut, NDArray* output,
-                                  NDArray* reduceShape, int seed, double probValue, double alpha, double alpha1,
-                                  double beta, NDArray* mask) {
-  // Use in-place operations to avoid temporary NDArray creation
-  // which can cause ownership issues with the assignment operator
-  *output *= *gradOut;
-  *output *= *mask;
-  return sd::Status::OK;
+void alphaDropOutFunctor(LaunchContext* context, NDArray* input, NDArray* output, NDArray* mask,
+                         const DropoutNoiseShape& noise, LongType seed, double keepProb, double alpha, double beta,
+                         double alphaPrime) {
+  if (input->lengthOf() == 0) return;
+  NDArray::preparePrimaryUse({output, mask}, {input});
+  BUILD_SINGLE_SELECTOR(input->dataType(), dropoutForward_,
+                        (input, output, mask, noise, seed, keepProb, true, alpha, beta, alphaPrime), SD_FLOAT_TYPES);
+  NDArray::registerPrimaryUse({output, mask}, {input});
 }
 
-sd::Status dropOutFunctorBP(graph::Context& context, NDArray* input, NDArray* gradOut, NDArray* output,
-                            NDArray* reduceShape, int seed, double probValue, NDArray* mask) {
-  BUILD_SINGLE_SELECTOR(context.dataType(), return dropOutFunctorBP_,
-                        (context, input, gradOut, output, reduceShape, seed, probValue,mask), SD_FLOAT_TYPES);
+void dropOutFunctorBP(LaunchContext* context, NDArray* gradOut, NDArray* mask, NDArray* gradIn) {
+  if (gradIn->lengthOf() == 0) return;
+  NDArray::preparePrimaryUse({gradIn}, {gradOut, mask});
+  BUILD_SINGLE_SELECTOR(gradIn->dataType(), dropoutGrad_, (gradOut, mask, gradIn, 1.0), SD_FLOAT_TYPES);
+  NDArray::registerPrimaryUse({gradIn}, {gradOut, mask});
 }
-BUILD_SINGLE_TEMPLATE( sd::Status dropOutFunctorBP_,
-                      (::Context & context, NDArray* input, NDArray* gradOut, NDArray* output,
-                          NDArray* reduceShape, int seed, double probValue,NDArray* mask),
-                      SD_FLOAT_TYPES);
 
-sd::Status alphaDropOutFunctor(graph::Context& context, NDArray* input, NDArray* output, NDArray* reduceShape, int seed,
-                               double probValue, double alpha, double alpha1, double beta, NDArray* mask) {
-  BUILD_SINGLE_SELECTOR(context.dataType(), return alphaDropOutFunctor_,
-                        (context, input, output, reduceShape, seed, probValue, alpha, alpha1, beta,mask), SD_FLOAT_TYPES);
+void alphaDropOutFunctorBP(LaunchContext* context, NDArray* gradOut, NDArray* mask, NDArray* gradIn, double alpha) {
+  if (gradIn->lengthOf() == 0) return;
+  NDArray::preparePrimaryUse({gradIn}, {gradOut, mask});
+  BUILD_SINGLE_SELECTOR(gradIn->dataType(), dropoutGrad_, (gradOut, mask, gradIn, alpha), SD_FLOAT_TYPES);
+  NDArray::registerPrimaryUse({gradIn}, {gradOut, mask});
 }
-BUILD_SINGLE_TEMPLATE( sd::Status alphaDropOutFunctor_,
-                      (graph::Context & context, NDArray* input, NDArray* output, NDArray* reduceShape, int seed,
-                          double probValue, double alpha, double alpha1, double beta,NDArray* mask),
-                      SD_FLOAT_TYPES);
-
-sd::Status alphaDropOutFunctorBP(graph::Context& context, NDArray* input, NDArray* gradOut, NDArray* output,
-                                 NDArray* reduceShape, int seed, double probValue, double alpha, double alpha1,
-                                 double beta, NDArray* mask) {
-  BUILD_SINGLE_SELECTOR(context.dataType(), return alphaDropOutFunctorBP_,
-                        (context, input, gradOut, output, reduceShape, seed, probValue, alpha, alpha1, beta,mask),
-                        SD_FLOAT_TYPES);
-}
-BUILD_SINGLE_TEMPLATE( sd::Status alphaDropOutFunctorBP_,
-                      (graph::Context & context, NDArray* input, NDArray* gradOut, NDArray* output,
-                          NDArray* reduceShape, int seed, double probValue, double alpha, double alpha1, double beta,NDArray *mask),
-                      SD_FLOAT_TYPES);
 
 }  // namespace helpers
 }  // namespace ops

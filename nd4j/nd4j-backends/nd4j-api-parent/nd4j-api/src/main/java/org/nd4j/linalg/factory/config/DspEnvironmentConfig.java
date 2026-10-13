@@ -38,7 +38,10 @@ public interface DspEnvironmentConfig {
 
     default boolean dspCastElimination() { return true; }
     default void setDspCastElimination(boolean enabled) {}
-    default boolean dspMatmulSegmentation() { return true; }
+    // Defaults below mirror sd::config::DspConfig (DspConfig.h); backends with a native
+    // Environment override every accessor so the native value (incl. ND4J_DSP_* env
+    // overrides) is what callers see.
+    default boolean dspMatmulSegmentation() { return false; }
     default void setDspMatmulSegmentation(boolean enabled) {}
     default boolean dspFp16Compute() { return false; }
     default void setDspFp16Compute(boolean enabled) {}
@@ -64,8 +67,13 @@ public interface DspEnvironmentConfig {
     default void setDspCaptureOomRetryInterval(int interval) {}
     default int dspCublasWorkspaceMb() { return 256; }
     default void setDspCublasWorkspaceMb(int mb) {}
-    default int dspGraphMetadataSafetyMb() { return 16; }
+    default int dspGraphMetadataSafetyMb() { return 256; }
     default void setDspGraphMetadataSafetyMb(int mb) {}
+    default boolean dspGapCaptureBlockExternalWorkspace() { return true; }
+    default void setDspGapCaptureBlockExternalWorkspace(boolean block) {
+        throw new UnsupportedOperationException(
+                "setDspGapCaptureBlockExternalWorkspace is not supported by " + getClass().getName());
+    }
     default boolean dspProactiveEvictBeforeCapture() { return true; }
     default void setDspProactiveEvictBeforeCapture(boolean enabled) {}
     default boolean dspLruEviction() { return true; }
@@ -76,14 +84,22 @@ public interface DspEnvironmentConfig {
     default boolean dspFreezeRecompile() { return false; }
     default void setDspFreezeRecompile(boolean enabled) {}
 
-    default int dspCaptureHostWorkspaceMb() { return 0; }
+    /**
+     * autoregressive_decode MTP multi-row commit (EXPERIMENTAL; default false - every speculative
+     * step commits exactly one token through the scalar plan). Initial value from the
+     * {@code SD_MTP_MULTI_ROW_COMMIT} environment variable; applies to the next decode call.
+     */
+    default boolean mtpMultiRowCommit() { return false; }
+    default void setMtpMultiRowCommit(boolean enabled) {}
+
+    default int dspCaptureHostWorkspaceMb() { return 32; }
     default void setDspCaptureHostWorkspaceMb(int mb) {}
-    default int dspCaptureWorkspaceMb() { return 0; }
+    default int dspCaptureWorkspaceMb() { return 512; }
     default void setDspCaptureWorkspaceMb(int mb) {}
 
     default String dspReplayCacheDir() { return ""; }
     default void setDspReplayCacheDir(String dir) {}
-    default boolean dspReplayCacheEnabled() { return false; }
+    default boolean dspReplayCacheEnabled() { return true; }
     default void setDspReplayCacheEnabled(boolean enabled) {}
     default int dspTraceSlot() { return -1; }
     default void setDspTraceSlot(int slot) {}

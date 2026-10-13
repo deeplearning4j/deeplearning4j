@@ -17,9 +17,6 @@
  ******************************************************************************/
 
 #include <config.h>
-
-#if defined(HAVE_MLIR) || HAVE_TRITON || HAVE_MLX
-
 #include <graph/GraphAnalysisUtils.h>
 #include <graph/DspDiagnostics.h>
 #include <helpers/logger.h>
@@ -197,5 +194,3 @@ std::unordered_set<int> GraphAnalysisUtils::computeExternallyVisibleOutputs(
 
 }  // namespace graph
 }  // namespace sd
-
-#endif  // defined(HAVE_MLIR) || HAVE_TRITON || HAVE_MLX

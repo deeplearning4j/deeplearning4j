@@ -60,7 +60,6 @@ import org.nd4j.nativeblas.MultiBackendNativeOpsHolder;
 import org.nd4j.nativeblas.NativeOps;
 import org.nd4j.nativeblas.NativeOpsHolder;
 
-import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -70,6 +69,7 @@ import java.util.Map;
 import java.util.function.DoubleBinaryOperator;
 import java.util.function.DoubleUnaryOperator;
 import java.util.function.IntFunction;
+import java.util.function.LongPredicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -107,52 +107,33 @@ public class VulkanKernelEmitterStrictReplayTest {
 
     @BeforeAll
     static void setupVulkan() {
-        try {
-            assertNotNull(Nd4j.getBackend(),
-                    "The Vulkan test profile did not initialize an ND4J backend");
-            NativeOps activeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
-            assertNotNull(activeOps, "The Vulkan test profile did not initialize NativeOps");
-            assertEquals(VULKAN_BINDINGS_CLASS, activeOps.getClass().getName(),
-                    "The strict Vulkan suite must run through the tooling-selected Vulkan backend");
+        assertNotNull(Nd4j.getBackend(),
+                "The Vulkan test profile did not initialize an ND4J backend");
+        NativeOps activeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
+        assertNotNull(activeOps, "The Vulkan test profile did not initialize NativeOps");
+        assertEquals(VULKAN_BINDINGS_CLASS, activeOps.getClass().getName(),
+                "The strict Vulkan suite must run through the tooling-selected Vulkan backend");
 
-            MultiBackendNativeOpsHolder holder = MultiBackendNativeOpsHolder.getInstance();
-            nativeOps = holder.getOpsForDeviceType(DeviceType.VULKAN_GPU);
-            assertSame(activeOps, nativeOps,
-                    "NativeOpsHolder and the multi-backend registry must share one Vulkan binding");
+        MultiBackendNativeOpsHolder holder = MultiBackendNativeOpsHolder.getInstance();
+        nativeOps = holder.getOpsForDeviceType(DeviceType.VULKAN_GPU);
+        assertSame(activeOps, nativeOps,
+                "NativeOpsHolder and the multi-backend registry must share one Vulkan binding");
 
-            Class<?> bindingsClass = nativeOps.getClass();
-            int count = nativeOps.getAvailableDevices();
-            assertTrue(count > 0, "Strict Vulkan emitter tests require an enumerated Vulkan device");
+        VulkanTestDevices.Selection selection = VulkanTestDevices.select(nativeOps);
+        assertNotNull(selection, "Strict Vulkan emitter tests require an enumerated Vulkan device");
+        selectedDeviceId = selection.deviceId();
+        selectedDeviceName = selection.deviceName();
+        selection.activate();
 
-            String requestedRegex =
-                    System.getProperty("nd4j.vulkan.test.deviceNameRegex", "").trim();
-            Pattern requested = requestedRegex.isEmpty() ? null : Pattern.compile(requestedRegex);
-            selectedDeviceId = -1;
-            for (int deviceId = 0; deviceId < count; deviceId++) {
-                String name = nativeOps.getDeviceName(deviceId);
-                if (requested == null || requested.matcher(name).find()) {
-                    selectedDeviceId = deviceId;
-                    selectedDeviceName = name;
-                    break;
-                }
-            }
-            assertTrue(selectedDeviceId >= 0,
-                    "No Vulkan device matched nd4j.vulkan.test.deviceNameRegex=" + requestedRegex);
-            assertEquals(1, nativeOps.setDevice(selectedDeviceId),
-                    "Selecting the Vulkan test device must succeed");
+        mlirEnabled = Nd4j.getEnvironment().isMlirEnabled();
+        assertTrue(mlirEnabled,
+                "Strict Vulkan kernel-emitter tests require HAVE_MLIR=1");
+        assertEquals("VULKAN",
+                System.getProperty(ND4JSystemProperties.DSP_GRAPH_EXECUTION_MODE),
+                "Run strict emitter tests with -Dnd4j.dsp.graphExecutionMode=VULKAN");
 
-            mlirEnabled = probeMlir(bindingsClass);
-            assertTrue(mlirEnabled,
-                    "Strict Vulkan kernel-emitter tests require HAVE_MLIR=1");
-            assertEquals("VULKAN",
-                    System.getProperty(ND4JSystemProperties.DSP_GRAPH_EXECUTION_MODE),
-                    "Run strict emitter tests with -Dnd4j.dsp.graphExecutionMode=VULKAN");
-
-            log.info("Strict Vulkan emitter tests selected device[{}]='{}'",
-                    selectedDeviceId, selectedDeviceName);
-        } catch (ReflectiveOperationException e) {
-            fail("Vulkan bindings do not expose the strict replay diagnostics contract", e);
-        }
+        log.info("Strict Vulkan emitter tests selected device[{}]='{}'",
+                selectedDeviceId, selectedDeviceName);
     }
 
     @Test
@@ -438,6 +419,89 @@ public class VulkanKernelEmitterStrictReplayTest {
         for (boolean interleaved : new boolean[]{false, true}) {
             runMRoPECase(interleaved);
         }
+    }
+
+    @Test
+    void rectangularTriangularSolveKeepsIndependentCarrierDomains() {
+        for (int columns : new int[]{1, 2}) {
+            runStrictSingleDispatch("triangular_solve rectangular RHS " + columns,
+                    "triangular_solve",
+                    List.of(new InputSpec("a", new long[]{4, 4}, step -> new float[]{
+                            2, 0, 0, 0, 1, 2, 0, 0, 1, 1, 2, 0, 1, 1, 1, 2}),
+                            new InputSpec("b", new long[]{4, columns}, step -> {
+                                float[] rhs = new float[4 * columns];
+                                for (int row = 0; row < 4; ++row)
+                                    for (int col = 0; col < columns; ++col)
+                                        rhs[row * columns + col] =
+                                                2 * (row + 1 + step + col) + row * (row + 1) / 2f + row * (step + col);
+                                return rhs;
+                            })),
+                    (sd, v) -> sd.linalg().triangularSolve(v.get("a"), v.get("b"), true, false),
+                    step -> {
+                        float[] expected = new float[4 * columns];
+                        for (int row = 0; row < 4; ++row)
+                            for (int col = 0; col < columns; ++col)
+                                expected[row * columns + col] = row + 1 + step + col;
+                        return expected;
+                    }, DataType.FLOAT, new long[]{4, columns}, 1e-6f, 1e-6f);
+        }
+    }
+
+    @Test
+    void matrixBandAndVariadicMergeReplayChangedDeviceValues() {
+        final long[] shape = {2, 3, 4};
+        runStrictSingleDispatch("matrix_band_part live scalar bounds", "matrix_band_part",
+                List.of(new InputSpec("x", shape, step -> generalValues(step, 24, 0.125f, -1f)),
+                        new InputSpec("lower", DataType.INT32, new long[0], step -> new float[]{step % 3}),
+                        new InputSpec("upper", DataType.INT32, new long[0], step -> new float[]{step % 2})),
+                (sd, v) -> new NamedDynamicOp("matrix_band_part", sd,
+                        v.get("x"), v.get("lower"), v.get("upper")).outputVariable(),
+                step -> {
+                    float[] expected = generalValues(step, 24, 0.125f, -1f);
+                    for (int k = 0; k < expected.length; ++k) {
+                        int row = (k / 4) % 3, col = k % 4;
+                        if (row - col > step % 3 || col - row > step % 2) expected[k] = 0;
+                    }
+                    return expected;
+                }, DataType.FLOAT, shape, 0f, 0f);
+        runStrictSingleDispatch("mergemax three live operands", "mergemax",
+                List.of(new InputSpec("x", shape, step -> generalValues(step, 24, 0.125f, -1f)),
+                        new InputSpec("y", shape, step -> generalValues(step + 1, 24, -0.125f, 2f)),
+                        new InputSpec("z", shape, step -> generalValues(step + 2, 24, 0.25f, -2f))),
+                (sd, v) -> sd.math().mergeMax(v.get("x"), v.get("y"), v.get("z")),
+                step -> {
+                    float[] a = generalValues(step, 24, 0.125f, -1f);
+                    float[] b = generalValues(step + 1, 24, -0.125f, 2f);
+                    float[] c = generalValues(step + 2, 24, 0.25f, -2f);
+                    for (int k = 0; k < a.length; ++k) {
+                        if (a[k] < b[k]) a[k] = b[k];
+                        if (a[k] < c[k]) a[k] = c[k];
+                    }
+                    return a;
+                }, DataType.FLOAT, shape, 0f, 0f);
+    }
+
+    /** NDArray::linspace evaluates every element in double, so the Vulkan kernel is admitted only with fp64. */
+    @Test
+    void tensorLinspaceReplaysLiveEndpoints() {
+        VulkanTestDevices.assumeFp64(nativeOps, selectedDeviceId);
+        runStrictSingleDispatch("lin_space live endpoints", "lin_space",
+                List.of(new InputSpec("start", new long[0], step -> new float[]{2 + step}),
+                        new InputSpec("end", new long[0], step -> new float[]{10 + 3 * step}),
+                        new InputSpec("count", DataType.INT32, new long[0], step -> new float[]{5})),
+                (sd, v) -> new NamedDynamicOp("lin_space", sd,
+                        v.get("start"), v.get("end"), v.get("count")).outputVariable(),
+                step -> new float[]{2 + step, 4 + 1.5f * step, 6 + 2 * step, 8 + 2.5f * step, 10 + 3 * step},
+                DataType.FLOAT, new long[]{5}, 1e-6f, 1e-6f);
+    }
+
+    @Test
+    void legacyVarianceReplaysBiasFlagBeforeAxis() {
+        runStrictSingleDispatch("legacy var bias flag before axis", "var",
+                List.of(new InputSpec("x", new long[]{3}, step -> new float[]{step + 1, 2 * (step + 1), 4 * (step + 1)})),
+                (sd, v) -> sd.variance(v.get("x"), true, 0),
+                step -> new float[]{(step + 1) * (step + 1) * 7f / 3f},
+                DataType.FLOAT, new long[0], 1e-5f, 1e-5f);
     }
 
     private void runMRoPECase(boolean interleaved) {
@@ -2710,27 +2774,9 @@ public class VulkanKernelEmitterStrictReplayTest {
     }
 
     @Test
-    @DisplayName("eye/lin_space/range: zero-input constants execute one output-only pipeline then freeze")
-    void zeroInputGenerationCreatesSinglePipelinesAndFreezes() {
-        final int batches = 2;
-        final int rows = 3;
-        final int columns = 4;
-        runStrictFrozenConstantDispatch(
-                "eye F-order batched rectangular matrices",
-                "eye",
-                Collections.emptyList(),
-                (sd, variables) -> {
-                    NamedDynamicOp op = new NamedDynamicOp(
-                            "eye", DataType.FLOAT, sd);
-                    op.addIArgument(-102, rows, columns, batches);
-                    return op.outputVariable();
-                },
-                step -> eyeOracle(batches, rows, columns),
-                DataType.FLOAT,
-                new long[]{batches, rows, columns},
-                0.0f,
-                0.0f);
-
+    @DisplayName("lin_space: the zero-input argument form executes one output-only fp64 pipeline then freezes")
+    void zeroInputLinspaceCreatesSinglePipelineAndFreezes() {
+        VulkanTestDevices.assumeFp64(nativeOps, selectedDeviceId);
         final int steps = 7;
         final double start = -1.5;
         final double end = 1.5;
@@ -2750,6 +2796,49 @@ public class VulkanKernelEmitterStrictReplayTest {
                 step -> linSpaceOracle(start, end, steps),
                 DataType.FLOAT,
                 new long[]{steps},
+                0.0f,
+                0.0f);
+        // lin_space.cpp: endSpecified = numB() > 0 ? B_ARG(0) : nInputs >= 2, so without a
+        // BArg the zero-input form treats T_ARG(1) as the step.
+        final double stepSize = 0.375;
+        runStrictFrozenConstantDispatch(
+                "lin_space static step form without BArgs",
+                "lin_space",
+                Collections.emptyList(),
+                (sd, variables) -> {
+                    NamedDynamicOp op = new NamedDynamicOp(
+                            "lin_space", DataType.FLOAT, sd);
+                    op.addIArgument(steps);
+                    op.addTArgument(start, stepSize);
+                    op.addDArgument(DataType.FLOAT);
+                    return op.outputVariable();
+                },
+                step -> rangeOracle(start, stepSize, steps),
+                DataType.FLOAT,
+                new long[]{steps},
+                0.0f,
+                0.0f);
+    }
+
+    @Test
+    @DisplayName("eye/range: zero-input constants execute one output-only pipeline then freeze")
+    void zeroInputGenerationCreatesSinglePipelinesAndFreezes() {
+        final int batches = 2;
+        final int rows = 3;
+        final int columns = 4;
+        runStrictFrozenConstantDispatch(
+                "eye F-order batched rectangular matrices",
+                "eye",
+                Collections.emptyList(),
+                (sd, variables) -> {
+                    NamedDynamicOp op = new NamedDynamicOp(
+                            "eye", DataType.FLOAT, sd);
+                    op.addIArgument(-102, rows, columns, batches);
+                    return op.outputVariable();
+                },
+                step -> eyeOracle(batches, rows, columns),
+                DataType.FLOAT,
+                new long[]{batches, rows, columns},
                 0.0f,
                 0.0f);
 
@@ -2800,6 +2889,84 @@ public class VulkanKernelEmitterStrictReplayTest {
                 new long[]{integerRangeSteps},
                 0.0f,
                 0.0f);
+    }
+
+    /**
+     * range.cpp evaluates {@code s + i * d} in the output type T. The float16/bfloat16
+     * operators compute in float and round each result to T (types/float16.h,
+     * types/bfloat16.h), so the product is rounded to the storage type before the sum; an
+     * inexact delta exposes a kernel that keeps the product in its f32 accumulator. FLOAT is
+     * covered with an exact product in {@link #zeroInputGenerationCreatesSinglePipelinesAndFreezes()}:
+     * with an inexact delta, native FLOAT depends on whether the compiler contracts the
+     * multiply-add (-mfma CPU builds, nvcc --fmad), so it has no single bit-exact reference.
+     */
+    @Test
+    @DisplayName("range: HALF/BFLOAT16 round the inexact-delta product to the output type before the sum")
+    void rangeWithInexactDeltaRoundsInTheOutputType() {
+        final double start = 0.25;
+        final double limit = 30.03;
+        final double delta = 0.1;
+        // DECLARE_SHAPE_FN(range): (long) ((limit - start) / delta) = 297, plus one because
+        // |start + 297 * delta| < |limit|.
+        final int steps = 298;
+        for (DataType type : new DataType[]{DataType.BFLOAT16, DataType.HALF}) {
+            if (type == DataType.HALF) {
+                VulkanTestDevices.assumeFp16(nativeOps, selectedDeviceId);
+            }
+            runStrictFrozenConstantDispatch(
+                    "range static TArgs " + type + " inexact delta",
+                    "range",
+                    Collections.emptyList(),
+                    (sd, variables) -> {
+                        NamedDynamicOp op = new NamedDynamicOp("range", type, sd);
+                        op.addTArgument(start, limit, delta);
+                        op.addDArgument(type);
+                        return op.outputVariable();
+                    },
+                    step -> rangeStorageOracle(type, start, delta, steps),
+                    type,
+                    new long[]{steps},
+                    0.0f,
+                    0.0f);
+        }
+    }
+
+    /**
+     * lin_space.cpp fills through NDArray::linspace, which evaluates {@code start + step * e}
+     * in double and narrows it with static_cast&lt;T&gt;; float16/bfloat16 narrow the double
+     * through float. 1537 points between inexact endpoints are not representable in any
+     * output type, so every element checks the f64 evaluation and the double-&gt;float-&gt;T
+     * rounding.
+     */
+    @Test
+    @DisplayName("lin_space: long inexact sequences match native double evaluation and storage narrowing exactly")
+    void longLinspaceMatchesDoubleEvaluationExactly() {
+        VulkanTestDevices.assumeFp64(nativeOps, selectedDeviceId);
+        final int steps = 1537;
+        final double start = 0.1;
+        final double end = 7.3;
+        for (DataType type : new DataType[]{DataType.FLOAT, DataType.BFLOAT16, DataType.HALF}) {
+            if (type == DataType.HALF) {
+                VulkanTestDevices.assumeFp16(nativeOps, selectedDeviceId);
+            }
+            runStrictFrozenConstantDispatch(
+                    "lin_space " + type + " " + steps + " inexact points",
+                    "lin_space",
+                    Collections.emptyList(),
+                    (sd, variables) -> {
+                        NamedDynamicOp op = new NamedDynamicOp("lin_space", type, sd);
+                        op.addIArgument(steps);
+                        op.addTArgument(start, end);
+                        op.addBArgument(true);
+                        op.addDArgument(type);
+                        return op.outputVariable();
+                    },
+                    step -> linSpaceStorageOracle(type, start, end, steps),
+                    type,
+                    new long[]{steps},
+                    0.0f,
+                    0.0f);
+        }
     }
 
     @Test
@@ -3516,8 +3683,8 @@ public class VulkanKernelEmitterStrictReplayTest {
     }
 
     @Test
-    @DisplayName("batched matrix lists and duplicate-index scatter replay one real pipeline")
-    void batchedMatrixListAndIndexedAccumulationCreateSinglePipelinesAndReplay() {
+    @DisplayName("batched matrix lists replay one pipeline; scatter_nd family replays its deterministic sort+fold stages")
+    void batchedMatrixListAndScatterNdFamilyReplay() {
         final List<InputSpec> batchedInputs = List.of(
                 new InputSpec("alpha", new long[]{2},
                         step -> new float[]{
@@ -3623,6 +3790,13 @@ public class VulkanKernelEmitterStrictReplayTest {
                     1.0e-5f);
         }
 
+        // scatter_nd family = Vulkan GENERAL_STAGES (CUDA scatter.cu scatterND):
+        // rows within one workgroup chunk run ONE fused dispatch (key build,
+        // workgroup-memory bitonic sort, fold onto the seed); larger row counts
+        // run seed + KEY + LOCAL chunk sort + per-level SORT/LOCAL merge + FOLD.
+        // Per target the rows fold in ascending row order in AccT and the output
+        // rounds once, so every oracle below is the exact float fold and the
+        // tolerance is zero.
         final List<InputSpec> scatterInputs = List.of(
                 new InputSpec("indices", DataType.INT32, new long[]{3, 1},
                         step -> new float[]{1, 1, 3}),
@@ -3631,7 +3805,7 @@ public class VulkanKernelEmitterStrictReplayTest {
                 new InputSpec("shape", DataType.LONG, new long[]{1},
                         step -> new float[]{5}));
         runStrictSingleDispatch(
-                "scatter_nd duplicate indices use serial indexed accumulation",
+                "scatter_nd duplicate indices fold in row order",
                 "scatter_nd",
                 scatterInputs,
                 (sd, variables) -> {
@@ -3643,16 +3817,15 @@ public class VulkanKernelEmitterStrictReplayTest {
                     op.addBArgument(false, false);
                     return op.outputVariable();
                 },
-                step -> {
-                    float[] updates = generalValues(step, 3, 0.2f, -0.4f);
-                    return new float[]{
-                            0.0f, updates[0] + updates[1],
-                            0.0f, updates[2], 0.0f};
-                },
+                step -> scatterFoldOracle(
+                        new float[5], new int[]{1, 1, 3},
+                        generalValues(step, 3, 0.2f, -0.4f), 1, false),
                 DataType.FLOAT,
                 new long[]{5},
                 0.0f,
-                0.0f);
+                0.0f,
+                false,
+                scatterDispatches(3));
 
         final List<InputSpec> sliceScatterInputs = List.of(
                 new InputSpec(
@@ -3682,23 +3855,683 @@ public class VulkanKernelEmitterStrictReplayTest {
                     op.addBArgument(true, false);
                     return op.outputVariable();
                 },
-                step -> {
-                    float[] updates = generalValues(
-                            step + 11, 16, 0.075f, -0.5f);
-                    int[] rows = {0, 2, 1, 2};
-                    float[] output = new float[12];
-                    for (int tuple = 0; tuple < rows.length; tuple++) {
-                        for (int column = 0; column < 4; column++) {
-                            output[rows[tuple] * 4 + column] +=
-                                    updates[tuple * 4 + column];
-                        }
-                    }
-                    return output;
-                },
+                step -> scatterFoldOracle(
+                        new float[12], new int[]{0, 2, 1, 2},
+                        generalValues(step + 11, 16, 0.075f, -0.5f), 4, false),
                 DataType.FLOAT,
                 new long[]{3, 4},
                 0.0f,
-                0.0f);
+                0.0f,
+                false,
+                scatterDispatches(4));
+
+        // Scalar slices with many more index rows than targets: the sort groups
+        // each target's rows, and one invocation per target folds its group in
+        // row order (no invocation scans rows it does not own). Rows 13 and 29
+        // point outside [0, 6) and are skipped.
+        final int manyRows = 40;
+        final int scalarTargets = 6;
+        final int[] manyRowTargets = new int[manyRows];
+        final float[] manyRowIndices = new float[manyRows];
+        for (int row = 0; row < manyRows; row++) {
+            manyRowTargets[row] = row == 13 ? scalarTargets : row == 29 ? -1
+                    : (row * 7) % scalarTargets;
+            manyRowIndices[row] = manyRowTargets[row];
+        }
+        final List<InputSpec> manyRowScatterInputs = List.of(
+                new InputSpec("indices", DataType.INT32, new long[]{manyRows, 1},
+                        step -> manyRowIndices.clone()),
+                new InputSpec("updates", new long[]{manyRows},
+                        step -> generalValues(step + 5, manyRows, 0.03f, -0.6f)),
+                new InputSpec("shape", DataType.LONG, new long[]{1},
+                        step -> new float[]{scalarTargets}));
+        runStrictSingleDispatch(
+                "scatter_nd scalar slices with many rows fold per target group",
+                "scatter_nd",
+                manyRowScatterInputs,
+                (sd, variables) -> {
+                    NamedDynamicOp op = new NamedDynamicOp(
+                            "scatter_nd", DataType.FLOAT, sd,
+                            variables.get("indices"),
+                            variables.get("updates"),
+                            variables.get("shape"));
+                    op.addBArgument(false, false);
+                    return op.outputVariable();
+                },
+                step -> scatterFoldOracle(
+                        new float[scalarTargets], manyRowTargets,
+                        generalValues(step + 5, manyRows, 0.03f, -0.6f), 1, false),
+                DataType.FLOAT,
+                new long[]{scalarTargets},
+                0.0f,
+                0.0f,
+                false,
+                scatterDispatches(manyRows));
+
+        // 4096 rows onto 8 scalar targets (512 rows per target): beyond the
+        // chunk of every common device, so the multi-stage plan runs (its exact
+        // dispatch count follows the device chunk) and the fold is still
+        // bit-exact on every replay.
+        final int largeRows = 4096;
+        final int largeTargets = 8;
+        final int[] largeRowTargets = new int[largeRows];
+        final float[] largeRowIndices = new float[largeRows];
+        for (int row = 0; row < largeRows; row++) {
+            largeRowTargets[row] = Math.floorMod(row * 5 + row / 3, largeTargets);
+            largeRowIndices[row] = largeRowTargets[row];
+        }
+        final List<InputSpec> largeScatterInputs = List.of(
+                new InputSpec("indices", DataType.INT32, new long[]{largeRows, 1},
+                        step -> largeRowIndices.clone()),
+                new InputSpec("updates", new long[]{largeRows},
+                        step -> generalValues(step + 9, largeRows, 0.013f, -0.1f)),
+                new InputSpec("shape", DataType.LONG, new long[]{1},
+                        step -> new float[]{largeTargets}));
+        runStrictSingleDispatch(
+                "scatter_nd 4096 rows onto 8 targets fold bit-exactly",
+                "scatter_nd",
+                largeScatterInputs,
+                (sd, variables) -> {
+                    NamedDynamicOp op = new NamedDynamicOp(
+                            "scatter_nd", DataType.FLOAT, sd,
+                            variables.get("indices"),
+                            variables.get("updates"),
+                            variables.get("shape"));
+                    op.addBArgument(false, false);
+                    return op.outputVariable();
+                },
+                step -> scatterFoldOracle(
+                        new float[largeTargets], largeRowTargets,
+                        generalValues(step + 9, largeRows, 0.013f, -0.1f), 1, false),
+                DataType.FLOAT,
+                new long[]{largeTargets},
+                0.0f,
+                0.0f,
+                false,
+                1L,
+                scatterAdmissibleDispatches(largeRows, true));
+
+        // scatter_nd_add / scatter_nd_sub seed the output from the input operand;
+        // each target's rows, duplicates included, fold in row order and the
+        // output is input + acc (sub: input + (-u0 - u1 ...)), rounded once.
+        final int[] baseRows = {1, 3, 1, 0, 3};
+        final float[] baseRowIndices = new float[baseRows.length];
+        for (int row = 0; row < baseRows.length; row++) {
+            baseRowIndices[row] = baseRows[row];
+        }
+        for (String accumulateOp : new String[]{"scatter_nd_add", "scatter_nd_sub"}) {
+            final boolean subtract = accumulateOp.equals("scatter_nd_sub");
+            final List<InputSpec> baseScatterInputs = List.of(
+                    new InputSpec("input", new long[]{4, 3},
+                            step -> generalValues(step + 21, 12, 0.11f, 0.25f)),
+                    new InputSpec("indices", DataType.INT32,
+                            new long[]{baseRows.length, 1},
+                            step -> baseRowIndices.clone()),
+                    new InputSpec("updates", new long[]{baseRows.length, 3},
+                            step -> generalValues(
+                                    step + 31, baseRows.length * 3, 0.07f, -0.45f)));
+            runStrictSingleDispatch(
+                    accumulateOp + " duplicate rows accumulate onto the input",
+                    accumulateOp,
+                    baseScatterInputs,
+                    (sd, variables) -> {
+                        NamedDynamicOp op = new NamedDynamicOp(
+                                accumulateOp, DataType.FLOAT, sd,
+                                variables.get("input"),
+                                variables.get("indices"),
+                                variables.get("updates"));
+                        op.addBArgument(false, false);
+                        return op.outputVariable();
+                    },
+                    step -> scatterFoldOracle(
+                            generalValues(step + 21, 12, 0.11f, 0.25f), baseRows,
+                            generalValues(step + 31, baseRows.length * 3, 0.07f, -0.45f),
+                            3, subtract),
+                    DataType.FLOAT,
+                    new long[]{4, 3},
+                    0.0f,
+                    0.0f,
+                    false,
+                    scatterDispatches(baseRows.length));
+        }
+    }
+
+    @Test
+    @DisplayName("scatter family: rows within one chunk replay ONE fused dispatch bit-exactly; scatter_update replays copy + TAD rows")
+    void scatterFamilyFusedDispatchReplay() {
+        // 256 rows = the smallest chunk a conformant device admits, so the
+        // whole op is one dispatch on every device; rows 17 and 200 point
+        // outside [0, 16) and are skipped.
+        final int fusedRows = 256;
+        final int fusedTargets = 16;
+        final int[] fusedRowTargets = new int[fusedRows];
+        final float[] fusedRowIndices = new float[fusedRows];
+        for (int row = 0; row < fusedRows; row++) {
+            fusedRowTargets[row] = row == 17 ? fusedTargets : row == 200 ? -3
+                    : Math.floorMod(row * 11 + row / 5, fusedTargets);
+            fusedRowIndices[row] = fusedRowTargets[row];
+        }
+        runStrictSingleDispatch(
+                "scatter_nd 256 rows fold in one fused dispatch",
+                "scatter_nd",
+                List.of(
+                        new InputSpec("indices", DataType.INT32, new long[]{fusedRows, 1},
+                                step -> fusedRowIndices.clone()),
+                        new InputSpec("updates", new long[]{fusedRows},
+                                step -> generalValues(step + 13, fusedRows, 0.017f, -0.13f)),
+                        new InputSpec("shape", DataType.LONG, new long[]{1},
+                                step -> new float[]{fusedTargets})),
+                (sd, variables) -> {
+                    NamedDynamicOp op = new NamedDynamicOp(
+                            "scatter_nd", DataType.FLOAT, sd,
+                            variables.get("indices"),
+                            variables.get("updates"),
+                            variables.get("shape"));
+                    op.addBArgument(false, false);
+                    return op.outputVariable();
+                },
+                step -> scatterFoldOracle(
+                        new float[fusedTargets], fusedRowTargets,
+                        generalValues(step + 13, fusedRows, 0.017f, -0.13f), 1, false),
+                DataType.FLOAT,
+                new long[]{fusedTargets},
+                0.0f,
+                0.0f,
+                false,
+                scatterDispatches(fusedRows));
+
+        // Non-ND scatter ops: index i names z's dim-0 row; duplicates apply in
+        // row order (z = z op u, one rounding per step); row 4 (target 6) is
+        // outside [0, 4) and skipped. Input seed + key sort + fold: one dispatch.
+        final int[] applyRows = {1, 3, 1, 0, 6, 1};
+        final float[] applyIndices = new float[applyRows.length];
+        for (int row = 0; row < applyRows.length; row++) {
+            applyIndices[row] = applyRows[row];
+        }
+        for (String scatterOp : new String[]{"scatter_add", "scatter_sub", "scatter_mul",
+                "scatter_div", "scatter_max", "scatter_min", "scatter_upd"}) {
+            // Vulkan's OpFDiv is specified to 2.5 ULP; every other step is exact.
+            final float relative = scatterOp.equals("scatter_div") ? 2.0e-6f : 0.0f;
+            runStrictSingleDispatch(
+                    scatterOp + " duplicate rows apply in row order onto the input",
+                    scatterOp,
+                    List.of(
+                            new InputSpec("input", new long[]{4, 3},
+                                    step -> generalValues(step + 41, 12, 0.13f, 0.35f)),
+                            new InputSpec("indices", DataType.INT32, new long[]{applyRows.length},
+                                    step -> applyIndices.clone()),
+                            new InputSpec("updates", new long[]{applyRows.length, 3},
+                                    step -> generalValues(step + 43, applyRows.length * 3, 0.09f, 0.5f))),
+                    (sd, variables) -> {
+                        NamedDynamicOp op = new NamedDynamicOp(
+                                scatterOp, DataType.FLOAT, sd,
+                                variables.get("input"),
+                                variables.get("indices"),
+                                variables.get("updates"));
+                        op.addBArgument(false, false);
+                        return op.outputVariable();
+                    },
+                    step -> scatterApplyOracle(scatterOp,
+                            generalValues(step + 41, 12, 0.13f, 0.35f), applyRows,
+                            generalValues(step + 43, applyRows.length * 3, 0.09f, 0.5f), 3),
+                    DataType.FLOAT,
+                    new long[]{4, 3},
+                    0.0f,
+                    relative,
+                    false,
+                    scatterDispatches(applyRows.length));
+        }
+
+        // scatter_max / scatter_min with NaN in the seed and in an update row:
+        // MaxPairwise/MinPairwise z > u ? z : u (z < u ? z : u), so a NaN on
+        // either side yields the update.
+        final float nan = Float.NaN;
+        final int[] nanRows = {1, 1, 0, 1};
+        final float[] nanIndices = {1, 1, 0, 1};
+        for (String scatterOp : new String[]{"scatter_max", "scatter_min"}) {
+            runStrictSingleDispatch(
+                    scatterOp + " NaN follows the pairwise select in row order",
+                    scatterOp,
+                    List.of(
+                            new InputSpec("input", new long[]{2, 3},
+                                    step -> new float[]{0.5f + step, nan, -2.0f, 3.0f, 1.0f - step, nan}),
+                            new InputSpec("indices", DataType.INT32, new long[]{nanRows.length},
+                                    step -> nanIndices.clone()),
+                            new InputSpec("updates", new long[]{nanRows.length, 3},
+                                    step -> scatterNanUpdates(step))),
+                    (sd, variables) -> {
+                        NamedDynamicOp op = new NamedDynamicOp(
+                                scatterOp, DataType.FLOAT, sd,
+                                variables.get("input"),
+                                variables.get("indices"),
+                                variables.get("updates"));
+                        op.addBArgument(false, false);
+                        return op.outputVariable();
+                    },
+                    step -> scatterApplyOracle(scatterOp,
+                            new float[]{0.5f + step, nan, -2.0f, 3.0f, 1.0f - step, nan},
+                            nanRows, scatterNanUpdates(step), 3),
+                    DataType.FLOAT,
+                    new long[]{2, 3},
+                    0.0f,
+                    0.0f,
+                    false,
+                    scatterDispatches(nanRows.length));
+        }
+
+        // scatter_update (deprecated IArg form): TAD dimension 1, so index i
+        // names a row; duplicates apply in index order. The operand is copied
+        // into the output (one dispatch), then one TAD stage applies every
+        // entry (<= 256 entries per stage): two dispatches.
+        final int[] updateIndices = {1, 3, 1, 0, 1};
+        final String[] updateOps = {"add", "sub", "mul", "div", "rsub", "rdiv", "assign"};
+        for (int opCode = 0; opCode < updateOps.length; opCode++) {
+            final int code = opCode;
+            final String kind = updateOps[opCode];
+            final float relative = kind.endsWith("div") ? 2.0e-6f : 0.0f;
+            runStrictSingleDispatch(
+                    "scatter_update op code " + code + " (" + kind + ") applies duplicate indices in order",
+                    "scatter_update",
+                    List.of(
+                            new InputSpec("operand", new long[]{4, 3},
+                                    step -> generalValues(step + 51, 12, 0.11f, 0.75f)),
+                            new InputSpec("updates", new long[]{updateIndices.length, 3},
+                                    step -> generalValues(step + 53, updateIndices.length * 3, 0.07f, 0.5f))),
+                    (sd, variables) -> {
+                        NamedDynamicOp op = new NamedDynamicOp(
+                                "scatter_update", DataType.FLOAT, sd,
+                                variables.get("operand"),
+                                variables.get("updates"));
+                        long[] iArgs = new long[4 + updateIndices.length];
+                        iArgs[0] = code;
+                        iArgs[1] = 1;
+                        iArgs[2] = 1;
+                        iArgs[3] = updateIndices.length;
+                        for (int i = 0; i < updateIndices.length; i++) {
+                            iArgs[4 + i] = updateIndices[i];
+                        }
+                        op.addIArgument(iArgs);
+                        return op.outputVariable();
+                    },
+                    step -> scatterApplyOracle(kind,
+                            generalValues(step + 51, 12, 0.11f, 0.75f), updateIndices,
+                            generalValues(step + 53, updateIndices.length * 3, 0.07f, 0.5f), 3),
+                    DataType.FLOAT,
+                    new long[]{4, 3},
+                    0.0f,
+                    relative,
+                    false,
+                    2L);
+        }
+    }
+
+    @Test
+    @DisplayName("scatter checkIndices: the device error count raises the op's error at capture and on replay; the capture survives")
+    void scatterCheckIndicesRaisesOnCaptureAndReplay() {
+        activateSelectedDevice();
+        final String expectedError = "SCATTER_ND_ADD OP: please check elements of indices-array, "
+                + "total number of wrong elements is 2!";
+        // Cells (0,1), (3,2), (0,1) of a [4, 3] output; the bad rows put both
+        // coordinates of row 1 out of range: two wrong index elements.
+        final float[] goodIndices = {0, 1, 3, 2, 0, 1};
+        final int[] goodTargets = {1, 11, 1};
+        final float[] badIndices = {0, 1, 5, 9, 2, 2};
+        SameDiff sameDiff = SameDiff.create();
+        try {
+            SDVariable input = sameDiff.placeHolder("input", DataType.FLOAT, 4, 3);
+            SDVariable indices = sameDiff.placeHolder("indices", DataType.INT32, 3, 2);
+            SDVariable updates = sameDiff.placeHolder("updates", DataType.FLOAT, 3);
+            NamedDynamicOp op = new NamedDynamicOp(
+                    "scatter_nd_add", DataType.FLOAT, sameDiff, input, indices, updates);
+            op.addBArgument(false, true);
+            sameDiff.updateVariableNameAndReference(op.outputVariable(), OUTPUT);
+            sameDiff.getSessions().clear();
+            sameDiff.setDspAutoCompileEnabled(true);
+            sameDiff.setDspNativeAutoCompileEnabled(true);
+            sameDiff.setDspFallbackToAutoIfTritonUnavailable(false);
+            sameDiff.compileDynamicShapePlan(OUTPUT).assignDevices(Collections.singletonMap(
+                    Nd4j.getAffinityManager().getDeviceForCurrentThread(), 1L));
+
+            int badSteps = 0;
+            for (int step = 0; step < REPLAY_STEPS; step++) {
+                // Step 1 is the capture execution, later bad steps replay.
+                final boolean bad = step % 3 == 1;
+                final float[] seed = generalValues(step + 3, 12, 0.21f, -0.6f);
+                final float[] upd = generalValues(step + 5, 3, 0.4f, -0.3f);
+                final Map<String, INDArray> feed = new LinkedHashMap<>();
+                feed.put("input", Nd4j.create(seed, new long[]{4, 3}, DataType.FLOAT));
+                feed.put("indices", Nd4j.create(bad ? badIndices : goodIndices,
+                        new long[]{3, 2}, DataType.INT32));
+                feed.put("updates", Nd4j.create(upd, new long[]{3}, DataType.FLOAT));
+                final int at = step;
+                if (bad) {
+                    Throwable thrown = assertThrows(Throwable.class,
+                            () -> sameDiff.output(feed, OUTPUT),
+                            "step " + at + ": out-of-range indices with checkIndices=true must fail");
+                    final String text = throwableText(thrown);
+                    assertTrue(text.contains(expectedError),
+                            () -> "step " + at + ": the op's own checkIndices error was not raised:\n" + text);
+                    nativeOps.clearLastError();
+                    badSteps++;
+                    continue;
+                }
+                INDArray result = sameDiff.output(feed, OUTPUT).get(OUTPUT);
+                assertNotNull(result, "step " + at + ": no output");
+                assertClose(scatterFoldOracle(seed, goodTargets, upd, 1, false),
+                        result.dup('c').toFloatVector(), 0.0f, 0.0f,
+                        "scatter_nd_add checkIndices=true valid step " + at);
+            }
+            assertTrue(badSteps > 1, "the bad steps must cover capture and replay");
+            assertTrue(DspPlanAssertions.getTotalGraphReplays(sameDiff) > 0,
+                    "a checkIndices error must not stop the segment from replaying");
+            DspPlanAssertions.assertAllSegmentsCompiledWith(
+                    sameDiff, "vulkan-native", "scatter_nd_add checkIndices");
+            DspPlanAssertions.assertNoSlotBySlotFallback(sameDiff, "scatter_nd_add checkIndices");
+            DspPlanAssertions.assertNoFallbacks(sameDiff, "scatter_nd_add checkIndices");
+        } finally {
+            sameDiff.close();
+        }
+    }
+
+    /**
+     * matrix_band_part.cpp reads its bound tensors with e<LongType>(0) and raises when a non-negative bound is not
+     * below its matrix extent, checking the lower bound first. The Vulkan stage checks the live bounds on the device
+     * on every execution, so the error is raised at capture and on replay, and the capture keeps replaying valid
+     * bounds afterwards.
+     */
+    @Test
+    @DisplayName("matrix_band_part: out-of-range bound tensors raise the op's error at capture and on replay; the capture survives")
+    void matrixBandBoundsRaiseOnCaptureAndReplay() {
+        activateSelectedDevice();
+        final long[] shape = {2, 3, 4};
+        // {lower, upper, expected message}: rows = 3, columns = 4.
+        final Object[][] badBounds = {
+                {3, 0, "matrix_band_part: lower diagonal count 3 should be negative (keep all) or less than 3."},
+                {1, 4, "matrix_band_part: upper diagonal count 4 should be negative (keep all) or less than 4."},
+                {7, 9, "matrix_band_part: lower diagonal count 7 should be negative (keep all) or less than 3."}};
+        SameDiff sameDiff = SameDiff.create();
+        try {
+            SDVariable x = sameDiff.placeHolder("x", DataType.FLOAT, shape);
+            SDVariable lower = sameDiff.placeHolder("lower", DataType.INT32, new long[0]);
+            SDVariable upper = sameDiff.placeHolder("upper", DataType.INT32, new long[0]);
+            SDVariable band = new NamedDynamicOp("matrix_band_part", sameDiff, x, lower, upper).outputVariable();
+            sameDiff.updateVariableNameAndReference(band, OUTPUT);
+            sameDiff.getSessions().clear();
+            sameDiff.setDspAutoCompileEnabled(true);
+            sameDiff.setDspNativeAutoCompileEnabled(true);
+            sameDiff.setDspFallbackToAutoIfTritonUnavailable(false);
+            sameDiff.compileDynamicShapePlan(OUTPUT).assignDevices(Collections.singletonMap(
+                    Nd4j.getAffinityManager().getDeviceForCurrentThread(), 1L));
+
+            int badSteps = 0;
+            for (int step = 0; step < REPLAY_STEPS; step++) {
+                // Step 1 is the capture execution, later bad steps replay.
+                final boolean bad = step % 3 == 1;
+                final Object[] bounds = badBounds[badSteps % badBounds.length];
+                final int lowerBound = bad ? (Integer) bounds[0] : step % 3 - 1;
+                final int upperBound = bad ? (Integer) bounds[1] : step % 4 - 1;
+                final float[] values = generalValues(step, 24, 0.125f, -1f);
+                final Map<String, INDArray> feed = new LinkedHashMap<>();
+                feed.put("x", Nd4j.create(values, shape, DataType.FLOAT));
+                feed.put("lower", Nd4j.scalar(DataType.INT32, lowerBound));
+                feed.put("upper", Nd4j.scalar(DataType.INT32, upperBound));
+                final int at = step;
+                if (bad) {
+                    final String expectedError = (String) bounds[2];
+                    Throwable thrown = assertThrows(Throwable.class,
+                            () -> sameDiff.output(feed, OUTPUT),
+                            "step " + at + ": an out-of-range band bound must fail");
+                    final String text = throwableText(thrown);
+                    assertTrue(text.contains(expectedError),
+                            () -> "step " + at + ": the op's own bound error was not raised:\n" + text);
+                    if (lowerBound >= 3) {
+                        assertFalse(text.contains("upper diagonal count"),
+                                () -> "step " + at + ": the lower bound is checked first:\n" + text);
+                    }
+                    nativeOps.clearLastError();
+                    badSteps++;
+                    continue;
+                }
+                final float[] expected = values.clone();
+                for (int k = 0; k < expected.length; ++k) {
+                    int row = (k / 4) % 3, col = k % 4;
+                    if ((lowerBound >= 0 && row - col > lowerBound) || (upperBound >= 0 && col - row > upperBound)) {
+                        expected[k] = 0;
+                    }
+                }
+                INDArray result = sameDiff.output(feed, OUTPUT).get(OUTPUT);
+                assertNotNull(result, "step " + at + ": no output");
+                assertClose(expected, result.dup('c').toFloatVector(), 0.0f, 0.0f,
+                        "matrix_band_part valid bounds " + lowerBound + ", " + upperBound + " at step " + at);
+            }
+            assertTrue(badSteps > badBounds.length, "the bad steps must cover capture and every bound error on replay");
+            assertTrue(DspPlanAssertions.getTotalGraphReplays(sameDiff) > 0,
+                    "a bound error must not stop the segment from replaying");
+            DspPlanAssertions.assertAllSegmentsCompiledWith(
+                    sameDiff, "vulkan-native", "matrix_band_part bounds");
+            DspPlanAssertions.assertNoSlotBySlotFallback(sameDiff, "matrix_band_part bounds");
+            DspPlanAssertions.assertNoFallbacks(sameDiff, "matrix_band_part bounds");
+        } finally {
+            sameDiff.close();
+        }
+    }
+
+    /** Message and class of {@code thrown} and every cause. */
+    private static String throwableText(Throwable thrown) {
+        StringBuilder text = new StringBuilder();
+        Throwable current = thrown;
+        for (int depth = 0; current != null && depth < 16; depth++) {
+            text.append(current.getClass().getName()).append(": ")
+                    .append(current.getMessage()).append('\n');
+            if (current.getCause() == current) {
+                break;
+            }
+            current = current.getCause();
+        }
+        return text.toString();
+    }
+
+    /** Updates of the NaN max/min case: a NaN in rows 0 and 1 and in row 2's middle element. */
+    private static float[] scatterNanUpdates(int step) {
+        return new float[]{
+                1.0f + step, 2.0f, Float.NaN,
+                Float.NaN, -1.0f, 4.0f - step,
+                -3.0f, Float.NaN, 0.25f,
+                2.5f, -0.5f + step, 7.0f};
+    }
+
+    /**
+     * Non-ND scatter chain (helpers scatter, scatterUpdate): rows naming a target
+     * inside [0, targets) apply in ascending row order, z = z op u in float, one
+     * rounding per step; other rows are skipped.
+     */
+    private static float[] scatterApplyOracle(
+            String op, float[] seed, int[] rowTargets, float[] updates, int slice) {
+        final float[] z = seed.clone();
+        final int targets = seed.length / slice;
+        for (int row = 0; row < rowTargets.length; row++) {
+            final int target = rowTargets[row];
+            if (target < 0 || target >= targets) {
+                continue;
+            }
+            for (int s = 0; s < slice; s++) {
+                final int at = target * slice + s;
+                final float a = z[at];
+                final float u = updates[row * slice + s];
+                switch (op) {
+                    case "scatter_add": case "add": z[at] = a + u; break;
+                    case "scatter_sub": case "sub": z[at] = a - u; break;
+                    case "scatter_mul": case "mul": z[at] = a * u; break;
+                    case "scatter_div": case "div": z[at] = a / u; break;
+                    case "rsub": z[at] = u - a; break;
+                    case "rdiv": z[at] = u / a; break;
+                    case "scatter_max": z[at] = a > u ? a : u; break;
+                    case "scatter_min": z[at] = a < u ? a : u; break;
+                    case "scatter_upd": case "assign": z[at] = u; break;
+                    default: throw new IllegalArgumentException(op);
+                }
+            }
+        }
+        return z;
+    }
+
+    /**
+     * Smallest log2 of the scatter chunk C = 2W any conformant device yields:
+     * W = the largest power of two within maxComputeWorkGroupInvocations,
+     * maxComputeWorkGroupSize[0] and maxComputeSharedMemorySize / 20, and the
+     * Vulkan minimums of those limits (128, 128, 16384 B) give W >= 128.
+     */
+    private static final int SCATTER_MIN_LOG2_CHUNK = 8;
+
+    /**
+     * Captured dispatches of one Vulkan scatter-family op whose rows fit the
+     * smallest conformant chunk (rows <= 256): ONE fused dispatch builds the
+     * (target, row) keys, sorts them in workgroup memory and folds each group
+     * onto the zero/input/in-place seed.
+     */
+    private static long scatterDispatches(int rows) {
+        assertTrue(rows <= (1 << SCATTER_MIN_LOG2_CHUNK),
+                "scatterDispatches(" + rows + ") depends on the device chunk; use scatterLargeDispatches");
+        return 1L;
+    }
+
+    /**
+     * Captured dispatches of the multi-stage scatter plan for a chunk of 2^log2Chunk
+     * entries: [seed] + KEY + LOCAL chunk sort + per bitonic level K above the chunk
+     * one SORT dispatch per half-cleaner of distance >= C plus one LOCAL merge
+     * (K - log2C + 1 dispatches) + FOLD. Rows within one chunk run the single
+     * fused dispatch instead.
+     */
+    private static long scatterLargeDispatches(int rows, int log2Chunk, boolean seedStage) {
+        int log2Length = 0;
+        while ((1L << log2Length) < rows) {
+            log2Length++;
+        }
+        if (log2Length <= log2Chunk) {
+            return 1L;
+        }
+        final long levels = log2Length - log2Chunk;
+        return (seedStage ? 1L : 0L) + 1L + 1L + levels * (levels + 3) / 2 + 1L;
+    }
+
+    /**
+     * Every dispatch count a conformant device can produce for {@code rows}: the
+     * chunk follows device limits the test cannot read, so the count must equal
+     * the plan for one chunk size between the Vulkan minimum and 2^31.
+     */
+    private static LongPredicate scatterAdmissibleDispatches(int rows, boolean seedStage) {
+        return captured -> {
+            for (int log2Chunk = SCATTER_MIN_LOG2_CHUNK; log2Chunk <= 31; log2Chunk++) {
+                if (captured == scatterLargeDispatches(rows, log2Chunk, seedStage)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+    }
+
+    /**
+     * Cross-backend scatter_nd fold (helpers scatterND, FLOAT so AccT = float):
+     * per touched target acc = +0, acc = acc +/- update over the target's rows
+     * in ascending row order, then z = seed + acc (one rounding). Rows whose
+     * target is outside [0, targets) are skipped; untouched targets keep the
+     * seed bit-for-bit.
+     */
+    private static float[] scatterFoldOracle(
+            float[] seed, int[] rowTargets, float[] updates, int slice, boolean subtract) {
+        int targets = seed.length / slice;
+        float[] acc = new float[seed.length];
+        boolean[] touched = new boolean[seed.length];
+        for (int row = 0; row < rowTargets.length; row++) {
+            int target = rowTargets[row];
+            if (target < 0 || target >= targets) {
+                continue;
+            }
+            for (int s = 0; s < slice; s++) {
+                int at = target * slice + s;
+                float update = updates[row * slice + s];
+                acc[at] = subtract ? acc[at] - update : acc[at] + update;
+                touched[at] = true;
+            }
+        }
+        float[] output = seed.clone();
+        for (int i = 0; i < output.length; i++) {
+            if (touched[i]) {
+                output[i] = seed[i] + acc[i];
+            }
+        }
+        return output;
+    }
+
+    @Test
+    void reductionBpLiveAxesReplayEqualExtentsWithoutShapeInference() {
+        for (String name : new String[]{"reduce_sum_bp", "reduce_mean_bp"}) {
+            runStrictSingleDispatch(name + " live equal-sized axes", name,
+                    List.of(new InputSpec("x", new long[]{2, 2}, step -> new float[]{4, 3, 2, 1}),
+                            new InputSpec("g", new long[]{2}, step -> new float[]{10 + step, 20 + step}),
+                            new InputSpec("axis", DataType.INT, new long[]{1},
+                                    step -> new float[]{step % 2 == 0 ? -2 : -1})),
+                    (sd, vars) -> new NamedDynamicOp(name, DataType.FLOAT, sd,
+                            vars.get("x"), vars.get("g"), vars.get("axis")).outputVariable(),
+                    step -> {
+                        float a = 10 + step, b = 20 + step;
+                        if (name.equals("reduce_mean_bp")) { a /= 2; b /= 2; }
+                        return step % 2 == 0 ? new float[]{a, b, a, b} : new float[]{a, a, b, b};
+                    }, DataType.FLOAT, new long[]{2, 2}, 0, 0, false, 2L);
+        }
+    }
+
+    @Test
+    void customRandomReplaysOneDeviceKernelWithTheLiveGenerator() {
+        var rng = Nd4j.getRandom();
+        long oldRoot = rng.rootState(), oldNode = rng.nodeState();
+        try {
+            for (String name : new String[]{"random_normal", "random_exponential", "random_bernoulli", "randomuniform"}) {
+                rng.setStates(0x5DEECE66DL, 0x2545F4914F6CDD1DL);
+                float[][] expected = new float[REPLAY_STEPS][];
+                long[] roots = new long[REPLAY_STEPS], nodes = new long[REPLAY_STEPS];
+                double[] parameters = name.equals("random_normal") ? new double[]{0.5, 1.25}
+                        : name.equals("randomuniform") ? new double[]{-2, 3}
+                        : new double[]{name.equals("random_bernoulli") ? 0.375 : 2.0};
+                runStrictSingleDispatch(name + " live generator", name,
+                        List.of(new InputSpec("shape", DataType.INT, new long[]{1}, step -> {
+                            roots[step] = rng.rootState();
+                            nodes[step] = rng.nodeState();
+                            double[] values = VulkanGeneralOpCoverageTest.nativeRandomOracle(
+                                    name, DataType.FLOAT, roots[step], nodes[step], 9, parameters);
+                            expected[step] = new float[values.length];
+                            for (int i = 0; i < values.length; ++i) expected[step][i] = (float)values[i];
+                            return Nd4j.createFromArray(9);
+                        }, true)),
+                        (sd, vars) -> {
+                            NamedDynamicOp op = new NamedDynamicOp(name, DataType.FLOAT, sd, vars.get("shape"));
+                            op.addTArgument(parameters);
+                            return op.outputVariable();
+                        }, step -> {
+                            assertEquals(roots[step], rng.rootState(), "captured RNG root state");
+                            assertEquals(VulkanGeneralOpCoverageTest.nativeRandomAdvance(nodes[step], 9),
+                                    rng.nodeState(), "captured RNG must advance once");
+                            return expected[step];
+                        }, DataType.FLOAT, new long[]{9},
+                        name.equals("random_bernoulli") || name.equals("randomuniform") ? 0 : 6e-6f,
+                        0, false, 1L);
+            }
+        } finally {
+            rng.setStates(oldRoot, oldNode);
+        }
+    }
+
+    @Test
+    void polygammaReplaysChangedOrdersThroughTwoRealStages() {
+        final float[] expected = {(float)-0.5772156649015329, (float)(Math.PI*Math.PI/6),
+                (float)(-2*1.2020569031595942854), (float)(Math.pow(Math.PI, 4)/15)};
+        runStrictSingleDispatch("polygamma integer orders", "polygamma",
+                List.of(new InputSpec("n", new long[]{4}, step -> new float[]{step%4, (step+1)%4, (step+2)%4, (step+3)%4}),
+                        new InputSpec("x", new long[]{4}, step -> new float[]{1, 1, 1, 1})),
+                (sd, vars) -> new NamedDynamicOp("polygamma", DataType.FLOAT, sd,
+                        vars.get("n"), vars.get("x")).outputVariable(),
+                step -> new float[]{expected[step%4], expected[(step+1)%4], expected[(step+2)%4], expected[(step+3)%4]},
+                DataType.FLOAT, new long[]{4}, 3e-6f, 3e-6f, false, 2L);
     }
 
     private void runStrictMultiOutputSingleDispatch(
@@ -3711,9 +4544,9 @@ public class VulkanKernelEmitterStrictReplayTest {
         assertTrue(outputSpecs.size() > 1,
                 label + ": multi-output helper requires at least two outputs");
         activateSelectedDevice();
-        invokeNative("dspDiagClear", new Class<?>[0]);
-        invokeNative("dspDiagSetCategories", new Class<?>[]{int.class}, -1);
-        invokeNative("dspDiagSetLevel", new Class<?>[]{int.class}, 2);
+        nativeOps.dspDiagClear();
+        nativeOps.dspDiagSetCategories(-1);
+        nativeOps.dspDiagSetLevel(2);
 
         SameDiff sameDiff = SameDiff.create();
         String diagnosticJson;
@@ -3790,8 +4623,7 @@ public class VulkanKernelEmitterStrictReplayTest {
             DspPlanAssertions.assertNoSlotBySlotFallback(sameDiff, label);
             DspPlanAssertions.assertNoFallbacks(sameDiff, label);
 
-            diagnosticJson = (String) invokeNative(
-                    "dspDiagGetJsonReport", new Class<?>[0]);
+            diagnosticJson = nativeOps.dspDiagGetJsonReport();
         } finally {
             sameDiff.close();
         }
@@ -3928,13 +4760,38 @@ public class VulkanKernelEmitterStrictReplayTest {
             float relativeTolerance,
             boolean expectFrozenConstant,
             long expectedDispatches) {
+        runStrictSingleDispatch(label, canonicalOpName, inputSpecs, graphBuilder, oracle,
+                expectedOutputDataType, expectedOutputShape, absoluteTolerance,
+                relativeTolerance, expectFrozenConstant, expectedDispatches, null);
+    }
+
+    /**
+     * As above, but when {@code dispatchAccepts} is non-null the captured dispatch
+     * count is checked against it instead of {@code expectedDispatches} (which must
+     * then be non-zero). Used where the count is derived from device limits the
+     * test cannot read (the scatter chunk size follows the workgroup and shared
+     * memory limits).
+     */
+    private void runStrictSingleDispatch(
+            String label,
+            String canonicalOpName,
+            List<InputSpec> inputSpecs,
+            GraphBuilder graphBuilder,
+            IntFunction<float[]> oracle,
+            DataType expectedOutputDataType,
+            long[] expectedOutputShape,
+            float absoluteTolerance,
+            float relativeTolerance,
+            boolean expectFrozenConstant,
+            long expectedDispatches,
+            LongPredicate dispatchAccepts) {
 
         activateSelectedDevice();
-        invokeNative("dspDiagClear", new Class<?>[0]);
+        nativeOps.dspDiagClear();
         // Enable every category so assertNoFallbacks observes, rather than hides,
         // any compiler/backend fallback event. GRAPH_REPLAY is bit 16.
-        invokeNative("dspDiagSetCategories", new Class<?>[]{int.class}, -1);
-        invokeNative("dspDiagSetLevel", new Class<?>[]{int.class}, 2);
+        nativeOps.dspDiagSetCategories(-1);
+        nativeOps.dspDiagSetLevel(2);
 
         SameDiff sameDiff = SameDiff.create();
         String diagnosticJson;
@@ -3953,6 +4810,12 @@ public class VulkanKernelEmitterStrictReplayTest {
             sameDiff.setDspAutoCompileEnabled(true);
             sameDiff.setDspNativeAutoCompileEnabled(true);
             sameDiff.setDspFallbackToAutoIfTritonUnavailable(false);
+            // The subject is one emitted kernel, not placement. Default placement splits even a
+            // small plan across GPUs by free memory, which adds cross-device input migration
+            // (VulkanMultiDeviceMigrationTest), so keep the plan on the device
+            // activateSelectedDevice() bound.
+            sameDiff.compileDynamicShapePlan(OUTPUT).assignDevices(Collections.singletonMap(
+                    Nd4j.getAffinityManager().getDeviceForCurrentThread(), 1L));
 
             float[] actual = null;
             for (int step = 0; step < REPLAY_STEPS; step++) {
@@ -4011,8 +4874,7 @@ public class VulkanKernelEmitterStrictReplayTest {
             DspPlanAssertions.assertNoSlotBySlotFallback(sameDiff, label);
             DspPlanAssertions.assertNoFallbacks(sameDiff, label);
 
-            diagnosticJson = (String) invokeNative(
-                    "dspDiagGetJsonReport", new Class<?>[0]);
+            diagnosticJson = nativeOps.dspDiagGetJsonReport();
         } finally {
             sameDiff.close();
         }
@@ -4026,6 +4888,11 @@ public class VulkanKernelEmitterStrictReplayTest {
             assertTrue(hasReplayEventWithDispatchCount(diagnosticJson, 0L),
                     () -> label + ": the view-only plan replayed a compute dispatch:\n"
                             + diagnosticJson);
+        } else if (dispatchAccepts != null) {
+            final long captured = jsonLongMetric(diagnosticJson, "num_dispatches");
+            assertTrue(dispatchAccepts.test(captured),
+                    () -> label + ": captured compute-dispatch count " + captured
+                            + " matches no admissible plan:\n" + diagnosticJson);
         } else {
             assertEquals(expectedDispatches, jsonLongMetric(diagnosticJson, "num_dispatches"),
                     () -> label + ": unexpected captured compute-dispatch count:\n"
@@ -4043,40 +4910,11 @@ public class VulkanKernelEmitterStrictReplayTest {
         }
     }
 
-    private static boolean probeMlir(Class<?> bindingsClass)
-            throws ReflectiveOperationException {
-        try {
-            Object value = bindingsClass.getField("HAVE_MLIR").get(null);
-            return value instanceof Number && ((Number) value).intValue() == 1;
-        } catch (NoSuchFieldException missingGeneratedConstant) {
-            try {
-                Method method = bindingsClass.getMethod("isMlirEnabled");
-                return (Boolean) method.invoke(nativeOps);
-            } catch (NoSuchMethodException missingCapabilityMethod) {
-                Object value = bindingsClass.getMethod(
-                        "getConfigIntValue", String.class).invoke(nativeOps, "HAVE_MLIR");
-                return value instanceof Number && ((Number) value).intValue() == 1;
-            }
-        }
-    }
-
     private static void activateSelectedDevice() {
         assertNotNull(nativeOps, "Vulkan NativeOps must be initialized");
-        Object result = invokeNative(
-                "setDevice", new Class<?>[]{int.class}, selectedDeviceId);
-        assertEquals(1, ((Number) result).intValue(),
-                "setDevice(" + selectedDeviceId + ") must succeed");
-    }
-
-    private static Object invokeNative(
-            String methodName, Class<?>[] parameterTypes, Object... arguments) {
-        try {
-            return nativeOps.getClass().getMethod(methodName, parameterTypes)
-                    .invoke(nativeOps, arguments);
-        } catch (ReflectiveOperationException e) {
-            throw new AssertionError(
-                    "Required Vulkan NativeOps method unavailable: " + methodName, e);
-        }
+        assertEquals(1, nativeOps.setDevice(selectedDeviceId),
+                () -> "setDevice(" + selectedDeviceId + ") must succeed: "
+                        + nativeOps.lastErrorMessage());
     }
 
     private static long jsonLongMetric(String json, String key) {
@@ -4390,7 +5228,9 @@ public class VulkanKernelEmitterStrictReplayTest {
             case 12:
                 return (float) Math.tanh(value);
             case 13:
-                return gelu(value);
+                // FUSED_GELU is simdOps::GELU, the sigmoid form (legacy transform 53); the tanh form
+                // (PreciseGELU) is never fused.
+                return fastGelu(value);
             case 14:
                 return (float) Math.exp(value);
             case 15:
@@ -4478,6 +5318,10 @@ public class VulkanKernelEmitterStrictReplayTest {
 
     private static float sigmoid(float value) {
         return (float) (1.0 / (1.0 + Math.exp(-value)));
+    }
+
+    private static float fastGelu(float value) {
+        return value * sigmoid(1.702f * value);
     }
 
     private static float gelu(float value) {
@@ -4711,8 +5555,9 @@ public class VulkanKernelEmitterStrictReplayTest {
                 double value = input[base + column];
                 if (squareAndSum) {
                     accumulator += value * value;
-                } else {
-                    accumulator = Math.max(accumulator, Math.abs(value));
+                } else if (Math.abs(value) > accumulator) {
+                    // ops.h NormMax: sd_max(|opOutput|, |old|), so NaN never wins.
+                    accumulator = Math.abs(value);
                 }
             }
             output[outer] = (float) accumulator;
@@ -4744,9 +5589,15 @@ public class VulkanKernelEmitterStrictReplayTest {
                 if (opName.equals("reduce_prod")) {
                     accumulator *= value;
                 } else if (opName.equals("reduce_max")) {
-                    accumulator = Math.max(accumulator, value);
+                    // ops.h Max: sd_max(opOutput, old) keeps old for NaN and for
+                    // a zero of either sign after the first.
+                    if (value > accumulator) {
+                        accumulator = value;
+                    }
                 } else if (opName.equals("reduce_min")) {
-                    accumulator = Math.min(accumulator, value);
+                    if (value < accumulator) {
+                        accumulator = value;
+                    }
                 } else if (opName.equals("reduce_sum") ||
                         opName.equals("reduce_mean")) {
                     accumulator += value;
@@ -5073,6 +5924,68 @@ public class VulkanKernelEmitterStrictReplayTest {
             output[i] = (float) (start + delta * i);
         }
         return output;
+    }
+
+    /**
+     * range.cpp's three-TArg form: start and delta become FLOAT32 scalars, the helper reads
+     * them as T, and {@code s + i * d} runs through T's operators, each rounding its float
+     * result to T.
+     */
+    private static float[] rangeStorageOracle(
+            DataType type, double start, double delta, int steps) {
+        float s = narrowToStorage(type, (float) start);
+        float d = narrowToStorage(type, (float) delta);
+        float[] output = new float[steps];
+        for (int i = 0; i < steps; i++) {
+            float product = narrowToStorage(type, (float) i * d);
+            output[i] = narrowToStorage(type, s + product);
+        }
+        return output;
+    }
+
+    /** NDArray::linspace: {@code start + step * e} in double, narrowed through float to T. */
+    private static float[] linSpaceStorageOracle(
+            DataType type, double start, double end, int steps) {
+        float[] output = new float[steps];
+        double increment = steps == 1 ? 0.0 : (end - start) / (steps - 1.0);
+        for (int i = 0; i < steps; i++) {
+            output[i] = narrowToStorage(type, (float) (start + increment * i));
+        }
+        return output;
+    }
+
+    /** The float16(float) / bfloat16(float) round-to-nearest-even narrowing; FLOAT is the identity. */
+    private static float narrowToStorage(DataType type, float value) {
+        switch (type) {
+            case FLOAT:
+                return value;
+            case HALF:
+                return roundToBinaryFormat(value, 10, -14, 15);
+            case BFLOAT16:
+                return roundToBinaryFormat(value, 7, -126, 127);
+            default:
+                throw new IllegalArgumentException("Not a floating storage type: " + type);
+        }
+    }
+
+    /**
+     * Round {@code value} to nearest-even in a binary format with {@code mantissaBits}
+     * explicit significand bits, minimum normal exponent {@code minExponent} (below it the
+     * quantum stays fixed, giving subnormals) and maximum exponent {@code maxExponent}.
+     */
+    private static float roundToBinaryFormat(
+            float value, int mantissaBits, int minExponent, int maxExponent) {
+        if (value == 0.0f || Float.isNaN(value) || Float.isInfinite(value)) {
+            return value;
+        }
+        int exponent = Math.max(Math.getExponent(value), minExponent);
+        double quantum = Math.scalb(1.0, exponent - mantissaBits);
+        // value / quantum and the product below are exact; Math.rint rounds half to even.
+        double rounded = Math.rint(value / quantum) * quantum;
+        if (Math.abs(rounded) >= Math.scalb(1.0, maxExponent + 1)) {
+            return value > 0.0f ? Float.POSITIVE_INFINITY : Float.NEGATIVE_INFINITY;
+        }
+        return (float) rounded;
     }
 
     private static float[] triuOracle(

@@ -27,6 +27,10 @@
 #define SD_ACCELERATE_VERSION_PROVIDER_H
 
 #include <helpers/HelperVersionRegistry.h>
+#include <cstdio>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 
 #ifdef HAVE_ACCELERATE
 #include <Accelerate/Accelerate.h>
@@ -74,24 +78,13 @@ class SD_LIB_EXPORT AccelerateVersionProvider {
    * Get macOS version (Accelerate version is tied to OS)
    */
   static HelperVersion getMacOSVersion() {
-#ifdef HAVE_ACCELERATE
-#if defined(__APPLE__)
-#if __MAC_OS_X_VERSION_MIN_REQUIRED >= 150000
-    return HelperVersion(15, 0, 0);
-#elif __MAC_OS_X_VERSION_MIN_REQUIRED >= 140000
-    return HelperVersion(14, 0, 0);
-#elif __MAC_OS_X_VERSION_MIN_REQUIRED >= 130000
-    return HelperVersion(13, 0, 0);
-#elif __MAC_OS_X_VERSION_MIN_REQUIRED >= 120000
-    return HelperVersion(12, 0, 0);
-#elif __MAC_OS_X_VERSION_MIN_REQUIRED >= 110000
-    return HelperVersion(11, 0, 0);
-#else
-    return HelperVersion(10, 15, 0);
-#endif
-#else
-    return HelperVersion(0, 0, 0);
-#endif
+#if defined(HAVE_ACCELERATE) && defined(__APPLE__)
+    char version[64] = {};
+    size_t length = sizeof(version);
+    int major = 0, minor = 0, patch = 0;
+    if (sysctlbyname("kern.osproductversion", version, &length, nullptr, 0) != 0 ||
+        std::sscanf(version, "%d.%d.%d", &major, &minor, &patch) < 2) return HelperVersion(0, 0, 0);
+    return HelperVersion(major, minor, patch);
 #else
     return HelperVersion(0, 0, 0);
 #endif

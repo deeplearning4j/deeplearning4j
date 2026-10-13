@@ -27,50 +27,59 @@ namespace sd {
 namespace ops {
 namespace helpers {
 
-template <typename T>
-static void perLayerEmbedding_(LaunchContext* context,
-                                NDArray* hiddenStates,
+// Out-of-range token ids are CLAMPED to [0, vocabSize - 1] (the cross-backend gather-family
+// contract; identical to helpers/cuda/per_layer_embedding.cu). Negative ids are not wrapped.
+static SD_INLINE LongType clampTokenRow(const LongType v, const LongType vocabSize) {
+  return v < 0 ? 0 : (v >= vocabSize ? vocabSize - 1 : v);
+}
+
+template <typename T, typename I>
+static void perLayerEmbedding_(NDArray* hiddenStates,
                                 NDArray* pleWeight,
                                 NDArray* tokenIds,
                                 NDArray* output,
                                 double scale) {
-  auto batch = hiddenStates->sizeAt(0);
-  auto seqLen = hiddenStates->sizeAt(1);
-  auto hiddenDim = hiddenStates->sizeAt(2);
+  const LongType batch = hiddenStates->sizeAt(0);
+  const LongType seqLen = hiddenStates->sizeAt(1);
+  const LongType hiddenDim = hiddenStates->sizeAt(2);
+  const LongType vocabSize = pleWeight->sizeAt(0);
 
+  const LongType totalPositions = batch * seqLen;
+  if (totalPositions == 0 || hiddenDim == 0) return;
+
+  // bufferAsT() is already shifted to each view's base: only stride-derived relative offsets below.
   const T* hiddenBuf = hiddenStates->bufferAsT<T>();
   const T* pleBuf = pleWeight->bufferAsT<T>();
+  const I* tokenBuf = tokenIds->bufferAsT<I>();
   T* outBuf = output->bufferAsT<T>();
 
-  auto hiddenStride0 = hiddenStates->strideAt(0);
-  auto hiddenStride1 = hiddenStates->strideAt(1);
-  auto hiddenStride2 = hiddenStates->strideAt(2);
+  const LongType hiddenStride0 = hiddenStates->strideAt(0);
+  const LongType hiddenStride1 = hiddenStates->strideAt(1);
+  const LongType hiddenStride2 = hiddenStates->strideAt(2);
 
-  auto pleStride0 = pleWeight->strideAt(0);
-  auto pleStride1 = pleWeight->strideAt(1);
+  const LongType pleStride0 = pleWeight->strideAt(0);
+  const LongType pleStride1 = pleWeight->strideAt(1);
 
-  auto outStride0 = output->strideAt(0);
-  auto outStride1 = output->strideAt(1);
-  auto outStride2 = output->strideAt(2);
+  const LongType tokenStride0 = tokenIds->strideAt(0);
+  const LongType tokenStride1 = tokenIds->strideAt(1);
 
-  T scaleT = static_cast<T>(scale);
+  const LongType outStride0 = output->strideAt(0);
+  const LongType outStride1 = output->strideAt(1);
+  const LongType outStride2 = output->strideAt(2);
 
-  auto tokenStride0 = tokenIds->strideAt(0);
-  auto tokenStride1 = tokenIds->strideAt(1);
-
-  auto totalPositions = batch * seqLen;
+  const T scaleT = static_cast<T>(scale);
 
   auto func = PRAGMA_THREADS_FOR {
-    for (auto pos = start; pos < stop; pos++) {
-      auto b = pos / seqLen;
-      auto s = pos % seqLen;
+    for (auto pos = start; pos < stop; pos += increment) {
+      const LongType b = pos / seqLen;
+      const LongType s = pos % seqLen;
 
-      // Use the two-index e<> accessor for correct strided element access
-      auto tokenId = tokenIds->e<LongType>(b, s);
+      const LongType tokenRow =
+          clampTokenRow(static_cast<LongType>(tokenBuf[b * tokenStride0 + s * tokenStride1]), vocabSize);
 
-      auto hiddenBase = b * hiddenStride0 + s * hiddenStride1;
-      auto outBase = b * outStride0 + s * outStride1;
-      auto pleBase = tokenId * pleStride0;
+      const LongType hiddenBase = b * hiddenStride0 + s * hiddenStride1;
+      const LongType outBase = b * outStride0 + s * outStride1;
+      const LongType pleBase = tokenRow * pleStride0;
 
       PRAGMA_OMP_SIMD
       for (LongType d = 0; d < hiddenDim; d++) {
@@ -90,9 +99,9 @@ void perLayerEmbedding(LaunchContext* context,
                         NDArray* output,
                         double scale) {
   NDArray::preparePrimaryUse({output}, {hiddenStates, pleWeight, tokenIds});
-  BUILD_SINGLE_SELECTOR(hiddenStates->dataType(), perLayerEmbedding_,
-                         (context, hiddenStates, pleWeight, tokenIds, output, scale),
-                         SD_FLOAT_TYPES);
+  BUILD_DOUBLE_SELECTOR(hiddenStates->dataType(), tokenIds->dataType(), perLayerEmbedding_,
+                        (hiddenStates, pleWeight, tokenIds, output, scale),
+                        SD_FLOAT_TYPES, SD_INDEXING_TYPES);
   NDArray::registerPrimaryUse({output}, {hiddenStates, pleWeight, tokenIds});
 }
 

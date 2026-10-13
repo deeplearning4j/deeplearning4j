@@ -19,11 +19,17 @@
 #include <ops/declarable/helpers/kv_scatter.h>
 #include <array/NDArray.h>
 #include <helpers/DebugHelper.h>
+#include <helpers/PointersManager.h>
 #include <execution/cuda/LaunchDims.h>
 #include <memory/cuda/CudaMemoryPool.h>
 #include <graph/DspDiagnostics.h>
+#include <array/DataTypeUtils.h>
 #include <cuda_runtime.h>
+#include <cstdint>
+#include <mutex>
+#include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace sd {
 namespace ops {
@@ -144,15 +150,89 @@ SD_KERNEL void kvScatterBatchedKernel(const KvScatterEntry* __restrict__ entries
     }
 }
 
-// Pre-allocated device buffers for static-position KV scatter — avoids
-// cudaMallocAsync/cudaFreeAsync per decode step. Grow-only pattern.
-static thread_local KvScatterEntry* tl_staticEntries = nullptr;
-static thread_local int* tl_staticOffsets = nullptr;
-static thread_local int tl_staticCachedCapacity = 0;
+// Device copies of a batched-scatter call's entry table and slice offsets.
+//
+// Eager execution reuses grow-only thread-local tables (no per-step allocation) homed on the
+// stream/device that first used them: a re-upload on that stream is ordered after the previous
+// call's kernel, and a regrow frees the old tables stream-ordered on that same stream.
+// A call on any other stream/device, or under CUDA graph capture, uploads through
+// PointersManager::replicatePointer instead. That path stages the host tables (pinned ring when
+// eager; capture host workspace under capture, so the recorded H2D never reads a dead host
+// vector) and owns the device copies for exactly as long as the kernel / captured graph needs
+// them, so a later regrow can never free a table that a captured graph still references and a
+// second stream can never overwrite a table an in-flight kernel is reading.
+template <typename Entry>
+struct KvScatterTables {
+    Entry* entries = nullptr;
+    int* offsets = nullptr;
+    int capacity = 0;
+    cudaStream_t stream = nullptr;
+    int device = -1;
+};
+
+// SWEPT for the thread-exit CUDA-call-in-destructor hazard (see
+// helpers/cuda/ThreadCudaHandleRetirement.h): KvScatterTables has no custom destructor — a plain
+// aggregate of raw pointers/scalars. The implicit destructor at thread exit touches no CUDA API;
+// an unconsumed table's device pointers just leak silently. Safe as-is; no retire-pattern fix
+// needed.
+static thread_local KvScatterTables<KvScatterEntry> tl_staticTables;
+
+template <typename Entry>
+static void uploadKvScatterTables(KvScatterTables<Entry>& cache, PointersManager& manager,
+                                  cudaStream_t* stream, const Entry* entries,
+                                  const std::vector<int>& offsets, int numEntries,
+                                  const Entry*& dEntries, const int*& dOffsets, const char* what) {
+    const size_t entryBytes = static_cast<size_t>(numEntries) * sizeof(Entry);
+    const size_t offsetBytes = static_cast<size_t>(numEntries + 1) * sizeof(int);
+    const int deviceId = sd::AffinityManager::currentDeviceId();
+    const bool homedHere = cache.entries == nullptr || (cache.stream == *stream && cache.device == deviceId);
+
+    if (DebugHelper::inGraphCapture(stream) || !homedHere) {
+        dEntries = reinterpret_cast<const Entry*>(manager.replicatePointer(entries, entryBytes));
+        dOffsets = reinterpret_cast<const int*>(manager.replicatePointer(offsets.data(), offsetBytes));
+        return;
+    }
+
+    if (numEntries > cache.capacity) {
+        auto& pool = sd::memory::CudaMemoryPool::getInstance();
+        if (cache.entries != nullptr) pool.free(cache.entries, cache.device, cache.stream);
+        if (cache.offsets != nullptr) pool.free(cache.offsets, cache.device, cache.stream);
+        cache = KvScatterTables<Entry>();
+        auto newEntries = reinterpret_cast<Entry*>(pool.allocate(entryBytes, deviceId, *stream));
+        auto newOffsets = reinterpret_cast<int*>(pool.allocate(offsetBytes, deviceId, *stream));
+        if (newEntries == nullptr || newOffsets == nullptr) {
+            if (newEntries != nullptr) pool.free(newEntries, deviceId, *stream);
+            if (newOffsets != nullptr) pool.free(newOffsets, deviceId, *stream);
+            std::string msg = std::string(what) + ": cannot allocate device scatter tables";
+            THROW_EXCEPTION(msg.c_str());
+        }
+        cache.entries = newEntries;
+        cache.offsets = newOffsets;
+        cache.capacity = numEntries;
+        cache.stream = *stream;
+        cache.device = deviceId;
+    }
+
+    // Pageable H2D: CUDA consumes the host source before returning, so the caller's entry
+    // vector and the local offsets vector may be released immediately.
+    auto status = sd::memory::CudaMemoryPool::memcpyAsync(cache.entries, entries, entryBytes,
+                                                          cudaMemcpyHostToDevice, *stream);
+    if (status == cudaSuccess) {
+        status = sd::memory::CudaMemoryPool::memcpyAsync(cache.offsets, offsets.data(), offsetBytes,
+                                                         cudaMemcpyHostToDevice, *stream);
+    }
+    if (status != cudaSuccess) {
+        std::string msg = std::string(what) + ": scatter table upload failed: " + cudaGetErrorString(status);
+        THROW_EXCEPTION(msg.c_str());
+    }
+    dEntries = cache.entries;
+    dOffsets = cache.offsets;
+}
 
 template <typename T>
-static void kvScatterBatchedCudaLauncher(const cudaStream_t* stream,
+static void kvScatterBatchedCudaLauncher(LaunchContext* context,
                                           const KvScatterEntry* entries, int numEntries) {
+    cudaStream_t* stream = context->getCudaStream();
     // Compute prefix sums of slice counts (on host, then copy to device)
     std::vector<int> offsets(numEntries + 1);
     offsets[0] = 0;
@@ -161,150 +241,445 @@ static void kvScatterBatchedCudaLauncher(const cudaStream_t* stream,
     }
     int totalSlices = offsets[numEntries];
 
-    // Reuse pre-allocated device buffers (grow-only)
-    if (numEntries > tl_staticCachedCapacity) {
-        int deviceId = sd::AffinityManager::currentDeviceId();
-        if (tl_staticEntries != nullptr) sd::memory::CudaMemoryPool::getInstance().free(tl_staticEntries, deviceId, *stream);
-        if (tl_staticOffsets != nullptr) sd::memory::CudaMemoryPool::getInstance().free(tl_staticOffsets, deviceId, *stream);
-        tl_staticEntries = reinterpret_cast<KvScatterEntry*>(
-            sd::memory::CudaMemoryPool::getInstance().allocate(numEntries * sizeof(KvScatterEntry), deviceId, *stream));
-        tl_staticOffsets = reinterpret_cast<int*>(
-            sd::memory::CudaMemoryPool::getInstance().allocate((numEntries + 1) * sizeof(int), deviceId, *stream));
-        tl_staticCachedCapacity = numEntries;
-    }
-
-    cudaMemcpyAsync(tl_staticEntries, entries, numEntries * sizeof(KvScatterEntry),
-                    cudaMemcpyHostToDevice, *stream);
-    cudaMemcpyAsync(tl_staticOffsets, offsets.data(), (numEntries + 1) * sizeof(int),
-                    cudaMemcpyHostToDevice, *stream);
+    PointersManager manager(context, "kvScatterBatched");
+    const KvScatterEntry* dEntries = nullptr;
+    const int* dOffsets = nullptr;
+    uploadKvScatterTables(tl_staticTables, manager, stream, entries, offsets, numEntries,
+                          dEntries, dOffsets, "kvScatterBatched");
 
     dim3 launchDims = getLaunchDims("kv_scatter");
     kvScatterBatchedKernel<T><<<totalSlices, launchDims.y, launchDims.z, *stream>>>(
-        tl_staticEntries, tl_staticOffsets, numEntries, totalSlices);
+        dEntries, dOffsets, numEntries, totalSlices);
 
     DebugHelper::checkGlobalErrorCode("kvScatterBatched kernel failed");
 }
 
-BUILD_SINGLE_TEMPLATE(void kvScatterBatchedCudaLauncher, (const cudaStream_t* stream, const KvScatterEntry* entries, int numEntries), SD_FLOAT_TYPES);
+BUILD_SINGLE_TEMPLATE(void kvScatterBatchedCudaLauncher, (LaunchContext* context, const KvScatterEntry* entries, int numEntries), SD_FLOAT_TYPES);
 
 void kvScatterBatched(const KvScatterEntry* entries, int numEntries,
                        DataType dtype, LaunchContext* context) {
     if (numEntries == 0) return;
 
-    auto stream = context->getCudaStream();
-
     BUILD_SINGLE_SELECTOR(dtype, kvScatterBatchedCudaLauncher,
-                          (stream, entries, numEntries),
+                          (context, entries, numEntries),
                           SD_FLOAT_TYPES);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// Dynamic-position batched KV scatter: cachePos read from device-side int64 ptr
+// Checked KV scatter at a device-resident cache position
 // ═══════════════════════════════════════════════════════════════════════════════
+//
+// The position is a caller-owned device INT64 scalar that only the device reads
+// and advances: the scatter kernel range-checks it against each static cache's
+// sequence length and, instead of writing out of bounds, records the first
+// failure in a sticky device status record (see KV_SCATTER_STATUS_WORDS). The
+// advance is a one-thread kernel on the same stream. The pair table travels BY
+// VALUE as a kernel parameter, so a step uploads nothing and the launches are
+// capture-safe.
 
-/**
- * Batched dynamic-position kernel: reads cachePos from a shared device pointer.
- *
- * Grid: total_slices = sum(entries[i].heads) across all entries
- * Block: 256 threads, grid-stride over dim
- *
- * The position value (*kvPosPtr) is read once per block from the shared device
- * scalar. Because the kernel dereferences the pointer at runtime, CUDA graph
- * capture bakes the pointer ADDRESS (stable) into the graph — not the value.
- * Between replays the caller updates *kvPosPtr via cudaMemcpyAsync and replays
- * the same graph with the new position.
- */
-template <typename T>
-SD_KERNEL void kvScatterDynBatchedKernel(const KvScatterDynEntry* __restrict__ entries,
-                                           const int* __restrict__ entrySliceOffsets,
-                                           int numEntries,
-                                           int totalSlices) {
-    int globalSlice = blockIdx.x;
-    if (globalSlice >= totalSlices) return;
+using sd::memory::CudaMemoryPool;
 
-    // Binary search for the entry this block belongs to
-    int lo = 0, hi = numEntries - 1;
-    while (lo < hi) {
-        int mid = (lo + hi) / 2;
-        if (entrySliceOffsets[mid + 1] <= globalSlice) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
+namespace {
+
+constexpr int KV_CHECKED_MAX_PAIRS = 24;
+
+struct KvCheckedPair {
+  const void* src;
+  void* dst;
+  LongType heads;
+  LongType rows;  // batch * heads
+  LongType dim;
+  LongType lastPos;
+  LongType dstSeqLen;
+  LongType srcStride[4];
+  LongType dstStride[4];
+};
+
+struct KvCheckedBatch {
+  KvCheckedPair pairs[KV_CHECKED_MAX_PAIRS];
+  int count;
+};
+
+// Kernel parameters are limited to 4 KiB: the batch plus the position/status pointers.
+static_assert(sizeof(KvCheckedBatch) + 2 * sizeof(void*) <= 4096,
+              "KvCheckedBatch must fit the CUDA kernel parameter limit");
+
+template <typename W>
+SD_KERNEL void kvScatterCheckedKernel(KvCheckedBatch batch, const LongType* __restrict__ position,
+                                      int32_t* __restrict__ status) {
+  const int pairIndex = static_cast<int>(blockIdx.y);
+  if (pairIndex >= batch.count) return;
+  const KvCheckedPair& p = batch.pairs[pairIndex];
+  const LongType pos = *position;
+  if (pos < 0 || pos >= p.dstSeqLen) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+      if (atomicCAS(reinterpret_cast<int*>(status), 0, static_cast<int>(KV_SCATTER_STATUS_POSITION_OUT_OF_RANGE)) ==
+          0) {
+        const auto upos = static_cast<unsigned long long>(pos);
+        const auto ulim = static_cast<unsigned long long>(p.dstSeqLen);
+        status[1] = static_cast<int32_t>(static_cast<uint32_t>(upos & 0xffffffffull));
+        status[2] = static_cast<int32_t>(static_cast<uint32_t>(upos >> 32));
+        status[3] = static_cast<int32_t>(static_cast<uint32_t>(ulim & 0xffffffffull));
+        status[4] = static_cast<int32_t>(static_cast<uint32_t>(ulim >> 32));
+      }
     }
-    int entryIdx = lo;
-    const KvScatterDynEntry& e = entries[entryIdx];
-
-    // Read cachePos dynamically from device pointer (address is stable across replays)
-    LongType cachePos = *e.kvPosPtr;
-
-    int localSlice = globalSlice - entrySliceOffsets[entryIdx];
-    auto h = static_cast<LongType>(localSlice);
-
-    auto srcOffset = h * e.srcSeqLen * e.dim + e.lastPos * e.dim;
-    auto dstOffset = h * e.dstSeqLen * e.dim + cachePos * e.dim;
-
-    auto* src = reinterpret_cast<const T*>(e.srcPtr);
-    auto* dst = reinterpret_cast<T*>(e.dstPtr);
-
-    for (LongType d = threadIdx.x; d < e.dim; d += blockDim.x) {
-        dst[dstOffset + d] = src[srcOffset + d];
-    }
+    return;
+  }
+  const W* src = reinterpret_cast<const W*>(p.src);
+  W* dst = reinterpret_cast<W*>(p.dst);
+  const LongType total = p.rows * p.dim;
+  const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+  for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; i < total; i += step) {
+    const LongType d = i % p.dim;
+    const LongType row = i / p.dim;
+    const LongType b = row / p.heads;
+    const LongType h = row % p.heads;
+    dst[b * p.dstStride[0] + h * p.dstStride[1] + pos * p.dstStride[2] + d * p.dstStride[3]] =
+        src[b * p.srcStride[0] + h * p.srcStride[1] + p.lastPos * p.srcStride[2] + d * p.srcStride[3]];
+  }
 }
 
-// Pre-allocated device buffers for KV scatter — avoids cudaMallocAsync/cudaFreeAsync
-// per decode step. Grow-only: reallocated when numEntries exceeds cached capacity.
-static thread_local KvScatterDynEntry* tl_dEntries = nullptr;
-static thread_local int* tl_dOffsets = nullptr;
-static thread_local int tl_cachedCapacity = 0;
-
-template <typename T>
-static void kvScatterDynBatchedCudaLauncher(const cudaStream_t* stream,
-                                             const KvScatterDynEntry* entries,
-                                             int numEntries) {
-    // Compute prefix sums of slice counts (on host, then copy to device)
-    std::vector<int> offsets(numEntries + 1);
-    offsets[0] = 0;
-    for (int i = 0; i < numEntries; i++) {
-        offsets[i + 1] = offsets[i] + static_cast<int>(entries[i].heads);
-    }
-    int totalSlices = offsets[numEntries];
-
-    // Reuse pre-allocated device buffers (grow-only)
-    if (numEntries > tl_cachedCapacity) {
-        int deviceId = sd::AffinityManager::currentDeviceId();
-        if (tl_dEntries != nullptr) sd::memory::CudaMemoryPool::getInstance().free(tl_dEntries, deviceId, *stream);
-        if (tl_dOffsets != nullptr) sd::memory::CudaMemoryPool::getInstance().free(tl_dOffsets, deviceId, *stream);
-        tl_dEntries = reinterpret_cast<KvScatterDynEntry*>(
-            sd::memory::CudaMemoryPool::getInstance().allocate(numEntries * sizeof(KvScatterDynEntry), deviceId, *stream));
-        tl_dOffsets = reinterpret_cast<int*>(
-            sd::memory::CudaMemoryPool::getInstance().allocate((numEntries + 1) * sizeof(int), deviceId, *stream));
-        tl_cachedCapacity = numEntries;
-    }
-
-    cudaMemcpyAsync(tl_dEntries, entries, numEntries * sizeof(KvScatterDynEntry),
-                    cudaMemcpyHostToDevice, *stream);
-    cudaMemcpyAsync(tl_dOffsets, offsets.data(), (numEntries + 1) * sizeof(int),
-                    cudaMemcpyHostToDevice, *stream);
-
-    dim3 launchDims = getLaunchDims("kv_scatter");
-    kvScatterDynBatchedKernel<T><<<totalSlices, launchDims.y, launchDims.z, *stream>>>(
-        tl_dEntries, tl_dOffsets, numEntries, totalSlices);
-
-    DebugHelper::checkGlobalErrorCode("kvScatterDynBatched kernel failed");
+SD_KERNEL void kvScatterAdvanceKernel(LongType* position) {
+  if (blockIdx.x == 0 && threadIdx.x == 0) *position += 1;
 }
 
-BUILD_SINGLE_TEMPLATE(void kvScatterDynBatchedCudaLauncher, (const cudaStream_t* stream, const KvScatterDynEntry* entries, int numEntries), SD_FLOAT_TYPES);
+void kvCheckCuda(cudaError_t status, const char* what) {
+  if (status != cudaSuccess) {
+    throw std::runtime_error(std::string("kv_scatter: ") + what + " failed: " + cudaGetErrorString(status));
+  }
+}
 
-void kvScatterDynBatched(const KvScatterDynEntry* entries, int numEntries,
-                          DataType dtype, LaunchContext* context) {
-    if (numEntries == 0) return;
+KvCheckedPair kvCheckedPairFor(NDArray* staticBuf, NDArray* present) {
+  KvCheckedPair p{};
+  p.src = present->specialBuffer();
+  p.dst = staticBuf->specialBuffer();
+  p.heads = present->sizeAt(1);
+  p.rows = present->sizeAt(0) * p.heads;
+  p.dim = present->sizeAt(3);
+  p.lastPos = present->sizeAt(2) - 1;
+  p.dstSeqLen = staticBuf->sizeAt(2);
+  for (int i = 0; i < 4; ++i) {
+    p.srcStride[i] = present->strideAt(i);
+    p.dstStride[i] = staticBuf->strideAt(i);
+  }
+  return p;
+}
 
-    auto stream = context->getCudaStream();
+template <typename W>
+void kvLaunchCheckedChunk(const KvCheckedBatch& batch, LongType maxElements, const LongType* position,
+                          int32_t* status, cudaStream_t stream) {
+  dim3 launchDims = getLaunchDims("kv_scatter");
+  if (maxElements <= 0 || batch.count <= 0) return;
+  if (launchDims.x == 0 || launchDims.x > 2147483647u || launchDims.y == 0 || launchDims.y > 1024) {
+    THROW_EXCEPTION("kv_scatter: invalid registered grid/block dimensions");
+  }
+  const LongType threads = static_cast<LongType>(launchDims.y);
+  LongType blocks = 1 + (maxElements - 1) / threads;
+  if (blocks > launchDims.x) blocks = launchDims.x;
+  dim3 grid(static_cast<unsigned int>(blocks), static_cast<unsigned int>(batch.count), 1);
+  kvScatterCheckedKernel<W><<<grid, static_cast<unsigned int>(threads), 0, stream>>>(batch, position, status);
+  if (!DebugHelper::inGraphCapture(&stream)) kvCheckCuda(cudaGetLastError(), "checked scatter launch");
+}
 
-    BUILD_SINGLE_SELECTOR(dtype, kvScatterDynBatchedCudaLauncher,
-                          (stream, entries, numEntries),
-                          SD_FLOAT_TYPES);
+// Pairs are grouped by element size (the copy is a raw word move) and chunked
+// KV_CHECKED_MAX_PAIRS per launch. Every launch reads the same position, so the
+// whole step scatters at one position before the advance runs.
+void kvLaunchChecked(const LongType* position, int32_t* status, NDArray** statics, NDArray** presents,
+                     int numPairs, cudaStream_t stream) {
+  const size_t widths[4] = {1, 2, 4, 8};
+  for (size_t width : widths) {
+    KvCheckedBatch batch{};
+    LongType maxElements = 0;
+    auto flush = [&]() {
+      if (batch.count == 0) return;
+      switch (width) {
+        case 1: kvLaunchCheckedChunk<uint8_t>(batch, maxElements, position, status, stream); break;
+        case 2: kvLaunchCheckedChunk<uint16_t>(batch, maxElements, position, status, stream); break;
+        case 4: kvLaunchCheckedChunk<uint32_t>(batch, maxElements, position, status, stream); break;
+        default: kvLaunchCheckedChunk<unsigned long long>(batch, maxElements, position, status, stream); break;
+      }
+      batch.count = 0;
+      maxElements = 0;
+    };
+    for (int i = 0; i < numPairs; ++i) {
+      if (DataTypeUtils::sizeOf(statics[i]->dataType()) != width) continue;
+      batch.pairs[batch.count] = kvCheckedPairFor(statics[i], presents[i]);
+      const LongType elements = batch.pairs[batch.count].rows * batch.pairs[batch.count].dim;
+      if (elements > maxElements) maxElements = elements;
+      if (++batch.count == KV_CHECKED_MAX_PAIRS) flush();
+    }
+    flush();
+  }
+}
+
+void kvLaunchAdvance(LongType* position, cudaStream_t stream) {
+  const dim3 dims = getLaunchDims("kv_scatter_advance");
+  // Exactly one invocation changes the shared counter, independent of tuning.
+  if (dims.x == 0 || dims.x > 2147483647u || dims.y == 0 || dims.y > 1024 || dims.z != 0) {
+    THROW_EXCEPTION("kv_scatter_advance: invalid registered launch dimensions");
+  }
+  kvScatterAdvanceKernel<<<dims.x, dims.y, 0, stream>>>(position);
+  if (!DebugHelper::inGraphCapture(&stream)) kvCheckCuda(cudaGetLastError(), "position advance launch");
+}
+
+bool kvStreamCapturing(cudaStream_t stream) {
+  cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+  kvCheckCuda(cudaStreamIsCapturing(stream, &capture), "capture status query");
+  return capture != cudaStreamCaptureStatusNone;
+}
+
+}  // namespace
+
+void kvScatterDynamic(NDArray* position, NDArray* status, NDArray** statics, NDArray** presents, int numPairs,
+                      LaunchContext* context) {
+  if (numPairs <= 0) return;
+  std::vector<NDArray*> writes(statics, statics + numPairs);
+  writes.push_back(status);
+  std::vector<NDArray*> reads(presents, presents + numPairs);
+  reads.push_back(position);
+  // Statics are partially written: a host-dirty static must reach the device first.
+  NDArray::prepareSpecialUse(writes, reads, true);
+  kvLaunchChecked(reinterpret_cast<const LongType*>(position->specialBuffer()),
+                  reinterpret_cast<int32_t*>(status->specialBuffer()), statics, presents, numPairs,
+                  *context->getCudaStream());
+  NDArray::registerSpecialUse(writes, reads);
+}
+
+void kvScatterAdvance(NDArray* position, LaunchContext* context) {
+  NDArray::prepareSpecialUse({position}, {}, true);
+  kvLaunchAdvance(reinterpret_cast<LongType*>(position->specialBuffer()), *context->getCudaStream());
+  NDArray::registerSpecialUse({position}, {});
+}
+
+// ── Plan-owned runtime ──────────────────────────────────────────────────────────
+//
+// Owns the device status record, a pinned host mirror of it and the events
+// that publish it without a host wait. A step publishes the status (async D2H
+// + event) only when the previous publish has completed; because the device
+// record is sticky until reset, a skipped publish delays — never loses — a
+// failure. Poll is a cudaEventQuery. Read is the only host wait.
+struct KvScatterRuntime {
+  LongType* position = nullptr;
+  int deviceId = -1;
+  int32_t* statusDevice = nullptr;
+  void* pinned = nullptr;
+  int32_t* statusHost = nullptr;
+  LongType* positionHost = nullptr;
+  LongType* resetHost = nullptr;
+  cudaEvent_t statusEvent = nullptr;
+  cudaEvent_t resetEvent = nullptr;
+  cudaEvent_t doneEvent = nullptr;
+  cudaStream_t lastStream = nullptr;
+  bool statusPending = false;
+  bool resetPending = false;
+  bool doneRecorded = false;
+  KvScatterStatusReport last;
+  std::mutex mutex;
+};
+
+namespace {
+
+constexpr size_t KV_STATUS_BYTES = sizeof(int32_t) * KV_SCATTER_STATUS_WORDS;
+
+void kvRecordDone(KvScatterRuntime* rt, cudaStream_t stream) {
+  if (kvStreamCapturing(stream)) return;
+  kvCheckCuda(cudaEventRecord(rt->doneEvent, stream), "completion event record");
+  rt->doneRecorded = true;
+  rt->lastStream = stream;
+}
+
+// Every control/scatter call may arrive on a different stream. Order its
+// accesses after the runtime's last writer without a host wait. This also
+// protects the single pinned mirror against overlapping cross-stream copies.
+void kvOrderRuntime(KvScatterRuntime* rt, cudaStream_t stream) {
+  if (rt->doneRecorded && rt->lastStream != stream) {
+    kvCheckCuda(cudaStreamWaitEvent(stream, rt->doneEvent, 0), "runtime writer dependency");
+  }
+}
+
+// Consume a completed publish. Returns without blocking while it is in flight.
+void kvConsumePublishLocked(KvScatterRuntime* rt) {
+  if (!rt->statusPending) return;
+  const cudaError_t query = cudaEventQuery(rt->statusEvent);
+  if (query == cudaErrorNotReady) return;
+  kvCheckCuda(query, "status event query");
+  rt->statusPending = false;
+  const KvScatterStatusReport report = kvScatterDecodeStatus(rt->statusHost);
+  if (report.code != KV_SCATTER_STATUS_OK && rt->last.code == KV_SCATTER_STATUS_OK) rt->last = report;
+}
+
+void kvPublishStatusLocked(KvScatterRuntime* rt, cudaStream_t stream) {
+  kvConsumePublishLocked(rt);
+  if (rt->statusPending || kvStreamCapturing(stream)) return;
+  kvCheckCuda(CudaMemoryPool::memcpyAsync(rt->statusHost, rt->statusDevice, KV_STATUS_BYTES,
+                                          cudaMemcpyDeviceToHost, stream),
+              "status publish copy");
+  kvCheckCuda(cudaEventRecord(rt->statusEvent, stream), "status event record");
+  rt->statusPending = true;
+}
+
+void kvReleaseRuntime(KvScatterRuntime* rt) {
+  if (rt->statusEvent != nullptr) cudaEventDestroy(rt->statusEvent);
+  if (rt->resetEvent != nullptr) cudaEventDestroy(rt->resetEvent);
+  if (rt->doneEvent != nullptr) cudaEventDestroy(rt->doneEvent);
+  if (rt->statusDevice != nullptr) CudaMemoryPool::getInstance().free(rt->statusDevice, rt->deviceId);
+  if (rt->pinned != nullptr) CudaMemoryPool::getInstance().freePinnedHost(rt->pinned);
+  delete rt;
+}
+
+}  // namespace
+
+KvScatterRuntime* kvScatterRuntimeCreate(LongType* position, LaunchContext* context, std::string& error,
+                                         const graph::GraphCompilationPolicy& policy) {
+  if (position == nullptr) {
+    error = "kv scatter position pointer is null";
+    return nullptr;
+  }
+  if (reinterpret_cast<uintptr_t>(position) % alignof(LongType) != 0) {
+    error = "kv scatter position pointer is not 8-byte aligned";
+    return nullptr;
+  }
+  const int deviceId = context->getDeviceID();
+  cudaPointerAttributes attributes{};
+  const cudaError_t attrStatus = cudaPointerGetAttributes(&attributes, position);
+  if (attrStatus != cudaSuccess) {
+    cudaGetLastError();
+    error = std::string("kv scatter position pointer is not a CUDA allocation: ") + cudaGetErrorString(attrStatus);
+    return nullptr;
+  }
+  if (attributes.type != cudaMemoryTypeDevice && attributes.type != cudaMemoryTypeManaged) {
+    error = "kv scatter position must be device memory (got memory type " +
+            std::to_string(static_cast<int>(attributes.type)) + ")";
+    return nullptr;
+  }
+  // Managed fallback allocations remain accessible on non-P2P devices through
+  // UVA migration; never exclude them because their allocator device differs.
+  if (attributes.type == cudaMemoryTypeDevice && attributes.device != deviceId) {
+    error = "kv scatter position lives on device " + std::to_string(attributes.device) +
+            " but the plan executes on device " + std::to_string(deviceId);
+    return nullptr;
+  }
+
+  auto* rt = new KvScatterRuntime();
+  rt->position = position;
+  rt->deviceId = deviceId;
+  try {
+    rt->statusDevice =
+        static_cast<int32_t*>(CudaMemoryPool::getInstance().allocateDirect(KV_STATUS_BYTES, deviceId));
+    if (rt->statusDevice == nullptr) throw std::runtime_error("kv_scatter: status record allocation failed");
+    rt->pinned = CudaMemoryPool::getInstance().allocatePinnedHost(64);
+    if (rt->pinned == nullptr) throw std::runtime_error("kv_scatter: pinned status mirror allocation failed");
+    auto* bytes = static_cast<unsigned char*>(rt->pinned);
+    rt->statusHost = reinterpret_cast<int32_t*>(bytes);
+    rt->positionHost = reinterpret_cast<LongType*>(bytes + 32);
+    rt->resetHost = reinterpret_cast<LongType*>(bytes + 40);
+    kvCheckCuda(cudaEventCreateWithFlags(&rt->statusEvent, cudaEventDisableTiming), "status event create");
+    kvCheckCuda(cudaEventCreateWithFlags(&rt->resetEvent, cudaEventDisableTiming), "reset event create");
+    kvCheckCuda(cudaEventCreateWithFlags(&rt->doneEvent, cudaEventDisableTiming), "completion event create");
+    cudaStream_t stream = *context->getCudaStream();
+    kvCheckCuda(CudaMemoryPool::memsetAsync(rt->statusDevice, 0, KV_STATUS_BYTES, stream), "status clear");
+    kvRecordDone(rt, stream);
+  } catch (const std::exception& e) {
+    error = e.what();
+    kvReleaseRuntime(rt);
+    return nullptr;
+  }
+  return rt;
+}
+
+void kvScatterRuntimeDestroy(KvScatterRuntime* runtime) {
+  if (runtime == nullptr) return;
+  {
+    std::lock_guard<std::mutex> lock(runtime->mutex);
+    // Teardown only: every enqueued use of the status record and the pinned
+    // mirror must retire before they are released.
+    if (runtime->doneRecorded) cudaEventSynchronize(runtime->doneEvent);
+    if (runtime->statusPending) cudaEventSynchronize(runtime->statusEvent);
+    if (runtime->resetPending) cudaEventSynchronize(runtime->resetEvent);
+  }
+  kvReleaseRuntime(runtime);
+}
+
+void kvScatterRuntimeScatter(KvScatterRuntime* runtime, NDArray** statics, NDArray** presents, int numPairs,
+                             LaunchContext* context) {
+  std::lock_guard<std::mutex> lock(runtime->mutex);
+  cudaStream_t stream = *context->getCudaStream();
+  kvOrderRuntime(runtime, stream);
+  if (numPairs <= 0 || statics == nullptr || presents == nullptr) {
+    THROW_EXCEPTION("kv_scatter: plan runtime requires every KV pair");
+  }
+  try {
+  if (numPairs > 0) {
+    std::vector<NDArray*> writes(statics, statics + numPairs);
+    std::vector<NDArray*> reads(presents, presents + numPairs);
+    NDArray::prepareSpecialUse(writes, reads, true);
+    kvLaunchChecked(runtime->position, runtime->statusDevice, statics, presents, numPairs, stream);
+    NDArray::registerSpecialUse(writes, reads);
+  }
+  // Unconditional: a failed step leaves the status sticky until reset, so
+  // advancing past it cannot hide the failure.
+  kvLaunchAdvance(runtime->position, stream);
+  kvPublishStatusLocked(runtime, stream);
+  kvRecordDone(runtime, stream);
+  } catch (...) {
+    // A later chunk/advance can fail after an earlier chunk was enqueued. The
+    // runtime's storage must still outlive that work on the error path.
+    try { kvRecordDone(runtime, stream); } catch (const std::exception& completionFailure) {
+      DSP_DIAG(KV_CACHE, "kv_scatter error-path completion record failed: %s", completionFailure.what());
+    }
+    throw;
+  }
+}
+
+bool kvScatterRuntimePoll(KvScatterRuntime* runtime, KvScatterStatusReport& report) {
+  std::lock_guard<std::mutex> lock(runtime->mutex);
+  kvConsumePublishLocked(runtime);
+  report = runtime->last;
+  return report.code != KV_SCATTER_STATUS_OK;
+}
+
+void kvScatterRuntimeReset(KvScatterRuntime* runtime, LongType position, LaunchContext* context) {
+  std::lock_guard<std::mutex> lock(runtime->mutex);
+  cudaStream_t stream = *context->getCudaStream();
+  kvOrderRuntime(runtime, stream);
+  // The pinned reset source must not be rewritten while the previous reset's
+  // H2D copy can still read it (reset is a control call, never per step).
+  if (runtime->resetPending) {
+    kvCheckCuda(cudaEventSynchronize(runtime->resetEvent), "previous reset wait");
+    runtime->resetPending = false;
+  }
+  *runtime->resetHost = position;
+  kvCheckCuda(CudaMemoryPool::memcpyAsync(runtime->position, runtime->resetHost, sizeof(LongType),
+                                          cudaMemcpyHostToDevice, stream),
+              "position reset copy");
+  kvCheckCuda(CudaMemoryPool::memsetAsync(runtime->statusDevice, 0, KV_STATUS_BYTES, stream), "status clear");
+  kvCheckCuda(cudaEventRecord(runtime->resetEvent, stream), "reset event record");
+  runtime->resetPending = true;
+  // An in-flight publish carries pre-reset words; drop it (the next publish is
+  // stream-ordered after the clear).
+  runtime->statusPending = false;
+  runtime->last = KvScatterStatusReport{};
+  kvRecordDone(runtime, stream);
+}
+
+LongType kvScatterRuntimeRead(KvScatterRuntime* runtime, LaunchContext* context, KvScatterStatusReport& report) {
+  std::lock_guard<std::mutex> lock(runtime->mutex);
+  cudaStream_t stream = *context->getCudaStream();
+  kvOrderRuntime(runtime, stream);
+  kvCheckCuda(CudaMemoryPool::memcpyAsync(runtime->positionHost, runtime->position, sizeof(LongType),
+                                          cudaMemcpyDeviceToHost, stream),
+              "position read copy");
+  kvCheckCuda(CudaMemoryPool::memcpyAsync(runtime->statusHost, runtime->statusDevice, KV_STATUS_BYTES,
+                                          cudaMemcpyDeviceToHost, stream),
+              "status read copy");
+  kvCheckCuda(cudaStreamSynchronize(stream), "position read wait");
+  runtime->statusPending = false;
+  runtime->resetPending = false;
+  const KvScatterStatusReport current = kvScatterDecodeStatus(runtime->statusHost);
+  if (current.code != KV_SCATTER_STATUS_OK && runtime->last.code == KV_SCATTER_STATUS_OK) runtime->last = current;
+  report = runtime->last;
+  kvRecordDone(runtime, stream);
+  return *runtime->positionHost;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -539,11 +914,19 @@ void kvInPlaceWriteBSHD(NDArray* cache, NDArray* newKv,
         const char* base = static_cast<const char*>(newKv->specialBuffer());
         LongType strideOff = 1 * srcStride1;  // s=1, h=0, d=0
         LongType contigOff = 1 * (outerDim * innerDim);
-        cudaMemcpyAsync(viaStride, base + strideOff * sizeof(float),
-                        2 * sizeof(float), cudaMemcpyDeviceToHost, *stream);
-        cudaMemcpyAsync(viaContig, base + contigOff * sizeof(float),
-                        2 * sizeof(float), cudaMemcpyDeviceToHost, *stream);
-        cudaStreamSynchronize(*stream);
+        // Diagnostic-only host readback (KV_CACHE diag enabled, never under capture).
+        auto diagStatus = sd::memory::CudaMemoryPool::memcpyAsync(viaStride, base + strideOff * sizeof(float),
+                                                                  2 * sizeof(float), cudaMemcpyDeviceToHost, *stream);
+        if (diagStatus == cudaSuccess) {
+            diagStatus = sd::memory::CudaMemoryPool::memcpyAsync(viaContig, base + contigOff * sizeof(float),
+                                                                 2 * sizeof(float), cudaMemcpyDeviceToHost, *stream);
+        }
+        if (diagStatus != cudaSuccess) {
+            std::string msg = std::string("kvInPlaceWriteBSHD: KV_WRITE_SRC diagnostic readback failed: ") +
+                              cudaGetErrorString(diagStatus);
+            THROW_EXCEPTION(msg.c_str());
+        }
+        DebugHelper::syncForHostRead(stream, "kvInPlaceWriteBSHD: KV_WRITE_SRC diagnostic rows");
         DSP_DIAG(KV_CACHE,
                  "KV_WRITE_SRC seq=%lld shape=[%lld,%lld,%lld,%lld] strides=[%lld,%lld,%lld,%lld] "
                  "row1ViaStride=[%.6g,%.6g] row1ViaContig=[%.6g,%.6g] cacheDst=%p",

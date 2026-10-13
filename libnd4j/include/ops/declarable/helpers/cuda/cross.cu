@@ -117,8 +117,6 @@ BUILD_SINGLE_TEMPLATE( void crossCudaLauncher,
 
 void crossBatched(LaunchContext* context, NDArray* x, NDArray* y, NDArray* z) {
   dim3 launchDims = getCross(x->lengthOf(),x->rankOf(),x->sizeAt(-1));
-  PointersManager manager(context, "cross");
-
   NDArray::prepareSpecialUse({z}, {x, y});
   BUILD_SINGLE_SELECTOR(
       x->dataType(), crossCudaLauncher,
@@ -126,8 +124,6 @@ void crossBatched(LaunchContext* context, NDArray* x, NDArray* y, NDArray* z) {
        y->specialBuffer(), y->specialShapeInfo(), z->specialBuffer(), z->specialShapeInfo()),
       SD_NUMERIC_TYPES);
   NDArray::registerSpecialUse({z}, {x, y});
-
-  manager.synchronize();
 }
 
 }  // namespace helpers

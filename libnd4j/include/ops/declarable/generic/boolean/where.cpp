@@ -20,6 +20,7 @@
 //  @author raver119@gmail.com
 //
 
+#include <system/common.h>
 #include <system/op_boilerplate.h>
 #if NOT_EXCLUDED(OP_Where)
 
@@ -32,80 +33,29 @@
 namespace sd {
 namespace ops {
 
-// Helper function to evaluate condition regardless of underlying data type
-inline bool evaluateCondition(NDArray* condition, int index) {
- switch(condition->dataType()) {
-#if defined(HAS_BOOL)
-   case DataType::BOOL:
-     // Read BOOL as int8 and compare to 0 for consistent behavior
-     return condition->e<int8_t>(index) != 0;
-#endif
-#if defined(HAS_INT8)
-   case DataType::INT8:
-     return condition->e<int8_t>(index) != 0;
-#endif
-#if defined(HAS_INT16)
-   case DataType::INT16:
-     return condition->e<int16_t>(index) != 0;
-#endif
-#if defined(HAS_INT32)
-   case DataType::INT32:
-     return condition->e<int32_t>(index) != 0;
-#endif
-#if defined(HAS_LONG)
-   case DataType::INT64:
-     return condition->e<sd::LongType>(index) != 0;
-#endif
-#if defined(HAS_UINT8)
-   case DataType::UINT8:
-     return condition->e<uint8_t>(index) != 0;
-#endif
-#if defined(HAS_UINT16)
-   case DataType::UINT16:
-     return condition->e<uint16_t>(index) != 0;
-#endif
-#if defined(HAS_UINT32)
-   case DataType::UINT32:
-     return condition->e<uint32_t>(index) != 0;
-#endif
-#if defined(HAS_UNSIGNEDLONG)
-   case DataType::UINT64:
-     return condition->e<sd::UnsignedLong>(index) != 0;
-#endif
-#if defined(HAS_FLOAT16)
-   case DataType::HALF:
-     return condition->e<float16>(index) != static_cast<float16>(0.0f);
-#endif
-#if defined(HAS_BFLOAT16)
-   case DataType::BFLOAT16:
-     return condition->e<bfloat16>(index) != static_cast<bfloat16>(0.0f);
-#endif
-#if defined(HAS_FLOAT32)
-   case DataType::FLOAT32:
-     return condition->e<float>(index) != 0.0f;
-#endif
-#if defined(HAS_DOUBLE)
-   case DataType::DOUBLE:
-     return condition->e<double>(index) != 0.0;
-#endif
-   default:
-     // Fallback: try to interpret as int32 and check if non-zero
-#if defined(HAS_INT32)
-#ifdef __cpp_exceptions
-     try {
-       return condition->e<int32_t>(index) != 0;
-     } catch (...) {
-       // Last resort: assume false to maintain safe behavior
-       return false;
-     }
-#else
-     return condition->e<int32_t>(index) != 0;
-#endif
-#else
-     // If INT32 is not available, return false as safe default
-     return false;
-#endif
- }
+// Number of non-zero condition elements, each compared with zero in the condition's own dtype
+// (the helpers' and CUDA kernels' `cond != (C)0`). A dtype outside SD_COMMON_TYPES throws.
+template <typename C>
+static LongType countNonZeroCondition(NDArray* condition) {
+ LongType count = 0;
+ for (LongType linearIndex = 0; linearIndex < condition->lengthOf(); linearIndex++)
+   if (condition->e<C>(linearIndex) != static_cast<C>(0)) count++;
+ return count;
+}
+
+static LongType countTrueConditions(NDArray* condition) {
+ BUILD_SINGLE_SELECTOR(condition->dataType(), return countNonZeroCondition, (condition), SD_COMMON_TYPES);
+}
+
+// The element-wise form writes every z element from the operands' right-aligned broadcast
+// coordinates, so each operand must broadcast INTO z: no higher rank, and every dim equal to
+// z's or 1.
+static bool broadcastsInto(NDArray* operand, NDArray* z) {
+ if (operand->rankOf() > z->rankOf()) return false;
+ const LongType shift = z->rankOf() - operand->rankOf();
+ for (LongType k = 0; k < operand->rankOf(); k++)
+   if (operand->sizeAt(k) != 1 && operand->sizeAt(k) != z->sizeAt(k + shift)) return false;
+ return true;
 }
 
 CUSTOM_OP_IMPL(Where, 1, 1, false, 0, 0) {
@@ -121,13 +71,22 @@ CUSTOM_OP_IMPL(Where, 1, 1, false, 0, 0) {
    REQUIRE_TRUE(x->isSameShape(y) || ShapeUtils::areShapesBroadcastable(*x, *y), 0,
                 "X and Y must have equal shapes or be broadcastable. X shape: %s, Y shape: %s",
                 ShapeUtils::shapeAsString(x).c_str(), ShapeUtils::shapeAsString(y).c_str());
+   // The helpers copy x/y elements into z bit-for-bit: one dtype for all three (the Java op's
+   // contract too). A conversion here would be a silent cast on CPU and a reinterpretation on CUDA.
+   REQUIRE_TRUE(x->dataType() == y->dataType() && x->dataType() == z->dataType(), 0,
+                "Where: X, Y and the output must share one data type, got X %s, Y %s, output %s",
+                DataTypeUtils::asString(x->dataType()).c_str(), DataTypeUtils::asString(y->dataType()).c_str(),
+                DataTypeUtils::asString(z->dataType()).c_str());
 
    // Case 1: All arrays have exact shape matching or are broadcastable (element-wise operation)
    if ((condition->isSameShape(x) && x->isSameShape(y)) ||
        (ShapeUtils::areShapesBroadcastable(*condition, *x) &&
         ShapeUtils::areShapesBroadcastable(*condition, *y) &&
         ShapeUtils::areShapesBroadcastable(*x, *y))) {
-     // Use GPU-accelerated helper for element-wise where
+     REQUIRE_TRUE(broadcastsInto(condition, z) && broadcastsInto(x, z) && broadcastsInto(y, z), 0,
+                  "Where: condition %s, X %s and Y %s must each broadcast into the output %s",
+                  ShapeUtils::shapeAsString(condition).c_str(), ShapeUtils::shapeAsString(x).c_str(),
+                  ShapeUtils::shapeAsString(y).c_str(), ShapeUtils::shapeAsString(z).c_str());
      helpers::_whereElementWise(block.launchContext(), *condition, *x, *y, *z);
    }
    // Case 2: TAD-mask operation (condition is 1D, selecting entire TADs)
@@ -167,11 +126,23 @@ DECLARE_SHAPE_FN(Where) {
    auto x = INPUT_VARIABLE(1);
    auto y = INPUT_VARIABLE(2);
 
+   auto condition = INPUT_VARIABLE(0);
+
    // Calculate the broadcast result shape for x and y
    LongType* resultShapeInfo = nullptr;
    bool canBroadcast = ShapeUtils::evalBroadcastShapeInfo(*x, *y, true, resultShapeInfo, block.getWorkspace());
 
    if (canBroadcast && resultShapeInfo != nullptr) {
+     // Element-wise form: z takes the broadcast of all three operands (a condition of higher rank
+     // or with larger dims widens z), in the x/y dtype. A condition that does not broadcast
+     // against x/y is the TAD-mask form, whose output is the x/y broadcast.
+     if (ShapeUtils::areShapesBroadcastable(resultShapeInfo, condition->shapeInfo())) {
+       LongType* fullShapeInfo = nullptr;
+       if (ShapeUtils::evalBroadcastShapeInfo(resultShapeInfo, condition->shapeInfo(), true, fullShapeInfo,
+                                              block.getWorkspace()) &&
+           fullShapeInfo != nullptr)
+         resultShapeInfo = ConstantShapeHelper::getInstance().castToDataType(fullShapeInfo, x->dataType());
+     }
      return SHAPELIST(CONSTANT(resultShapeInfo));
    } else {
      // Fallback to x's shape if broadcasting fails (should have been caught in validation)
@@ -186,16 +157,13 @@ DECLARE_SHAPE_FN(Where) {
    // Sync condition to host before accessing data via e<T>()
    condition->syncToHost();
 
-   LongType numOfTrue = 0;  // condition->reduceNumber(reduce::CountNonZero, nullptr).e<sd::LongType>(0);
-
    // Debug: print condition info
    sd_debug("Where shape function: condition shape=%s, dtype=%d, length=%lld\n",
             ShapeUtils::shapeAsString(condition).c_str(),
             static_cast<int>(condition->dataType()),
             condition->lengthOf());
 
-   for (LongType i = 0; i < condition->lengthOf(); i++)
-     if (evaluateCondition(condition, i)) numOfTrue++;
+   const LongType numOfTrue = countTrueConditions(condition);
 
    // Sync back to device so subsequent GPU kernels see current device buffer
    condition->syncToDevice();

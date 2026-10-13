@@ -33,6 +33,7 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
@@ -145,10 +146,8 @@ public class KVCacheCheckpoint {
         int seqLen = cache.getSequenceLength(seqIdx);
         int numAllocated = cache.getNumAllocatedBlocks(seqIdx);
 
-        // Snapshot page table
-        INDArray pageTable = cache.getPageTableArray(seqIdx);
-        int[] pageTableArr = pageTable.toIntVector();
-        pageTable.close();
+        // Snapshot page table straight from the host-side table (no INDArray round trip)
+        int[] pageTableArr = Arrays.copyOf(cache.getRawPageTable(seqIdx), numAllocated);
 
         // Copy block data
         Map<String, INDArray> blockData = new HashMap<>();

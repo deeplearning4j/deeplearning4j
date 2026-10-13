@@ -183,7 +183,7 @@ void initializeTypeInfo() {
   // Build comprehensive type info string
   binaryTypeInfoString = "Binary Type Configuration:\n";
   binaryTypeInfoString += "Selection Mode: ";
-#if defined(SD_SELECTIVE_TYPES)
+#if defined(SD_SELECTIVE_TYPES) && SD_SELECTIVE_TYPES
   binaryTypeInfoString += "SELECTIVE\n";
 #else
   binaryTypeInfoString += "ALL_TYPES\n";
@@ -274,7 +274,7 @@ std::string generateMissingTypeError(const std::string& missingType, const std::
   }
 
   message << "Build configuration: ";
-#if defined(SD_SELECTIVE_TYPES)
+#if defined(SD_SELECTIVE_TYPES) && SD_SELECTIVE_TYPES
   message << "Selective types enabled (only specified types available)\n";
 #else
   message << "All types enabled (this should not happen)\n";
@@ -326,7 +326,7 @@ std::string generateMissingTypeError(const std::string& missingType, const std::
   message << "  ./buildnativeoperations.sh --debug-type-profile MIXED_PRECISION\n\n";
 
   // Show current mode help
-#if defined(SD_SELECTIVE_TYPES)
+#if defined(SD_SELECTIVE_TYPES) && SD_SELECTIVE_TYPES
   message << "Current mode: SELECTIVE TYPES\n";
   message << "This build was configured with specific data types only.\n";
   message << "To include all types, build without --datatypes parameter.\n\n";
@@ -477,7 +477,7 @@ std::string getDetailedTypeConfiguration() {
 
   // Build configuration hints
   info << "Build Configuration:\n";
-#if defined(SD_SELECTIVE_TYPES)
+#if defined(SD_SELECTIVE_TYPES) && SD_SELECTIVE_TYPES
   info << "  - Selective types are ENABLED\n";
   info << "  - Only specified types are available\n";
   info << "  - Rebuild with additional types if needed\n";
@@ -522,7 +522,7 @@ bool isTypeSupported(const char* typeName) {
 }
 
 bool hasSelectiveTypes() {
-#if defined(SD_SELECTIVE_TYPES)
+#if defined(SD_SELECTIVE_TYPES) && SD_SELECTIVE_TYPES
   return true;
 #else
   return false;
@@ -530,7 +530,7 @@ bool hasSelectiveTypes() {
 }
 
 const char *getTypeSelectionMode() {
-#if defined(SD_SELECTIVE_TYPES)
+#if defined(SD_SELECTIVE_TYPES) && SD_SELECTIVE_TYPES
   return "SELECTIVE";
 #else
   return "ALL_TYPES";
@@ -597,11 +597,11 @@ const char *buildInfo() {
   ret += "DEFAULT_ENGINE: " STRINGIZE(DEFAULT_ENGINE) "\n";
 #endif
 
-#if defined(HAVE_FLATBUFFERS)
+#if defined(HAVE_FLATBUFFERS) && HAVE_FLATBUFFERS
   ret += "HAVE_FLATBUFFERS\n";
 #endif
 
-#if defined(HAVE_ONEDNN)
+#if defined(HAVE_ONEDNN) && HAVE_ONEDNN
   ret += "HAVE_ONEDNN\n";
 #endif
 
@@ -609,22 +609,29 @@ const char *buildInfo() {
   ret += "HAVE_EXTERNAL_BLAS\n";
 #endif
 
-#if HAVE_OPENBLAS
+#if defined(HAVE_OPENBLAS) && HAVE_OPENBLAS
   ret += "HAVE_OPENBLAS\n";
 #endif
 
-#if defined(HAVE_CUDNN)
+#if defined(HAVE_CUDNN) && HAVE_CUDNN
   ret += "HAVE_CUDNN\n";
 #endif
 
-#if defined(HAVE_ARMCOMPUTE)
+#if defined(HAVE_ARMCOMPUTE) && HAVE_ARMCOMPUTE
   ret += "HAVE_ARMCOMPUTE\n";
+#endif
+
+  // Backends whose JavaCPP preset does not parse config.h (CUDA, and ZLUDA through
+  // the CUDA binding) have no generated HAVE_MLIR constant; Environment.isMlirEnabled()
+  // reads this line instead.
+#if defined(HAVE_MLIR) && HAVE_MLIR
+  ret += "HAVE_MLIR\n";
 #endif
 
   // Add type information to build info
   initializeTypeInfo();
   ret += "Type Selection: ";
-#if defined(SD_SELECTIVE_TYPES)
+#if defined(SD_SELECTIVE_TYPES) && SD_SELECTIVE_TYPES
   ret += "SELECTIVE\n";
 #else
   ret += "ALL_TYPES\n";

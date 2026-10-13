@@ -8,6 +8,7 @@
 
 #include <helpers/PointersManager.h>
 #include <helpers/DebugHelper.h>
+#include <memory/cuda/CudaMemoryPool.h>
 #include <execution/AffinityManager.h>
 #include <system/Environment.h>
 #include <loops/special_kernels.h>
@@ -73,45 +74,33 @@ void NDArray::synchronize(const char* msg) {
   }
 }
 
-void NDArray::synchronizeExecStream(const char* msg) {
-  // Synchronize the device execution stream so in-flight kernel reads complete before the
-  // caller frees intermediates: reduce_stdev_bp / standardize free intermediates via
-  // cudaFreeAsync on the DSP free-stream, which can otherwise race kernel reads on the exec
-  // stream. Capture-aware via the SAME single source of truth as synchronize(): during
-  // CUDA-graph capture a host sync is illegal (error 900) and unnecessary (recorded work
-  // runs at replay). CPU build is a no-op (array/cpu/NDArray.cpp).
-  cudaStream_t* streamPtr = getContext() != nullptr ? getContext()->getCudaStream() : nullptr;
-  if (streamPtr == nullptr || *streamPtr == nullptr) return;
-  if (DebugHelper::inGraphCapture(streamPtr)) return;
-
-  auto res = cudaStreamSynchronize(*streamPtr);
-  if (res != 0) {
-    std::string message = (msg != nullptr ? std::string(msg) : std::string("synchronizeExecStream")) +
-                          std::string(": synchronization failed !");
+void NDArray::syncShape() {
+  // The shape H2D is enqueued on the LAUNCH stream, the stream every kernel that consumes
+  // specialShapeInfo() runs on, so stream order publishes it to them without a host wait.
+  // The source is pageable host memory: cudaMemcpyAsync stages a pageable H2D source before
+  // returning, so shapeInfo() may change or die afterwards. During CUDA-graph capture the
+  // copy goes onto the ACTIVE capture stream so it joins the graph (a copy on another stream
+  // would not be recorded → stale specialShapeInfo at replay). inGraphCapture ("are we
+  // capturing") and captureSafeStream ("which stream") are the single authorities — see
+  // DebugHelper.h; do NOT re-derive the tl_* conditions here. Copies go through
+  // CudaMemoryPool::memcpyAsync so pool-backed shape storage honours allocation readiness.
+  LaunchContext* context = getContext() != nullptr ? getContext() : LaunchContext::defaultContext();
+  cudaStream_t* ctxSp = context != nullptr ? context->getCudaStream() : nullptr;
+  cudaStream_t ctxStream = ctxSp != nullptr ? *ctxSp : nullptr;
+  cudaStream_t stream = ctxStream;
+  if (DebugHelper::inGraphCapture(ctxSp)) {
+    stream = DebugHelper::captureSafeStream(ctxStream);
+  }
+  if (stream == nullptr) {
+    THROW_EXCEPTION("NDArray::syncShape: no launch stream is available for the shape upload");
+  }
+  auto res = memory::CudaMemoryPool::memcpyAsync(const_cast<LongType*>(specialShapeInfo()), shapeInfo(),
+                                                 shape::shapeInfoByteLength(shapeInfo()),
+                                                 cudaMemcpyHostToDevice, stream);
+  if (res != cudaSuccess) {
+    std::string message = std::string("NDArray::syncShape: shape upload failed: ") + cudaGetErrorString(res);
     THROW_EXCEPTION(message.c_str());
   }
-}
-
-void NDArray::syncShape() {
-  // During any CUDA-graph capture context, record the shape H2D onto the ACTIVE capture
-  // stream (async, no host sync) so it joins the graph; a memcpy on the legacy/per-thread
-  // stream would not be recorded → stale specialShapeInfo at replay. inGraphCapture ("are we
-  // capturing") and captureSafeStream ("which stream") are the single authorities — see
-  // DebugHelper.h; do NOT re-derive the tl_* conditions here (that drift caused the freeze).
-  cudaStream_t* ctxSp = getContext() != nullptr ? getContext()->getCudaStream() : nullptr;
-  cudaStream_t ctxStream = ctxSp != nullptr ? *ctxSp : nullptr;
-  if (DebugHelper::inGraphCapture(ctxSp)) {
-    cudaStream_t stream = DebugHelper::captureSafeStream(ctxStream);
-    if (stream == nullptr) stream = cudaStreamPerThread;  // last resort, off legacy stream 0
-    cudaMemcpyAsync(const_cast<LongType*>(specialShapeInfo()), shapeInfo(),
-                    shape::shapeInfoByteLength(shapeInfo()), cudaMemcpyHostToDevice, stream);
-    return;
-  }
-  // Outside capture: synchronous copy on cudaStreamPerThread (legacy stream 0 causes error
-  // 906 when another thread on the same device is mid-CUDA-graph-capture).
-  cudaMemcpyAsync(const_cast<LongType*>(specialShapeInfo()), shapeInfo(),
-                  shape::shapeInfoByteLength(shapeInfo()), cudaMemcpyHostToDevice, cudaStreamPerThread);
-  cudaStreamSynchronize(cudaStreamPerThread);
 }
 
 void* NDArray::specialBuffer() {
@@ -230,16 +219,14 @@ void NDArray::swapUnsafe(NDArray& other) {
   if (lengthOf() != other.lengthOf())
     THROW_EXCEPTION("NDArray::swapUnsafe method: input arrays should have the same length!");
 
-  PointersManager manager(getContext(), "NDArray::swapUnsafe");
-
+  // Device-to-device swap enqueued on the launch stream; no temporaries and no host reader,
+  // so later consumers are ordered by stream order and DataBuffer use tracking.
   prepareSpecialUse({&other, this}, {&other, this});
   BUILD_SINGLE_SELECTOR(xType, templatedSwapUnsafe,
                         (specialBuffer(), specialShapeInfo(), other.specialBuffer(), other.specialShapeInfo(),
                             getContext()->getCudaStream()),
                         SD_COMMON_TYPES);
   registerSpecialUse({&other, this}, {&other, this});
-
-  manager.synchronize();
 }
 
 }  // namespace sd

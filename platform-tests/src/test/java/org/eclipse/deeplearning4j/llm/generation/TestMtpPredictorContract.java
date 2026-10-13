@@ -14,10 +14,10 @@
  *     "mtp_hidden_states" must be the identity over the "mtp.shared_head.norm"
  *     output, not the raw predictor block output.
  *
- * Cases 3 and 4 (BOOTSTRAP_NO_ZERO_ROW / IDS_SHIFTED_LEFT) drive the private
+ * Cases 3 and 4 (BOOTSTRAP_NO_ZERO_ROW / IDS_SHIFTED_LEFT) drive the package-private
  * GenerationPipeline.prepareBundledMtp through the production path: a tiny
  * CPU-executable bundled-MTP decoder graph, a pipeline instance built through
- * the same private constructor the production create() path uses, and the
+ * the same constructor the production create() path uses (via forTesting), and the
  * graph's own InferenceSession — the exact wiring GenerationPipeline
  * establishes internally. The bootstrap contract is asserted on what the
  * method commits into the predictor KV cache and retains in its input maps:
@@ -37,9 +37,6 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import java.lang.reflect.Constructor;
-import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.Method;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -47,7 +44,6 @@ import java.util.Map;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
-import org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.internal.SameDiffOp;
@@ -233,7 +229,7 @@ public class TestMtpPredictorContract {
      * Cases 3+4 (BOOTSTRAP_NO_ZERO_ROW / IDS_SHIFTED_LEFT) drive
      * GenerationPipeline.prepareBundledMtp through the production path: a tiny
      * CPU-executable bundled-MTP decoder graph, a pipeline built through the same
-     * private constructor GenerationPipeline.create() uses, and the graph's own
+     * constructor GenerationPipeline.create() uses (via forTesting), and the graph's own
      * InferenceSession (the exact wiring the pipeline establishes internally).
      * Contract is asserted on the retained prefill input maps plus the freshly
      * committed predictor K/V cache.
@@ -307,11 +303,11 @@ public class TestMtpPredictorContract {
 
     /**
      * Drives prepareBundledMtp with the production wiring: tiny bundled-MTP decoder
-     * graph (CPU execution), pipeline built via GenerationPipeline's private
-     * constructor (the same 15-arg shape create() uses), and a pre-populated
+     * graph (CPU execution), pipeline built via GenerationPipeline.forTesting
+     * (the same constructor create() uses), and a pre-populated
      * InGraphKvState reuseState whose session/inputs/KV maps the method adopts —
      * the exact adoption path prepareBundledMtp implements for session reuse.
-     * prepareBundledMtp is invoked reflectively with synthetic target prefill/warmup
+     * prepareBundledMtp is called directly with synthetic target prefill/warmup
      * hiddens; the adopted maps then carry the assertion surface for F2a/F2b.
      *
      * <p>On a CPU harness the method legitimately terminates at its final gate
@@ -327,7 +323,7 @@ public class TestMtpPredictorContract {
         static final String EXPECTED_CPU_TERMINAL = "Native MTP DSP plan handle is unavailable";
 
         final SameDiff decoder;
-        final Object pipeline;
+        final GenerationPipeline pipeline;
         final InGraphKvState reuseState;
         final int prefillSeqLen;
         final long maxKvLen;
@@ -364,83 +360,46 @@ public class TestMtpPredictorContract {
             targetWarmupHidden.get(NDArrayIndex.point(0), NDArrayIndex.point(0),
                     NDArrayIndex.all()).assign(Nd4j.valueArrayOf(new long[]{HIDDEN_SIZE}, 99.0f));
 
-            Method prepare = resolvePrepareMethod();
-            Object[] args = new Object[]{
-                    reuseState,
-                    promptIds,
-                    prefillSeqLen,
-                    actualPrefillLen,
-                    maxKvLen,
-                    /* firstDecodePos */ prefillSeqLen,
-                    firstTokenId,
-                    secondTokenId,
-                    targetPrefillHidden,
-                    targetWarmupHidden};
-            prepare.setAccessible(true);
             try {
-                prepare.invoke(pipeline, args);
+                pipeline.prepareBundledMtp(
+                        reuseState,
+                        promptIds,
+                        prefillSeqLen,
+                        actualPrefillLen,
+                        maxKvLen,
+                        /* firstDecodePos */ prefillSeqLen,
+                        firstTokenId,
+                        secondTokenId,
+                        targetPrefillHidden,
+                        targetWarmupHidden);
                 // Reached only when a native DSP plan exists (CUDA harness): the
                 // bootstrap completed fully and the maps below carry the contract.
-            } catch (InvocationTargetException e) {
-                Throwable cause = e.getCause();
-                if (cause instanceof IllegalStateException
-                        && cause.getMessage() != null
-                        && cause.getMessage().contains(EXPECTED_CPU_TERMINAL)) {
-                    // Expected CPU-harness terminal AFTER both executions committed.
-                } else {
-                    throw cause instanceof Exception ? (Exception) cause : e;
+            } catch (IllegalStateException e) {
+                if (e.getMessage() == null || !e.getMessage().contains(EXPECTED_CPU_TERMINAL)) {
+                    throw e;
                 }
+                // Expected CPU-harness terminal AFTER both executions committed.
             }
         }
 
         /**
          * Builds the pipeline instance exactly the way the production create() path
-         * does: private 15-arg constructor, a stub Tokenizer proxy, discovered
-         * ModelIOConfig, DSP disabled (CPU harness — no native plans), and a
-         * GenerationPipelineConfig carrying the same maxKv envelope the assertions
-         * expect.
+         * does (GenerationPipeline.forTesting delegates to the same constructor
+         * create() uses): a strict stub Tokenizer, discovered ModelIOConfig, DSP
+         * disabled (CPU harness — no native plans), and a GenerationPipelineConfig
+         * carrying the same maxKv envelope the assertions expect.
          */
-        private static Object newPipeline(SameDiff decoder) throws Exception {
+        private static GenerationPipeline newPipeline(SameDiff decoder) {
             ModelIOConfig ioConfig = ModelIOConfig.discover(decoder);
             GenerationPipelineConfig config = GenerationPipelineConfig.builder()
                     .decoder(decoder)
-                    .tokenizer(stubTokenizer())
+                    .tokenizer(new StrictStubTokenizer())
                     .ioConfig(ioConfig)
                     .samplingConfig(SamplingConfig.greedy())
                     .maxPrefillLength(0) // dynamic prefill: buildInGraphCausalMask path
                     .dspEnabled(false)
                     .build();
-            Constructor<?> constructor = GenerationPipeline.class.getDeclaredConstructors()[0];
-            constructor.setAccessible(true);
-            return constructor.newInstance(
-                    decoder, false, null, false, stubTokenizer(), null,
-                    ioConfig, null, 0L, null, null, null, false, config, null);
-        }
-
-        private static Tokenizer stubTokenizer() {
-            return (Tokenizer) java.lang.reflect.Proxy.newProxyInstance(
-                    Tokenizer.class.getClassLoader(), new Class<?>[]{Tokenizer.class},
-                    (proxy, method, args) -> {
-                        switch (method.getName()) {
-                            case "getSpecialTokenIds": return java.util.Collections.emptySet();
-                            case "getAddedTokens": return java.util.Collections.emptyMap();
-                            default: throw new AssertionError(
-                                    "Unexpected tokenizer access: " + method.getName());
-                        }
-                    });
-        }
-
-        private Method resolvePrepareMethod() throws Exception {
-            for (Method m : GenerationPipeline.class.getDeclaredMethods()) {
-                if (!"prepareBundledMtp".equals(m.getName())) continue;
-                Class<?>[] p = m.getParameterTypes();
-                if (p.length == 10 && p[0] == InGraphKvState.class && p[1] == int[].class
-                        && p[2] == int.class && p[4] == long.class && p[5] == int.class
-                        && p[8] == INDArray.class && p[9] == INDArray.class) {
-                    return m;
-                }
-            }
-            throw new NoSuchMethodException("GenerationPipeline.prepareBundledMtp(10-arg production signature)");
+            return GenerationPipeline.forTesting(decoder, new StrictStubTokenizer(), ioConfig, config);
         }
 
         INDArray prefillIds() {

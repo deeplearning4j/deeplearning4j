@@ -25,6 +25,7 @@
 #include <execution/cuda/LaunchDims.h>
 #include <helpers/ConstantTadHelper.h>
 #include <helpers/MmulHelper.h>
+#include <helpers/PointersManager.h>
 #include <helpers/ShapeUtils.h>
 #include <ops/declarable/helpers/top_k.h>
 
@@ -390,12 +391,11 @@ static void lup_(LaunchContext *context, NDArray *input, NDArray *compound, NDAr
     { std::string msg = "Cannot set up stream for cuda solver; Error code: [" + std::to_string(status) + "]"; THROW_EXCEPTION(msg.c_str()); }
   }
   int lwork = 0;
-  int *d_info = nullptr;
-  // allocate memory for permutation vector
-  int lupDevId = 0; cudaGetDevice(&lupDevId);
-  d_info = reinterpret_cast<int*>(sd::memory::CudaMemoryPool::getInstance().allocate(sizeof(LongType), lupDevId, nullptr));
+  // Solver scratch (info word, getrf workspace) is a stream-ordered temporary on the solver's
+  // stream (== the launch stream), freed by `manager` at scope exit after getrf completes.
+  PointersManager manager(context, "helpers::lup_");
+  int *d_info = reinterpret_cast<int*>(manager.allocateDevMem(sizeof(LongType)));
   if (d_info == nullptr) THROW_EXCEPTION("helpers::lup_: Cannot allocate memory for solver info buffer");
-  cudaError_t err;
 
   DataType dtype = input->dataType();
   switch (dtype) {  // there are two implementations with cublas for LUP decomposition - double and float
@@ -409,7 +409,7 @@ static void lup_(LaunchContext *context, NDArray *input, NDArray *compound, NDAr
         { std::string msg = "helpers::lup_: Cannot create cuSolver handle; Error code: [" + std::to_string(status) + "]"; THROW_EXCEPTION(msg.c_str()); }
       }
 
-      d_work = reinterpret_cast<double*>(sd::memory::CudaMemoryPool::getInstance().allocate(sizeof(double) * lwork, lupDevId, nullptr));
+      d_work = reinterpret_cast<double*>(manager.allocateDevMem(sizeof(double) * lwork));
       if (d_work == nullptr) THROW_EXCEPTION("helpers::lup_: Cannot allocate memory for solver data buffer");
 
       if (permutation == nullptr) {
@@ -432,6 +432,9 @@ static void lup_(LaunchContext *context, NDArray *input, NDArray *compound, NDAr
                                                              permutation->specialShapeInfo(), permutationBuf, n);
           sd::DebugHelper::checkErrorCode(stream, "fillUpPermutation failed");
 
+          // fillUpPermutation kernel wrote permutation on device and getrf wrote permutVector;
+          // register both (the latter orders permutVector's stream-ordered free after getrf).
+          NDArray::registerSpecialUse({permutation, &permutVector}, {});
         } else {
           // cuSolver wrote permutVector and input on device; register them so assign's
           // internal D2H sync sees the correct device data before copying.
@@ -440,7 +443,6 @@ static void lup_(LaunchContext *context, NDArray *input, NDArray *compound, NDAr
           permutation->assign(&permutVector);
         }
       }
-      sd::memory::CudaMemoryPool::getInstance().free(d_work, lupDevId, nullptr);
     } break;
     case FLOAT32: {
       float *matrix = reinterpret_cast<float *>(input->specialBuffer());
@@ -451,7 +453,7 @@ static void lup_(LaunchContext *context, NDArray *input, NDArray *compound, NDAr
         { std::string msg = "helpers::lup_: Cannot create cuSolver handle; Error code: [" + std::to_string(status) + "]"; THROW_EXCEPTION(msg.c_str()); }
       }
 
-      d_work = reinterpret_cast<float*>(sd::memory::CudaMemoryPool::getInstance().allocate(sizeof(float) * lwork, lupDevId, nullptr));
+      d_work = reinterpret_cast<float*>(manager.allocateDevMem(sizeof(float) * lwork));
       if (d_work == nullptr) THROW_EXCEPTION("helpers::lup_: Cannot allocate memory for solver data buffer (float)");
 
       if (permutation == nullptr)
@@ -466,8 +468,9 @@ static void lup_(LaunchContext *context, NDArray *input, NDArray *compound, NDAr
                                                        permutationBuf, n);
           sd::DebugHelper::checkErrorCode(stream, "fillUpPermutation failed");
 
-          // fillUpPermutation kernel wrote permutation on device; register it now.
-          NDArray::registerSpecialUse({permutation}, {});
+          // fillUpPermutation kernel wrote permutation on device and getrf wrote permutVector;
+          // register both (the latter orders permutVector's stream-ordered free after getrf).
+          NDArray::registerSpecialUse({permutation, &permutVector}, {});
         } else {
           // cuSolver wrote permutVector and input on device; register them so assign's
           // internal D2H sync sees the correct device data before copying.
@@ -476,13 +479,11 @@ static void lup_(LaunchContext *context, NDArray *input, NDArray *compound, NDAr
           permutation->assign(&permutVector);
         }
       }
-      sd::memory::CudaMemoryPool::getInstance().free(d_work, lupDevId, nullptr);
     }
   }
   if (CUSOLVER_STATUS_SUCCESS != status) {
     { std::string msg = "helpers::lup_: Cannot make LU decomposition; Error code: [" + std::to_string(status) + "]"; THROW_EXCEPTION(msg.c_str()); }
   }
-  sd::memory::CudaMemoryPool::getInstance().free(d_info, lupDevId, nullptr);
 
   // cuSolver getrf wrote input in-place on device; register it unconditionally.
   NDArray::registerSpecialUse({input}, {});
@@ -736,6 +737,13 @@ static Status determinant_(LaunchContext *context, NDArray *input, NDArray *outp
   const sd::LongType* outputShape = shape::shapeOf(output->shapeInfo());
   const sd::LongType* outputStride = shape::stride(output->shapeInfo());
 
+  // Device-resident 1.0 used to (re)initialize each output element before the atomic
+  // multiplication. Uploaded once through PointersManager (pinned staging when eager, capture
+  // host workspace under capture), so no host stack address is ever handed to the GPU.
+  PointersManager manager(context, "helpers::determinant_");
+  const T initVal = static_cast<T>(1);
+  auto dInitVal = reinterpret_cast<const T*>(manager.replicatePointer(&initVal, sizeof(T)));
+
   for (LongType e = 0; e < batchSize; e++) {
     copyTadToMatrix<T><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
         inputBuf, packX->specialShapeInfo(), packX->specialOffsets(),
@@ -750,12 +758,15 @@ static Status determinant_(LaunchContext *context, NDArray *input, NDArray *outp
     INDEX2COORDS(e, outputRank, outputShape, offsetCoords);
     COORDS2INDEX(outputRank, outputStride, offsetCoords, offset);
 
-    // Initialize output to 1.0 before atomic multiplication
-    T initVal = static_cast<T>(1);
+    // Initialize output to 1.0 before atomic multiplication (stream-ordered D2D, no host sync)
     auto outputBuf = reinterpret_cast<T*>(output->specialBuffer()) + offset;
-    cudaMemcpyAsync(outputBuf, &initVal, sizeof(T), cudaMemcpyHostToDevice, *stream);
-    // During CUDA graph capture, synchronous calls are illegal.
-    if (!tl_graphExecutionActive && !tl_dspReplayActive) { cudaStreamSynchronize(*stream); }
+    auto initStatus = sd::memory::CudaMemoryPool::memcpyAsync(outputBuf, dInitVal, sizeof(T),
+                                                              cudaMemcpyDeviceToDevice, *stream);
+    if (initStatus != cudaSuccess) {
+      std::string msg = std::string("helpers::determinant_: output initialization failed: ") +
+                        cudaGetErrorString(initStatus);
+      THROW_EXCEPTION(msg.c_str());
+    }
 
     determinantKernel<T><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
         reinterpret_cast<T*>(matrix->specialBuffer()), outputBuf, n);
@@ -933,8 +944,11 @@ static Status inverse_(LaunchContext *context, NDArray *input, NDArray *output) 
 
 Status inverse(LaunchContext *context, NDArray *input, NDArray *output) {
   NDArray::prepareSpecialUse({output}, {input});
-  BUILD_SINGLE_SELECTOR(input->dataType(), return inverse_, (context, input, output), SD_FLOAT_NATIVE);
+  // Returning straight from the selector skipped the registration, leaving the device-written output unmarked.
+  Status status = Status::OK;
+  BUILD_SINGLE_SELECTOR(input->dataType(), status = inverse_, (context, input, output), SD_FLOAT_NATIVE);
   NDArray::registerSpecialUse({output}, {input});
+  return status;
 }
 
 bool checkCholeskyInput(LaunchContext *context, NDArray *input) { return true; }
@@ -1002,12 +1016,12 @@ Status cholesky__(LaunchContext *context, NDArray *input, NDArray *output, bool 
     batchSize *= tempOutput->sizeAt(d);
   }
   int *dInfoArray = nullptr;
-  int cholDevId = 0; cudaGetDevice(&cholDevId);
   auto stream = context->getCudaStream();
-  dArrayBatch = reinterpret_cast<F**>(sd::memory::CudaMemoryPool::getInstance().allocate(sizeof(F *) * batchSize, cholDevId, *stream));
-  if (dArrayBatch == nullptr) THROW_EXCEPTION("helpers::cholesky_: Cannot allocate memory for solver batch data buffer");
-  dInfoArray = reinterpret_cast<int*>(sd::memory::CudaMemoryPool::getInstance().allocate(sizeof(LongType) * batchSize, cholDevId, *stream));
-  if (dInfoArray == nullptr) THROW_EXCEPTION("helpers::cholesky_: Cannot allocate memory for solver errors buffer");
+  // Stream-ordered temporaries on the launch stream, released when the manager leaves scope.
+  // replicatePointer stages the host tables (copied into the capture workspace under capture),
+  // so the host vectors may die right after the call.
+  PointersManager manager(context, "helpers::cholesky_");
+  dInfoArray = reinterpret_cast<int*>(manager.allocateDevMem(sizeof(LongType) * batchSize));
   // Build batch pointer array on host: each n×n matrix is n2 elements apart.
   {
     auto baseBuf = reinterpret_cast<F*>(tempOutput->specialBuffer());
@@ -1015,8 +1029,7 @@ Status cholesky__(LaunchContext *context, NDArray *input, NDArray *output, bool 
     for (LongType i = 0; i < batchSize; i++) {
       hostBatchPtrs[i] = baseBuf + i * n2;
     }
-    cudaMemcpyAsync(dArrayBatch, hostBatchPtrs.data(), sizeof(F*) * batchSize,
-                    cudaMemcpyHostToDevice, *stream);
+    dArrayBatch = reinterpret_cast<F**>(manager.replicatePointer(hostBatchPtrs.data(), sizeof(F*) * batchSize));
   }
 
   status = cusolverDnSetStream(handle, *stream);
@@ -1064,14 +1077,7 @@ Status cholesky__(LaunchContext *context, NDArray *input, NDArray *output, bool 
     for (LongType i = 0; i < batchSize; i++) {
       hostPtrs[i] = paddedBuf + i * lda * lda;
     }
-    F **paddedBatch = reinterpret_cast<F**>(sd::memory::CudaMemoryPool::getInstance().allocate(
-        sizeof(F*) * batchSize, cholDevId, *stream));
-    if (paddedBatch == nullptr) {
-      delete paddedArr;
-      THROW_EXCEPTION("helpers::cholesky_: Cannot allocate padded batch pointers");
-    }
-    cudaMemcpyAsync(paddedBatch, hostPtrs.data(), sizeof(F*) * batchSize,
-                    cudaMemcpyHostToDevice, *stream);
+    F **paddedBatch = reinterpret_cast<F**>(manager.replicatePointer(hostPtrs.data(), sizeof(F*) * batchSize));
 
     if (input->dataType() == DOUBLE)
       status = cusolverDnDpotrfBatched(handle, uplo, n, reinterpret_cast<double**>(paddedBatch), lda, dInfoArray, batchSize);
@@ -1079,7 +1085,7 @@ Status cholesky__(LaunchContext *context, NDArray *input, NDArray *output, bool 
       status = cusolverDnSpotrfBatched(handle, uplo, n, reinterpret_cast<float**>(paddedBatch), lda, dInfoArray, batchSize);
 
     if (CUSOLVER_STATUS_SUCCESS != status) {
-      sd::memory::CudaMemoryPool::getInstance().free(paddedBatch, cholDevId, *stream);
+      NDArray::registerSpecialUse({paddedArr}, {});
       delete paddedArr;
       { std::string msg = "helpers::cholesky_: Cholesky factorization failed for batch; Error code: [" + std::to_string(status) + "]"; THROW_EXCEPTION(msg.c_str()); }
     }
@@ -1094,7 +1100,8 @@ Status cholesky__(LaunchContext *context, NDArray *input, NDArray *output, bool 
     }
     sd::DebugHelper::checkErrorCode(stream, "copyPaddedBatch (from padded) failed");
 
-    sd::memory::CudaMemoryPool::getInstance().free(paddedBatch, cholDevId, *stream);
+    // Record the padded scratch writes so its stream-ordered DataBuffer free waits for them.
+    NDArray::registerSpecialUse({paddedArr}, {});
     delete paddedArr;
   } else {
     // n >= 32: no padding needed, use original batch pointers directly
@@ -1114,24 +1121,17 @@ Status cholesky__(LaunchContext *context, NDArray *input, NDArray *output, bool 
   for (LongType i = 0; i < batchSize; i++) {
     hostOffsets[i] = i * n2;
   }
-  LongType *devOffsets = reinterpret_cast<LongType*>(
-      sd::memory::CudaMemoryPool::getInstance().allocate(sizeof(LongType) * batchSize, cholDevId, *stream));
-  cudaMemcpyAsync(devOffsets, hostOffsets.data(), sizeof(LongType) * batchSize,
-                  cudaMemcpyHostToDevice, *stream);
+  auto devOffsets = reinterpret_cast<const LongType*>(
+      manager.replicatePointer(hostOffsets.data(), sizeof(LongType) * batchSize));
 
   adjustResultsKernel<F><<<batchSize, n2, 128, *stream>>>(reinterpret_cast<F *>(tempOutput->specialBuffer()),
                                                           tempOutput->specialShapeInfo(), devOffsets, batchSize,
                                                           n);
   sd::DebugHelper::checkErrorCode(stream, "adjustResultsKernel failed");
-  sd::memory::CudaMemoryPool::getInstance().free(devOffsets, cholDevId, *stream);
 
-
-  sd::memory::CudaMemoryPool::getInstance().free(dArrayBatch, cholDevId, *stream);
-  sd::memory::CudaMemoryPool::getInstance().free(dInfoArray, cholDevId, *stream);
-
-  // Sync stream before assign — cuSOLVER and copy kernels ran on *stream,
-  // but assign may use a different stream, so ensure results are visible
-  cudaStreamSynchronize(*stream);
+  // cuSOLVER and the copy kernels wrote tempOutput on *stream: record that write so the assign
+  // below (whatever stream it runs on) and tempOutput's stream-ordered free are ordered after it.
+  NDArray::registerSpecialUse({tempOutput}, {});
 
   if (!inplace)
     output->assign(tempOutput);
@@ -1207,22 +1207,25 @@ Status logdetFunctor_(LaunchContext *context, NDArray *input, NDArray *output) {
   NDArray::prepareSpecialUse({output}, {input});
   auto n2 = input->sizeAt(-1) * input->sizeAt(-2);
   auto stream = context->getCudaStream();
-  NDArray tempOutput(*input);
+  // A fresh allocation, not the copy constructor: that makes a view of input, and the
+  // non-inplace cholesky below would write the factor over the input.
+  NDArray *tempOutput = input->ulike();
 
-  cholesky(context, input, &tempOutput, false);
+  cholesky(context, input, tempOutput, false);
 
   auto outputBuf = output->dataBuffer()->template specialAsT<T>();
-  auto inputBuf = tempOutput.dataBuffer()->template specialAsT<T>();
+  auto inputBuf = tempOutput->dataBuffer()->template specialAsT<T>();
   output->nullify();
 
-  std::vector<LongType> dims = {tempOutput.rankOf() - 2, tempOutput.rankOf() - 1};
-  auto packX = ConstantTadHelper::getInstance().tadForDimensions(tempOutput.shapeInfo(), &dims);
-  logDetKernel<T><<<128, 512, 256, *stream>>>(inputBuf, tempOutput.specialShapeInfo(), packX->numberOfTads(),
+  std::vector<LongType> dims = {tempOutput->rankOf() - 2, tempOutput->rankOf() - 1};
+  auto packX = ConstantTadHelper::getInstance().tadForDimensions(tempOutput->shapeInfo(), &dims);
+  logDetKernel<T><<<128, 512, 256, *stream>>>(inputBuf, tempOutput->specialShapeInfo(), packX->numberOfTads(),
                                               packX->specialShapeInfo(), packX->specialOffsets(), outputBuf,
                                               output->specialShapeInfo());
   sd::DebugHelper::checkErrorCode(stream, "logDetKernel failed");
 
-  NDArray::registerSpecialUse({output}, {input});
+  NDArray::registerSpecialUse({output}, {input, tempOutput});
+  delete tempOutput;
   return Status::OK;
 }
 BUILD_SINGLE_TEMPLATE(Status logdetFunctor_, (LaunchContext *context, NDArray *input, NDArray *output), SD_FLOAT_NATIVE);

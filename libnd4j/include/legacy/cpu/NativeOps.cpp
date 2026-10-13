@@ -85,6 +85,11 @@
 #include <helpers/ConstantTadHelper.h>
 #include <helpers/ConstantShapeHelper.h>
 #include <helpers/DebugHelper.h>
+#include <helpers/ShuffleSlotPlan.h>
+
+#include <memory>
+#include <string>
+#include <vector>
 
 #include <ops/declarable/OpRegistrator.h>
 #include <ops/specials.h>
@@ -97,6 +102,7 @@
 #include <legacy/NativeOpExecutioner.h>
 
 #include <system/selective_rendering.h>
+#include <limits>
 
 namespace {
 #if defined(__ANDROID__)
@@ -614,7 +620,8 @@ sd::Pointer getConstantSpace() {
   return 0L;
 }
 template <typename T>
-void pullRowsGeneric(OpaqueNDArray vx, OpaqueNDArray vz, const int n, OpaqueNDArray indexes, sd::LongType dimension) {
+void pullRowsGeneric(OpaqueNDArray vx, OpaqueNDArray vz, const sd::LongType n, OpaqueNDArray indexes,
+                     sd::LongType dimension) {
   auto hX = vx->bufferAsT<T>();
   auto hZ = vz->bufferAsT<T>();
 
@@ -631,9 +638,9 @@ void pullRowsGeneric(OpaqueNDArray vx, OpaqueNDArray vz, const int n, OpaqueNDAr
 
   const auto tadLength = shape::length(tadShapeInfo);
 
-  int elementsPerThread = n / TAD_THRESHOLD;
-  int _threads = sd::math::sd_max(1, elementsPerThread);
-  _threads = sd::math::sd_min(_threads, sd::Environment::getInstance().maxThreads());
+  const sd::LongType elementsPerThread = n / TAD_THRESHOLD;
+  int _threads = static_cast<int>(sd::math::sd_min<sd::LongType>(
+      sd::math::sd_max<sd::LongType>(1, elementsPerThread), sd::Environment::getInstance().maxThreads()));
 
   sd::LongType tadRank = shape::rank(tadShapeInfo);
   sd::LongType *tadShape = shape::shapeOf(tadShapeInfo);
@@ -643,10 +650,29 @@ void pullRowsGeneric(OpaqueNDArray vx, OpaqueNDArray vz, const int n, OpaqueNDAr
   sd::LongType *zTadShape = shape::shapeOf(zTadShapeInfo);
   sd::LongType *zTadStride = shape::stride(zTadShapeInfo);
 
+  // Gather-family index contract (shared with the legacy_pull_rows op and its
+  // Vulkan lowering): each TAD id is clamped into [0, numberOfTads - 1];
+  // negative ids are NOT wrapped. An empty source has no TAD to clamp to.
+  const sd::LongType sourceTadCount = tadPackX->numberOfTads();
+  if (n <= 0 || sourceTadCount <= 0) return;
+  // INT64 ids (validated by pullRows); the index array may be any (offset/stepped) view:
+  // bufferAsT() is already shifted, element offsets are stride-derived.
+  const auto *pullIndexes = indexes->bufferAsT<sd::LongType>();
+  const sd::LongType indexRank = indexes->rankOf();
+  const sd::LongType *indexShape = shape::shapeOf(indexes->shapeInfo());
+  const sd::LongType *indexStride = shape::stride(indexes->shapeInfo());
+
   auto func = PRAGMA_THREADS_FOR {
-    for (auto idx2 = start; idx2 < stop; idx2++) {
-      auto xTadOffsetForBlock = tadOffsets[reinterpret_cast<sd::LongType *>(indexes->buffer())[idx2]];
-      auto zTadOffsetForBlock = zTadOffsets[idx2];
+    sd::LongType indexCoords[SD_MAX_RANK];
+    for (auto pull = start; pull < stop; pull++) {
+      sd::LongType indexOffset;
+      INDEX2COORDS(pull, indexRank, indexShape, indexCoords);
+      COORDS2INDEX(indexRank, indexStride, indexCoords, indexOffset);
+      sd::LongType sourceTad = pullIndexes[indexOffset];
+      if (sourceTad < 0) sourceTad = 0;
+      if (sourceTad >= sourceTadCount) sourceTad = sourceTadCount - 1;
+      auto xTadOffsetForBlock = tadOffsets[sourceTad];
+      auto zTadOffsetForBlock = zTadOffsets[pull];
 
       auto rX = hX + xTadOffsetForBlock;
       auto rZ = hZ + zTadOffsetForBlock;
@@ -692,8 +718,20 @@ void pullRows(sd::Pointer *extraPointers,
               sd::LongType n,
               OpaqueNDArray indexes,
               sd::LongType dimension) {
+  // Same operand contract as the CUDA and Vulkan pullRows: n INT64 pull ids (the generic
+  // reads them as sd::LongType), each clamped into [0, numberOfTads - 1].
   #ifdef __cpp_exceptions
   try {
+    if (x == nullptr || z == nullptr || indexes == nullptr) {
+      THROW_EXCEPTION("pullRows requires non-null arrays");
+    }
+    if (n < 0 || indexes->lengthOf() < n) {
+      THROW_EXCEPTION("pullRows index count is outside the index tensor length");
+    }
+    if (n == 0) return;
+    if (indexes->dataType() != sd::DataType::INT64) {
+      THROW_EXCEPTION("pullRows indexes must use INT64 storage");
+    }
     auto xType = sd::ArrayOptions::dataType(x->shapeInfo());
 
     BUILD_SINGLE_SELECTOR(xType, pullRowsGeneric, (x, z, n, indexes, dimension), SD_COMMON_TYPES);
@@ -702,6 +740,10 @@ void pullRows(sd::Pointer *extraPointers,
    sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
   }
   #else
+    if (x == nullptr || z == nullptr || indexes == nullptr || n <= 0 || indexes->lengthOf() < n ||
+        indexes->dataType() != sd::DataType::INT64) {
+      return;
+    }
     auto xType = sd::ArrayOptions::dataType(x->shapeInfo());
 
     BUILD_SINGLE_SELECTOR(xType, pullRowsGeneric, (x, z, n, indexes, dimension), SD_COMMON_TYPES);
@@ -789,88 +831,124 @@ void checkP2P() {
 }
 
 
+// Offset of element `element` of slot `slot`: with null TAD offsets the slot is one element of the
+// rank-1 array described by slotShapeInfo, otherwise slotShapeInfo is the TAD shape info. Same mapping
+// as the CUDA shuffleSlotOffset, so views (any strides/offsets) are addressed logically.
+static SD_INLINE sd::LongType shuffleSlotOffset(const sd::LongType *slotShapeInfo, const sd::LongType *tadOffsets,
+                                                sd::LongType slot, sd::LongType element) {
+  const auto rank = shape::rank(slotShapeInfo);
+  const auto *slotShape = shape::shapeOf(slotShapeInfo);
+  const auto *slotStride = shape::stride(slotShapeInfo);
+  sd::LongType coords[SD_MAX_RANK];
+  sd::LongType offset;
+  if (tadOffsets == nullptr) {
+    INDEX2COORDS(slot, rank, slotShape, coords);
+    COORDS2INDEX(rank, slotStride, coords, offset);
+    return offset;
+  }
+  INDEX2COORDS(element, rank, slotShape, coords);
+  COORDS2INDEX(rank, slotStride, coords, offset);
+  return tadOffsets[slot] + offset;
+}
+
+// Executes one array's composed shuffle plan (helpers/ShuffleSlotPlan.h): moves = [sources...,
+// destinations...] over the slot id space (x slots first, then z slots when x and z are distinct).
+// Pack copies every displaced slot into scratch, unpack writes each one to its destination. Both passes
+// are order-free, so they run in parallel over all moveCount * slotLength elements.
 template <typename T>
-void shuffleGeneric(OpaqueNDArrayArr hX, OpaqueNDArrayArr hZ, int N, int *shuffleMap, sd::LongType *dimension, sd::LongType dimensionLength) {
-  auto func = PRAGMA_THREADS_FOR {
-    for (auto f = start; f < stop; f++) {
-      T *hX2 = hX[f]->bufferAsT<T>();
-      T *hZ2 = hZ[f]->bufferAsT<T>();
+void shuffleGeneric(sd::NDArray *x, sd::NDArray *z, const sd::LongType *xSlotShapeInfo, const sd::LongType *xTadOffsets,
+                    const sd::LongType *zSlotShapeInfo, const sd::LongType *zTadOffsets, sd::LongType xSlots,
+                    const sd::LongType *moves, sd::LongType moveCount, sd::LongType slotLength) {
+  if (moveCount <= 0 || slotLength <= 0) return;
+  T *xData = x->bufferAsT<T>();
+  T *zData = z->bufferAsT<T>();
+  const sd::LongType *sourceSlots = moves;
+  const sd::LongType *destinationSlots = moves + moveCount;
+  const sd::LongType total = moveCount * slotLength;
+  // unique_ptr<T[]> rather than std::vector<T>: vector<bool> packs bits and cannot take concurrent writes.
+  std::unique_ptr<T[]> scratch(new T[static_cast<size_t>(total)]);
+  T *staged = scratch.get();
 
-      auto xShapeInfo = hX[f]->shapeInfo();
-      auto zShapeInfo = hZ[f]->shapeInfo();
-      auto tadPackX = sd::ConstantTadHelper::getInstance().tadForDimensions(xShapeInfo, dimension, dimensionLength);
-      auto tadPackZ = sd::ConstantTadHelper::getInstance().tadForDimensions(zShapeInfo, dimension, dimensionLength);
-      auto tadOnlyShapeInfoX = tadPackX->primaryShapeInfo();
-      auto tadOffsetsX = tadPackX->primaryOffsets();
-      auto tadOnlyShapeInfoZ = tadPackZ->primaryShapeInfo();
-      auto tadOffsetsZ = tadPackZ->primaryOffsets();
-
-      const auto tadLength = shape::length(tadOnlyShapeInfoX);
-      auto numTads = shape::length(xShapeInfo) / tadLength;
-
-      sd::LongType xRank = shape::rank(xShapeInfo);
-      sd::LongType zRank = shape::rank(zShapeInfo);
-      sd::LongType *xShape = shape::shapeOf(xShapeInfo);
-      sd::LongType *xStride = shape::stride(xShapeInfo);
-      sd::LongType *zShape = shape::shapeOf(zShapeInfo);
-      sd::LongType *zStride = shape::stride(zShapeInfo);
-
-      if (shape::rank(xShapeInfo) == 1) {
-        auto xLength = shape::length(xShapeInfo);
-        for (sd::LongType r = 0; r < xLength; r++) {
-          auto swapIdx = shuffleMap[r];
-          if (swapIdx < 0) continue;
-
-          sd::LongType xCoords[SD_MAX_RANK];
-          sd::LongType zCoords[SD_MAX_RANK];
-          sd::LongType xOffset;
-          sd::LongType zOffset;
-
-          INDEX2COORDS(r, xRank, xShape, xCoords);
-          COORDS2INDEX(xRank, xStride, xCoords, xOffset);
-          INDEX2COORDS(swapIdx,zRank, zShape, zCoords);
-          COORDS2INDEX(zRank, zStride, zCoords, zOffset);
-
-          sd::math::sd_swap<T>(hX2[xOffset], hZ2[zOffset]);
-        }
-      } else {
-
-
-        sd::LongType tadShapeInfoRank = shape::rank(tadOnlyShapeInfoX);
-        sd::LongType *tadShapeInfoShape = shape::shapeOf(tadOnlyShapeInfoX);
-        sd::LongType *tadShapeInfoStride = shape::stride(tadOnlyShapeInfoX);
-
-        sd::LongType zTadShapeInfoRank = shape::rank(tadOnlyShapeInfoZ);
-        sd::LongType *zTadShapeInfoShape = shape::shapeOf(tadOnlyShapeInfoZ);
-        sd::LongType *zTadShapeInfoStride = shape::stride(tadOnlyShapeInfoZ);
-        for (sd::LongType r = 0; r < numTads; r++) {
-          if (shuffleMap[r] < 0) continue;
-
-          auto oldOffsetX = tadOffsetsX[r];
-          auto newOffsetZ = tadOffsetsZ[shuffleMap[r]];
-
-          auto rX = hX2 + oldOffsetX;
-          auto rZ = hZ2 + newOffsetZ;
-
-          for (sd::LongType i = 0; i < tadLength; i++) {
-            sd::LongType xCoords[SD_MAX_RANK];
-            sd::LongType zCoords[SD_MAX_RANK];
-            sd::LongType xOffset;
-            sd::LongType zOffset;
-
-            INDEX2COORDS(i, tadShapeInfoRank, tadShapeInfoShape, xCoords);
-            COORDS2INDEX(tadShapeInfoRank,tadShapeInfoStride, xCoords, xOffset);
-            INDEX2COORDS(i, zTadShapeInfoRank,zTadShapeInfoShape, zCoords);
-            COORDS2INDEX(zTadShapeInfoRank, zTadShapeInfoStride, zCoords, zOffset);
-
-            sd::math::sd_swap<T>(rX[xOffset], rZ[zOffset]);
-          }
-        }
-      }
+  auto pack = PRAGMA_THREADS_FOR {
+    for (auto linear = start; linear < stop; linear++) {
+      const sd::LongType move = linear / slotLength;
+      const sd::LongType element = linear - move * slotLength;
+      const sd::LongType slot = sourceSlots[move];
+      staged[linear] = slot < xSlots ? xData[shuffleSlotOffset(xSlotShapeInfo, xTadOffsets, slot, element)]
+                                     : zData[shuffleSlotOffset(zSlotShapeInfo, zTadOffsets, slot - xSlots, element)];
     }
   };
+  samediff::Threads::parallel_for(pack, 0, total);
 
-  samediff::Threads::parallel_tad(func, 0, N);
+  auto unpack = PRAGMA_THREADS_FOR {
+    for (auto linear = start; linear < stop; linear++) {
+      const sd::LongType move = linear / slotLength;
+      const sd::LongType element = linear - move * slotLength;
+      const sd::LongType slot = destinationSlots[move];
+      if (slot < xSlots)
+        xData[shuffleSlotOffset(xSlotShapeInfo, xTadOffsets, slot, element)] = staged[linear];
+      else
+        zData[shuffleSlotOffset(zSlotShapeInfo, zTadOffsets, slot - xSlots, element)] = staged[linear];
+    }
+  };
+  samediff::Threads::parallel_for(unpack, 0, total);
+}
+
+// Validates and plans every array with the shared helper before touching any payload, so a rejected map
+// (same messages as the CUDA and Vulkan backends) leaves all arrays unchanged. Overlapping or chained maps
+// are composed into exact ordered-swap results. Returns false with the error context set on a violation,
+// so builds without exceptions do not go on to move data.
+static bool runShuffle(OpaqueNDArrayArr x, OpaqueNDArrayArr z, int N, OpaqueNDArray dimension,
+                       OpaqueNDArray shuffleMap) {
+  auto fail = [](const std::string &message) {
+    THROW_EXCEPTION(message.c_str());
+    return false;
+  };
+  if (x == nullptr || z == nullptr || dimension == nullptr || shuffleMap == nullptr)
+    return fail("shuffle requires non-null arrays");
+
+  std::string error;
+  std::vector<int> map;
+  if (!sd::shuffle_plan::readShuffleMap(shuffleMap, map, error)) return fail(error);
+
+  auto dimensionData = reinterpret_cast<sd::LongType *>(dimension->buffer());
+  auto dimensionLength = shape::length(dimension->shapeInfo());
+
+  std::vector<sd::shuffle_plan::ShuffleSlotLayout> layouts(static_cast<size_t>(N));
+  std::vector<std::vector<sd::LongType>> moves(static_cast<size_t>(N));
+  for (int f = 0; f < N; f++) {
+    auto &layout = layouts[static_cast<size_t>(f)];
+    if (!sd::shuffle_plan::resolveShuffleSlotLayout(x[f], z[f], dimensionData, dimensionLength, layout, error))
+      return fail(error);
+    if (x[f]->lengthOf() == 0) continue;
+    const bool inPlace =
+        sd::shuffle_plan::shuffleIsInPlace(x[f]->buffer(), x[f]->shapeInfo(), z[f]->buffer(), z[f]->shapeInfo());
+    if (!sd::shuffle_plan::composeShuffleMoves(map, layout.slots, inPlace, moves[static_cast<size_t>(f)], error))
+      return fail(error);
+  }
+
+  for (int f = 0; f < N; f++) {
+    const auto &plan = moves[static_cast<size_t>(f)];
+    const auto moveCount = static_cast<sd::LongType>(plan.size() / 2);
+    if (moveCount == 0) continue;
+    const auto &layout = layouts[static_cast<size_t>(f)];
+    const sd::LongType *xSlotShapeInfo = x[f]->shapeInfo();
+    const sd::LongType *zSlotShapeInfo = z[f]->shapeInfo();
+    const sd::LongType *xTadOffsets = nullptr;
+    const sd::LongType *zTadOffsets = nullptr;
+    if (layout.xPack != nullptr) {
+      xSlotShapeInfo = layout.xPack->primaryShapeInfo();
+      zSlotShapeInfo = layout.zPack->primaryShapeInfo();
+      xTadOffsets = layout.xPack->primaryOffsets();
+      zTadOffsets = layout.zPack->primaryOffsets();
+    }
+    auto xType = x[f]->dataType();
+    BUILD_SINGLE_SELECTOR(xType, shuffleGeneric,
+                          (x[f], z[f], xSlotShapeInfo, xTadOffsets, zSlotShapeInfo, zTadOffsets, layout.slots,
+                           plan.data(), moveCount, layout.slotLength),
+                          SD_COMMON_TYPES);
+  }
+  return true;
 }
 
 void shuffle(sd::Pointer *extras,
@@ -879,25 +957,16 @@ void shuffle(sd::Pointer *extras,
              int N,
              OpaqueNDArray dimension,
              OpaqueNDArray shuffleMap) {
+  if (N <= 0) return;
   #ifdef __cpp_exceptions
   try {
-    auto dimensionData = reinterpret_cast<sd::LongType *>(dimension->buffer());
-    auto dimensionLength = shape::length(dimension->shapeInfo());
-
-    auto xType = sd::ArrayOptions::dataType(x[0]->shapeInfo());
-
-    BUILD_SINGLE_SELECTOR(xType, shuffleGeneric, (x, z, N, reinterpret_cast<int *>(shuffleMap->buffer()), dimensionData, dimensionLength), SD_COMMON_TYPES);
+    runShuffle(x, z, N, dimension, shuffleMap);
   } catch (std::exception &e) {
    sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
    sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
   }
   #else
-    auto dimensionData = reinterpret_cast<sd::LongType *>(dimension->buffer());
-    auto dimensionLength = shape::length(dimension->shapeInfo());
-
-    auto xType = sd::ArrayOptions::dataType(x[0]->shapeInfo());
-
-    BUILD_SINGLE_SELECTOR(xType, shuffleGeneric, (x, z, N, reinterpret_cast<int *>(shuffleMap->buffer()), dimensionData, dimensionLength), SD_COMMON_TYPES);
+    runShuffle(x, z, N, dimension, shuffleMap);
   #endif
 }
 
@@ -1243,7 +1312,7 @@ void sortByKey(sd::Pointer *extraPointers, OpaqueNDArray x, OpaqueNDArray y,bool
     auto xType = x->dataType();
     auto yType = y->dataType();
     BUILD_DOUBLE_SELECTOR(xType, yType, sd::DoubleMethods, ::sortByKey(x, y, descending),
-                          SD_NUMERIC_TYPES, SD_NUMERIC_TYPES);
+                          SD_COMMON_TYPES, SD_COMMON_TYPES);
   } catch (std::exception &e) {
    sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
    sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
@@ -1252,7 +1321,7 @@ void sortByKey(sd::Pointer *extraPointers, OpaqueNDArray x, OpaqueNDArray y,bool
     auto xType = x->dataType();
     auto yType = y->dataType();
     BUILD_DOUBLE_SELECTOR(xType, yType, sd::DoubleMethods, ::sortByKey(x, y, descending),
-                          SD_NUMERIC_TYPES, SD_NUMERIC_TYPES);
+                          SD_COMMON_TYPES, SD_COMMON_TYPES);
   #endif
 }
 
@@ -1262,7 +1331,7 @@ void sortByValue(sd::Pointer *extraPointers, OpaqueNDArray x,OpaqueNDArray y, bo
     auto xType = x->dataType();
     auto yType = y->dataType();
     BUILD_DOUBLE_SELECTOR(xType, yType, sd::DoubleMethods, ::sortByValue(x, y, descending),
-                          SD_NUMERIC_TYPES, SD_NUMERIC_TYPES);
+                          SD_COMMON_TYPES, SD_COMMON_TYPES);
   } catch (std::exception &e) {
    sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
    sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
@@ -1271,7 +1340,7 @@ void sortByValue(sd::Pointer *extraPointers, OpaqueNDArray x,OpaqueNDArray y, bo
     auto xType = x->dataType();
     auto yType = y->dataType();
     BUILD_DOUBLE_SELECTOR(xType, yType, sd::DoubleMethods, ::sortByValue(x, y, descending),
-                          SD_NUMERIC_TYPES, SD_NUMERIC_TYPES);
+                          SD_COMMON_TYPES, SD_COMMON_TYPES);
   #endif
 }
 
@@ -1282,8 +1351,8 @@ void sortTadByKey(sd::Pointer *extraPointers, OpaqueNDArray x, OpaqueNDArray y,
     auto xType = x->dataType();
     auto yType = y->dataType();
     auto dimensionLength = dimension->lengthOf();
-    BUILD_DOUBLE_SELECTOR(xType, yType, sd::DoubleMethods, ::sortTadByValue(x, y, dimension, descending), SD_NUMERIC_TYPES,
-                          SD_NUMERIC_TYPES);
+    BUILD_DOUBLE_SELECTOR(xType, yType, sd::DoubleMethods, ::sortTadByKey(x, y, dimension, descending), SD_COMMON_TYPES,
+                          SD_COMMON_TYPES);
   } catch (std::exception &e) {
    sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
    sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
@@ -1292,8 +1361,8 @@ void sortTadByKey(sd::Pointer *extraPointers, OpaqueNDArray x, OpaqueNDArray y,
     auto xType = x->dataType();
     auto yType = y->dataType();
     auto dimensionLength = dimension->lengthOf();
-    BUILD_DOUBLE_SELECTOR(xType, yType, sd::DoubleMethods, ::sortTadByValue(x, y, dimension, descending), SD_NUMERIC_TYPES,
-                          SD_NUMERIC_TYPES);
+    BUILD_DOUBLE_SELECTOR(xType, yType, sd::DoubleMethods, ::sortTadByKey(x, y, dimension, descending), SD_COMMON_TYPES,
+                          SD_COMMON_TYPES);
   #endif
 }
 void sortTadByValue(sd::Pointer *extraPointers, OpaqueNDArray x,
@@ -1303,8 +1372,8 @@ void sortTadByValue(sd::Pointer *extraPointers, OpaqueNDArray x,
     auto xType = x->dataType();
     auto yType = y->dataType();
     auto dimensionLength = dimension->lengthOf();
-    BUILD_DOUBLE_SELECTOR(xType, yType, sd::DoubleMethods, ::sortTadByValue(x, y, dimension, descending), SD_NUMERIC_TYPES,
-                          SD_NUMERIC_TYPES);
+    BUILD_DOUBLE_SELECTOR(xType, yType, sd::DoubleMethods, ::sortTadByValue(x, y, dimension, descending), SD_COMMON_TYPES,
+                          SD_COMMON_TYPES);
   } catch (std::exception &e) {
    sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
    sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
@@ -1313,8 +1382,8 @@ void sortTadByValue(sd::Pointer *extraPointers, OpaqueNDArray x,
     auto xType = x->dataType();
     auto yType = y->dataType();
     auto dimensionLength = dimension->lengthOf();
-    BUILD_DOUBLE_SELECTOR(xType, yType, sd::DoubleMethods, ::sortTadByValue(x, y, dimension, descending), SD_NUMERIC_TYPES,
-                          SD_NUMERIC_TYPES);
+    BUILD_DOUBLE_SELECTOR(xType, yType, sd::DoubleMethods, ::sortTadByValue(x, y, dimension, descending), SD_COMMON_TYPES,
+                          SD_COMMON_TYPES);
   #endif
 }
 
@@ -2275,33 +2344,52 @@ void execSummaryStatsTad(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x,
                          bool biasCorrected) {
   #ifdef __cpp_exceptions
   try {
-    auto tadPack = sd::ConstantTadHelper::getInstance().tadForDimensions(x->shapeInfo(),
-                                                                     dimension->bufferAsT<sd::LongType>(),
-                                                                     dimension->lengthOf());
+    if (x->isEmpty()) {
+      // ConstantTadHelper::tadForDimensions throws "Cannot create TADs for empty array"
+      // unconditionally -- that guard must stay intact. The n==0 identity for both
+      // variance and standard deviation is NaN regardless of biasCorrected (see
+      // SummaryStatsData::variance/varianceBiasCorrected), so write it directly to every
+      // output element instead of ever building a TAD pack. This is the legacy JNI path
+      // reached by Nd4j.exec(new Variance/StandardDeviation(x, z, ..., dims)) via
+      // NativeOpExecutioner.java's execSummaryStatsTad call -- distinct from (and in
+      // addition to) the SameDiff/declarable LegacyStatsOp.cpp wrapper.
+      double nanValue = std::numeric_limits<double>::quiet_NaN();
+      z->assign(nanValue);
+    } else {
+      auto tadPack = sd::ConstantTadHelper::getInstance().tadForDimensions(x->shapeInfo(),
+                                                                       dimension->bufferAsT<sd::LongType>(),
+                                                                       dimension->lengthOf());
 
-    NativeOpExecutioner::execSummaryStats(nullptr, opNum,
-                                          x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                          extraParams,
-                                          z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
-                                          dimension->bufferAsT<sd::LongType>(), dimension->lengthOf(),
-                                          tadPack->primaryShapeInfo(), tadPack->primaryOffsets(),
-                                          biasCorrected);
+      NativeOpExecutioner::execSummaryStats(nullptr, opNum,
+                                            x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
+                                            extraParams,
+                                            z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
+                                            dimension->bufferAsT<sd::LongType>(), dimension->lengthOf(),
+                                            tadPack->primaryShapeInfo(), tadPack->primaryOffsets(),
+                                            biasCorrected);
+    }
   } catch (std::exception &e) {
    sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(1);
    sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(e.what());
   }
   #else
-    auto tadPack = sd::ConstantTadHelper::getInstance().tadForDimensions(x->shapeInfo(),
-                                                                     dimension->bufferAsT<sd::LongType>(),
-                                                                     dimension->lengthOf());
+    if (x->isEmpty()) {
+      // See the identical branch in the __cpp_exceptions path above.
+      double nanValue = std::numeric_limits<double>::quiet_NaN();
+      z->assign(nanValue);
+    } else {
+      auto tadPack = sd::ConstantTadHelper::getInstance().tadForDimensions(x->shapeInfo(),
+                                                                       dimension->bufferAsT<sd::LongType>(),
+                                                                       dimension->lengthOf());
 
-    NativeOpExecutioner::execSummaryStats(nullptr, opNum,
-                                          x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
-                                          extraParams,
-                                          z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
-                                          dimension->bufferAsT<sd::LongType>(), dimension->lengthOf(),
-                                          tadPack->primaryShapeInfo(), tadPack->primaryOffsets(),
-                                          biasCorrected);
+      NativeOpExecutioner::execSummaryStats(nullptr, opNum,
+                                            x->buffer(), x->shapeInfo(), x->specialBuffer(), x->specialShapeInfo(),
+                                            extraParams,
+                                            z->buffer(), z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
+                                            dimension->bufferAsT<sd::LongType>(), dimension->lengthOf(),
+                                            tadPack->primaryShapeInfo(), tadPack->primaryOffsets(),
+                                            biasCorrected);
+    }
   #endif
 }
 
@@ -2697,7 +2785,7 @@ void printDeviceBuffer(OpaqueDataBuffer *buffer, sd::LongType offset) {
 
 
 BUILD_SINGLE_TEMPLATE( void pullRowsGeneric,
-                      (OpaqueNDArray, OpaqueNDArray, const int, OpaqueNDArray, sd::LongType),
+                      (OpaqueNDArray, OpaqueNDArray, const sd::LongType, OpaqueNDArray, sd::LongType),
                       SD_COMMON_TYPES);
 
 
@@ -2707,7 +2795,9 @@ BUILD_SINGLE_TEMPLATE( void tearGeneric,
                       SD_COMMON_TYPES);
 
 BUILD_SINGLE_TEMPLATE( void shuffleGeneric,
-                      (OpaqueNDArrayArr, OpaqueNDArrayArr, int, int *,sd::LongType *, sd::LongType),
+                      (sd::NDArray *, sd::NDArray *, const sd::LongType *, const sd::LongType *,
+                       const sd::LongType *, const sd::LongType *, sd::LongType, const sd::LongType *,
+                       sd::LongType, sd::LongType),
                       SD_COMMON_TYPES);
 
 // ========================
@@ -2765,6 +2855,13 @@ OpaqueMultiBackendWorkspace createNativeMultiBackendWorkspace(
     return sd::memory::createMultiBackendWorkspace(initialSize, primaryDeviceType, primaryDeviceIndex);
 }
 
+OpaqueMultiBackendWorkspace createNativeMultiBackendWorkspaceWithConfig(
+    sd::LongType initialSize, sd::LongType maxSize, bool crossDeviceMirroring,
+    bool asyncTransfers, int primaryDeviceType, int primaryDeviceIndex, const char* id) {
+    return sd::memory::createMultiBackendWorkspaceWithConfig(initialSize, maxSize, crossDeviceMirroring,
+        asyncTransfers, primaryDeviceType, primaryDeviceIndex, id);
+}
+
 void destroyNativeMultiBackendWorkspace(OpaqueMultiBackendWorkspace handle) {
     sd::memory::destroyMultiBackendWorkspace(handle);
 }
@@ -2791,8 +2888,81 @@ int nativeMbwGetCoherenceState(OpaqueMultiBackendWorkspace handle,
     return sd::memory::mbwGetCoherenceState(handle, deviceType, deviceIndex);
 }
 
+void nativeMbwSetCoherenceState(OpaqueMultiBackendWorkspace handle,
+    int deviceType, int deviceIndex, int state) {
+    sd::memory::mbwSetCoherenceState(handle, deviceType, deviceIndex, state);
+}
+
+void nativeMbwSetCrossDeviceMirroring(OpaqueMultiBackendWorkspace handle, bool enabled) {
+    sd::memory::mbwSetCrossDeviceMirroring(handle, enabled);
+}
+
 sd::LongType nativeMbwGetTotalAllocatedSize(OpaqueMultiBackendWorkspace handle) {
     return sd::memory::mbwGetTotalAllocatedSize(handle);
+}
+
+void* nativeMbwAllocateBytesOnDevice(OpaqueMultiBackendWorkspace handle,
+    sd::LongType numBytes, int deviceType, int deviceIndex) {
+    return sd::memory::mbwAllocateBytesOnDevice(handle, numBytes, deviceType, deviceIndex);
+}
+
+void nativeMbwSyncDevice(OpaqueMultiBackendWorkspace handle, int deviceType, int deviceIndex) {
+    sd::memory::mbwSyncDevice(handle, deviceType, deviceIndex);
+}
+
+void nativeMbwSyncAllDevices(OpaqueMultiBackendWorkspace handle) {
+    sd::memory::mbwSyncAllDevices(handle);
+}
+
+sd::LongType nativeMbwGetAllocatedSizeOnDevice(OpaqueMultiBackendWorkspace handle,
+    int deviceType, int deviceIndex) {
+    return sd::memory::mbwGetAllocatedSizeOnDevice(handle, deviceType, deviceIndex);
+}
+
+sd::LongType nativeMbwGetCurrentOffset(OpaqueMultiBackendWorkspace handle) {
+    return sd::memory::mbwGetCurrentOffset(handle);
+}
+
+sd::LongType nativeMbwGetCurrentOffsetOnDevice(OpaqueMultiBackendWorkspace handle,
+    int deviceType, int deviceIndex) {
+    return sd::memory::mbwGetCurrentOffsetOnDevice(handle, deviceType, deviceIndex);
+}
+
+void nativeMbwReleaseOnDevice(OpaqueMultiBackendWorkspace handle, int deviceType, int deviceIndex) {
+    sd::memory::mbwReleaseOnDevice(handle, deviceType, deviceIndex);
+}
+
+int nativeMbwGetActiveDeviceCount(OpaqueMultiBackendWorkspace handle) {
+    return sd::memory::mbwGetActiveDeviceCount(handle);
+}
+
+bool nativeMbwHasDeviceAllocation(OpaqueMultiBackendWorkspace handle, int deviceType, int deviceIndex) {
+    return sd::memory::mbwHasDeviceAllocation(handle, deviceType, deviceIndex);
+}
+
+void nativeMbwEnsureValidOn(OpaqueMultiBackendWorkspace handle, int deviceType, int deviceIndex) {
+    sd::memory::mbwEnsureValidOn(handle, deviceType, deviceIndex);
+}
+
+void nativeMbwEnsureWorkspaceOnDevice(OpaqueMultiBackendWorkspace handle, int deviceType, int deviceIndex,
+                                      sd::LongType minSize) {
+    sd::memory::mbwEnsureWorkspaceOnDevice(handle, deviceType, deviceIndex, minSize);
+}
+
+void nativeMbwMarkModified(OpaqueMultiBackendWorkspace handle, int deviceType, int deviceIndex) {
+    sd::memory::mbwMarkModified(handle, deviceType, deviceIndex);
+}
+
+void nativeMbwInvalidateDevice(OpaqueMultiBackendWorkspace handle, int deviceType, int deviceIndex) {
+    sd::memory::mbwInvalidateDevice(handle, deviceType, deviceIndex);
+}
+
+void nativeMbwInvalidateAllExcept(OpaqueMultiBackendWorkspace handle, int deviceType, int deviceIndex) {
+    sd::memory::mbwInvalidateAllExcept(handle, deviceType, deviceIndex);
+}
+
+void nativeMbwSetFailNextTransfer(OpaqueMultiBackendWorkspace handle, bool fail) {
+    sd::memory::mbwSetFailNextTransfer(handle, fail);
 }
 
 // Dynamic Shape Plan configuration methods (CPU implementations)
@@ -2815,9 +2985,13 @@ void configurePlanKvScatter(sd::Pointer planHandle,
                              sd::LongType dstSeqLen,
                              sd::LongType dim,
                              sd::LongType* kvPositionPtr) {
+    auto* error = sd::LaunchContext::defaultContext()->errorReference();
+    error->setErrorCode(0);
+    error->setErrorMessage("");
+    try {
     if (planHandle == nullptr || presentSlotIndices == nullptr ||
-        staticKvBufferPtrs == nullptr || numPairs <= 0 || kvPositionPtr == nullptr) {
-        return;
+        staticKvBufferPtrs == nullptr || numPairs <= 0 || numPairs > 2147483647LL || kvPositionPtr == nullptr) {
+        THROW_EXCEPTION("configurePlanKvScatter: missing plan, KV buffers or position / invalid pair count");
     }
 
     std::vector<sd::NDArray*> staticBufs(numPairs);
@@ -2831,16 +3005,37 @@ void configurePlanKvScatter(sd::Pointer planHandle,
                               static_cast<int>(numPairs),
                               dtype, heads, srcSeqLen, dstSeqLen, dim,
                               kvPositionPtr);
+    } catch (const std::exception& failure) {
+        error->setErrorCode(1);
+        error->setErrorMessage(failure.what());
+    }
 }
 
 void resetPlanKvCachePosition(sd::Pointer planHandle, sd::LongType position) {
-    if (planHandle == nullptr) return;
-    reinterpret_cast<sd::graph::NativeDynamicShapePlan*>(planHandle)->resetKvCachePosition(position);
+    auto* error = sd::LaunchContext::defaultContext()->errorReference();
+    error->setErrorCode(0);
+    error->setErrorMessage("");
+    try {
+        if (planHandle == nullptr) THROW_EXCEPTION("resetPlanKvCachePosition: missing plan");
+        reinterpret_cast<sd::graph::NativeDynamicShapePlan*>(planHandle)->resetKvCachePosition(position);
+    } catch (const std::exception& failure) {
+        error->setErrorCode(1);
+        error->setErrorMessage(failure.what());
+    }
 }
 
 sd::LongType getPlanKvCachePosition(sd::Pointer planHandle) {
-    if (planHandle == nullptr) return -1LL;
-    return reinterpret_cast<sd::graph::NativeDynamicShapePlan*>(planHandle)->getKvCachePosition();
+    auto* error = sd::LaunchContext::defaultContext()->errorReference();
+    error->setErrorCode(0);
+    error->setErrorMessage("");
+    try {
+        if (planHandle == nullptr) THROW_EXCEPTION("getPlanKvCachePosition: missing plan");
+        return reinterpret_cast<sd::graph::NativeDynamicShapePlan*>(planHandle)->getKvCachePosition();
+    } catch (const std::exception& failure) {
+        error->setErrorCode(1);
+        error->setErrorMessage(failure.what());
+        return -1LL;
+    }
 }
 
 // Constant Cache Statistics API (CPU)

@@ -24,8 +24,9 @@ import static org.junit.jupiter.api.Assertions.*;
  * Test VisionLanguageModel.encodeImageTiled() — the same code path used by
  * the kompile VLM subprocess (VlmDocumentPipeline).
  *
- * Uses the pre-downloaded model at ~/.kompile/models/vlm/smoldocling-256m-pipeline/
- * which contains SDZ + ONNX + tokenizer.json + preprocessor_config.json.
+ * Uses the pre-downloaded model at ~/.kompile/models/vlm/smoldocling-256m/
+ * (override with -Dvlm.test.modelDir), which contains SDZ + ONNX + tokenizer.json
+ * + preprocessor_config.json.
  *
  * Run:
  *   cd platform-tests && mvn test \
@@ -35,8 +36,8 @@ import static org.junit.jupiter.api.Assertions.*;
 @Slf4j
 public class TestVLMEncodeImageTiled {
 
-    private static final File MODEL_DIR = new File(
-            System.getProperty("user.home") + "/.kompile/models/vlm/smoldocling-256m-pipeline");
+    private static final File MODEL_DIR = new File(System.getProperty("vlm.test.modelDir",
+            System.getProperty("user.home") + "/.kompile/models/vlm/smoldocling-256m"));
     private static final int TARGET_SIZE = 512;
 
     private static VisionLanguageModel vlm;
@@ -44,7 +45,7 @@ public class TestVLMEncodeImageTiled {
     @BeforeAll
     public static void setup() throws Exception {
         Assumptions.assumeTrue(MODEL_DIR.isDirectory(),
-                "Model dir not found: " + MODEL_DIR + " — skip test");
+                "Model dir not found: " + MODEL_DIR + " (set -Dvlm.test.modelDir) — skip test");
 
         log.info("Loading VisionLanguageModel from {}", MODEL_DIR);
         vlm = VisionLanguageModel.loadSmolDocling(MODEL_DIR);
@@ -167,8 +168,13 @@ public class TestVLMEncodeImageTiled {
         assertNotNull(out2.get("image_features"));
         log.info("Call 2 output shape: {}", Arrays.toString(out2.get("image_features").shape()));
 
-        pixelValues.close();
-        pixelMask.close();
+        for (var entry : out2.entrySet()) {
+            INDArray arr = entry.getValue();
+            if (arr != null && !arr.wasClosed()) {
+                arr.setCloseable(true);
+                arr.close();
+            }
+        }
         pixelValues2.close();
         pixelMask2.close();
     }
@@ -423,6 +429,12 @@ public class TestVLMEncodeImageTiled {
         }
         assertNotNull(out2.get("image_features"));
         log.info("Call 2 output: {}", Arrays.toString(out2.get("image_features").shape()));
+        for (var e : out2.entrySet()) {
+            if (e.getValue() != null && !e.getValue().wasClosed()) {
+                e.getValue().setCloseable(true);
+                e.getValue().close();
+            }
+        }
 
         pv2.close();
         pm2.close();

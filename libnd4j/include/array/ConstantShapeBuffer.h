@@ -47,7 +47,7 @@ class SD_LIB_EXPORT ConstantShapeBuffer {
   PointerWrapper*  _specialShapeInfo;
   std::atomic<int> _refCount;
   bool _isOwner;
-  bool _neverDelete;  // If true, release() will never delete this buffer
+  std::atomic<bool> _neverDelete;  // If true, release() will never delete this buffer
 
 
  public:

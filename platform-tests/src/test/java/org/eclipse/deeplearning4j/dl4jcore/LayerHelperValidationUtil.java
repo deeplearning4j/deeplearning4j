@@ -23,7 +23,6 @@ package org.eclipse.deeplearning4j.dl4jcore;
 import it.unimi.dsi.fastutil.doubles.DoubleArrayList;
 import lombok.*;
 import lombok.extern.slf4j.Slf4j;
-import org.deeplearning4j.config.DL4JClassLoading;
 import org.deeplearning4j.nn.api.Layer;
 import org.deeplearning4j.nn.conf.layers.ConvolutionLayer;
 import org.deeplearning4j.nn.conf.layers.SubsamplingLayer;
@@ -39,8 +38,6 @@ import org.nd4j.linalg.indexing.BooleanIndexing;
 import org.nd4j.linalg.indexing.conditions.Conditions;
 import org.nd4j.linalg.ops.transforms.Transforms;
 
-import java.lang.reflect.Field;
-import java.lang.reflect.Method;
 import java.util.*;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -70,27 +67,12 @@ public class LayerHelperValidationUtil {
     }
 
     public static void disableCppHelpers(){
-        try {
-            Class<?> clazz = DL4JClassLoading.loadClassByName("org.nd4j.nativeblas.Nd4jCpu$Environment");
-            Method getInstance = clazz.getMethod("getInstance");
-            Object instance = getInstance.invoke(null);
-            Method allowHelpers = clazz.getMethod("allowHelpers", boolean.class);
-            allowHelpers.invoke(instance, false);
-        } catch (Throwable t){
-            throw new RuntimeException(t);
-        }
+        // sd::Environment::allowHelpers on the active backend (CPU, CUDA, Vulkan, ...).
+        Nd4j.getEnvironment().allowHelpers(false);
     }
 
     public static void enableCppHelpers(){
-        try {
-            Class<?> clazz = DL4JClassLoading.loadClassByName("org.nd4j.nativeblas.Nd4jCpu$Environment");
-            Method getInstance = clazz.getMethod("getInstance");
-            Object instance = getInstance.invoke(null);
-            Method allowHelpers = clazz.getMethod("allowHelpers", boolean.class);
-            allowHelpers.invoke(instance, true);
-        } catch (Throwable t){
-            throw new RuntimeException(t);
-        }
+        Nd4j.getEnvironment().allowHelpers(true);
     }
 
     public static void validateMLN(MultiLayerNetwork netOrig, TestCase t){
@@ -108,16 +90,16 @@ public class LayerHelperValidationUtil {
         }
 
 
+        // DL4J layers hold no per-layer helper objects: platform helpers live in libnd4j and are
+        // switched per call via Environment.allowHelpers. Copy 1 is always evaluated with helpers
+        // disabled (disableCppHelpers), copy 2 with helpers enabled.
         MultiLayerNetwork net1NoHelper = new MultiLayerNetwork(netOrig.getLayerWiseConfigurations().clone());
         net1NoHelper.init();
-        log.info("Removing all layer helpers from network copy 1");
-        removeHelpers(net1NoHelper.getLayers(), null);
 
         MultiLayerNetwork net2With = new MultiLayerNetwork(netOrig.getLayerWiseConfigurations().clone());
         net2With.init();
         net2With.params().assign(netOrig.params());
-        log.info("Removing all except for specified helpers from network copy 2: " + t.getAllowHelpersForClasses());
-        removeHelpers(net2With.getLayers(), t.getAllowHelpersForClasses());
+        log.info("Validating platform helpers for " + t.getAllowHelpersForClasses() + ": copy 1 without helpers, copy 2 with helpers");
 
         if(t.isTestForward()){
             Preconditions.checkNotNull(t.getFeatures(), "Features are not set (null)");
@@ -255,8 +237,6 @@ public class LayerHelperValidationUtil {
             net2With = new MultiLayerNetwork(netOrig.getLayerWiseConfigurations().clone());
             net2With.init();
             net2With.params().assign(netOrig.params());
-            log.info("Removing all except for specified layer helpers from network copy 2: " + t.getAllowHelpersForClasses());
-            removeHelpers(net2With.getLayers(), t.getAllowHelpersForClasses());
 
             CollectScoresListener listener = new CollectScoresListener(1);
             net2With.setListeners(listener);
@@ -267,8 +247,6 @@ public class LayerHelperValidationUtil {
                 net2With = new MultiLayerNetwork(netOrig.getLayerWiseConfigurations().clone());
                 net2With.init();
                 net2With.params().assign(netOrig.params());
-                log.info("Removing all except for specified layer helpers from network copy 2: " + t.getAllowHelpersForClasses());
-                removeHelpers(net2With.getLayers(), t.getAllowHelpersForClasses());
 
                 CollectScoresListener listener2 = new CollectScoresListener(1);
                 net2With.setListeners(listener2);
@@ -287,50 +265,6 @@ public class LayerHelperValidationUtil {
                     System.out.println("j=" + j + ", d1 = " + d1 + ", d2 = " + d2);
                 }
             }
-        }
-    }
-
-    private static void removeHelpers(Layer[] layers, List<Class<?>> keepHelpersFor){
-
-        Map<Class<?>, Integer> map = new HashMap<>();
-        for(Layer l : layers){
-            Field f;
-            try{
-                f = l.getClass().getDeclaredField("helper");
-            } catch (Exception e){
-                //OK, may not be a layer helper supported layer
-                continue;
-            }
-
-            f.setAccessible(true);
-            boolean keepAndAssertPresent = false;
-            if(keepHelpersFor != null) {
-                for (Class<?> c : keepHelpersFor) {
-                    if(c.isAssignableFrom(l.getClass())){
-                        keepAndAssertPresent = true;
-                        break;
-                    }
-                }
-            }
-            try {
-                if (keepAndAssertPresent) {
-                    Object o = f.get(l);
-                    assertNotNull(o,"Expect helper to be present for layer: " + l.getClass());
-                } else {
-                    f.set(l, null);
-                    Integer i = map.get(l.getClass());
-                    if(i == null){
-                        i = 0;
-                    }
-                    map.put(l.getClass(), i+1);
-                }
-            } catch (IllegalAccessException e){
-                throw new RuntimeException(e);
-            }
-        }
-
-        for(Map.Entry<Class<?>,Integer> c : map.entrySet()){
-            System.out.println("Removed " + c.getValue() + " layer helpers instances from layer " + c.getKey());
         }
     }
 

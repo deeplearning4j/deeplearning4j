@@ -18,9 +18,32 @@
  *  *****************************************************************************
  */
 
+//
+// OneDNN softplus (forward) and softplus_bp.
+// Native forward (applyTransform(SoftPlus)): sd_softplus = max(0, x) + sd_log1p(sd_exp(-|x|)),
+// log1p TRUE, accurate to ~1 ulp relative at every x including the e^x tail of negative x.
+// Vendor eltwise_soft_relu (alpha = 1) writes y = n ln2 + r (|r| <= ln2 / 2) and evaluates
+// n ln2 + ln(2^-n + e^r), in f32 for every storage type:
+//   n >= 0 (x >= -0.3466): all terms non-negative, no cancellation: within a few oneDNN ulp of the
+//          true softplus, < 1e-6 relative to native. x > 88.72 returns x, as native does
+//          (x + log1p(e^-x) rounds to x).
+//   n <= -1 (x < -0.3466): n ln2 and ln(2^-n + e^r) cancel; the error is a few ulp of the
+//          ~|x|-sized terms over a result ~e^x: 3.8e-6 relative at x = -2, ~1e-5 at -3, and noise
+//          by x ~ -17 (where native still returns e^x).
+// Trusted, f32: -0.34 < x, zero or normal and finite (NaN, +-inf, subnormals go native).
+// Trusted, bf16/f16 (f32 kernel, one rounding to storage): -3 < x: the f32 error there is
+//   <= ~2e-5 relative, under a tenth of the f16 half-ulp (2.4e-4) and 1/100 of the bf16 one, so the
+//   stored vendor value is the correctly rounded one (the native evaluates in storage precision
+//   and is itself only within ~1 storage ulp of it).
+// Every untrusted element is recomputed with simdOps::SoftPlus<T> in a fix-up pass (one extra read
+// of x; writes only the untrusted elements). The CHECK proves the fix-up's operand requirements
+// (legacyedges::fixupOperandsUsable): in-place / aliased calls run native.
+//
+
 #include <helpers/MKLDNNStream.h>
 #include <ops/declarable/OpRegistrator.h>
 #include <ops/declarable/PlatformHelper.h>
+#include <ops/declarable/platform/legacy_transform_edges.h>
 #include <system/platform_boilerplate.h>
 
 #include "mkldnnUtils.h"
@@ -113,6 +136,33 @@ static void softplusMKLDNN(NDArray* x, NDArray* z) {
   stream.wait();
 }
 
+// Trusted lower bounds (see the header comment for the derivation).
+static constexpr float kSoftplusF32LowerBound = -0.34f;
+static constexpr float kSoftplusLowPrecisionLowerBound = -3.0f;
+
+template <typename T>
+static void softplusFixup(NDArray& x, NDArray& z, float lowerBound) {
+  legacyedges::fixupEdges<T>(
+      x, z,
+      [lowerBound](T v) {
+        const float f = static_cast<float>(v);
+        return f > lowerBound && legacyedges::zeroOrNormalFinite(f);
+      },
+      [](T v) { return simdOps::SoftPlus<T>::op(v, nullptr); });
+}
+
+// Storage types whose fix-up is instantiated in this build (selective rendering).
+static bool softplusFixupTypeCompiled(DataType dt) {
+  if (dt == DataType::FLOAT32) return true;
+#if defined(HAS_BFLOAT16)
+  if (dt == DataType::BFLOAT16) return true;
+#endif
+#if defined(HAS_FLOAT16)
+  if (dt == DataType::HALF) return true;
+#endif
+  return false;
+}
+
 PLATFORM_IMPL(softplus, ENGINE_ONEDNN) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
@@ -122,6 +172,22 @@ PLATFORM_IMPL(softplus, ENGINE_ONEDNN) {
                rank);
 
   softplusMKLDNN(input, output);
+
+  switch (input->dataType()) {
+#if defined(HAS_BFLOAT16)
+    case DataType::BFLOAT16:
+      softplusFixup<bfloat16>(*input, *output, kSoftplusLowPrecisionLowerBound);
+      break;
+#endif
+#if defined(HAS_FLOAT16)
+    case DataType::HALF:
+      softplusFixup<float16>(*input, *output, kSoftplusLowPrecisionLowerBound);
+      break;
+#endif
+    default:
+      softplusFixup<float>(*input, *output, kSoftplusF32LowerBound);
+      break;
+  }
 
   return sd::Status::OK;
 }
@@ -139,7 +205,10 @@ PLATFORM_CHECK(softplus, ENGINE_ONEDNN) {
       req.expectTrue(makeInfoVariable(isSupportedEltwiseType(z->dataType()), TYPE_MSG_OUTPUT),
                      "Must be FLOAT32, BFLOAT16, or HALF") &&
       req.expectEq(makeInfoVariable(x->dataType(), TYPE_MSG_INPUT),
-                   makeInfoVariable(z->dataType(), TYPE_MSG_OUTPUT));
+                   makeInfoVariable(z->dataType(), TYPE_MSG_OUTPUT)) &&
+      req.expectTrue(makeInfoVariable(softplusFixupTypeCompiled(x->dataType()), TYPE_MSG_INPUT), EXPECTED_TRUE) &&
+      req.expectTrue(makeInfoVariable(legacyedges::fixupOperandsUsable(x, z), "packedSameShapeNoOverlap"),
+                     EXPECTED_TRUE);
   req.logTheSuccess();
   return req;
 }

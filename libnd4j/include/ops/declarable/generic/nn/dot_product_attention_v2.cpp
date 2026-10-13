@@ -143,17 +143,23 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
     vMaskOrig = nullptr;
   }
 
-  // Reshape masks if needed
-  if(qMaskOrig != nullptr && reshapedQ) {
+  // Reshape masks if needed: a rank-2 mask of a rank-2 (batchless) call gains the unit batch
+  // axis; a rank-1 mask ([seqQ] / [seqKV]) already broadcasts and is used as is.
+  // The reshape results are owned here (freed at cleanup whatever qMask/vMask point to then).
+  NDArray* qMaskReshaped = nullptr;
+  NDArray* vMaskReshaped = nullptr;
+  if(qMaskOrig != nullptr && reshapedQ && qMaskOrig->rankOf() == 2) {
     std::vector<sd::LongType> qmShape = {1, qMaskOrig->sizeAt(0), qMaskOrig->sizeAt(1)};
-    qMask = qMaskOrig->reshape('c', qmShape);
+    qMaskReshaped = qMaskOrig->reshape('c', qmShape);
+    qMask = qMaskReshaped;
   } else {
     qMask = qMaskOrig;
   }
 
-  if(vMaskOrig != nullptr && reshapedQ) {
+  if(vMaskOrig != nullptr && reshapedQ && vMaskOrig->rankOf() == 2) {
     std::vector<sd::LongType> vmShape = {1, vMaskOrig->sizeAt(0), vMaskOrig->sizeAt(1)};
-    vMask = vMaskOrig->reshape('c', vmShape);
+    vMaskReshaped = vMaskOrig->reshape('c', vmShape);
+    vMask = vMaskReshaped;
   } else {
     vMask = vMaskOrig;
   }
@@ -169,17 +175,14 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
   if (extraInput2 != nullptr && extraInput2->rankOf() < 2) extraInput2 = nullptr;
   if (extraInput != nullptr && !extraInput->isEmpty() &&
       (extraInput2 == nullptr || extraInput2->isEmpty())) {
-    auto tq = queries->sizeAt(1);
-    auto tv = values->sizeAt(1);
-    bool looksLikeBias = false;
-    if (extraInput->rankOf() >= 2) {
-      auto d0 = extraInput->sizeAt(extraInput->rankOf() - 2);
-      auto d1 = extraInput->sizeAt(extraInput->rankOf() - 1);
-      // Accept both [..., Tq, Tv] and [..., Tv, Tq].
-      // Some ONNX exports use (source, target) ordering for attention bias.
-      looksLikeBias = (d0 == tq && d1 == tv) || (d0 == tv && d1 == tq);
-    }
-    if (looksLikeBias) {
+    // Every shape the helpers read (and the backward reduces dL/dBias over) is a bias: broadcast
+    // batch/head/query axes, a cache-sized key axis and the ONNX [..., Tv, Tq] ordering. Matching
+    // only an exact [..., Tq, Tv] / [..., Tv, Tq] tail silently dropped a per-head [1, h, 1, Tv]
+    // or a query-broadcast bias from the forward while the backward still differentiated it.
+    // queries/values are rank 3 [b, seq, f] (a batchless call already lifted) or rank 4 BSHD.
+    const sd::LongType biasHeads = isRank4 ? queries->sizeAt(2) : 1;
+    if (FlashAttentionHelper::isAttentionBiasShape(extraInput, queries->sizeAt(0), biasHeads,
+                                                   queries->sizeAt(1), values->sizeAt(1))) {
       attentionBias = extraInput;
     }
   }
@@ -244,7 +247,11 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
     // Keep the producer tensors available to the direct GQA attention kernel.
     // The cache scatter remains the write-back for future invocations, while this
     // invocation reads its own current window without a read-after-write dependency.
-    if (!useQuantisedKv && isRank4 && keys->rankOf() == 4 && values->rankOf() == 4) {
+    // The window also bounds attention to the written cache prefix, so rank-3 [batch, seq,
+    // features] calls carry it too (FlashAttentionHelper runs them as single-head rank 4).
+    const int kvRank = isRank4 ? 4 : 3;
+    if (!useQuantisedKv && queries->rankOf() == kvRank && keys->rankOf() == kvRank
+        && values->rankOf() == kvRank && keyCache->rankOf() == kvRank && valueCache->rankOf() == kvRank) {
       currentKeyWindow = keys;
       currentValueWindow = values;
     }
@@ -339,7 +346,10 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
           slicedBiasOwner = slicedBias;
         } else {
           // Preserve the existing contiguous preparation for same-dtype bias.
-          slicedBiasOwner = new NDArray(slicedBias->dup());
+          // dup() already returns an owned, populated NDArray*; take it directly.
+          // Wrapping it in `new NDArray(...)` would allocate independent uninitialized
+          // storage instead of the contiguous copy, feeding attention zeros.
+          slicedBiasOwner = slicedBias->dup();
           delete slicedBias;
         }
         attentionBias = slicedBiasOwner;
@@ -349,8 +359,9 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
   }
 
   // Get arguments - T_ARG order: scale, dropout
-  auto scale = block.numT() > 0 ? T_ARG(0) : 1.0;
-  auto dropout = block.numT() > 1 ? T_ARG(1) : 0.0;
+  const double scaleArg = block.numT() > 0 ? T_ARG(0) : 1.0;
+  double scale = scaleArg;
+  const double dropout = block.numT() > 1 ? T_ARG(1) : 0.0;
 
   // Auto scale when scale <= 0: 1/sqrt(headDim or dim)
   if (scale <= 0.0) {
@@ -363,13 +374,29 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
   auto training = block.numB() > 1 ? B_ARG(1) : false;
   auto useFlashAttention = block.numB() > 2 ? B_ARG(2) : true;
 
+  // T_ARG(1) is the DROP probability p (Java "dropoutProbability"): a weight is kept with
+  // probability 1 - p and a kept weight is scaled by 1 / (1 - p). Dropout applies only in
+  // training; at inference (or p == 0) the weights are used as-is and the dropout mask output,
+  // when present, is all ones. The keep mask is seeded from this context's RandomGenerator (the
+  // framework RNG state the executioner copies in from Nd4j.getRandom()), which then advances by
+  // one step per draw - see FlashAttentionHelper::forwardMasked.
+  REQUIRE_TRUE(dropout >= 0.0 && dropout <= 1.0, 0,
+               "dot_product_attention_v2: the dropout (drop) probability must be in [0, 1], got %f", dropout);
+  const bool applyDropout = training && dropout > 0.0;
+
   // Get output variables. The DSP executor may leave inference-only auxiliary
   // outputs null when their logical values are not consumed; preserve output
   // numbering while allowing the fused path to avoid quadratic allocations.
+  // The output count is the fastpath output count, or the shape function's (3, or 4 with the
+  // dropout mask when p > 0) when the outputs live in the variable space.
+  const int numOutputs = block.outputWidth() > 0 ? static_cast<int>(block.outputWidth()) : (dropout > 0.0 ? 4 : 3);
   auto applyScoresOut = OUTPUT_VARIABLE(0);
-  NDArray* attentionScores = block.width() > 1 ? OUTPUT_VARIABLE(1) : nullptr;
-  NDArray* attentionLogits = block.width() > 2 ? OUTPUT_VARIABLE(2) : nullptr;
-  auto dropoutMask = dropout > 0.0 && block.width() > 3 ? OUTPUT_VARIABLE(3) : nullptr;
+  NDArray* attentionScores = numOutputs > 1 ? OUTPUT_VARIABLE(1) : nullptr;
+  NDArray* attentionLogits = numOutputs > 2 ? OUTPUT_VARIABLE(2) : nullptr;
+  NDArray* dropoutMask = numOutputs > 3 ? OUTPUT_VARIABLE(3) : nullptr;
+  if (attentionScores != nullptr && attentionScores->isEmpty()) attentionScores = nullptr;
+  if (attentionLogits != nullptr && attentionLogits->isEmpty()) attentionLogits = nullptr;
+  if (dropoutMask != nullptr && dropoutMask->isEmpty()) dropoutMask = nullptr;
 
   // Reshape outputs for rank 2 case
   if(reshapedQ) {
@@ -380,13 +407,17 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
     if (attentionScores != nullptr) {
       attentionScores->reshapei('c', {1, attentionScores->sizeAt(0), attentionScores->sizeAt(1)});
     }
+    if (dropoutMask != nullptr) {
+      dropoutMask->reshapei('c', {1, dropoutMask->sizeAt(0), dropoutMask->sizeAt(1)});
+    }
   }
 
-  // Setup FlashAttentionHelper config
+  // Setup FlashAttentionHelper config. An auto scale (<= 0) is left to the helpers, which
+  // compute 1/sqrt(dim) in double; the backward does the same, so both use the identical scale.
   FlashAttentionHelper::Config config;
-  config.scale = static_cast<float>(scale);
+  config.scale = scaleArg > 0.0 ? static_cast<float>(scaleArg) : 0.0f;
   config.isCausal = useCausalMask;
-  config.dropout = 0.0f;
+  config.dropout = 0.0;
   if (isRank4) {
     // Rank 4: [batch, seq, numHeads, headDim] (BSHD format)
     config.numHeads = queries->sizeAt(2);
@@ -431,6 +462,8 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
   // bias and the output stay in the query dtype; only the cache rows are INT8, dequantized with
   // their FLOAT32 scales inside the kernel. This runs before the K/V auto-cast below so a window
   // cast can use persistent workspace buffers (same capture-safety rule as the bias cast above).
+  // qMask, vMask and training dropout follow the float route's forwardMasked contract exactly
+  // (FlashAttentionHelper::forwardMaskedQuantised); without them the fused kernel runs alone.
   if (useQuantisedKv && useInPlaceKv) {
     REQUIRE_TRUE(applyScoresOut->dataType() == queries->dataType(), 0,
                  "dot_product_attention_v2: the INT8 KV cache path writes the query dtype %i, got output dtype %i",
@@ -447,15 +480,37 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
     NDArray* valueWindow = windowInQueryType(values, "dpa_v2_quantValueWindowCast");
     NDArray* quantBias = hasAttentionBias ? attentionBias : nullptr;
 
+    if (!hasInputMasks && !applyDropout) {
+      // No masks and no training dropout: the single fused quantised decode kernel, nothing else.
 #if defined(__CUDACC__) || defined(SD_CUDA)
-    fusedGQADecodeQuantisedCuda(queries, keyCache, keyScaleCache, valueCache, valScaleCache, applyScoresOut, scale,
-                                block.launchContext(), quantBias, keyWindow, valueWindow, currentKvPosition,
-                                attentionScores, attentionLogits);
+      fusedGQADecodeQuantisedCuda(queries, keyCache, keyScaleCache, valueCache, valScaleCache, applyScoresOut, scale,
+                                  block.launchContext(), quantBias, keyWindow, valueWindow, currentKvPosition,
+                                  attentionScores, attentionLogits);
 #else
-    helpers::fusedGQADecodeQuantisedCpu(queries, keyCache, keyScaleCache, valueCache, valScaleCache, applyScoresOut,
-                                        scale, quantBias, block.launchContext(), keyWindow, valueWindow,
-                                        currentKvPosition, attentionScores, attentionLogits);
+      helpers::fusedGQADecodeQuantisedCpu(queries, keyCache, keyScaleCache, valueCache, valScaleCache, applyScoresOut,
+                                          scale, quantBias, block.launchContext(), keyWindow, valueWindow,
+                                          currentKvPosition, attentionScores, attentionLogits);
 #endif
+      if (dropoutMask != nullptr) {
+        // No dropout was applied (inference or p == 0): every weight is kept.
+        double one = 1.0;
+        dropoutMask->assign(one);
+      }
+    } else {
+      // Masks and/or training dropout: the float in-place forwardMasked contract over the INT8
+      // caches (key mask -> exclusion bias added to the bias, dropout keep mask + 1 / (1 - p),
+      // query mask on the returned weights), through the same shared helpers.
+      config.currentKeyWindow = keyWindow;
+      config.currentValueWindow = valueWindow;
+      FlashAttentionHelper::QuantisedKv quantisedKv;
+      quantisedKv.keyCache = keyCache;
+      quantisedKv.keyScaleCache = keyScaleCache;
+      quantisedKv.valueCache = valueCache;
+      quantisedKv.valueScaleCache = valScaleCache;
+      FlashAttentionHelper::forwardMaskedQuantised(queries, quantisedKv, applyScoresOut, config, qMask, vMask, dropout,
+                                                   training, block.randomGenerator(), attentionScores, attentionLogits,
+                                                   dropoutMask, block.launchContext(), quantBias);
+    }
 
     // The rank-4 single-token requirement above rules out the rank-2 reshape and K/V casts, so
     // only the auto-promotion and sliced-bias allocations can be live here.
@@ -485,168 +540,33 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
     values = valuesCastOwner;
   }
 
-  // Fast flash path: explicitly enabled + no masks + no dropout
-  // The fused CUDA kernel now handles attention bias internally
-  bool canUseFlashFast = useFlashAttention && !hasInputMasks && dropout == 0.0;
-
-  if (canUseFlashFast) {
+  // One contract on every route (CPU, CUDA; the oneDNN sdpa helper matches it):
+  //  - no masks and no training dropout: the flash helper (additive bias supported);
+  //  - otherwise forwardMasked, with or without an in-place KV cache: logits = scale * Q K^T +
+  //    bias + exclusion(vMask) (-inf for a masked key, added before the causal exclusion and the
+  //    softmax), a fully masked row gives zero weights and a zero output, training dropout
+  //    keeps a weight with probability 1 - p and scales it by 1 / (1 - p), and qMask multiplies
+  //    the returned weights. The INT8 cache returned above, so the caches here are float.
+  // useFlashAttention (B_ARG(2)) selected between two identical helper calls; it stays accepted
+  // for graph compatibility and no longer changes the result.
+  (void)useFlashAttention;
+  if (!hasInputMasks && !applyDropout) {
     // Materialize auxiliary arrays when demanded by the graph. The DSP executor supplies
     // shape-preserving empty placeholders for dead inference-only outputs; the fused helper
     // treats those placeholders as not requested and avoids quadratic storage.
     FlashAttentionHelper::forward(queries, keys, values, applyScoresOut, config,
                                   nullptr, attentionScores, attentionLogits,
                                   block.launchContext(), attentionBias);
-  } else if (!hasInputMasks && dropout == 0.0) {
-    // Non-flash or debug path: still use helper implementation so additive attention bias
-    // remains supported. Auxiliary outputs are materialized when demanded.
-    FlashAttentionHelper::forward(queries, keys, values, applyScoresOut, config,
-                                  nullptr, attentionScores, attentionLogits,
-                                  block.launchContext(), attentionBias);
+    if (dropoutMask != nullptr) {
+      // No dropout was applied (inference or p == 0): every weight is kept.
+      double one = 1.0;
+      dropoutMask->assign(one);
+    }
   } else {
-    REQUIRE_TRUE(attentionScores != nullptr && attentionLogits != nullptr, 0,
-                 "dot_product_attention_v2: scores/logits outputs are required for masked, fallback, or dropout execution");
-    REQUIRE_TRUE(!hasAttentionBias, 0,
-                 "dot_product_attention_v2: additive attention bias with query/value masks or dropout is not "
-                 "supported in this path yet");
-    // Fallback to AttentionHelper for masks/dropout support.
-    // AttentionHelper::doAttention expects 3D [batch*heads, seq, dim] format.
-    // For rank-4 BSHD inputs, we must reshape to 3D and handle GQA (KV head expansion).
-    std::vector<sd::NDArray*> inputs;
-    // Note: mask nullification already done above for hasInputMasks check
-    std::vector<sd::NDArray*> masks = {qMask, vMask};
-
-    NDArray* q3d = nullptr;
-    NDArray* k3d = nullptr;
-    NDArray* v3d = nullptr;
-    NDArray* qPerm = nullptr;
-    NDArray* kPerm = nullptr;
-    NDArray* vPerm = nullptr;
-    NDArray* kExpanded = nullptr;
-    NDArray* vExpanded = nullptr;
-    std::vector<sd::LongType> scoresShape3d;
-
-    // Save 4D dimensions BEFORE any modifications (they may be corrupted by doAttention)
-    sd::LongType batch4d = 0, seqQ4d = 0, numHeads4d = 0, headDim4d = 0, seqKV4d = 0;
-    if (isRank4) {
-      batch4d = queries->sizeAt(0);
-      seqQ4d = queries->sizeAt(1);
-      numHeads4d = queries->sizeAt(2);
-      headDim4d = queries->sizeAt(3);
-      seqKV4d = keys->sizeAt(1);
-    }
-
-    if (isRank4) {
-      auto numKvHeads = keys->sizeAt(2);
-      int headsPerKv = numHeads4d / numKvHeads;
-
-      // Permute Q from BSHD [batch, seq, heads, dim] to BHSD [batch, heads, seq, dim]
-      std::vector<sd::LongType> permOrder = {0, 2, 1, 3};
-      qPerm = queries->permute(permOrder, false, false);
-      kPerm = keys->permute(permOrder, false, false);
-      vPerm = values->permute(permOrder, false, false);
-
-      // Reshape Q to 3D: [batch*heads, seq, dim]
-      std::vector<sd::LongType> qShape3d = {batch4d * numHeads4d, seqQ4d, headDim4d};
-      q3d = qPerm->reshape('c', qShape3d);
-
-      // Handle GQA: expand KV heads if needed
-      k3d = kPerm;
-      v3d = vPerm;
-      if (headsPerKv > 1) {
-        // Tile KV heads: [batch, numKvHeads, seq, dim] -> [batch, numHeads, seq, dim]
-        std::vector<sd::LongType> tiledShape = {batch4d, numKvHeads, static_cast<sd::LongType>(headsPerKv), seqKV4d, headDim4d};
-        NDArray* kTiled = new NDArray('c', tiledShape, keys->dataType(), block.launchContext());
-        NDArray* vTiled = new NDArray('c', tiledShape, values->dataType(), block.launchContext());
-
-        std::vector<sd::LongType> reshapeForTile = {batch4d, numKvHeads, 1, seqKV4d, headDim4d};
-        kPerm->reshapei(reshapeForTile);
-        vPerm->reshapei(reshapeForTile);
-
-        std::vector<sd::LongType> reps = {1, 1, static_cast<sd::LongType>(headsPerKv), 1, 1};
-        kPerm->tile(reps, *kTiled);
-        vPerm->tile(reps, *vTiled);
-
-        std::vector<sd::LongType> expandedShape = {batch4d, numHeads4d, seqKV4d, headDim4d};
-        kTiled->reshapei(expandedShape);
-        vTiled->reshapei(expandedShape);
-
-        kExpanded = kTiled;
-        vExpanded = vTiled;
-
-        // Restore kPerm/vPerm shapes
-        kPerm->reshapei({batch4d, numKvHeads, seqKV4d, headDim4d});
-        vPerm->reshapei({batch4d, numKvHeads, seqKV4d, headDim4d});
-
-        // Reshape expanded KV to 3D: [batch*heads, seq, dim]
-        std::vector<sd::LongType> kvShape3d = {batch4d * numHeads4d, seqKV4d, headDim4d};
-        k3d = kExpanded->reshape('c', kvShape3d);
-        v3d = vExpanded->reshape('c', kvShape3d);
-      } else {
-        std::vector<sd::LongType> kvShape3d = {batch4d * numHeads4d, seqKV4d, headDim4d};
-        k3d = kPerm->reshape('c', kvShape3d);
-        v3d = vPerm->reshape('c', kvShape3d);
-      }
-
-      inputs = {q3d, v3d, k3d};
-      scoresShape3d = {batch4d * numHeads4d, seqQ4d, seqKV4d};
-
-      // Reshape output tensors to 3D for doAttention
-      applyScoresOut->reshapei({batch4d * numHeads4d, seqQ4d, headDim4d});
-      attentionLogits->reshapei(scoresShape3d);
-      attentionScores->reshapei(scoresShape3d);
-      if (dropoutMask != nullptr) {
-        dropoutMask->reshapei(scoresShape3d);
-      }
-    } else {
-      inputs = {queries, values, keys};
-    }
-
-    AttentionHelper::doAttention(inputs, masks, training, useCausalMask, dropout, scale, attentionScores,
-                                 block.randomSeed(), applyScoresOut, attentionLogits, dropoutMask);
-
-    // Restore 4D shapes after doAttention (use saved dimensions, not from arrays)
-    if (isRank4) {
-      // Restore output shapes to 4D BSHD
-      applyScoresOut->reshapei({batch4d, seqQ4d, numHeads4d, headDim4d});
-      attentionLogits->reshapei({batch4d, numHeads4d, seqQ4d, seqKV4d});
-      attentionScores->reshapei({batch4d, numHeads4d, seqQ4d, seqKV4d});
-      if (dropoutMask != nullptr) {
-        dropoutMask->reshapei({batch4d, numHeads4d, seqQ4d, seqKV4d});
-      }
-
-      // Permute applyScoresOut from BHSD back to BSHD.
-      // outPerm is a strided VIEW over applyScoresOut's own buffer — assigning it
-      // directly back is an in-place transpose (aliased read+write through different
-      // index maps) and races on CUDA: nondeterministic corruption/NaN per run.
-      // Materialize the permuted order into a fresh buffer first.
-      std::vector<sd::LongType> permBack = {0, 2, 1, 3};
-      auto outPerm = applyScoresOut->permute(permBack, false, false);
-      auto outPermDup = outPerm->dup('c');
-      delete outPerm;
-      applyScoresOut->assign(outPermDup);
-
-      // The kernels doAttention enqueued (QK matmul, softmax, PV matmul, and the
-      // assign above) read q3d/k3d/v3d/outPermDup ASYNCHRONOUSLY. Deleting these
-      // temps before those reads complete frees their DataBuffers (cudaFreeAsync on
-      // the DSP free-stream) → the pool recycles the blocks and later ops overwrite
-      // them mid-kernel → nondeterministic garbage/NaN attention rows (BGE NaN root).
-      // Flush the exec streams first; capture-aware (no-op during capture, where the
-      // recorded kernels have not run yet; no-op on CPU). q3d covers the QK/PV GEMM
-      // stream (input-lineage context), applyScoresOut covers the output assign.
-      q3d->synchronizeExecStream("dpa_v2 BSHD temp free (inputs)");
-      applyScoresOut->synchronizeExecStream("dpa_v2 BSHD temp free (output)");
-      delete outPermDup;
-
-      // Cleanup temporary arrays — reshape() creates new NDArray objects that must be freed
-      delete q3d;   // reshape of qPerm
-      delete k3d;   // reshape of kExpanded (GQA) or kPerm (non-GQA)
-      delete v3d;   // reshape of vExpanded (GQA) or vPerm (non-GQA)
-      delete qPerm; // permute of queries
-      delete kPerm; // permute of keys
-      delete vPerm; // permute of values
-      delete kExpanded;  // nullptr when non-GQA
-      delete vExpanded;  // nullptr when non-GQA
-    }
+    FlashAttentionHelper::forwardMasked(queries, keys, values, applyScoresOut, config, qMask, vMask,
+                                        dropout, training, block.randomGenerator(), attentionScores,
+                                        attentionLogits, dropoutMask, block.launchContext(),
+                                        hasAttentionBias ? attentionBias : nullptr);
   }
 
   // Cleanup reshaped arrays and restore output shapes.
@@ -659,17 +579,20 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
     if(block.width() > 2) {
       delete keysPreCast;
     }
-    if(qMaskOrig != nullptr) {
-      delete qMask;
-    }
-    if(vMaskOrig != nullptr) {
-      delete vMask;
-    }
+    if (qMaskReshaped != nullptr) delete qMaskReshaped;
+    if (vMaskReshaped != nullptr) delete vMaskReshaped;
 
     // Restore original shapes for outputs
     applyScoresOut->reshapei('c', {applyScoresOut->sizeAt(1), applyScoresOut->sizeAt(2)});
-    attentionLogits->reshapei('c', {attentionLogits->sizeAt(1), attentionLogits->sizeAt(2)});
-    attentionScores->reshapei('c', {attentionScores->sizeAt(1), attentionScores->sizeAt(2)});
+    if (attentionLogits != nullptr) {
+      attentionLogits->reshapei('c', {attentionLogits->sizeAt(1), attentionLogits->sizeAt(2)});
+    }
+    if (attentionScores != nullptr) {
+      attentionScores->reshapei('c', {attentionScores->sizeAt(1), attentionScores->sizeAt(2)});
+    }
+    if (dropoutMask != nullptr) {
+      dropoutMask->reshapei('c', {dropoutMask->sizeAt(1), dropoutMask->sizeAt(2)});
+    }
   }
 
   // Cleanup auto-promoted V/K arrays.
@@ -686,7 +609,12 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
 }
 
 DECLARE_TYPES(dot_product_attention_v2) {
-  getOpDescriptor()->addTraits(OP_TRAIT_ATTENTION | OP_TRAIT_FULLY_WRITING);
+  // Training-mode dropout (T_ARG(1) = p > 0 and B_ARG(1) = training) draws the keep mask from
+  // block.randomGenerator() and advances it by rewindH(batch * heads * seqQ * seqKV): the op is
+  // STATEFUL exactly for those arguments. The gate lets plan compilers clear the trait per call,
+  // so inference attention stays device-capturable and constant-foldable.
+  getOpDescriptor()->addTraits(OP_TRAIT_ATTENTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_STATEFUL);
+  getOpDescriptor()->setRandomStateArgumentGate(1, 1);
   getOpDescriptor()
       ->setAllowedInputTypes(0, {ALL_FLOATS})                  // queries
       ->setAllowedInputTypes(1, {ALL_FLOATS})                  // values
@@ -700,6 +628,10 @@ DECLARE_TYPES(dot_product_attention_v2) {
       ->setAllowedInputTypes(9, {DataType::FLOAT32})           // V2: separate key scale cache (optional)
       ->setAllowedInputTypes(10, {DataType::FLOAT32})          // V2: separate value scale cache (optional)
       ->setAllowedOutputTypes({ALL_FLOATS})
+      // KV cache mode (cache_position input 7 wired): key/value caches (5/6) and
+      // the V2 scale caches (9/10) are written in place at cache_position.
+      // Below width 8, input 5 is a plain attention bias and nothing is mutated.
+      ->setInPlaceWrittenInputs({5, 6, 9, 10}, 8)
       ;
 }
 
@@ -782,166 +714,192 @@ DECLARE_SHAPE_FN(dot_product_attention_v2) {
   }
 }
 
-CUSTOM_OP_IMPL(dot_product_attention_v2_bp, -2, 3, false, 0, -2) {
-  auto queriesOrig = INPUT_VARIABLE(0);
-  auto valuesOrig = INPUT_VARIABLE(1);
-  auto keysOrig = INPUT_VARIABLE(2);
-
-  // Track reshaped arrays for cleanup
-  NDArray* queries = nullptr;
-  NDArray* values = nullptr;
-  NDArray* keys = nullptr;
-  NDArray* qMask = nullptr;
-  NDArray* vMask = nullptr;
-  bool reshapedQ = false;
-
-  // Handle rank 2 inputs by adding batch dimension
-  if(queriesOrig->rankOf() == 2) {
-    reshapedQ = true;
-    std::vector<sd::LongType> qShape = {1, queriesOrig->sizeAt(0), queriesOrig->sizeAt(1)};
-    std::vector<sd::LongType> vShape = {1, valuesOrig->sizeAt(0), valuesOrig->sizeAt(1)};
-    std::vector<sd::LongType> kShape = {1, keysOrig->sizeAt(0), keysOrig->sizeAt(1)};
-    queries = queriesOrig->reshape('c', qShape);
-    values = valuesOrig->reshape('c', vShape);
-    keys = keysOrig->reshape('c', kShape);
-  } else {
-    queries = queriesOrig;
-    values = valuesOrig;
-    keys = keysOrig;
-  }
-
-  auto attentionScoresOut = INPUT_VARIABLE(3);
-  auto attentionScoresWeights = INPUT_VARIABLE(4);
-  auto attentionScoreLogits = INPUT_VARIABLE(5);
-
-  if(reshapedQ) {
-    attentionScoresOut->reshapei('c', {1, attentionScoresOut->sizeAt(0), attentionScoresOut->sizeAt(1)});
-    attentionScoreLogits->reshapei('c', {1, attentionScoreLogits->sizeAt(0), attentionScoreLogits->sizeAt(1)});
-    attentionScoresWeights->reshapei('c', {1, attentionScoresWeights->sizeAt(0), attentionScoresWeights->sizeAt(1)});
-  }
-
-  auto eps = INPUT_VARIABLE(6);
-  if(reshapedQ) {
-    eps->reshapei('c', {1, eps->sizeAt(0), eps->sizeAt(1)});
-  }
-
-  // Handle dropout mask - check for empty array
-  auto dropoutMaskOrig = block.width() > 7 ? INPUT_VARIABLE(7) : nullptr;
-  NDArray* dropoutMask = nullptr;
-  if(dropoutMaskOrig != nullptr && !dropoutMaskOrig->isEmpty()) {
-    dropoutMask = dropoutMaskOrig;
-  }
-
-  // Handle masks - check for empty arrays
-  auto qMaskOrig = block.width() > 8 ? INPUT_VARIABLE(8) : nullptr;
-  auto vMaskOrig = block.width() > 9 ? INPUT_VARIABLE(9) : nullptr;
-
-  // Treat empty arrays as no mask
-  if(qMaskOrig != nullptr && qMaskOrig->isEmpty()) {
-    qMaskOrig = nullptr;
-  }
-  if(vMaskOrig != nullptr && vMaskOrig->isEmpty()) {
-    vMaskOrig = nullptr;
-  }
-
-  // Reshape masks if needed
-  // For 2D masks [batch, seq], reshape to [batch, 1, seq] to broadcast correctly with attention scores [batch, Tq, Tv]
-  if(qMaskOrig != nullptr && qMaskOrig->rankOf() == 2) {
-    std::vector<sd::LongType> qmShape = {qMaskOrig->sizeAt(0), 1, qMaskOrig->sizeAt(1)};
-    qMask = qMaskOrig->reshape('c', qmShape);
-  } else {
-    qMask = qMaskOrig;
-  }
-
-  if(vMaskOrig != nullptr && vMaskOrig->rankOf() == 2) {
-    std::vector<sd::LongType> vmShape = {vMaskOrig->sizeAt(0), 1, vMaskOrig->sizeAt(1)};
-    vMask = vMaskOrig->reshape('c', vmShape);
-  } else {
-    vMask = vMaskOrig;
-  }
+CUSTOM_OP_IMPL(dot_product_attention_v2_bp, -2, -1, false, 0, -2) {
+  // Inputs (DotProductAttentionV2Bp): 0 queries, 1 values, 2 keys, 3 forward output, 4 forward
+  // weights, 5 forward logits, 6 eps = dL/d(output), 7 dropout keep mask, 8 query mask,
+  // 9 value mask, 10 the forward's additive attention bias (optional); absent optional inputs
+  // arrive as empty arrays. Outputs: dL/dq, dL/dv, dL/dk, plus dL/dBias (output 3, the bias's
+  // shape) when input 10 is a bias.
+  //
+  // One gradient definition for every rank, CPU and CUDA (FlashAttentionHelper::backward):
+  //  - P = softmax(forward logits): the logits carry the scale, the additive bias, the value-mask
+  //    exclusion and the causal exclusion as -inf, so P is exactly the forward's. Without logits
+  //    they are recomputed as scale * Q K^T + bias + exclusion(vMask) with the right-aligned
+  //    causal mask, the bias read exactly as the forward reads it (ONNX [..., Tv, Tq] flipped).
+  //  - dL/dBias = dL/dlogits = P * (dP - rowsum(dP * P)), summed over the bias's broadcast dims.
+  //  - training dropout p: Pd = P * M / (1 - p) with the forward's keep mask M (input 7), so
+  //    dV = Pd^T eps and dP = (eps V^T) * M / (1 - p);
+  //  - dS = P * (dP - rowsum(dP * P)) * scale, dQ = dS K, dK = dS^T Q. A fully masked row has
+  //    P = 0: zero gradient, never NaN.
+  //  - the query mask only scaled the returned weights, never the output, so it has no output
+  //    gradient (eps is the output's gradient).
+  auto queriesIn = INPUT_VARIABLE(0);
+  auto valuesIn = INPUT_VARIABLE(1);
+  auto keysIn = INPUT_VARIABLE(2);
+  auto epsIn = INPUT_VARIABLE(6);
+  NDArray* logitsIn = block.width() > 5 ? INPUT_VARIABLE(5) : nullptr;
+  NDArray* keepMaskIn = block.width() > 7 ? INPUT_VARIABLE(7) : nullptr;
+  NDArray* vMaskIn = block.width() > 9 ? INPUT_VARIABLE(9) : nullptr;
+  if (logitsIn != nullptr && (logitsIn->isEmpty() || logitsIn->lengthOf() == 0)) logitsIn = nullptr;
+  if (keepMaskIn != nullptr && (keepMaskIn->isEmpty() || keepMaskIn->lengthOf() == 0)) keepMaskIn = nullptr;
+  // SameDiff may hand a rank-0 scalar placeholder for a null mask (as in the forward).
+  if (vMaskIn != nullptr && (vMaskIn->isEmpty() || vMaskIn->rankOf() == 0)) vMaskIn = nullptr;
+  NDArray* biasIn = block.width() > 10 ? INPUT_VARIABLE(10) : nullptr;
+  if (biasIn != nullptr && (biasIn->isEmpty() || biasIn->lengthOf() == 0)) biasIn = nullptr;
 
   auto dLdq = OUTPUT_VARIABLE(0);
   auto dLdv = OUTPUT_VARIABLE(1);
   auto dLdk = OUTPUT_VARIABLE(2);
+  // dL/dBias is output 3 whenever input 10 is passed (the shape function's fourth output, empty
+  // for an empty bias); a fast-path caller may hand only 3 outputs and then requests no bias
+  // gradient.
+  const int numOutputs = block.outputWidth() > 0 ? static_cast<int>(block.outputWidth())
+                                                 : (block.width() > 10 ? 4 : 3);
+  NDArray* dLdBias = biasIn != nullptr && numOutputs > 3 ? OUTPUT_VARIABLE(3) : nullptr;
+  if (dLdBias != nullptr && dLdBias->isEmpty()) dLdBias = nullptr;
 
-  if(reshapedQ) {
-    dLdq->reshapei('c', {1, dLdq->sizeAt(0), dLdq->sizeAt(1)});
-    dLdv->reshapei('c', {1, dLdv->sizeAt(0), dLdv->sizeAt(1)});
-    dLdk->reshapei('c', {1, dLdk->sizeAt(0), dLdk->sizeAt(1)});
-  }
+  const int qRank = queriesIn->rankOf();
+  REQUIRE_TRUE(qRank >= 2 && qRank <= 4, 0, "dot_product_attention_v2_bp: input rank must be 2, 3 or 4, got %i",
+               qRank);
+  REQUIRE_TRUE(queriesIn->isR() && keysIn->isR() && valuesIn->isR() && epsIn->isR(), 0,
+               "dot_product_attention_v2_bp: queries, keys, values and eps must be floating point");
 
-  // Get arguments - T_ARG order: scale, dropout (same as forward pass)
-  auto scale = block.numT() > 0 ? T_ARG(0) : 1.0;
-  auto dropout = block.numT() > 1 ? T_ARG(1) : 0.0;
+  // T_ARG order: scale, dropout (the forward's); B_ARG order: useCausalMask, training.
+  const double scaleArg = block.numT() > 0 ? T_ARG(0) : 1.0;
+  const double dropout = block.numT() > 1 ? T_ARG(1) : 0.0;
+  REQUIRE_TRUE(dropout >= 0.0 && dropout <= 1.0, 0,
+               "dot_product_attention_v2_bp: the dropout (drop) probability must be in [0, 1], got %f", dropout);
+  const bool useCausalMask = block.numB() > 0 ? B_ARG(0) : false;
+  const bool training = block.numB() > 1 ? B_ARG(1) : false;
 
-  // Mirror the forward's auto-scale logic: when scale <= 0, compute 1/sqrt(headDim).
-  // The forward stores the original T_ARG (may be 0) without updating it, so the backward
-  // must replicate the same auto-scale resolution to apply the correct chain-rule factor.
-  if (scale <= 0.0) {
-    auto dim = queries->rankOf() == 4 ? queries->sizeAt(3) : queries->sizeAt(2);
-    scale = 1.0 / sd::math::sd_sqrt<double, double>(static_cast<double>(dim));
-  }
-
-  // B_ARG order: useCausalMask, training, useFlashAttention (third arg is forward-only)
-  auto useCausalMask = block.numB() > 0 ? B_ARG(0) : false;
-  auto training = block.numB() > 1 ? B_ARG(1) : false;
-
-  int seed = block.randomSeed();
-
-  if (queries->rankOf() == 4) {
-    // Rank-4 BSHD path: use FlashAttentionHelper::backward which handles the
-    // BSHD [batch, seq, numHeads, headDim] layout correctly.
-    // attentionScoresOut (input 3) is the forward pass context output (the weighted sum),
-    // which backward4D uses to recompute attention weights internally.
-    FlashAttentionHelper::Config config;
-    config.scale = static_cast<float>(scale);
-    config.isCausal = useCausalMask;
-    config.dropout = static_cast<float>(dropout);
-    config.numHeads = static_cast<int>(queries->sizeAt(2));
-    config.numKvHeads = static_cast<int>(keys->sizeAt(2));
-    FlashAttentionHelper::backward(eps, queries, keys, values,
-                                   attentionScoresOut, nullptr,
-                                   dLdq, dLdk, dLdv,
-                                   config, block.launchContext());
-  } else {
-    AttentionHelper::dotProductAttentionBpHelper(queries, keys, values, scale, dLdq, dLdk, dLdv, eps, seed, qMask, vMask,
-                                                 useCausalMask, dropout, training, attentionScoresWeights,
-                                                 attentionScoreLogits, dropoutMask);
-  }
-
-  // Cleanup and restore shapes
-  if(reshapedQ) {
-    delete queries;
-    delete values;
-    delete keys;
-    if(qMaskOrig != nullptr && qMask != qMaskOrig) {
-      delete qMask;
+  // Views (never in-place reshapes of the caller's arrays). An input that cannot be viewed in
+  // the new shape is read from a contiguous copy; a gradient that cannot be viewed is computed
+  // into a contiguous temporary and assigned back afterwards.
+  std::vector<std::unique_ptr<NDArray>> owned;
+  std::vector<std::pair<NDArray*, NDArray*>> writeBack;  // (temporary, caller gradient)
+  auto inputAs = [&](NDArray* arr, std::vector<sd::LongType> shape) -> NDArray* {
+    NDArray* view = arr->reshape(arr->ordering(), shape, false);
+    if (view->getDataBuffer() == arr->getDataBuffer()) {
+      owned.emplace_back(view);
+      return view;
     }
-    if(vMaskOrig != nullptr && vMask != vMaskOrig) {
-      delete vMask;
+    delete view;
+    // dup() already returns an owned, populated NDArray*; take it directly. Wrapping it
+    // in `new NDArray(...)` would allocate independent uninitialized storage instead of
+    // the contiguous copy.
+    owned.emplace_back(arr->dup('c'));
+    NDArray* contiguous = owned.back().get();
+    owned.emplace_back(contiguous->reshape('c', shape, false));
+    return owned.back().get();
+  };
+  auto gradientAs = [&](NDArray* arr, std::vector<sd::LongType> shape) -> NDArray* {
+    NDArray* view = arr->reshape(arr->ordering(), shape, false);
+    if (view->getDataBuffer() == arr->getDataBuffer()) {
+      owned.emplace_back(view);
+      return view;
     }
+    delete view;
+    owned.emplace_back(new NDArray('c', shape, arr->dataType(), block.launchContext()));
+    writeBack.emplace_back(owned.back().get(), arr);
+    return owned.back().get();
+  };
 
-    dLdq->reshapei('c', {dLdq->sizeAt(1), dLdq->sizeAt(2)});
-    dLdv->reshapei('c', {dLdv->sizeAt(1), dLdv->sizeAt(2)});
-    dLdk->reshapei('c', {dLdk->sizeAt(1), dLdk->sizeAt(2)});
-    eps->reshapei('c', {eps->sizeAt(1), eps->sizeAt(2)});
+  NDArray* q = queriesIn;
+  NDArray* k = keysIn;
+  NDArray* v = valuesIn;
+  NDArray* eps = epsIn;
+  NDArray* gq = dLdq;
+  NDArray* gk = dLdk;
+  NDArray* gv = dLdv;
+  NDArray* logits = logitsIn;
+  NDArray* keepMask = keepMaskIn;
+  NDArray* vMask = vMaskIn;
+  if (qRank == 2) {
+    // Batchless [seq, features]: the unit batch axis, as in the forward.
+    auto lift = [](NDArray* a) { return std::vector<sd::LongType>{1, a->sizeAt(0), a->sizeAt(1)}; };
+    q = inputAs(queriesIn, lift(queriesIn));
+    k = inputAs(keysIn, lift(keysIn));
+    v = inputAs(valuesIn, lift(valuesIn));
+    eps = inputAs(epsIn, lift(epsIn));
+    gq = gradientAs(dLdq, lift(dLdq));
+    gk = gradientAs(dLdk, lift(dLdk));
+    gv = gradientAs(dLdv, lift(dLdv));
+    if (logits != nullptr && logits->rankOf() == 2) logits = inputAs(logitsIn, lift(logitsIn));
+    if (keepMask != nullptr && keepMask->rankOf() == 2) keepMask = inputAs(keepMaskIn, lift(keepMaskIn));
+    if (vMask != nullptr && vMask->rankOf() == 2) vMask = inputAs(vMaskIn, lift(vMaskIn));
+  } else if (qRank == 4) {
+    // The forward auto-promotes flat rank-3 K/V [batch, seq, kvHeads * headDim] to BSHD.
+    const sd::LongType headDim = queriesIn->sizeAt(3);
+    auto promote = [&](NDArray* in, NDArray* grad, NDArray*& viewIn, NDArray*& viewGrad, const char* what) {
+      if (in->rankOf() != 3) return;
+      REQUIRE_TRUE(in->sizeAt(2) % headDim == 0, 0,
+                   "dot_product_attention_v2_bp: %s dim %lld must be divisible by the query headDim %lld",
+                   what, (long long)in->sizeAt(2), (long long)headDim);
+      std::vector<sd::LongType> shape4 = {in->sizeAt(0), in->sizeAt(1), in->sizeAt(2) / headDim, headDim};
+      viewIn = inputAs(in, shape4);
+      viewGrad = gradientAs(grad, shape4);
+    };
+    promote(keysIn, dLdk, k, gk, "key");
+    promote(valuesIn, dLdv, v, gv, "value");
+  }
 
-    // Restore attention tensors shapes
-    attentionScoresOut->reshapei('c', {attentionScoresOut->sizeAt(1), attentionScoresOut->sizeAt(2)});
-    attentionScoreLogits->reshapei('c', {attentionScoreLogits->sizeAt(1), attentionScoreLogits->sizeAt(2)});
-    attentionScoresWeights->reshapei('c', {attentionScoresWeights->sizeAt(1), attentionScoresWeights->sizeAt(2)});
+  FlashAttentionHelper::Config config;
+  // An auto scale (<= 0) is resolved by the helper as 1/sqrt(dim) in double, exactly as the
+  // forward does.
+  config.scale = scaleArg > 0.0 ? static_cast<float>(scaleArg) : 0.0f;
+  config.isCausal = useCausalMask;
+  config.dropout = training && dropout > 0.0 ? dropout : 0.0;
+  config.numHeads = q->rankOf() == 4 ? static_cast<int>(q->sizeAt(2)) : 1;
+  config.numKvHeads = k->rankOf() == 4 ? static_cast<int>(k->sizeAt(2)) : 1;
+  // The bias and its gradient keep their own (unlifted) shapes: a batchless rank-2 call's
+  // [Tq, Tv] bias is already the single-batch, single-head broadcast shape.
+  FlashAttentionHelper::backward(eps, q, k, v, nullptr, nullptr, gq, gk, gv, config, block.launchContext(),
+                                 logits, keepMask, vMask, biasIn, dLdBias);
+
+  for (auto& pending : writeBack) {
+    std::vector<sd::LongType> callerShape(pending.second->shapeOf(),
+                                          pending.second->shapeOf() + pending.second->rankOf());
+    std::unique_ptr<NDArray> asCaller(pending.first->reshape('c', callerShape, false));
+    pending.second->assign(asCaller.get());
   }
 
   return sd::Status::OK;
 }
 
 DECLARE_TYPES(dot_product_attention_v2_bp) {
-  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS});
-  getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()
+      ->setAllowedInputTypes(0, {ALL_FLOATS})                  // queries
+      ->setAllowedInputTypes(1, {ALL_FLOATS})                  // values
+      ->setAllowedInputTypes(2, {ALL_FLOATS})                  // keys
+      ->setAllowedInputTypes(3, {ALL_FLOATS})                  // forward output
+      ->setAllowedInputTypes(4, {ALL_FLOATS})                  // forward weights
+      ->setAllowedInputTypes(5, {ALL_FLOATS})                  // forward logits
+      ->setAllowedInputTypes(6, {ALL_FLOATS})                  // eps
+      ->setAllowedInputTypes(7, {ALL_FLOATS, ALL_INTS, BOOL})  // dropout keep mask (optional)
+      ->setAllowedInputTypes(8, {ALL_FLOATS, ALL_INTS, BOOL})  // query mask (optional)
+      ->setAllowedInputTypes(9, {ALL_FLOATS, ALL_INTS, BOOL})  // value mask (optional)
+      ->setAllowedInputTypes(10, {ALL_FLOATS, ALL_INTS, BOOL}) // forward attention bias (optional)
+      ->setAllowedOutputTypes({ALL_FLOATS});
   getOpDescriptor()->addTraits(OP_TRAIT_ATTENTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
 }
 
 DECLARE_SHAPE_FN(dot_product_attention_v2_bp) {
+  // dL/dq, dL/dv, dL/dk, plus output 3 = dL/dBias whenever input 10 is passed: the bias's shape
+  // in the queries' dtype, or an empty array for an empty (absent) bias, so the output count
+  // depends only on the input count (DotProductAttentionV2Bp declares 4 outputs with a bias input).
+  if (block.width() > 10) {
+    auto biasShape = inputShape->at(10);
+    const auto queriesType = ArrayOptions::dataType(inputShape->at(0));
+    sd::LongType* gradBiasShape = nullptr;
+    if (shape::isEmpty(biasShape) || shape::length(biasShape) == 0) {
+      gradBiasShape = ConstantShapeHelper::getInstance().emptyShapeInfo(queriesType);
+    } else {
+      std::vector<sd::LongType> biasDims(shape::shapeOf(biasShape), shape::shapeOf(biasShape) + shape::rank(biasShape));
+      gradBiasShape = ConstantShapeHelper::getInstance().createShapeInfo(queriesType, 'c', biasDims);
+    }
+    return SHAPELIST(CONSTANT(inputShape->at(0)), CONSTANT(inputShape->at(1)), CONSTANT(inputShape->at(2)),
+                     gradBiasShape);
+  }
   return SHAPELIST(CONSTANT(inputShape->at(0)), CONSTANT(inputShape->at(1)), CONSTANT(inputShape->at(2)));
 }
 

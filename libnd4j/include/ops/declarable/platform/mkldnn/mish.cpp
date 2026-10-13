@@ -18,238 +18,42 @@
  *  *****************************************************************************
  */
 
-#include <helpers/MKLDNNStream.h>
-#include <ops/declarable/OpRegistrator.h>
-#include <ops/declarable/PlatformHelper.h>
-#include <system/platform_boilerplate.h>
+//
+// OneDNN implementation of legacy TRANSFORM_STRICT Mish (57): x * tanh(softplus(x)).
+// Native: d1 * sd_tanh(sd_softplus(d1)), sd_softplus = max(0,x) + sd_log1p(sd_exp(-|x|)) (true
+// log1p: softplus is accurate to ~1 ulp relative at every x) and sd_tanh<float> = (1 - p)/(1 + p),
+// p = e^(-2y). Vendor: eltwise_mish evaluates x * (q - 1) / (q + 1), q = (1 + e^x)^2, with the
+// exp argument clamped at 22.18 (beyond it the fraction is 1 in float).
+// Error of each relative to the true mish, with oneDNN exp <= 2 ulp and libm <= 1 ulp:
+//   vendor: e^x feeds q - 1 = e^x (2 + e^x), which loses relative accuracy as e^x -> 0: the
+//           rounding of 1 + e^x (<= 6e-8) is amplified by q / (q - 1). At x = -1 (q = 1.871):
+//           ~6e-7; at x = -2 (q = 1.283): ~1.06e-6; growing like e^-x below that.
+//   native: 1 - p cancels as y = softplus(x) -> 0; one ulp of p is 6e-8 / (2y) relative:
+//           1.0e-7 at x = -1 (y = 0.313), 2.7e-7 at x = -2, 4.5e-6 at x = -5.
+//   Their difference is < 1e-6 relative on (-1, inf) (7.5e-7 at x = -1, < 3e-7 for x >= 0, where
+//   both tanh factors are >= tanh(ln 2) = 0.6 and neither form cancels) and exceeds it from
+//   x ~ -1.6 down, so the trusted domain is x > -1.
+// x <= -1, NaN, +-inf and subnormals (the vendor JIT may flush them) are recomputed with
+// simdOps::Mish.
+//
+// mish_bp: no op of that name exists (no CUSTOM_OP_IMPL / OP_IMPL(mish_bp) under
+// ops/declarable/generic), so the backward worker that used to live here had no reachable
+// registration and was removed.
+//
 
-#include "mkldnnUtils.h"
+#include <ops/declarable/platform/legacy_transform_edges.h>
 
-using namespace dnnl;
+#include "mkldnnEltwise.h"
 
 namespace sd {
 namespace ops {
 namespace platforms {
 
-//////////////////////////////////////////////////////////////////////
-// Get OneDNN data type from NDArray
-static dnnl::memory::data_type getOneDnnDataType(DataType dt) {
-  switch (dt) {
-    case DataType::FLOAT32:
-      return dnnl::memory::data_type::f32;
-    case DataType::BFLOAT16:
-      return dnnl::memory::data_type::bf16;
-    case DataType::HALF:
-      return dnnl::memory::data_type::f16;
-    default:
-      return dnnl::memory::data_type::f32;
-  }
-}
-
-//////////////////////////////////////////////////////////////////////
-// Check if data type is supported by OneDNN eltwise operations (runtime ISA detection)
-static bool isSupportedEltwiseType(DataType dt) {
-  if (dt == DataType::FLOAT32) return true;
-  if (dt == DataType::BFLOAT16) {
-    dnnl_cpu_isa_t isa = dnnl_get_effective_cpu_isa();
-    return (isa >= dnnl_cpu_isa_avx512_core_bf16);
-  }
-  if (dt == DataType::HALF) {
-    dnnl_cpu_isa_t isa = dnnl_get_effective_cpu_isa();
-    return (isa >= dnnl_cpu_isa_avx512_core_amx_fp16);
-  }
-  return false;
-}
-
-//////////////////////////////////////////////////////////////////////
-static void mishMKLDNN(NDArray* x, NDArray* z) {
-  dnnl::memory::dims shape = *x->getShapeAsFlatVector();
-
-  // Use actual input data type - OneDNN supports f32, bf16, f16 for eltwise operations
-  auto dataType = getOneDnnDataType(x->dataType());
-
-  dnnl::memory::desc x_mkl_md, x_user_md, z_mkl_md, z_user_md;
-
-  x_user_md = x_mkl_md = dnnl::memory::desc(shape, dataType, onednnUtils::getFormat(*x));
-  onednnUtils::setBlockStrides(*x, x_user_md);
-
-  // z
-  z_user_md = z_mkl_md = dnnl::memory::desc(shape, dataType, onednnUtils::getFormat(*z));
-  onednnUtils::setBlockStrides(*z, z_user_md);
-
-  auto engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
-
-  // Create attributes
-  dnnl::primitive_attr attr;
-
-  // operation primitive description - mish: x * tanh(softplus(x)) = x * tanh(log(1 + exp(x)))
-  // OneDNN 3.x API: primitive_desc(engine, prop_kind, algorithm, src_md, dst_md, alpha, beta)
-  dnnl::eltwise_forward::primitive_desc op_prim_desc(engine, dnnl::prop_kind::forward_inference,
-                                                      algorithm::eltwise_mish, x_mkl_md, z_mkl_md, 0.f, 0.f);
-
-  // arguments (memory buffers) necessary for calculations
-  std::unordered_map<int, dnnl::memory> args;
-
-  dnnl::stream stream(engine);
-
-  // provide memory buffers and check whether reorder is required
-  // input
-  onednnUtils::loadDataToMklStream(*x, engine, stream, x_user_md, op_prim_desc.src_desc(), args[DNNL_ARG_SRC]);
-
-  // z
-  auto z_user_mem =
-      onednnUtils::loadDataToMklStream(*z, engine, stream, z_user_md, op_prim_desc.dst_desc(), args[DNNL_ARG_DST]);
-
-  // run calculations
-  dnnl::eltwise_forward(op_prim_desc).execute(stream, args);
-
-  // reorder outputs if necessary
-  if (op_prim_desc.dst_desc() != z_user_mem.get_desc())
-    dnnl::reorder(args[DNNL_ARG_DST], z_user_mem).execute(stream, args[DNNL_ARG_DST], z_user_mem);
-
-  stream.wait();
-}
-
-PLATFORM_IMPL(mish, ENGINE_ONEDNN) {
-  auto input = INPUT_VARIABLE(0);
-  auto output = OUTPUT_VARIABLE(0);
-
-  const sd::LongType rank = input->rankOf();
-  REQUIRE_TRUE(rank <= 6, 0, "MISH_MKLDNN OP: the rank of input must be less or equal 6, but got rank = %i instead !",
-               rank);
-
-  mishMKLDNN(input, output);
-
-  return sd::Status::OK;
-}
-
-PLATFORM_CHECK(mish, ENGINE_ONEDNN) {
-  auto x = INPUT_VARIABLE(0);
-  auto z = OUTPUT_VARIABLE(0);
-
-  Requirements req("ONEDNN MISH OP");
-  req.expectFalse(makeInfoVariable(x->isEmpty(), IS_EMPTY_MSG_INPUT), EXPECTED_FALSE) &&
-      req.expectLess(makeInfoVariable(x->rankOf(), RANK_MSG_INPUT), 7) &&
-      req.expectGreater(makeInfoVariable(x->rankOf(), RANK_MSG_INPUT), 0) &&
-      req.expectTrue(makeInfoVariable(isSupportedEltwiseType(x->dataType()), TYPE_MSG_INPUT),
-                     "Must be FLOAT32, BFLOAT16, or HALF") &&
-      req.expectTrue(makeInfoVariable(isSupportedEltwiseType(z->dataType()), TYPE_MSG_OUTPUT),
-                     "Must be FLOAT32, BFLOAT16, or HALF") &&
-      req.expectEq(makeInfoVariable(x->dataType(), TYPE_MSG_INPUT),
-                   makeInfoVariable(z->dataType(), TYPE_MSG_OUTPUT));
-  req.logTheSuccess();
-  return req;
-}
-
-//////////////////////////////////////////////////////////////////////
-static void mishBpMKLDNN(NDArray* x, NDArray* dLdz, NDArray* dLdx) {
-  dnnl::memory::dims shape = *x->getShapeAsFlatVector();
-
-  // Use actual input data type - OneDNN supports f32, bf16, f16 for eltwise backward
-  auto dataType = getOneDnnDataType(x->dataType());
-
-  dnnl::memory::desc x_mkl_md, x_user_md, dLdx_mkl_md, dLdx_user_md, dLdz_mkl_md, dLdz_user_md;
-
-  // x
-  x_user_md = x_mkl_md = dnnl::memory::desc(shape, dataType, onednnUtils::getFormat(*x));
-  onednnUtils::setBlockStrides(*x, x_user_md);
-
-  // dLdz
-  dLdz_user_md = dLdz_mkl_md = dnnl::memory::desc(shape, dataType, onednnUtils::getFormat(*dLdz));
-  onednnUtils::setBlockStrides(*dLdz, dLdz_user_md);
-
-  // dLdx
-  dLdx_user_md = dLdx_mkl_md = dnnl::memory::desc(shape, dataType, onednnUtils::getFormat(*dLdx));
-  onednnUtils::setBlockStrides(*dLdx, dLdx_user_md);
-
-  auto engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
-
-  // arguments (memory buffers) necessary for calculations
-  std::unordered_map<int, dnnl::memory> args;
-
-  dnnl::stream stream(engine);
-
-  // operation primitive description
-  // OneDNN 3.x API for forward hint: primitive_desc(engine, prop_kind, algorithm, src_md, dst_md, alpha, beta)
-  dnnl::eltwise_forward::primitive_desc op_ff_prim_desc(engine, dnnl::prop_kind::forward_training,
-                                                         algorithm::eltwise_mish, x_mkl_md, x_mkl_md, 0.f, 0.f);
-
-  // OneDNN 3.x API for backward: primitive_desc(engine, algorithm, diff_src_md, diff_dst_md, data_md, alpha, beta, hint_fwd_pd)
-  dnnl::eltwise_backward::primitive_desc op_prim_desc(engine, algorithm::eltwise_mish,
-                                                       dLdx_mkl_md, dLdz_mkl_md, x_mkl_md, 0.f, 0.f, op_ff_prim_desc);
-
-  // provide memory buffers and check whether reorder is required for forward
-  // input
-  onednnUtils::loadDataToMklStream(*x, engine, stream, x_user_md, op_prim_desc.src_desc(), args[DNNL_ARG_SRC]);
-
-  // dLdz
-  onednnUtils::loadDataToMklStream(*dLdz, engine, stream, dLdz_user_md, op_prim_desc.diff_dst_desc(),
-                                   args[DNNL_ARG_DIFF_DST]);
-
-  // dLdx
-  auto dLdx_user_mem = onednnUtils::loadDataToMklStream(*dLdx, engine, stream, dLdx_user_md,
-                                                        op_prim_desc.diff_src_desc(), args[DNNL_ARG_DIFF_SRC]);
-
-  // run calculations backward
-  dnnl::eltwise_backward(op_prim_desc).execute(stream, args);
-
-  // reorder outputs if necessary
-  if (op_prim_desc.diff_src_desc() != dLdx_user_mem.get_desc())
-    dnnl::reorder(args[DNNL_ARG_DIFF_SRC], dLdx_user_mem).execute(stream, args[DNNL_ARG_DIFF_SRC], dLdx_user_mem);
-
-  stream.wait();
-}
-
-PLATFORM_IMPL(mish_bp, ENGINE_ONEDNN) {
-  auto input = INPUT_VARIABLE(0);
-  auto dLdz = INPUT_VARIABLE(1);
-  auto dLdx = OUTPUT_VARIABLE(0);
-
-  const sd::LongType rank = input->rankOf();
-  const sd::LongType dLdzRank = dLdz->rankOf();
-
-  REQUIRE_TRUE(rank <= 6 && dLdzRank <= 6, 0,
-               "MISH_BP_MKLDNN OP: the rank of input and dLdz must be less or equal 6, but got input rank = %i and dLdz "
-               "rank = %i instead !",
-               rank, dLdzRank);
-
-  mishBpMKLDNN(input, dLdz, dLdx);
-
-  return sd::Status::OK;
-}
-
-PLATFORM_CHECK(mish_bp, ENGINE_ONEDNN) {
-  auto x = INPUT_VARIABLE(0);
-  auto dLdz = INPUT_VARIABLE(1);
-  auto dLdx = OUTPUT_VARIABLE(0);
-
-  Requirements req("ONEDNN MISH BP OP");
-  req.expectFalse(makeInfoVariable(x->isEmpty(), IS_EMPTY_MSG_INPUT0), EXPECTED_FALSE) &&
-      req.expectFalse(makeInfoVariable(dLdz->isEmpty(), IS_EMPTY_MSG_INPUT1), EXPECTED_FALSE) &&
-      req.expectLess(makeInfoVariable(x->rankOf(), RANK_MSG_INPUT0), 7) &&
-      req.expectGreater(makeInfoVariable(x->rankOf(), RANK_MSG_INPUT0), 0) &&
-      req.expectTrue(makeInfoVariable(isSupportedEltwiseType(x->dataType()), TYPE_MSG_INPUT0),
-                     "Must be FLOAT32, BFLOAT16, or HALF") &&
-      req.expectTrue(makeInfoVariable(isSupportedEltwiseType(dLdz->dataType()), TYPE_MSG_INPUT1),
-                     "Must be FLOAT32, BFLOAT16, or HALF") &&
-      req.expectTrue(makeInfoVariable(isSupportedEltwiseType(dLdx->dataType()), TYPE_MSG_OUTPUT),
-                     "Must be FLOAT32, BFLOAT16, or HALF") &&
-      req.expectEq(makeInfoVariable(x->dataType(), TYPE_MSG_INPUT0),
-                   makeInfoVariable(dLdz->dataType(), TYPE_MSG_INPUT1)) &&
-      req.expect(
-          makeShapeInfoVariable(x, SHAPE_MSG_INPUT0), makeShapeInfoVariable(dLdz, SHAPE_MSG_INPUT1),
-          [](const decltype(x)& l, const decltype(dLdz)& r) {
-            for (int i = 0; i < l->rankOf(); i++) {
-              if (l->sizeAt(i) != r->sizeAt(i)) {
-                return false;
-              }
-            }
-            return true;
-          },
-          EXPECTED_EQ_MSG);
-  req.logTheSuccess();
-  return req;
-}
+DEFINE_MKLDNN_LEGACY_ELTWISE_FWD_FIXUP(
+    TRANSFORM_STRICT, Mish, "MISH", dnnl::algorithm::eltwise_mish, 0.f, 0.f,
+    legacyedges::fixupEdges<float>(*input, *output,
+                                   [](float v) { return v > -1.0f && legacyedges::zeroOrNormalFinite(v); },
+                                   [](float v) { return simdOps::Mish<float>::op(v, nullptr); }))
 
 }  // namespace platforms
 }  // namespace ops

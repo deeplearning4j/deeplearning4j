@@ -124,6 +124,14 @@ class SD_LIB_EXPORT CudaGraphReplayHandle : public GraphReplayHandle {
     return handle_ ? handle_->getLastInstantiateError() : 0;
   }
 
+  /**
+   * CUDA error from the last failed beginCapture/endCapture (0 when the
+   * capture succeeded). Delegates to CudaGraphHandle::getLastCaptureError().
+   */
+  int getLastCaptureError() const {
+    return handle_ ? handle_->getLastCaptureError() : 0;
+  }
+
  private:
   std::shared_ptr<sd::cuda::CudaGraphHandle> handle_;
   int deviceId_;

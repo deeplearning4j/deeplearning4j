@@ -244,7 +244,6 @@ public class OpTraitTableComprehensiveTest {
 
                 // ── Logical unary ──────────────────────────────────────
                 Arguments.of("boolean_not", UNARY_EW | OP_TRAIT_LOGICAL),
-                Arguments.of("logical_not", UNARY_EW | OP_TRAIT_LOGICAL),
 
                 // ── Identity/cast/clip ─────────────────────────────────
                 Arguments.of("identity", IDENT),
@@ -263,22 +262,21 @@ public class OpTraitTableComprehensiveTest {
                 Arguments.of("reversesubtract", BINARY_EW),
                 Arguments.of("squaredsubtract", BINARY_EW),
                 Arguments.of("add_scalar", BINARY_EW),
-                Arguments.of("subtract_scalar", BINARY_EW),
                 Arguments.of("sub_scalar", BINARY_EW),
-                Arguments.of("multiply_scalar", BINARY_EW),
                 Arguments.of("mul_scalar", BINARY_EW),
-                Arguments.of("divide_scalar", BINARY_EW),
                 Arguments.of("div_scalar", BINARY_EW),
                 Arguments.of("rsub_scalar", BINARY_EW),
                 Arguments.of("rdiv_scalar", BINARY_EW),
-                Arguments.of("pow", BINARY_EW),
+                Arguments.of("Pow", BINARY_EW),
+                Arguments.of("pow", UNARY_EW),
                 Arguments.of("min_pairwise", BINARY_EW),
                 Arguments.of("max_pairwise", BINARY_EW),
-                Arguments.of("atan2", BINARY_EW),
+                // atan2 is registered as the broadcastable op tf_atan2 (BroadcastableOp
+                // derives BINARY_ELEMENTWISE | FULLY_WRITING on its descriptor).
+                Arguments.of("tf_atan2", BINARY_EW),
                 Arguments.of("maximum", BINARY_EW),
                 Arguments.of("minimum", BINARY_EW),
                 Arguments.of("mod", BINARY_EW),
-                Arguments.of("multiply_no_nan", BINARY_EW),
                 Arguments.of("swish_mul", BINARY_EW),
 
                 // ── Binary comparison ──────────────────────────────────
@@ -293,8 +291,6 @@ public class OpTraitTableComprehensiveTest {
                 Arguments.of("boolean_and", BINARY_LOG),
                 Arguments.of("boolean_or", BINARY_LOG),
                 Arguments.of("boolean_xor", BINARY_LOG),
-                Arguments.of("logical_and", BINARY_LOG),
-                Arguments.of("logical_or", BINARY_LOG),
 
                 // ── Ternary elementwise ────────────────────────────────
                 Arguments.of("where", TERNARY_EW | OP_TRAIT_DATA_DEPENDENT),
@@ -340,7 +336,6 @@ public class OpTraitTableComprehensiveTest {
                 Arguments.of("log_softmax", NORM),
                 Arguments.of("layer_norm", NORM),
                 Arguments.of("fused_layer_norm", NORM),
-                Arguments.of("batch_norm", NORM),
                 Arguments.of("batchnorm", NORM),
                 Arguments.of("rms_norm", NORM),
                 Arguments.of("rms_norm_linear", NORM),
@@ -426,7 +421,8 @@ public class OpTraitTableComprehensiveTest {
                 Arguments.of("relative_position_bias", ATTN),
 
                 // ── KV cache ──────────────────────────────────────────
-                Arguments.of("kv_cache_update", DATA_MOVE_VALDEP),
+                // kv_cache_update's output shapes are the cache input shapes: DATA_MOVE, not VALDEP.
+                Arguments.of("kv_cache_update", DATA_MOVE),
                 Arguments.of("kv_cache_quantize", CONST_GEN_VALDEP),
                 Arguments.of("kv_cache_dequantize", UNARY_EW),
                 // paged_kv_append's output is a VIEW of input 0 (ARRAY_COPY_OFFSET_INPUT_0):
@@ -520,7 +516,10 @@ public class OpTraitTableComprehensiveTest {
                 // in-place KV writes whose output is a view of an input — shape
                 // from input shape + iArgs only (SHAPES_FROZEN false-positive
                 // regression family, same root cause as gather above)
-                "kv_scatter", "paged_kv_append");
+                "kv_scatter", "paged_kv_append",
+                // kv_cache_update's shape fn returns the cache shapes; startPos (iArg 0)
+                // only selects the written rows
+                "kv_cache_update");
     }
 
     @ParameterizedTest(name = "{0} is NOT value-dependent")
@@ -552,7 +551,7 @@ public class OpTraitTableComprehensiveTest {
                 "pad", "reshape", "reshape_no_copy", "strided_slice",
                 "create",
                 "slice", "tile",
-                "kv_cache_update", "kv_cache_quantize",
+                "kv_cache_quantize",
                 "per_layer_embedding");
     }
 
@@ -579,6 +578,36 @@ public class OpTraitTableComprehensiveTest {
     // ────────────────────────────────────────────────────────────────────────────
     // 5. Unknown op → 0, no throw
     // ────────────────────────────────────────────────────────────────────────────
+    @Test
+    @DisplayName("case-sensitive trait lookup distinguishes legacy unary pow and custom binary Pow")
+    public void testPowNamesHaveDistinctArityTraits() {
+        int unary = traits("pow");
+        int binary = traits("Pow");
+        assertTrue(has(unary, OP_TRAIT_UNARY_ELEMENTWISE), "legacy pow is unary");
+        assertEquals(0, unary & OP_TRAIT_BINARY_ELEMENTWISE, "legacy pow must not inherit binary Pow traits");
+        assertTrue(has(binary, OP_TRAIT_BINARY_ELEMENTWISE), "custom Pow is binary");
+        assertEquals(0, binary & OP_TRAIT_UNARY_ELEMENTWISE, "custom Pow must not inherit unary pow traits");
+        assertEquals(0, traits("POW"), "made-up uppercase POW must remain unknown");
+        assertEquals(0, traits("rElU"), "arbitrary casing must not match relu");
+        assertEquals(traits("multiply"), traits("Mul"), "declared Mul synonym keeps its traits");
+        assertEquals(traits("eq_scalar"), traits("Equals"), "Equals is the scalar predicate synonym");
+    }
+
+    @ParameterizedTest(name = "fabricated name {0} is not a trait key")
+    @ValueSource(strings = {
+            "logical_not", "logical_and", "logical_or",
+            "subtract_scalar", "multiply_scalar", "divide_scalar",
+            "atan2", "multiply_no_nan", "batch_norm", "fused_two_layer_mlp"})
+    @DisplayName("trait lookup answers only exact native op names and declared synonyms")
+    public void testFabricatedNamesHaveNoTraits(String fabricatedName) {
+        // None of these spellings is a registered declarable op, a legacy op name, or a
+        // declared synonym (the native ops are boolean_not/boolean_and/boolean_or,
+        // sub_scalar/mul_scalar/div_scalar, tf_atan2 and batchnorm). A table row for them
+        // would advertise a classification no runtime op can carry.
+        assertEquals(0, traits(fabricatedName),
+                "'" + fabricatedName + "' is not a native op name and must not resolve to traits");
+    }
+
     @Test
     @DisplayName("getOpTraits(unknown) returns 0 and does not throw")
     public void testUnknownOpReturnsZero() {
@@ -677,8 +706,8 @@ public class OpTraitTableComprehensiveTest {
         assertTrue(has(b, OP_TRAIT_FULLY_WRITING),
                 "scatter_nd_update should have FULLY_WRITING (assign copies entire input to output)");
         // scatter_nd zeroes the whole output then scatters — every element is
-        // written, so it IS a full writer (and the Vulkan indexed-accumulation
-        // schedule requires the trait). The true partial writers are the
+        // written, so it IS a full writer (graph planners rely on the trait to
+        // skip prezeroing its output). The true partial writers are the
         // in-place scatter_add/scatter_upd family.
         assertTrue(has(a, OP_TRAIT_FULLY_WRITING),
                 "scatter_nd should have FULLY_WRITING (zero-fill + scatter writes every element)");

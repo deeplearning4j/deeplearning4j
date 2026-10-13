@@ -12,6 +12,10 @@
       {
         "comment": "ONNX op-definition binary proto (alternate representation).",
         "pattern": "onnx-op-defs\\.pb"
+      },
+      {
+        "comment": "ServiceLoader registration of the ONNX exporter (OnnxExportProviderImpl) that SameDiff.exportToOnnx resolves through nd4j-api's OnnxExportProviders.",
+        "pattern": "META-INF/services/org\\.nd4j\\.autodiff\\.samediff\\.serde\\.OnnxExportProvider"
       }
     ]
   },

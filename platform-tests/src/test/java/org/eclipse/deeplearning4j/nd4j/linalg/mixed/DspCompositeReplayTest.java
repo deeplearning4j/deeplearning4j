@@ -18,6 +18,9 @@
  */
 package org.eclipse.deeplearning4j.nd4j.linalg.mixed;
 
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonParser;
 import lombok.extern.slf4j.Slf4j;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -36,6 +39,7 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.*;
+import java.util.function.ToIntBiFunction;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -196,6 +200,61 @@ public class DspCompositeReplayTest {
     /** Convenience: build with fresh weights (no reference comparison needed). */
     private SameDiff buildDeepChain(int layers, int dim) {
         return buildDeepChainWith(generateDeepChainWeights(layers, dim), dim);
+    }
+
+    /** A per-segment plan query evaluated on every segment of the plan, in segment order. */
+    private static int[] perSegment(SameDiff sd, ToIntBiFunction<SameDiff, Integer> query) {
+        int numSegments = DspDebugger.attach(sd).analyzePlan().numSegments;
+        int[] values = new int[numSegments];
+        for (int s = 0; s < numSegments; s++) values[s] = query.applyAsInt(sd, s);
+        return values;
+    }
+
+    /** The matmul and rmsNorm slots of every plan segment, in segment order. */
+    private static int[] matmulAndRmsNormSlotsPerSegment(SameDiff sd) {
+        JsonArray segments = new JsonParser().parse(Nd4j.getNativeOps().getPlanSegmentsSummaryJson(
+                DspPlanAssertions.getPlanHandleForQuery(sd))).getAsJsonArray();
+        int[] counts = new int[segments.size()];
+        for (int s = 0; s < counts.length; s++) {
+            for (Map.Entry<String, JsonElement> op
+                    : segments.get(s).getAsJsonObject().getAsJsonObject("ops").entrySet()) {
+                String opName = op.getKey();
+                if (opName.contains("matmul") || opName.contains("mmul")
+                        || opName.contains("rms_norm") || opName.contains("rmsNorm")) {
+                    counts[s] += op.getValue().getAsInt();
+                }
+            }
+        }
+        return counts;
+    }
+
+    /**
+     * Build a chain of gated MLP blocks, {@code h = (h·Wg * h·Wu)·Wd}. The product reads two
+     * matmuls, so Triton cannot absorb it into a matmul epilogue and compiles it as an island,
+     * while the matmuls replay as live gaps. In the deep chain only the trailing identity
+     * compiles (matmul and rmsNorm stay native), so a deep-chain segment without it forms no
+     * island and replays as one monolithic graph.
+     */
+    private SameDiff buildGatedChain(int blocks, int dim) {
+        Nd4j.getRandom().setSeed(42);
+        SameDiff sd = SameDiff.create();
+        SDVariable h = sd.placeHolder("input", DataType.FLOAT, 1, dim);
+        for (int b = 0; b < blocks; b++) {
+            SDVariable gate = sd.mmul("gate_" + b, h,
+                    sd.constant("wg_" + b, Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.02)));
+            SDVariable up = sd.mmul("up_" + b, h,
+                    sd.constant("wu_" + b, Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.02)));
+            SDVariable act = gate.mul("act_" + b, up);
+            h = sd.mmul(b + 1 == blocks ? "out" : "down_" + b, act,
+                    sd.constant("wd_" + b, Nd4j.randn(DataType.FLOAT, dim, dim).muli(0.02)));
+        }
+        return track(sd);
+    }
+
+    /** TRITON, and AUTO, which tries Triton first, compile islands on a CUDA build with Triton. */
+    private static boolean compilesTritonIslands(GraphExecutionMode mode) {
+        return mode != GraphExecutionMode.CUDA_GRAPHS
+                && Nd4j.backends().isCudaAvailable() && Nd4j.getNativeOps().isTritonAvailable();
     }
 
     /**
@@ -789,10 +848,12 @@ public class DspCompositeReplayTest {
         INDArray input = Nd4j.zeros(DataType.FLOAT, 1, dim);
         input.putScalar(0, 0, 1.0f);
 
-        // Step 1: first execution — plan should compile
+        // Step 1: first execution — plan should compile. Placement may spread the chain over
+        // several GPUs and segments split at every device change, so the chain is one segment
+        // per device; the schedule checks below hold each segment to its own ops.
         sd.output(Map.of("input", input), "out");
-        DspPlanAssertions.assertSegmentCount(sd, 1,
-                mode + ": deep chain should have exactly 1 segment");
+        DspPlanAssertions.assertSegmentCountPerDevice(sd, 1,
+                mode + ": deep chain should have exactly 1 segment per device");
 
         // After first step, exec count should be > 0
         int execCount1 = DspPlanAssertions.getSegmentExecCount(sd, 0);
@@ -815,26 +876,39 @@ public class DspCompositeReplayTest {
                 mode + ": segment exec count should be >= " + execCount1
                         + " after 4 more outputs, was " + execCount5);
 
-        // Query the replay schedule state
-        int gapUnits = DspPlanAssertions.getSegmentGapUnitCount(sd, 0);
-        int islandUnits = DspPlanAssertions.getSegmentIslandUnitCount(sd, 0);
-        int gapSlots = DspPlanAssertions.getSegmentGapSlotCount(sd, 0);
-        int replayMode = DspPlanAssertions.getSegmentReplayMode(sd, 0);
+        // Query the replay schedule state of every segment
+        int[] gapUnits = perSegment(sd, DspPlanAssertions::getSegmentGapUnitCount);
+        int[] islandUnits = perSegment(sd, DspPlanAssertions::getSegmentIslandUnitCount);
+        int[] gapSlots = perSegment(sd, DspPlanAssertions::getSegmentGapSlotCount);
+        int[] replayModes = perSegment(sd, DspPlanAssertions::getSegmentReplayMode);
+        int[] nativeSlots = matmulAndRmsNormSlotsPerSegment(sd);
 
-        log.info("{}: after 5 steps — gapUnits={}, islandUnits={}, gapSlots={}, replayMode={}",
-                mode, gapUnits, islandUnits, gapSlots, replayMode);
+        log.info("{}: after 5 steps — gapUnits={}, islandUnits={}, gapSlots={}, replayModes={}, matmul+rmsNorm slots={}",
+                mode, Arrays.toString(gapUnits), Arrays.toString(islandUnits), Arrays.toString(gapSlots),
+                Arrays.toString(replayModes), Arrays.toString(nativeSlots));
+        assertEquals(gapUnits.length, nativeSlots.length,
+                mode + ": the segments summary should cover every plan segment");
 
         // The deep chain has 5 matmul + 5 rmsNorm + 1 identity = 11 ops.
         // matmul/rmsNorm are native gap ops; identity is Triton-compilable.
-        // So we expect gap slots = 10 and island(s) for the identity op.
+        // So the segment holding the identity replays composite, with its matmul/rmsNorm
+        // slots as gaps and an island for the identity; the other segments have no island.
         if (mode != GraphExecutionMode.SLOT_BY_SLOT) {
-            // Non-SLOT_BY_SLOT modes should build a composite schedule
-            if (gapUnits > 0) {
-                // Composite replay schedule exists — assert gap properties
-                assertTrue(gapSlots >= 10,
-                        mode + ": gap slots should be >= 10 (5 matmul + 5 rmsNorm), was " + gapSlots);
-                assertTrue(islandUnits >= 1,
-                        mode + ": should have >= 1 island unit (identity), was " + islandUnits);
+            for (int s = 0; s < gapUnits.length; s++) {
+                if (gapUnits[s] > 0) {
+                    // Composite replay schedule exists — assert gap properties
+                    assertTrue(gapSlots[s] >= nativeSlots[s],
+                            mode + ": segment " + s + " gap slots should be >= its " + nativeSlots[s]
+                                    + " matmul + rmsNorm slots, was " + gapSlots[s]);
+                    assertTrue(islandUnits[s] >= 1,
+                            mode + ": segment " + s + " should have >= 1 island unit (identity), was "
+                                    + islandUnits[s]);
+                }
+            }
+            if (compilesTritonIslands(mode)) {
+                assertTrue(Arrays.stream(islandUnits).sum() >= 1,
+                        mode + ": the identity should compile as a Triton island, island units per segment "
+                                + Arrays.toString(islandUnits));
             }
         }
 
@@ -850,14 +924,14 @@ public class DspCompositeReplayTest {
                 mode + ": segment exec count should be >= " + execCount5
                         + " after 10 more outputs, was " + execCount15);
 
-        // After 15 steps, query the final replay mode
-        int finalReplayMode = DspPlanAssertions.getSegmentReplayMode(sd, 0);
-        int finalGapUnits = DspPlanAssertions.getSegmentGapUnitCount(sd, 0);
-        int finalIslandUnits = DspPlanAssertions.getSegmentIslandUnitCount(sd, 0);
-        int finalGapSlots = DspPlanAssertions.getSegmentGapSlotCount(sd, 0);
+        // After 15 steps, query the final replay modes
+        String finalReplayModes = Arrays.toString(perSegment(sd, DspPlanAssertions::getSegmentReplayMode));
+        int finalGapUnits = Arrays.stream(perSegment(sd, DspPlanAssertions::getSegmentGapUnitCount)).sum();
+        int finalIslandUnits = Arrays.stream(perSegment(sd, DspPlanAssertions::getSegmentIslandUnitCount)).sum();
+        int finalGapSlots = Arrays.stream(perSegment(sd, DspPlanAssertions::getSegmentGapSlotCount)).sum();
 
-        log.info("{}: after 15 steps — gapUnits={}, islandUnits={}, gapSlots={}, replayMode={}, execCount={}",
-                mode, finalGapUnits, finalIslandUnits, finalGapSlots, finalReplayMode, execCount15);
+        log.info("{}: after 15 steps — gapUnits={}, islandUnits={}, gapSlots={}, replayModes={}, execCount={}",
+                mode, finalGapUnits, finalIslandUnits, finalGapSlots, finalReplayModes, execCount15);
 
         // Execution count should be >= from step 5 — when composite replay has gaps
         // and the monolithic handle is discarded, the frozen fast path may not be
@@ -1070,14 +1144,15 @@ public class DspCompositeReplayTest {
                     step, segExecCount, planPhaseOrd,
                     replayMode == DspPlanAssertions.REPLAY_MODE_NONE ? "NONE" :
                     replayMode == DspPlanAssertions.REPLAY_MODE_MONOLITHIC ? "MONOLITHIC" :
-                    replayMode == DspPlanAssertions.REPLAY_MODE_COMPOSITE ? "COMPOSITE" : "?" + replayMode,
+                    replayMode == DspPlanAssertions.REPLAY_MODE_COMPOSITE ? "COMPOSITE" :
+                    replayMode == DspPlanAssertions.REPLAY_MODE_FROZEN_CONSTANT ? "FROZEN_CONSTANT" : "?" + replayMode,
                     pointersStable);
             phaseLog.add(phase);
 
             if (planPhaseOrd >= 0 && firstFrozenStep < 0) {
                 firstFrozenStep = step;
             }
-            if (replayMode != DspPlanAssertions.REPLAY_MODE_NONE && firstReplayingStep < 0) {
+            if (DspPlanAssertions.isReplayMode(replayMode) && firstReplayingStep < 0) {
                 firstReplayingStep = step;
             }
         }
@@ -1243,34 +1318,36 @@ public class DspCompositeReplayTest {
     @EnumSource(value = GraphExecutionMode.class, names = {"AUTO", "TRITON", "CUDA_GRAPHS"})
     @Order(20)
     void test20_IslandHandleReadiness(GraphExecutionMode mode) {
-        int layers = 5, dim = 16;
-        SameDiff sd = buildDeepChain(layers, dim);
+        int blocks = 4, dim = 64;
+        SameDiff sd = buildGatedChain(blocks, dim);
         sd.setGraphExecutionMode(mode);
 
         INDArray input = Nd4j.zeros(DataType.FLOAT, 1, dim);
         input.putScalar(0, 0, 1.0f);
 
-        // Run 20 steps, tracking island readiness
-        int islandCount = 0;
-        Map<Integer, Integer> firstReadyStep = new HashMap<>();
-        Map<Integer, Integer> lostReadyStep = new HashMap<>();
+        // Run 20 steps, tracking the readiness of each segment's islands ("segment/island")
+        Map<Integer, Integer> islandCount = new TreeMap<>();
+        Map<String, Integer> firstReadyStep = new TreeMap<>();
+        Map<String, Integer> lostReadyStep = new TreeMap<>();
 
         for (int step = 0; step < 20; step++) {
             sd.output(Map.of("input", input.dup()), "out");
 
-            int islands = DspPlanAssertions.getSegmentIslandUnitCount(sd, 0);
-            if (islands > islandCount) islandCount = islands;
-
-            for (int isl = 0; isl < islandCount; isl++) {
-                int ready = DspPlanAssertions.isIslandHandleReady(sd, 0, isl);
-                if (ready == 1 && !firstReadyStep.containsKey(isl)) {
-                    firstReadyStep.put(isl, step);
-                    log.info("{}: island {} became ready at step {}", mode, isl, step);
-                }
-                if (ready != 1 && firstReadyStep.containsKey(isl) && !lostReadyStep.containsKey(isl)) {
-                    lostReadyStep.put(isl, step);
-                    log.error("{}: island {} LOST readiness at step {} (was ready at step {})",
-                            mode, isl, step, firstReadyStep.get(isl));
+            int segments = Nd4j.getNativeOps().getPlanSegmentCount(DspPlanAssertions.getPlanHandleForQuery(sd));
+            for (int seg = 0; seg < segments; seg++) {
+                int islands = islandCount.merge(seg, DspPlanAssertions.getSegmentIslandUnitCount(sd, seg), Math::max);
+                for (int isl = 0; isl < islands; isl++) {
+                    String island = seg + "/" + isl;
+                    int ready = DspPlanAssertions.isIslandHandleReady(sd, seg, isl);
+                    if (ready == 1 && !firstReadyStep.containsKey(island)) {
+                        firstReadyStep.put(island, step);
+                        log.info("{}: island {} became ready at step {}", mode, island, step);
+                    }
+                    if (ready != 1 && firstReadyStep.containsKey(island) && !lostReadyStep.containsKey(island)) {
+                        lostReadyStep.put(island, step);
+                        log.error("{}: island {} LOST readiness at step {} (was ready at step {})",
+                                mode, island, step, firstReadyStep.get(island));
+                    }
                 }
             }
         }
@@ -1279,8 +1356,12 @@ public class DspCompositeReplayTest {
         assertTrue(lostReadyStep.isEmpty(),
                 mode + ": island handle(s) lost readiness: " + lostReadyStep
                         + ". Once captured, island handles must never revert.");
+        if (compilesTritonIslands(mode)) {
+            assertFalse(firstReadyStep.isEmpty(), mode + ": no island handle became ready, so readiness was "
+                    + "not exercised: " + DspPlanAssertions.snapshotPlanState(sd));
+        }
 
-        log.info("{}: island handle readiness passed. {} islands tracked, firstReady={}",
+        log.info("{}: island handle readiness passed. islands per segment={}, firstReady={}",
                 mode, islandCount, firstReadyStep);
     }
 
@@ -1294,8 +1375,8 @@ public class DspCompositeReplayTest {
     @EnumSource(value = GraphExecutionMode.class, names = {"AUTO", "TRITON", "CUDA_GRAPHS"})
     @Order(21)
     void test21_MonolithicVsCompositeInvariant(GraphExecutionMode mode) {
-        int layers = 5, dim = 16;
-        SameDiff sd = buildDeepChain(layers, dim);
+        int blocks = 4, dim = 64;
+        SameDiff sd = buildGatedChain(blocks, dim);
         sd.setGraphExecutionMode(mode);
 
         INDArray input = Nd4j.zeros(DataType.FLOAT, 1, dim);
@@ -1306,38 +1387,40 @@ public class DspCompositeReplayTest {
             sd.output(Map.of("input", input.dup()), "out");
         }
 
-        int gapUnits = DspPlanAssertions.getSegmentGapUnitCount(sd, 0);
-        int islandUnits = DspPlanAssertions.getSegmentIslandUnitCount(sd, 0);
-        int replayMode = DspPlanAssertions.getSegmentReplayMode(sd, 0);
-        int monolithicReady = DspPlanAssertions.isMonolithicHandleReady(sd, 0);
-        int gapSlots = DspPlanAssertions.getSegmentGapSlotCount(sd, 0);
+        String plan = DspPlanAssertions.snapshotPlanState(sd);
+        log.info("{}: {}", mode, plan);
 
-        log.info("{}: gapUnits={}, islandUnits={}, gapSlots={}, replayMode={}, monolithicReady={}",
-                mode, gapUnits, islandUnits, gapSlots,
-                replayMode == DspPlanAssertions.REPLAY_MODE_NONE ? "NONE" :
-                replayMode == DspPlanAssertions.REPLAY_MODE_MONOLITHIC ? "MONOLITHIC" :
-                replayMode == DspPlanAssertions.REPLAY_MODE_COMPOSITE ? "COMPOSITE" : "?",
-                monolithicReady);
+        int segments = Nd4j.getNativeOps().getPlanSegmentCount(DspPlanAssertions.getPlanHandleForQuery(sd));
+        int compositeSegments = 0;
+        for (int seg = 0; seg < segments; seg++) {
+            int gapUnits = DspPlanAssertions.getSegmentGapUnitCount(sd, seg);
+            int islandUnits = DspPlanAssertions.getSegmentIslandUnitCount(sd, seg);
+            int replayMode = DspPlanAssertions.getSegmentReplayMode(sd, seg);
 
-        // THE CRITICAL INVARIANT: if there are gap units, replay mode MUST NOT be MONOLITHIC.
-        // Monolithic replay skips gap ops entirely — they never execute after capture.
-        if (gapUnits > 0) {
-            assertNotEquals(DspPlanAssertions.REPLAY_MODE_MONOLITHIC, replayMode,
-                    mode + ": CRITICAL BUG — segment has " + gapUnits + " gap units but replay mode is "
-                            + "MONOLITHIC. Monolithic replay SKIPS gap ops (matmul, rmsNorm) — they will "
-                            + "never execute again, producing stale/wrong output. "
-                            + "This is the composite replay gap-skip bug.");
+            // THE CRITICAL INVARIANT: if there are gap units, replay mode MUST NOT be MONOLITHIC.
+            // Monolithic replay skips gap ops entirely — they never execute after capture.
+            if (gapUnits > 0) {
+                assertNotEquals(DspPlanAssertions.REPLAY_MODE_MONOLITHIC, replayMode,
+                        mode + ": CRITICAL BUG — segment " + seg + " has " + gapUnits + " gap units but replay "
+                                + "mode is MONOLITHIC. Monolithic replay SKIPS gap ops (matmul) — they will "
+                                + "never execute again, producing stale/wrong output. "
+                                + "This is the composite replay gap-skip bug. " + plan);
 
-            // If there are both gaps and islands, mode should be COMPOSITE
-            if (islandUnits > 0) {
-                assertEquals(DspPlanAssertions.REPLAY_MODE_COMPOSITE, replayMode,
-                        mode + ": segment has gaps AND islands but replay mode is "
-                                + (replayMode == DspPlanAssertions.REPLAY_MODE_NONE ? "NONE" : "?" + replayMode)
-                                + ". Expected COMPOSITE.");
+                // If there are both gaps and islands, mode should be COMPOSITE
+                if (islandUnits > 0) {
+                    assertEquals(DspPlanAssertions.REPLAY_MODE_COMPOSITE, replayMode,
+                            mode + ": segment " + seg + " has gaps AND islands but replay mode is "
+                                    + replayMode + ". Expected COMPOSITE. " + plan);
+                    compositeSegments++;
+                }
             }
         }
+        if (compilesTritonIslands(mode)) {
+            assertTrue(compositeSegments > 0, mode + ": no segment formed both islands and gaps, so the "
+                    + "invariant was not exercised: " + plan);
+        }
 
-        log.info("{}: monolithic/composite invariant passed", mode);
+        log.info("{}: monolithic/composite invariant passed ({} composite segments)", mode, compositeSegments);
     }
 
     // ═══════════════════════════════════════════════════════════════════════

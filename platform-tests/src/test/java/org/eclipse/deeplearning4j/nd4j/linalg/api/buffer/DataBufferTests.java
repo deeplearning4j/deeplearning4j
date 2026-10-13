@@ -29,6 +29,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import org.nd4j.common.tests.tags.NativeTag;
+import org.nd4j.common.util.ArrayTypeConverters;
 import org.nd4j.linalg.BaseNd4jTestWithBackends;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
@@ -507,6 +508,25 @@ public class DataBufferTests extends BaseNd4jTestWithBackends {
             assertArrayEquals(expected, targetAsBytes.toIntVector(),
                     fp8 + " copy must replace exactly the addressed bytes");
         }
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testHalfKeepsSignOfZero(Nd4jBackend backend) {
+        // -0.0f == 0.0f in Java, so testing a zero by value encoded -0 as +0. FusionPass reads the
+        // sign of a scalar cutoff: relu(x, -0.0) is not plain relu. Bitcasting through INT16
+        // checks the stored bits without converting them back.
+        assertEquals((short) 0x8000, ArrayTypeConverters.fromFloat(-0.0f));
+        assertEquals((short) 0x0000, ArrayTypeConverters.fromFloat(0.0f));
+
+        INDArray array = Nd4j.create(new float[]{-0.0f, 0.0f}, new long[]{2}, DataType.HALF);
+        INDArray scalar = Nd4j.scalar(DataType.HALF, -0.0).reshape(1);
+        INDArray arrayBits = Nd4j.create(DataType.INT16, 2);
+        INDArray scalarBits = Nd4j.create(DataType.INT16, 1);
+        Nd4j.exec(new BitCast(array, DataType.INT16, arrayBits));
+        Nd4j.exec(new BitCast(scalar, DataType.INT16, scalarBits));
+        assertArrayEquals(new int[]{(short) 0x8000, 0}, arrayBits.toIntVector());
+        assertArrayEquals(new int[]{(short) 0x8000}, scalarBits.toIntVector());
     }
 
     @Override

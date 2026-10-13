@@ -27,6 +27,7 @@
 #include <graph/NativeDynamicShapePlan.h>
 #include <graph/DspDiagnostics.h>
 #include <cassert>
+#include <string>
 
 namespace sd {
 namespace graph {
@@ -526,8 +527,12 @@ static inline void invalidateForRebuild(NativeDynamicShapePlan* plan, GraphSegme
                             0, 0, reason);
   // Keep the plan lifecycle synchronized with the segment reset.  In
   // REPLAYING, invalidateForRebuild must first unseal the plan so the next
-  // execute can enter the normal warmup/recapture boundary.
-  plan->prepareForSegmentRebuild(reason, true);
+  // execute can enter the normal warmup/recapture boundary.  The dropped
+  // compilation seal names this segment and cause for any later dispatch
+  // that still requires it.
+  const std::string rebuildReason = "segment [" + std::to_string(seg.def.startSlot) + "-" +
+      std::to_string(seg.def.endSlot) + "] rebuilt (" + (reason ? reason : "unspecified") + ")";
+  plan->prepareForSegmentRebuild(rebuildReason.c_str(), true);
   plan->cleanupSegmentForRebuild(seg, reason);
   // Clear any nativeRangeSegments_ entries within this segment's slot range.
   // These hold FunctionalReplayHandle captures that reference the OLD slot array

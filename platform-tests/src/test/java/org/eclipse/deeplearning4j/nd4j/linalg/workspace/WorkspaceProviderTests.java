@@ -243,7 +243,8 @@ public class WorkspaceProviderTests extends BaseNd4jTestWithBackends {
 
         assertFalse(Nd4j.getWorkspaceManager().checkIfWorkspaceExists("WS1"));
         assertFalse(Nd4j.getWorkspaceManager().checkIfWorkspaceExists("WS2"));
-        MemoryKind memoryKind = backend.getEnvironment().isCPU() ? MemoryKind.HOST : MemoryKind.DEVICE;
+        // The running backend decides where the primary offset lives; the parameter can be CpuBackend on a CUDA run.
+        MemoryKind memoryKind = Nd4j.getEnvironment().isCPU() ? MemoryKind.HOST : MemoryKind.DEVICE;
         try (Nd4jWorkspace ws1 = (Nd4jWorkspace) Nd4j.getWorkspaceManager().getWorkspaceForCurrentThread("WS1")
                 .notifyScopeEntered()) {
             INDArray array = Nd4j.create(new double[] {6f, 3f, 1f, 9f, 21f});
@@ -289,8 +290,6 @@ public class WorkspaceProviderTests extends BaseNd4jTestWithBackends {
 
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
-    @Disabled
-    @Tag(TagNames.NEEDS_VERIFY)
     public void testNestedWorkspacesOverlap1(Nd4jBackend backend) {
         Nd4j.getWorkspaceManager().setDefaultWorkspaceConfiguration(basicConfiguration);
         try (Nd4jWorkspace ws1 = (Nd4jWorkspace) Nd4j.getWorkspaceManager().getWorkspaceForCurrentThread("WS1").notifyScopeEntered()) {
@@ -1008,31 +1007,35 @@ public class WorkspaceProviderTests extends BaseNd4jTestWithBackends {
         log.info("Done");
     }
 
-    @Disabled
+    // unsafeDuplication into a HOST_ONLY workspace: the copy must be workspace-attached, carry the
+    // source's values exactly, and stay independent of the source afterwards. On CUDA, HOST_ONLY
+    // makes CudaWorkspace#alloc return no device pointer for the DEVICE kind, so this also proves
+    // the duplicate is still readable and correct through the host side.
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testMemcpy1(Nd4jBackend backend) {
-        INDArray warmUp = Nd4j.create(100000);
-        for (int x = 0; x < 5000; x++) {
-            warmUp.addi(0.1);
-        }
-
+        long length = 1_000_000L;
         WorkspaceConfiguration configuration =
                 WorkspaceConfiguration.builder().policyMirroring(MirroringPolicy.HOST_ONLY)
-                        .initialSize(1024L * 1024L * 1024L).policyLearning(LearningPolicy.NONE).build();
+                        .initialSize(64L * 1024L * 1024L).policyLearning(LearningPolicy.NONE).build();
 
-        INDArray array = Nd4j.createUninitialized(150000000);
+        INDArray array = Nd4j.linspace(DataType.FLOAT, 1.0, 1.0, length);
+        INDArray expected = array.dup();
 
-        MemoryWorkspace workspace =
-                Nd4j.getWorkspaceManager().createNewWorkspace(configuration, "HOST");
-        workspace.notifyScopeEntered();
+        try (MemoryWorkspace workspace =
+                     Nd4j.getWorkspaceManager().getAndActivateWorkspace(configuration, "HOST_MEMCPY1")) {
+            INDArray memcpy = array.unsafeDuplication(false);
 
+            assertTrue(memcpy.isAttached(), "the duplicate must live in the active workspace");
+            assertEquals(array.dataType(), memcpy.dataType());
+            assertArrayEquals(array.shape(), memcpy.shape());
+            assertEquals(expected, memcpy, "the duplicate must carry the source's values");
 
-        INDArray memcpy = array.unsafeDuplication(false);
-
-
-        workspace.notifyScopeLeft();
-
+            array.addi(1.0f);
+            assertEquals(expected, memcpy, "writing the source must not change the duplicate");
+            // getPrimaryOffset() is the device offset on CUDA, which a HOST_ONLY workspace never advances.
+            assertSame(workspace, memcpy.data().getParentWorkspace(), "the duplicate must be allocated from the workspace");
+        }
     }
 
 

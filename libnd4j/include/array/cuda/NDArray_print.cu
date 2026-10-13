@@ -4,9 +4,36 @@
  ******************************************************************************/
 
 #include <array/NDArray.h>
+#include <helpers/DebugHelper.h>
+#include <memory/cuda/CudaMemoryPool.h>
 #include <system/Environment.h>
 
+#include <vector>
+
 namespace sd {
+
+// Host readback of `bytes` of an array's device buffer for printing: copied on the array's launch
+// stream (the stream its producers ran on) through CudaMemoryPool (pool-readiness contract), then a
+// stream-scoped wait before the host reads it. Refused during CUDA graph capture: the copy would be
+// recorded instead of run, so there would be nothing to print. Returns false when refused.
+static bool readSpecialForPrint(LaunchContext* context, const void* special, size_t bytes, std::vector<int8_t>& host) {
+  cudaStream_t* stream = context != nullptr ? context->getCudaStream() : nullptr;
+  if (stream == nullptr || *stream == nullptr) {
+    THROW_EXCEPTION("NDArray::printSpecialBuffer: no launch stream is available for the readback");
+  }
+  if (DebugHelper::inGraphCapture(stream)) {
+    printf("NDArray::printSpecialBuffer: cannot print a device buffer during CUDA graph capture\n");
+    return false;
+  }
+  host.resize(bytes);
+  cudaError_t res = memory::CudaMemoryPool::memcpyAsync(host.data(), special, bytes, cudaMemcpyDeviceToHost, *stream);
+  if (res != cudaSuccess) {
+    std::string message = std::string("NDArray::printSpecialBuffer: readback copy failed: ") + cudaGetErrorString(res);
+    THROW_EXCEPTION(message.c_str());
+  }
+  DebugHelper::syncForHostRead(stream, "NDArray::printSpecialBuffer");
+  return true;
+}
 
 //////////////////////////////////////////////////////////////////////////
 template <typename T>
@@ -41,15 +68,10 @@ void NDArray::printCurrentBuffer(const bool host, const char* msg, const int pre
         return;
       }
 
-      const auto sizeOfBuffer = sizeOfT();
-      void* pHost = operator new(sizeOfBuffer);
-
-      cudaMemcpyAsync(pHost, specialBuffer(), sizeOfBuffer, cudaMemcpyDeviceToHost, *getContext()->getCudaStream());
-      cudaError_t cudaResult = cudaStreamSynchronize(*getContext()->getCudaStream());
-      auto cast = reinterpret_cast<T*>(pHost);
-      if (cudaResult != 0) THROW_EXCEPTION("NDArray::printSpecialBuffer: cudaStreamSynchronize failed!");
+      std::vector<int8_t> hostCopy;
+      if (!readSpecialForPrint(getContext(), specialBuffer(), sizeOfT(), hostCopy)) return;
+      auto cast = reinterpret_cast<const T*>(hostCopy.data());
       printf("%.*f\n", precision, (double)cast[0]);
-      operator delete(pHost);
       return;
     }
   }
@@ -102,14 +124,10 @@ void NDArray::printCurrentBuffer(const bool host, const char* msg, const int pre
     }
 
     const auto sizeOfBuffer = sizeOfT() * (getOffset(elementsToFetch - 1) + 1);
-    void* pHost = operator new(sizeOfBuffer);
+    std::vector<int8_t> hostCopy;
+    if (!readSpecialForPrint(getContext(), specialBuffer(), sizeOfBuffer, hostCopy)) return;
 
-    cudaMemcpyAsync(pHost, specialBuffer(), sizeOfBuffer, cudaMemcpyDeviceToHost, *getContext()->getCudaStream());
-    cudaError_t cudaResult = cudaStreamSynchronize(*getContext()->getCudaStream());
-    if (cudaResult != 0) THROW_EXCEPTION("NDArray::printSpecialBuffer: cudaStreamSynchronize failed!");
-
-    printElements(reinterpret_cast<T*>(pHost));
-    operator delete(pHost);
+    printElements(reinterpret_cast<const T*>(hostCopy.data()));
   }
 }
 

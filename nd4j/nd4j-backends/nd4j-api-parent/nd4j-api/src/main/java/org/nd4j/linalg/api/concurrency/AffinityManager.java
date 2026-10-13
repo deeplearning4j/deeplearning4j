@@ -93,6 +93,65 @@ public interface AffinityManager {
     }
 
     /**
+     * Removes a device from the set of devices this backend may select (see
+     * {@link #getAvailableDeviceIds()}) and records it as banned (see
+     * {@link #getBannedDeviceIds()}). This is the mechanism a backend uses after a
+     * device fails context creation (e.g. CUDA error 2 while creating streams or BLAS
+     * handles) so that subsequent device selection never re-picks the failed device.
+     * Threads already bound to the device keep their binding until
+     * {@link #refreshDeviceForCurrentThread()} is called. Banning a device that is not
+     * currently available is a no-op.
+     *
+     * @param deviceId device to ban
+     * @throws UnsupportedOperationException on backends without a configurable device set
+     *         (only available on the CUDA backend)
+     */
+    default void banDevice(int deviceId) {
+        throw new UnsupportedOperationException(
+                "banDevice is only available on the CUDA backend (" + getClass().getName() + ")");
+    }
+
+    /**
+     * Reverses {@link #banDevice(int)}: removes the device from the banned set and makes
+     * it selectable again. A device that is not currently banned is left untouched.
+     *
+     * @param deviceId device to restore
+     * @throws UnsupportedOperationException on backends without a configurable device set
+     *         (only available on the CUDA backend)
+     */
+    default void unbanDevice(int deviceId) {
+        throw new UnsupportedOperationException(
+                "unbanDevice is only available on the CUDA backend (" + getClass().getName() + ")");
+    }
+
+    /**
+     * Returns the devices excluded from selection via {@link #banDevice(int)} (either
+     * explicitly or by the backend after a device failure).
+     *
+     * @return unmodifiable live view of the banned device IDs
+     * @throws UnsupportedOperationException on backends without a configurable device set
+     *         (only available on the CUDA backend)
+     */
+    default List<Integer> getBannedDeviceIds() {
+        throw new UnsupportedOperationException(
+                "getBannedDeviceIds is only available on the CUDA backend (" + getClass().getName() + ")");
+    }
+
+    /**
+     * Drops the current thread's device binding and selects a device again from the
+     * currently available (non-banned) set, exactly as on the thread's first use.
+     *
+     * @return the newly selected device ID
+     * @throws RuntimeException if no usable device remains
+     * @throws UnsupportedOperationException on backends without per-thread device
+     *         selection (only available on the CUDA backend)
+     */
+    default Integer refreshDeviceForCurrentThread() {
+        throw new UnsupportedOperationException(
+                "refreshDeviceForCurrentThread is only available on the CUDA backend (" + getClass().getName() + ")");
+    }
+
+    /**
      * Utility method, to associate INDArray with specific device (backend-specific)
      *
      * @param array

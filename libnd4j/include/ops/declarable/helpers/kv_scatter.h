@@ -24,7 +24,11 @@
 #include <system/op_boilerplate.h>
 #include <array/NDArray.h>
 
+#include <cstdint>
+#include <string>
+
 namespace sd {
+namespace graph { struct GraphCompilationPolicy; }
 namespace ops {
 namespace helpers {
 
@@ -65,44 +69,111 @@ struct KvScatterEntry {
 SD_LIB_HIDDEN void kvScatterBatched(const KvScatterEntry* entries, int numEntries,
                                       DataType dtype, LaunchContext* context);
 
-/**
- * Descriptor for a dynamic-position KV scatter entry.
- * Like KvScatterEntry but cachePos is read from a device-side (or host-side on CPU)
- * int64 scalar at execution time — enabling CUDA graph replay where only the
- * position value changes between steps (the pointer stays fixed).
- *
- * kvPosPtr must point to a long/int64 value containing the current cache position.
- * On CUDA: this MUST be a device-accessible address (allocated via cudaMalloc/pool).
- * On CPU:  this can be any int64* (the value is read directly).
- */
-struct KvScatterDynEntry {
-    const void* srcPtr;    // present's specialBuffer (device) / buffer (CPU)
-    void* dstPtr;          // static buffer's specialBuffer (device) / buffer (CPU)
-    const LongType* kvPosPtr;  // pointer to int64 cache position (device on CUDA, host on CPU)
-    LongType heads;
-    LongType srcSeqLen;
-    LongType dstSeqLen;
-    LongType dim;
-    LongType lastPos;      // srcSeqLen - 1
+// ═══════════════════════════════════════════════════════════════════════════════
+// Checked dynamic-position KV scatter (kv_scatter_dynamic and the DSP plan's
+// post-execute scatter).
+//
+// The cache position is an int64 scalar that lives where the backend executes
+// (device memory on CUDA/Vulkan, host memory on CPU). The kernel reads it, range
+// checks it against each static buffer's sequence capacity and, on failure,
+// writes a status record instead of writing out of bounds. The position is
+// advanced on the execution stream after the scatter; nothing on the hot path
+// reads it from the host.
+//
+// Status record: KV_SCATTER_STATUS_WORDS raw 32-bit words
+//   [0] code (KV_SCATTER_STATUS_OK / KV_SCATTER_STATUS_POSITION_OUT_OF_RANGE),
+//   [1] position low word, [2] position high word,
+//   [3] limit low word,    [4] limit high word.
+// The first failure is sticky until the record is cleared. As an NDArray the
+// record is a FLOAT32 [KV_SCATTER_STATUS_WORDS] buffer holding these raw words
+// (the Vulkan kernel ABI requires floating outputs); read it through
+// kvScatterDecodeStatus, never as float values.
+// ═══════════════════════════════════════════════════════════════════════════════
+
+constexpr int KV_SCATTER_STATUS_WORDS = 5;
+constexpr int32_t KV_SCATTER_STATUS_OK = 0;
+constexpr int32_t KV_SCATTER_STATUS_POSITION_OUT_OF_RANGE = 1;
+
+/** Decoded status record of the checked scatter. */
+struct KvScatterStatusReport {
+    int32_t code = KV_SCATTER_STATUS_OK;
+    LongType position = 0;
+    LongType limit = 0;
 };
 
+/** Decode KV_SCATTER_STATUS_WORDS raw status words. */
+inline KvScatterStatusReport kvScatterDecodeStatus(const int32_t* words) {
+    KvScatterStatusReport report;
+    report.code = words[0];
+    report.position = static_cast<LongType>(
+        (static_cast<uint64_t>(static_cast<uint32_t>(words[2])) << 32) |
+        static_cast<uint64_t>(static_cast<uint32_t>(words[1])));
+    report.limit = static_cast<LongType>(
+        (static_cast<uint64_t>(static_cast<uint32_t>(words[4])) << 32) |
+        static_cast<uint64_t>(static_cast<uint32_t>(words[3])));
+    return report;
+}
+
 /**
- * Batch multiple dynamic-position KV scatter operations.
- *
- * Like kvScatterBatched but reads cachePos from entries[i].kvPosPtr at runtime.
- * This is CUDA graph compatible: the position pointer address is baked into the
- * graph at capture time; only the VALUE at that address changes between replays
- * (via cudaMemcpyAsync before each replay).
- *
- * All entries MUST share the same kvPosPtr (they all use the same cache position).
- *
- * @param entries    array of dynamic scatter descriptors
- * @param numEntries number of entries
- * @param dtype      data type of all entries (must be uniform)
- * @param context    launch context
+ * Checked scatter: for every pair i,
+ *   statics[i][b, h, pos, :] = presents[i][b, h, presents[i].sizeAt(2) - 1, :]
+ * where pos is read from `position` (INT64, one element) on the execution
+ * stream. A position outside [0, statics[i].sizeAt(2)) writes nothing for that
+ * pair and records KV_SCATTER_STATUS_POSITION_OUT_OF_RANGE in `status`.
+ * Every array is rank 4 [batch, heads, seq, dim]; strides are honoured.
  */
-SD_LIB_HIDDEN void kvScatterDynBatched(const KvScatterDynEntry* entries, int numEntries,
-                                        DataType dtype, LaunchContext* context);
+SD_LIB_HIDDEN void kvScatterDynamic(NDArray* position, NDArray* status,
+                                    NDArray** statics, NDArray** presents,
+                                    int numPairs, LaunchContext* context);
+
+/** position += 1 on the execution stream, ordered after earlier work. */
+SD_LIB_HIDDEN void kvScatterAdvance(NDArray* position, LaunchContext* context);
+
+/**
+ * Backend-owned state of a plan-managed checked scatter: the caller-owned
+ * position scalar, a device status record and the asynchronous publication of
+ * that record to the host. Created once at configure time.
+ */
+struct KvScatterRuntime;
+
+/**
+ * Create the runtime for a caller-owned position scalar. The scalar must live
+ * where the backend executes (device memory of the launch context's device on
+ * CUDA/Vulkan). Returns nullptr and fills `error` when it does not. The plan's
+ * artifact policy is retained for Vulkan descriptor dispatch (no eager-policy
+ * override of a precompiled-only plan).
+ */
+SD_LIB_HIDDEN KvScatterRuntime* kvScatterRuntimeCreate(LongType* position, LaunchContext* context,
+                                                       std::string& error,
+                                                       const graph::GraphCompilationPolicy& policy);
+
+/** Wait for the runtime's queued work and release it. Null is a no-op. */
+SD_LIB_HIDDEN void kvScatterRuntimeDestroy(KvScatterRuntime* runtime);
+
+/**
+ * Enqueue the checked scatter of every pair, the device-side position advance
+ * and the asynchronous publication of the status record. No host wait.
+ * Throws when the work cannot be enqueued.
+ */
+SD_LIB_HIDDEN void kvScatterRuntimeScatter(KvScatterRuntime* runtime, NDArray** statics,
+                                           NDArray** presents, int numPairs, LaunchContext* context);
+
+/**
+ * Non-blocking: if a published status record has landed, decode it into
+ * `report` and return true. Returns false when no new record is available.
+ */
+SD_LIB_HIDDEN bool kvScatterRuntimePoll(KvScatterRuntime* runtime, KvScatterStatusReport& report);
+
+/** Set the position and clear the status record on the execution stream. */
+SD_LIB_HIDDEN void kvScatterRuntimeReset(KvScatterRuntime* runtime, LongType position,
+                                         LaunchContext* context);
+
+/**
+ * Read the position and the status record: one asynchronous copy plus one wait
+ * on the execution stream (the only host wait of the runtime).
+ */
+SD_LIB_HIDDEN LongType kvScatterRuntimeRead(KvScatterRuntime* runtime, LaunchContext* context,
+                                            KvScatterStatusReport& report);
 
 /**
  * Write new K/V data at cache_position into the past KV buffer in-place.

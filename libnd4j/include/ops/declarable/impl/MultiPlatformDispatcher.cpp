@@ -70,9 +70,12 @@ bool MultiPlatformDispatcher::exists(LongType opHash) {
 MultiPlatformDispatcher::MultiPlatformDispatcher(const std::string& opName, LongType opHash,
                                                    DeclarableOp* nativeOp)
     : _opName(opName), _opHash(opHash), _nativeOp(nativeOp), _mode(DispatchMode::AUTO) {
-  // The artifact's configured engine is the only implicit engine. Optional
-  // helpers enter selection only by registering themselves.
-  _enginePriority = {DEFAULT_ENGINE};
+  // The shared, documented helper-engine order of this artifact
+  // (KernelDispatchHelper::helperEngines). Optional helpers enter selection
+  // only by registering themselves.
+  const samediff::Engine* engines = nullptr;
+  const int engineCount = KernelDispatchHelper::helperEngines(engines);
+  _enginePriority.assign(engines, engines + engineCount);
 }
 
 void MultiPlatformDispatcher::addHelper(PlatformHelper* helper) {
@@ -133,11 +136,17 @@ bool MultiPlatformDispatcher::hasEngine(samediff::Engine engine) const {
 std::vector<PlatformHelper*> MultiPlatformDispatcher::getUsableHelpers(graph::Context& context) {
   std::vector<PlatformHelper*> usable;
 
-  for (auto* helper : _helpers) {
-    if (helper->engine() == DEFAULT_ENGINE &&
-        !KernelSelectionEnvironment::isEngineDisabled(helper->engine()) &&
-        helper->isUsable(context)) {
-      usable.push_back(helper);
+  // Deterministic: the shared helper-engine order, never registration order.
+  // addHelper keeps at most one helper per engine.
+  const samediff::Engine* engines = nullptr;
+  const int engineCount = KernelDispatchHelper::helperEngines(engines);
+  for (int i = 0; i < engineCount; ++i) {
+    if (!KernelDispatchHelper::isHelperEngineAdmitted(engines[i], context)) continue;
+    for (auto* helper : _helpers) {
+      if (helper->engine() == engines[i]) {
+        if (helper->isUsable(context)) usable.push_back(helper);
+        break;
+      }
     }
   }
 
@@ -306,17 +315,13 @@ Status MultiPlatformDispatcher::dispatchTo(samediff::Engine engine, graph::Conte
 bool MultiPlatformDispatcher::isUsable(graph::Context& context) {
   std::lock_guard<std::mutex> lock(_mutex);
 
-  if (KernelSelectionEnvironment::isEngineDisabled(DEFAULT_ENGINE)) {
-    return false;
-  }
-
   for (auto* helper : _helpers) {
-    if (helper->engine() == DEFAULT_ENGINE && helper->isUsable(context)) {
+    if (KernelDispatchHelper::isHelperEngineAdmitted(helper->engine(), context) && helper->isUsable(context)) {
       return true;
     }
   }
 
-  return _nativeOp != nullptr;
+  return _nativeOp != nullptr && !KernelSelectionEnvironment::isEngineDisabled(DEFAULT_ENGINE);
 }
 
 std::string DispatcherStats::toString() const {
@@ -354,8 +359,7 @@ std::vector<PlatformHelper*> MultiPlatformDispatcher::getVersionCompatibleHelper
   std::vector<PlatformHelper*> compatible;
 
   for (auto* helper : _helpers) {
-    if (helper->engine() != DEFAULT_ENGINE ||
-        KernelSelectionEnvironment::isEngineDisabled(helper->engine())) {
+    if (!KernelDispatchHelper::isHelperEngineAdmitted(helper->engine(), context)) {
       continue;
     }
 

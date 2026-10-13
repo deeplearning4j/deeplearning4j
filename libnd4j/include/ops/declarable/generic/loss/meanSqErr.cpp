@@ -29,6 +29,17 @@
 namespace sd {
 namespace ops {
 
+namespace {
+// count = count_nonzero(weightsBroad), kept on the device: a host read during CUDA graph capture returns the
+// stale host copy and bakes it into every replay. A scalar weight stands for numLosses copies of itself.
+void nonZeroWeightCount(NDArray* weights, NDArray* weightsBroad, LongType numLosses, NDArray* count) {
+  NDArray countLong(DataType::INT64, weightsBroad->getContext());
+  weightsBroad->reduceNumber(reduce::CountNonZero, &countLong);
+  countLong.applyTransform(transform::Assign, count);
+  if (weights->isScalar()) count->applyScalar(scalar::Multiply, static_cast<double>(numLosses), count);
+}
+}  // namespace
+
 //////////////////////////////////////////////////////////////////////////
 CUSTOM_OP_IMPL(mean_sqerr_loss, 3, 1, false, 0, 1) {
   auto predictions = INPUT_VARIABLE(0);
@@ -101,19 +112,9 @@ CUSTOM_OP_IMPL(mean_sqerr_loss, 3, 1, false, 0, 1) {
     }
     case 3: {  // 3 - "weighted_sum_by_nonzero_weights", output is scalar and equal to scalar sum of all elements of E
       // array divided by number of non-zero weights
-      LongType numOfNonZeroWeights = 0;
-      if (weights->isScalar()) {
-        if (weights->e<double>(0) != 0.) numOfNonZeroWeights = EWeighted.lengthOf();
-      } else {
-        NDArray countResultArr(DataType::INT64, ctx);
-        weightsBroad->reduceNumber(reduce::CountNonZero, &countResultArr);
-        numOfNonZeroWeights = countResultArr.e<LongType>(0);
-      }
-
       DataType floatType = DataTypeUtils::pickFloatingType(predictions->dataType());
       NDArray countResult(floatType, ctx);
-      double nzwDouble = static_cast<double>(numOfNonZeroWeights);
-      countResult.assign(nzwDouble);
+      nonZeroWeightCount(weights, weightsBroad, EWeighted.lengthOf(), &countResult);
 
       NDArray eSum(floatType, ctx);
       EWeighted.reduceNumber(reduce::Sum, &eSum);
@@ -321,18 +322,8 @@ CUSTOM_OP_IMPL(mean_sqerr_loss_grad, 3, 3, false, 0, 1) {
     }
     case 3: {  // 3 - "weighted_sum_by_nonzero_weights", output is scalar and equal to scalar sum of all elements of E
       // array divided by number of non-zero weights
-      LongType numOfNonZeroWeights = 0;
-      if (weights->isScalar()) {
-        if (weights->e<double>(0) != 0.) numOfNonZeroWeights = E.lengthOf();
-      } else {
-        NDArray countResultArr(DataType::INT64, ctx);
-        weightsBroad->reduceNumber(reduce::CountNonZero, &countResultArr);
-        numOfNonZeroWeights = countResultArr.e<LongType>(0);
-      }
-
       NDArray countResult(floatType, ctx);
-      double nzwDouble = static_cast<double>(numOfNonZeroWeights);
-      countResult.assign(nzwDouble);
+      nonZeroWeightCount(weights, weightsBroad, E.lengthOf(), &countResult);
 
       if (weights->isScalar()) {
         NDArray sumE(floatType, ctx);

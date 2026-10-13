@@ -68,9 +68,12 @@ DECLARE_TYPES(cumsum) {
   getOpDescriptor()
       ->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS})
       ->setAllowedInputTypes(1, {ALL_FLOATS,ALL_INTS})
-      ->setAllowedOutputTypes({ALL_FLOATS})
+      // The output dtype equals the input dtype (REQUIRE_TRUE above), so integer inputs need
+      // integer outputs; the helpers scan every SD_COMMON_TYPES dtype.
+      ->setAllowedOutputTypes({ALL_FLOATS, ALL_INTS})
       ->setSameMode(false);
-  getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING);
+  getOpDescriptor()->addTraits(OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING |
+                               OP_TRAIT_HOST_READBACK | OP_TRAIT_OPTIONAL_HOST_TENSOR);
 }
 
 CUSTOM_OP_IMPL(cumsum_bp, 2, -1, true, 0, 2) {
@@ -85,35 +88,20 @@ CUSTOM_OP_IMPL(cumsum_bp, 2, -1, true, 0, 2) {
 
   if (block.width() > 2) {
     dims = axis->template asVectorT<sd::LongType>();
-    float one = 1.f;
-    OUTPUT_VARIABLE(1)->assign(one);
+    // The axis is a discrete argument: its gradient is zero.
+    OUTPUT_VARIABLE(1)->nullify();
   } else if (int newSize = (block.numI() - 2)) {
     dims.resize(newSize);
 
     for (int e = 0; e < newSize; e++) dims[e] = INT_ARG(e + 2);
   }
-  if (!exclusive && !reverse) {
-    if (dims.size())
-      sd::ops::helpers::prefix(block.launchContext(), scalar::Add, gradOut, output, dims, false, true);
-    else
-      sd::ops::helpers::prefix(block.launchContext(), scalar::Add, gradOut, output, false, true);
 
-  } else if (!exclusive && reverse) {
-    if (dims.size())
-      sd::ops::helpers::prefix(block.launchContext(), scalar::Add, gradOut, output, dims, false, false);
-    else
-      sd::ops::helpers::prefix(block.launchContext(), scalar::Add, gradOut, output, false, false);
-  } else if (exclusive && !reverse) {
-    if (dims.size())
-      sd::ops::helpers::prefix(block.launchContext(), scalar::Add, gradOut, output, dims, true, true);
-    else
-      sd::ops::helpers::prefix(block.launchContext(), scalar::Add, gradOut, output, true, true);
-  } else {
-    if (dims.size())
-      sd::ops::helpers::prefix(block.launchContext(), scalar::Add, gradOut, output, dims, true, false);
-    else
-      sd::ops::helpers::prefix(block.launchContext(), scalar::Add, gradOut, output, true, false);
-  }
+  for (size_t e = 0; e < dims.size(); e++)
+    if (dims[e] < 0) dims[e] += input->rankOf();
+
+  // dL/dx_k sums g_i over every i the forward scan reaches from k: the same scan run in the
+  // opposite direction with the same exclusivity.
+  sd::ops::helpers::prefix(block.launchContext(), scalar::Add, gradOut, output, dims, exclusive, !reverse);
 
   return sd::Status::OK;
 }
@@ -122,6 +110,7 @@ DECLARE_TYPES(cumsum_bp) {
   getOpDescriptor()->setAllowedInputTypes(1, {ALL_FLOATS, ALL_INTS});  // axes can be set as the second param
   getOpDescriptor()->setAllowedInputTypes(2, {ALL_FLOATS});
   getOpDescriptor()->setAllowedOutputTypes(0, {ALL_FLOATS});
+  getOpDescriptor()->addTraits(OP_TRAIT_HOST_READBACK | OP_TRAIT_OPTIONAL_HOST_TENSOR);
 }
 
 DECLARE_SHAPE_FN(cumsum_bp) {

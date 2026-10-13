@@ -23,16 +23,22 @@ package org.nd4j.linalg.api.ops.impl.transforms.strict;
 import lombok.NoArgsConstructor;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.common.base.Preconditions;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.BaseTransformStrictOp;
 
 import java.util.Collections;
 import java.util.List;
 
+/**
+ * GELU as native transform 53: x * sigmoid(1.702 * x). The tanh form is {@link PreciseGELU} (transform 55).
+ */
 @NoArgsConstructor
 public class GELU extends BaseTransformStrictOp {
     public GELU(SameDiff sameDiff, SDVariable i_v, boolean inPlace, boolean precise) {
         super(sameDiff, i_v, inPlace);
+        Preconditions.checkArgument(!precise,
+                "GELU is the sigmoid approximation; use PreciseGELU for the tanh form");
     }
 
     public GELU(SameDiff sameDiff, SDVariable i_v, boolean precise) {

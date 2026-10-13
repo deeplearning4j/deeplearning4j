@@ -39,7 +39,6 @@ import org.junit.jupiter.api.Test;
 import org.nd4j.linalg.api.ndarray.BaseNDArray;
 import org.nd4j.linalg.indexing.NDArrayIndex;
 
-import java.lang.reflect.Field;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.*;

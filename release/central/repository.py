@@ -10,6 +10,7 @@ import html
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import tarfile
@@ -782,9 +783,92 @@ def resolve_maven_command(maven_executable: str, os_name: str | None = None) -> 
     return [resolved]
 
 
+TOKENIZER_JVM_CLASSIFIERS = frozenset({
+    "linux-x86_64", "linux-arm64", "windows-x86_64", "macosx-arm64",
+})
+
+
+def validate_snapshot_classifiers(repository: Path, version: str, url: str) -> None:
+    """Reject partial classifier snapshots before any component is uploaded.
+
+    Existing remote classifiers must survive an upload. Tokenizers additionally
+    need the minimum JVM host set, even if an earlier partial upload lost it.
+    This does not certify full native release coverage or fetch missing binaries.
+    """
+    def field_text(parent, name, error, *, optional=False):
+        fields = parent.findall(name)
+        if not fields and optional:
+            return ""
+        if len(fields) != 1 or len(fields[0]):
+            raise ValueError(error)
+        return (fields[0].text or "").strip()
+
+    for pom in sorted(repository.rglob(f"*-{version}.pom")):
+        if pom.parent.name != version:
+            continue
+        artifact_id = pom.parent.parent.name
+        base = f"{artifact_id}-{version}-"
+        local = {
+            (path.name[len(base):-len(path.suffix)], path.suffix[1:])
+            for path in pom.parent.iterdir()
+            if path.is_file() and path.suffix in {".jar", ".aar", ".war"}
+            and path.name.startswith(base)
+        }
+        required = set()
+        if (pom.relative_to(repository).parts[:3] == ("org", "eclipse", "deeplearning4j")
+                and artifact_id in {"tokenizers-native", "tokenizers-native-preset"}):
+            required.update((classifier, "jar") for classifier in TOKENIZER_JVM_CLASSIFIERS)
+        metadata_path = (pom.parent.relative_to(repository) / "maven-metadata.xml").as_posix()
+        metadata_url = url.rstrip("/") + "/" + urllib.parse.quote(metadata_path, safe="/")
+        try:
+            with urllib.request.urlopen(metadata_url, timeout=60) as response:
+                metadata = ET.fromstring(response.read())
+        except urllib.error.HTTPError as error:
+            if error.code != 404:
+                raise RuntimeError(f"Cannot check snapshot metadata for {artifact_id} (HTTP {error.code})") from None
+        except (urllib.error.URLError, TimeoutError):
+            raise RuntimeError(f"Cannot check snapshot metadata for {artifact_id}") from None
+        else:
+            for element in metadata.iter():
+                element.tag = element.tag.rsplit("}", 1)[-1]
+            group_id = ".".join(pom.parent.parent.parent.relative_to(repository).parts)
+            error = f"Invalid snapshot metadata for {artifact_id}"
+            entries = metadata.findall("versioning/snapshotVersions/snapshotVersion")
+            if (metadata.tag != "metadata"
+                    or field_text(metadata, "groupId", error) != group_id
+                    or field_text(metadata, "artifactId", error) != artifact_id
+                    or field_text(metadata, "version", error) != version
+                    or len(metadata.findall("versioning")) != 1
+                    or len(metadata.findall("versioning/snapshotVersions")) != 1
+                    or not entries):
+                raise ValueError(error)
+            seen = set()
+            for entry in entries:
+                error = f"Invalid snapshot classifier metadata for {artifact_id}"
+                classifier = field_text(entry, "classifier", error, optional=True)
+                extension = field_text(entry, "extension", error)
+                value = field_text(entry, "value", error)
+                updated = field_text(entry, "updated", error)
+                identity = (classifier, extension)
+                if (not extension or not value or not re.fullmatch(r"[0-9]{14}", updated)
+                        or identity in seen):
+                    raise ValueError(f"Invalid snapshot classifier metadata for {artifact_id}")
+                seen.add(identity)
+                if classifier:
+                    required.add(identity)
+        missing = sorted(required - local)
+        if missing:
+            raise ValueError(
+                f"Incomplete snapshot classifiers for {artifact_id}: missing {missing}; "
+                "merge verified same-source worker payloads before Sonatype publication"
+            )
+
+
 def deploy_snapshot(repository: Path, version: str, repository_id: str, url: str, maven_executable: str = "mvn") -> None:
+    commands = snapshot_deploy_commands(repository, version, repository_id, url, maven_executable)
+    validate_snapshot_classifiers(repository, version, url)
     maven_command = resolve_maven_command(maven_executable)
-    for index, command in enumerate(snapshot_deploy_commands(repository, version, repository_id, url, maven_executable), start=1):
+    for index, command in enumerate(commands, start=1):
         command = [*maven_command, *command[1:]]
         print(json.dumps({"snapshotComponent": index, "command": command}), flush=True)
         subprocess.run(command, check=True)

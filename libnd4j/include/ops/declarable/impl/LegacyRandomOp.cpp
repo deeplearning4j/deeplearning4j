@@ -25,6 +25,7 @@
 #include <ops/declarable/CustomOperations.h>
 #include <ops/declarable/LegacyRandomOp.h>
 #include <ops/declarable/OpRegistrator.h>
+#include <system/common.h>
 
 namespace sd {
 namespace ops {
@@ -76,6 +77,7 @@ Status LegacyRandomOp::validateAndExecute_(Context& block) {
 
     } break;
     case random::DropOut: {
+      REQUIRE_TRUE(input != nullptr, 0, "DropOut requires an input array");
       auto z = OUTPUT_VARIABLE(0);
 
       T prob;
@@ -94,13 +96,29 @@ Status LegacyRandomOp::validateAndExecute_(Context& block) {
 
       RandomLauncher::applyDropOut(block.launchContext(), block.randomGenerator(), z, prob);
     } break;
-#if NOT_EXCLUDED(OP_dropout)
     case random::DropOutInverted: {
+      REQUIRE_TRUE(input != nullptr, 0, "DropOutInverted requires an input array");
+      // Legacy inverted dropout: kept -> x / p, dropped -> 0, p = retain probability
+      // (ops/random_ops.h DropOutInverted). The custom `dropout` op is a different contract
+      // (unscaled output, INT_ARG seed, binary mask output) and must not be substituted here.
       auto z = OUTPUT_VARIABLE(0);
-      dropout op;
-      return op.execute(&block);
+
+      T prob;
+      if (block.width() > 1) {
+        auto arg = INPUT_VARIABLE(1);
+        REQUIRE_TRUE(arg->isScalar(), 0, "DropOutInverted: Second argument must be scalar");
+
+        prob = arg->e<T>(0);
+      } else if (block.getTArguments()->size() > 0) {
+        prob = T_ARG(0);
+      } else {
+        REQUIRE_TRUE(false, 0, "DropOutInverted requires either TArgs or second argument to be present");
+      }
+
+      if (!block.isInplace()) z->assign(input);
+
+      RandomLauncher::applyInvertedDropOut(block.launchContext(), block.randomGenerator(), z, prob);
     } break;
-#endif
     case random::GaussianDistribution: {
       // gaussian distribution
       T mean, stdev;
@@ -119,10 +137,7 @@ Status LegacyRandomOp::validateAndExecute_(Context& block) {
         REQUIRE_TRUE(false, 0, "Gaussian requires either TArgs or 3 arguments to be present");
       }
 
-      REQUIRE_TRUE(input->isVector(), 0, "Gaussian requires pure shape as first argument");
-
-      std::vector<LongType> shape(input->lengthOf());
-      for (int e = 0; e < input->lengthOf(); e++) shape[e] = input->e<LongType>(e);
+      REQUIRE_TRUE(input == nullptr || input->isVector(), 0, "Gaussian requires pure shape as first argument");
 
       auto z = OUTPUT_VARIABLE(0);
 
@@ -144,10 +159,7 @@ Status LegacyRandomOp::validateAndExecute_(Context& block) {
         REQUIRE_TRUE(false, 0, "Bernoulli requires either 1 TArg or 2 arguments to be present");
       }
 
-      REQUIRE_TRUE(input->isVector(), 0, "Bernoulli requires pure shape as first argument");
-
-      std::vector<LongType> shape(input->lengthOf());
-      for (int e = 0; e < input->lengthOf(); e++) shape[e] = input->e<LongType>(e);
+      REQUIRE_TRUE(input == nullptr || input->isVector(), 0, "Bernoulli requires pure shape as first argument");
 
       auto z = OUTPUT_VARIABLE(0);  // NDArrayFactory::create_<T>('c', shape, block.getWorkspace());
 
@@ -174,10 +186,7 @@ Status LegacyRandomOp::validateAndExecute_(Context& block) {
         REQUIRE_TRUE(false, 0, "Binomial requires either TArgs/IArgs or 3 arguments to be present");
       }
 
-      REQUIRE_TRUE(input->isVector(), 0, "Binomial requires pure shape as first argument");
-
-      std::vector<LongType> shape(input->lengthOf());
-      for (int e = 0; e < input->lengthOf(); e++) shape[e] = input->e<LongType>(e);
+      REQUIRE_TRUE(input == nullptr || input->isVector(), 0, "Binomial requires pure shape as first argument");
 
       auto z = OUTPUT_VARIABLE(0);  // NDArrayFactory::create_<T>('c', shape, block.getWorkspace());
 
@@ -202,10 +211,7 @@ Status LegacyRandomOp::validateAndExecute_(Context& block) {
         REQUIRE_TRUE(false, 0, "LogNormal requires either TArgs or 3 arguments to be present");
       }
 
-      REQUIRE_TRUE(input->isVector(), 0, "LogNormal requires pure shape as first argument");
-
-      std::vector<LongType> shape(input->lengthOf());
-      for (int e = 0; e < input->lengthOf(); e++) shape[e] = input->e<LongType>(e);
+      REQUIRE_TRUE(input == nullptr || input->isVector(), 0, "LogNormal requires pure shape as first argument");
 
       auto z = OUTPUT_VARIABLE(0);  // NDArrayFactory::create_<T>('c', shape, block.getWorkspace());
 
@@ -230,16 +236,14 @@ Status LegacyRandomOp::validateAndExecute_(Context& block) {
         REQUIRE_TRUE(false, 0, "TruncatedNormal requires either TArgs or 3 arguments to be present");
       }
 
-      REQUIRE_TRUE(input->isVector(), 0, "TruncatedNormal requires pure shape as first argument");
-
-      std::vector<LongType> shape(input->lengthOf());
-      for (int e = 0; e < input->lengthOf(); e++) shape[e] = input->e<LongType>(e);
+      REQUIRE_TRUE(input == nullptr || input->isVector(), 0, "TruncatedNormal requires pure shape as first argument");
 
       auto z = OUTPUT_VARIABLE(0);
 
       RandomLauncher::fillTruncatedNormal(block.launchContext(), block.randomGenerator(), z, mean, stdev);
     } break;
     case random::AlphaDropOut: {
+      REQUIRE_TRUE(input != nullptr, 0, "AlphaDropOut requires an input array");
       auto z = OUTPUT_VARIABLE(0);
 
       T prob, a, b, pa;

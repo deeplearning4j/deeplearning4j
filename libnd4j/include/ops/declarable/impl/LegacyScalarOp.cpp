@@ -27,6 +27,7 @@
 
 #include <ops/declarable/OpRegistrator.h>
 #include <legacy/NativeOpExecutioner.h>
+#include <system/op_enums.h>
 
 #include <cstring>
 
@@ -106,6 +107,21 @@ struct ScalarReplica {
   NDArray *array;
   ~ScalarReplica() { delete array; }
 };
+
+// Every legacy wrapper shares the "LegacyOp" descriptor, so a plan slot that
+// resolves to one (DSP legacy-first resolution) only sees the activation trait
+// the matching declarable op carries if the opNum supplies it.
+bool isActivationScalarOp(int opNum) {
+  switch (opNum) {
+    case scalar::ELU:
+    case scalar::LeakyRELU:
+    case scalar::RELU:
+    case scalar::RELU6:
+      return true;
+    default:
+      return false;
+  }
+}
 }  // namespace
 
 LegacyScalarOp::LegacyScalarOp() : LegacyOp(1) {
@@ -118,6 +134,7 @@ LegacyScalarOp::LegacyScalarOp(int opNum) : LegacyOp(1, opNum) {
   this->getOpDescriptor()->allowInplace(true);
   this->getOpDescriptor()->addTraits(
       OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
+  if (isActivationScalarOp(opNum)) this->getOpDescriptor()->addTraits(OP_TRAIT_ACTIVATION);
 }
 
 LegacyOp *LegacyScalarOp::clone() {
@@ -128,6 +145,7 @@ LegacyScalarOp::LegacyScalarOp(int opNum, NDArray &scalar) : LegacyOp(1, opNum) 
   this->getOpDescriptor()->allowInplace(true);
   this->getOpDescriptor()->addTraits(
       OP_TRAIT_BINARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
+  if (isActivationScalarOp(opNum)) this->getOpDescriptor()->addTraits(OP_TRAIT_ACTIVATION);
   _scalar = scalar.dup(scalar.ordering(), false);
 }
 

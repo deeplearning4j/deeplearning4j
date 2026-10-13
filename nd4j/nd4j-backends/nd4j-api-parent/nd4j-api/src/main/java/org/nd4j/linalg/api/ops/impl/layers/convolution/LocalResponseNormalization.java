@@ -26,7 +26,6 @@ import lombok.NoArgsConstructor;
 import lombok.NonNull;
 import lombok.extern.slf4j.Slf4j;
 import lombok.val;
-import onnx.Onnx;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.common.base.Preconditions;
@@ -70,7 +69,7 @@ public class LocalResponseNormalization extends DynamicCustomOp {
         addArgs();
     }
 
-    public LocalResponseNormalization(@NonNull INDArray input, @NonNull LocalResponseNormalizationConfig LocalResponseNormalizationConfig){
+    public LocalResponseNormalization(@NonNull INDArray input, @NonNull LocalResponseNormalizationConfig config){
         super(new INDArray[]{input}, null);
 
         this.config = config;
@@ -89,7 +88,33 @@ public class LocalResponseNormalization extends DynamicCustomOp {
         addTArgument(config.getBias());
         addTArgument(config.getAlpha());
         addTArgument(config.getBeta());
+        // INT arg 0: half window before the centre; optional INT arg 1: half window after it (native default:
+        // INT arg 0). Only an asymmetric window needs the second arg, so symmetric configs keep the historical
+        // single-arg form that every platform helper admits.
         addIArgument(config.getDepth());
+        if (!config.symmetricWindow()) {
+            addIArgument(config.effectiveDepthAfter());
+        }
+    }
+
+    /**
+     * Rebuild {@link #config} from the op's arguments when the op was created without one (deserialization,
+     * argument-only construction), so {@link #doDiff(List)} passes the same window to lrn_bp.
+     */
+    @Override
+    public void configureFromArguments() {
+        if (config != null || tArguments.size() < 3 || iArguments.isEmpty()) {
+            return;
+        }
+        int depth = iArguments.get(0).intValue();
+        Integer depthAfter = iArguments.size() > 1 ? Integer.valueOf(iArguments.get(1).intValue()) : null;
+        config = LocalResponseNormalizationConfig.builder()
+                .bias(tArguments.get(0))
+                .alpha(tArguments.get(1))
+                .beta(tArguments.get(2))
+                .depth(depth)
+                .depthAfter(depthAfter)
+                .build();
     }
 
     @Override
@@ -130,58 +155,39 @@ public class LocalResponseNormalization extends DynamicCustomOp {
         addArgs();
     }
 
-    @Override
-    public void initFromOnnx(Onnx.NodeProto node, SameDiff initWith, Map<String, Onnx.AttributeProto> attributesForNode, Onnx.GraphProto graph) {
-        val aAlpha = attributesForNode.get("alpha");
-        val aBeta = attributesForNode.get("beta");
-        val aBias = attributesForNode.get("bias");
-        val aDepth = attributesForNode.get("size");
+    // No initFromOnnx override: ONNX LRN is not attribute-for-attribute this op. ONNX normalises over axis 1 (NCHW)
+    // with window [c - floor((size-1)/2), c + ceil((size-1)/2)] and alpha / size, while lrn normalises over the last
+    // axis with half windows and alpha as given. The ONNX importer's LRN PreImportHook
+    // (samediff-import-onnx definitions/implementations/LRN.kt) does the permute + window + alpha conversion. The
+    // DifferentialFunction(SameDiff, Onnx.NodeProto, ...) constructor, the only caller of initFromOnnx, is not
+    // reachable for this class (it declares no such constructor), so DynamicCustomOp's no-op applies.
 
-        val alpha = aAlpha.getF();
-        val beta = aBeta.getF();
-        val bias = aBias.getF();
-        val depth = aDepth.getF();
-
-        LocalResponseNormalizationConfig localResponseNormalizationConfig = LocalResponseNormalizationConfig.builder()
-                .alpha(alpha)
-                .beta(beta)
-                .bias(bias)
-                .depth((int) depth)
-                .build();
-        this.config = localResponseNormalizationConfig;
-        addArgs();
-    }
-
-
+    /**
+     * TensorFlow LRN maps attribute-for-attribute: depth_radius is the symmetric half window over the last (NHWC
+     * channel) axis and alpha is not divided by the window size. ONNX LRN has no direct property mapping (see above).
+     */
     @Override
     public Map<String, Map<String, PropertyMapping>> mappingsForFunction() {
         Map<String, Map<String, PropertyMapping>> ret = new HashMap<>();
         val depthMapping = PropertyMapping.builder()
                 .tfAttrName("depth_radius")
                 .propertyNames(new String[]{"depth"})
-                .onnxAttrName("size")
                 .build();
 
         val alphaMapping = PropertyMapping.builder()
                 .tfAttrName("alpha")
-                .onnxAttrName("alpha")
                 .propertyNames(new String[]{"alpha"})
                 .build();
 
         val betaMapping = PropertyMapping.builder()
                 .tfAttrName("beta")
-                .onnxAttrName("beta")
                 .propertyNames(new String[]{"beta"})
                 .build();
 
         val biasMapping = PropertyMapping.builder()
                 .tfAttrName("bias")
-                .onnxAttrName("bias")
                 .propertyNames(new String[]{"bias"})
                 .build();
-
-
-
 
         Map<String,PropertyMapping> map = new HashMap<>();
         map.put("depth",depthMapping);
@@ -189,9 +195,7 @@ public class LocalResponseNormalization extends DynamicCustomOp {
         map.put("beta",betaMapping);
         map.put("bias",biasMapping);
 
-
         ret.put(tensorflowName(),map);
-        ret.put(onnxName(),map);
         return ret;
     }
 
@@ -199,6 +203,7 @@ public class LocalResponseNormalization extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
+        configureFromArguments();
         SDVariable[] gradFnInputs = new SDVariable[]{arg(), f1.get(0)};
         LocalResponseNormalizationDerivative lrnGrad = LocalResponseNormalizationDerivative.derivativeBuilder()
                 .inPlace(inPlace)

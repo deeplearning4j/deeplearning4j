@@ -25,13 +25,17 @@
 
 #include <vulkan/vulkan.h>
 #include <graph/vulkan/VulkanDeviceManager.h>
+// Backend-neutral failover types shared with CudaMemoryPool.
+#include <memory/DeviceFailoverTypes.h>
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -50,8 +54,25 @@ namespace graph {
 // Allocation record — maps sd::Pointer → allocation details.
 // Host-visible suballocations return real mapped pointers.
 // DEVICE_LOCAL-only allocations return a stable registry token that must never
-// be dereferenced on the host (non-null, but points into pool sentinel space).
+// be dereferenced on the host (non-null, but points into a reserved,
+// never-committed token address range — see rangeIndex_/resolveRecord()).
+// An interior pointer anywhere inside that allocation's token range, or
+// inside a host-visible allocation's mapped range, resolves back to this
+// same record via resolveRecord(), the way a real CUDA device address does.
 // ---------------------------------------------------------------------------
+// Out-of-memory failover placement of an allocate() result (CudaMemoryPool::
+// allocateFailover analog). Both kinds are host memory mapped for the
+// REQUESTING device and owned by it (deviceId, hostAllocation=false): Vulkan
+// has no peer binding, so the only placement the requesting device can use
+// when it is full is host-resident memory, as CUDA's non-peer branch does.
+enum class VulkanFailoverPlacement : uint8_t {
+  NONE = 0,       // ordinary placement on the device's own memory
+  HOST_RESIDENT,  // Step 2: another device had room, but cannot be bound
+                  // (CUDA: managed memory preferred on the CPU)
+  PINNED_HOST     // Step 3: last resort, counted against the pinned limit
+                  // (CUDA: cudaMallocHost)
+};
+
 struct VulkanAllocRecord {
   int            deviceId    = -1;
   uint32_t       memTypeIdx  = UINT32_MAX;   // VkDeviceMemory type index
@@ -64,13 +85,44 @@ struct VulkanAllocRecord {
   VkDeviceSize   offsetInBlock = 0;
   // Every allocation owns one transfer/storage-capable VkBuffer.
   VkBuffer       buffer        = VK_NULL_HANDLE;
+  // Preserve the exact creation/allocation contract for dedicated OPAQUE_FD imports.
+  VkBufferUsageFlags bufferUsage = 0;
+  VkMemoryAllocateFlags allocationFlags = 0;
   VkDevice       logicalDevice = VK_NULL_HANDLE;
   VkDeviceSize   logicalSize   = 0;  // bytes requested by the caller
+  // VkBuffer extent: logicalSize padded to whole 32-bit words. Shaders
+  // without 8/16-bit storage access address sub-word data through the word
+  // that holds it, so descriptors must expose this extent, not logicalSize.
+  VkDeviceSize   bufferSize    = 0;
   VkDeviceSize   reservedSize  = 0;  // VkMemoryRequirements::size
   // Backing allocation metadata required by Vulkan external-memory import.
   VkDeviceMemory backingMemory = VK_NULL_HANDLE;
   VkDeviceSize   backingSize   = 0;
   bool           externalShareable = false;
+  // allocateHostVisible's pinned host memory. It is host memory even when its
+  // memory type is also DEVICE_LOCAL, as on a device with a single memory type.
+  bool           hostAllocation = false;
+  // Set when allocate() could not place the request on the device's own
+  // memory and the failover policy placed it in host memory instead. Such an
+  // allocation is not charged to the device's pool/manager accounting;
+  // PINNED_HOST is charged to the pinned-host byte count until freed.
+  VulkanFailoverPlacement failoverPlacement = VulkanFailoverPlacement::NONE;
+  // Monotonically increasing, process-wide counter stamped by
+  // VulkanMemoryPool at every allocation registration (allocateDedicated()
+  // and the block suballocator's allocate()). Exists because neither of our
+  // two token spaces disambiguates "same key, different allocation":
+  //   - DEVICE_LOCAL tokens are raw VA reservations from reserveTokenRange()
+  //     (mmap/VirtualAlloc), and the OS is free to hand back an identical
+  //     address on the very next reservation once the old one is released.
+  //   - The real VkBuffer handle is reused by the driver after
+  //     vkDestroyBuffer, and gets baked directly into recorded Vulkan
+  //     command buffers' descriptor sets.
+  // A consumer that captures a generation alongside a token/handle (see
+  // VulkanSegmentRecorder::OperandBinding::generation) can detect "the token
+  // compares equal, but this is actually a different, later allocation that
+  // coincidentally reused the same address/handle" (ABA) by comparing
+  // generations instead of relying on token/handle equality alone.
+  uint64_t       generation  = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -86,10 +138,49 @@ struct VulkanAllocRecord {
 //    BLOCK_SIZE = 64 MiB, tunable at construction), with dedicated
 //    allocations only above DEDICATED_THRESHOLD (default = block/2).
 //
-//  - Allocation selects one compatible DEVICE_LOCAL memory type. On unified
-//    memory systems that type may naturally also be host visible. Exhaustion,
-//    budget violations, or the absence of compatible device-local memory are
-//    hard failures; placement never changes tier to make an allocation succeed.
+//  - Placement follows CUDA. On a discrete GPU an allocation is plain
+//    DEVICE_LOCAL memory from the device's main (largest) device-local heap —
+//    the cudaMalloc analog — never the small host-visible PCIe BAR window, and
+//    it is never host-mapped: every host transfer is staged through
+//    VulkanExecutionStream's host-visible staging buffers (cudaMemcpyAsync
+//    through pinned memory). Only a UMA device (VulkanDeviceCaps::uma) uses a
+//    HOST_VISIBLE|DEVICE_LOCAL type and maps it, because there that memory is
+//    the device's own memory (the managed/unified-memory analog). The choice
+//    is made per device from that device's own caps.
+//
+//  - Exhaustion follows CudaMemoryPool::allocateFailover, through the shared
+//    backend-neutral policy in memory/DeviceFailoverPolicy.h:
+//      Step 1: on an out-of-memory result the pool releases its own unused
+//              cached blocks on that device and retries (trimPool-and-retry);
+//              skipped on the proactive soft-limit route.
+//      Step 2: every other device (never excluded ones, never the requesting
+//              one) is probed after trimming its pool; candidates must keep
+//              the shared failover floor and are ordered peers first, then by
+//              free memory. Vulkan has no peer binding, so every candidate is
+//              non-peer and — exactly like CUDA's non-peer branch — the
+//              allocation becomes host-resident memory mapped for the
+//              REQUESTING device (VulkanFailoverPlacement::HOST_RESIDENT).
+//      Step 3: last resort host memory for the requesting device, admitted
+//              against MemoryCounter's HOST group and the pinned-host limit
+//              (VulkanFailoverPlacement::PINNED_HOST, counted in
+//              getPinnedHostBytesUsed()).
+//    A registered memory-pressure callback can veto steps 2/3. If every step
+//    fails the allocation fails with an out-of-memory error naming the device,
+//    memory type, heap, heap budget/usage, and request size
+//    (lastAllocationError(), the cudaErrorMemoryAllocation analog).
+//
+//  - Proactive routes follow CudaMemoryPool::allocate. The soft limit
+//    (setSoftLimitPercent, SD_CUDA_SOFT_LIMIT_PERCENT) and the per-process
+//    device budget (Environment::maxDeviceMemory, SD_MAX_DEVICE_BYTES: this
+//    device's pool-used bytes + request > budget) send the request through
+//    the failover policy before any local attempt (skipping Step 1); when it
+//    finds no placement the request falls through to the device's own memory.
+//    The only hard limits are Step 3's host-group and pinned-host limits: a
+//    breach fails the allocation on every route (CUDA throws there). Every
+//    failover placement is recorded on the allocation
+//    (getAllocationFailoverPlacement) and every failover or routed placement
+//    is reported by lastAllocationError(). The absence of compatible
+//    device-local memory is a hard topology failure.
 //
 //  - Fence-deferred frees: free() enqueues onto a per-device retire list
 //    stamped with a timeline value.  sweep(device, completedTimeline) reclaims
@@ -99,8 +190,11 @@ struct VulkanAllocRecord {
 //
 //  - Pointer registry: every returned sd::Pointer maps to a VulkanAllocRecord.
 //    Host-visible suballocations return the actual mapped pointer.
-//    DEVICE_LOCAL-only returns a unique sentinel token from the sentinel table
-//    (never dereferenced on the host).
+//    DEVICE_LOCAL-only returns a unique token from a reserved address range
+//    sized to the allocation (never dereferenced on the host). Either kind of
+//    pointer, or any interior pointer inside its reserved/mapped range,
+//    resolves back to its VulkanAllocRecord plus byte offset via
+//    resolveRecord() / rangeIndex_.
 //
 // Thread safety: all public methods are thread-safe (mutex per device + global
 // alloc-registry mutex).
@@ -130,6 +224,108 @@ class SD_LIB_EXPORT VulkanMemoryPool {
    */
   void shutdown();
 
+  // ── Backend suspension (vulkanSuspend) ──────────────────────────────────────────
+  //
+  // Re-armable counterpart of shutdown(): returns every byte of Vulkan memory
+  // to the driver so the logical devices can be destroyed, while the pool
+  // itself stays usable (allocations after vulkanResume() create fresh blocks
+  // on the fresh logical devices).
+  //
+  // The caller (vulkanSuspend) has already drained every queue and released
+  // every DataBuffer special and resident cache, so what is still registered
+  // here is owned by caches that hold raw pool pointers and release them
+  // later (shape/TAD/constant-space caches, workspaces). Each such
+  // allocation becomes an INVALIDATED pointer (a tombstone): its VkBuffer and
+  // memory are gone and it no longer resolves via resolveRecord()/
+  // getDeviceId(), but its address stays reserved (DEVICE_LOCAL token ranges
+  // keep their reservation; UMA mapped ranges are re-reserved PROT_NONE
+  // after unmapping when the OS allows it; where the OS refuses, invariant 1
+  // under "Allocation identity" below still keeps every later allocation off
+  // it) so no later allocation can reuse it, and the owner's eventual
+  // free()/freeImmediate()/freeSynchronized()/releaseInvalidated()/
+  // consumeStaleOrInvalidated() consumes it silently. Content of an invalidated
+  // allocation is NOT preserved: an owner that needs its data again must
+  // re-create it (see isInvalidatedAllocation()).
+  //
+  // Returns the number of allocations invalidated. Not thread-safe against
+  // concurrent allocation; the backend must be quiescent.
+  uint64_t suspendRelease();
+
+  /**
+   * Consume one invalidated (tombstoned) pointer: release its address
+   * reservation. Returns false when ptr is not an invalidated allocation.
+   */
+  bool releaseInvalidated(void* ptr);
+
+  /** Whether ptr (an allocation base) was invalidated by suspendRelease(). */
+  bool isInvalidatedAllocation(const void* ptr) const;
+
+  /** Invalidated allocations not yet released by their owners. */
+  uint64_t invalidatedAllocationCount() const;
+
+  /** Live (registered, not invalidated) allocations across all devices. */
+  uint64_t liveAllocationCount() const;
+
+  // ── Allocation identity across suspension ───────────────────────────────
+  //
+  // An allocation's identity is (base address, generation), the generation
+  // being VulkanAllocRecord::generation (a tombstone keeps it). Two
+  // invariants make it impossible for the owner of a stale pointer to free
+  // or corrupt a later allocation:
+  //
+  //  1. No live allocation ever overlaps a tombstone. allocate() and
+  //     allocateHostVisible() check every fresh placement against the
+  //     outstanding tombstone ranges. A placement that overlaps one (only
+  //     possible when suspendRelease() could not re-reserve a UMA range and
+  //     the driver mapped new memory there) is QUARANTINED: it stays
+  //     allocated, so the driver cannot hand those addresses out again, is
+  //     never returned to a caller, and the request is placed again. A
+  //     quarantined placement is reclaimed once every tombstone it overlaps
+  //     has been consumed. So while an owner still holds an invalidated
+  //     pointer, even its address-only free can only reach its own
+  //     tombstone, never a live allocation.
+  //  2. Frees that carry the generation recorded when the allocation was
+  //     made (VulkanPointerDeallocator, VulkanExecutionStream::
+  //     retireAllocation()'s deferred frees, the retire list,
+  //     vulkanFreeDeviceGeneration) act only on that exact identity: a
+  //     generation that is not the current one at that address is a no-op,
+  //     counted by staleGenerationFreeCount(), even after the address was
+  //     reused.
+
+  /** Generation of the live or invalidated allocation whose base is ptr; 0 when none. */
+  uint64_t allocationGeneration(const void* ptr) const;
+
+  /**
+   * First step of a generation-checked free. Returns true when the free is
+   * complete without touching any live allocation: ptr was invalidated with
+   * exactly this generation (its reservation is released), or ptr's current
+   * identity is not `generation` (a stale free: a counted no-op). Returns
+   * false only when ptr is the live allocation of exactly this generation,
+   * which the caller then frees through its normal (fence-ordered) path.
+   * generation == 0 is the address-only form, equivalent to
+   * releaseInvalidated(ptr).
+   */
+  bool consumeStaleOrInvalidated(void* ptr, uint64_t generation);
+
+  /**
+   * freeImmediate() of exactly (ptr, generation): reclaims ptr or consumes
+   * its tombstone only when its identity is still `generation`; otherwise a
+   * counted no-op. Returns whether anything was released. Same
+   * device-idle precondition as freeImmediate().
+   */
+  bool freeImmediateIfGeneration(void* ptr, uint64_t generation);
+
+  /** Generation-checked frees that were no-ops because the identity was stale. */
+  uint64_t staleGenerationFreeCount() const {
+    return staleGenerationFrees_.load(std::memory_order_relaxed);
+  }
+  /** Fresh placements quarantined because they overlapped a tombstone (invariant 1). */
+  uint64_t tombstoneCollisionCount() const {
+    return tombstoneCollisions_.load(std::memory_order_relaxed);
+  }
+  /** Quarantined placements not yet reclaimed. */
+  uint64_t quarantinedAllocationCount() const;
+
   // Non-copyable
   VulkanMemoryPool(const VulkanMemoryPool&) = delete;
   VulkanMemoryPool& operator=(const VulkanMemoryPool&) = delete;
@@ -137,10 +333,17 @@ class SD_LIB_EXPORT VulkanMemoryPool {
   /**
    * Allocate `bytes` bytes for `deviceId`.
    *
-   * Selects a compatible DEVICE_LOCAL memory type and returns nullptr on
-   * budget exhaustion, OOM, or an incompatible device memory topology.
-   * The returned pointer is either a real mapped address (host-visible) or
-   * a unique sentinel token (device-local only).
+   * Selects the device's DEVICE_LOCAL memory type (see the placement notes
+   * above). When that memory is exhausted, or the soft limit or device budget
+   * routes the request, the failover policy (Steps 1-3 above) may place the
+   * allocation in host memory mapped for `deviceId`. Returns nullptr on an
+   * OOM no failover step could satisfy, a host/pinned-host limit breach, or
+   * an incompatible device memory topology; lastAllocationError() then
+   * describes the cause.
+   * The returned pointer is either a real mapped address (UMA devices only)
+   * or a unique token into a reserved address range sized to `bytes`
+   * (discrete devices); an interior pointer `base + byteOffset` is valid
+   * and resolves via resolveRecord().
    *
    * @param deviceId  Target device (0-based).
    * @param bytes     Requested size in bytes.
@@ -155,6 +358,60 @@ class SD_LIB_EXPORT VulkanMemoryPool {
    * of CUDA pinned host memory; it never changes placement to DEVICE_LOCAL.
    */
   void* allocateHostVisible(int deviceId, VkDeviceSize bytes);
+
+  /**
+   * Why the calling thread's most recent allocate()/allocateHostVisible()
+   * returned nullptr (out-of-memory with device/heap/size, host/pinned limit,
+   * topology), like cudaGetLastError after a failed cudaMalloc. After a
+   * successful allocate() that took a failover placement, or that a soft
+   * limit/budget route sent back to device memory, it describes that
+   * placement (what triggered it and the CHOSEN placement); empty after an
+   * ordinary success.
+   */
+  static std::string lastAllocationError();
+
+  // ── Out-of-memory failover controls (CudaMemoryPool parity) ─────────────
+
+  /** Host bytes currently held by PINNED_HOST failover allocations. */
+  uint64_t getPinnedHostBytesUsed() const {
+    return pinnedHostBytesUsed_.load(std::memory_order_relaxed);
+  }
+  /** Limit for PINNED_HOST failover bytes; 0 = unlimited. */
+  uint64_t getPinnedHostBytesLimit() const {
+    return pinnedHostBytesLimit_.load(std::memory_order_relaxed);
+  }
+  void setPinnedHostBytesLimit(uint64_t maxBytes) {
+    pinnedHostBytesLimit_.store(maxBytes, std::memory_order_relaxed);
+  }
+  /** Whether ptr is a live PINNED_HOST failover allocation. */
+  bool isPinnedHostAllocation(void* ptr) const;
+
+  /**
+   * Proactive soft limit: when the device's main heap usage reaches this
+   * percentage, allocate() routes to the failover policy first
+   * (skipSameDeviceRetry) and falls back to a local attempt if it finds no
+   * placement. 0 = disabled (default), clamped to [0, 100].
+   */
+  void setSoftLimitPercent(int percent);
+  int getSoftLimitPercent() const {
+    return softLimitPercent_.load(std::memory_order_relaxed);
+  }
+
+  /** Devices failover must never use as a candidate. */
+  void addExcludedFailoverDevice(int deviceId);
+  void removeExcludedFailoverDevice(int deviceId);
+  void clearExcludedFailoverDevices();
+  bool isDeviceExcludedFromFailover(int deviceId) const;
+
+  /** Callback consulted before any failover placement; false vetoes it. */
+  void setMemoryPressureCallback(sd::memory::MemoryPressureCallback callback);
+  bool wasMemoryPressureDetected() const {
+    return memoryPressureDetected_.load(std::memory_order_relaxed);
+  }
+  void clearMemoryPressureFlag() {
+    memoryPressureDetected_.store(false, std::memory_order_relaxed);
+  }
+  sd::memory::MemoryPressureEvent getLastMemoryPressureEvent() const;
 
   /**
    * Enqueue ptr for deferred release at timeline value `timelineValue`.
@@ -187,8 +444,24 @@ class SD_LIB_EXPORT VulkanMemoryPool {
   /**
    * Copy the allocation record into caller-owned storage.
    * Returns false if the pointer is not known to this pool.
+   * Accepts an interior (view) pointer, like resolveRecord(), but discards
+   * the byte offset; callers that need the offset must use resolveRecord().
    */
   bool queryRecord(void* ptr, VulkanAllocRecord& record) const;
+
+  /**
+   * Resolve any pointer previously returned by allocate()/allocateHostVisible(),
+   * OR a pointer interior to such an allocation (e.g. a view's
+   * `base + byteOffset`), to its owning VulkanAllocRecord plus the byte offset
+   * of `ptr` within that allocation. This mirrors a real CUDA device address,
+   * where `base + offset` is itself a valid pointer the pool can resolve back
+   * to (allocation, offset) — Vulkan's opaque DEVICE_LOCAL tokens otherwise
+   * could not support interior pointers at all.
+   *
+   * Returns false if ptr is nullptr or outside every known allocation's
+   * reserved range.
+   */
+  bool resolveRecord(void* ptr, VulkanAllocRecord& record, VkDeviceSize& byteOffset) const;
 
   /** Checked synchronous transfers matching NativeOps memcpy directions. */
   bool copyHostToDevice(void* dstDevice, const void* srcHost, VkDeviceSize bytes);
@@ -204,10 +477,35 @@ class SD_LIB_EXPORT VulkanMemoryPool {
                              VkDeviceSize bytes, VulkanExecutionStream* stream,
                              VkDeviceSize dstOffset = 0,
                              VkDeviceSize srcOffset = 0);
+  /**
+   * Copy between allocations `stream`'s device can read directly. Overlapping
+   * ranges of one allocation copy as if through a temporary buffer.
+   */
   bool copyDeviceToDeviceAsync(void* dstDevice, void* srcDevice,
                                VkDeviceSize bytes, VulkanExecutionStream* stream,
                                VkDeviceSize dstOffset = 0,
                                VkDeviceSize srcOffset = 0);
+
+  /**
+   * Copy from an allocation on another device through host memory, for devices
+   * with no direct path (VulkanExecutionStream::canReadDirectly). The source is
+   * read in chunks on its own device's queue, after that device's earlier work,
+   * and each chunk is staged for `stream`, the destination's, when its upload
+   * is enqueued. Returns once the source has been read; the uploads complete on
+   * `stream`.
+   */
+  bool copyDeviceToDeviceThroughHost(void* dstDevice, void* srcDevice,
+                                     VkDeviceSize bytes,
+                                     VulkanExecutionStream* stream,
+                                     VkDeviceSize dstOffset = 0,
+                                     VkDeviceSize srcOffset = 0);
+
+  /**
+   * Whether the host may read or write through ptr: memory the pool does not
+   * know, or a pool allocation with a host mapping. A device-local
+   * allocation's pointer is a registry token and must never be dereferenced.
+   */
+  bool isHostAddressable(const void* ptr) const;
 
   /** Fill a device allocation with the low byte of value. */
   bool fill(void* dstDevice, int value, VkDeviceSize bytes);
@@ -244,6 +542,12 @@ class SD_LIB_EXPORT VulkanMemoryPool {
 
   /** Exact VkMemoryPropertyFlags of the allocation's owning memory type. */
   int getAllocationMemoryPropertyFlags(void* ptr, int deviceId) const;
+
+  /**
+   * The allocation's VulkanFailoverPlacement as an int (NONE=0,
+   * HOST_RESIDENT=1, PINNED_HOST=2), or -1 when deviceId does not own ptr.
+   */
+  int getAllocationFailoverPlacement(void* ptr, int deviceId) const;
 
   /**
    * Expose the transfer/storage VkBuffer owned by an allocation.
@@ -320,6 +624,7 @@ class SD_LIB_EXPORT VulkanMemoryPool {
     struct RetireEntry {
       void*    ptr;          // pointer returned to caller
       uint64_t timelineStamp;
+      uint64_t generation = 0;  // identity at enqueue; reclaim is generation-checked
     };
     std::deque<RetireEntry> retireList;
 
@@ -347,22 +652,68 @@ class SD_LIB_EXPORT VulkanMemoryPool {
       VkDeviceSize size, VkDeviceSize alignment);
 
   // Create a brand-new block of blockSize_ for (device, memTypeIdx).
+  // outOfMemory reports whether a failure was heap exhaustion (retryable
+  // after releasing unused cached blocks) rather than another error.
   std::unique_ptr<Block> makeBlock(int deviceId, VkDevice logDev,
                                    VkPhysicalDevice phys,
-                                   uint32_t memTypeIdx, VkDeviceSize blockSize);
+                                   uint32_t memTypeIdx, VkDeviceSize blockSize,
+                                   bool& outOfMemory);
+
+  // Free every block of `state` with no live suballocation while reserved
+  // bytes exceed minimumBytesToKeep. Caller holds devicesMtx_ and state.mtx.
+  uint64_t releaseUnusedBlocksLocked(DeviceState& state,
+                                     uint64_t minimumBytesToKeep = 0);
 
   // Allocate and bind dedicated memory for a large logical buffer.
+  // failoverPlacement != NONE marks a failover host allocation: it is not
+  // charged to the device's pool/manager accounting and is not retried after
+  // trimming device blocks (that would not free host memory).
   void* allocateDedicated(int deviceId, VkDevice logDev, VkBuffer buffer,
                           uint32_t memTypeIdx,
                           VkMemoryPropertyFlags memoryPropertyFlags,
                           VkDeviceSize logicalSize,
                           VkDeviceSize reservedSize, bool hostVisible,
-                          bool externalShareable);
+                          bool externalShareable, bool hostAllocation,
+                          VulkanFailoverPlacement failoverPlacement =
+                              VulkanFailoverPlacement::NONE);
+
+  // allocate()'s placement on the device's own memory (the cudaMallocAsync
+  // attempt, including the in-place trim-and-retry that is failover Step 1).
+  // Sets outOfMemory when the failure was heap exhaustion — the only failure
+  // the failover policy handles. Holds no pool lock on return.
+  void* allocateOnDevice(int deviceId, VkDeviceSize bytes,
+                         VkDeviceSize alignment, bool& outOfMemory);
+
+  // CudaMemoryPool::allocateFailover port (Steps 1-3, see the class notes).
+  // Returns nullptr when no step placed the allocation.
+  void* allocateFailover(int deviceId, VkDeviceSize bytes,
+                         VkDeviceSize alignment, bool skipSameDeviceRetry);
+
+  // Host memory mapped for deviceId, recorded as a device allocation of
+  // deviceId with the given failover placement.
+  void* allocateHostResident(int deviceId, VkDeviceSize bytes,
+                             VulkanFailoverPlacement placement);
+
+  // HOST_VISIBLE|HOST_COHERENT memory type that is NOT device-local (system
+  // RAM, never the PCIe BAR), preferring HOST_CACHED. UINT32_MAX if none.
+  static uint32_t findHostResidentMemoryType(VkPhysicalDevice physDev,
+                                             uint32_t typeFilter);
+
+  // Free/total bytes of deviceId's main device-local heap (the heap
+  // allocate() places tensors in), from VK_EXT_memory_budget when available.
+  bool mainDeviceHeapMemory(int deviceId, uint64_t& freeBytes,
+                            uint64_t& totalBytes) const;
 
   // Find the best compatible memory type for a VkMemoryRequirements bit mask.
   static uint32_t findMemoryType(VkPhysicalDevice physDev, uint32_t typeFilter,
                                  VkMemoryPropertyFlags required,
                                  VkMemoryPropertyFlags preferred = 0);
+
+  // Memory type for ordinary device tensors. UMA: a HOST_VISIBLE|COHERENT
+  // DEVICE_LOCAL type. Discrete: a DEVICE_LOCAL type in the largest
+  // device-local heap, preferring one that is not host visible.
+  static uint32_t findDeviceMemoryType(VkPhysicalDevice physDev,
+                                       uint32_t typeFilter, bool uma);
 
   // Legacy one-shot helpers retained only for source compatibility while all
   // public transfers route through VulkanExecutionStream.
@@ -384,10 +735,97 @@ class SD_LIB_EXPORT VulkanMemoryPool {
 
   // Emit DSP_DIAG(MEMORY, ...) for a placement decision.
   static void diagPlacement(int deviceId, VkDeviceSize bytes,
-                            const char* memoryType);
+                            const char* memoryType, uint32_t memTypeIdx,
+                            uint32_t heapIndex);
 
   // Perform actual reclaim of one pointer (called from sweep/freeImmediate).
-  void doReclaim(void* ptr, bool updateManagerAccounting = true);
+  // expectedGeneration != 0 makes it generation-checked (a stale identity is
+  // a counted no-op). Returns whether memory was reclaimed or a tombstone
+  // consumed.
+  bool doReclaim(void* ptr, bool updateManagerAccounting = true,
+                 uint64_t expectedGeneration = 0);
+
+  // allocate()/allocateHostVisible() bodies. The public entry points wrap
+  // them in placeAvoidingTombstones() (allocation identity invariant 1).
+  void* allocatePlacement(int deviceId, VkDeviceSize bytes, VkDeviceSize alignment);
+  void* allocateHostVisiblePlacement(int deviceId, VkDeviceSize bytes);
+  template <typename Place>
+  void* placeAvoidingTombstones(Place&& place, int deviceId, VkDeviceSize bytes,
+                                const char* entryPoint);
+  // Moves the just-registered ptr into quarantine_ when it overlaps a
+  // tombstone; returns whether it did.
+  bool quarantineIfOverlapsTombstone(void* ptr);
+  // Whether [base, base+bytes) overlaps a tombstone. Caller holds registryMtx_.
+  bool overlapsTombstoneLocked(uintptr_t base, VkDeviceSize bytes) const;
+  // Reclaim quarantined placements whose tombstones were all consumed (they
+  // were never handed out, so no GPU work references them). Caller holds
+  // devicesMtx_ and NOT registryMtx_.
+  void reclaimReleasedQuarantineLocked();
+  // Generation-checked tombstone consumption. Caller holds registryMtx_.
+  // Returns 1 consumed, 0 no tombstone at ptr, -1 tombstone of another
+  // generation (stale, counted).
+  int releaseInvalidatedIfGenerationLocked(void* ptr, uint64_t generation);
+
+  // ── Range-based token resolution (Option A) ───────────────────────────────
+  //
+  // A DEVICE_LOCAL-only allocation has no host-dereferenceable address, so the
+  // pool previously handed out a 1-byte sentinel "token" per allocation; a
+  // token could only ever be resolved by exact match, so `token + offset`
+  // (an interior/view pointer) resolved to nothing. Real CUDA/host addresses
+  // do not have this problem: `base + offset` is itself a valid pointer.
+  //
+  // Here every allocation (device-local token OR real host-visible mapped
+  // pointer) reserves a token RANGE as large as its logical byte size, via
+  // reserveTokenRange()/releaseTokenRange() below. The range is an
+  // address-space-only reservation (PROT_NONE/MAP_NORESERVE on POSIX,
+  // MEM_RESERVE/PAGE_NOACCESS on Windows for the device-local case); it never
+  // commits real memory and is never dereferenced. rangeIndex_ maps each
+  // allocation's base address to its reserved size so resolveRecordLocked()
+  // can take any pointer, find the allocation whose range contains it via
+  // upper_bound(), and return (record, byteOffset) — the same
+  // std::map + upper_bound pattern CudaMemoryPool uses for its own interior
+  // pointers. rangeIndex_ shares registryMtx_ with registry_ because the two
+  // are always inserted into / erased from together.
+
+  // Reserve a non-dereferenceable, non-committed address range of at least
+  // `bytes`. Returns nullptr on reservation failure. Does not touch pool
+  // state; callers insert the result into registry_/rangeIndex_ themselves.
+  static void* reserveTokenRange(VkDeviceSize bytes);
+
+  // Release a range previously returned by reserveTokenRange(). No-op if
+  // base is nullptr.
+  static void releaseTokenRange(void* base, VkDeviceSize bytes);
+
+  // resolveRecord()'s implementation. Caller must already hold registryMtx_.
+  bool resolveRecordLocked(const void* ptr, VulkanAllocRecord& record,
+                           VkDeviceSize& byteOffset) const;
+
+  // releaseInvalidated()'s implementation. Caller holds registryMtx_. Also
+  // moves quarantined placements that no longer overlap any tombstone back
+  // into registry_ and onto releasedQuarantine_ for
+  // reclaimReleasedQuarantineLocked().
+  bool releaseInvalidatedLocked(void* ptr);
+
+  // Re-reserve [base, base+bytes) (page-rounded) as an inaccessible,
+  // uncommitted range after the driver unmapped it, so the address of an
+  // invalidated UMA allocation cannot be handed out again. Returns the
+  // reservation key (rounded base) or 0 when the OS refused the exact range.
+  static uintptr_t reserveExactRange(const void* base, VkDeviceSize bytes,
+                                     VkDeviceSize& reservedBytes);
+  static void releaseExactRange(uintptr_t key, VkDeviceSize reservedBytes);
+
+  // An allocation invalidated by suspendRelease() (see there).
+  struct Tombstone {
+    int          deviceId = -1;
+    VkDeviceSize logicalSize = 0;
+    bool         tokenRange = false;    // DEVICE_LOCAL token range still reserved
+    uintptr_t    hostRangeKey = 0;      // shared UMA re-reservation, 0 = none
+    uint64_t     generation = 0;
+  };
+  struct HostRangeReservation {
+    VkDeviceSize bytes = 0;
+    size_t       refs = 0;
+  };
 
   // ── State ───────────────────────────────────────────────────────────────
   std::once_flag shutdownFlag_;
@@ -403,10 +841,55 @@ class SD_LIB_EXPORT VulkanMemoryPool {
   mutable std::mutex registryMtx_;
   std::unordered_map<void*, VulkanAllocRecord> registry_;
 
-  // Sentinel table for DEVICE_LOCAL-only tokens.
-  // Each entry is a unique non-null address that will never be read as data.
-  mutable std::mutex sentinelMtx_;
-  std::vector<std::unique_ptr<uint8_t>> sentinelStore_;
+  // Process-wide allocation generation counter. Stamped into every
+  // VulkanAllocRecord at registration time (see VulkanAllocRecord::generation)
+  // so a consumer that captured (token, generation) at bind/capture time can
+  // tell a live allocation from a later, different one that happened to reuse
+  // the same token/handle (ABA). Starts at 1 so a zero-initialized/never-set
+  // captured generation always compares as stale.
+  std::atomic<uint64_t> nextGeneration_{1};
+
+  // Token/mapped-pointer range index: base address (as uintptr_t) -> reserved
+  // byte size, for every live allocation. Guarded by registryMtx_ (see note
+  // above). Looked up with upper_bound() + bounds check, mirroring
+  // CudaMemoryPool's interior-pointer resolution.
+  std::map<uintptr_t, VkDeviceSize> rangeIndex_;
+
+  // Invalidated allocations (suspendRelease) and the UMA address ranges
+  // re-reserved on their behalf. Guarded by registryMtx_. A pointer present
+  // here is consumed by its owner's free BEFORE any registry lookup, and
+  // invariant 1 (see "Allocation identity") keeps every live allocation off
+  // every tombstone range, so an owner of a stale pointer can never free a
+  // later allocation.
+  std::unordered_map<void*, Tombstone> tombstones_;
+  std::unordered_map<uintptr_t, HostRangeReservation> hostRangeReservations_;
+  // Base -> byte span of every tombstone, for overlap checks. Tombstones are
+  // pairwise disjoint: one suspendRelease()'s were live together, and
+  // invariant 1 keeps later ones off earlier ones. Guarded by registryMtx_.
+  std::map<uintptr_t, VkDeviceSize> tombstoneRanges_;
+  // !tombstones_.empty(), readable without registryMtx_ so allocate() pays
+  // nothing when no tombstone is outstanding (suspendRelease() requires a
+  // quiescent backend, so it never races an allocation).
+  std::atomic<bool> hasTombstones_{false};
+  // Placements withheld by invariant 1, and those whose tombstones are all
+  // consumed (back in registry_, awaiting reclaim). Guarded by registryMtx_.
+  std::unordered_map<void*, VulkanAllocRecord> quarantine_;
+  std::vector<void*> releasedQuarantine_;
+  std::atomic<uint64_t> staleGenerationFrees_{0};
+  std::atomic<uint64_t> tombstoneCollisions_{0};
+
+  // ── Out-of-memory failover state (CudaMemoryPool parity) ───────────────
+  // Pinned-host limit and soft limit are initialized from Environment
+  // (cudaPinnedHostLimit MB / cudaSoftLimitPercent), as CudaMemoryPool does.
+  std::atomic<uint64_t> pinnedHostBytesUsed_{0};
+  std::atomic<uint64_t> pinnedHostBytesLimit_{0};
+  std::atomic<int> softLimitPercent_{0};
+  sd::memory::FailoverDeviceExclusions excludedFailoverDevices_;
+  std::mutex callbackMutex_;
+  sd::memory::MemoryPressureCallback memoryPressureCallback_;
+  mutable std::mutex pressureEventMutex_;
+  sd::memory::MemoryPressureEvent lastPressureEvent_{};
+  std::atomic<bool> memoryPressureDetected_{false};
 };
 
 }  // namespace graph

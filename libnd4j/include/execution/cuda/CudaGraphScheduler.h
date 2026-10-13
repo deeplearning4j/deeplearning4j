@@ -139,9 +139,21 @@ struct SD_LIB_EXPORT CudaGraphNodeInfo {
     void* memcpySrcPtr = nullptr;
 };
 
+// Zero-node outputs need capture-time binding evidence, not an op-name whitelist.
+// UNVERIFIED is deliberately fail-closed for materialized or stale outputs.
+enum class CaptureOutputCoverage : uint8_t {
+    UNVERIFIED = 0,
+    EMPTY,
+    MAINTAINED_ALIAS,
+    STABLE_METADATA,
+    FROZEN_CONSTANT,
+    FUSED_PRODUCER,
+    ELIDED_FUSED_INTERMEDIATE
+};
+
 /**
- * Per-op capture audit entry: tracks how many CUDA graph nodes each op contributed.
- * Used for validating that every op in a segment actually captured work.
+ * Per-op capture audit: real node contributions plus per-output replay coverage.
+ * Binding evidence is recorded once during capture and owned by the replay handle.
  */
 struct SD_LIB_EXPORT CaptureAuditEntry {
     int slotIndex = -1;            // Slot index in the NativeDynamicShapePlan
@@ -157,7 +169,22 @@ struct SD_LIB_EXPORT CaptureAuditEntry {
     int memAllocs = 0;
     int memFrees = 0;
 
-    bool isHostOnly() const { return nodesContributed == 0; }
+    std::vector<CaptureOutputCoverage> outputCoverage;
+    // Output-slot indexes, not step indexes. A fused head writes the final member.
+    bool hasDeviceWriteSet = false;
+    std::vector<int> deviceWrittenOutputSlots;
+
+    bool hasReplayStableOutputs() const {
+        if (outputCoverage.empty()) return false;
+        for (auto coverage : outputCoverage) {
+            if (coverage == CaptureOutputCoverage::UNVERIFIED) return false;
+        }
+        return true;
+    }
+
+    bool isHostOnly() const {
+        return nodesContributed == 0 && !hasReplayStableOutputs();
+    }
 };
 
 /**
@@ -294,6 +321,14 @@ public:
     void recordAuditEntry(const CaptureAuditEntry& entry) { _captureAudit.push_back(entry); }
     bool hasCaptureAudit() const { return !_captureAudit.empty(); }
     const std::vector<CaptureAuditEntry>& getCaptureAudit() const { return _captureAudit; }
+    // Validate once when publishing a newly captured handle, not in the replay hot path.
+    bool validateCaptureAudit() const {
+        if (_captureAudit.empty()) return false;
+        for (const auto& entry : _captureAudit) {
+            if (entry.isHostOnly()) return false;
+        }
+        return true;
+    }
 
     // Instantiation
     bool instantiate();
@@ -409,6 +444,14 @@ public:
     cudaGraph_t getGraph() const { return _graph; }
     cudaGraphExec_t getGraphExec() const { return _graphExec; }
 
+    /**
+     * Take ownership of a graph captured and instantiated outside this handle
+     * (CudaGraphScheduler::endCapture). The handle must be EMPTY; afterwards it is
+     * INSTANTIATED and destroys both on cleanup. Generator device states the capture
+     * recorded must already be keyed to this handle (randomStateCaptureEnd).
+     */
+    void adoptCaptured(cudaGraph_t graph, cudaGraphExec_t graphExec);
+
 private:
     void cleanup();
     void updateStatistics();
@@ -431,6 +474,7 @@ private:
 
     // Last CUDA error from instantiate() — used by caller to detect OOM vs other failures
     int _lastInstantiateError = 0;  // cudaSuccess
+    int _lastCaptureError = 0;      // beginCapture/endCapture failure; cudaSuccess when none
 
     // Persistent pinned host buffers used during graph capture for H2D copies.
     // These must persist for the lifetime of the graph because graph replay
@@ -447,6 +491,9 @@ public:
      * Useful for distinguishing OOM (cudaErrorMemoryAllocation = 2) from other errors.
      */
     int getLastInstantiateError() const { return _lastInstantiateError; }
+
+    /** CUDA error from the last failed beginCapture/endCapture; 0 when it succeeded. */
+    int getLastCaptureError() const { return _lastCaptureError; }
 
     /**
      * Returns true if the last instantiate() failure was due to out-of-memory.

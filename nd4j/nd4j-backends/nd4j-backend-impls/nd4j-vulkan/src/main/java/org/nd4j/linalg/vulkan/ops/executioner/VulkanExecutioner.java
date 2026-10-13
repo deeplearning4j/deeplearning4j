@@ -133,6 +133,8 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
             executeScalar((ScalarOp) op, opContext);
         } else if (op instanceof RandomOp) {
             executeRandom((RandomOp) op, opContext, Nd4j.getRandom());
+        } else if (op instanceof BroadcastOp) {
+            executeBroadcast((BroadcastOp) op, opContext);
         } else {
             /*
              * Legacy Op is already able to describe itself as a DynamicCustomOp.
@@ -145,7 +147,10 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
             // The descriptor hash is the single source of truth. Do not maintain a
             // second Java operation allow-list: native catalog validation selects
             // the emitter and reports a missing lowering with the canonical hash.
-            executeCustom(customOp, null);
+            // The framework RNG travels with every call (as on CPU/CUDA initOpContext):
+            // seeded draws inside custom ops (dot_product_attention_v2 dropout) read it
+            // and advance it.
+            executeCustom(customOp, Nd4j.getRandom());
         }
         return getZ(op, opContext);
     }
@@ -278,6 +283,64 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
                             throw new UnsupportedOperationException(
                                     "Unknown Vulkan scalar family " + op.getOpType());
                     }
+                }
+                checkNativeError();
+            }
+            markDeviceWritten(Collections.singletonList(z));
+        } finally {
+            if (previousDevice != deviceId) {
+                affinityManager.setDeviceForCurrentThread(previousDevice);
+            }
+        }
+    }
+
+    private void executeBroadcast(BroadcastOp op, OpContext opContext) {
+        INDArray x = getX(op, opContext);
+        INDArray y = getY(op, opContext);
+        if (x == null || y == null) {
+            throw new IllegalArgumentException("Vulkan broadcast execution requires two input arrays");
+        }
+
+        int deviceId = affinityManager.getDeviceForArray(x);
+        requireSameDevice(y, deviceId, "second input");
+        int previousDevice = affinityManager.getDeviceForCurrentThread();
+        try {
+            if (previousDevice != deviceId) {
+                affinityManager.setDeviceForCurrentThread(deviceId);
+            }
+            INDArray z = getZ(op, opContext);
+            if (z == null) {
+                z = Nd4j.createUninitialized(
+                        op.getOpType() == Op.Type.BROADCAST_BOOL ? DataType.BOOL : x.dataType(), x.shape());
+                setZ(z, op, opContext);
+            }
+            requireSameDevice(z, deviceId, "output");
+            op.validateDataTypes(nativeOps.isExperimentalEnabled());
+
+            DataType extraType = op.getOpType() == Op.Type.BROADCAST_BOOL ? x.dataType() : z.dataType();
+            DataBuffer extraBuffer = op.extraArgs() == null || op.extraArgs().length == 0
+                    ? null : op.extraArgsDataBuff(extraType);
+            Pointer extraArguments = extraBuffer == null ? null : extraBuffer.addressPointer();
+            INDArray dimensions = Nd4j.createFromArray(op.getDimension());
+            VulkanRuntime runtime = VulkanRuntime.forNativeOps(nativeOps);
+
+            nativeOps.clearLastError();
+            try (OpaqueNDArray xOpaque = OpaqueNDArray.fromINDArrayUncached(runtime, x);
+                 OpaqueNDArray yOpaque = OpaqueNDArray.fromINDArrayUncached(runtime, y);
+                 OpaqueNDArray zOpaque = OpaqueNDArray.fromINDArrayUncached(runtime, z);
+                 OpaqueNDArray dimensionsOpaque = OpaqueNDArray.fromINDArrayUncached(runtime, dimensions)) {
+                switch (op.getOpType()) {
+                    case BROADCAST:
+                        nativeOps.execBroadcast(
+                                null, op.opNum(), xOpaque, yOpaque, zOpaque, extraArguments, dimensionsOpaque);
+                        break;
+                    case BROADCAST_BOOL:
+                        nativeOps.execBroadcastBool(
+                                null, op.opNum(), xOpaque, yOpaque, zOpaque, extraArguments, dimensionsOpaque);
+                        break;
+                    default:
+                        throw new UnsupportedOperationException(
+                                "Unknown Vulkan broadcast family " + op.getOpType());
                 }
                 checkNativeError();
             }
@@ -430,19 +493,24 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
         INDArray x = getX(op, opContext);
         INDArray y = getY(op, opContext);
         INDArray z = getZ(op, opContext);
-        if (x == null || z == null) {
-            throw new IllegalArgumentException(
-                    "Vulkan transform execution requires explicit input and output arrays");
+        if (x == null) {
+            throw new IllegalArgumentException("Vulkan transform execution requires an input array");
         }
 
         int deviceId = affinityManager.getDeviceForArray(x);
         requireSameDevice(y, deviceId, "second input");
-        requireSameDevice(z, deviceId, "output");
         int previousDevice = affinityManager.getDeviceForCurrentThread();
         try {
             if (previousDevice != deviceId) {
                 affinityManager.setDeviceForCurrentThread(deviceId);
             }
+            if (z == null) {
+                // Same allocation as the CPU executioner: the op's result type in x's shape.
+                z = Nd4j.createUninitialized(opContext != null ? op.resultType(opContext) : op.resultType(),
+                        x.shape());
+                setZ(z, op, opContext);
+            }
+            requireSameDevice(z, deviceId, "output");
             executeTransformOnCurrentDevice(op, opContext, x, y, z);
         } finally {
             if (previousDevice != deviceId) {
@@ -635,7 +703,9 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
 
     @Override
     public INDArray[] exec(@NonNull CustomOp op) {
-        return executeCustom(op, null);
+        // Same RNG contract as CPU/CUDA: random ops draw from and advance Nd4j.getRandom()
+        // in place (DefaultOpExecutioner.bindRandomGenerator); other ops never touch it.
+        return executeCustom(op, Nd4j.getRandom());
     }
 
     private INDArray[] executeCustom(CustomOp op, Random random) {
@@ -664,17 +734,15 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
                     context.shapeFunctionOverride(true);
                 }
                 context.markInplace(op.isInplaceCall());
-                if (random != null) {
-                    context.setRngStates(random.rootState(), random.nodeState());
-                }
 
                 op.assertValidForExecution();
-                INDArray[] outputs = exec(op, context);
-                if (random != null) {
-                    Pair<Long, Long> states = context.getRngStates();
-                    random.setStates(states.getFirst(), states.getSecond());
+                // Random ops advance `random` in place; other ops never touch it.
+                int rngBinding = bindRandomGenerator(op, context, random);
+                try {
+                    return exec(op, context);
+                } finally {
+                    releaseRandomGenerator(context, rngBinding, random);
                 }
-                return outputs;
             }
         } finally {
             try {
@@ -710,7 +778,7 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
             }
 
             prepareInputs(vulkanContext);
-            prepareOutputs(vulkanContext, op.requiresZeroedOutput());
+            prepareOutputs(vulkanContext);
 
             nativeOps.clearLastError();
             int status = nativeOps.execCustomOp2(null, descriptorHash,
@@ -727,6 +795,7 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
             } else {
                 markDeviceWritten(vulkanContext.getOutputArrays());
             }
+            publishRuntimeSizedOutputs(op, vulkanContext);
             return vulkanContext.getOutputArrays().toArray(new INDArray[0]);
         } finally {
             if (previousDevice != targetDevice) {
@@ -762,7 +831,14 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
         }
     }
 
-    private void prepareOutputs(VulkanOpContext context, boolean zero) {
+    /**
+     * Gives every output a device allocation without touching its contents. Like
+     * the CPU and CUDA executioners, a caller-supplied output keeps its values: ops
+     * such as scatter_nd accumulate into it, and an output view shares its buffer
+     * with elements the op never writes. Outputs this executioner allocates for an
+     * op that writes only part of them are zeroed in {@link #initializeOutputs}.
+     */
+    private void prepareOutputs(VulkanOpContext context) {
         if (context.getOutputArrays() == null) {
             return;
         }
@@ -778,18 +854,6 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
                 if (special == null || special.isNull()) {
                     throw new IllegalStateException(
                             "Vulkan output has no device allocation");
-                }
-                if (zero) {
-                    nativeOps.clearLastError();
-                    int initialized = nativeOps.memsetSync(
-                            special, 0,
-                            Math.multiplyExact(buffer.length(), buffer.getElementSize()),
-                            0, null);
-                    checkNativeError();
-                    if (initialized != 1) {
-                        throw new IllegalStateException(
-                                "Vulkan output initialization failed without a native error");
-                    }
                 }
             }
         }
@@ -852,7 +916,9 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
                         Shape.dataType(shapeInfo),
                         true);
             } else {
-                output = createFromDescriptor(shapeBuffer);
+                // A fresh allocation has no prior value to keep, so an op that
+                // writes only part of its output starts from zeros.
+                output = createFromDescriptor(shapeBuffer, op.requiresZeroedOutput());
             }
             op.addOutputArgument(output);
         }
@@ -870,12 +936,16 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
             throw new IllegalStateException("Vulkan backend returned no execution stream");
         }
 
-        nativeOps.clearLastError();
+        // A pending native error belongs to the call that raised it, so leave it for
+        // that caller to read (CUDA's commit does not touch the error state either).
+        // Closing an OpaqueNDArray commits, and clearing here erased the error of the
+        // op that had just run before its caller could check it.
         int status = nativeOps.streamSynchronize(executionStream);
-        checkNativeError();
         if (status != 1) {
+            String message = nativeOps.lastErrorMessage();
+            nativeOps.clearLastError();
             throw new IllegalStateException(
-                    "Vulkan execution-stream synchronization failed with status " + status);
+                    "Vulkan execution-stream synchronization failed with status " + status + ": " + message);
         }
     }
 
@@ -1142,12 +1212,16 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
 
     @Override
     public INDArray createFromDescriptor(DataBuffer shapeInformation) {
+        return createFromDescriptor(shapeInformation, false);
+    }
+
+    private INDArray createFromDescriptor(DataBuffer shapeInformation, boolean zeroed) {
         long[] shapeInfo = shapeInformation.asLong();
         VulkanNDArray array = new VulkanNDArray();
         array.setShapeInfoDataBuffer(shapeInformation);
         DataType dataType = Shape.dataType(shapeInfo);
         long length = Shape.isEmpty(shapeInfo) ? 0L : Shape.length(shapeInfo);
-        array.setData(dataBufferFactory.create(dataType, length, false));
+        array.setData(dataBufferFactory.create(dataType, length, zeroed));
         return array;
     }
 

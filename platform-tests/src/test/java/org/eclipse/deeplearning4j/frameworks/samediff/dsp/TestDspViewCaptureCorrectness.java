@@ -227,9 +227,9 @@ public class TestDspViewCaptureCorrectness {
 
             DspPlanAssertions.assertPhaseReached(compiled, PlanPhase.SHAPES_FROZEN,
                     "static sibling slices should reach frozen replay");
-            assertNotEquals(DspPlanAssertions.REPLAY_MODE_NONE,
-                    DspPlanAssertions.getSegmentReplayMode(compiled, 0),
-                    "static sibling slices must exercise a replay handle");
+            int replayMode = DspPlanAssertions.getSegmentReplayMode(compiled, 0);
+            assertTrue(DspPlanAssertions.isReplayMode(replayMode),
+                    "static sibling slices must exercise a replay handle, replayMode=" + replayMode);
             DspPlanAssertions.assertNoCaptureFailures(compiled,
                     "static sibling slices after " + STEPS + " executions");
             DspPlanAssertions.assertNoPhaseContractViolations(compiled,
@@ -309,6 +309,251 @@ public class TestDspViewCaptureCorrectness {
                     "masked static slice should reach frozen slot-by-slot execution");
             DspPlanAssertions.assertNoCaptureFailures(compiled,
                     "masked static slice after " + STEPS + " executions");
+        } finally {
+            if (compiled != null) compiled.close();
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // shrink_axis_mask / new_axis_mask / ellipsis_mask coverage.
+    //
+    // Vulkan's eager executor resolves strided_slice through the same
+    // _preprocess_strided_slice() dense-spec algorithm used by the shared
+    // CUSTOM_OP_IMPL (see stridedSliceHelpers.h / VulkanSegmentRecorder's
+    // resolveStridedSliceSlot). Each test below hand-derives the expected
+    // values by the same canonical semantics (independent of any backend)
+    // so the assertions double as a backend-agnostic ("CPU") ground truth
+    // check, not merely a Vulkan-vs-Vulkan comparison.
+    // ------------------------------------------------------------------
+
+    private static final int DIM0 = 0x1, DIM1 = 0x2, DIM2 = 0x4, DIM3 = 0x8;
+
+    private static SameDiff buildShrinkAxisSliceGraph() {
+        SameDiff g = SameDiff.create();
+        SDVariable x = g.placeHolder("x", DataType.FLOAT, 2, 3, 8);
+        // x[:, 1, :] -- shrink_axis_mask removes dim 1 (row index 1) from the output.
+        g.stridedSlice("row1", x,
+                new long[]{0, 1, 0}, new long[]{2, 2, 8}, new long[]{1, 1, 1},
+                DIM0 | DIM2, DIM0 | DIM2, 0, 0, DIM1);
+        g.setOutputs("row1");
+        return g;
+    }
+
+    @Test
+    @DisplayName("shrink_axis_mask strided slice (x[:,1,:]) matches ground truth during frozen DSP execution")
+    void testShrinkAxisStridedSliceFrozenExecution() {
+        SameDiff compiled = null;
+        try {
+            Nd4j.getEnvironment().setTritonCompileAll(true);
+            Nd4j.getEnvironment().setTritonGraphCapture(true);
+            Nd4j.getEnvironment().setTritonMergedCaptureThroughViews(true);
+            Nd4j.getEnvironment().setTritonSectionFusion(true);
+            Nd4j.getEnvironment().setDspFreezeMergeSegments(true);
+
+            compiled = buildShrinkAxisSliceGraph();
+            compiled.setDspAutoCompileEnabled(true);
+            compiled.setDspNativeAutoCompileEnabled(true);
+            compiled.setGraphExecutionMode(GraphExecutionMode.AUTO);
+
+            for (int step = 0; step < STEPS; step++) {
+                INDArray input = Nd4j.arange(48).castTo(DataType.FLOAT)
+                        .reshape(2, 3, 8).addi(step * 100.0);
+                Map<String, INDArray> actual = compiled.output(
+                        Collections.singletonMap("x", input), Collections.singletonList("row1"));
+
+                float[] expectedValues = new float[2 * 8];
+                int position = 0;
+                for (int batch = 0; batch < 2; batch++) {
+                    for (int column = 0; column < 8; column++) {
+                        expectedValues[position++] = step * 100.0f + batch * 24.0f + 1 * 8.0f + column;
+                    }
+                }
+                INDArray expected = Nd4j.createFromArray(expectedValues).reshape(2, 8);
+                INDArray output = actual.get("row1");
+
+                assertArrayEquals(new long[]{2, 8}, output.shape(),
+                        "step=" + step + " shrink_axis output shape");
+                double maxDiff = Transforms.abs(output.sub(expected)).maxNumber().doubleValue();
+                assertTrue(maxDiff <= 1e-6,
+                        String.format("step=%d shrink_axis maxDiff=%g", step, maxDiff));
+            }
+
+            DspPlanAssertions.assertPhaseReached(compiled, PlanPhase.SHAPES_FROZEN,
+                    "shrink_axis slice should reach frozen slot-by-slot execution");
+            DspPlanAssertions.assertNoCaptureFailures(compiled,
+                    "shrink_axis slice after " + STEPS + " executions");
+        } finally {
+            if (compiled != null) compiled.close();
+        }
+    }
+
+    private static SameDiff buildNewAxisSliceGraph() {
+        SameDiff g = SameDiff.create();
+        SDVariable x = g.placeHolder("x", DataType.FLOAT, 2, 3, 8);
+        // x[newaxis, :, :, :] -- new_axis_mask inserts a leading size-1 dim.
+        g.stridedSlice("expanded", x,
+                new long[]{0, 99, 99, 99}, new long[]{0, -99, -99, -99}, new long[]{1, 1, 1, 1},
+                DIM1 | DIM2 | DIM3, DIM1 | DIM2 | DIM3, 0, DIM0, 0);
+        g.setOutputs("expanded");
+        return g;
+    }
+
+    @Test
+    @DisplayName("new_axis_mask strided slice (x[newaxis]) matches ground truth during frozen DSP execution")
+    void testNewAxisStridedSliceFrozenExecution() {
+        SameDiff compiled = null;
+        try {
+            Nd4j.getEnvironment().setTritonCompileAll(true);
+            Nd4j.getEnvironment().setTritonGraphCapture(true);
+            Nd4j.getEnvironment().setTritonMergedCaptureThroughViews(true);
+            Nd4j.getEnvironment().setTritonSectionFusion(true);
+            Nd4j.getEnvironment().setDspFreezeMergeSegments(true);
+
+            compiled = buildNewAxisSliceGraph();
+            compiled.setDspAutoCompileEnabled(true);
+            compiled.setDspNativeAutoCompileEnabled(true);
+            compiled.setGraphExecutionMode(GraphExecutionMode.AUTO);
+
+            for (int step = 0; step < STEPS; step++) {
+                INDArray input = Nd4j.arange(48).castTo(DataType.FLOAT)
+                        .reshape(2, 3, 8).addi(step * 100.0);
+                Map<String, INDArray> actual = compiled.output(
+                        Collections.singletonMap("x", input), Collections.singletonList("expanded"));
+
+                INDArray expected = input.dup().reshape(1, 2, 3, 8);
+                INDArray output = actual.get("expanded");
+
+                assertArrayEquals(new long[]{1, 2, 3, 8}, output.shape(),
+                        "step=" + step + " new_axis output shape");
+                double maxDiff = Transforms.abs(output.sub(expected)).maxNumber().doubleValue();
+                assertTrue(maxDiff <= 1e-6,
+                        String.format("step=%d new_axis maxDiff=%g", step, maxDiff));
+            }
+
+            DspPlanAssertions.assertPhaseReached(compiled, PlanPhase.SHAPES_FROZEN,
+                    "new_axis slice should reach frozen slot-by-slot execution");
+            DspPlanAssertions.assertNoCaptureFailures(compiled,
+                    "new_axis slice after " + STEPS + " executions");
+        } finally {
+            if (compiled != null) compiled.close();
+        }
+    }
+
+    private static SameDiff buildEllipsisSliceGraph() {
+        SameDiff g = SameDiff.create();
+        SDVariable x = g.placeHolder("x", DataType.FLOAT, 2, 3, 8);
+        // x[0, ..., 2:6] -- shrink dim 0, ellipsis covers dim 1 in full, explicit slice on dim 2.
+        g.stridedSlice("ellipsisSlice", x,
+                new long[]{0, 0, 2}, new long[]{1, 0, 6}, new long[]{1, 1, 1},
+                0, 0, DIM1, 0, DIM0);
+        g.setOutputs("ellipsisSlice");
+        return g;
+    }
+
+    @Test
+    @DisplayName("ellipsis_mask strided slice (x[0,...,2:6]) matches ground truth during frozen DSP execution")
+    void testEllipsisStridedSliceFrozenExecution() {
+        SameDiff compiled = null;
+        try {
+            Nd4j.getEnvironment().setTritonCompileAll(true);
+            Nd4j.getEnvironment().setTritonGraphCapture(true);
+            Nd4j.getEnvironment().setTritonMergedCaptureThroughViews(true);
+            Nd4j.getEnvironment().setTritonSectionFusion(true);
+            Nd4j.getEnvironment().setDspFreezeMergeSegments(true);
+
+            compiled = buildEllipsisSliceGraph();
+            compiled.setDspAutoCompileEnabled(true);
+            compiled.setDspNativeAutoCompileEnabled(true);
+            compiled.setGraphExecutionMode(GraphExecutionMode.AUTO);
+
+            for (int step = 0; step < STEPS; step++) {
+                INDArray input = Nd4j.arange(48).castTo(DataType.FLOAT)
+                        .reshape(2, 3, 8).addi(step * 100.0);
+                Map<String, INDArray> actual = compiled.output(
+                        Collections.singletonMap("x", input), Collections.singletonList("ellipsisSlice"));
+
+                float[] expectedValues = new float[3 * 4];
+                int position = 0;
+                for (int row = 0; row < 3; row++) {
+                    for (int column = 2; column < 6; column++) {
+                        expectedValues[position++] = step * 100.0f + 0 * 24.0f + row * 8.0f + column;
+                    }
+                }
+                INDArray expected = Nd4j.createFromArray(expectedValues).reshape(3, 4);
+                INDArray output = actual.get("ellipsisSlice");
+
+                assertArrayEquals(new long[]{3, 4}, output.shape(),
+                        "step=" + step + " ellipsis output shape");
+                double maxDiff = Transforms.abs(output.sub(expected)).maxNumber().doubleValue();
+                assertTrue(maxDiff <= 1e-6,
+                        String.format("step=%d ellipsis maxDiff=%g", step, maxDiff));
+            }
+
+            DspPlanAssertions.assertPhaseReached(compiled, PlanPhase.SHAPES_FROZEN,
+                    "ellipsis slice should reach frozen slot-by-slot execution");
+            DspPlanAssertions.assertNoCaptureFailures(compiled,
+                    "ellipsis slice after " + STEPS + " executions");
+        } finally {
+            if (compiled != null) compiled.close();
+        }
+    }
+
+    private static SameDiff buildCombinedMaskSliceGraph() {
+        SameDiff g = SameDiff.create();
+        SDVariable x = g.placeHolder("x", DataType.FLOAT, 2, 3, 8);
+        // x[1, newaxis, ..., 1::2] -- shrink dim 0 (batch 1), insert a new axis,
+        // ellipsis covers dim 1 in full, explicit strided slice on dim 2.
+        g.stridedSlice("combinedMask", x,
+                new long[]{1, 0, 0, 1}, new long[]{2, 0, 0, 8}, new long[]{1, 1, 1, 2},
+                0, 0, DIM2, DIM1, DIM0);
+        g.setOutputs("combinedMask");
+        return g;
+    }
+
+    @Test
+    @DisplayName("shrink+new_axis+ellipsis combined strided slice matches ground truth during frozen DSP execution")
+    void testCombinedMaskStridedSliceFrozenExecution() {
+        SameDiff compiled = null;
+        try {
+            Nd4j.getEnvironment().setTritonCompileAll(true);
+            Nd4j.getEnvironment().setTritonGraphCapture(true);
+            Nd4j.getEnvironment().setTritonMergedCaptureThroughViews(true);
+            Nd4j.getEnvironment().setTritonSectionFusion(true);
+            Nd4j.getEnvironment().setDspFreezeMergeSegments(true);
+
+            compiled = buildCombinedMaskSliceGraph();
+            compiled.setDspAutoCompileEnabled(true);
+            compiled.setDspNativeAutoCompileEnabled(true);
+            compiled.setGraphExecutionMode(GraphExecutionMode.AUTO);
+
+            for (int step = 0; step < STEPS; step++) {
+                INDArray input = Nd4j.arange(48).castTo(DataType.FLOAT)
+                        .reshape(2, 3, 8).addi(step * 100.0);
+                Map<String, INDArray> actual = compiled.output(
+                        Collections.singletonMap("x", input), Collections.singletonList("combinedMask"));
+
+                float[] expectedValues = new float[3 * 4];
+                int position = 0;
+                for (int row = 0; row < 3; row++) {
+                    for (int j = 0; j < 4; j++) {
+                        int column = 1 + 2 * j;
+                        expectedValues[position++] = step * 100.0f + 1 * 24.0f + row * 8.0f + column;
+                    }
+                }
+                INDArray expected = Nd4j.createFromArray(expectedValues).reshape(1, 3, 4);
+                INDArray output = actual.get("combinedMask");
+
+                assertArrayEquals(new long[]{1, 3, 4}, output.shape(),
+                        "step=" + step + " combined-mask output shape");
+                double maxDiff = Transforms.abs(output.sub(expected)).maxNumber().doubleValue();
+                assertTrue(maxDiff <= 1e-6,
+                        String.format("step=%d combined-mask maxDiff=%g", step, maxDiff));
+            }
+
+            DspPlanAssertions.assertPhaseReached(compiled, PlanPhase.SHAPES_FROZEN,
+                    "combined-mask slice should reach frozen slot-by-slot execution");
+            DspPlanAssertions.assertNoCaptureFailures(compiled,
+                    "combined-mask slice after " + STEPS + " executions");
         } finally {
             if (compiled != null) compiled.close();
         }

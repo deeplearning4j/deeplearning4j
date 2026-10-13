@@ -20,7 +20,6 @@
 
 package org.eclipse.deeplearning4j.nd4j.linalg.workspace;
 
-import lombok.extern.slf4j.Slf4j;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
@@ -45,15 +44,20 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
-@Slf4j
 @NativeTag
 @Tag(TagNames.SAMEDIFF)
 @Tag(TagNames.WORKSPACES)
 public class MultiBackendWorkspaceIntegrationTest extends BaseNd4jTestWithBackends {
+
+    // Every cross-thread wait is bounded: a worker stuck in native code fails the test instead of
+    // hanging the fork. Workers are daemons so a stuck one cannot keep the JVM alive.
+    private static final long WORKER_WAIT_SECONDS = 300;
 
     @Override
     public char ordering() {
@@ -85,16 +89,16 @@ public class MultiBackendWorkspaceIntegrationTest extends BaseNd4jTestWithBacken
         CyclicBarrier barrier = new CyclicBarrier(numThreads);
         CountDownLatch latch = new CountDownLatch(numThreads);
         AtomicBoolean failed = new AtomicBoolean(false);
-        AtomicBoolean skipped = new AtomicBoolean(false);
         StringBuilder errors = new StringBuilder();
 
         for (int t = 0; t < numThreads; t++) {
             final int threadIdx = t;
             final float threadValue = (float) (threadIdx + 1) * 10.0f;
-            new Thread(() -> {
-                WorkspaceSessionMemMgr mgr = new WorkspaceSessionMemMgr(256 * 1024);
+            Thread worker = new Thread(() -> {
+                WorkspaceSessionMemMgr mgr = null;
                 try {
-                    barrier.await();
+                    mgr = new WorkspaceSessionMemMgr(256 * 1024);
+                    barrier.await(WORKER_WAIT_SECONDS, TimeUnit.SECONDS);
                     for (int i = 0; i < iterations; i++) {
                         mgr.scopeIn();
 
@@ -130,25 +134,25 @@ public class MultiBackendWorkspaceIntegrationTest extends BaseNd4jTestWithBacken
                             }
                         }
                     }
-                } catch (Exception e) {
-                    // Workspace allocation can fail under CUDA memory pressure - not a test logic failure
-                    skipped.set(true);
+                } catch (Throwable e) {
+                    failed.set(true);
                     synchronized (errors) {
                         errors.append("Thread ").append(threadIdx)
-                                .append(": ").append(e.getMessage()).append("\n");
+                                .append(": ").append(e).append("\n");
                     }
                 } finally {
-                    mgr.close();
+                    if (mgr != null) {
+                        mgr.close();
+                    }
                     latch.countDown();
                 }
-            }).start();
+            }, "mbw-isolation-" + threadIdx);
+            worker.setDaemon(true);
+            worker.start();
         }
 
-        latch.await();
-        if (skipped.get()) {
-            log.info("Multi-thread workspace test skipped due to allocation failure:\n{}", errors);
-            return;
-        }
+        assertTrue(latch.await(WORKER_WAIT_SECONDS, TimeUnit.SECONDS),
+                "Workers did not finish within " + WORKER_WAIT_SECONDS + " s:\n" + errors);
         assertFalse(failed.get(), "Multi-thread workspace isolation failed:\n" + errors);
     }
 
@@ -160,61 +164,71 @@ public class MultiBackendWorkspaceIntegrationTest extends BaseNd4jTestWithBacken
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testMultiGpuRoundRobinDistribution(Nd4jBackend backend) throws Exception {
         int numDevices = Nd4j.getAffinityManager().getNumberOfDevices();
-        if (numDevices < 2) {
-            log.info("Skipping multi-GPU round-robin test: only {} device(s)", numDevices);
-            return;
-        }
+        assumeTrue(numDevices >= 2, "Needs two devices, found " + numDevices);
 
         SameDiff sd = SameDiff.create();
-        SDVariable input = sd.placeHolder("input", DataType.FLOAT, -1, 16);
-        SDVariable w = sd.var("w", Nd4j.randn(DataType.FLOAT, 16, 16));
-        SDVariable out = sd.mmul("out", input, w);
+        try {
+            SDVariable input = sd.placeHolder("input", DataType.FLOAT, -1, 16);
+            SDVariable w = sd.var("w", Nd4j.randn(DataType.FLOAT, 16, 16));
+            SDVariable out = sd.mmul("out", input, w);
 
-        sd.enableMultiGpuWorkspaceMode(4 * 1024 * 1024);
+            sd.enableMultiGpuWorkspaceMode(4 * 1024 * 1024);
 
-        int numThreads = Math.min(numDevices * 2, 8);
-        CountDownLatch latch = new CountDownLatch(numThreads);
-        AtomicBoolean failed = new AtomicBoolean(false);
-        StringBuilder errors = new StringBuilder();
+            int numThreads = Math.min(numDevices * 2, 8);
+            CountDownLatch latch = new CountDownLatch(numThreads);
+            AtomicBoolean failed = new AtomicBoolean(false);
+            StringBuilder errors = new StringBuilder();
 
-        for (int t = 0; t < numThreads; t++) {
-            final int threadIdx = t;
-            new Thread(() -> {
-                try {
-                    for (int i = 0; i < 10; i++) {
-                        Map<String, INDArray> ph = new HashMap<>();
-                        ph.put("input", Nd4j.randn(DataType.FLOAT, 4, 16));
-                        Map<String, INDArray> result = sd.output(ph, "out");
-                        INDArray output = result.get("out");
+            for (int t = 0; t < numThreads; t++) {
+                final int threadIdx = t;
+                Thread worker = new Thread(() -> {
+                    try {
+                        for (int i = 0; i < 10; i++) {
+                            Map<String, INDArray> ph = new HashMap<>();
+                            ph.put("input", Nd4j.randn(DataType.FLOAT, 4, 16));
+                            Map<String, INDArray> result = sd.output(ph, "out");
+                            INDArray output = result.get("out");
 
-                        if (output == null || output.wasClosed()) {
-                            failed.set(true);
-                            synchronized (errors) {
-                                errors.append("Thread ").append(threadIdx)
-                                        .append(" iter ").append(i)
-                                        .append(": output null or closed\n");
+                            if (output == null || output.wasClosed()) {
+                                failed.set(true);
+                                synchronized (errors) {
+                                    errors.append("Thread ").append(threadIdx)
+                                            .append(" iter ").append(i)
+                                            .append(": output null or closed\n");
+                                }
                             }
                         }
+                    } catch (Throwable e) {
+                        failed.set(true);
+                        synchronized (errors) {
+                            errors.append("Thread ").append(threadIdx)
+                                    .append(": ").append(e).append("\n");
+                        }
+                    } finally {
+                        latch.countDown();
                     }
-                } catch (Exception e) {
-                    // Multi-GPU concurrent inference may fail due to workspace/device sync issues
-                    // that are not yet fully resolved - track but don't hard-fail
-                    synchronized (errors) {
-                        errors.append("Thread ").append(threadIdx)
-                                .append(": ").append(e.getMessage()).append("\n");
-                    }
-                } finally {
-                    latch.countDown();
-                }
-            }).start();
-        }
+                }, "mbw-round-robin-" + threadIdx);
+                worker.setDaemon(true);
+                worker.start();
+            }
 
-        latch.await();
-        if (failed.get()) {
-            fail("Multi-GPU round-robin test failed:\n" + errors);
-        }
-        if (errors.length() > 0) {
-            log.warn("Multi-GPU round-robin test had non-fatal errors:\n{}", errors);
+            assertTrue(latch.await(WORKER_WAIT_SECONDS, TimeUnit.SECONDS),
+                    "Workers did not finish within " + WORKER_WAIT_SECONDS + " s:\n" + errors);
+            assertFalse(failed.get(), "Multi-GPU round-robin test failed:\n" + errors);
+        } finally {
+            // SameDiff.close() tears down the DynamicShapePlanExecutor (releasing every
+            // native DSP plan's frozen refs on external inputs like "w") BEFORE explicitly
+            // closing the constant/variable DataBuffers themselves (isConstant=true buffers
+            // are otherwise skipped by DeallocatorService). Without this, "sd" and its
+            // DynamicShapePlanExecutor both become unreachable at the same point (end of
+            // test), so the JVM's phantom-reference deallocation queue can close "w"'s
+            // DataBuffer (via BaseND4JTest.reclaimGpuMemory()'s forceFlushAll()) before the
+            // plan(s) that still hold frozen refs on it (one per device/lease generated
+            // across this test's round-robin executions) ever release them -- tripping
+            // DataBuffer::throwIfFrozen's LIFECYCLE VIOLATION guard on an unrelated, later
+            // deallocation pass. Explicit close() enforces the correct teardown order, same
+            // as the established pattern in WorkspaceInferenceSessionTest.
+            sd.close();
         }
     }
 
@@ -227,27 +241,23 @@ public class MultiBackendWorkspaceIntegrationTest extends BaseNd4jTestWithBacken
     public void testCpuFallbackWhenNoGpu(Nd4jBackend backend) {
         // On CPU-only system, MultiGpuWorkspaceSessionMemMgr should gracefully fall back
         // by assigning GPU 0 (which on CPU means CPU execution)
+        MultiGpuWorkspaceSessionMemMgr mgr = new MultiGpuWorkspaceSessionMemMgr(
+                256 * 1024, 1);  // 1 "device" = CPU, smaller workspace
         try {
-            MultiGpuWorkspaceSessionMemMgr mgr = new MultiGpuWorkspaceSessionMemMgr(
-                    256 * 1024, 1);  // 1 "device" = CPU, smaller workspace
-            try {
-                mgr.scopeIn();
+            mgr.scopeIn();
 
-                INDArray arr = mgr.allocate(false, DataType.FLOAT, 10, 10);
-                arr.assign(5.0f);
-                assertEquals(5.0f, arr.getFloat(0, 0), 1e-5f);
+            INDArray arr = mgr.allocate(false, DataType.FLOAT, 10, 10);
+            arr.assign(5.0f);
+            assertEquals(5.0f, arr.getFloat(0, 0), 1e-5f);
 
-                INDArray output = mgr.allocate(true, DataType.FLOAT, 1);
-                output.assign(arr.sumNumber());
+            INDArray output = mgr.allocate(true, DataType.FLOAT, 1);
+            output.assign(arr.sumNumber());
 
-                mgr.scopeOut();
+            mgr.scopeOut();
 
-                assertEquals(500.0f, output.getFloat(0), 1e-3f);
-            } finally {
-                mgr.close();
-            }
-        } catch (Exception e) {
-            log.info("Skipping testCpuFallbackWhenNoGpu - allocation failed: {}", e.getMessage());
+            assertEquals(500.0f, output.getFloat(0), 1e-3f);
+        } finally {
+            mgr.close();
         }
     }
 
@@ -259,7 +269,6 @@ public class MultiBackendWorkspaceIntegrationTest extends BaseNd4jTestWithBacken
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testNativeMultiBackendWorkspaceCpuAllocation(Nd4jBackend backend) {
         // Test basic CPU allocation via NativeMultiBackendWorkspace
-        // The native C++ MultiBackendWorkspace may not be compiled yet - skip gracefully
         try (NativeMultiBackendWorkspace ws = new NativeMultiBackendWorkspace(
                 1024 * 1024, NativeMultiBackendWorkspace.DEVICE_TYPE_CPU, 0)) {
 
@@ -272,16 +281,13 @@ public class MultiBackendWorkspaceIntegrationTest extends BaseNd4jTestWithBacken
             assertTrue(totalSize > 0, "Total allocated size should be > 0");
 
             ws.scopeOut();
-        } catch (Exception e) {
-            log.info("Skipping testNativeMultiBackendWorkspaceCpuAllocation - native not available: {}", e.getMessage());
         }
     }
 
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testNativeMultiBackendWorkspaceCudaAllocation(Nd4jBackend backend) {
-        if (Nd4j.getExecutioner().type() != OpExecutioner.ExecutionerType.CUDA)
-            return;
+        assumeTrue(Nd4j.getExecutioner().type() == OpExecutioner.ExecutionerType.CUDA, "Needs the CUDA backend");
 
         // Test CUDA device allocation
         try (NativeMultiBackendWorkspace ws = new NativeMultiBackendWorkspace(
@@ -299,16 +305,13 @@ public class MultiBackendWorkspaceIntegrationTest extends BaseNd4jTestWithBacken
                     "CUDA coherence should be EXCLUSIVE or MODIFIED after allocation");
 
             ws.scopeOut();
-        } catch (Exception e) {
-            log.info("Skipping testNativeMultiBackendWorkspaceCudaAllocation - native not available: {}", e.getMessage());
         }
     }
 
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testCoherenceTransferGpuToCpu(Nd4jBackend backend) {
-        if (Nd4j.getExecutioner().type() != OpExecutioner.ExecutionerType.CUDA)
-            return;
+        assumeTrue(Nd4j.getExecutioner().type() == OpExecutioner.ExecutionerType.CUDA, "Needs the CUDA backend");
 
         try (NativeMultiBackendWorkspace ws = new NativeMultiBackendWorkspace(
                 1024 * 1024, NativeMultiBackendWorkspace.DEVICE_TYPE_CUDA, 0)) {
@@ -333,8 +336,6 @@ public class MultiBackendWorkspaceIntegrationTest extends BaseNd4jTestWithBacken
                     "CPU should be SHARED after transfer");
 
             ws.scopeOut();
-        } catch (Exception e) {
-            log.info("Skipping testCoherenceTransferGpuToCpu - native not available: {}", e.getMessage());
         }
     }
 
@@ -355,8 +356,6 @@ public class MultiBackendWorkspaceIntegrationTest extends BaseNd4jTestWithBacken
                     "Total allocated size should include spill: " + totalSize);
 
             ws.scopeOut();
-        } catch (Exception e) {
-            log.info("Skipping testSpillMetrics - native not available: {}", e.getMessage());
         }
     }
 
@@ -367,43 +366,37 @@ public class MultiBackendWorkspaceIntegrationTest extends BaseNd4jTestWithBacken
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testMultiBackendWorkspaceSessionMemMgrBasic(Nd4jBackend backend) {
-        if (Nd4j.getExecutioner().type() != OpExecutioner.ExecutionerType.CUDA)
-            return;
+        assumeTrue(Nd4j.getExecutioner().type() == OpExecutioner.ExecutionerType.CUDA, "Needs the CUDA backend");
 
+        MultiBackendWorkspaceSessionMemMgr mgr =
+                new MultiBackendWorkspaceSessionMemMgr(4 * 1024 * 1024, 0);
         try {
-            MultiBackendWorkspaceSessionMemMgr mgr =
-                    new MultiBackendWorkspaceSessionMemMgr(4 * 1024 * 1024, 0);
-            try {
-                assertTrue(mgr.isWorkspaceBacked());
+            assertTrue(mgr.isWorkspaceBacked());
 
-                mgr.scopeIn();
+            mgr.scopeIn();
 
-                assertNotNull(mgr.getNativeWorkspacePointer(),
-                        "Should have native workspace pointer after scopeIn");
+            assertNotNull(mgr.getNativeWorkspacePointer(),
+                    "Should have native workspace pointer after scopeIn");
 
-                INDArray arr = mgr.allocate(false, DataType.FLOAT, 32, 32);
-                arr.assign(1.0f);
-                assertEquals(1.0f, arr.getFloat(0, 0), 1e-5f);
+            INDArray arr = mgr.allocate(false, DataType.FLOAT, 32, 32);
+            arr.assign(1.0f);
+            assertEquals(1.0f, arr.getFloat(0, 0), 1e-5f);
 
-                INDArray output = mgr.allocate(true, DataType.FLOAT, 1);
-                output.assign(arr.sumNumber());
+            INDArray output = mgr.allocate(true, DataType.FLOAT, 1);
+            output.assign(arr.sumNumber());
 
-                mgr.scopeOut();
+            mgr.scopeOut();
 
-                assertEquals(1024.0f, output.getFloat(0), 1e-3f);
-            } finally {
-                mgr.close();
-            }
-        } catch (Exception e) {
-            log.info("Skipping testMultiBackendWorkspaceSessionMemMgrBasic - native not available: {}", e.getMessage());
+            assertEquals(1024.0f, output.getFloat(0), 1e-3f);
+        } finally {
+            mgr.close();
         }
     }
 
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testMultiBackendWorkspaceDescriptorLayoutPreservation(Nd4jBackend backend) {
-        if (Nd4j.getExecutioner().type() != OpExecutioner.ExecutionerType.CUDA)
-            return;
+        assumeTrue(Nd4j.getExecutioner().type() == OpExecutioner.ExecutionerType.CUDA, "Needs the CUDA backend");
 
         INDArray fTemplate = Nd4j.createUninitialized(DataType.FLOAT, new long[]{3, 4}, 'f');
         INDArray emptyTemplate = Nd4j.emptyWithShape(new long[]{2, 0, 3}, DataType.FLOAT);

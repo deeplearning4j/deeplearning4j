@@ -1310,7 +1310,7 @@ public class SDNN extends SDOps {
    * @param input Input array (NUMERIC type)
    * @param inverted Whether dropout should be inverted or not.
    * @param seed the seed for dropout
-   * @param probabilityValue the chance of dropping a value to 0. Maybe interpreted as 1 - p if inverted is true.
+   * @param probabilityValue the probability of KEEPING a value (dropped values become 0; kept values are not rescaled). If inverted is true the keep probability is 1 - probabilityValue.
    * @return output Output (NUMERIC type)
    */
   public SDVariable dropout(SDVariable input, boolean inverted, int seed, double probabilityValue) {
@@ -1325,7 +1325,7 @@ public class SDNN extends SDOps {
    * @param input Input array (NUMERIC type)
    * @param inverted Whether dropout should be inverted or not.
    * @param seed the seed for dropout
-   * @param probabilityValue the chance of dropping a value to 0. Maybe interpreted as 1 - p if inverted is true.
+   * @param probabilityValue the probability of KEEPING a value (dropped values become 0; kept values are not rescaled). If inverted is true the keep probability is 1 - probabilityValue.
    * @return output Output (NUMERIC type)
    */
   public SDVariable dropout(String name, SDVariable input, boolean inverted, int seed,
@@ -1340,7 +1340,7 @@ public class SDNN extends SDOps {
    *
    * @param input Input array (NUMERIC type)
    * @param inverted Whether dropout should be inverted or not.
-   * @param probabilityValue the chance of dropping a value to 0. Maybe interpreted as 1 - p if inverted is true.
+   * @param probabilityValue the probability of KEEPING a value (dropped values become 0; kept values are not rescaled). If inverted is true the keep probability is 1 - probabilityValue.
    * @return output Output (NUMERIC type)
    */
   public SDVariable dropout(SDVariable input, boolean inverted, double probabilityValue) {
@@ -1354,7 +1354,7 @@ public class SDNN extends SDOps {
    * @param name name May be null. Name for the output variable
    * @param input Input array (NUMERIC type)
    * @param inverted Whether dropout should be inverted or not.
-   * @param probabilityValue the chance of dropping a value to 0. Maybe interpreted as 1 - p if inverted is true.
+   * @param probabilityValue the probability of KEEPING a value (dropped values become 0; kept values are not rescaled). If inverted is true the keep probability is 1 - probabilityValue.
    * @return output Output (NUMERIC type)
    */
   public SDVariable dropout(String name, SDVariable input, boolean inverted,
@@ -3094,12 +3094,12 @@ public class SDNN extends SDOps {
    *
    * @param input Key or value tensor to quantize (NUMERIC type)
    * @param quantType Quantization type
-   * @param groupSize Group size for quantization
+   * @param inlineScale Row-inline layout: each output row holds its quantized values followed by its float32 scale (INT8/FP8 only)
    * @return output Quantized tensor (NUMERIC type)
    */
-  public SDVariable kvCacheQuantize(SDVariable input, int quantType, int groupSize) {
+  public SDVariable kvCacheQuantize(SDVariable input, int quantType, boolean inlineScale) {
     SDValidation.validateNumerical("kvCacheQuantize", "input", input);
-    return new org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheQuantize(sd,input, quantType, groupSize).outputVariable();
+    return new org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheQuantize(sd,input, quantType, inlineScale).outputVariable();
   }
 
   /**
@@ -3108,12 +3108,12 @@ public class SDNN extends SDOps {
    * @param name name May be null. Name for the output variable
    * @param input Key or value tensor to quantize (NUMERIC type)
    * @param quantType Quantization type
-   * @param groupSize Group size for quantization
+   * @param inlineScale Row-inline layout: each output row holds its quantized values followed by its float32 scale (INT8/FP8 only)
    * @return output Quantized tensor (NUMERIC type)
    */
-  public SDVariable kvCacheQuantize(String name, SDVariable input, int quantType, int groupSize) {
+  public SDVariable kvCacheQuantize(String name, SDVariable input, int quantType, boolean inlineScale) {
     SDValidation.validateNumerical("kvCacheQuantize", "input", input);
-    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheQuantize(sd,input, quantType, groupSize).outputVariable();
+    SDVariable out =  new org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheQuantize(sd,input, quantType, inlineScale).outputVariable();
     return sd.updateVariableNameAndReference(out, name);
   }
 

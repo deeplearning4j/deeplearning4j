@@ -33,6 +33,7 @@
 #include <helpers/logger.h>
 
 #include <algorithm>
+#include <type_traits>
 #include <vector>
 #include <unordered_map>
 
@@ -40,6 +41,9 @@ namespace sd {
 namespace graph {
 
 using namespace triton_internal;
+
+// NativeDynamicShapePlan_cuda.cu: counts a host wait against the executing plan.
+void noteActivePlanHostWait();
 
 // Cached CUDA device ID for arg table operations.
 // Device never changes during a replay step — caching avoids redundant
@@ -73,6 +77,12 @@ Status TritonGraphBackend::executeSingleKernel(CompiledSegment& owner, CompiledK
     return Status::KERNEL_FAILURE;
   };
 
+  // Reserve before reload and retain through every return/exception and through
+  // launch submission. The complete capture set is reserved by the capture owner;
+  // this single-kernel lease also closes the ordinary snapshot-to-launch race.
+  ModuleResidencyLease launchLease(*this);
+  reserveModuleResidency(launchLease, {compiled.module});
+
   // ── ModuleResidencyCache reload + LRU touch ──
   // If the kernel module was evicted by a prior over-budget sweep, reload it
   // from the disk cache before we touch any of its launch state.  Touch the
@@ -84,7 +94,7 @@ Status TritonGraphBackend::executeSingleKernel(CompiledSegment& owner, CompiledK
   // invalidate the in-flight graph.  reloadModuleIfEvicted re-registers the
   // kernel which can trigger an eviction sweep — guard that by checking
   // capture status first and skipping the reload if we're already capturing.
-  if (compiled.gpuModule == nullptr) {
+  if (compiled.gpuModule() == nullptr) {
     bool earlyStreamIsCapturing = false;
     if (actualStream != nullptr) {
       cudaStreamCaptureStatus capStat = cudaStreamCaptureStatusNone;
@@ -96,7 +106,7 @@ Status TritonGraphBackend::executeSingleKernel(CompiledSegment& owner, CompiledK
     if (earlyStreamIsCapturing) {
       DSP_DIAG(EXECUTE, "TritonGraphBackend::executeSingleKernel: cannot reload evicted kernel "
                 "[%d-%d] hash=%s while stream is capturing",
-                compiled.startSlot_, compiled.endSlot_, compiled.diskCacheHash.c_str());
+                compiled.startSlot_, compiled.endSlot_, compiled.diskCacheHash());
       return failKernel("module was evicted before capture");
     }
     Status reloadStatus = reloadModuleIfEvicted(&compiled);
@@ -104,7 +114,7 @@ Status TritonGraphBackend::executeSingleKernel(CompiledSegment& owner, CompiledK
       DSP_DIAG(EXECUTE,
                "TritonGraphBackend::executeSingleKernel: reload failed for evicted "
                "kernel [%d-%d] (hash=%s)",
-               compiled.startSlot_, compiled.endSlot_, compiled.diskCacheHash.c_str());
+               compiled.startSlot_, compiled.endSlot_, compiled.diskCacheHash());
       return reloadStatus;
     }
   }
@@ -138,6 +148,34 @@ Status TritonGraphBackend::executeSingleKernel(CompiledSegment& owner, CompiledK
     if (capErr == cudaSuccess && captureStatus != cudaStreamCaptureStatusNone) {
       streamIsCapturing = true;
     }
+  }
+
+  // A capture handle dropped the last pin on some shared module since the
+  // last sweep, so orphans of destroyed plans may have become evictable: let
+  // the LRU trim now (two atomic loads when nothing was unpinned). Never under
+  // capture -- a module this capture launches later must stay resident -- and
+  // never the module about to launch.
+  if (!streamIsCapturing) sweepAfterModuleUnpin(currentDevice, compiled.module.get());
+
+  // Snapshot the pair and take the capture retain under the LRU lock. Reserving
+  // residency precedes reload; no sweep can unload either this function or a
+  // later function in the capture's complete module set between here and launch.
+  if (streamIsCapturing) tl_capturedModules.reserve(tl_capturedModules.size() + 1);
+  void* launchModule = nullptr;
+  void* launchFunction = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(loadedKernelsMtx_);
+    launchModule = compiled.gpuModule();
+    launchFunction = compiled.kernelFunction();
+    if (launchModule && launchFunction && streamIsCapturing &&
+        std::find(tl_capturedModules.begin(), tl_capturedModules.end(), launchModule) ==
+            tl_capturedModules.end()) {
+      modreg::retainForHandle(launchModule);
+      tl_capturedModules.push_back(launchModule);
+    }
+  }
+  if (launchModule == nullptr || launchFunction == nullptr) {
+    return failKernel("Triton module was evicted concurrently before launch");
   }
 
   // Pre-allocate output arrays for slots that don't have arrays yet.
@@ -552,7 +590,7 @@ Status TritonGraphBackend::executeSingleKernel(CompiledSegment& owner, CompiledK
            compiled.startSlot_, compiled.endSlot_,
            actualGridX, actualGridY, actualGridZ,
            compiled.numWarps * 32, compiled.blockY, compiled.blockZ,
-           compiled.sharedMemBytes, compiled.numWarps, compiled.kernelFunction,
+           compiled.sharedMemBytes, compiled.numWarps, launchFunction,
            compiled.globalScratchBytes);
   // Live-launch arg values — pairs with NODE_AUDIT PARAM dumps for the same
   // sub-kernel to prove baked-vs-live param identity across capture.
@@ -563,6 +601,16 @@ Status TritonGraphBackend::executeSingleKernel(CompiledSegment& owner, CompiledK
   // Build kernel args — either direct (each ptr is a separate arg) or indirect
   // (all ptrs packed into a device-side i64 array, kernel receives 1 pointer)
   std::vector<void*> kernelArgs;
+  const bool recordParameterAudit = compiled.parameterAudit.count < 0;
+  KernelParameterAudit parameterAudit;
+  auto appendArgument = [&](auto* value) {
+    if (recordParameterAudit && kernelArgs.size() < 4) {
+      using ValueT = typename std::remove_reference<decltype(*value)>::type;
+      parameterAudit.widths[kernelArgs.size()] = sizeof(ValueT);
+      parameterAudit.pointers[kernelArgs.size()] = std::is_pointer<ValueT>::value;
+    }
+    kernelArgs.push_back(value);
+  };
   void* argTableDevice = nullptr;
   void* syncCounterDevice = nullptr;
 
@@ -621,6 +669,7 @@ Status TritonGraphBackend::executeSingleKernel(CompiledSegment& owner, CompiledK
         compiled.cachedArgTableHostPinnedBytes < tableBytes) {
       if (streamIsCapturing) return failKernel("pinned argument table was not prepared before capture");
       if (compiled.argumentSubmissionPending) {
+        noteActivePlanHostWait();
         auto err = cudaEventSynchronize(reinterpret_cast<cudaEvent_t>(compiled.argumentConsumedEvent));
         if (err != cudaSuccess) return failKernel("pinned argument table retirement failed");
         compiled.argumentSubmissionPending = false;
@@ -709,17 +758,8 @@ Status TritonGraphBackend::executeSingleKernel(CompiledSegment& owner, CompiledK
                      "for [%d-%d] — ownership -> captured graph",
                      compiled.cachedArgTableHostPinned, compiled.startSlot_, compiled.endSlot_);
           }
-          // Module lifetime is independent from arg-table ownership. A
-          // consolidated table marks its interior views capture-owned before
-          // this call, but the captured kernel node still needs its module.
-          if (!compiled.moduleCaptureOwned && compiled.gpuModule != nullptr) {
-            sd::graph::modreg::retainForHandle(compiled.gpuModule);
-            tl_capturedModules.push_back(compiled.gpuModule);
-            compiled.moduleCaptureOwned = true;
-            DSP_DIAG(EXECUTE, "TritonGraphBackend: module %p baked into capture for [%d-%d] "
-                     "— ownership -> captured graph",
-                     compiled.gpuModule, compiled.startSlot_, compiled.endSlot_);
-          }
+          // Module ownership is independent from arg-table ownership and is
+          // taken for every arg mode just before the launch below.
         }
       }
       if (memcpyErr != cudaSuccess) {
@@ -739,16 +779,16 @@ Status TritonGraphBackend::executeSingleKernel(CompiledSegment& owner, CompiledK
     // reducing ~N graph nodes to 1.
 
     // Kernel args: [argTablePtr, n_elements]
-    kernelArgs.push_back(&argTableDevice);
-    kernelArgs.push_back(&nElem32);
+    appendArgument(&argTableDevice);
+    appendArgument(&nElem32);
   } else {
     // Direct mode: each buffer pointer is a separate kernel arg + n_elements
     // cuLaunchKernel expects void** where each entry points to the actual param value.
     // bufferPtrs[i] IS the void* value; &bufferPtrs[i] is the pointer-to-pointer.
     for (int i = 0; i < numBufferArgs; i++) {
-      kernelArgs.push_back(&bufferPtrs[i]);
+      appendArgument(&bufferPtrs[i]);
     }
-    kernelArgs.push_back(&nElem32);
+    appendArgument(&nElem32);
   }
 
   if (compiled.useCooperativeLaunch) {
@@ -795,13 +835,13 @@ Status TritonGraphBackend::executeSingleKernel(CompiledSegment& owner, CompiledK
       return failKernel("cooperative sync counter initialization failed");
     }
     // Cooperative sectioned kernels expect sync counter arg after n_elements.
-    kernelArgs.push_back(&syncCounterDevice);
+    appendArgument(&syncCounterDevice);
   }
 
   // Multi-phase launch: phase_id argument (set per-launch, before implicit Triton args)
   int phaseId = 0;  // Default phase 0 (overridden in multi-launch loop)
   if (compiled.useMultiPhaseLaunch) {
-    kernelArgs.push_back(&phaseId);  // Will be updated per-phase in the launch loop
+    appendArgument(&phaseId);  // Will be updated per-phase in the launch loop
   }
 
   // ── Triton 3.6.0 implicit kernel arguments ──
@@ -856,8 +896,15 @@ Status TritonGraphBackend::executeSingleKernel(CompiledSegment& owner, CompiledK
     globalScratchPtr = compiled.cachedGlobalScratchDevice;
   }
 
-  kernelArgs.push_back(&globalScratchPtr);
-  kernelArgs.push_back(&profilePtr);
+  appendArgument(&globalScratchPtr);
+  appendArgument(&profilePtr);
+  if (recordParameterAudit) {
+    parameterAudit.count = static_cast<int>(kernelArgs.size());
+    // Publish once, atomically with respect to diagnostic cache readers.
+    // The segment-local launcher already serializes its mutable bindings.
+    std::lock_guard<std::mutex> lock(cacheMtx_);
+    compiled.parameterAudit = parameterAudit;
+  }
 
   // Re-apply shared memory opt-in at launch time as a safety net.
   // The attribute was set during compilation, but if the CUfunction was compiled
@@ -865,7 +912,7 @@ Status TritonGraphBackend::executeSingleKernel(CompiledSegment& owner, CompiledK
   // persisted to the execution context. Re-applying is cheap and prevents
   // cuLaunchKernel from failing with CUDA_ERROR_INVALID_VALUE for >48KB shared mem.
   if (compiled.sharedMemBytes > 49152u) {
-    if (!configureCudaKernelSharedMemory(compiled.kernelFunction, compiled.sharedMemBytes)) {
+    if (!configureCudaKernelSharedMemory(launchFunction, compiled.sharedMemBytes)) {
       DSP_DIAG(COMPILE, "TritonGraphBackend::executeSingleKernel: shared memory re-configuration failed "
                 "for [%d-%d] (requested=%u bytes, device=%d)",
                 compiled.startSlot_, compiled.endSlot_, compiled.sharedMemBytes, currentDevice);
@@ -887,7 +934,7 @@ Status TritonGraphBackend::executeSingleKernel(CompiledSegment& owner, CompiledK
       unsigned int phaseGridX = static_cast<unsigned int>(
           std::max(1, compiled.launchPhases[p].gridX));
       ok = TritonTargetDispatch::launchKernel(
-          compiled.kernelFunction,
+          launchFunction,
           phaseGridX, actualGridY, actualGridZ,
           compiled.numWarps * 32,
           compiled.blockY, compiled.blockZ,
@@ -898,7 +945,7 @@ Status TritonGraphBackend::executeSingleKernel(CompiledSegment& owner, CompiledK
     }
   } else if (compiled.useCooperativeLaunch) {
     ok = TritonTargetDispatch::launchCooperativeKernel(
-        compiled.kernelFunction,
+        launchFunction,
         actualGridX, actualGridY, actualGridZ,
         compiled.numWarps * 32,
         compiled.blockY, compiled.blockZ,
@@ -908,7 +955,7 @@ Status TritonGraphBackend::executeSingleKernel(CompiledSegment& owner, CompiledK
         static_cast<int>(kernelArgs.size()));
   } else {
     ok = TritonTargetDispatch::launchKernel(
-        compiled.kernelFunction,
+        launchFunction,
         actualGridX, actualGridY, actualGridZ,
         compiled.numWarps * 32,
         compiled.blockY, compiled.blockZ,
@@ -932,7 +979,7 @@ Status TritonGraphBackend::executeSingleKernel(CompiledSegment& owner, CompiledK
               actualGridX, actualGridY, actualGridZ,
               compiled.numWarps * 32, compiled.blockY, compiled.blockZ,
               compiled.sharedMemBytes,
-              maxSharedDefault, maxSharedOptIn, compiled.kernelFunction);
+              maxSharedDefault, maxSharedOptIn, launchFunction);
     cudaGetLastError();  // Clear the error from the failed launch
     // Persistent scratch belongs to the compiled segment, not this launch.
     return failKernel("kernel launch failed");
@@ -1205,6 +1252,7 @@ void TritonGraphBackend::publishArgumentPointers(CompiledKernel& kernel,
       if (capturing) THROW_EXCEPTION("Triton argument source still in use at capture");
       // A stream wait cannot protect a CPU write. Only changed versions wait
       // for this specific pinned source's consumption, never unconditionally.
+      noteActivePlanHostWait();
       result = cudaEventSynchronize(event);
     }
     if (result != cudaSuccess) THROW_EXCEPTION("Triton argument consumption failed");
@@ -1401,9 +1449,25 @@ Status TritonGraphBackend::preflightAliasBindings(GraphSegment& seg,
   return found ? Status::OK : Status::MAYBE;
 }
 
-void TritonGraphBackend::recordArgumentSubmission(GraphSegment& seg, void* stream) {
+void TritonGraphBackend::recordArgumentSubmission(GraphSegment& seg, void* stream,
+    int rangeMinSlot, int rangeMaxSlot) {
   void* rawStream = stream ? reinterpret_cast<void*>(*static_cast<cudaStream_t*>(stream)) : nullptr;
   std::lock_guard<std::mutex> lock(cacheMtx_);
+  // A merged-group graph or a standalone (unmerged) island graph captures only the
+  // sub-kernels whose compiled [startSlot_, endSlot_] range falls inside the
+  // range that specific graph was built from (see MERGED_CAPTURE/
+  // instantiateAndStoreMergedCapture and the unmerged REPLAY_UNIT_TRITON_ISLAND
+  // path in NativeDynamicShapePlan_gpubackend.cu). entry.second.subKernels below
+  // holds every compiled sub-kernel for the WHOLE segment (one cache entry per
+  // segment+shapeKey, spanning every merged group/island). Recording an
+  // argument-consumed event for a kernel this replay never launched is both
+  // pointless (that kernel's pinned arg table is read only by the graph that
+  // captured it, not by this one) and expensive — on SmolDocling decode this
+  // over-broad loop issued ~40,000 cudaEventRecord calls/step across 121 merged
+  // launches instead of the ~331 actually required. Callers that really launch
+  // the whole segment (monolithic single-graph replay) pass the -1/-1 default,
+  // which disables filtering below.
+  const bool filterByRange = rangeMinSlot >= 0 && rangeMaxSlot >= 0;
   for (auto& entry : cache_) {
     if (entry.first.segmentInstance != &seg ||
         entry.first.shapeKey != seg.def.shapeKeyState.compiledShapeKey) continue;
@@ -1419,11 +1483,13 @@ void TritonGraphBackend::recordArgumentSubmission(GraphSegment& seg, void* strea
     if (capturing == cudaStreamCaptureStatusNone) {
       for (auto& kernel : entry.second.subKernels) {
         if (!kernel.useIndirectArgs && kernel.aliasBindings.empty()) continue;
+        if (filterByRange && (kernel.endSlot_ < rangeMinSlot || kernel.startSlot_ > rangeMaxSlot)) continue;
         recordKernelArgumentSubmissionAfterCaptureCheck(kernel, rawStream);
       }
     }
-    DSP_DIAG(VERIFY, "TRITON_CAPTURED_ARG_SUBMISSION: seg[%d-%d] kernels=%zu stream=%p",
-             seg.def.startSlot, seg.def.endSlot, entry.second.subKernels.size(), rawStream);
+    DSP_DIAG(VERIFY, "TRITON_CAPTURED_ARG_SUBMISSION: seg[%d-%d] kernels=%zu stream=%p range=[%d,%d]",
+             seg.def.startSlot, seg.def.endSlot, entry.second.subKernels.size(), rawStream,
+             rangeMinSlot, rangeMaxSlot);
   }
 }
 
@@ -1433,6 +1499,7 @@ void TritonGraphBackend::awaitArgumentSubmissionsForRetirement(GraphSegment& seg
     if (entry.first.segmentInstance != &seg) continue;
     for (auto& kernel : entry.second.subKernels) {
       if (!kernel.argumentSubmissionPending) continue;
+      noteActivePlanHostWait();
       if (cudaEventSynchronize(reinterpret_cast<cudaEvent_t>(kernel.argumentConsumedEvent)) != cudaSuccess)
         THROW_EXCEPTION("Triton captured argument retirement failed");
       kernel.argumentSubmissionPending = false;
@@ -1441,6 +1508,7 @@ void TritonGraphBackend::awaitArgumentSubmissionsForRetirement(GraphSegment& seg
 }
 
 void TritonGraphBackend::releaseAliasBindings(CompiledKernel& kernel) {
+  if (kernel.argumentSubmissionPending) noteActivePlanHostWait();
   if (kernel.argumentSubmissionPending &&
       cudaEventSynchronize(reinterpret_cast<cudaEvent_t>(kernel.argumentConsumedEvent)) != cudaSuccess)
     THROW_EXCEPTION("Triton argument retirement failed");

@@ -23,14 +23,50 @@
 #include <system/op_boilerplate.h>
 #if NOT_EXCLUDED(OP_gather)
 
+#include <execution/Threads.h>
 #include <graph/DspLifecycleContext.h>
 #include <helpers/ConstantShapeHelper.h>
+#include <helpers/shape.h>
 #include <ops/declarable/headers/transforms.h>
 #include <ops/declarable/helpers/gather.h>
-#include <ops/declarable/helpers/scatter.h>
 
 namespace sd {
 namespace ops {
+
+//////////////////////////////////////////////////////////////////////////
+// Eager gather index validation (checkIndices). Called only when the indices are already
+// host-visible, so it never adds a device synchronization or a D2H copy. Counts indices outside
+// [0, limit) where limit = input->sizeAt(axis). Indices may be any (offset/stepped) view.
+template <typename Y>
+static sd::LongType gatherCountBadIndices_(NDArray* indices, const sd::LongType limit) {
+  const Y* y = indices->bufferAsT<Y>();
+  const sd::LongType rank = indices->rankOf();
+  const sd::LongType* yShape = shape::shapeOf(indices->shapeInfo());
+  const sd::LongType* yStride = shape::stride(indices->shapeInfo());
+
+  auto func = PRAGMA_REDUCE_LONG {
+    sd::LongType bad = 0;
+    sd::LongType yCoords[SD_MAX_RANK];
+    for (auto i = start; i < stop; i++) {
+      sd::LongType yOffset;
+      INDEX2COORDS(i, rank, yShape, yCoords);
+      COORDS2INDEX(rank, yStride, yCoords, yOffset);
+      const auto value = static_cast<sd::LongType>(y[yOffset]);
+      if (value < 0 || value >= limit) bad++;
+    }
+    return bad;
+  };
+  return samediff::Threads::parallel_long(func, LAMBDA_SUML, 0, indices->lengthOf());
+}
+
+// int-arg indices are host values: intArgs[0] is the axis, intArgs[1..] are the indices.
+static sd::LongType gatherCountBadIntArgIndices(const std::vector<sd::LongType>& intArgs, const sd::LongType limit) {
+  sd::LongType bad = 0;
+  for (size_t i = 1; i < intArgs.size(); i++) {
+    if (intArgs[i] < 0 || intArgs[i] >= limit) bad++;
+  }
+  return bad;
+}
 
 //////////////////////////////////////////////////////////////////////////
 CUSTOM_OP_IMPL(gather, 1, 1, false, 0, -2) {
@@ -81,24 +117,32 @@ CUSTOM_OP_IMPL(gather, 1, 1, false, 0, -2) {
                intArgs[0], inputRank);
   REQUIRE_TRUE(indices != nullptr || numOfIntArgs > 1, 0,
                "GATHER op: indices should be provided either as additional input array or as IntArguments !");
+  // gather moves elements without casting (shape function: output dtype == input dtype); the
+  // CPU rank-1 path and every CUDA kernel copy with one element type, so enforce it explicitly.
+  REQUIRE_TRUE(output->dataType() == input->dataType(), 0,
+               "GATHER op: output data type must equal input data type, but got %s and %s correspondingly!",
+               DataTypeUtils::asString(output->dataType()).c_str(), DataTypeUtils::asString(input->dataType()).c_str());
+  // Index contract: every integer dtype (ALL_INTS), value = static_cast<LongType>(stored value) on
+  // every backend. Floating-point indices are not a contract: the CUDA helper never instantiated
+  // them (SD_INDEXING_TYPES selector -> unknown-type throw) while CPU truncated, the ONNX importer
+  // already casts, and the DL4J embedding converters cast their float network input to INT32.
+  REQUIRE_TRUE(indices == nullptr || DataTypeUtils::isZ(indices->dataType()), 0,
+               "GATHER op: indices must have an integer data type, but got %s!",
+               indices == nullptr ? "none" : DataTypeUtils::asString(indices->dataType()).c_str());
 
-  if (checkIndices) {
-    NDArray* pIndices = indices;
-    bool ownsIndices = false;
-    
+  // Eager validation runs only where the indices are already host-visible: int args (host values)
+  // or an indices array whose host copy is actual. Device-only indices are NOT validated here -
+  // reading them would cost a stream sync + D2H copy per call. That is memory-safe because every
+  // gather kernel (CPU and CUDA) clamps out-of-range indices to [0, sizeAt(axis) - 1] (cross-backend
+  // gather contract, same as gather_nd).
+  if (checkIndices && (indices == nullptr || indices->isActualOnHostSide())) {
+    const sd::LongType limit = input->sizeAt(intArgs[0]);
+    sd::LongType numOfBadIndx = 0;
     if (indices == nullptr) {
-      std::vector<sd::LongType> shape = {static_cast<sd::LongType>(intArgs.size()) - 1};
-      std::vector<double> inputVec = std::vector<double>(intArgs.begin() + 1, intArgs.end());
-      pIndices = new NDArray(input->ordering(), shape, inputVec, DataType::INT64, block.launchContext());
-      ownsIndices = true;
-    }
-    
-    const sd::LongType numOfBadIndx = helpers::checkIndices(block.launchContext(), *pIndices, *input, intArgs[0]);
-
-    // FIXED: Cleanup BEFORE checking condition (REQUIRE_TRUE can throw)
-    if (ownsIndices) {
-      delete pIndices;
-      pIndices = nullptr;
+      numOfBadIndx = gatherCountBadIntArgIndices(intArgs, limit);
+    } else {
+      BUILD_SINGLE_SELECTOR(indices->dataType(), numOfBadIndx = gatherCountBadIndices_, (indices, limit),
+                            SD_INTEGER_TYPES);
     }
 
     // Diagnostic: dump actual index values when OOB detected
@@ -153,7 +197,8 @@ CUSTOM_OP_IMPL(gather, 1, 1, false, 0, -2) {
 
 DECLARE_TYPES(gather) {
   getOpDescriptor()->setAllowedInputTypes(0, {ALL_INTS, ALL_FLOATS, BOOL});
-  getOpDescriptor()->setAllowedInputTypes(1, {ALL_INTS, ALL_FLOATS});
+  // indices: integer dtypes only (see the index-contract REQUIRE_TRUE in the op body)
+  getOpDescriptor()->setAllowedInputTypes(1, {ALL_INTS});
   getOpDescriptor()->setAllowedOutputTypes(0, {ALL_INTS, ALL_FLOATS, BOOL});
   getOpDescriptor()->addTraits(OP_TRAIT_DATA_MOVEMENT | OP_TRAIT_FULLY_WRITING | OP_TRAIT_GATHER);
 }

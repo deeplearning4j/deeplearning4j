@@ -39,9 +39,16 @@ CUSTOM_OP_IMPL(segment_max, 2, 1, false, 0, 0) {
   auto expected = NDArrayFactory::create(input->dataType(), 0.f, block.launchContext());
   auto wrong = NDArrayFactory::create(input->dataType(), 0.f, block.launchContext());
 
-  REQUIRE_TRUE(helpers::segmentIndicesValidate(block.launchContext(), idxSegments, *expected, *wrong), 0,
-               "segment_max: segment indices should be arranged, but %2.1f > %2.1f", expected->e<float>(0),
-               wrong->e<float>(0));
+  // Read the offending pair only on failure, and free both scalars before REQUIRE_TRUE can throw.
+  const bool arranged = helpers::segmentIndicesValidate(block.launchContext(), idxSegments, *expected, *wrong);
+  float expectedValue = 0.f, wrongValue = 0.f;
+  if (!arranged) {
+    expectedValue = expected->e<float>(0);
+    wrongValue = wrong->e<float>(0);
+  }
+  delete wrong;
+  delete expected;
+  REQUIRE_TRUE(arranged, 0, "segment_max: segment indices should be arranged, but %2.1f > %2.1f", expectedValue, wrongValue);
 
   segmentedOutput->nullify();
   helpers::segmentMaxFunctor(block.launchContext(), input, idxSegments, segmentedOutput);

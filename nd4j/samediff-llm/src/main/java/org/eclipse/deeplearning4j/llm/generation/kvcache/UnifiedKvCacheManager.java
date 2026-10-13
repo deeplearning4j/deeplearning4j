@@ -31,11 +31,14 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheDequantize;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheQuantize;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.KvScatter;
+import org.nd4j.linalg.api.ops.impl.shape.Gather;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.NDArrayIndex;
+import org.nd4j.linalg.ops.transforms.Transforms;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
@@ -96,6 +99,10 @@ public class UnifiedKvCacheManager implements KvCacheManager {
     private Map<String, INDArray> rotationMatrices;
     private Map<String, INDArray> qjlMatrices;
     private Map<String, TurboQuantCodebook.Codebook> codebooks;
+    /** Device copies of each codebook (centroids, boundaries), built once per codebook. */
+    private final Map<TurboQuantCodebook.Codebook, INDArray[]> turboCodebookArrays = new IdentityHashMap<>();
+    /** Norm below which a TurboQuant vector is stored (and restored) as all-zero. */
+    private static final double TURBO_ZERO_NORM = 1e-10;
     private Map<String, INDArray> keyMseReconstruction;
     private Map<String, INDArray> keyQjlSigns;
     private Map<String, INDArray> keyResidualNorms;
@@ -751,6 +758,7 @@ public class UnifiedKvCacheManager implements KvCacheManager {
         this.rotationMatrices = new HashMap<>();
         this.qjlMatrices = new HashMap<>();
         this.codebooks = new HashMap<>();
+        this.turboCodebookArrays.clear();
         this.keyMseReconstruction = new HashMap<>();
         this.keyQjlSigns = new HashMap<>();
         this.keyResidualNorms = new HashMap<>();
@@ -813,6 +821,7 @@ public class UnifiedKvCacheManager implements KvCacheManager {
         this.rotationMatrices = new HashMap<>();
         this.qjlMatrices = new HashMap<>();
         this.codebooks = new HashMap<>();
+        this.turboCodebookArrays.clear();
         this.keyMseReconstruction = new HashMap<>();
         this.keyQjlSigns = new HashMap<>();
         this.keyResidualNorms = new HashMap<>();
@@ -928,62 +937,32 @@ public class UnifiedKvCacheManager implements KvCacheManager {
         INDArray normsBuf = keyResidualNorms.get(bufferName);
         if (kmseBuf == null || signsBuf == null || normsBuf == null) return;
 
+        if (numTokens <= 0) return;
+
         int d = (int) headDim;
         int H = (int) numHeads;
+        long rows = (long) H * numTokens;
+        INDArray[] cb = codebookArrays(codebook);
 
-        for (int h = 0; h < H; h++) {
-            for (long t = 0; t < numTokens; t++) {
-                INDArray keyVec = kvData.get(NDArrayIndex.point(0), NDArrayIndex.point(h),
-                        NDArrayIndex.point(t), NDArrayIndex.all());
-                INDArray keyFloat = keyVec.castTo(DataType.FLOAT);
+        INDArray x = headRows(kvData, numTokens, rows, d);
+        INDArray norms = x.norm2(1);
+        // live = 1 for an encoded vector, 0 for a vector stored as all-zero (norm < 1e-10).
+        INDArray live = norms.gte(TURBO_ZERO_NORM).castTo(DataType.FLOAT);
+        INDArray liveNorms = norms.mul(live);
+        // Live rows divide by their exact norm; zero rows by 1 (their outputs are masked to 0).
+        INDArray divisor = liveNorms.add(live.rsub(1.0));
+        INDArray rotated = x.divColumnVector(divisor).mmul(rotation.transpose());
+        INDArray codes = quantizeIndices(rotated, cb[1]);
+        INDArray kMse = gatherCentroids(cb[0], codes).mmul(rotation).muliColumnVector(liveNorms);
+        INDArray residual = x.sub(kMse);
+        INDArray residualNorms = residual.norm2(1).muli(live);
+        // QJL sign bits: +1 where the projection is >= 0, else -1 (NaN -> -1); 0 for zero rows.
+        INDArray signs = residual.mmul(qjl.transpose()).gte(0.0).castTo(DataType.FLOAT)
+                .muli(2.0).subi(1.0).muliColumnVector(live);
 
-                double norm = keyFloat.norm2Number().doubleValue();
-                long pos = startPos + t;
-
-                if (norm < 1e-10) {
-                    kmseBuf.get(NDArrayIndex.point(0), NDArrayIndex.point(h),
-                            NDArrayIndex.point(pos), NDArrayIndex.all()).assign(0);
-                    signsBuf.get(NDArrayIndex.point(0), NDArrayIndex.point(h),
-                            NDArrayIndex.point(pos), NDArrayIndex.all()).assign(0);
-                    normsBuf.putScalar(new long[]{0, h, pos}, 0);
-                    continue;
-                }
-
-                INDArray normalized = keyFloat.div(norm).reshape(1, d);
-                INDArray rotated = normalized.mmul(rotation.transpose());
-
-                float[] rotatedData = rotated.dup().data().asFloat();
-                float[] reconstructed = new float[d];
-                for (int i = 0; i < d; i++) {
-                    int idx = TurboQuantCodebook.quantize(rotatedData[i], codebook);
-                    reconstructed[i] = TurboQuantCodebook.dequantize(idx, codebook);
-                }
-
-                INDArray reconArr = Nd4j.createFromArray(reconstructed).reshape(1, d);
-                INDArray unrotated = reconArr.mmul(rotation);
-                INDArray kMse = unrotated.muli(norm).reshape(d);
-
-                INDArray residual = keyFloat.sub(kMse);
-                double residualNorm = residual.norm2Number().doubleValue();
-
-                INDArray projected = residual.reshape(1, d).mmul(qjl.transpose());
-                float[] projData = projected.dup().data().asFloat();
-                byte[] signs = new byte[d];
-                for (int i = 0; i < d; i++) {
-                    signs[i] = (byte) (projData[i] >= 0 ? 1 : -1);
-                }
-
-                kmseBuf.get(NDArrayIndex.point(0), NDArrayIndex.point(h),
-                        NDArrayIndex.point(pos), NDArrayIndex.all()).assign(kMse.castTo(DataType.HALF));
-                signsBuf.get(NDArrayIndex.point(0), NDArrayIndex.point(h),
-                        NDArrayIndex.point(pos), NDArrayIndex.all()).assign(
-                        Nd4j.createFromArray(signs).reshape(d));
-                normsBuf.putScalar(new long[]{0, h, pos}, (float) residualNorm);
-
-                reconArr.close();
-                unrotated.close();
-            }
-        }
+        writeHeadRows(kmseBuf, startPos, numTokens, kMse, H, d);
+        writeHeadRows(signsBuf, startPos, numTokens, signs, H, d);
+        writeHeadNorms(normsBuf, startPos, numTokens, residualNorms, H);
     }
 
     private void compressValues(INDArray kvData, String bufferName, long startPos, long numTokens) {
@@ -995,40 +974,26 @@ public class UnifiedKvCacheManager implements KvCacheManager {
         INDArray normsBuf = valueVecNorms.get(bufferName);
         if (indicesBuf == null || normsBuf == null) return;
 
+        if (numTokens <= 0) return;
+
         int d = (int) headDim;
         int H = (int) numHeads;
+        long rows = (long) H * numTokens;
+        INDArray[] cb = codebookArrays(codebook);
 
-        for (int h = 0; h < H; h++) {
-            for (long t = 0; t < numTokens; t++) {
-                INDArray valVec = kvData.get(NDArrayIndex.point(0), NDArrayIndex.point(h),
-                        NDArrayIndex.point(t), NDArrayIndex.all());
-                INDArray valFloat = valVec.castTo(DataType.FLOAT);
+        INDArray x = headRows(kvData, numTokens, rows, d);
+        INDArray norms = x.norm2(1);
+        INDArray live = norms.gte(TURBO_ZERO_NORM).castTo(DataType.FLOAT);
+        INDArray liveNorms = norms.mul(live);
+        INDArray divisor = liveNorms.add(live.rsub(1.0));
+        INDArray rotated = x.divColumnVector(divisor).mmul(rotation.transpose());
+        INDArray codes = quantizeIndices(rotated, cb[1]).castTo(DataType.FLOAT).muliColumnVector(live);
+        // Stored as INT8 with the former (byte) wrap: codes >= 128 become code - 256, read back
+        // as unsigned (& 0xFF) by dequantizeValues.
+        codes.subi(codes.gte(128.0).castTo(DataType.FLOAT).muli(256.0));
 
-                double norm = valFloat.norm2Number().doubleValue();
-                long pos = startPos + t;
-
-                if (norm < 1e-10) {
-                    indicesBuf.get(NDArrayIndex.point(0), NDArrayIndex.point(h),
-                            NDArrayIndex.point(pos), NDArrayIndex.all()).assign(0);
-                    normsBuf.putScalar(new long[]{0, h, pos}, 0);
-                    continue;
-                }
-
-                INDArray normalized = valFloat.div(norm).reshape(1, d);
-                INDArray rotated = normalized.mmul(rotation.transpose());
-
-                float[] rotatedData = rotated.dup().data().asFloat();
-                byte[] indices = new byte[d];
-                for (int i = 0; i < d; i++) {
-                    indices[i] = (byte) TurboQuantCodebook.quantize(rotatedData[i], codebook);
-                }
-
-                indicesBuf.get(NDArrayIndex.point(0), NDArrayIndex.point(h),
-                        NDArrayIndex.point(pos), NDArrayIndex.all()).assign(
-                        Nd4j.createFromArray(indices).reshape(d));
-                normsBuf.putScalar(new long[]{0, h, pos}, (float) norm);
-            }
-        }
+        writeHeadRows(indicesBuf, startPos, numTokens, codes, H, d);
+        writeHeadNorms(normsBuf, startPos, numTokens, liveNorms, H);
     }
 
     private void dequantizeValues(String bufferName, long startPos, long endPos) {
@@ -1040,46 +1005,81 @@ public class UnifiedKvCacheManager implements KvCacheManager {
         if (rotation == null || codebook == null || indicesBuf == null
                 || normsBuf == null || deqBuf == null) return;
 
+        long numTokens = endPos - startPos;
+        if (numTokens <= 0) return;
+
         int d = (int) headDim;
         int H = (int) numHeads;
+        long rows = (long) H * numTokens;
+        INDArray[] cb = codebookArrays(codebook);
 
-        for (int h = 0; h < H; h++) {
-            // Bulk-fetch all norms for this head/range in one transfer instead of per-token getFloat
-            INDArray normsSlice = normsBuf.get(NDArrayIndex.point(0), NDArrayIndex.point(h),
-                    NDArrayIndex.interval(startPos, endPos));
-            float[] normsArr = normsSlice.dup().data().asFloat();
+        // Stored INT8 codes are unsigned centroid indices (the former "& 0xFF"): negative -> +256.
+        INDArray codes = indicesBuf.get(NDArrayIndex.point(0), NDArrayIndex.all(),
+                NDArrayIndex.interval(startPos, endPos), NDArrayIndex.all())
+                .castTo(DataType.INT32).reshape('c', rows, d);
+        codes.addi(codes.lt(0).castTo(DataType.INT32).muli(256));
 
-            for (long t = startPos; t < endPos; t++) {
-                float norm = normsArr[(int)(t - startPos)];
+        INDArray norms = normsBuf.get(NDArrayIndex.point(0), NDArrayIndex.all(),
+                NDArrayIndex.interval(startPos, endPos))
+                .castTo(DataType.FLOAT).reshape('c', rows);
+        // Vectors whose stored norm is below 1e-10 dequantize to exactly zero.
+        INDArray liveNorms = norms.mul(Transforms.abs(norms).gte(TURBO_ZERO_NORM).castTo(DataType.FLOAT));
 
-                if (Math.abs(norm) < 1e-10) {
-                    deqBuf.get(NDArrayIndex.point(0), NDArrayIndex.point(h),
-                            NDArrayIndex.point(t), NDArrayIndex.all()).assign(0);
-                    continue;
-                }
+        INDArray unrotated = gatherCentroids(cb[0], codes).mmul(rotation).muliColumnVector(liveNorms);
+        writeHeadRows(deqBuf, startPos, numTokens, unrotated, H, d);
+    }
 
-                // Bulk-fetch index vector for this token in one transfer instead of d scalar getInt calls
-                INDArray idxVec = indicesBuf.get(NDArrayIndex.point(0), NDArrayIndex.point(h),
-                        NDArrayIndex.point(t), NDArrayIndex.all());
-                int[] idxData = idxVec.dup().data().asInt();
+    // ── TurboQuant device helpers ──
 
-                float[] dequantized = new float[d];
-                for (int i = 0; i < d; i++) {
-                    int idx = idxData[i] & 0xFF;
-                    dequantized[i] = TurboQuantCodebook.dequantize(idx, codebook);
-                }
+    /** Codebook as device arrays: [centroids (L), boundaries (1, L-1) or null when L == 1]. */
+    private INDArray[] codebookArrays(TurboQuantCodebook.Codebook codebook) {
+        return turboCodebookArrays.computeIfAbsent(codebook, cb -> new INDArray[]{
+                Nd4j.createFromArray(cb.centroids),
+                cb.boundaries.length == 0 ? null
+                        : Nd4j.createFromArray(cb.boundaries).reshape(1, cb.boundaries.length)});
+    }
 
-                INDArray deqArr = Nd4j.createFromArray(dequantized).reshape(1, d);
-                INDArray unrotated = deqArr.mmul(rotation).muli(norm).reshape(d);
+    /** Batch-0 head rows [H*numTokens, d] (FLOAT) of a [1, H, T, d] KV tensor. */
+    private static INDArray headRows(INDArray kvData, long numTokens, long rows, int d) {
+        return kvData.get(NDArrayIndex.point(0), NDArrayIndex.all(),
+                        NDArrayIndex.interval(0, numTokens), NDArrayIndex.all())
+                .castTo(DataType.FLOAT).reshape('c', rows, d);
+    }
 
-                deqBuf.get(NDArrayIndex.point(0), NDArrayIndex.point(h),
-                        NDArrayIndex.point(t), NDArrayIndex.all())
-                        .assign(unrotated.castTo(deqBuf.dataType()));
-
-                deqArr.close();
-                unrotated.close();
-            }
+    /**
+     * Device {@link TurboQuantCodebook#quantize}: the index of a value is the number of
+     * (sorted) decision boundaries it strictly exceeds (NaN exceeds none -> 0).
+     */
+    private static INDArray quantizeIndices(INDArray values, INDArray boundaries) {
+        if (boundaries == null) {
+            return Nd4j.zeros(DataType.INT32, values.shape());
         }
+        long[] shape = values.shape();
+        INDArray column = values.reshape('c', values.length(), 1);
+        return column.gt(boundaries).castTo(DataType.INT32).sum(1).reshape('c', shape);
+    }
+
+    /** Device {@link TurboQuantCodebook#dequantize}: centroids[indices], same shape as indices. */
+    private static INDArray gatherCentroids(INDArray centroids, INDArray indices) {
+        long[] shape = indices.shape();
+        INDArray flat = indices.reshape('c', indices.length());
+        return Nd4j.exec(new Gather(centroids, flat, 0))[0].reshape('c', shape);
+    }
+
+    /** Writes [H*numTokens, d] rows into buffer[0, :, startPos:startPos+numTokens, :]. */
+    private static void writeHeadRows(INDArray buffer, long startPos, long numTokens,
+                                      INDArray rows, int H, int d) {
+        buffer.get(NDArrayIndex.point(0), NDArrayIndex.all(),
+                        NDArrayIndex.interval(startPos, startPos + numTokens), NDArrayIndex.all())
+                .assign(rows.reshape('c', H, numTokens, d).castTo(buffer.dataType()));
+    }
+
+    /** Writes [H*numTokens] norms into buffer[0, :, startPos:startPos+numTokens]. */
+    private static void writeHeadNorms(INDArray buffer, long startPos, long numTokens,
+                                       INDArray norms, int H) {
+        buffer.get(NDArrayIndex.point(0), NDArrayIndex.all(),
+                        NDArrayIndex.interval(startPos, startPos + numTokens))
+                .assign(norms.reshape('c', H, numTokens).castTo(buffer.dataType()));
     }
 
     // ══════════════════════════════════════════════════════════════
@@ -1301,13 +1301,13 @@ public class UnifiedKvCacheManager implements KvCacheManager {
     private INDArray generateOrthogonalMatrix(int d, Random rng) {
         float[] data = new float[d * d];
         for (int i = 0; i < data.length; i++) data[i] = (float) rng.nextGaussian();
-        INDArray G = Nd4j.createFromArray(data).reshape(d, d);
-
+        // Gram-Schmidt over the columns of the row-major d x d Gaussian matrix G[i][j] = data[i*d+j]
+        // (host-generated at init, so it is read directly instead of via per-element device reads).
         float[][] Q = new float[d][d];
         float[][] cols = new float[d][d];
         for (int j = 0; j < d; j++)
             for (int i = 0; i < d; i++)
-                cols[j][i] = G.getFloat(i, j);
+                cols[j][i] = data[i * d + j];
 
         for (int j = 0; j < d; j++) {
             float[] v = new float[d];
@@ -1326,7 +1326,6 @@ public class UnifiedKvCacheManager implements KvCacheManager {
 
         float[] result = new float[d * d];
         for (int i = 0; i < d; i++) System.arraycopy(Q[i], 0, result, i * d, d);
-        G.close();
         return Nd4j.createFromArray(result).reshape(d, d);
     }
 

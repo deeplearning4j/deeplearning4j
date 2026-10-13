@@ -82,16 +82,19 @@ static void layerNormMKLDNN(NDArray* x, NDArray* gain, NDArray* bias, NDArray* z
   //
   // Check contiguity: strideDescendingCAscendingF returns true only when strides actually
   // match the declared ordering (no gaps, correct stride relationships).
+  // dup() already returns an owned, populated NDArray*; take it directly. Wrapping it
+  // in `new NDArray(...)` would allocate independent uninitialized storage instead of
+  // the contiguous copy, feeding oneDNN zeros.
   NDArray* xContig = nullptr;
   if (!shape::strideDescendingCAscendingF(x->shapeInfo())) {
-    xContig = new NDArray(x->dup('c'));
+    xContig = x->dup('c');
     x = xContig;
   }
   NDArray* zContig = nullptr;
   bool zWasView = !shape::strideDescendingCAscendingF(z->shapeInfo());
   NDArray* zOrig = z;
   if (zWasView) {
-    zContig = new NDArray(z->dup('c'));
+    zContig = z->dup('c');
     z = zContig;
   }
 

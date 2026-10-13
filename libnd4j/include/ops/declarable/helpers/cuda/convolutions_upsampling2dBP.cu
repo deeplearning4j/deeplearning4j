@@ -101,8 +101,6 @@ static void upsampling2dBPCudaLauncher(const int blocksPerGrid, const int thread
 //////////////////////////////////////////////////////////////////////////
 void ConvolutionUtils::upsampling2dBP(graph::Context& block, NDArray& gradO, NDArray& gradI,
                                       const bool isNCHW) {
-  PointersManager manager(block.launchContext(), "upsampling2d_bp");
-
   dim3 getUpSampling = getUpsamplingDims(gradI.lengthOf(),gradI.rankOf());
 
   NDArray::prepareSpecialUse({&gradI}, {&gradO});
@@ -112,8 +110,6 @@ void ConvolutionUtils::upsampling2dBP(graph::Context& block, NDArray& gradO, NDA
        gradO.specialShapeInfo(), gradI.specialBuffer(), gradI.specialShapeInfo(), isNCHW),
       SD_FLOAT_TYPES);
   NDArray::registerSpecialUse({&gradI}, {&gradO});
-
-  manager.synchronize();
 }
 
 }  // namespace ops

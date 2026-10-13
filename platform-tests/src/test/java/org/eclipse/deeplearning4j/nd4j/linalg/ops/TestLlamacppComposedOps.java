@@ -59,12 +59,10 @@ public class TestLlamacppComposedOps {
 
     private static double silu(double x) { return x / (1.0 + Math.exp(-x)); }
     private static double gelu(double x) {
-        // Mirrors nd4j transform::PreciseGELU (ops.h:1071) exactly, which nests the
-        // cubic coefficient inside the pow: xp = x + (0.044715*x)^3 (nonstandard vs the
-        // textbook x + 0.044715*x^3). geglu is composed from this existing transform.
+        // geglu is composed from transform::PreciseGELU, the tanh form:
+        // 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3))).
         double sp = Math.sqrt(2.0 / Math.PI);
-        double inner = 0.044715 * x;
-        double xp = x + inner * inner * inner;
+        double xp = x + 0.044715 * x * x * x;
         return 0.5 * x * (1.0 + Math.tanh(sp * xp));
     }
     private static double relu(double x) { return Math.max(0.0, x); }

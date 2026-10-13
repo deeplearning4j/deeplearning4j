@@ -20,6 +20,7 @@
 
 #include <ops/declarable/OpRegistrator.h>
 #include <ops/declarable/PlatformHelper.h>
+#include <ops/declarable/platform/legacy_transform_edges.h>
 #include <system/platform_boilerplate.h>
 
 #include "armcomputeUtils.h"
@@ -29,52 +30,24 @@ namespace ops {
 namespace platforms {
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_IMPL(exp, ENGINE_CPU) {
+// Legacy TRANSFORM_STRICT Exp (23) on ARM Compute: NEExpLayer over the whole array, then the
+// native sd_exp recomputes every element outside (-87, 88) and every NaN (sd_exp clamps its
+// argument to [-88, 88]; the NEON exp overflows/underflows there).
+PLATFORM_TRANSFORM_STRICT_IMPL(Exp, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 
-  // Create tensor info
-  auto inInfo = getArmTensorInfo(*input, Arm_DataLayout::UNKNOWN);
-  auto outInfo = getArmTensorInfo(*output, Arm_DataLayout::UNKNOWN);
-
-  Arm_Tensor inTensor, outTensor;
-  inTensor.allocator()->init(inInfo);
-  outTensor.allocator()->init(outInfo);
-
-  // Configure exp
-  arm_compute::NEExpLayer exp;
-  exp.configure(&inTensor, &outTensor);
-
-  // Import or allocate memory for input
-  if (!input->hasPaddedBuffer() && !inTensor.info()->has_padding()) {
-    inTensor.allocator()->import_memory(input->buffer());
-  } else {
-    inTensor.allocator()->allocate();
-    copyToTensor(*input, inTensor);
-  }
-
-  // Import or allocate memory for output
-  bool copyOutput = false;
-  if (!output->hasPaddedBuffer() && !outTensor.info()->has_padding()) {
-    outTensor.allocator()->import_memory(output->buffer());
-  } else {
-    outTensor.allocator()->allocate();
-    copyOutput = true;
-  }
-
-  // Run exp
+  ArmFunction<arm_compute::NEExpLayer> exp;
+  exp.configure(input, output, Arm_DataLayout::UNKNOWN);
   exp.run();
 
-  // Copy output if needed
-  if (copyOutput) {
-    copyFromTensor(outTensor, *output);
-  }
-
+  legacyedges::fixupEdges<float>(*input, *output, [](float v) { return legacyedges::expTrusted(v); },
+                                 [](float v) { return simdOps::Exp<float>::op(v, nullptr); });
   return sd::Status::OK;
 }
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(exp, ENGINE_CPU) {
+PLATFORM_TRANSFORM_STRICT_CHECK(Exp, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 
@@ -83,6 +56,7 @@ PLATFORM_CHECK(exp, ENGINE_CPU) {
       req.expectEq(makeInfoVariable(output->dataType(), TYPE_MSG_OUTPUT), DataType::FLOAT32) &&
       req.expectLessEq(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT), arm_compute::MAX_DIMS) &&
       req.expectGreater(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT), 0) &&
+      req.expectGreaterEq(makeInfoVariable(input->lengthOf(), "input#length"), kArmLegacyTranscendentalMinLength) &&
       req.expectEq(makeInfoVariable(input->ordering(), ORDERING_MSG_INPUT), 'c') &&
       req.expectEq(makeInfoVariable(input->stridesOf()[input->rankOf() - 1], "input#lastStride"), 1) &&
       req.expectEq(makeInfoVariable(output->ordering(), ORDERING_MSG_OUTPUT), 'c') &&

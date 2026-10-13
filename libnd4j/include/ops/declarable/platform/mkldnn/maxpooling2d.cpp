@@ -68,7 +68,7 @@ PLATFORM_IMPL(maxpool2d, ENGINE_ONEDNN) {
 
   if (paddingMode) ConvolutionUtils::calcPadding2D(pH, pW, oH, oW, iH, iW, kH, kW, sH, sW, dH, dW);
 
-  onednnUtils::poolingONEDNN(input, output, 0, kH, kW, 0, sH, sW, 0, pH, pW, isNCHW, algorithm::pooling_max);
+  onednnUtils::poolingONEDNN(input, output, 0, kH, kW, 0, sH, sW, 0, pH, pW, isNCHW, algorithm::pooling_max, 1, dH, dW);
 
   return sd::Status::OK;
 }
@@ -124,7 +124,7 @@ PLATFORM_IMPL(maxpool2d_bp, ENGINE_ONEDNN) {
   if (paddingMode)  // SAME
     ConvolutionUtils::calcPadding2D(pH, pW, oH, oW, iH, iW, kH, kW, sH, sW, dH, dW);
 
-  onednnUtils::poolingBpONEDNN(input, gradO, gradI, 0, kH, kW, 0, sH, sW, 0, pH, pW, isNCHW, algorithm::pooling_max);
+  onednnUtils::poolingBpONEDNN(input, gradO, gradI, 0, kH, kW, 0, sH, sW, 0, pH, pW, isNCHW, algorithm::pooling_max, 1, dH, dW);
 
   return sd::Status::OK;
 }

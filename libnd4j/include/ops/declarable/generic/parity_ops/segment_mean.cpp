@@ -28,26 +28,34 @@ namespace sd {
 namespace ops {
 CUSTOM_OP_IMPL(segment_mean, 2, 1, false, 0, 0) {
   auto input = INPUT_VARIABLE(0);
-  auto idxSegments = INPUT_VARIABLE(1)->cast(INT64);
+  auto indices = INPUT_VARIABLE(1);
   auto segmentedOutput = OUTPUT_VARIABLE(0);
-  REQUIRE_TRUE(idxSegments->isVector(), 0, "segment_mean: segment indexes array should be a vector, but it rank is %i.",
-               idxSegments->rankOf());
-  REQUIRE_TRUE(idxSegments->lengthOf() == input->sizeAt(0), 0,
+  REQUIRE_TRUE(indices->isVector(), 0, "segment_mean: segment indexes array should be a vector, but it rank is %i.",
+               indices->rankOf());
+  REQUIRE_TRUE(indices->lengthOf() == input->sizeAt(0), 0,
                "segment_mean: segment indexes array length should be equal to the input first dimension, but %i != %i.",
-               idxSegments->lengthOf(), input->sizeAt(0));
+               indices->lengthOf(), input->sizeAt(0));
+  // cast() returns a new array this op owns; it is created after the checks that could throw past it.
+  auto idxSegments = indices->cast(INT64);
 
   auto expected = NDArrayFactory::create(input->dataType(), 0.f, block.launchContext());
   auto wrong = NDArrayFactory::create(input->dataType(), 0.f, block.launchContext());
 
-  REQUIRE_TRUE(helpers::segmentIndicesValidate(block.launchContext(), idxSegments, *expected, *wrong), 0,
-               "segment_mean: segment indices should be arranged, but %2.1f > %2.1f", expected->e<float>(0),
-               wrong->e<float>(0));
+  // Read the offending pair only on failure, and free both scalars before REQUIRE_TRUE can throw.
+  const bool arranged = helpers::segmentIndicesValidate(block.launchContext(), idxSegments, *expected, *wrong);
+  float expectedValue = 0.f, wrongValue = 0.f;
+  if (!arranged) {
+    expectedValue = expected->e<float>(0);
+    wrongValue = wrong->e<float>(0);
+  }
+  delete wrong;
+  delete expected;
+  if (!arranged) delete idxSegments;
+  REQUIRE_TRUE(arranged, 0, "segment_mean: segment indices should be arranged, but %2.1f > %2.1f", expectedValue, wrongValue);
 
   segmentedOutput->nullify();
   helpers::segmentMeanFunctor(block.launchContext(), input, idxSegments, segmentedOutput);
-
-  delete wrong;
-  delete expected;
+  delete idxSegments;
   return Status::OK;
 }
 

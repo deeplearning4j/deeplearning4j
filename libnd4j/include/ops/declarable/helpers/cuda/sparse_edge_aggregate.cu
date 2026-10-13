@@ -41,6 +41,7 @@
 
 #include <cuda_runtime.h>
 #include <math/templatemath.h>
+#include <memory/cuda/CudaMemoryPool.h>
 #include <ops/declarable/helpers/sparse_edge_aggregate.h>
 #include <system/op_boilerplate.h>
 #include <types/bfloat16.h>
@@ -219,7 +220,13 @@ static void csrEdgeAggregateBpCuda_(NDArray& rowPtr, NDArray& edgeMsg,
   const LongType des1 = dEdgeMsg.strideAt(1);
 
   // Zero dEdgeMsg on the context stream before writes
-  cudaMemsetAsync(deBuf, 0, sizeof(X) * static_cast<size_t>(dEdgeMsg.lengthOf()), *stream);
+  {
+    const cudaError_t s = sd::memory::CudaMemoryPool::memsetAsync(
+        deBuf, 0, sizeof(X) * static_cast<size_t>(dEdgeMsg.lengthOf()), *stream);
+    if (s != cudaSuccess)
+      THROW_EXCEPTION(("csr_edge_aggregate_bp: zeroing dEdgeMsg failed: " +
+                       std::string(cudaGetErrorString(s))).c_str());
+  }
 
   const LongType total = rows * F;
   if (total == 0) return;

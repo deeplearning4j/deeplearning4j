@@ -102,12 +102,15 @@ CONFIGURABLE_OP_IMPL(layer_norm, 2, 1, false, 0, -1) {
     NDArray* outputToUse = output;
     NDArray* contiguousOutput = nullptr;
 
+    // dup() already returns an owned, populated NDArray*; take it directly. Wrapping it
+    // in `new NDArray(...)` would allocate independent uninitialized storage instead of
+    // the contiguous copy, feeding the fused kernel zeros.
     if (!inputContiguous) {
-      contiguousInput = new NDArray(input->dup('c'));
+      contiguousInput = input->dup('c');
       inputToUse = contiguousInput;
     }
     if (!outputContiguous) {
-      contiguousOutput = new NDArray(output->dup('c'));
+      contiguousOutput = output->dup('c');
       outputToUse = contiguousOutput;
     }
 

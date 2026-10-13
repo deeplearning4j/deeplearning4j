@@ -122,8 +122,6 @@ static void mergeMaxIndex_(LaunchContext* context, const std::vector<NDArray*>& 
   mergeMaxIndexCudaLauncher<T, Z><<<mergeLaunchDims.y, mergeLaunchDims.x, mergeLaunchDims.z, *context->getCudaStream()>>>(
       pInBuffers, pInShapes, nArrSize, output.specialBuffer(), output.specialShapeInfo(), length);
   sd::DebugHelper::checkErrorCode(context->getCudaStream(), "mergeMaxIndexCudaLauncher failed");
-
-  manager.synchronize();
 }
 
 void mergeMaxIndex(LaunchContext* context, const std::vector<NDArray*>& inArrs, NDArray& output) {
@@ -219,7 +217,6 @@ static void mergeMax_(LaunchContext* context, const std::vector<NDArray*>& inArr
   mergeMaxCudaLauncher<T><<<mergeLaunchDims.y, mergeLaunchDims.x, mergeLaunchDims.z, *context->getCudaStream()>>>(
       pInBuffers, pInShapes, nArrsSize, output.specialBuffer(), output.specialShapeInfo(), length);
   sd::DebugHelper::checkErrorCode(context->getCudaStream(), "mergeMaxCudaLauncher failed");
-  manager.synchronize();
 }
 
 void mergeMax(LaunchContext* context, const std::vector<NDArray*>& inArrs, NDArray& output) {
@@ -325,8 +322,6 @@ static void mergeMaxBp_(LaunchContext* context, const std::vector<NDArray*>& inA
       pInBuffers, pInShapes, inArrs[nArrSize]->specialBuffer(), inArrs[nArrSize]->specialShapeInfo(), nArrSize,
       pOutBuffers, pOutShapes, length, bSameOrderAndEws1);
   sd::DebugHelper::checkErrorCode(context->getCudaStream(), "mergeMaxBpCudaLauncher failed");
-
-  manager.synchronize();
 }
 
 void mergeMaxBp(LaunchContext* context, const std::vector<NDArray*>& inArrs, std::vector<NDArray*>& outArrs) {
@@ -427,8 +422,6 @@ static void mergeAvg_(LaunchContext* context, const std::vector<NDArray*>& inArr
   mergeAvgCudaLauncher<T><<<mergeLaunchDims.y, mergeLaunchDims.x, mergeLaunchDims.z, *context->getCudaStream()>>>(
       pInBuffers, pInShapes, (int)inArrs.size(), output.specialBuffer(), output.specialShapeInfo(), length);
   sd::DebugHelper::checkErrorCode(context->getCudaStream(), "mergeAvgCudaLauncher failed");
-
-  manager.synchronize();
 }
 
 void mergeAvg(LaunchContext* context, const std::vector<NDArray*>& inArrs, NDArray& output) {
@@ -513,8 +506,6 @@ static void mergeAvgBp_(LaunchContext* context, NDArray& gradient, std::vector<N
       gradient.specialBuffer(), gradient.specialShapeInfo(), pOutBuffers, pOutShapes, nArrSize, length,
       bSameOrderAndEws1);
   sd::DebugHelper::checkErrorCode(context->getCudaStream(), "mergeAvgBpCudaLauncher failed");
-
-  manager.synchronize();
 }
 
 void mergeAvgBp(LaunchContext* context, NDArray& gradient, std::vector<NDArray*>& outArrs) {
@@ -532,7 +523,7 @@ void mergeAvgBp(LaunchContext* context, NDArray& gradient, std::vector<NDArray*>
   BUILD_SINGLE_SELECTOR(gradient.dataType(), mergeAvgBp_, (context, gradient, outArrs, bSameOrderAndEws1),
                         SD_COMMON_TYPES);
 
-  NDArray::prepareSpecialUse(out, {&gradient});
+  NDArray::registerSpecialUse(out, {&gradient});
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -616,8 +607,6 @@ static void mergeAdd_(LaunchContext* context, const std::vector<NDArray*>& inArr
   mergeAddCudaLauncher<T><<<mergeLaunchDims.y, mergeLaunchDims.x, mergeLaunchDims.z, *context->getCudaStream()>>>(
       pInBuffers, pInShapes, nArrSize, output.specialBuffer(), output.specialShapeInfo(), length);
   sd::DebugHelper::checkErrorCode(context->getCudaStream(), "mergeAddCudaLauncher failed");
-
-  manager.synchronize();
 }
 BUILD_SINGLE_TEMPLATE( void mergeAdd_,
                       (sd::LaunchContext * context, const std::vector<NDArray*>& inArrs, NDArray& output),
@@ -706,8 +695,6 @@ static void mergeAddBp_(LaunchContext* context, NDArray& gradient, std::vector<N
       gradient.specialBuffer(), gradient.specialShapeInfo(), pOutBuffers, pOutShapes, nArrSize, length,
       bSameOrderAndEws1);
   sd::DebugHelper::checkErrorCode(context->getCudaStream(), "mergeAddBpCudaLauncher failed");
-
-  manager.synchronize();
 }
 
 void mergeAddBp(LaunchContext* context, NDArray& gradient, std::vector<NDArray*>& outArrs) {
@@ -724,7 +711,7 @@ void mergeAddBp(LaunchContext* context, NDArray& gradient, std::vector<NDArray*>
   BUILD_SINGLE_SELECTOR(gradient.dataType(), mergeAddBp_, (context, gradient, outArrs, bSameOrderAndEws1),
                         SD_COMMON_TYPES);
 
-  NDArray::prepareSpecialUse(out, {&gradient});
+  NDArray::registerSpecialUse(out, {&gradient});
 }
 
 }  // namespace helpers

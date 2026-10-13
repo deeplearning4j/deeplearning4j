@@ -38,29 +38,12 @@ static void logSoftmaxCUDNN(const LaunchContext* context, NDArray* input, NDArra
   auto stream = cudnnCaptureAwareStream(context->getCudaStream());
   CHECK_CUDNN_FAILURE(cudnnSetStream(*handle, stream));
 
-  const cudnnDataType_t dataType = cudnnDataType(input->dataType());
-
   const int rank = input->rankOf();
   const int dim = dimension < 0 ? rank + dimension : dimension;
 
-  // Calculate the dimensions for the 4D tensor
-  // The dimension we want to apply softmax on should be the channel dimension (C)
-  LongType N = 1;  // batch dimension (everything before the softmax dim)
-  LongType C = input->sizeAt(dim);  // the dimension to apply softmax on
-  LongType H = 1;  // height (everything after the softmax dim)
-  LongType W = 1;  // width (always 1 for this reshaping)
-
-  for (int i = 0; i < dim; i++) {
-    N *= input->sizeAt(i);
-  }
-  for (int i = dim + 1; i < rank; i++) {
-    H *= input->sizeAt(i);
-  }
-
-  // Set up tensor descriptors
+  // softmax axis in descriptor slot C; dense arrays collapse, others keep their real strides (setCudnnSoftmaxTensors)
   CudnnTensor x, z;
-  x.set4D(CUDNN_TENSOR_NCHW, dataType, static_cast<int>(N), static_cast<int>(C), static_cast<int>(H), static_cast<int>(W));
-  z.set4D(CUDNN_TENSOR_NCHW, dataType, static_cast<int>(N), static_cast<int>(C), static_cast<int>(H), static_cast<int>(W));
+  setCudnnSoftmaxTensors({input, output}, {&x, &z}, dim);
 
   // Scaling factors
   static const float alpha32 = 1.0f, beta32 = 0.0f;
@@ -77,10 +60,6 @@ static void logSoftmaxCUDNN(const LaunchContext* context, NDArray* input, NDArra
                           ptrAlpha, x, input->specialBuffer(),
                           ptrBeta, z, output->specialBuffer()));
 
-  if (!tl_graphExecutionActive && !tl_dspReplayActive) {
-    auto cudaErr = cudaStreamSynchronize(stream);
-    if (cudaErr != 0) { std::string msg = "logSoftmaxCUDNN: cudaStreamSynchronize failed!; Error code: [" + std::to_string(cudaErr) + "]"; THROW_EXCEPTION(msg.c_str()); }
-  }
 
   NDArray::registerSpecialUse({output}, {input});
 }
@@ -112,12 +91,12 @@ PLATFORM_CHECK(log_softmax, ENGINE_CUDA) {
   const int dim = block.getIArguments()->size() > 0 ? INT_ARG(0) : rank - 1;
 
   Requirements req("CUDNN LOG_SOFTMAX OP");
+  // one dtype in {HALF, FLOAT32, DOUBLE} (descriptors and scaling factors follow it); a negative dim goes to native
   req.expectIn(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0), {HALF, FLOAT32, DOUBLE}) &&
-  req.expectIn(makeInfoVariable(output->dataType(), TYPE_MSG_OUTPUT0), {HALF, FLOAT32, DOUBLE}) &&
-  req.expectGreaterEq(makeInfoVariable(rank, RANK_MSG_INPUT0), 1) &&
-  req.expectLess(makeInfoVariable(dim, "dimension"), rank) &&
-  req.expectGreaterEq(makeInfoVariable(dim, "dimension"), 0) &&
-  req.expectLessEq(makeInfoVariable(input->lengthOf(), LENGTH_MSG_INPUT0), static_cast<LongType>(INT_MAX));
+      req.expectEq(makeInfoVariable(output->dataType(), TYPE_MSG_OUTPUT0),
+                   makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0)) &&
+      req.expectTrue(makeInfoVariable(cudnnSoftmaxDescribable({input, output}, dim), "SOFTMAX_LAYOUT"),
+                     "same shape; dense row-major (any rank) or rank <= 4 with representable strides; dim in range");
 
   req.logTheSuccess();
   return req;

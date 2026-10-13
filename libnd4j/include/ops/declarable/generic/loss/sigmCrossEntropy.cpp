@@ -94,15 +94,14 @@ CUSTOM_OP_IMPL(sigm_cross_entropy_loss, 3, 1, false, 1, 1) {
     NDArray xTimesY(logits->shapeInfo(), logits->dataType(), false, ctx);
     logits->applyPairwiseTransform(pairwise::Multiply, newLabels, &xTimesY);
 
-    // log(1 + exp(-|x|))
+    // log1p(exp(-|x|)): log(1 + exp(-|x|)) rounded the e^-|x| tail away (E = 0 instead of
+    // e^-x for a confident correct logit x > ~17 in FLOAT)
     NDArray negAbsX(logits->shapeInfo(), logits->dataType(), false, ctx);
     absX.applyTransform(transform::Neg, &negAbsX);
     NDArray expNegAbsX(logits->shapeInfo(), logits->dataType(), false, ctx);
     negAbsX.applyTransform(transform::Exp, &expNegAbsX);
-    NDArray onePlusExp(logits->shapeInfo(), logits->dataType(), false, ctx);
-    expNegAbsX.applyScalar(scalar::Add, 1.0, &onePlusExp);
     NDArray logTerm(logits->shapeInfo(), logits->dataType(), false, ctx);
-    onePlusExp.applyTransform(transform::Log, &logTerm);
+    expNegAbsX.applyTransform(transform::Log1p, &logTerm);
 
     NDArray temp(logits->shapeInfo(), logits->dataType(), false, ctx);
     maxX0.applyPairwiseTransform(pairwise::Subtract, &xTimesY, &temp);
@@ -295,15 +294,14 @@ CUSTOM_OP_IMPL(sigm_cross_entropy_loss_grad, 3, 3, false, 1, 1) {
     NDArray xTimesY(logits->shapeInfo(), logits->dataType(), false, ctx);
     logits->applyPairwiseTransform(pairwise::Multiply, newLabels, &xTimesY);
 
-    // log(1 + exp(-|x|))
+    // log1p(exp(-|x|)): log(1 + exp(-|x|)) rounded the e^-|x| tail away (E = 0 instead of
+    // e^-x for a confident correct logit x > ~17 in FLOAT)
     NDArray negAbsX(logits->shapeInfo(), logits->dataType(), false, ctx);
     absX.applyTransform(transform::Neg, &negAbsX);
     NDArray expNegAbsX(logits->shapeInfo(), logits->dataType(), false, ctx);
     negAbsX.applyTransform(transform::Exp, &expNegAbsX);
-    NDArray onePlusExp(logits->shapeInfo(), logits->dataType(), false, ctx);
-    expNegAbsX.applyScalar(scalar::Add, 1.0, &onePlusExp);
     NDArray logTerm(logits->shapeInfo(), logits->dataType(), false, ctx);
-    onePlusExp.applyTransform(transform::Log, &logTerm);
+    expNegAbsX.applyTransform(transform::Log1p, &logTerm);
 
     NDArray temp(logits->shapeInfo(), logits->dataType(), false, ctx);
     maxX0.applyPairwiseTransform(pairwise::Subtract, &xTimesY, &temp);

@@ -35,6 +35,7 @@
 // NOTE: Removed #include <ops/ops.h> - this header only uses templatemath.h functions
 // (sd_min, sd_max, sd_sqrt, sd_pow) and including ops.h created a circular dependency
 #include <system/op_boilerplate.h>
+#include <limits>
 
 namespace functions {
 namespace summarystats {
@@ -87,12 +88,18 @@ class SummaryStatsData {
     bias = target->bias;
   }
 
+  // n == 0 means truly empty input (no samples at all): the correct result is
+  // NaN, matching NumPy/legacy SummaryStats semantics for var/std of an empty
+  // array. n == 1 is a genuine single-sample reduction, which is unrelated to
+  // the empty case and keeps its existing 0.0 result.
   SD_HOST_DEVICE double variance() {
+    if (n == 0.0) return std::numeric_limits<double>::quiet_NaN();
     if (n <= 1.0) return 0.0;
     return M2 / (n);
   }
 
   SD_HOST_DEVICE double varianceBiasCorrected() {
+    if (this->n == 0.0) return std::numeric_limits<double>::quiet_NaN();
     if (this->n <= 1.0) {
       return 0.0;
     }

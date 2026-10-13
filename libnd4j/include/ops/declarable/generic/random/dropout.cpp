@@ -19,125 +19,218 @@
 //
 // Created by GS <sgazeos@gmail.com>
 //
+// Dropout family. The element-level contract (RNG indexing, noise-shape mapping, binary mask,
+// unscaled output, alpha affine map, exact gradients) is documented once in helpers/dropout.h.
+//
+//   dropout(input[, noiseShape])                       T: p          I: seed  B: [inverted]
+//   dropout_bp(input, mask, gradOut[, noiseShape])     T: p          I: seed  B: [inverted]
+//   alpha_dropout(input[, noiseShape])                 T: p, a, b, alphaPrime  I: seed
+//   alpha_dropout_bp(input, mask, gradOut[, noiseShape]) T: p, a, b, alphaPrime  I: seed
+//
+// p is the KEEP probability (inverted == true: keep = 1 - p), validated in [0, 1] by all four ops.
 
 #include <system/op_boilerplate.h>
 #if NOT_EXCLUDED(OP_dropout)
 
+#include <helpers/ShapeUtils.h>
 #include <ops/declarable/headers/parity_ops.h>
 #include <ops/declarable/helpers/dropout.h>
 namespace sd {
 namespace ops {
 
-//////////////////////////////////////////////////////////////////////////
-CONFIGURABLE_OP_IMPL(dropout, 1, 2, true, 1, 1) {
-  auto input = INPUT_VARIABLE(0);  // lookup param
-  bool inverted = block.numB() > 0 ? B_ARG(0) : false;
-  NDArray* reduceShape = nullptr;     // this param is optional
-  auto output = OUTPUT_NULLIFIED(0);  //
-  auto mask = OUTPUT_NULLIFIED(1);
-
-  int seed = INT_ARG(0);
-
-  double probValue = T_ARG(0);
-  if(inverted) {
-    probValue = 1 - probValue;
-  }
-
-
-  REQUIRE_TRUE(probValue >= 0.f && probValue <= 1.f, 0, "dropout: Probability should be with range 0 to 1.");
-
-  if (probValue == 1.0f) {
-    *output = *input;
-    double one = 1.0;
-    mask->assign(one);
-    return Status::OK;
-  }
-
-  return helpers::dropOutFunctor(block, input, output, reduceShape, seed, probValue, mask);
+static double dropoutKeepProbability(double probValue, bool inverted, const char* opName) {
+  const double keepProb = inverted ? 1.0 - probValue : probValue;
+  REQUIRE_TRUE(keepProb >= 0.0 && keepProb <= 1.0, 0,
+               "%s: keep probability must be within [0, 1], but got %f (T_ARG(0) = %f, inverted = %i)", opName,
+               keepProb, probValue, inverted ? 1 : 0);
+  return keepProb;
 }
 
-DECLARE_TYPES(dropout) {
+// Optional noise shape: a vector (or scalar) of at most rank(input) entries, right-aligned against the
+// input shape; every entry is 1 (mask broadcast along that axis) or the matching input dimension.
+static helpers::DropoutNoiseShape dropoutNoiseShape(NDArray* input, NDArray* noise, const char* opName) {
+  helpers::DropoutNoiseShape result;
+  result.rank = 0;
+  if (noise == nullptr || noise->isEmpty()) return result;
+  const int rank = input->rankOf();
+  const LongType noiseRank = noise->lengthOf();
+  REQUIRE_TRUE(noise->rankOf() <= 1, 0, "%s: noise shape must be a vector, but has rank %i", opName,
+               noise->rankOf());
+  REQUIRE_TRUE(noiseRank <= rank, 0, "%s: noise shape has %lld entries but the input has rank %i", opName,
+               static_cast<long long>(noiseRank), rank);
+  result.rank = static_cast<int>(noiseRank);
+  for (int d = 0; d < result.rank; d++) {
+    const LongType dim = noise->e<LongType>(d);
+    const LongType inputDim = input->sizeAt(rank - result.rank + d);
+    REQUIRE_TRUE(dim == 1 || dim == inputDim, 0,
+                 "%s: noise shape entry %i is %lld; it must be 1 or the right-aligned input dimension %lld", opName,
+                 d, static_cast<long long>(dim), static_cast<long long>(inputDim));
+    result.dims[d] = dim;
+  }
+  return result;
+}
 
+// The mask is output 1. In place, getZ(block, 1) would resolve to INPUT 1 (the noise shape), so the
+// mask is only written when the caller supplied a real second output array.
+#define DROPOUT_MASK_OUTPUT()                                                                   \
+  (block.isFastPath() ? (block.fastpath_out().size() > 1 ? block.fastpath_out()[1] : nullptr) \
+                      : (block.isInplace() ? nullptr : OUTPUT_VARIABLE(1)))
+
+// dropout / alpha_dropout output AND mask both have the INPUT shape (fresh strides in the input order).
+// The generic configurable shape function would give output e the shape of input e, i.e. the mask the
+// shape of the noise-shape vector, so the forward ops declare their own shape function.
+static ShapeList* dropoutForwardShapes(ShapeList* inputShape) {
+  auto in = inputShape->at(0);
+  const int rank = shape::rank(in);
+  auto shapeOf = shape::shapeOf(in);
+  std::vector<LongType> dims(shapeOf, shapeOf + rank);
+  LongType* out;
+  if (shape::isEmptyConst(in)) {
+    if (dims.empty()) dims.push_back(0);
+    out = ConstantShapeHelper::getInstance().emptyShapeInfoWithShape(ArrayOptions::dataType(in), dims);
+  } else {
+    out = ConstantShapeHelper::getInstance().createShapeInfo(ArrayOptions::dataType(in), shape::order(in), dims);
+  }
+  return SHAPELIST(out, out);
+}
+
+static void dropoutRequireSameShape(NDArray* reference, NDArray* array, const char* opName, const char* what) {
+  if (array == nullptr) return;
+  REQUIRE_TRUE(array->isSameShape(reference), 0, "%s: %s shape %s must equal the input shape %s", opName, what,
+               ShapeUtils::shapeAsString(array).c_str(), ShapeUtils::shapeAsString(reference).c_str());
+}
+
+// Forward result and mask carry the input data type. This is checked here rather than through the
+// descriptor's same mode, which pairs output e with INPUT e and would compare the mask (output 1)
+// against the integer noise-shape input (input 1).
+static void dropoutRequireSameType(NDArray* reference, NDArray* array, const char* opName, const char* what) {
+  if (array == nullptr) return;
+  REQUIRE_TRUE(array->dataType() == reference->dataType(), 0, "%s: %s data type %s must equal the input data type %s",
+               opName, what, DataTypeUtils::asString(array->dataType()).c_str(),
+               DataTypeUtils::asString(reference->dataType()).c_str());
+}
+
+//////////////////////////////////////////////////////////////////////////
+CUSTOM_OP_IMPL(dropout, 1, 2, true, 1, 1) {
+  auto input = INPUT_VARIABLE(0);
+  NDArray* noise = block.width() > 1 ? INPUT_VARIABLE(1) : nullptr;
+  auto output = OUTPUT_VARIABLE(0);  // fully written: kept -> x, dropped -> 0
+  NDArray* mask = DROPOUT_MASK_OUTPUT();
+
+  const bool inverted = block.numB() > 0 && B_ARG(0);
+  const double keepProb = dropoutKeepProbability(T_ARG(0), inverted, "dropout");
+  dropoutRequireSameShape(input, output, "dropout", "output");
+  dropoutRequireSameShape(input, mask, "dropout", "mask");
+  dropoutRequireSameType(input, output, "dropout", "output");
+  dropoutRequireSameType(input, mask, "dropout", "mask");
+
+  helpers::dropOutFunctor(block.launchContext(), input, output, mask, dropoutNoiseShape(input, noise, "dropout"),
+                          INT_ARG(0), keepProb);
+  return Status::OK;
+}
+
+DECLARE_SHAPE_FN(dropout) { return dropoutForwardShapes(inputShape); }
+
+DECLARE_TYPES(dropout) {
   getOpDescriptor()
       ->setAllowedInputTypes(0, {ALL_FLOATS})
-      ->setAllowedInputTypes(1, {ALL_FLOATS,ALL_INTS})
-      ->setAllowedOutputTypes({ALL_FLOATS})
-      ->setSameMode(true);
+      ->setAllowedInputTypes(1, {ALL_FLOATS, ALL_INTS})
+      ->setAllowedOutputTypes({ALL_FLOATS});  // output/mask == input type: dropoutRequireSameType
 
   getOpDescriptor()->addTraits(OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
 }
 
 //////////////////////////////////////////////////////////////////////////
 CONFIGURABLE_OP_IMPL(dropout_bp, 3, 1, false, 1, 1) {
-  auto input = INPUT_VARIABLE(0);    // lookup param
+  auto input = INPUT_VARIABLE(0);
   auto mask = INPUT_VARIABLE(1);
-  auto gradOut = INPUT_VARIABLE(2);  // lookup param
-  bool inverted = block.numB() > 0 ? B_ARG(0) : false;
+  auto gradOut = INPUT_VARIABLE(2);
+  NDArray* noise = block.width() > 3 ? INPUT_VARIABLE(3) : nullptr;
+  auto output = OUTPUT_VARIABLE(0);  // fully written by the helper
 
-  NDArray* reduceShape = nullptr;         // this param is optional
-  auto output = OUTPUT_NULLIFIED(0);  //
+  const bool inverted = block.numB() > 0 && B_ARG(0);
+  const double keepProb = dropoutKeepProbability(T_ARG(0), inverted, "dropout_bp");
+  dropoutRequireSameShape(input, output, "dropout_bp", "gradient output");
+  dropoutRequireSameShape(input, gradOut, "dropout_bp", "gradOut");
+  dropoutRequireSameShape(input, mask, "dropout_bp", "mask");
+  REQUIRE_TRUE(gradOut->dataType() == output->dataType() && mask->dataType() == output->dataType(), 0,
+               "dropout_bp: gradOut (%s) and mask (%s) must have the gradient data type %s",
+               DataTypeUtils::asString(gradOut->dataType()).c_str(), DataTypeUtils::asString(mask->dataType()).c_str(),
+               DataTypeUtils::asString(output->dataType()).c_str());
+  dropoutNoiseShape(input, noise, "dropout_bp");  // validation only: the forward mask is already broadcast
 
-  int seed = INT_ARG(0);
-
-  double probValue = T_ARG(0);
-  if(inverted) {
-    probValue = 1 - probValue;
-  }
-
-
-  REQUIRE_TRUE((probValue > 0. && probValue <= 1.), 0, "dropout_bp: Probability should be with range 0 to 1.");
-  if (probValue == 1.0) {
-    float zero = 0.0f;
-    output->assign(zero);  // fill up output with 0
-    return Status::OK;
-  }
-
-  REQUIRE_TRUE(sd::ops::helpers::dropOutFunctorBP(block, input, gradOut, output, reduceShape, seed, probValue,
-                                                  mask) == sd::Status::OK,
-               0, "dropout_bp: Cannot backprop dropout.");
-
+  // y = x * mask  =>  dL/dx = dL/dy * mask; with keep == 1 nothing was dropped and dL/dx = dL/dy exactly.
+  helpers::dropOutFunctorBP(block.launchContext(), gradOut, keepProb >= 1.0 ? nullptr : mask, output);
   return Status::OK;
 }
 
 DECLARE_TYPES(dropout_bp) {
-
   getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS})->setAllowedOutputTypes({ALL_FLOATS});
 
   getOpDescriptor()->addTraits(OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_BACKWARD);
 }
 
 //////////////////////////////////////////////////////////////////////////
-CONFIGURABLE_OP_IMPL(alpha_dropout_bp, 2, 1, false, 4, 1) {
-  NDArray* input = INPUT_VARIABLE(0);    // lookup param
-  NDArray *mask = INPUT_VARIABLE(1);     // lookup param
-  NDArray* gradOut = INPUT_VARIABLE(2);  // lookup param
+CUSTOM_OP_IMPL(alpha_dropout, 1, 2, true, 4, 1) {
+  auto input = INPUT_VARIABLE(0);
+  NDArray* noise = block.width() > 1 ? INPUT_VARIABLE(1) : nullptr;
+  auto output = OUTPUT_VARIABLE(0);  // fully written: kept -> a*x + b, dropped -> a*alphaPrime + b
+  NDArray* mask = DROPOUT_MASK_OUTPUT();
 
-  NDArray* reduceShape = nullptr;        // this param is optional
-  NDArray* output = OUTPUT_VARIABLE(0);  //
+  const double keepProb = dropoutKeepProbability(T_ARG(0), false, "alpha_dropout");
+  dropoutRequireSameShape(input, output, "alpha_dropout", "output");
+  dropoutRequireSameShape(input, mask, "alpha_dropout", "mask");
+  dropoutRequireSameType(input, output, "alpha_dropout", "output");
+  dropoutRequireSameType(input, mask, "alpha_dropout", "mask");
 
-  if (block.width() > 2) reduceShape = INPUT_VARIABLE(2);
-
-  int seed = INT_ARG(0);
-
-  double probValue = T_ARG(0);
-  double alphaValue = T_ARG(1);
-  double alpha1Value = T_ARG(2);
-  double betaValue = T_ARG(3);
-
-  REQUIRE_TRUE(probValue > 0. && probValue <= 1., 0, "dropout_bp: Probability should be with range 0 to 1.");
-  if (probValue == 1.0) {
-    double zero = 0.0;
-    output->assign(zero);  // fill up output with 0
-    return Status::OK;
-  }
-
-  return helpers::alphaDropOutFunctorBP(block, input, gradOut, output, reduceShape, seed, probValue, alphaValue,
-                                        alpha1Value, betaValue, mask);
+  helpers::alphaDropOutFunctor(block.launchContext(), input, output, mask,
+                               dropoutNoiseShape(input, noise, "alpha_dropout"), INT_ARG(0), keepProb, T_ARG(1),
+                               T_ARG(2), T_ARG(3));
+  return Status::OK;
 }
+
+DECLARE_SHAPE_FN(alpha_dropout) { return dropoutForwardShapes(inputShape); }
+
+DECLARE_TYPES(alpha_dropout) {
+  getOpDescriptor()
+      ->setAllowedInputTypes(0, {ALL_FLOATS})
+      ->setAllowedInputTypes(1, {ALL_FLOATS, ALL_INTS})
+      ->setAllowedOutputTypes({ALL_FLOATS});  // output/mask == input type: dropoutRequireSameType
+
+  getOpDescriptor()->addTraits(OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_ACTIVATION);
+}
+
+//////////////////////////////////////////////////////////////////////////
+CONFIGURABLE_OP_IMPL(alpha_dropout_bp, 3, 1, false, 4, 1) {
+  auto input = INPUT_VARIABLE(0);
+  auto mask = INPUT_VARIABLE(1);
+  auto gradOut = INPUT_VARIABLE(2);
+  NDArray* noise = block.width() > 3 ? INPUT_VARIABLE(3) : nullptr;
+  auto output = OUTPUT_VARIABLE(0);  // fully written by the helper
+
+  const double keepProb = dropoutKeepProbability(T_ARG(0), false, "alpha_dropout_bp");
+  const double alpha = T_ARG(1);
+  dropoutRequireSameShape(input, output, "alpha_dropout_bp", "gradient output");
+  dropoutRequireSameShape(input, gradOut, "alpha_dropout_bp", "gradOut");
+  dropoutRequireSameShape(input, mask, "alpha_dropout_bp", "mask");
+  REQUIRE_TRUE(gradOut->dataType() == output->dataType() && mask->dataType() == output->dataType(), 0,
+               "alpha_dropout_bp: gradOut (%s) and mask (%s) must have the gradient data type %s",
+               DataTypeUtils::asString(gradOut->dataType()).c_str(), DataTypeUtils::asString(mask->dataType()).c_str(),
+               DataTypeUtils::asString(output->dataType()).c_str());
+  dropoutNoiseShape(input, noise, "alpha_dropout_bp");  // validation only: the forward mask is already broadcast
+
+  // y = mask ? a*x + b : a*alphaPrime + b  =>  dL/dx = a * dL/dy * mask; keep == 1: dL/dx = a * dL/dy.
+  helpers::alphaDropOutFunctorBP(block.launchContext(), gradOut, keepProb >= 1.0 ? nullptr : mask, output, alpha);
+  return Status::OK;
+}
+
 DECLARE_TYPES(alpha_dropout_bp) {
-  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS})->setSameMode(true);
-  getOpDescriptor()->addTraits(OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_ACTIVATION | OP_TRAIT_BACKWARD);
+  getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS, ALL_INTS})->setAllowedOutputTypes({ALL_FLOATS});
+  getOpDescriptor()->addTraits(OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_ACTIVATION |
+                               OP_TRAIT_BACKWARD);
 }
+
+#undef DROPOUT_MASK_OUTPUT
 }  // namespace ops
 }  // namespace sd
 

@@ -292,14 +292,10 @@ public class DspCreateOpFreezeTest {
             log.info("[MONOTONIC] step={} stepCount={} out={}", step, step + 1, val);
         }
 
-        // With fixed x, out = sum(mm) + pos_embed where pos_embed = sum(range(0, stepCount))
-        // = 0 + 1 + ... + step = step*(step+1)/2, which strictly increases.
-        // After the fix, out must be non-decreasing across the last 6 steps.
-        int decreases = 0;
-        for (int i = 1; i < outs.size(); i++) {
-            if (outs.get(i) < outs.get(i - 1) - 1e-3) decreases++;
-        }
-
+        // With x = ones, out = sum((1 + pos) * W) + pos = (1 + pos) * sum(W) + pos, where
+        // pos = sum(range(0, stepCount)) = stepCount * (stepCount - 1) / 2 rises every step.
+        // W is random, so out itself falls whenever sum(W) < -1: check it against the
+        // closed form, which a frozen or stale position fails either way.
         long distinctLate = outs.stream()
                 .map(v -> Math.round(v * 1e4))
                 .distinct()
@@ -308,8 +304,14 @@ public class DspCreateOpFreezeTest {
         assertTrue(distinctLate >= 3,
                 "POSITION_SIGNAL_FROZEN: expected at least 3 distinct replay outputs as " +
                         "stepCount changes, got " + distinctLate + ". outputs=" + outs);
-        assertTrue(decreases <= 1,  // Allow 1 for FP rounding
-                "POSITION_SIGNAL_NON_MONOTONIC: " + decreases + " decreases in position signal " +
-                        "(expected monotonic increase with stepCount). outputs=" + outs);
+        double weightSum = sd.getVariable("W").getArr().sumNumber().doubleValue();
+        for (int i = 0; i < outs.size(); i++) {
+            long stepCount = warmupSteps + i + 1;
+            double pos = stepCount * (stepCount - 1) / 2.0;
+            double expected = (1 + pos) * weightSum + pos;
+            assertEquals(expected, outs.get(i), 1e-4 * Math.max(1, Math.abs(expected)),
+                    "POSITION_SIGNAL_WRONG at stepCount=" + stepCount + " (sum(W)=" + weightSum +
+                            "). outputs=" + outs);
+        }
     }
 }

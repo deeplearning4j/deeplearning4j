@@ -87,7 +87,7 @@ struct IslandCaptureProfile {
 
   /**
    * When true, any slot classified as a host-callback (EXTERNAL_WORKSPACE
-   * trait or hasDynamicOutputSize()) is forced into its own gap.
+   * trait or requiresLiveHostExecution()) is forced into its own gap.
    */
   bool excludeHostCallback;
 
@@ -211,7 +211,8 @@ class SD_LIB_EXPORT IslandCapturePolicy {
    *      emit the excluded slot as its own capture=false gap, then start a
    *      new island for the slot after it.
    *   3. If a slot is not capturable (isCapturable() == false: control-flow
-   *      node, dynamic-output-size), treat it the same as an excluded slot.
+   *      node, requiresLiveHostExecution(): dynamic output size, host
+   *      readback, native host loop), treat it the same as an excluded slot.
    *
    * Empty ranges (begin == end) are never emitted.
    *

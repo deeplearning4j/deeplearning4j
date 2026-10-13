@@ -76,6 +76,9 @@ NDArray* AttentionWorkspace::getBuffer(const std::string& key,
                                         const std::vector<LongType>& shape,
                                         DataType dtype,
                                         LaunchContext* context) {
+  // The header defaults the context to nullptr: the buffer is created on (and its device work
+  // ordered by) the thread's default LaunchContext then, never a null one.
+  if (context == nullptr) context = LaunchContext::defaultContext();
   std::lock_guard<std::mutex> lock(mutex_);
   void* scope = getActiveScope();
   // The new buffer below is allocated on the current device, so it is looked up there too.

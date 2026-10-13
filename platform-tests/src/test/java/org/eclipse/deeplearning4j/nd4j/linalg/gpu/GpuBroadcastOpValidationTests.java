@@ -34,12 +34,12 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /**
  * GPU-specific validation tests for broadcasting operations.
- * Tests various broadcast scenarios on CUDA backend with cuDNN helper.
+ * Tests various broadcast scenarios on the CUDA backend. Builds with cuDNN may route add, subtract
+ * and multiply through its op-tensor helper; builds without it run the native CUDA kernels.
  *
  * @author Adam Gibson
  */
 @BackendTest(backends = {Backend.CUDA},
-             helpers = {"cudnn"},
              description = "GPU broadcast operation validation")
 public class GpuBroadcastOpValidationTests {
 
@@ -103,7 +103,7 @@ public class GpuBroadcastOpValidationTests {
 
         assertEquals(11.0, result.getDouble(0, 0), 1e-6);
         assertEquals(13.0, result.getDouble(0, 2), 1e-6);
-        assertEquals(27.0, result.getDouble(1, 0), 1e-6);
+        assertEquals(24.0, result.getDouble(1, 0), 1e-6);
         assertEquals(39.0, result.getDouble(2, 2), 1e-6);
     }
 
@@ -437,7 +437,7 @@ public class GpuBroadcastOpValidationTests {
     public void testChainedBroadcastOperations() {
         INDArray arr = Nd4j.create(new double[][] {{1, 2, 3}, {4, 5, 6}});
         INDArray vec1 = Nd4j.create(new double[] {10, 20, 30});
-        INDArray vec2 = Nd4j.create(new double[] {1, 2, 3}).reshape(2, 1);
+        INDArray vec2 = Nd4j.create(new double[] {1, 2}).reshape(2, 1);
 
         // (arr + row_vec) * col_vec
         INDArray result = arr.addRowVector(vec1).mulColumnVector(vec2);

@@ -9,37 +9,36 @@
 using namespace backward;
 #endif
 
-// Helper function to safely check if LaunchContext is initialized
-// Returns true if it's safe to use LaunchContext, false otherwise
-static bool isLaunchContextReady() {
-  // During early initialization (e.g., static initializers, before main()),
-  // LaunchContext may not be initialized yet. Attempting to use it can cause
-  // crashes. This function provides a safe check.
-  //
-  // Use LaunchContext::isInitialized() which checks if the contexts vector
-  // has been populated. This is the proper way to check if LaunchContext
-  // is ready to use.
-  return sd::LaunchContext::isInitialized();
-}
-
 // Safe helper function for setting error context in exception handlers
 // This should be used in ALL catch blocks in JNI code instead of directly
 // calling LaunchContext::defaultContext()->errorReference()
 void safeSetErrorContext(int errorCode, const char* errorMessage) {
-  if (isLaunchContextReady()) {
+  // The thread's error reference needs no LaunchContext and no device
+  // buffers. Gating on LaunchContext::isInitialized() dropped every error
+  // raised on a CUDA thread that had not yet run device work.
+  sd::ErrorReference* errorReference = nullptr;
+#ifdef __cpp_exceptions
+  try {
+    errorReference = sd::LaunchContext::currentErrorReference();
+  } catch (...) {
+    errorReference = nullptr;
+  }
+#else
+  errorReference = sd::LaunchContext::currentErrorReference();
+#endif
+  if (errorReference != nullptr) {
 #ifdef __cpp_exceptions
     try {
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(errorCode);
-      sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(errorMessage);
+      errorReference->setErrorCode(errorCode);
+      errorReference->setErrorMessage(errorMessage);
     } catch (...) {
       // If setting error context fails, just log to stderr
       // Don't let this cause another exception
       fprintf(stderr, "Warning: Failed to set error context (code=%d): %s\n", errorCode, errorMessage);
     }
 #else
-    // Exceptions disabled - direct call without try/catch
-    sd::LaunchContext::defaultContext()->errorReference()->setErrorCode(errorCode);
-    sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(errorMessage);
+    errorReference->setErrorCode(errorCode);
+    errorReference->setErrorMessage(errorMessage);
 #endif
   } else {
     // LaunchContext not ready - just log to stderr

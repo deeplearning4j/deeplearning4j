@@ -28,12 +28,14 @@ namespace ops {
 SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
 LegacyTransformSameOp::LegacyTransformSameOp() : LegacyOp(1) {
   this->getOpDescriptor()->allowInplace(true);
+  this->getOpDescriptor()->setSameMode(true);
   this->getOpDescriptor()->addTraits(
       OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
 }
 
 LegacyTransformSameOp::LegacyTransformSameOp(int opNum) : LegacyOp(1, opNum) {
   this->getOpDescriptor()->allowInplace(true);
+  this->getOpDescriptor()->setSameMode(true);
   this->getOpDescriptor()->addTraits(
       OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
 }
@@ -41,6 +43,7 @@ LegacyTransformSameOp::LegacyTransformSameOp(int opNum) : LegacyOp(1, opNum) {
 LegacyOp *LegacyTransformSameOp::clone() { return new LegacyTransformSameOp(this->_opNum); }
 
 Status LegacyTransformSameOp::validateAndExecute(Context &block) {
+  platforms::LegacyHelperScope helperPolicy(block);
   auto input = INPUT_VARIABLE(0);
   auto z = OUTPUT_VARIABLE(0);
 
@@ -56,6 +59,7 @@ Status LegacyTransformSameOp::validateAndExecute(Context &block) {
                                          z->specialBuffer(), z->specialShapeInfo(), extras.argumentsAsT(z->dataType()),
                                          nullptr, nullptr);
 
+  NDArray::registerSpecialUse({z}, {input});
   manager.synchronize();
   STORE_RESULT(*z);
   traceExecIfNeeded(block);

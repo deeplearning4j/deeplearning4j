@@ -122,6 +122,8 @@ void hashCode_(LaunchContext* context, NDArray& array, NDArray& result) {
                                    length, blockSize);
   DebugHelper::checkErrorCode(context->getCudaStream(),"lastStep failed");
 
+  // Record the scratch writes so the stream-ordered DataBuffer frees below wait for them.
+  NDArray::registerSpecialUse({tempA, tempB}, {});
   delete tempA;
   delete tempB;
   NDArray::registerSpecialUse({&result}, {&array});

@@ -31,8 +31,36 @@ namespace sd {
 namespace ops {
 namespace helpers {
 
+// Same window as the CPU helper (helpers/cpu/random_crop.cpp), bit for bit: the draws use the
+// context generator's root state with the node state reseeded to `seed`. Only the root is read,
+// and the root never advances, so the host value is current without a device read-back. The
+// window is derived on the host (random_crop is kept live under CUDA graph capture:
+// NativeDynamicShapePlan::readsGeneratorStateOnHost).
 template <typename T>
 static Status _randomCropFunctor(graph::Context& context, NDArray* input, NDArray* shape, NDArray* output, int seed) {
+  graph::RandomGenerator rngX(context.randomGenerator());
+  LongType last = shape->lengthOf() - 1;
+
+  rngX.setSeed(seed);
+  for (LongType e = 0; e < output->lengthOf(); ++e) {
+    T put = rngX.relativeT<T>(e, static_cast<T>(0), static_cast<T>(shape->e<LongType>(last)));
+    output->p(e, put);
+  }
+  LongType maxIndex = output->argMax();
+  LongType startPos = output->e<LongType>(maxIndex);
+  LongType lastDim = input->sizeAt(-1);
+  LongType pos = 0;
+  LongType width = startPos + shape->e<LongType>(last);
+  if (width >= lastDim) {
+    startPos -= (width - lastDim);
+    width = lastDim;
+  }
+
+  for (LongType i = 0; i < input->lengthOf(); i += lastDim) {
+    for (LongType k = startPos; k < width && pos < output->lengthOf(); k++) {
+      output->p(pos++, input->e<T>(i + k));
+    }
+  }
   return Status::OK;
 }
 

@@ -5,6 +5,7 @@
  ******************************************************************************/
 
 #include <memory/MultiBackendWorkspace.h>
+#include <system/common.h>
 
 #if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
 
@@ -30,6 +31,16 @@ bool isVulkan(const DeviceDescriptor& device) {
 
 bool isHost(const DeviceDescriptor& device) {
   return device.deviceType == DeviceType::CPU;
+}
+
+// Two Vulkan devices copy to each other only when they share memory; a CPU workspace copy
+// reaches every device.
+bool vulkanCopyRefused(const DeviceDescriptor& source, const DeviceDescriptor& target,
+                       std::string* reason) {
+  return isVulkan(source) && isVulkan(target) &&
+         source.deviceIndex != target.deviceIndex &&
+         !graph::VulkanExecutionStream::isCrossDeviceCopySupported(
+             source.deviceIndex, target.deviceIndex, reason);
 }
 
 void validateDescriptor(const DeviceDescriptor& device) {
@@ -129,6 +140,37 @@ void validateConfiguredSize(const MultiBackendWorkspaceConfig& config,
     THROW_EXCEPTION("MultiBackendWorkspace maximum size exceeded");
 }
 
+// The DEVICE allocations a Vulkan workspace offset counts, in allocation order.
+struct TokenRun {
+  std::vector<void*> tokens;
+  std::vector<sd::LongType> sizes;
+  sd::LongType bytes = 0;
+};
+
+// Every Vulkan DEVICE allocation is its own pool token, and scopeIn frees them all. scopeOut
+// resets the offset but keeps the scope's tokens, so when no DEVICE allocation has spilled
+// since the last scopeIn, the allocations the offset counts are the newest tokens: the
+// shortest suffix whose sizes add up to the offset. Callers check the spill size first.
+TokenRun liveTokens(const std::vector<void*>& tokens, sd::LongType offset,
+                    int deviceId) {
+  TokenRun run;
+  size_t first = tokens.size();
+  while (run.bytes < offset && first > 0) {
+    --first;
+    const sd::LongType bytes = allocationBytes(tokens[first], deviceId);
+    if (bytes <= 0)
+      THROW_EXCEPTION("Vulkan MultiBackendWorkspace allocation token has invalid size");
+    run.bytes = checkedAdd(run.bytes, bytes,
+                           "Vulkan MultiBackendWorkspace allocation size overflow");
+    run.sizes.push_back(bytes);
+  }
+  if (run.bytes != offset)
+    THROW_EXCEPTION("Vulkan MultiBackendWorkspace allocations do not match its offset");
+  run.tokens.assign(tokens.begin() + first, tokens.end());
+  std::reverse(run.sizes.begin(), run.sizes.end());
+  return run;
+}
+
 }  // namespace
 
 MultiBackendWorkspace::MultiBackendWorkspace(
@@ -171,6 +213,7 @@ MultiBackendWorkspace::~MultiBackendWorkspace() {
   try {
     destroy();
   } catch (...) {
+    safeSetErrorContext(1, "Vulkan MultiBackendWorkspace: destroying the workspace failed with an unknown exception");
     std::lock_guard<std::mutex> lock(_mutex);
     for (auto& entry : _deviceAllocations) {
       if (entry.second.isOwned && entry.second.workspace != nullptr) {
@@ -202,6 +245,7 @@ MultiBackendWorkspace& MultiBackendWorkspace::operator=(
   try {
     destroy();
   } catch (...) {
+    safeSetErrorContext(1, "Vulkan MultiBackendWorkspace: destroying the previous workspace during move assignment failed with an unknown exception");
     std::lock_guard<std::mutex> lock(_mutex);
     for (auto& entry : _deviceAllocations) {
       if (entry.second.isOwned && entry.second.workspace != nullptr)
@@ -245,7 +289,17 @@ void MultiBackendWorkspace::initDeviceWorkspace(
   DeviceAllocation allocation;
   allocation.workspace =
       new Workspace(isVulkan(device) ? size : 0, size, isHost(device));
-  allocation.coherenceState = CoherenceState::EXCLUSIVE;
+  // A fresh region holds none of the data: while another device holds a valid
+  // copy it must be filled by a transfer before it is valid.
+  bool validElsewhere = false;
+  for (const auto& entry : _deviceAllocations)
+    if (entry.first != device &&
+        entry.second.coherenceState != CoherenceState::INVALID) {
+      validElsewhere = true;
+      break;
+    }
+  allocation.coherenceState =
+      validElsewhere ? CoherenceState::INVALID : CoherenceState::EXCLUSIVE;
   allocation.version = _globalVersion.load();
   allocation.isOwned = true;
   _deviceAllocations[device] = allocation;
@@ -293,7 +347,12 @@ bool MultiBackendWorkspace::hasDeviceAllocation(
 }
 
 void* MultiBackendWorkspace::allocateBytes(sd::LongType numBytes) {
-  return allocateBytes(_primaryDevice, numBytes);
+  DeviceDescriptor primary;
+  {
+    std::lock_guard<std::mutex> lock(_mutex);
+    primary = _primaryDevice;
+  }
+  return allocateBytes(primary, numBytes);
 }
 
 void* MultiBackendWorkspace::allocateBytes(
@@ -341,14 +400,34 @@ void* MultiBackendWorkspace::allocateBytes(
                        "MultiBackendWorkspace HOST size overflow")
           : workspace->getCurrentSecondarySize();
   CurrentDeviceGuard guard(device);
-  if (requiredDevice > workspace->getCurrentSize() ||
-      requiredHost > workspace->getCurrentSecondarySize())
-    workspace->expandTo(requiredDevice, requiredHost);
+  // Growing the HOST region reallocates it without copying, so a region that holds
+  // allocations is never grown here: the allocation spills instead, and the next scopeIn
+  // sizes the region for the whole cycle. DEVICE capacity is only accounting.
+  const bool growDevice = requiredDevice > workspace->getCurrentSize();
+  const bool growHost = requiredHost > workspace->getCurrentSecondarySize() &&
+                        workspace->getCurrentSecondaryOffset() == 0;
+  if (growDevice || growHost)
+    workspace->expandTo(growDevice ? requiredDevice : 0, growHost ? requiredHost : 0);
   void* ptr = workspace->allocateBytes(type, numBytes);
   ++_totalAllocations;
-  it->second.coherenceState = CoherenceState::EXCLUSIVE;
   it->second.version = ++_globalVersion;
-  invalidateOtherDevices(device);
+  if (!_config.crossDeviceMirroring) {
+    // This device holds the only valid copy
+    it->second.coherenceState = CoherenceState::EXCLUSIVE;
+    invalidateOtherDevices(device);
+  } else {
+    // Mirroring keeps the other copies valid, so none may claim sole ownership:
+    // every valid copy is SHARED, and this one is EXCLUSIVE only when no other is.
+    bool shared = false;
+    for (auto& entry : _deviceAllocations)
+      if (entry.first != device &&
+          entry.second.coherenceState != CoherenceState::INVALID) {
+        entry.second.coherenceState = CoherenceState::SHARED;
+        shared = true;
+      }
+    it->second.coherenceState =
+        shared ? CoherenceState::SHARED : CoherenceState::EXCLUSIVE;
+  }
   return ptr;
 }
 
@@ -367,8 +446,11 @@ void MultiBackendWorkspace::ensureWorkspaceOnDevice(
 
 void MultiBackendWorkspace::scopeIn() {
   std::lock_guard<std::mutex> lock(_mutex);
-  ++_scopeDepth;
   _scopeActive = true;
+  // Only the outermost scope recycles the workspaces. A nested scope runs while
+  // the outer scope's allocations are live: scopeIn releases every DEVICE token
+  // and may regrow the HOST region, which would free or move memory in use.
+  if (++_scopeDepth > 1) return;
   for (auto& entry : _deviceAllocations) {
     CurrentDeviceGuard guard(entry.first);
     if (entry.second.workspace != nullptr) entry.second.workspace->scopeIn();
@@ -378,7 +460,10 @@ void MultiBackendWorkspace::scopeIn() {
 void MultiBackendWorkspace::scopeOut() {
   std::lock_guard<std::mutex> lock(_mutex);
   if (_scopeDepth > 0) --_scopeDepth;
-  if (_scopeDepth == 0) _scopeActive = false;
+  // Leaving a nested scope keeps the outer scope's allocations: only the
+  // outermost exit resets the offsets.
+  if (_scopeDepth != 0) return;
+  _scopeActive = false;
   for (auto& entry : _deviceAllocations) {
     CurrentDeviceGuard guard(entry.first);
     if (entry.second.workspace != nullptr) entry.second.workspace->scopeOut();
@@ -398,6 +483,16 @@ void MultiBackendWorkspace::setCoherenceState(
   std::lock_guard<std::mutex> lock(_mutex);
   auto it = _deviceAllocations.find(device);
   if (it != _deviceAllocations.end()) it->second.coherenceState = state;
+}
+
+void MultiBackendWorkspace::setCrossDeviceMirroring(bool enabled) {
+  std::lock_guard<std::mutex> lock(_mutex);
+  _config.crossDeviceMirroring = enabled;
+}
+
+bool MultiBackendWorkspace::isCrossDeviceMirroring() const {
+  std::lock_guard<std::mutex> lock(_mutex);
+  return _config.crossDeviceMirroring;
 }
 
 void MultiBackendWorkspace::markModified(const DeviceDescriptor& device) {
@@ -434,9 +529,25 @@ void MultiBackendWorkspace::transferTo(
   if (source == target) return;
 
   std::scoped_lock<std::mutex, std::mutex> lock(_transferMutex, _mutex);
+  transferToLocked(source, target);
+}
+
+void MultiBackendWorkspace::transferToLocked(
+    const DeviceDescriptor& source, const DeviceDescriptor& target) {
   auto srcIt = _deviceAllocations.find(source);
   if (srcIt == _deviceAllocations.end() || srcIt->second.workspace == nullptr)
     THROW_EXCEPTION("Source device has no workspace allocation");
+  // An allocation elsewhere invalidated this copy; mirroring it would overwrite newer data.
+  if (srcIt->second.coherenceState == CoherenceState::INVALID)
+    THROW_EXCEPTION("MultiBackendWorkspace transfer source holds no valid copy");
+  // Refused before anything changes: the copy itself would fail after the target was
+  // created or extended.
+  std::string peerReason;
+  if (vulkanCopyRefused(source, target, &peerReason)) {
+    const std::string message =
+        "Vulkan MultiBackendWorkspace cross-device copy is unsupported: " + peerReason;
+    THROW_EXCEPTION(message.c_str());
+  }
 
   Workspace* src = srcIt->second.workspace;
   if (src->getSpilledSize() > 0 ||
@@ -446,118 +557,168 @@ void MultiBackendWorkspace::transferTo(
   const sd::LongType hostBytes = src->getCurrentSecondaryOffset();
   if (hostBytes > 0 && src->getHostPointer() == nullptr)
     THROW_EXCEPTION("MultiBackendWorkspace HOST mirror pointer is null");
+  const TokenRun srcRun =
+      isVulkan(source) ? liveTokens(src->snapshotPrimaryAllocations(),
+                                    src->getCurrentOffset(), source.deviceIndex)
+                       : TokenRun();
 
-  const auto srcTokens =
-      isVulkan(source) ? src->snapshotPrimaryAllocations()
-                       : std::vector<void*>();
-  sd::LongType sourceDeviceBytes = 0;
-  const auto srcTokenSizes =
-      isVulkan(source)
-          ? tokenSizes(srcTokens, source.deviceIndex, &sourceDeviceBytes)
-          : std::vector<sd::LongType>();
-  const sd::LongType mirrorBytes =
-      checkedAdd(hostBytes, sourceDeviceBytes,
-                 "MultiBackendWorkspace mirror size overflow");
-  validateConfiguredSize(_config, mirrorBytes);
+  // Target layout, per the transferTo contract in MultiBackendWorkspace.h: CPU HOST
+  // offset k and byte k of the Vulkan DEVICE allocations, concatenated in allocation
+  // order, hold the same allocation. A Vulkan target mirrors the source DEVICE
+  // allocations (a CPU source's HOST region) into its DEVICE allocations and a Vulkan
+  // source's HOST region into its HOST region; a CPU target mirrors a Vulkan source's
+  // DEVICE allocations into its HOST region. Vulkan HOST allocations have no CPU
+  // counterpart.
+  if (isVulkan(source) && isHost(target) && hostBytes > 0)
+    THROW_EXCEPTION("MultiBackendWorkspace cannot mirror Vulkan HOST allocations onto a CPU workspace");
+  const sd::LongType targetDeviceBytes =
+      isVulkan(target) ? (isVulkan(source) ? srcRun.bytes : hostBytes) : 0;
+  const sd::LongType targetHostBytes =
+      isVulkan(target) ? (isVulkan(source) ? hostBytes : 0) : srcRun.bytes;
+  validateConfiguredSize(
+      _config, checkedAdd(targetDeviceBytes, targetHostBytes,
+                          "MultiBackendWorkspace mirror size overflow"));
+  // A created or grown target region takes the capacity of the source region it mirrors.
+  const sd::LongType deviceCapacity =
+      isVulkan(target) ? (isVulkan(source) ? src->getCurrentSize()
+                                           : src->getCurrentSecondarySize())
+                       : 0;
+  const sd::LongType hostCapacity =
+      isVulkan(target)
+          ? (isVulkan(source) ? src->getCurrentSecondarySize() : 0)
+          : src->getCurrentSize();
 
-  const sd::LongType required =
-      isHost(target) ? mirrorBytes
-                     : std::max(src->getCurrentSize(),
-                                src->getCurrentSecondarySize());
-  initDeviceWorkspace(target, required);
+  // Every target layout is checked before anything changes. A target prefix that is a
+  // prefix of the mirrored layout (empty, or an earlier mirror of a source that has grown
+  // since) is extended; any other layout is refused.
+  auto existing = _deviceAllocations.find(target);
+  Workspace* current =
+      existing == _deviceAllocations.end() ? nullptr : existing->second.workspace;
+  // A target spill lies outside the mirrored layout, and a spilled DEVICE token would make
+  // the tokens the offset counts impossible to tell apart.
+  if (current != nullptr &&
+      (current->getSpilledSize() > 0 || current->getSpilledSecondarySize() > 0))
+    THROW_EXCEPTION("MultiBackendWorkspace mirror target holds spilled allocations");
+  TokenRun dstRun =
+      current != nullptr && isVulkan(target)
+          ? liveTokens(current->snapshotPrimaryAllocations(),
+                       current->getCurrentOffset(), target.deviceIndex)
+          : TokenRun();
+  std::vector<sd::LongType> missingTokens;
+  if (isVulkan(source) && isVulkan(target)) {
+    if (dstRun.sizes.size() > srcRun.sizes.size() ||
+        !std::equal(dstRun.sizes.begin(), dstRun.sizes.end(),
+                    srcRun.sizes.begin()))
+      THROW_EXCEPTION("Vulkan mirror allocation layout does not match source");
+    missingTokens.assign(srcRun.sizes.begin() + dstRun.sizes.size(),
+                         srcRun.sizes.end());
+  } else if (isVulkan(target)) {
+    if (dstRun.bytes > hostBytes)
+      THROW_EXCEPTION("Vulkan mirror allocation layout does not match CPU source");
+    if (dstRun.bytes < hostBytes)
+      missingTokens.push_back(hostBytes - dstRun.bytes);
+  }
+  if (current == nullptr) {
+    initDeviceWorkspace(target,
+                        std::max({deviceCapacity, hostCapacity, targetDeviceBytes,
+                                  targetHostBytes, _config.initialSize}));
+  } else {
+    // Growing the HOST region reallocates it without copying, which would leave its
+    // allocations pointing at freed memory, so only an empty HOST region may grow.
+    // DEVICE capacity is only accounting: every DEVICE allocation is its own token.
+    const sd::LongType reservedHost = current->getCurrentSecondaryOffset();
+    if (reservedHost > targetHostBytes)
+      THROW_EXCEPTION("HOST mirror allocation layout does not match source");
+    const bool growDevice = targetDeviceBytes > current->getCurrentSize();
+    const bool growHost = targetHostBytes > current->getCurrentSecondarySize();
+    if (growHost && reservedHost > 0)
+      THROW_EXCEPTION("MultiBackendWorkspace mirror target is smaller than the source layout");
+    if (growDevice || growHost) {
+      CurrentDeviceGuard guard(target);
+      current->expandTo(growDevice ? std::max(targetDeviceBytes, deviceCapacity) : 0,
+                        growHost ? std::max(targetHostBytes, hostCapacity) : 0);
+    }
+  }
+
+  // initDeviceWorkspace may have inserted into the map, which invalidates iterators.
+  srcIt = _deviceAllocations.find(source);
   auto dstIt = _deviceAllocations.find(target);
   Workspace* dst = dstIt->second.workspace;
-
-  auto dstTokens =
-      isVulkan(target) ? dst->snapshotPrimaryAllocations()
-                       : std::vector<void*>();
-  if (isVulkan(source) && isVulkan(target)) {
-    if (dstTokens.empty()) {
-      CurrentDeviceGuard guard(target);
-      for (sd::LongType bytes : srcTokenSizes)
-        dst->allocateBytes(MemoryType::DEVICE, bytes);
-      dstTokens = dst->snapshotPrimaryAllocations();
-    }
-  } else if (isHost(source) && isVulkan(target) && hostBytes > 0 &&
-             dstTokens.empty()) {
-    CurrentDeviceGuard guard(target);
-    dst->allocateBytes(MemoryType::DEVICE, hostBytes);
-    dstTokens = dst->snapshotPrimaryAllocations();
-  }
-
-  std::vector<sd::LongType> dstTokenSizes;
-  sd::LongType targetDeviceBytes = 0;
-  if (isVulkan(target))
-    dstTokenSizes =
-        tokenSizes(dstTokens, target.deviceIndex, &targetDeviceBytes);
-
-  if (isVulkan(source) && isVulkan(target)) {
-    if (dstTokenSizes != srcTokenSizes)
-      THROW_EXCEPTION("Vulkan mirror allocation layout does not match source");
-  } else if (isHost(source) && isVulkan(target) &&
-             targetDeviceBytes != hostBytes) {
-    THROW_EXCEPTION("Vulkan mirror allocation layout does not match CPU source");
-  }
-
   unsigned char* targetHost =
       static_cast<unsigned char*>(dst->getHostPointer());
-  const sd::LongType targetHostBytes =
-      isHost(target) ? mirrorBytes : hostBytes;
-  if (targetHostBytes > 0) {
-    if (targetHost == nullptr)
-      THROW_EXCEPTION("MultiBackendWorkspace HOST mirror pointer is null");
-    const sd::LongType targetOffset = dst->getCurrentSecondaryOffset();
-    if (targetOffset == 0) {
-      void* base = dst->allocateBytes(MemoryType::HOST, targetHostBytes);
-      if (base != targetHost)
-        THROW_EXCEPTION("HOST mirror requires contiguous workspace storage");
-    } else if (targetOffset != targetHostBytes) {
-      THROW_EXCEPTION("HOST mirror allocation layout does not match source");
-    }
-  }
+  const sd::LongType targetHostOffset = dst->getCurrentSecondaryOffset();
+  if (targetHostBytes > 0 && targetHost == nullptr)
+    THROW_EXCEPTION("MultiBackendWorkspace HOST mirror pointer is null");
 
-  // All token ownership, exact sizes, aggregate sizes, and host layouts are
-  // validated before the first host mutation or Vulkan copy submission.
-  if (hostBytes > 0)
-    std::memcpy(targetHost, src->getHostPointer(),
-                static_cast<size_t>(hostBytes));
-
+  // Drain the producers of the source and the consumers of the target before
+  // the first host write or copy submission.
   if (isVulkan(source)) synchronizeVulkan(source.deviceIndex);
   if (isVulkan(target)) synchronizeVulkan(target.deviceIndex);
 
+  if (!missingTokens.empty()) {
+    CurrentDeviceGuard guard(target);
+    for (sd::LongType bytes : missingTokens)
+      dst->allocateBytes(MemoryType::DEVICE, bytes);
+    dstRun = liveTokens(dst->snapshotPrimaryAllocations(),
+                        dst->getCurrentOffset(), target.deviceIndex);
+  }
+  // The extended target must now hold exactly the mirrored layout.
+  if (isVulkan(target) &&
+      (isVulkan(source) ? dstRun.sizes != srcRun.sizes
+                        : dstRun.bytes != hostBytes))
+    THROW_EXCEPTION("Vulkan mirror allocation layout does not match source");
+  if (targetHostOffset < targetHostBytes) {
+    void* next = dst->allocateBytes(MemoryType::HOST,
+                                    targetHostBytes - targetHostOffset);
+    if (next != targetHost + targetHostOffset)
+      THROW_EXCEPTION("HOST mirror requires contiguous workspace storage");
+  }
+  // A failed copy leaves partial data: the target holds no valid copy until every byte moved.
+  dstIt->second.coherenceState = CoherenceState::INVALID;
+
+  // Test-only fault injection: fail here, before any byte moves, so the source (untouched
+  // above) keeps whatever coherence state it already had and the target stays INVALID.
+  if (_failNextTransfer.exchange(false)) {
+    THROW_EXCEPTION("MultiBackendWorkspace test-injected transfer failure");
+  }
+
+  if (isVulkan(source) && isVulkan(target) && hostBytes > 0)
+    std::memcpy(targetHost, src->getHostPointer(),
+                static_cast<size_t>(hostBytes));
+
   if (isVulkan(source)) {
-    sd::LongType deviceOffset = hostBytes;
-    for (size_t i = 0; i < srcTokens.size(); ++i) {
+    sd::LongType deviceOffset = 0;
+    auto* stream = copyStream(isVulkan(target) ? target.deviceIndex
+                                               : source.deviceIndex);
+    const int direction = isVulkan(target) ? 3 : 2;
+    for (size_t i = 0; i < srcRun.tokens.size(); ++i) {
       void* targetPointer =
           isVulkan(target)
-              ? dstTokens[i]
+              ? dstRun.tokens[i]
               : static_cast<void*>(targetHost + deviceOffset);
-      auto* stream = copyStream(isVulkan(target) ? target.deviceIndex
-                                                 : source.deviceIndex);
-      const int direction = isVulkan(target) ? 3 : 2;
       if (!stream->enqueueCopy(
-              targetPointer, srcTokens[i],
-              static_cast<VkDeviceSize>(srcTokenSizes[i]), direction))
+              targetPointer, srcRun.tokens[i],
+              static_cast<VkDeviceSize>(srcRun.sizes[i]), direction))
         THROW_EXCEPTION("Vulkan MultiBackendWorkspace copy submission failed");
       if (!stream->synchronize())
         THROW_EXCEPTION("Vulkan MultiBackendWorkspace copy synchronization failed");
       deviceOffset =
-          checkedAdd(deviceOffset, srcTokenSizes[i],
+          checkedAdd(deviceOffset, srcRun.sizes[i],
                      "MultiBackendWorkspace mirror offset overflow");
     }
-  } else if (isVulkan(target) && hostBytes > 0) {
+  } else if (hostBytes > 0) {
     sd::LongType hostOffset = 0;
     auto* stream = copyStream(target.deviceIndex);
-    for (size_t i = 0; i < dstTokens.size(); ++i) {
+    for (size_t i = 0; i < dstRun.tokens.size(); ++i) {
       if (!stream->enqueueCopy(
-              dstTokens[i],
+              dstRun.tokens[i],
               static_cast<unsigned char*>(src->getHostPointer()) + hostOffset,
-              static_cast<VkDeviceSize>(dstTokenSizes[i]), 1))
+              static_cast<VkDeviceSize>(dstRun.sizes[i]), 1))
         THROW_EXCEPTION("CPU to Vulkan workspace copy submission failed");
       if (!stream->synchronize())
         THROW_EXCEPTION("CPU to Vulkan workspace copy synchronization failed");
       hostOffset =
-          checkedAdd(hostOffset, dstTokenSizes[i],
+          checkedAdd(hostOffset, dstRun.sizes[i],
                      "MultiBackendWorkspace mirror offset overflow");
     }
   }
@@ -570,29 +731,42 @@ void MultiBackendWorkspace::transferTo(
 
 void MultiBackendWorkspace::ensureValidOn(
     const DeviceDescriptor& device) {
+  validateDescriptor(device);
+  // Both locks are held across the source choice and the copy, so the chosen
+  // source cannot be invalidated in between.
+  std::scoped_lock<std::mutex, std::mutex> lock(_transferMutex, _mutex);
+  auto it = _deviceAllocations.find(device);
+  if (it != _deviceAllocations.end() &&
+      it->second.coherenceState != CoherenceState::INVALID)
+    return;
   DeviceDescriptor source;
   bool found = false;
-  {
-    std::lock_guard<std::mutex> lock(_mutex);
-    auto it = _deviceAllocations.find(device);
-    if (it != _deviceAllocations.end() &&
-        it->second.coherenceState != CoherenceState::INVALID)
-      return;
-    sd::LongType highestVersion = std::numeric_limits<sd::LongType>::min();
-    for (const auto& entry : _deviceAllocations) {
-      if (entry.first != device &&
-          entry.second.coherenceState != CoherenceState::INVALID &&
-          (!found || entry.second.version > highestVersion)) {
-        source = entry.first;
-        highestVersion = entry.second.version;
-        found = true;
-      }
+  bool sourceReachable = false;
+  sd::LongType highestVersion = std::numeric_limits<sd::LongType>::min();
+  for (const auto& entry : _deviceAllocations) {
+    if (entry.first == device || entry.second.workspace == nullptr ||
+        entry.second.coherenceState == CoherenceState::INVALID)
+      continue;
+    // The newest copy wins; between copies of the same version, one that can reach the
+    // device does. transferToLocked refuses a newest copy that cannot.
+    const bool reachable = !vulkanCopyRefused(entry.first, device, nullptr);
+    if (!found || entry.second.version > highestVersion ||
+        (entry.second.version == highestVersion && reachable && !sourceReachable)) {
+      source = entry.first;
+      highestVersion = entry.second.version;
+      sourceReachable = reachable;
+      found = true;
     }
   }
-  if (found)
-    transferTo(source, device);
-  else
-    ensureWorkspaceOnDevice(device, _config.initialSize);
+  if (found) {
+    transferToLocked(source, device);
+    return;
+  }
+  // Only a workspace that holds nothing yet may start fresh; otherwise every copy was
+  // invalidated and an empty workspace would pass for the lost data.
+  if (!_deviceAllocations.empty())
+    THROW_EXCEPTION("MultiBackendWorkspace has no valid copy to restore");
+  initDeviceWorkspace(device, _config.initialSize);
 }
 
 void MultiBackendWorkspace::syncDevice(const DeviceDescriptor& device) {
@@ -642,7 +816,12 @@ sd::LongType MultiBackendWorkspace::getAllocatedSizeOnDevice(
 }
 
 sd::LongType MultiBackendWorkspace::getCurrentOffset() const {
-  return getCurrentOffsetOnDevice(_primaryDevice);
+  DeviceDescriptor primary;
+  {
+    std::lock_guard<std::mutex> lock(_mutex);
+    primary = _primaryDevice;
+  }
+  return getCurrentOffsetOnDevice(primary);
 }
 
 sd::LongType MultiBackendWorkspace::getCurrentOffsetOnDevice(
@@ -749,9 +928,20 @@ void mbwSetCoherenceState(MultiBackendWorkspaceHandle h, int t, int i, int s) {
     h->setCoherenceState(DeviceDescriptor(static_cast<DeviceType>(t), i),
                          static_cast<CoherenceState>(s));
 }
+void mbwSetCrossDeviceMirroring(MultiBackendWorkspaceHandle h, bool enabled) {
+  if (h != nullptr) h->setCrossDeviceMirroring(enabled);
+}
 void mbwMarkModified(MultiBackendWorkspaceHandle h, int t, int i) {
   if (h != nullptr)
     h->markModified(DeviceDescriptor(static_cast<DeviceType>(t), i));
+}
+void mbwInvalidateDevice(MultiBackendWorkspaceHandle h, int t, int i) {
+  if (h != nullptr)
+    h->invalidateDevice(DeviceDescriptor(static_cast<DeviceType>(t), i));
+}
+void mbwInvalidateAllExcept(MultiBackendWorkspaceHandle h, int t, int i) {
+  if (h != nullptr)
+    h->invalidateAllExcept(DeviceDescriptor(static_cast<DeviceType>(t), i));
 }
 void mbwTransferTo(MultiBackendWorkspaceHandle h, int st, int si, int dt, int di) {
   if (h != nullptr)
@@ -761,6 +951,16 @@ void mbwTransferTo(MultiBackendWorkspaceHandle h, int st, int si, int dt, int di
 void mbwEnsureValidOn(MultiBackendWorkspaceHandle h, int t, int i) {
   if (h != nullptr)
     h->ensureValidOn(DeviceDescriptor(static_cast<DeviceType>(t), i));
+}
+void mbwSetFailNextTransfer(MultiBackendWorkspaceHandle h, bool fail) {
+  if (h != nullptr)
+    h->setFailNextTransfer(fail);
+}
+void mbwEnsureWorkspaceOnDevice(MultiBackendWorkspaceHandle h, int t, int i,
+                                sd::LongType minSize) {
+  if (h != nullptr)
+    h->ensureWorkspaceOnDevice(DeviceDescriptor(static_cast<DeviceType>(t), i),
+                               minSize);
 }
 sd::LongType mbwGetTotalAllocatedSize(MultiBackendWorkspaceHandle h) {
   return h == nullptr ? 0 : h->getTotalAllocatedSize();
@@ -774,6 +974,13 @@ sd::LongType mbwGetAllocatedSizeOnDevice(MultiBackendWorkspaceHandle h, int t,
 }
 sd::LongType mbwGetCurrentOffset(MultiBackendWorkspaceHandle h) {
   return h == nullptr ? 0 : h->getCurrentOffset();
+}
+sd::LongType mbwGetCurrentOffsetOnDevice(MultiBackendWorkspaceHandle h, int t,
+                                         int i) {
+  return h == nullptr
+             ? 0
+             : h->getCurrentOffsetOnDevice(
+                   DeviceDescriptor(static_cast<DeviceType>(t), i));
 }
 void mbwReleaseOnDevice(MultiBackendWorkspaceHandle h, int t, int i) {
   if (h != nullptr)

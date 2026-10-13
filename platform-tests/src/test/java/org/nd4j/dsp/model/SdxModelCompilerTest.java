@@ -27,6 +27,37 @@ class SdxModelCompilerTest {
     Path temporary;
 
     @Test
+    void samplerConfigurationIsExplicitAndRejectsInvalidContracts() throws Exception {
+        Path config = temporary.resolve("sampler.properties");
+        String valid = "count=1\nsampler.0.dtype=FLOAT\nsampler.0.vocab=300\n"
+                + "sampler.0.session=true\nsampler.0.stages=true\nsampler.0.mask=true\n";
+        Files.writeString(config, valid);
+        assertEquals(1, SdxVulkanSamplerCompiler.loadSpecs(config).size());
+        Files.writeString(config, valid.replace("mask=true", "mask=tru"));
+        assertThrows(IllegalArgumentException.class, () -> SdxVulkanSamplerCompiler.loadSpecs(config));
+        Files.writeString(config, valid.replace("dtype=FLOAT", "dtype=INT"));
+        assertThrows(IllegalArgumentException.class, () -> SdxVulkanSamplerCompiler.loadSpecs(config));
+        Files.writeString(config, "count=0\n");
+        assertThrows(IOException.class, () -> SdxVulkanSamplerCompiler.loadSpecs(config));
+    }
+
+    @Test
+    void rejectsOldVulkanAbiBeforeImmutablePublication() throws Exception {
+        Path source = createSourceSdz(temporary.resolve("old-vulkan-source.sdz"));
+        Path artifact = temporary.resolve("old-vulkan");
+        writeVulkanArtifact(artifact);
+        Path metadata = artifact.resolve("spv_0123456789abcdef.meta");
+        Files.writeString(metadata, Files.readString(metadata).replace(
+                "cacheAbi=vulkan-spirv-disk-cache-v4", "cacheAbi=vulkan-spirv-disk-cache-v3"));
+        SdxModelCache cache = new SdxModelCache(temporary.resolve("old-vulkan-cache"));
+        IOException rejected = assertThrows(IOException.class, () -> new SdxModelCompiler(cache).compile(
+                source, SdxTargetProfile.ANDROID_ARM64_VULKAN,
+                SdxModelCompiler.preparedArtifact(artifact, "old-vulkan-test", "1")));
+        assertTrue(rejected.getMessage().contains("cache ABI"), rejected.getMessage());
+        assertTrue(cache.inventory(SdxTargetProfile.ANDROID_ARM64_VULKAN).entries().isEmpty());
+    }
+
+    @Test
     void generatedSdzAdmissionMovesOnceAndReusesContentAddressedSource() throws Exception {
         SdxModelCache cache = new SdxModelCache(temporary.resolve("generated-cache"));
         Path generated = createSourceSdz(temporary.resolve("generated.sdz"));
@@ -627,7 +658,7 @@ class SdxModelCompilerTest {
         Files.write(module, spirv);
         Files.writeString(
                 output.resolve("spv_0123456789abcdef.meta"),
-                "cacheAbi=vulkan-spirv-disk-cache-v2\n"
+                "cacheAbi=vulkan-spirv-disk-cache-v4\n"
                         + "descriptorBindings=0\n"
                         + "spirvWords=5\n");
     }

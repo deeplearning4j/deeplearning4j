@@ -61,7 +61,7 @@ cd /home/agibsonccc/Documents/GitHub/deeplearning4j/platform-tests && \
   2>&1 | tee /tmp/dsp-concurrent-plan-sharing.log
 ```
 
-**Step 3: Full DSP core batch** (last known good: 1590 tests, 0 failures, 0 errors, 0 skipped)
+**Step 3: Full DSP core batch** (last known good, CUDA 2026-10-12: 1358 tests, 0 failures, 0 errors, 1 opt-in skip closed by the five staging-fault runs in AGENTS.md)
 ```bash
 cd /home/agibsonccc/Documents/GitHub/deeplearning4j/platform-tests && \
   /home/agibsonccc/dev-apps/mvn/bin/mvn test -Dbackend.artifactId=nd4j-cuda-12.9 \

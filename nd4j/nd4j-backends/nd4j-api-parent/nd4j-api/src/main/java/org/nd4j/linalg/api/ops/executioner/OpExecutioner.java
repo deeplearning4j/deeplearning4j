@@ -258,6 +258,14 @@ public interface OpExecutioner {
     void setProfilingConfig(ProfilerConfig config);
 
     /**
+     * This method returns the profiling configuration currently in effect. setProfilingMode
+     * replaces it as well, so this is the one to consult for which checks are on.
+     *
+     * @return
+     */
+    ProfilerConfig getProfilingConfig();
+
+    /**
      * Ths method returns current profiling
      *
      * @return

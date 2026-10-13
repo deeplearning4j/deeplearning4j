@@ -26,6 +26,7 @@
 #endif
 
 #include <helpers/ConstantTadHelper.h>
+#include <system/common.h>
 #include <legacy/NativeOps.h>
 #include <ops/declarable/OpRegistrator.h>
 

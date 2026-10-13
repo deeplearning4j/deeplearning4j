@@ -24,9 +24,14 @@ import lombok.Builder;
 import lombok.extern.slf4j.Slf4j;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.common.base.Preconditions;
 import org.nd4j.imports.NoOpNameFoundException;
+import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.factory.Nd4j;
 
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 
@@ -61,6 +66,26 @@ public class BatchNormDerivative extends BatchNorm {
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
         throw new UnsupportedOperationException("Unable to take derivative of derivative.");
+    }
+
+    /**
+     * batchnorm_bp returns dL/dInput, dL/dMean and dL/dVariance, plus dL/dGamma and dL/dBeta when they are applied:
+     * one gradient per forward input.
+     */
+    @Override
+    public int getNumOutputs() {
+        return 3 + (isApplyGamma() ? 1 : 0) + (isApplyBeta() ? 1 : 0);
+    }
+
+    @Override
+    public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
+        // Inputs are [input, mean, variance, gamma?, beta?, dL/dOut]
+        int numOutputs = getNumOutputs();
+        Preconditions.checkState(inputDataTypes != null && inputDataTypes.size() == numOutputs + 1,
+                "Expected %s input datatypes for %s with applyGamma=%s and applyBeta=%s, got %s",
+                numOutputs + 1, getClass(), isApplyGamma(), isApplyBeta(), inputDataTypes);
+        DataType outputType = inputDataTypes.get(0).isFPType() ? inputDataTypes.get(0) : Nd4j.defaultFloatingPointType();
+        return new ArrayList<>(Collections.nCopies(numOutputs, outputType));
     }
 
 }

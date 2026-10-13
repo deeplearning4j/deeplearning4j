@@ -22,6 +22,12 @@ package org.nd4j.samediff.frameworkimport.onnx.export
 import onnx.Onnx
 import org.nd4j.autodiff.samediff.SameDiff
 import org.nd4j.autodiff.samediff.internal.SameDiffOp
+import org.nd4j.samediff.frameworkimport.onnx.export.hooks.BatchNormExportHook
+import org.nd4j.samediff.frameworkimport.onnx.export.hooks.ConvExportHook
+import org.nd4j.samediff.frameworkimport.onnx.export.hooks.LinearExportHook
+import org.nd4j.samediff.frameworkimport.onnx.export.hooks.LrnExportHook
+import org.nd4j.samediff.frameworkimport.onnx.export.hooks.PoolingExportHook
+import org.nd4j.samediff.frameworkimport.onnx.export.hooks.ReductionExportHook
 
 /**
  * Interface for handling complex operations during ONNX export.
@@ -102,6 +108,15 @@ annotation class ExportHookRule(vararg val opNames: String)
 object PostExportHookRegistry {
     private val hooks = mutableListOf<PostExportHook>()
 
+    init {
+        register(ConvExportHook())
+        register(BatchNormExportHook())
+        register(PoolingExportHook())
+        register(ReductionExportHook())
+        register(LrnExportHook())
+        register(LinearExportHook())
+    }
+
     /**
      * Register a post-export hook.
      */
@@ -132,3 +147,33 @@ object PostExportHookRegistry {
         hooks.clear()
     }
 }
+
+// Small protobuf helpers shared by the built-in hooks. They never mutate SameDiff.
+internal fun exportIntAttribute(name: String, value: Long): Onnx.AttributeProto =
+    Onnx.AttributeProto.newBuilder().setName(name).setType(Onnx.AttributeProto.AttributeType.INT)
+        .setI(value).build()
+
+internal fun exportIntsAttribute(name: String, values: List<Long>): Onnx.AttributeProto =
+    Onnx.AttributeProto.newBuilder().setName(name).setType(Onnx.AttributeProto.AttributeType.INTS)
+        .addAllInts(values).build()
+
+internal fun exportFloatAttribute(name: String, value: Double): Onnx.AttributeProto =
+    Onnx.AttributeProto.newBuilder().setName(name).setType(Onnx.AttributeProto.AttributeType.FLOAT)
+        .setF(value.toFloat()).build()
+
+internal fun exportIntTensor(name: String, values: List<Long>): Onnx.TensorProto =
+    Onnx.TensorProto.newBuilder().setName(name).setDataType(Onnx.TensorProto.DataType.INT64.number)
+        .addDims(values.size.toLong()).addAllInt64Data(values).build()
+
+internal fun exportTensorName(sd: SameDiff, graph: Onnx.GraphProto.Builder, base: String): String {
+    val used = sd.variables.keys + sd.ops.keys + graph.initializerList.map { it.name } +
+        graph.nodeList.flatMap { it.outputList }
+    var name = base
+    var suffix = 0
+    while (name in used) name = "${base}_${++suffix}"
+    return name
+}
+
+internal fun exportTranspose(input: String, output: String, permutation: List<Long>): Onnx.NodeProto =
+    Onnx.NodeProto.newBuilder().setName("${output}_transpose").setOpType("Transpose")
+        .addInput(input).addOutput(output).addAttribute(exportIntsAttribute("perm", permutation)).build()

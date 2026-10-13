@@ -29,27 +29,32 @@ namespace ops {
 namespace platforms {
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_IMPL(hardsigmoid, ENGINE_CPU) {
+PLATFORM_IMPL(hardsigmoid, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 
-  // Hard sigmoid: max(0, min(1, alpha * x + beta))
-  // Default: alpha = 0.2, beta = 0.5 (from Keras/TensorFlow)
-  // In ARM Compute: HARD_SIGMOID with alpha and beta parameters
-  float alpha = 0.2f;
-  float beta = 0.5f;
+  // Native HardSigmoid (ops.h) is sd_min(1, sd_max(0, 0.2f * x + 0.5f)). ACL has no hard-sigmoid
+  // activation; HARD_SWISH (the former mapping) ignores a/b and computes x * relu6(x + 3) / 6, which
+  // gives 0 at x = 0 instead of 0.5. Compose it exactly: LINEAR (a * x + b) then LU_BOUNDED_RELU
+  // (min(a, max(b, x)) with a = 1, b = 0). NEON fmax/fmin propagate NaN, as the native
+  // sd_max/sd_min comparisons do; the only difference from native is a separately rounded
+  // multiply-add (<= 1 ulp of 0.2f * x + 0.5f).
+  arm_compute::ActivationLayerInfo affine(arm_compute::ActivationLayerInfo::ActivationFunction::LINEAR, 0.2f, 0.5f);
+  ArmFunction<arm_compute::NEActivationLayer> scale;
+  scale.configure(input, output, Arm_DataLayout::UNKNOWN, affine);
+  scale.run();
 
-  arm_compute::ActivationLayerInfo info(arm_compute::ActivationLayerInfo::ActivationFunction::HARD_SWISH, alpha, beta);
-
-  ArmFunction<arm_compute::NEActivationLayer> activation;
-  activation.configure(input, output, Arm_DataLayout::UNKNOWN, info);
-  activation.run();
+  arm_compute::ActivationLayerInfo clamp(arm_compute::ActivationLayerInfo::ActivationFunction::LU_BOUNDED_RELU, 1.0f,
+                                         0.0f);
+  ArmFunction<arm_compute::NEActivationLayer> bound;
+  bound.configure(output, output, Arm_DataLayout::UNKNOWN, clamp);
+  bound.run();
 
   return sd::Status::OK;
 }
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(hardsigmoid, ENGINE_CPU) {
+PLATFORM_CHECK(hardsigmoid, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 

@@ -20,97 +20,179 @@
 //  @author GS <sgazeos@gmail.com>
 //
 #include <array/NDArrayFactory.h>
+#include <execution/cuda/LaunchDims.h>
+#include <helpers/DebugHelper.h>
+#include <ops/declarable/helpers/activations.h>
+#include <ops/declarable/helpers/cuda/elementwise_grad.cuh>
 #include <ops/declarable/helpers/legacy_helpers.h>
 #include <ops/ops.h>
 #include <system/op_boilerplate.h>
-
 
 namespace sd {
 namespace ops {
 namespace helpers {
 
+////////////////////////////////////////////////////////////////////////
 template <typename T>
-void reluDerivative__(NDArray* theFirst, NDArray* theSecond) {
-  // applyPairwiseLambda is a no-op stub on CUDA (std::function cannot run device-side).
-  // Use scalar::RELUDerivative(x, 0) → 1 where x>0, 0 elsewhere; then multiply by epsilon.
-  // reluDerivative__ is the in-place overload: output == theFirst, epsilon == theSecond.
-  theFirst->applyScalar(scalar::RELUDerivative, (T)0.f, theFirst);
-  theFirst->applyPairwiseTransform(pairwise::Multiply, theSecond, theFirst);
+static SD_KERNEL void thresholdReluCuda(const T* x, const LongType* xShapeInfo, T* z, const LongType* zShapeInfo,
+                                        T theta) {
+  const auto rank = shape::rank(xShapeInfo);
+  const auto xShape = shape::shapeOf(xShapeInfo);
+  const auto xStride = shape::stride(xShapeInfo);
+  const auto zStride = shape::stride(zShapeInfo);
+  const auto length = shape::length(xShapeInfo);
+  const LongType start = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+  for (LongType linearIndex = start; linearIndex < length; linearIndex += step) {
+    LongType coords[SD_MAX_RANK], xOffset, zOffset;
+    INDEX2COORDS(linearIndex, rank, xShape, coords);
+    COORDS2INDEX(rank, xStride, coords, xOffset);
+    COORDS2INDEX(rank, zStride, coords, zOffset);
+    // Shifted view buffers; no restrict qualifiers because x and z may alias.
+    // Reuse the existing conditional, not Step(x, theta) * x (NaN/Inf/-0 differ).
+    z[zOffset] = simdOps::ThresholdedReLU<T>::op(x[xOffset], &theta);
+  }
 }
 
+template <typename T>
+static void thresholdRelu_(LaunchContext* context, NDArray* input, double threshold, NDArray* output, dim3 dims) {
+  auto stream = context->getCudaStream();
+  thresholdReluCuda<T><<<dims.x, dims.y, dims.z, *stream>>>(
+      static_cast<const T*>(input->specialBuffer()), input->specialShapeInfo(), static_cast<T*>(output->specialBuffer()),
+      output->specialShapeInfo(), static_cast<T>(threshold));
+  DebugHelper::checkErrorCode(stream, "thresholdedrelu failed");
+}
+
+void thresholdRelu(LaunchContext* context, NDArray* input, double threshold, NDArray* output) {
+  if (input->lengthOf() == 0) return;
+  // ThresholdedReLU's exact scalar functor has no legacy transform/scalar op number.
+  // This launcher supplies only device iteration; the scalar math remains shared.
+  const auto dims = validatedLaunchDims(context, "thresholded_relu", "thresholdedrelu");
+  NDArray::prepareSpecialUse({output}, {input});
+  BUILD_SINGLE_SELECTOR(input->dataType(), thresholdRelu_, (context, input, threshold, output, dims), SD_FLOAT_TYPES);
+  NDArray::registerSpecialUse({output}, {input});
+}
+
+////////////////////////////////////////////////////////////////////////
+// Relu-family gradients as the CPU helpers define them (cpu/legacy_helper.cpp, cpu/activations.cpp):
+// selects, not mask * dLdz. A product turns a NaN or inf dLdz at a gated-off x into NaN, and a
+// negative dLdz there into -0; it also maps NaN x to the gated-off branch only by accident of the mask
+// op. Each functor uses the comparison operators of the CPU lambda (T against T, or T against the double
+// theta for thresholdedrelu), so half/bfloat16 compare exactly as on CPU.
+
+// dLdx = lower < x (< upper when capped) ? dLdz : 0 -- relu, relu6, thresholdedrelu.
+template <typename T, typename B>
+struct GateGrad {
+  B lower;
+  bool capped;
+  B upper;
+  SD_DEVICE SD_INLINE T operator()(T x, T dLdz) const {
+    return x > lower && (!capped || x < upper) ? dLdz : static_cast<T>(0.f);
+  }
+};
+
+// dLdx = x < 0 ? alpha * dLdz : dLdz -- lrelu (NaN x passes dLdz through, as on CPU).
+template <typename T>
+struct LeakyGrad {
+  T alpha;
+  SD_DEVICE SD_INLINE T operator()(T x, T dLdz) const {
+    return x < static_cast<T>(0.f) ? alpha * dLdz : dLdz;
+  }
+};
+
+// The elu and selu gradients are products on CPU (y * f'(x)): a non-finite dLdz propagates everywhere.
+template <typename T>
+struct EluGrad {
+  T alpha;
+  SD_DEVICE SD_INLINE T operator()(T x, T dLdz) const { return dLdz * sd::math::sd_eluderivative<T, T>(x, alpha); }
+};
+
+// SELUDerivative: x > 0 ? SELU_LAMBDA : SELU_ALPHA * SELU_LAMBDA * exp(x).
+template <typename T>
+struct SeluGrad {
+  SD_DEVICE SD_INLINE T operator()(T x, T dLdz) const { return dLdz * simdOps::SELUDerivative<T>::op(x, nullptr); }
+};
+
+template <typename T>
+static void reluDerivative_(LaunchContext* context, NDArray* input, NDArray* epsilon, NDArray* output) {
+  elementwiseGrad<T>(context, input, epsilon, output,
+                     GateGrad<T, T>{static_cast<T>(0.f), false, static_cast<T>(0.f)}, "relu_bp");
+}
+
+// In-place overload: dLdx overwrites theFirst.
 void reluDerivative(LaunchContext* context, NDArray* theFirst, NDArray* theSecond) {
-  BUILD_SINGLE_SELECTOR(theFirst->dataType(), reluDerivative__, (theFirst, theSecond), SD_FLOAT_TYPES);
-}
-
-template <typename T>
-void reluDerivative_(NDArray* input, NDArray* epsilon, NDArray* output) {
-  // applyPairwiseLambda is a no-op stub on CUDA.
-  // scalar::RELUDerivative(x, 0) → 1 where x>0, 0 elsewhere; then multiply by epsilon.
-  input->applyScalar(scalar::RELUDerivative, (T)0.f, output);
-  output->applyPairwiseTransform(pairwise::Multiply, epsilon, output);
+  BUILD_SINGLE_SELECTOR(theFirst->dataType(), reluDerivative_, (context, theFirst, theSecond, theFirst), SD_FLOAT_TYPES);
 }
 
 void reluDerivative(LaunchContext* context, NDArray* theFirst, NDArray* theSecond, NDArray* theOutput) {
-  BUILD_SINGLE_SELECTOR(theFirst->dataType(), reluDerivative_, (theFirst, theSecond, theOutput), SD_FLOAT_TYPES);
+  BUILD_SINGLE_SELECTOR(theFirst->dataType(), reluDerivative_, (context, theFirst, theSecond, theOutput),
+                        SD_FLOAT_TYPES);
 }
 
+// 1 on the open interval (0, 6): x == 6 is gated off, as on CPU.
 template <typename T>
-void relu6Derivative_(NDArray* input, NDArray* epsilon, NDArray* output) {
-  // applyPairwiseLambda is a no-op stub on CUDA.
-  // Derivative is 1 if 0 < x < 6, else 0.
-  // Step 1: output = (x > 0) ? 1 : 0  via scalar::RELUDerivative(x, 0)
-  // Step 2: temp   = (x > 6) ? 1 : 0  via scalar::Step(x, 6)
-  // Step 3: output = output - temp     → 1 iff 0 < x <= 6  (x == 6 is measure-zero)
-  // Step 4: output *= epsilon
-  input->applyScalar(scalar::RELUDerivative, (T)0.f, output);
-  NDArray* temp = input->dup();
-  temp->applyScalar(scalar::Step, (T)6.f, temp);
-  output->applyPairwiseTransform(pairwise::Subtract, temp, output);
-  delete temp;
-  output->applyPairwiseTransform(pairwise::Multiply, epsilon, output);
+static void relu6Derivative_(LaunchContext* context, NDArray* input, NDArray* epsilon, NDArray* output) {
+  elementwiseGrad<T>(context, input, epsilon, output,
+                     GateGrad<T, T>{static_cast<T>(0.f), true, static_cast<T>(6.f)}, "relu6_bp");
 }
 
 void relu6Derivative(LaunchContext* context, NDArray* theFirst, NDArray* theSecond, NDArray* theOutput) {
-  BUILD_SINGLE_SELECTOR(theFirst->dataType(), relu6Derivative_, (theFirst, theSecond, theOutput), SD_FLOAT_TYPES);
-}
-
-template <typename T>
-void leakyReluDerivative_(NDArray* input, NDArray* epsilon, NDArray* output, const float alpha) {
-  // applyPairwiseLambda is a no-op stub on CUDA.
-  // scalar::LeakyRELUDerivative(x, alpha) → 1 if x>=0, alpha if x<0; then multiply by epsilon.
-  input->applyScalar(scalar::LeakyRELUDerivative, static_cast<T>(alpha), output);
-  output->applyPairwiseTransform(pairwise::Multiply, epsilon, output);
-}
-
-void leakyReluDerivative(LaunchContext* context, NDArray* theFirst, NDArray* theSecond, NDArray* theOutput,
-                         const float alpha) {
-  BUILD_SINGLE_SELECTOR(theFirst->dataType(), leakyReluDerivative_, (theFirst, theSecond, theOutput, alpha),
+  BUILD_SINGLE_SELECTOR(theFirst->dataType(), relu6Derivative_, (context, theFirst, theSecond, theOutput),
                         SD_FLOAT_TYPES);
 }
 
 template <typename T>
-void eluDerivative_(NDArray* input, NDArray* epsilon, NDArray* output, const float alpha) {
-  // applyPairwiseLambda is a no-op stub on CUDA.
-  // scalar::ELUDerivative(x, alpha) → sd_eluderivative(x, alpha); then multiply by epsilon.
-  input->applyScalar(scalar::ELUDerivative, static_cast<T>(alpha), output);
-  output->applyPairwiseTransform(pairwise::Multiply, epsilon, output);
+static void thresholdReluDerivative_(LaunchContext* context, NDArray* input, double theta, NDArray* dLdO,
+                                     NDArray* output) {
+  elementwiseGrad<T>(context, input, dLdO, output, GateGrad<T, double>{theta, false, 0.0}, "thresholdedrelu_bp");
+}
+
+void thresholdReluDerivative(LaunchContext* context, NDArray* input, double threshold, NDArray* dLdO,
+                             NDArray* output) {
+  // Same contract as CPU: dLdO is taken in the input's type.
+  NDArray* dLdOToUse = dLdO;
+  NDArray* dLdOCast = nullptr;
+  if (dLdO->dataType() != input->dataType()) {
+    dLdOCast = dLdO->cast(input->dataType());
+    dLdOToUse = dLdOCast;
+  }
+  BUILD_SINGLE_SELECTOR(input->dataType(), thresholdReluDerivative_, (context, input, threshold, dLdOToUse, output),
+                        SD_FLOAT_TYPES);
+  if (dLdOCast != nullptr) delete dLdOCast;
+}
+
+template <typename T>
+static void leakyReluDerivative_(LaunchContext* context, NDArray* input, NDArray* epsilon, NDArray* output,
+                                 const float alpha) {
+  elementwiseGrad<T>(context, input, epsilon, output, LeakyGrad<T>{static_cast<T>(alpha)}, "lrelu_bp");
+}
+
+void leakyReluDerivative(LaunchContext* context, NDArray* theFirst, NDArray* theSecond, NDArray* theOutput,
+                         const float alpha) {
+  BUILD_SINGLE_SELECTOR(theFirst->dataType(), leakyReluDerivative_, (context, theFirst, theSecond, theOutput, alpha),
+                        SD_FLOAT_TYPES);
+}
+
+template <typename T>
+static void eluDerivative_(LaunchContext* context, NDArray* input, NDArray* epsilon, NDArray* output,
+                           const float alpha) {
+  elementwiseGrad<T>(context, input, epsilon, output, EluGrad<T>{static_cast<T>(alpha)}, "elu_bp");
 }
 
 void eluDerivative(LaunchContext* context, NDArray* theFirst, NDArray* theSecond, NDArray* theOutput,
                    const float alpha) {
-  BUILD_SINGLE_SELECTOR(theFirst->dataType(), eluDerivative_, (theFirst, theSecond, theOutput, alpha), SD_FLOAT_TYPES);
+  BUILD_SINGLE_SELECTOR(theFirst->dataType(), eluDerivative_, (context, theFirst, theSecond, theOutput, alpha),
+                        SD_FLOAT_TYPES);
 }
 
 template <typename T>
-void seluDerivative_(NDArray* input, NDArray* epsilon, NDArray* output) {
-  // applyPairwiseLambda is a no-op stub on CUDA.
-  // transform::SELUDerivative: x>0 → SELU_LAMBDA; x<=0 → SELU_ALPHA*SELU_LAMBDA*exp(x).
-  input->applyTransform(transform::SELUDerivative, output);
-  output->applyPairwiseTransform(pairwise::Multiply, epsilon, output);
+static void seluDerivative_(LaunchContext* context, NDArray* input, NDArray* epsilon, NDArray* output) {
+  elementwiseGrad<T>(context, input, epsilon, output, SeluGrad<T>{}, "selu_bp");
 }
 
 void seluDerivative(LaunchContext* context, NDArray* theFirst, NDArray* theSecond, NDArray* theOutput) {
-  BUILD_SINGLE_SELECTOR(theFirst->dataType(), seluDerivative_, (theFirst, theSecond, theOutput), SD_FLOAT_TYPES);
+  BUILD_SINGLE_SELECTOR(theFirst->dataType(), seluDerivative_, (context, theFirst, theSecond, theOutput),
+                        SD_FLOAT_TYPES);
 }
 }  // namespace helpers
 }  // namespace ops

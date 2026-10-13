@@ -215,9 +215,9 @@ public class VideoFrameExtractor implements AutoCloseable {
 
                 int totalFrames = grabber.getLengthInFrames();
                 double fps = grabber.getFrameRate();
-                log.info("Video: {}x{}, {:.1f} fps, {} frames, {:.1f}s",
+                log.info("Video: {}x{}, {} fps, {} frames, {}s",
                         grabber.getImageWidth(), grabber.getImageHeight(),
-                        fps, totalFrames, totalFrames / Math.max(fps, 1.0));
+                        String.format("%.1f", fps), totalFrames, String.format("%.1f", totalFrames / Math.max(fps, 1.0)));
 
                 int framesToExtract = Math.min(maxFrames, totalFrames);
                 double step = totalFrames > framesToExtract ? (double) totalFrames / framesToExtract : 1.0;
@@ -287,8 +287,9 @@ public class VideoFrameExtractor implements AutoCloseable {
                 grabber.stop();
                 grabber.close();
 
-                log.info("Extracted {} frames at {:.1f} FPS from {} ({:.1f}s video at {:.1f} FPS)",
-                        frames.size(), targetFPS, videoFile.getName(), durationSec, videoFPS);
+                log.info("Extracted {} frames at {} FPS from {} ({}s video at {} FPS)",
+                        frames.size(), String.format("%.1f", targetFPS), videoFile.getName(),
+                        String.format("%.1f", durationSec), String.format("%.1f", videoFPS));
                 return frames;
             } catch (Exception e) {
                 throw new IOException("Failed to extract frames at FPS from video: " + videoFile, e);

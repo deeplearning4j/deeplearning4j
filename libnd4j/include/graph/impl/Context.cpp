@@ -25,6 +25,7 @@
 #include <helpers/ShapeUtils.h>
 #include <helpers/shape.h>
 #include <system/env_functions.h>
+#include <system/common.h>
 #include <system/PointerValidation.h>
 #include <graph/DspDeviceDispatch.h>
 
@@ -83,6 +84,8 @@ Context::Context(ContextPrototype *prototype, VariableSpace *variableSpace) {
     this->_isInplace = prototype->isInplace();
     this->_nodeId = prototype->nodeId();
     this->_useONEDNN = prototype->isUseONEDNN();
+    this->_useMPS = prototype->isUseMPS();
+    this->_useAccelerate = prototype->isUseAccelerate();
   }
 
   if (variableSpace != nullptr && variableSpace->launchContext()->getWorkspace() != nullptr)
@@ -241,6 +244,7 @@ Context::~Context() {
 
 #ifdef __cpp_exceptions
   } catch (...) {
+    safeSetErrorContext(1, "Context destructor: failed to clear vectors");
     fprintf(stderr, "WARNING: Exception clearing vectors in Context destructor\n");
     fflush(stderr);
   }

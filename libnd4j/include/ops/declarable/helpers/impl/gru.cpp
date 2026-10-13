@@ -35,6 +35,7 @@
 #include <helpers/MmulHelper.h>
 #include <ops/declarable/CustomOperations.h>
 #include <ops/declarable/helpers/gru.h>
+#include <ops/declarable/helpers/lstmLayer.h>
 #include <ops/declarable/helpers/transforms.h>
 
 namespace sd {
@@ -138,24 +139,47 @@ void gruCell(sd::LaunchContext* context, NDArray* x, NDArray* hI, NDArray* W, ND
 }
 
 //////////////////////////////////////////////////////////////////////////
-void gruCell(NDArray* x, NDArray* hI, NDArray* Wx, NDArray* Wh, NDArray* b,
-             NDArray* gates, NDArray* h, bool linearBeforeReset) {
+// params = {clip (-1 means absent), fId, fAlpha, fBeta, gId, gAlpha, gBeta}.
+// Empty params retains the historical operations/order, including its fast derivative formulas.
+static void gruActivate(NDArray* value, int slot, const std::vector<float>& params, NDArray* raw) {
+  if (raw != nullptr) raw->assign(value);
+  if (params[0] >= 0) value->applyScalar(scalar::LstmClip, params[0], value);
+  lstmLayerActivation(value, static_cast<int>(params[slot]), params[slot + 1], params[slot + 2], value);
+}
 
-  if(linearBeforeReset) {
-    THROW_EXCEPTION("GRU: Linear before reset not implemented. Please set to false.");
+static void gruActivationGradient(NDArray* raw, int slot, const std::vector<float>& params, NDArray* derivative) {
+  NDArray* clipped = raw->dup();
+  if (params[0] >= 0) clipped->applyScalar(scalar::LstmClip, params[0], clipped);
+  lstmLayerActivationDeriv(clipped, static_cast<int>(params[slot]), params[slot + 1], params[slot + 2], derivative);
+  delete clipped;
+  if (params[0] == 0) {
+    derivative->nullify();
+  } else if (params[0] > 0) {
+    // All tensor math stays in framework CPU/CUDA transforms; no primary-buffer fallback.
+    NDArray* inside = raw->ulike();
+    raw->applyTransform(transform::Abs, inside);
+    inside->applyScalar(scalar::Step, params[0], inside);  // 1 outside [-clip, clip]
+    inside->applyScalar(scalar::ReverseSubtract, 1.f, inside);
+    *derivative *= *inside;
+    delete inside;
   }
+}
 
+void gruCell(NDArray* x, NDArray* hI, NDArray* Wx, NDArray* Wh, NDArray* b, NDArray* bRc,
+             NDArray* gates, NDArray* h, bool linearBeforeReset, const std::vector<float>& params,
+             NDArray* preActivations) {
   // Inputs:
   // x        input [bS, nIn]
   // hI       previous cell output [bS, nOut],  that is at previous time step t-1
   // Wx       weights for x - [nIn, 3*nOut]
   // Wh       weights for h - [nOut, 3*nOut]
   // b        biases [3*nOut]
+  // bRc      optional recurrent cell bias [nOut] (nullptr means 0)
 
   // 3*nOut means following sequence: reset, update, cell
 
   // Outputs:
-  // gates    [bS, 3*nOut] = reset gate [bS, nOut] + update gate [bS, nOut] + cell gate [bS, nOut]
+  // gates    [bS, 3*nOut] = reset gate [bS, nOut] + update gate [bS, nOut] + cell gate [bS, nOut] (activations)
   // h        current cell output [bS, nOut]
 
   // formulas:
@@ -163,20 +187,19 @@ void gruCell(NDArray* x, NDArray* hI, NDArray* Wx, NDArray* Wh, NDArray* b,
   // zu = x × Wxu + hI × Whu + bu
   // r = sigmoid(zr)
   // u = sigmoid(zu)
-  // zc = x × Wxc + (r * hI) × Whc + bc
+  // linearBeforeReset = true  (ONNX linear_before_reset=1, Keras reset_after=True, cuDNN CUDNN_GRU):
+  //   zc = x × Wxc + bc + r * (hI × Whc + bRc)
+  // linearBeforeReset = false (ONNX linear_before_reset=0, Cho et al. 2014):
+  //   zc = x × Wxc + bc + (r * hI) × Whc + bRc
   // c = tanh(zc)
   // h = (1-u)*c + u*hI
 
-  const int bS = x->sizeAt(0);
-  const int nIn = x->sizeAt(1);
-  const int nOut = hI->sizeAt(1);
+  const LongType nOut = hI->sizeAt(1);
 
   NDArray *gatesULike = gates->ulike();
   NDArray temp = *gatesULike;
   MmulHelper::mmul(x, Wx, &temp);  // [bS, nIn] × [nIn, 3*nOut] = [bS, 3*nOut]
   temp.applyTrueBroadcast(sd::BroadcastOpsTuple::Add(), b, &temp, false);
-
-  MmulHelper::mmul(hI, Wh, gates);  // [bS, nOut] × [nOut, 3*nOut] = [bS, 3*nOut]
 
   NDArray *ru = (*gates)({0, 0, 0, 2 * nOut});  // [bS, 2*nOut]
 
@@ -187,17 +210,60 @@ void gruCell(NDArray* x, NDArray* hI, NDArray* Wx, NDArray* Wh, NDArray* b,
   NDArray *tempView1 = temp({0, 0, 0, 2 * nOut});
   NDArray *tempView2 = temp({0, 0, 2 * nOut, 3 * nOut});
 
+  NDArray *WhRu = (*Wh)({0, 0, 0, 2 * nOut});          // [nOut, 2*nOut]
+  NDArray *WhC = (*Wh)({0, 0, 2 * nOut, 3 * nOut});    // [nOut, nOut]
+
   // reset and update gates
+  NDArray *hIWhRu = mmul(*hI, *WhRu);  // [bS, nOut] × [nOut, 2*nOut] = [bS, 2*nOut]
+  ru->assign(hIWhRu);
+  delete hIWhRu;
   *ru += *tempView1;
-  ru->applyTransform(transform::Sigmoid, ru);
+  if (params.empty()) {
+    ru->applyTransform(transform::Sigmoid, ru);
+  } else {
+    NDArray* rawRu = preActivations == nullptr ? nullptr : (*preActivations)({0, 0, 0, 2 * nOut});
+    gruActivate(ru, 1, params, rawRu);
+    delete rawRu;
+  }
 
   // cell gate
-  auto* cTimesR = (*c) * (*r);
-  auto* cAssign = (*cTimesR) + (*tempView2);
-  delete cTimesR;
-  c->assign(cAssign);
-  delete cAssign;
-  c->applyTransform(transform::Tanh, c);
+  if (linearBeforeReset) {
+    // zc = x × Wxc + bc + r * (hI × Whc + bRc)
+    NDArray *hIWhC = mmul(*hI, *WhC);  // [bS, nOut]
+    if (bRc != nullptr) {
+      auto *withBias = (*hIWhC) + (*bRc);
+      hIWhC->assign(withBias);
+      delete withBias;
+    }
+    auto *cTimesR = (*hIWhC) * (*r);
+    delete hIWhC;
+    auto *cAssign = (*cTimesR) + (*tempView2);
+    delete cTimesR;
+    c->assign(cAssign);
+    delete cAssign;
+  } else {
+    // zc = x × Wxc + bc + (r * hI) × Whc + bRc
+    auto *rTimesHI = (*r) * (*hI);
+    NDArray *rhIWhC = mmul(*rTimesHI, *WhC);  // [bS, nOut]
+    delete rTimesHI;
+    auto *cAssign = (*rhIWhC) + (*tempView2);
+    delete rhIWhC;
+    if (bRc != nullptr) {
+      auto *withBias = (*cAssign) + (*bRc);
+      c->assign(withBias);
+      delete withBias;
+    } else {
+      c->assign(cAssign);
+    }
+    delete cAssign;
+  }
+  if (params.empty()) {
+    c->applyTransform(transform::Tanh, c);
+  } else {
+    NDArray* rawC = preActivations == nullptr ? nullptr : (*preActivations)({0, 0, 2 * nOut, 3 * nOut});
+    gruActivate(c, 4, params, rawC);
+    delete rawC;
+  }
 
   // h = (1-u)*c + u*hI
   auto* uTimesHi = (*u) * (*hI);
@@ -217,11 +283,31 @@ void gruCell(NDArray* x, NDArray* hI, NDArray* Wx, NDArray* Wh, NDArray* b,
   delete c;
   delete tempView1;
   delete tempView2;
+  delete WhRu;
+  delete WhC;
 }
 
 //////////////////////////////////////////////////////////////////////////
 void gruTimeLoop(sd::LaunchContext* context, NDArray* x, NDArray* hI, NDArray* Wx, NDArray* Wh,
-                 NDArray* b, NDArray* h, bool linearBeforeReset) {
+                 NDArray* b, NDArray* bRc, NDArray* h, bool linearBeforeReset,
+                 const std::vector<float>& params, NDArray* seqLen) {
+  if (seqLen != nullptr) {
+    // Lengths are control metadata, just as in lstmLayerTimeLoop. Execute only valid prefixes:
+    // even NaN padding must never enter a matrix product or a recurrent state.
+    h->nullify();
+    for (LongType batch = 0; batch < x->sizeAt(1); ++batch) {
+      const LongType length = seqLen->e<LongType>(batch);
+      if (length == 0) continue;
+      NDArray* xb = (*x)({0, length, batch, batch + 1, 0, 0}, true);
+      NDArray* hb = (*h)({0, length, batch, batch + 1, 0, 0}, true);
+      NDArray* h0b = (*hI)({batch, batch + 1, 0, 0}, true);
+      gruTimeLoop(context, xb, h0b, Wx, Wh, b, bRc, hb, linearBeforeReset, params);
+      delete xb;
+      delete hb;
+      delete h0b;
+    }
+    return;
+  }
   // sL means time steps
 
   // x   input [sL, bS, nIn]
@@ -229,6 +315,7 @@ void gruTimeLoop(sd::LaunchContext* context, NDArray* x, NDArray* hI, NDArray* W
   // Wx  input-to-hidden  weights, [nIn, 3*nOut]
   // Wh  hidden-to-hidden weights, [nOut, 3*nOut]
   // b   biases, [3*nOut]
+  // bRc optional recurrent cell bias, [nOut] (nullptr means 0)
 
   // h  cell outputs at each time step [sL, bS, nOut]
 
@@ -244,7 +331,7 @@ void gruTimeLoop(sd::LaunchContext* context, NDArray* x, NDArray* hI, NDArray* W
 
   // time loop
   for (int t = 0; t < sL; ++t) {
-    gruCell(xSet.at(t), t == 0 ? hI : hSet.at(t - 1), Wx, Wh, b, &gates, hSet.at(t), linearBeforeReset);
+    gruCell(xSet.at(t), t == 0 ? hI : hSet.at(t - 1), Wx, Wh, b, bRc, &gates, hSet.at(t), linearBeforeReset, params);
   }
 }
 
@@ -319,66 +406,63 @@ void gruCellBp(sd::LaunchContext* context, NDArray* x, NDArray* hLast, NDArray* 
 
   // ***** feed forward step ***** //
 
+  // r, u, c, dcdZc and dhdu keep the arrays the operators return. Copy-constructing them into
+  // NDArray values would make views of those temporaries, which dangle once the temporaries go.
+
   // r = sigmoid(x × Wrx + hLast × Wrh + br)
   auto xWrx = mmul(*x, *Wrx);
   auto hLastWrh = mmul(*hLast, *Wrh);
   auto* sum1 = *xWrx + *hLastWrh;
-  auto* rTemp = (*sum1) + (*br);
+  delete xWrx;
+  delete hLastWrh;
+  NDArray* r = (*sum1) + (*br);  // [bS, iS] × [iS, nU] + [bS, nU] × [nU, nU] + [nU] = [bS, nU]
   delete sum1;
-  NDArray r = *rTemp;  // [bS, iS] × [iS, nU] + [bS, nU] × [nU, nU] + [nU] = [bS, nU]
-  delete rTemp;
-  r.applyTransform(transform::Sigmoid, &r);
+  r->applyTransform(transform::Sigmoid, r);
 
   // u = sigmoid(x × Wux + hLast × Wuh + bu)
   auto xWux = mmul(*x, *Wux);
   auto hLastWuh = mmul(*hLast, *Wuh);
   auto* sum2 = *xWux + *hLastWuh;
-  auto* uTemp = (*sum2) + (*bu);
-  delete sum2;
-  NDArray u = *uTemp;  // [bS, iS] × [iS, nU] + [bS, nU] × [nU, nU] + [nU] = [bS, nU]
-  delete uTemp;
   delete xWux;
-  u.applyTransform(transform::Sigmoid, &u);
+  delete hLastWuh;
+  NDArray* u = (*sum2) + (*bu);  // [bS, iS] × [iS, nU] + [bS, nU] × [nU, nU] + [nU] = [bS, nU]
+  delete sum2;
+  u->applyTransform(transform::Sigmoid, u);
 
   // c = tanh(x × Wcx + (r * hLast) × Wch + bc)
-  auto* rTimesHLast2 = r * (*hLast);
+  auto* rTimesHLast2 = (*r) * (*hLast);
   auto xWcx = mmul(*x, *Wcx);
   auto rTimesHLast2Wch = mmul(*rTimesHLast2, *Wch);
   delete rTimesHLast2;
   auto* sum3 = *xWcx + *rTimesHLast2Wch;
-  auto* cTemp = (*sum3) + (*bc);
-  delete sum3;
   delete xWcx;
   delete rTimesHLast2Wch;
-  NDArray c = *cTemp;  // [bS, iS] × [iS, nU] + [bS, nU] × [nU, nU] + [nU] = [bS, nU]
-  delete cTemp;
-  c.applyTransform(transform::Tanh, &c);
+  NDArray* c = (*sum3) + (*bc);  // [bS, iS] × [iS, nU] + [bS, nU] × [nU, nU] + [nU] = [bS, nU]
+  delete sum3;
+  c->applyTransform(transform::Tanh, c);
 
   // h = (1 - u) * c + u * hPrev
 
   // ***** back prop step ***** //
 
-  auto* hLastMinusC = (*hLast) - c;
-  auto* oneMinusU = 1.f - u;
-  auto* dudZu = u * (*oneMinusU);
+  auto* oneMinusU = 1.f - (*u);
+  auto* dudZu = (*u) * (*oneMinusU);
   delete oneMinusU;
-  auto* oneMinusR = 1.f - r;
-  auto* drdZr = r * (*oneMinusR);
+  auto* oneMinusR = 1.f - (*r);
+  auto* drdZr = (*r) * (*oneMinusR);
   delete oneMinusR;
-  auto* cSquared = c * c;
-  auto* oneMinusCSquared = 1.f - (*cSquared);
+  auto* cSquared = (*c) * (*c);
+  NDArray* dcdZc = 1.f - (*cSquared);
   delete cSquared;
-  auto dcdZc = *oneMinusCSquared;
-  delete oneMinusCSquared;
-  auto* dLdZc = (*dLdc) * dcdZc;
+  auto* dLdZc = (*dLdc) * (*dcdZc);
+  delete dcdZc;
   auto* dLdZu = (*dLdu) * (*dudZu);
   delete dudZu;
   auto* dLdZr = (*dLdr) * (*drdZr);
   delete drdZr;
 
-  NDArray *dhdc = 1.f - u;         // [bS, nU]
-  NDArray dhdu = *hLastMinusC;      // [bS, nU]
-  delete hLastMinusC;
+  NDArray *dhdc = 1.f - (*u);         // [bS, nU]
+  NDArray *dhdu = (*hLast) - (*c);    // [bS, nU]
 
   // dLdx = dLdZu × WuxT + dLdZc × WcxT + dLdZr × WrxT
   auto dLdZuWuxT = mmul(*dLdZu, *WuxT);
@@ -395,10 +479,10 @@ void gruCellBp(sd::LaunchContext* context, NDArray* x, NDArray* hLast, NDArray* 
   delete dLdxTemp;
 
   // dldZTimeR = dLdZc * r
-  auto* dldZTimeR = (*dLdZc) * r;
+  auto* dldZTimeR = (*dLdZc) * (*r);
 
   // dLdhLast = dLdh * u + dLdZu × WuhT + dldZTimeR × WchT + dLdZr × WrhT
-  auto* dLdhTimesU = (*dLdh) * u;
+  auto* dLdhTimesU = (*dLdh) * (*u);
   auto dLdZuWuhT = mmul(*dLdZu, *WuhT);
   auto dldZTimeRWchT = mmul(*dldZTimeR, *WchT);
   auto dLdZrWrhT = mmul(*dLdZr, *WrhT);
@@ -435,7 +519,7 @@ void gruCellBp(sd::LaunchContext* context, NDArray* x, NDArray* hLast, NDArray* 
   dLdWcx->assign(dLdWcxTemp);  // [iS, bS] × [bS, nU] = [iS, nU]
   delete dLdWcxTemp;
   // dLdWch = (r * hLast)T × dLdZc
-  auto* rTimesHLast = r * (*hLast);
+  auto* rTimesHLast = (*r) * (*hLast);
   NDArray* rTimesHLastT = rTimesHLast->transpose();
   delete rTimesHLast;
   auto dLdWchTemp = mmul(*rTimesHLastT, *dLdZc);
@@ -455,7 +539,11 @@ void gruCellBp(sd::LaunchContext* context, NDArray* x, NDArray* hLast, NDArray* 
   dLdbc->assign(dLdbcTemp);  // [nU]
   delete dLdbcTemp;
 
+  delete r;
+  delete u;
+  delete c;
   delete dhdc;
+  delete dhdu;
   delete dLdZc;
   delete dLdZu;
   delete dLdZr;
@@ -489,29 +577,52 @@ void gruCellBp(sd::LaunchContext* context, NDArray* x, NDArray* hLast, NDArray* 
 
 //////////////////////////////////////////////////////////////////////////
 void gruCellBp(sd::LaunchContext* context, NDArray* x, NDArray* hI, NDArray* Wx, NDArray* Wh,
-               NDArray* b, NDArray* dLdh, NDArray* gates, NDArray* dLdx, NDArray* dLdhI,
-               NDArray* dLdWx, NDArray* dLdWh, NDArray* dLdb) {
+               NDArray* b, NDArray* bRc, NDArray* dLdh, NDArray* gates, NDArray* dLdx, NDArray* dLdhI,
+               NDArray* dLdWx, NDArray* dLdWh, NDArray* dLdb, NDArray* dLdbRc, bool linearBeforeReset,
+               const std::vector<float>& params, NDArray* preActivations) {
   // Inputs:
   // x              input [bS, nIn]
   // hI             previous cell output [bS, nOut],  that nIn at previous time step t-1
   // Wx             input-to-hidden weights - [nIn, 3*nOut]
   // Wh             hidden-to-hidden weights - [nOut, 3*nOut]
-  // b              biases, [3*nOut] - reset and update gates
+  // b              biases, [3*nOut]
+  // bRc            optional recurrent cell bias, [nOut] (nullptr means 0)
   // dLdh           gradient vs. ff output, [bS, nOut]
+  // gates          forward activations r, u, c of this step, [bS, 3*nOut]
 
-  // Outputs:
+  // Outputs (dLdhI holds dL/dh of this step from later steps on entry, dL/dhI on exit; the rest accumulate):
   // dLdx           gradient vs. x,  [bS, nIn],
   // dLdhI          gradient vs. hI, [bS, nOut]
   // dLdWx          gradient vs. W,  [nIn, 3*nOut]
   // dLdWh          gradient vs. Wc, [nOut, 3*nOut]
   // dLdb           gradient vs. b   [3*nOut]
+  // dLdbRc         gradient vs. bRc [nOut] (only when bRc is given)
 
   // 3*nOut means following sequence: reset, update, cell
 
   // * means element-wise product or so called Hadamard product
   // × means matrix multiplication
 
-  const int nOut = hI->sizeAt(1);
+  // G = dLdhI + dLdh  (total gradient vs. h of this step)
+  // dLdzc = G * (1-u) * (1-c²)
+  // dLdzu = G * (hI-c) * u*(1-u)
+  // linearBeforeReset = true,  zc = x × Wxc + bc + r * (hI × Whc + bRc):
+  //   dLdzr  = dLdzc * (hI × Whc + bRc) * r*(1-r)
+  //   dLdhI  = G*u + [dLdzr, dLdzu, dLdzc*r] × WhT
+  //   dLdWh += hIT × [dLdzr, dLdzu, dLdzc*r]
+  //   dLdbRc += sum_batch(dLdzc*r)
+  // linearBeforeReset = false, zc = x × Wxc + bc + (r*hI) × Whc + bRc:
+  //   g      = dLdzc × WhcT              (gradient vs. r*hI)
+  //   dLdzr  = g * hI * r*(1-r)
+  //   dLdhI  = G*u + [dLdzr, dLdzu] × WhruT + g*r
+  //   dLdWh += [hIT × [dLdzr, dLdzu], (r*hI)T × dLdzc]
+  //   dLdbRc += sum_batch(dLdzc)
+  // both modes:
+  //   dLdx   = [dLdzr, dLdzu, dLdzc] × WxT
+  //   dLdWx += xT × [dLdzr, dLdzu, dLdzc]
+  //   dLdb  += sum_batch([dLdzr, dLdzu, dLdzc])
+
+  const LongType nOut = hI->sizeAt(1);
 
   NDArray *gatesULike = gates->ulike();
   NDArray dLdz = *gatesULike;  // [bS, 3*nOut]
@@ -530,12 +641,32 @@ void gruCellBp(sd::LaunchContext* context, NDArray* x, NDArray* hI, NDArray* Wx,
 
   if (dLdh) *dLdhI += *dLdh;
 
+  NDArray* derivatives = nullptr;
+  if (!params.empty()) {
+    derivatives = gates->ulike();
+    NDArray* rawRu = (*preActivations)({0, 0, 0, 2 * nOut});
+    NDArray* rawC = (*preActivations)({0, 0, 2 * nOut, 3 * nOut});
+    NDArray* derivRu = (*derivatives)({0, 0, 0, 2 * nOut});
+    NDArray* derivC = (*derivatives)({0, 0, 2 * nOut, 3 * nOut});
+    gruActivationGradient(rawRu, 1, params, derivRu);
+    gruActivationGradient(rawC, 4, params, derivC);
+    delete rawRu;
+    delete rawC;
+    delete derivRu;
+    delete derivC;
+  }
+
   auto* oneMinusU = 1 - (*u);  // [bS, nOut]
 
   // dLdzc = dLdhI * (1-u) * (1-c²)
-  auto* cSquared = (*c) * (*c);
-  auto* oneMinusCSquared = 1.f - (*cSquared);
-  delete cSquared;
+  NDArray* oneMinusCSquared;
+  if (derivatives == nullptr) {
+    auto* cSquared = (*c) * (*c);
+    oneMinusCSquared = 1.f - (*cSquared);
+    delete cSquared;
+  } else {
+    oneMinusCSquared = (*derivatives)({0, 0, 2 * nOut, 3 * nOut});
+  }
   auto* temp1 = (*dLdhI) * (*oneMinusU);
   auto* dLdzcTemp = (*temp1) * (*oneMinusCSquared);
   delete temp1;
@@ -545,7 +676,8 @@ void gruCellBp(sd::LaunchContext* context, NDArray* x, NDArray* hI, NDArray* Wx,
 
   // dLdzu = dLdhI * (hI - c) * u * (1-u)
   auto* hIMinusC = (*hI) - (*c);
-  auto* uTimesOneMinusU = (*u) * (*oneMinusU);
+  NDArray* uTimesOneMinusU = derivatives == nullptr ? (*u) * (*oneMinusU)
+                                                   : (*derivatives)({0, 0, nOut, 2 * nOut});
   auto* temp2 = (*dLdhI) * (*hIMinusC);
   auto* dLdzuTemp = (*temp2) * (*uTimesOneMinusU);
   delete temp2;
@@ -555,21 +687,48 @@ void gruCellBp(sd::LaunchContext* context, NDArray* x, NDArray* hI, NDArray* Wx,
   delete dLdzuTemp;
   delete oneMinusU;
 
-  // dLdzr = dLdzc * (hI × Whc) * r * (1-r)
-  // Forward: zc[i,j] = ... + r[i,j] * (hI × Whc)[i,j] + ...
-  // So ∂zc[i,j]/∂r[i,j] = (hI × Whc)[i,j]  — purely element-wise, no cross-j contraction.
-  // Therefore: dLdzr = dLdzc * (hI × Whc) * σ'(zr)  where σ'(zr) = r*(1-r)
-  auto* oneMinusR = 1 - (*r);
-  auto* rTimesOneMinusR = (*r) * (*oneMinusR);
-  delete oneMinusR;
-  NDArray hIWhc(dLdzr->shapeInfo(), dLdzr->dataType(), false, context);
-  MmulHelper::mmul(hI, WhView, &hIWhc);  // [bS, nOut] x [nOut, nOut] = [bS, nOut]
-  auto* temp3 = (*dLdzc) * hIWhc;
-  auto* temp4 = (*temp3) * (*rTimesOneMinusR);
-  delete temp3;
+  NDArray* rTimesOneMinusR;
+  if (derivatives == nullptr) {
+    auto* oneMinusR = 1 - (*r);
+    rTimesOneMinusR = (*r) * (*oneMinusR);
+    delete oneMinusR;
+  } else {
+    rTimesOneMinusR = (*derivatives)({0, 0, 0, nOut});
+  }
+
+  std::vector<sd::LongType> zeroVec = {0};
+
+  // gRhI = dL/d(r*hI) = dLdzc × WhcT; only the reset-before-linear mode uses it
+  NDArray *gRhI = nullptr;
+
+  if (linearBeforeReset) {
+    // zc[i,j] = ... + r[i,j] * (hI × Whc + bRc)[i,j], so ∂zc[i,j]/∂r[i,j] = (hI × Whc + bRc)[i,j]
+    // (element-wise, no cross-j contraction): dLdzr = dLdzc * (hI × Whc + bRc) * r*(1-r)
+    NDArray *hIWhc = mmul(*hI, *WhView);  // [bS, nOut] x [nOut, nOut] = [bS, nOut]
+    if (bRc != nullptr) {
+      auto* withBias = (*hIWhc) + (*bRc);
+      hIWhc->assign(withBias);
+      delete withBias;
+    }
+    auto* temp3 = (*dLdzc) * (*hIWhc);
+    delete hIWhc;
+    auto* temp4 = (*temp3) * (*rTimesOneMinusR);
+    delete temp3;
+    dLdzr->assign(temp4);
+    delete temp4;
+  } else {
+    // zc = ... + (r*hI) × Whc: dL/d(r*hI) = dLdzc × WhcT, then ∂(r*hI)/∂r = hI element-wise:
+    // dLdzr = (dLdzc × WhcT) * hI * r*(1-r)
+    NDArray *WhcT = WhView->transpose();  // [nOut, nOut]
+    gRhI = mmul(*dLdzc, *WhcT);           // [bS, nOut] x [nOut, nOut] = [bS, nOut]
+    delete WhcT;
+    auto* temp3 = (*gRhI) * (*hI);
+    auto* temp4 = (*temp3) * (*rTimesOneMinusR);
+    delete temp3;
+    dLdzr->assign(temp4);
+    delete temp4;
+  }
   delete rTimesOneMinusR;
-  dLdzr->assign(temp4);
-  delete temp4;
 
   // dLdx = dLdz × WxT
   NDArray *WxT = Wx->transpose();
@@ -582,28 +741,84 @@ void gruCellBp(sd::LaunchContext* context, NDArray* x, NDArray* hI, NDArray* Wx,
 
   delete dLdWxAdd;
   // dLdb += sum(dLdz, axis=0)
-  std::vector<sd::LongType> zeroVec = {0};
   auto* dLdbAdd = dLdz.reduceAlongDimension(reduce::Sum, &zeroVec);
   *dLdb += (*dLdbAdd);  // [bS, 3*nOut] -> reduce -> [3*nOut];
   delete dLdbAdd;
 
-  *dLdzc *= (*r);
-
-  // dLdhI = dLdhI * u + dLdz × WhT
-  NDArray *WhT = Wh->transpose();
-  auto* dLdhIU = (*dLdhI) * (*u);
-  auto mmulResult = mmul(dLdz, *WhT);
-  auto* dLdhIAssign = (*dLdhIU) + *mmulResult;
-  delete dLdhIU;
-  delete mmulResult;
-  dLdhI->assign(dLdhIAssign);  // [bS, 3*nOut] x [3*nOut, nOut] = [bS, nOut]
-  delete dLdhIAssign;
-
-  // dLdWh += hIT × dLdz
   NDArray *hITranspose = hI->transpose();
-  auto dLdWhAdd = mmul(*hITranspose, dLdz);
-  *dLdWh += *dLdWhAdd;  // [nOut, bS] x [bS, 3*nOut] = [nOut, 3*nOut]
-  delete dLdWhAdd;
+
+  if (linearBeforeReset) {
+    // the recurrent cell term is r * (hI × Whc + bRc): its pre-activation gradient is dLdzc * r
+    *dLdzc *= (*r);
+
+    if (dLdbRc != nullptr) {
+      // dLdbRc += sum(dLdzc * r, axis=0)
+      auto* dLdbRcAdd = dLdzc->reduceAlongDimension(reduce::Sum, &zeroVec);
+      *dLdbRc += (*dLdbRcAdd);
+      delete dLdbRcAdd;
+    }
+
+    // dLdhI = dLdhI * u + [dLdzr, dLdzu, dLdzc*r] × WhT
+    NDArray *WhT = Wh->transpose();
+    auto* dLdhIU = (*dLdhI) * (*u);
+    auto mmulResult = mmul(dLdz, *WhT);
+    auto* dLdhIAssign = (*dLdhIU) + *mmulResult;
+    delete dLdhIU;
+    delete mmulResult;
+    dLdhI->assign(dLdhIAssign);  // [bS, 3*nOut] x [3*nOut, nOut] = [bS, nOut]
+    delete dLdhIAssign;
+    delete WhT;
+
+    // dLdWh += hIT × [dLdzr, dLdzu, dLdzc*r]
+    auto dLdWhAdd = mmul(*hITranspose, dLdz);
+    *dLdWh += *dLdWhAdd;  // [nOut, bS] x [bS, 3*nOut] = [nOut, 3*nOut]
+    delete dLdWhAdd;
+  } else {
+    if (dLdbRc != nullptr) {
+      // bRc is added straight to zc: dLdbRc += sum(dLdzc, axis=0)
+      auto* dLdbRcAdd = dLdzc->reduceAlongDimension(reduce::Sum, &zeroVec);
+      *dLdbRc += (*dLdbRcAdd);
+      delete dLdbRcAdd;
+    }
+
+    NDArray *WhRu = (*Wh)({0, 0, 0, 2 * nOut});  // [nOut, 2*nOut]
+    NDArray *WhRuT = WhRu->transpose();          // [2*nOut, nOut]
+
+    // dLdhI = dLdhI * u + [dLdzr, dLdzu] × WhruT + (dLdzc × WhcT) * r
+    auto* dLdhIU = (*dLdhI) * (*u);
+    auto ruResult = mmul(*dLdzru, *WhRuT);  // [bS, 2*nOut] x [2*nOut, nOut] = [bS, nOut]
+    auto* gTimesR = (*gRhI) * (*r);
+    auto* partial = (*dLdhIU) + *ruResult;
+    delete dLdhIU;
+    delete ruResult;
+    auto* dLdhIAssign = (*partial) + (*gTimesR);
+    delete partial;
+    delete gTimesR;
+    dLdhI->assign(dLdhIAssign);
+    delete dLdhIAssign;
+
+    // dLdWh[:, r|u] += hIT × [dLdzr, dLdzu]
+    NDArray *dLdWhRu = (*dLdWh)({0, 0, 0, 2 * nOut});  // [nOut, 2*nOut]
+    auto dLdWhRuAdd = mmul(*hITranspose, *dLdzru);      // [nOut, bS] x [bS, 2*nOut] = [nOut, 2*nOut]
+    *dLdWhRu += *dLdWhRuAdd;
+    delete dLdWhRuAdd;
+    delete dLdWhRu;
+
+    // dLdWh[:, c] += (r*hI)T × dLdzc
+    auto* rTimesHI = (*r) * (*hI);
+    NDArray *rTimesHIT = rTimesHI->transpose();  // [nOut, bS]
+    NDArray *dLdWhC = (*dLdWh)({0, 0, 2 * nOut, 3 * nOut});  // [nOut, nOut]
+    auto dLdWhCAdd = mmul(*rTimesHIT, *dLdzc);                 // [nOut, bS] x [bS, nOut] = [nOut, nOut]
+    *dLdWhC += *dLdWhCAdd;
+    delete dLdWhCAdd;
+    delete dLdWhC;
+    delete rTimesHIT;
+    delete rTimesHI;
+
+    delete WhRuT;
+    delete WhRu;
+    delete gRhI;
+  }
 
   delete gatesULike;
   delete dLdzru;
@@ -615,15 +830,36 @@ void gruCellBp(sd::LaunchContext* context, NDArray* x, NDArray* hI, NDArray* Wx,
   delete c;
   delete WhView;
   delete hITranspose;
-  delete WhT;
   delete xT;
   delete WxT;
+  delete derivatives;
 }
 
 //////////////////////////////////////////////////////////////////////////
 void gruTimeLoopBp(sd::LaunchContext* context, NDArray* x, NDArray* hI, NDArray* Wx,
-                   NDArray* Wh, NDArray* b, NDArray* dLdh, NDArray* dLdx, NDArray* dLdhI,
-                   NDArray* dLdWx, NDArray* dLdWh, NDArray* dLdb) {
+                   NDArray* Wh, NDArray* b, NDArray* bRc, NDArray* dLdh, NDArray* dLdx, NDArray* dLdhI,
+                   NDArray* dLdWx, NDArray* dLdWh, NDArray* dLdb, NDArray* dLdbRc, bool linearBeforeReset,
+                   const std::vector<float>& params, NDArray* seqLen) {
+  if (seqLen != nullptr) {
+    dLdx->nullify();
+    for (LongType batch = 0; batch < x->sizeAt(1); ++batch) {
+      const LongType length = seqLen->e<LongType>(batch);
+      if (length == 0) continue;
+      NDArray* xb = (*x)({0, length, batch, batch + 1, 0, 0}, true);
+      NDArray* h0b = (*hI)({batch, batch + 1, 0, 0}, true);
+      NDArray* gb = (*dLdh)({0, length, batch, batch + 1, 0, 0}, true);
+      NDArray* dxb = (*dLdx)({0, length, batch, batch + 1, 0, 0}, true);
+      NDArray* dh0b = (*dLdhI)({batch, batch + 1, 0, 0}, true);
+      gruTimeLoopBp(context, xb, h0b, Wx, Wh, b, bRc, gb, dxb, dh0b, dLdWx, dLdWh, dLdb, dLdbRc,
+                    linearBeforeReset, params);
+      delete xb;
+      delete h0b;
+      delete gb;
+      delete dxb;
+      delete dh0b;
+    }
+    return;
+  }
   // sL means time steps
 
   // x      input [sL, bS, nIn]
@@ -631,6 +867,7 @@ void gruTimeLoopBp(sd::LaunchContext* context, NDArray* x, NDArray* hI, NDArray*
   // Wx     input-to-hidden  weights, [nIn, 3*nOut]
   // Wh     hidden-to-hidden weights, [nOut, 3*nOut]
   // b      biases, [3*nOut]
+  // bRc    optional recurrent cell bias, [nOut] (nullptr means 0)
   // dLdh   gradient vs. ff output, [sL, bS, nOut]
 
   // dLdx   gradient vs. x,  [sL, bS, nIn],
@@ -638,6 +875,7 @@ void gruTimeLoopBp(sd::LaunchContext* context, NDArray* x, NDArray* hI, NDArray*
   // dLdWx  gradient vs. W,  [nIn, 3*nOut]
   // dLdWh  gradient vs. Wc, [nOut, 3*nOut]
   // dLdb   gradient vs. b   [3*nOut]
+  // dLdbRc gradient vs. bRc [nOut] (only when bRc is given)
 
   const int sL = x->sizeAt(0);
   const int bS = x->sizeAt(1);
@@ -647,6 +885,7 @@ void gruTimeLoopBp(sd::LaunchContext* context, NDArray* x, NDArray* hI, NDArray*
   std::vector<sd::LongType> hShape = {sL + 1, bS, nOut};
   NDArray gates(x->ordering(), shape, dLdh->dataType(), x->getContext());
   NDArray h(x->ordering(), hShape, dLdh->dataType(), x->getContext());
+  NDArray* preActivations = params.empty() ? nullptr : new NDArray(x->ordering(), shape, dLdh->dataType(), context);
 
   auto xSet = x->allTensorsAlongDimension({1, 2});         // sub-arrays with shape [bS, nIn]
   auto dLdhSet = dLdh->allTensorsAlongDimension({1, 2});   // sub-arrays with shape [bS, nOut]
@@ -657,12 +896,20 @@ void gruTimeLoopBp(sd::LaunchContext* context, NDArray* x, NDArray* hI, NDArray*
   hSet.at(0)->assign(hI);
 
   // forward time loop
-  for (int t = 0; t < sL; ++t) gruCell(xSet.at(t), hSet.at(t), Wx, Wh, b, gatesSet.at(t), hSet.at(t + 1), false);
+  for (int t = 0; t < sL; ++t) {
+    NDArray* raw = preActivations == nullptr ? nullptr : (*preActivations)(t, {0});
+    gruCell(xSet.at(t), hSet.at(t), Wx, Wh, b, bRc, gatesSet.at(t), hSet.at(t + 1), linearBeforeReset, params, raw);
+    delete raw;
+  }
 
   // backward time loop
-  for (int t = sL - 1; t >= 0; --t)
-    gruCellBp(context, xSet.at(t), hSet.at(t), Wx, Wh, b, dLdhSet.at(t), gatesSet.at(t), dLdxSet.at(t), dLdhI, dLdWx,
-              dLdWh, dLdb);
+  for (int t = sL - 1; t >= 0; --t) {
+    NDArray* raw = preActivations == nullptr ? nullptr : (*preActivations)(t, {0});
+    gruCellBp(context, xSet.at(t), hSet.at(t), Wx, Wh, b, bRc, dLdhSet.at(t), gatesSet.at(t), dLdxSet.at(t), dLdhI,
+              dLdWx, dLdWh, dLdb, dLdbRc, linearBeforeReset, params, raw);
+    delete raw;
+  }
+  delete preActivations;
 }
 
 }  // namespace helpers

@@ -12,10 +12,13 @@
 package org.eclipse.deeplearning4j.vlm.model.loading;
 
 import lombok.extern.slf4j.Slf4j;
+import org.eclipse.deeplearning4j.llm.generation.SameDiffMemoryUtils;
+import org.eclipse.deeplearning4j.vlm.model.patching.OnnxGqaPresentKvToInPlacePatch;
 import org.eclipse.deeplearning4j.vlm.model.patching.SmolDoclingExternalKvToInPlacePatch;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.optimize.GraphOptimizer;
 import org.nd4j.autodiff.samediff.serde.SDZSerializer;
+import org.nd4j.autodiff.samediff.serde.SameDiffSerializer;
 import org.nd4j.common.config.ND4JInferenceWeightDataType;
 import org.nd4j.nativeblas.NativeOpsHolder;
 import org.nd4j.samediff.frameworkimport.onnx.importer.OnnxFrameworkImporter;
@@ -66,12 +69,15 @@ public class SameDiffOptimizationCache {
 
     /**
      * Versions of the code that produces the graph before optimization: the Java graph-rewrite
-     * schema (bump whenever a pre-optimization canonicalization changes) and the ONNX import
-     * semantics (a graph imported under older semantics is stale for the same ONNX file).
+     * schema (bump whenever a pre-optimization canonicalization changes), the ONNX import
+     * semantics (a graph imported under older semantics is stale for the same ONNX file) and the
+     * SDZ load semantics (the rewrites run on a graph reloaded from the import cache).
      */
     private static final String GRAPH_REWRITE_SCHEMA =
             SmolDoclingExternalKvToInPlacePatch.SCHEMA_VERSION
-                    + "+" + OnnxFrameworkImporter.IMPORT_SEMANTICS_VERSION;
+                    + "+" + OnnxGqaPresentKvToInPlacePatch.SCHEMA_VERSION
+                    + "+" + OnnxFrameworkImporter.IMPORT_SEMANTICS_VERSION
+                    + "+" + SameDiffSerializer.loadSemanticsVersion();
 
     /**
      * Per-JVM cached optimizer fingerprint.  Computed once from buildInfo() on first
@@ -113,6 +119,21 @@ public class SameDiffOptimizationCache {
             }
         }
         return OPTIMIZER_FINGERPRINT;
+    }
+
+    /**
+     * Visible for testing: replace the per-JVM optimizer fingerprint and return the value it
+     * replaced (may be {@code null} if never computed). Passing {@code null} clears the cached
+     * value so the next lookup recomputes it from native {@code buildInfo()}. Lets cache-validity
+     * tests pin a deterministic fingerprint and restore the previous one afterwards; production
+     * code must not call this.
+     */
+    public static String swapOptimizerFingerprintForTesting(String fingerprint) {
+        synchronized (SameDiffOptimizationCache.class) {
+            String previous = OPTIMIZER_FINGERPRINT;
+            OPTIMIZER_FINGERPRINT = fingerprint;
+            return previous;
+        }
     }
 
     private static String fingerprintForBuildInfo(String buildInfo) {
@@ -349,6 +370,7 @@ public class SameDiffOptimizationCache {
 
     /**
      * Run GraphOptimizer and optionally cache the optimized graph as {@code <source>.opt.sdz}.
+     * Takes ownership of {@code sd}: see {@link #optimizeWithCache(SameDiff, File, boolean, Map)}.
      */
     public static SameDiff optimizeWithCache(SameDiff sd, File sourceFile, boolean cacheDisabled) {
         return optimizeWithCache(sd, sourceFile, cacheDisabled, Map.of());
@@ -356,9 +378,16 @@ public class SameDiffOptimizationCache {
 
     /**
      * Run GraphOptimizer and optionally cache the optimized graph with metadata.
+     *
+     * <p>Takes ownership of {@code sd}. GraphOptimizer optimizes a full copy, so when it
+     * returns a distinct graph the input's weights are released and the input is closed;
+     * callers must use only the returned graph.</p>
      */
     public static SameDiff optimizeWithCache(SameDiff sd, File sourceFile, boolean cacheDisabled,
                                              Map<String, String> extraMetadata) {
+        // GroupQueryAttention first: a 30-layer GQA decoder would otherwise match the SmolDocling
+        // patch's coarse check and fail its layer validation. Once rewritten it has no presents.
+        OnnxGqaPresentKvToInPlacePatch.applyIfApplicable(sd);
         SmolDoclingExternalKvToInPlacePatch.applyIfEnabled(sd);
         if (!isOptimizerEnabled()) {
             return sd;
@@ -370,6 +399,12 @@ public class SameDiffOptimizationCache {
 
         List<String> outputs = sd.outputs() != null ? new ArrayList<>(sd.outputs()) : new ArrayList<>();
         SameDiff optimized = GraphOptimizer.optimize(sd, outputs);
+        if (optimized != sd) {
+            // Nothing else reclaims the superseded graph: model weights are constant buffers
+            // that the deallocator skips, so it would stay resident as a second full copy of
+            // the model on host and device.
+            releaseSupersededGraph(sd, sourceFile);
+        }
 
         int opsAfter = optimized.getOps().size();
         long optElapsed = System.currentTimeMillis() - optStart;
@@ -402,6 +437,17 @@ public class SameDiffOptimizationCache {
         }
 
         return optimized;
+    }
+
+    private static void releaseSupersededGraph(SameDiff original, File sourceFile) {
+        try {
+            // close() first: it tears down any session and DSP plan whose slots still
+            // reference the weights, so the weights must outlive it.
+            original.close();
+            SameDiffMemoryUtils.freeModelArrays(original);
+        } catch (Exception e) {
+            log.warn("Error releasing pre-optimization graph for {}: {}", sourceFile.getName(), e.getMessage());
+        }
     }
 
     private static SameDiff loadSdzWithRetry(File sdzFile) {

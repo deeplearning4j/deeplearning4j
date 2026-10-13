@@ -140,17 +140,9 @@ public class PipelineInteractionRegressionTest {
     @DisplayName("KV cache position advances correctly across step 1→2 transition")
     public void testStep1To2KvScatterTransition() {
         UnifiedKvCacheManager mgr = new UnifiedKvCacheManager();
-        Map<String, INDArray> staticKvBuffers = createStaticKvBuffers();
 
-        // Simulate prefill: fill positions 0..PREFILL_LEN-1 with recognizable data
-        for (Map.Entry<String, INDArray> e : staticKvBuffers.entrySet()) {
-            for (int p = 0; p < PREFILL_LEN; p++) {
-                e.getValue().get(NDArrayIndex.all(), NDArrayIndex.all(),
-                        NDArrayIndex.point(p), NDArrayIndex.all()).assign(0.1f * (p + 1));
-            }
-        }
-
-        initializeManager(mgr, staticKvBuffers, PREFILL_LEN);
+        // Simulate prefill: positions 0..PREFILL_LEN-1 carry recognizable data
+        Map<String, INDArray> staticKvBuffers = initializeManagerFromPrefill(mgr, true);
         assertEquals(PREFILL_LEN, mgr.getCachePosition(),
                 "After prefill init, cachePos should be " + PREFILL_LEN);
 
@@ -416,8 +408,7 @@ public class PipelineInteractionRegressionTest {
     @DisplayName("KV cache position advances monotonically over 50 scatter steps")
     public void testCachePositionMonotonicOver50Steps() {
         UnifiedKvCacheManager mgr = new UnifiedKvCacheManager();
-        Map<String, INDArray> staticKvBuffers = createStaticKvBuffers();
-        initializeManager(mgr, staticKvBuffers, PREFILL_LEN);
+        Map<String, INDArray> staticKvBuffers = initializeManagerFromPrefill(mgr, false);
 
         ModelIOConfig.KVCacheNames kvNames = createKvNames();
         int numSteps = 50;
@@ -702,8 +693,7 @@ public class PipelineInteractionRegressionTest {
     @DisplayName("KV scatter writes to all layers")
     public void testKvScatterAllLayers() {
         UnifiedKvCacheManager mgr = new UnifiedKvCacheManager();
-        Map<String, INDArray> staticKvBuffers = createStaticKvBuffers();
-        initializeManager(mgr, staticKvBuffers, PREFILL_LEN);
+        Map<String, INDArray> staticKvBuffers = initializeManagerFromPrefill(mgr, false);
 
         ModelIOConfig.KVCacheNames kvNames = createKvNames();
 
@@ -858,27 +848,50 @@ public class PipelineInteractionRegressionTest {
         return outputs;
     }
 
-    private void initializeManager(UnifiedKvCacheManager mgr,
-                                    Map<String, INDArray> staticKvBuffers,
-                                    long initialCachePos) {
-        try {
-            var maxKvLenField = UnifiedKvCacheManager.class.getDeclaredField("maxKvLen");
-            maxKvLenField.setAccessible(true);
-            maxKvLenField.set(mgr, (long) MAX_KV_LEN);
+    /**
+     * Initialize the manager through its public prefill path: PREFILL_LEN positions of present KV
+     * per layer are padded into MAX_KV_LEN static buffers and the cache position starts at
+     * PREFILL_LEN. When {@code recognizablePrefill} is set, prefill position p holds 0.1 * (p + 1);
+     * otherwise the prefill region is zero.
+     *
+     * @return the manager's live static KV buffers, keyed by past_key_values input name
+     */
+    private Map<String, INDArray> initializeManagerFromPrefill(UnifiedKvCacheManager mgr,
+                                                               boolean recognizablePrefill) {
+        ModelIOConfig.KVCacheNames kvNames = createKvNames();
+        List<String> presentNames = new ArrayList<>(kvNames.keyNames);
+        presentNames.addAll(kvNames.valueNames);
 
-            var cachePositionField = UnifiedKvCacheManager.class.getDeclaredField("cachePosition");
-            cachePositionField.setAccessible(true);
-            cachePositionField.set(mgr, initialCachePos);
-
-            var initializedField = UnifiedKvCacheManager.class.getDeclaredField("initialized");
-            initializedField.setAccessible(true);
-            initializedField.set(mgr, true);
-
-            var buffersField = UnifiedKvCacheManager.class.getDeclaredField("staticKvBuffers");
-            buffersField.setAccessible(true);
-            buffersField.set(mgr, staticKvBuffers);
-        } catch (Exception e) {
-            throw new RuntimeException("Failed to initialize UnifiedKvCacheManager for test", e);
+        Map<String, INDArray> prefillOutputs = new HashMap<>();
+        for (String name : presentNames) {
+            INDArray present = Nd4j.zeros(DataType.FLOAT, 1, NUM_KV_HEADS, PREFILL_LEN, HEAD_DIM);
+            if (recognizablePrefill) {
+                for (int p = 0; p < PREFILL_LEN; p++) {
+                    present.get(NDArrayIndex.all(), NDArrayIndex.all(),
+                            NDArrayIndex.point(p), NDArrayIndex.all()).assign(0.1f * (p + 1));
+                }
+            }
+            prefillOutputs.put(name, present);
         }
+
+        mgr.initializeFromPrefill(prefillOutputs, kvNames, MAX_KV_LEN - PREFILL_LEN, PREFILL_LEN);
+        // initializeFromPrefill copies into its own static buffers and commits before returning.
+        for (INDArray present : prefillOutputs.values()) present.close();
+
+        assertTrue(mgr.isInitialized(), "Manager must be initialized after prefill");
+        assertEquals(MAX_KV_LEN, mgr.getMaxKvLen(), "maxKvLen must be prefillLen + maxNewTokens");
+        assertEquals(PREFILL_LEN, mgr.getCachePosition(), "cachePos must start at prefillLen");
+
+        Map<String, INDArray> staticKvBuffers = mgr.getStaticKvBuffers();
+        assertNotNull(staticKvBuffers, "Static KV buffers must exist after prefill");
+        assertEquals(presentNames.size(), staticKvBuffers.size(),
+                "One static buffer per present KV tensor");
+        for (Map.Entry<String, INDArray> e : staticKvBuffers.entrySet()) {
+            assertArrayEquals(new long[]{1, NUM_KV_HEADS, MAX_KV_LEN, HEAD_DIM}, e.getValue().shape(),
+                    "Static buffer '" + e.getKey() + "' must be padded to maxKvLen");
+            assertEquals(DataType.FLOAT, e.getValue().dataType(),
+                    "Static buffer '" + e.getKey() + "' must keep the prefill dtype");
+        }
+        return staticKvBuffers;
     }
 }

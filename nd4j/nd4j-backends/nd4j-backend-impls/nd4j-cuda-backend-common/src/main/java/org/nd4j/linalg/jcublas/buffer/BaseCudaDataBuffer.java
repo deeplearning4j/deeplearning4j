@@ -32,6 +32,7 @@ import org.nd4j.jita.allocator.impl.AllocationShape;
 import org.nd4j.jita.allocator.impl.AtomicAllocator;
 import org.nd4j.jita.allocator.impl.CudaDeallocator;
 import org.nd4j.jita.allocator.pointers.CudaPointer;
+import org.nd4j.jita.memory.CudaMemoryManager;
 import org.nd4j.linalg.api.buffer.BaseDataBuffer;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
@@ -180,8 +181,9 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
     public BaseCudaDataBuffer(Pointer pointer, Indexer indexer, long length) {
         super(pointer, indexer, length);
 
-        // allocating interop buffer
-        this.ptrDataBuffer = OpaqueDataBuffer.allocateDataBuffer(length, type, true);
+        // allocating interop buffer: special only, since the caller's pointer becomes the primary (a host primary
+        // allocated here was replaced right away and never freed)
+        this.ptrDataBuffer = OpaqueDataBuffer.allocateDataBuffer(length, type, false);
         // passing existing pointer to native holder
         this.ptrDataBuffer.setPrimaryBuffer(pointer, length);
 
@@ -253,80 +255,45 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
     protected BaseCudaDataBuffer(ByteBuffer buffer, DataType dtype, long length, long offset, boolean cpuOnly) {
         this(length, Nd4j.sizeOfDataType(dtype), false, cpuOnly);
 
-        Pointer temp = null;
+        // Every type uploads the buffer's own bytes from its position; BFLOAT16 and the unsigned
+        // types used to stage an empty pointer and upload uninitialized memory. UTF8 still stages
+        // an empty pointer: these constructors never restore its word count, so a UTF8 buffer
+        // built from a ByteBuffer is not usable either way.
+        Pointer temp = dataType() == DataType.UTF8 ? new BytePointer(length())
+                : stagingBytes(buffer, (offset + length) * Nd4j.sizeOfDataType(dtype));
 
-        switch (dataType()) {
-            case DOUBLE:
-                temp = new DoublePointer(buffer.asDoubleBuffer());
-                break;
-            case FLOAT:
-                temp = new FloatPointer(buffer.asFloatBuffer());
-                break;
-            case HALF:
-                temp = new ShortPointer(buffer.asShortBuffer());
-                break;
-            case LONG:
-                temp = new LongPointer(buffer.asLongBuffer());
-                break;
-            case INT:
-                temp = new IntPointer(buffer.asIntBuffer());
-                break;
-            case SHORT:
-                temp = new ShortPointer(buffer.asShortBuffer());
-                break;
-            case UBYTE: //Fall through
-            case BYTE:
-            case FLOAT8:
-            case FLOAT8_E5M2:
-                temp = new BytePointer(buffer);
-                break;
-            case BOOL:
-                // Boolean values are stored as single bytes (0 or 1).
-                // Read the bytes directly from the ByteBuffer using BytePointer,
-                // exactly like UBYTE/BYTE, so the data is not discarded.
-                temp = new BytePointer(buffer);
-                break;
-            case UTF8:
-                temp = new BytePointer(length());
-                break;
-            case BFLOAT16:
-                temp = new ShortPointer(length());
-                break;
-            case UINT16:
-                temp = new ShortPointer(length());
-                break;
-            case UINT32:
-                temp = new IntPointer(length());
-                break;
-            case UINT64:
-                temp = new LongPointer(length());
-                break;
-        }
+        // A heap buffer is copied into memory the staging pointer owns; close it once the data
+        // is uploaded, since nopointergc JVMs never free it otherwise.
+        Pointer source = temp;
+        try {
+            if (offset > 0)
+                temp = new PagedPointer(temp.address() + offset * getElementSize());
 
-        if (offset > 0)
-            temp = new PagedPointer(temp.address() + offset * getElementSize());
+            if (cpuOnly) {
+                // CPU-only mode: copy data to host buffer only, skip GPU transfer
+                val hostPtr = allocationPoint.getHostPointer();
+                if (hostPtr != null && hostPtr.address() != 0) {
+                    Pointer.memcpy(hostPtr, temp, length * Nd4j.sizeOfDataType(dtype));
+                }
+                // Mark host as valid, device as needing update
+                allocationPoint.tickHostWrite();
+                this.cpuValid = true;
+                this.gpuValid = false;
+                log.debug("Loaded {} elements to CPU-only buffer (lazy GPU migration)", length);
+            } else {
+                // Normal mode: copy data to device
+                val stream = AtomicAllocator.getInstance().getDeviceContext().getSpecialStream();
+                val ptr = ptrDataBuffer.specialBuffer();
 
-        if (cpuOnly) {
-            // CPU-only mode: copy data to host buffer only, skip GPU transfer
-            val hostPtr = allocationPoint.getHostPointer();
-            if (hostPtr != null && hostPtr.address() != 0) {
-                Pointer.memcpy(hostPtr, temp, length * Nd4j.sizeOfDataType(dtype));
+                NativeOpsHolder.getInstance().getDeviceNativeOps().memcpyAsync(ptr, temp, length * Nd4j.sizeOfDataType(dtype), CudaConstants.cudaMemcpyHostToDevice, stream);
+                stream.synchronize();
+
+                // mark device buffer as updated
+                allocationPoint.tickDeviceWrite();
             }
-            // Mark host as valid, device as needing update
-            allocationPoint.tickHostWrite();
-            this.cpuValid = true;
-            this.gpuValid = false;
-            log.debug("Loaded {} elements to CPU-only buffer (lazy GPU migration)", length);
-        } else {
-            // Normal mode: copy data to device
-            val stream = AtomicAllocator.getInstance().getDeviceContext().getSpecialStream();
-            val ptr = ptrDataBuffer.specialBuffer();
-
-            NativeOpsHolder.getInstance().getDeviceNativeOps().memcpyAsync(ptr, temp, length * Nd4j.sizeOfDataType(dtype), CudaConstants.cudaMemcpyHostToDevice, stream);
-            stream.synchronize();
-
-            // mark device buffer as updated
-            allocationPoint.tickDeviceWrite();
+        } finally {
+            if (source != null)
+                source.close();
         }
     }
 
@@ -448,9 +415,8 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
 
                 // Use synchronous memset - no stream needed
                 int result = nativeOps.memsetSync(devicePtr, 0, length * elementSize, 0, null);
-                if (result == 0) {
-                    throw new RuntimeException("memsetSync failed in initPointers");
-                }
+                // checked before the finally switches back: the failure is in this device's error state
+                CudaMemoryManager.checkMemset(result, "a new " + length * elementSize + " byte buffer");
             } finally {
                 // Switch back to original device
                 if (bufferDeviceId >= 0 && bufferDeviceId != currentDevice) {
@@ -523,9 +489,7 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
 
             if (initialize) {
                 int result = nativeOps.memsetSync(devicePtr, 0, length * elementSize, 0, null);
-                if (result == 0) {
-                    throw new RuntimeException("memsetSync failed in initPointers (workspace FULL mirroring)");
-                }
+                CudaMemoryManager.checkMemset(result, "a new " + length * elementSize + " byte workspace buffer (FULL mirroring)");
             }
         }  else {
             // Non-FULL mirroring: allocate based on actual policy.
@@ -538,9 +502,7 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
 
                 if (initialize) {
                     int result = nativeOps.memsetSync(hostPtr, 0, length * elementSize, 0, null);
-                    if (result == 0) {
-                        throw new RuntimeException("memsetSync failed in initPointers (workspace HOST)");
-                    }
+                    CudaMemoryManager.checkMemset(result, "a new " + length * elementSize + " byte workspace buffer (HOST_ONLY mirroring)");
                 }
             } else {
                 // DEVICE or default: allocate device memory, pass as special (device pointer)
@@ -549,9 +511,7 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
 
                 if (initialize) {
                     int result = nativeOps.memsetSync(devicePtr, 0, length * elementSize, 0, null);
-                    if (result == 0) {
-                        throw new RuntimeException("memsetSync failed in initPointers (workspace DEVICE)");
-                    }
+                    CudaMemoryManager.checkMemset(result, "a new " + length * elementSize + " byte workspace buffer");
                 }
             }
         }
@@ -779,6 +739,19 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
     }
 
     /**
+     * Copies from a staging pointer allocated for this copy and frees it at once: serving JVMs run
+     * with org.bytedeco.javacpp.nopointergc=true, where an unclosed staging pointer is never freed
+     * and every weight upload leaks its own size in native memory.
+     */
+    protected void copyTemporaryDataFromSrc(Pointer temporary, long length, long srcOffset, long dstOffset) {
+        try {
+            copyDataFromSrc(temporary, length, srcOffset, dstOffset);
+        } finally {
+            temporary.close();
+        }
+    }
+
+    /**
      *
      * PLEASE NOTE: length, srcOffset, dstOffset are considered numbers of elements, not byte offsets
      *
@@ -794,7 +767,7 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
         switch (dataType()) {
             case BOOL: {
                 val pointer = new BytePointer(ArrayUtil.toBytes(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
             }
             break;
 
@@ -804,7 +777,7 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
             }
             case BYTE: {
                 val pointer = new BytePointer(ArrayUtil.toBytes(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
@@ -813,7 +786,7 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
                 data = ArrayUtil.cutBelowZero(data);
             case SHORT: {
                 val pointer = new ShortPointer(ArrayUtil.toShorts(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
@@ -823,14 +796,14 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
 
             case INT: {
                 val pointer = new IntPointer(data);
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
 
             case BFLOAT16: {
                 val pointer = new ShortPointer(ArrayUtil.toBfloats(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
@@ -839,25 +812,25 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
                 data = ArrayUtil.cutBelowZero(data);
             case LONG: {
                 val pointer = new LongPointer(LongUtils.toLongs(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
             case HALF: {
                 val pointer = new ShortPointer(ArrayUtil.toHalfs(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
             case FLOAT: {
                 val pointer = new FloatPointer(ArrayUtil.toFloats(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
             case DOUBLE: {
                 val pointer = new DoublePointer(ArrayUtil.toDouble(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
@@ -878,7 +851,7 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
         switch (dataType()) {
             case BOOL: {
                 val pointer = new BytePointer(ArrayUtil.toBytes(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
 
             }
@@ -893,7 +866,7 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
 
             case BYTE: {
                 val pointer = new BytePointer(ArrayUtil.toBytes(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
 
             }
@@ -901,19 +874,19 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
             case UINT16: {
                 data = ArrayUtil.cutBelowZero(data);
                 val pointer = new ShortPointer(ArrayUtil.toShorts(data));
-                copyDataFromSrc(pointer, length, srcOffset, dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
             }
             break;
             case SHORT: {
                 val pointer = new ShortPointer(ArrayUtil.toShorts(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
             }
             break;
             case UINT32:
                 data = ArrayUtil.cutBelowZero(data);
             case INT: {
                 val pointer = new IntPointer(ArrayUtil.toInts(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
@@ -921,31 +894,31 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
                 data = ArrayUtil.cutBelowZero(data);
             case LONG: {
                 val pointer = new LongPointer(data);
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
             }
             break;
             case BFLOAT16: {
 
                 val pointer = new ShortPointer(ArrayUtil.toBfloats(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
             }
             break;
             case HALF: {
                 val pointer = new ShortPointer(ArrayUtil.toHalfs(data));
                 // we're keeping pointer reference for JVM
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
             }
             break;
             case FLOAT: {
                 val pointer = new FloatPointer(ArrayUtil.toFloats(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
 
             }
             break;
             case DOUBLE: {
                 val pointer = new DoublePointer(ArrayUtil.toDouble(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
             }
             break;
             default:
@@ -971,14 +944,14 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
         switch (dataType()) {
             case BOOL: {
                 BytePointer pointer = new BytePointer(ArrayUtil.toBytes(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
 
             case BFLOAT16: {
                 ShortPointer pointer = new ShortPointer(ArrayUtil.toBfloats(data));
-                copyDataFromSrc(pointer, length, srcOffset, dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
             }
             break;
             case UBYTE: {
@@ -987,7 +960,7 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
             }
             case BYTE: {
                 BytePointer pointer = new BytePointer(ArrayUtil.toBytes(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
@@ -996,7 +969,7 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
                 data = ArrayUtil.cutBelowZero(data);
             case SHORT: {
                 val pointer = new ShortPointer(ArrayUtil.toShorts(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
@@ -1005,7 +978,7 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
                 data = ArrayUtil.cutBelowZero(data);
             case INT: {
                 IntPointer pointer = new IntPointer(ArrayUtil.toInts(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
@@ -1014,25 +987,25 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
                 data = ArrayUtil.cutBelowZero(data);
             case LONG: {
                 LongPointer pointer = new LongPointer(ArrayUtil.toLongArray(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
             case HALF: {
                 ShortPointer pointer = new ShortPointer(ArrayUtil.toHalfs(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
             case FLOAT: {
                 FloatPointer pointer = new FloatPointer(data);
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
             case DOUBLE: {
                 DoublePointer pointer = new DoublePointer(ArrayUtil.toDoubles(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
@@ -1059,7 +1032,7 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
         switch (dataType()) {
             case BOOL:  {
                 val pointer = new BytePointer(ArrayUtil.toBytes(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
@@ -1069,17 +1042,16 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
             }
             case BYTE: {
                 val pointer = new BytePointer(ArrayUtil.toBytes(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
 
-            //drop down on purpose
+            // A short[] already holds the 16-bit pattern: UINT16 40000 arrives as (short) -25536, so it is copied as is.
             case UINT16:
-                data = ArrayUtil.cutBelowZero(data);
             case SHORT: {
                 val pointer = new ShortPointer(data);
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
@@ -1088,7 +1060,7 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
                 data = ArrayUtil.cutBelowZero(data);
             case INT: {
                 val pointer = new IntPointer(ArrayUtil.toInts(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
@@ -1096,32 +1068,32 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
                 data = ArrayUtil.cutBelowZero(data);
             case LONG: {
                 val pointer = new LongPointer(ArrayUtil.toLongs(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
             case HALF: {
                 val pointer = new ShortPointer(ArrayUtil.toHalfs(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
 
             case BFLOAT16: {
                 val pointer = new ShortPointer(ArrayUtil.toBfloats(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
             case FLOAT: {
                 val pointer = new FloatPointer(ArrayUtil.toFloats(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
             case DOUBLE: {
                 val pointer = new DoublePointer(ArrayUtil.toDoubleArray(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
@@ -1145,18 +1117,15 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
         switch (dataType()) {
             case BOOL:  {
                 val pointer = new BooleanPointer(ArrayUtil.toBooleanArray(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
-            //drop down on purpose, use the byte conversion routine below
-
-            case UBYTE: {
-                data = ArrayUtil.cutBelowZero(data);
-            }
+            // A byte[] already holds the 8-bit pattern: UBYTE 200 arrives as (byte) -56, so it is copied as is.
+            case UBYTE:
             case BYTE: {
                 val pointer = new BytePointer(data);
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
@@ -1166,14 +1135,14 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
 
             case SHORT: {
                 val pointer = new ShortPointer(ArrayUtil.toShorts(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
 
             case BFLOAT16: {
                 val pointer = new ShortPointer(ArrayUtil.toBfloats(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
@@ -1182,7 +1151,7 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
                 data = ArrayUtil.cutBelowZero(data);
             case INT: {
                 val pointer = new IntPointer(ArrayUtil.toInts(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
@@ -1190,25 +1159,25 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
                 data = ArrayUtil.cutBelowZero(data);
             case LONG: {
                 val pointer = new LongPointer(ArrayUtil.toLongs(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
             case HALF: {
                 val pointer = new ShortPointer(ArrayUtil.toHalfs(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
             case FLOAT: {
                 val pointer = new FloatPointer(ArrayUtil.toFloats(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
             case DOUBLE: {
                 val pointer = new DoublePointer(ArrayUtil.toDouble(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
@@ -1232,7 +1201,7 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
         switch (dataType()) {
             case BOOL:  {
                 val pointer = new BooleanPointer(data);
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
@@ -1241,7 +1210,7 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
                 //note this is on purpose. no data is below zero with booleans
             case BYTE: {
                 val pointer = new BytePointer(ArrayUtil.toBytes(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
@@ -1249,7 +1218,7 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
                 //note this is on purpose. no data is below zero with booleans
             case SHORT: {
                 val pointer = new ShortPointer(ArrayUtil.toShorts(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
@@ -1257,7 +1226,7 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
                 //note this is on purpose. no data is below zero with booleans
             case INT: {
                 val pointer = new IntPointer(ArrayUtil.toInts(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
@@ -1265,32 +1234,32 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
                 //note this is on purpose. no data is below zero with booleans
             case LONG: {
                 val pointer = new LongPointer(ArrayUtil.toLongs(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
             case HALF: {
                 val pointer = new ShortPointer(ArrayUtil.toHalfs(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
 
             case BFLOAT16: {
                 val pointer = new ShortPointer(ArrayUtil.toBfloats(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
             case FLOAT: {
                 val pointer = new FloatPointer(ArrayUtil.toFloats(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
             case DOUBLE: {
                 val pointer = new DoublePointer(ArrayUtil.toDouble(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
@@ -1314,7 +1283,7 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
         switch (dataType()) {
             case BOOL:  {
                 val pointer = new BytePointer(ArrayUtil.toBytes(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
@@ -1324,51 +1293,51 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
             }
             case BYTE: {
                 val pointer = new BytePointer(ArrayUtil.toBytes(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
 
             case SHORT: {
                 val pointer = new ShortPointer(ArrayUtil.toShorts(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
             case INT: {
                 val pointer = new IntPointer(ArrayUtil.toInts(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
             case LONG: {
                 val pointer = new LongPointer(ArrayUtil.toLongs(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
             case HALF: {
                 val pointer = new ShortPointer(ArrayUtil.toHalfs(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
 
             case BFLOAT16: {
                 val pointer = new ShortPointer(ArrayUtil.toBfloats(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
             case FLOAT: {
                 val pointer = new FloatPointer(ArrayUtil.toFloats(data));
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
             case DOUBLE: {
                 val pointer = new DoublePointer(data);
-                copyDataFromSrc(pointer,length,srcOffset,dstOffset);
+                copyTemporaryDataFromSrc(pointer, length, srcOffset, dstOffset);
 
             }
             break;
@@ -2106,134 +2075,95 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
 
     @Override
     public DataBuffer reallocate(long length) {
-        val oldHostPointer = this.ptrDataBuffer.primaryBuffer();
-        val oldDevicePointer = this.ptrDataBuffer.specialBuffer();
+        val oldLength = this.length;
+        // Elements both sizes share carry over; every element past them reads as zero.
+        val keptBytes = Math.min(oldLength, length) * getElementSize();
+        val capacity = length * getElementSize();
 
         if (isAttached()) {
-            val capacity = length * getElementSize();
+            val workspace = getParentWorkspace();
+            val oldDevicePointer = this.ptrDataBuffer.specialBuffer();
 
             if (oldDevicePointer != null && oldDevicePointer.address() != 0) {
-                val nPtr = getParentWorkspace().alloc(capacity, MemoryKind.DEVICE, dataType(), false);
-                NativeOpsHolder.getInstance().getDeviceNativeOps().memcpySync(nPtr, oldDevicePointer, length * getElementSize(), 3, null);
-                this.ptrDataBuffer.setPrimaryBuffer(nPtr, length);
-
-                allocationPoint.tickDeviceRead();
-            }
-
-            if (oldHostPointer != null && oldHostPointer.address() != 0) {
-                val nPtr = getParentWorkspace().alloc(capacity, MemoryKind.HOST, dataType(), false);
-                Pointer.memcpy(nPtr, oldHostPointer, this.length() * getElementSize());
-                this.ptrDataBuffer.setPrimaryBuffer(nPtr, length);
-
-                allocationPoint.tickHostRead();
-
-                switch (dataType()) {
-                    case BOOL:
-                        pointer = nPtr.asBoolPointer();
-                        indexer = BooleanIndexer.create((BooleanPointer) pointer);
-                        break;
-                    case UTF8:
-                    case BYTE:
-                    case UBYTE:
-                        pointer = nPtr.asBytePointer();
-                        indexer = ByteIndexer.create((BytePointer) pointer);
-                        break;
-                    case UINT16:
-                    case SHORT:
-                        pointer = nPtr.asShortPointer();
-                        indexer = ShortIndexer.create((ShortPointer) pointer);
-                        break;
-                    case UINT32:
-                        pointer = nPtr.asIntPointer();
-                        indexer = UIntIndexer.create((IntPointer) pointer);
-                        break;
-                    case INT:
-                        pointer = nPtr.asIntPointer();
-                        indexer = IntIndexer.create((IntPointer) pointer);
-                        break;
-                    case DOUBLE:
-                        pointer = nPtr.asDoublePointer();
-                        indexer = DoubleIndexer.create((DoublePointer) pointer);
-                        break;
-                    case FLOAT:
-                        pointer = nPtr.asFloatPointer();
-                        indexer = FloatIndexer.create((FloatPointer) pointer);
-                        break;
-                    case HALF:
-                        pointer = nPtr.asShortPointer();
-                        indexer = HalfIndexer.create((ShortPointer) pointer);
-                        break;
-                    case BFLOAT16:
-                        pointer = nPtr.asShortPointer();
-                        indexer = Bfloat16Indexer.create((ShortPointer) pointer);
-                        break;
-                    case UINT64:
-                    case LONG:
-                        pointer = nPtr.asLongPointer();
-                        indexer = LongIndexer.create((LongPointer) pointer);
-                        break;
+                // initialize=true zeroes the block, so a grown tail never shows recycled workspace bytes
+                val nDev = workspace.alloc(capacity, MemoryKind.DEVICE, dataType(), true);
+                if (nDev != null) {
+                    // the exec stream orders the copy after any kernel still writing the old special
+                    val context = AtomicAllocator.getInstance().getDeviceContext();
+                    val nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
+                    if (keptBytes > 0 && nativeOps.memcpyAsync(nDev, oldDevicePointer, keptBytes, CudaConstants.cudaMemcpyDeviceToDevice, context.getOldStream()) == 0)
+                        throw new IllegalStateException("reallocate: device copy failed: " + nativeOps.lastErrorMessage());
+                    context.syncOldStream();
+                    this.ptrDataBuffer.setSpecialBuffer(nDev, length);
+                } else {
+                    // HOST_ONLY workspaces hand out no device memory, so this special came from the native
+                    // allocator: bring its data to the host and free it; the next device use uploads again
+                    syncHostCopyForWrite();
+                    this.ptrDataBuffer.setSpecialBuffer(null, length);
+                    allocationPoint.tickHostWrite();
                 }
             }
 
+            // read after the device block, which may have just made the host copy current
+            val oldHostPointer = this.ptrDataBuffer.primaryBuffer();
+            if (oldHostPointer != null && oldHostPointer.address() != 0) {
+                val nHost = workspace.alloc(capacity, MemoryKind.HOST, dataType(), true);
+                if (keptBytes > 0)
+                    Pointer.memcpy(nHost, oldHostPointer, keptBytes);
+                this.ptrDataBuffer.setPrimaryBuffer(nHost, length);
+            }
 
-            workspaceGenerationId = getParentWorkspace().getGenerationId();
+            // each side was copied as it was, so the read/write counters still name the actual side
+            workspaceGenerationId = workspace.getGenerationId();
         } else {
+            // Native expand copies the old bytes but leaves a grown tail uninitialized, and a shrink keeps
+            // the old allocation, so growing back would resurface dropped values. Zero the tail on the
+            // host and make the host copy the actual one.
             this.ptrDataBuffer.expand(length);
-            val nPtr = new PagedPointer(this.ptrDataBuffer.primaryBuffer(), length);
 
-            switch (dataType()) {
-                case BOOL:
-                    pointer = nPtr.asBoolPointer();
-                    indexer = BooleanIndexer.create((BooleanPointer) pointer);
-                    break;
-                case UTF8:
-                case BYTE:
-                case UBYTE:
-                case FLOAT8:
-                case FLOAT8_E5M2:
-                    pointer = nPtr.asBytePointer();
-                    indexer = ByteIndexer.create((BytePointer) pointer);
-                    break;
-                case UINT16:
-                case SHORT:
-                    pointer = nPtr.asShortPointer();
-                    indexer = ShortIndexer.create((ShortPointer) pointer);
-                    break;
-                case UINT32:
-                    pointer = nPtr.asIntPointer();
-                    indexer = UIntIndexer.create((IntPointer) pointer);
-                    break;
-                case INT:
-                    pointer = nPtr.asIntPointer();
-                    indexer = IntIndexer.create((IntPointer) pointer);
-                    break;
-                case DOUBLE:
-                    pointer = nPtr.asDoublePointer();
-                    indexer = DoubleIndexer.create((DoublePointer) pointer);
-                    break;
-                case FLOAT:
-                    pointer = nPtr.asFloatPointer();
-                    indexer = FloatIndexer.create((FloatPointer) pointer);
-                    break;
-                case HALF:
-                    pointer = nPtr.asShortPointer();
-                    indexer = HalfIndexer.create((ShortPointer) pointer);
-                    break;
-                case BFLOAT16:
-                    pointer = nPtr.asShortPointer();
-                    indexer = Bfloat16Indexer.create((ShortPointer) pointer);
-                    break;
-                case UINT64:
-                case LONG:
-                    pointer = nPtr.asLongPointer();
-                    indexer = LongIndexer.create((LongPointer) pointer);
-                    break;
+            if (length > oldLength) {
+                // a device-only buffer has no host copy yet: allocate one and let the download fill it
+                if (allocationPoint.getHostPointer() == null) {
+                    NativeOpsHolder.getInstance().getDeviceNativeOps().dbAllocatePrimaryBuffer(ptrDataBuffer);
+                    allocationPoint.tickDeviceWrite();
+                }
+                val primary = syncHostCopyForWrite();
+                Pointer.memset(new PagedPointer(primary, capacity - keptBytes, keptBytes), 0, capacity - keptBytes);
+                allocationPoint.tickHostWrite();
             }
         }
 
         this.underlyingLength = length;
         this.length = length;
+
+        // rebuild the host view over the current primary at the new length
+        val hostPointer = this.ptrDataBuffer.primaryBuffer();
+        if (hostPointer != null && hostPointer.address() != 0) {
+            initPointerAndIndexerFromHost(hostPointer);
+        } else {
+            // no host copy yet: lazyAllocateHostPointer() builds the view on first host access
+            this.pointer = null;
+            this.indexer = null;
+        }
+
         return this;
+    }
+
+    /**
+     * Brings the host copy up to date so {@link #reallocate(long)} can write it. synchronizeHostData
+     * skips the download under stream capture or DSP replay, and a stale host copy must never be
+     * marked as written, so that case is refused.
+     */
+    private Pointer syncHostCopyForWrite() {
+        AtomicAllocator.getInstance().synchronizeHostData(this);
+        val primary = this.ptrDataBuffer.primaryBuffer();
+        val special = this.ptrDataBuffer.specialBuffer();
+        // without a device copy the host copy is the only one, whatever the counters say
+        val deviceCopy = special != null && special.address() != 0;
+        if (primary == null || primary.address() == 0 || (deviceCopy && !allocationPoint.isActualOnHostSide()))
+            throw new IllegalStateException("reallocate: the host copy could not be synchronized "
+                    + "(stream capture or DSP replay in progress)");
+        return primary;
     }
 
     @Override

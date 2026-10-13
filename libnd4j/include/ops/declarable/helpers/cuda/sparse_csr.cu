@@ -18,12 +18,20 @@
 
 #include <cuda_runtime.h>
 #include <math/templatemath.h>
+#include <memory/cuda/CudaMemoryPool.h>
 #include <ops/declarable/helpers/sparse_csr.h>
 #include <system/op_boilerplate.h>
 
 namespace sd {
 namespace ops {
 namespace helpers {
+
+// Pool-aware stream-ordered byte-zero on the launch stream (waits for allocation readiness).
+static void csrZeroAsync(void* dst, size_t bytes, cudaStream_t stream, const char* what) {
+  const cudaError_t s = sd::memory::CudaMemoryPool::memsetAsync(dst, 0, bytes, stream);
+  if (s != cudaSuccess)
+    THROW_EXCEPTION((std::string(what) + " failed: " + std::string(cudaGetErrorString(s))).c_str());
+}
 
 // ---------------------------------------------------------------------------
 // csr_to_dense — CUDA
@@ -79,7 +87,7 @@ static void csrToDenseCuda_(NDArray& values, NDArray& colIdx, NDArray& rowPtr, N
   const cudaStream_t stream = *output.getContext()->getCudaStream();
 
   // Zero the entire dense output buffer on device (async mem op, not an allocation).
-  cudaMemsetAsync(oBuf, 0, output.getDataBuffer()->getLenInBytes(), stream);
+  csrZeroAsync(oBuf, output.getDataBuffer()->getLenInBytes(), stream, "csr_to_dense: zeroing the dense output");
 
   if (nnz == 0) return;
 
@@ -250,7 +258,7 @@ static void denseToCsrCuda_(sd::LaunchContext* context, NDArray& input, NDArray&
   const cudaStream_t stream = *context->getCudaStream();
 
   // Phase 1: zero rowPtr[0..rows] on device.
-  cudaMemsetAsync(dRowPtr, 0, static_cast<size_t>(rows + 1) * sizeof(I), stream);
+  csrZeroAsync(dRowPtr, static_cast<size_t>(rows + 1) * sizeof(I), stream, "dense_to_csr: zeroing rowPtr");
 
   const int blockSize = 256;
   const int gridSize  = static_cast<int>((rows + blockSize - 1) / blockSize);

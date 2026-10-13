@@ -285,28 +285,36 @@ void* CublasHelper::handle(int deviceId) {
   // concurrent sd.output() threads causes races: thread A sets stream/workspace,
   // thread B overwrites them, thread A launches GEMM on the wrong stream →
   // CUDA error 906 (cudaErrorLaunchFailure).
-  thread_local cublasHandle_t* tl_handle = nullptr;
-  thread_local int tl_deviceId = -1;
-  static thread_local int tl_smMajor = -1;
+  // A thread keeps one handle per device: switching devices must not destroy
+  // the previous device's handle, because cublasDestroy synchronizes that
+  // device and so invalidates a graph capture another thread has open on it.
+  // Handles live as long as the process, as the single handle did.
+  // SWEPT for the thread-exit CUDA-call-in-destructor hazard (see
+  // helpers/cuda/ThreadCudaHandleRetirement.h): ThreadDeviceHandle has no custom destructor, and
+  // the heap-allocated cublasHandle_t it points to is deliberately never cublasDestroy'd (by
+  // design, per the comment above — handles live as long as the process). The vector's implicit
+  // destructor at thread exit therefore touches no CUDA/cuBLAS API; the handle pointer leaks on
+  // purpose. Safe as-is; no retire-pattern fix needed.
+  struct ThreadDeviceHandle {
+    cublasHandle_t* handle = nullptr;
+    int smMajor = -1;
+    int appliedMode = -1;  // CublasMathModeState
+  };
+  thread_local std::vector<ThreadDeviceHandle> tl_handles;
+  if (tl_handles.size() < _cache.size()) tl_handles.resize(_cache.size());
+  ThreadDeviceHandle& entry = tl_handles[deviceId];
 
-  if (tl_deviceId != deviceId || tl_handle == nullptr) {
-    // Device changed or first call on this thread — create a new handle.
-    if (tl_handle != nullptr) {
-      cublasDestroy_v2(*tl_handle);
-      delete tl_handle;
-      tl_handle = nullptr;
-    }
-
-    tl_handle = new cublasHandle_t();
-    auto status = cublasCreate_v2(tl_handle);
+  if (entry.handle == nullptr) {
+    // First call for this device on this thread. cublasCreate binds the handle
+    // to the current device, which handle() passes as deviceId.
+    auto* created = new cublasHandle_t();
+    auto status = cublasCreate_v2(created);
     if (status != CUBLAS_STATUS_SUCCESS) {
-      delete tl_handle;
-      tl_handle = nullptr;
+      delete created;
       std::string msg = "thread-local cuBLAS handle creation failed; Error code: [" + std::to_string(status) + "]";
       THROW_EXCEPTION(msg.c_str());
     }
-    tl_deviceId = deviceId;
-    tl_smMajor = -1;  // force re-query for the new device's SM major
+    entry.handle = created;
   }
 
   // Lazily converge THIS thread's handle to the mode the process currently
@@ -323,39 +331,39 @@ void* CublasHelper::handle(int deviceId) {
   //              mode explicitly (setCublasWorkspaceForCapture/Warmup); do
   //              not overwrite it here.
   //   TF32/DEFAULT — normal lazy TF32 policy (sm_80+, env-gated).
-  static thread_local int tl_appliedMode = -1;  // CublasMathModeState
+  // The applied mode is tracked per handle: each device's handle keeps its own.
   constexpr int MODE_DEFAULT = 0, MODE_TF32 = 1, MODE_PEDANTIC = 2;
   bool wantTf32 = sd::Environment::getInstance().cublasTf32Enabled();
-  if (tl_smMajor < 0) {
+  if (entry.smMajor < 0) {
     cudaDeviceProp prop;
     cudaGetDeviceProperties(&prop, deviceId);
-    tl_smMajor = prop.major;
+    entry.smMajor = prop.major;
   }
   if (CublasHelper::inDeterministicWindow()) {
-    if (tl_appliedMode != MODE_PEDANTIC) {
-      cublasSetMathMode(*tl_handle, CUBLAS_PEDANTIC_MATH);
+    if (entry.appliedMode != MODE_PEDANTIC) {
+      cublasSetMathMode(*entry.handle, CUBLAS_PEDANTIC_MATH);
       DSP_DIAG(EXECUTE, "CUBLAS_HANDLE_MODE: thread handle %p -> PEDANTIC "
                "(deterministic window open, was mode=%d)",
-               (void*)tl_handle, tl_appliedMode);
-      tl_appliedMode = MODE_PEDANTIC;
+               (void*)entry.handle, entry.appliedMode);
+      entry.appliedMode = MODE_PEDANTIC;
     }
   } else if (!tl_cublasLtDisabled) {
-    int want = (wantTf32 && tl_smMajor >= 8) ? MODE_TF32 : MODE_DEFAULT;
-    if (want != tl_appliedMode) {
-      cublasSetMathMode(*tl_handle, want == MODE_TF32 ? CUBLAS_TF32_TENSOR_OP_MATH
-                                                      : CUBLAS_DEFAULT_MATH);
+    int want = (wantTf32 && entry.smMajor >= 8) ? MODE_TF32 : MODE_DEFAULT;
+    if (want != entry.appliedMode) {
+      cublasSetMathMode(*entry.handle, want == MODE_TF32 ? CUBLAS_TF32_TENSOR_OP_MATH
+                                                         : CUBLAS_DEFAULT_MATH);
       DSP_DIAG(EXECUTE, "CUBLAS_HANDLE_MODE: thread handle %p -> %s "
                "(window closed, was mode=%d)",
-               (void*)tl_handle, want == MODE_TF32 ? "TF32" : "DEFAULT", tl_appliedMode);
-      tl_appliedMode = want;
+               (void*)entry.handle, want == MODE_TF32 ? "TF32" : "DEFAULT", entry.appliedMode);
+      entry.appliedMode = want;
     }
   } else {
     // Caller manages the mode explicitly; forget our tracking so the next
     // unmanaged acquisition re-applies the policy mode.
-    tl_appliedMode = -1;
+    entry.appliedMode = -1;
   }
 
-  return reinterpret_cast<void*>(tl_handle);
+  return reinterpret_cast<void*>(entry.handle);
 }
 
 // ── Process-global deterministic-math window ────────────────────────────
@@ -392,39 +400,36 @@ bool CublasHelper::inDeterministicWindow() {
 // cuBLAS Lt handle: created on-demand per thread/device
 // Returns nullptr if Lt is not available (fallback to standard cuBLAS)
 void* CublasHelper::ltHandle() {
-  // Thread-local Lt handle cache - plain thread_local, not static thread_local
-  // to avoid initialization order issues in shared libraries
-  thread_local cublasLtHandle_t tl_ltHandle = nullptr;
-  thread_local int tl_deviceId = -1;
-  thread_local bool tl_available = true;
-  
-  // Check if already initialized for current device
+  // Thread-local Lt handle per (thread, device), as in handle(int): switching
+  // devices keeps the previous device's handle, because cublasLtDestroy
+  // synchronizes the device. Each handle is heap-allocated so the pointer
+  // returned to callers stays valid. Plain thread_local, not static
+  // thread_local, to avoid initialization order issues in shared libraries.
+  // SWEPT for the thread-exit CUDA-call-in-destructor hazard (see
+  // helpers/cuda/ThreadCudaHandleRetirement.h): same pattern as tl_handles above — no custom
+  // destructor, handle deliberately never cublasLtDestroy'd. Safe as-is; no retire-pattern fix
+  // needed.
+  struct ThreadDeviceLtHandle {
+    cublasLtHandle_t* handle = nullptr;
+    bool unavailable = false;
+  };
+  thread_local std::vector<ThreadDeviceLtHandle> tl_ltHandles;
+
   int currentDevice = AffinityManager::currentDeviceId();
-  if (tl_deviceId == currentDevice && tl_ltHandle != nullptr) {
-    return tl_available ? reinterpret_cast<void*>(&tl_ltHandle) : nullptr;
-  }
-  
-  // Device changed or not initialized - create/replace Lt handle
-  if (tl_ltHandle != nullptr) {
-    cublasLtDestroy(tl_ltHandle);
-    tl_ltHandle = nullptr;
-  }
-  
-  if (!tl_available) {
-    return nullptr;  // Lt not available on this system
-  }
-  
-  tl_deviceId = currentDevice;
-  
+  if (currentDevice < 0 || currentDevice >= static_cast<int>(_cache.size())) return nullptr;
+  if (tl_ltHandles.size() < _cache.size()) tl_ltHandles.resize(_cache.size());
+  ThreadDeviceLtHandle& entry = tl_ltHandles[currentDevice];
+  if (entry.handle != nullptr) return reinterpret_cast<void*>(entry.handle);
+  if (entry.unavailable) return nullptr;  // Lt not available on this device
+
   cublasLtHandle_t ltHandle;
   auto status = cublasLtCreate(&ltHandle);
   if (status != CUBLAS_STATUS_SUCCESS) {
-    tl_available = false;
+    entry.unavailable = true;
     return nullptr;
   }
-  
-  tl_ltHandle = ltHandle;
-  return reinterpret_cast<void*>(&tl_ltHandle);
+  entry.handle = new cublasLtHandle_t(ltHandle);
+  return reinterpret_cast<void*>(entry.handle);
 }
 
 void* CublasHelper::ltHandle(int deviceId) {

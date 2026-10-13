@@ -34,6 +34,7 @@
 #endif
 #include <helpers/DebugInfo.h>
 #include <array/DataBuffer.h>
+#include <system/Environment.h>
 namespace sd {
 class NDArray;
 class SD_LIB_EXPORT DebugHelper {
@@ -100,32 +101,47 @@ class SD_LIB_EXPORT DebugHelper {
     return cap != nullptr ? cap : fallback;
   }
 
+  // Post-launch error check. NON-BLOCKING: it reports launch failures (cudaGetLastError) and
+  // any execution error the stream has already hit (cudaStreamQuery), but never waits for the
+  // stream. It is not a lifetime or readback barrier:
+  //  - temporaries are freed stream-ordered (PointersManager, CudaMemoryPool);
+  //  - host tables are uploaded through event-tracked pinned staging (replicatePointer);
+  //  - DataBuffer frees are ordered after every stream that used the buffer;
+  //  - a host read of device results needs syncForHostRead() / PointersManager::synchronize() /
+  //    NDArray::synchronize() (all stream-scoped) or DataBuffer::syncToPrimary.
+  // With Environment debug mode on it additionally waits for the stream, so an asynchronous
+  // execution error is attributed to the launch that caused it (debugging aid only).
+  // Skipped during CUDA graph capture (inGraphCapture is the single authority): recorded work
+  // has not executed, and a query on a capturing stream is illegal.
   static SD_INLINE void checkErrorCode(cudaStream_t* stream, int opType = 0) {
-    // Skip the host sync during CUDA graph capture — illegal (error 900) + unnecessary.
-    // One source of truth: inGraphCapture() (the capture thread-locals + the stream as
-    // ground truth), not a fragile inline flag check. See currentCaptureStream().
-    if (inGraphCapture(stream)) return;
+    if (stream == nullptr || inGraphCapture(stream)) return;
+    reportStreamError(stream, "Kernel OpNum [" + std::to_string(opType) + "]");
+  }
 
-    cudaError_t res = cudaStreamSynchronize(*stream);
-
-    if (res != 0) {
-      std::string op = "Kernel OpNum [" + std::to_string(opType) + "] cudaStreamSynchronize error [" +
-                       std::to_string(res) + "] = " + std::string(cudaGetErrorString(res));
-      cudaError_t sticky = cudaGetLastError();
-      if (sticky != 0 && sticky != res) {
-        op += "; also sticky error [" + std::to_string(sticky) + "] = " + std::string(cudaGetErrorString(sticky));
-      }
-      THROW_EXCEPTION(op.c_str());
-    }
-
-    // A launch can fail before any work reaches the stream. Successful stream
-    // synchronization does not rule out such failures (e.g. no kernel image).
+  // Shared core of the checkErrorCode overloads (see above).
+  static void reportStreamError(cudaStream_t* stream, const std::string& what) {
+    // A launch can fail before any work reaches the stream (e.g. no kernel image, bad config).
     cudaError_t launchError = cudaGetLastError();
     if (launchError != cudaSuccess) {
-      std::string msg = "Kernel OpNum [" + std::to_string(opType) + "] CUDA launch error [" +
-                        std::to_string(launchError) + "] = " + cudaGetErrorString(launchError);
+      std::string msg = what + " CUDA launch error [" + std::to_string(launchError) + "] = " +
+                        cudaGetErrorString(launchError);
       THROW_EXCEPTION(msg.c_str());
     }
+    const bool waitForCompletion = Environment::getInstance().isDebug();
+    cudaError_t res = waitForCompletion ? cudaStreamSynchronize(*stream) : cudaStreamQuery(*stream);
+    if (res == cudaSuccess) return;
+    if (res == cudaErrorNotReady) {
+      // Still running is not an error; never leave it behind as the thread's last error.
+      if (cudaPeekAtLastError() == cudaErrorNotReady) cudaGetLastError();
+      return;
+    }
+    std::string msg = what + (waitForCompletion ? " cudaStreamSynchronize" : " cudaStreamQuery") +
+                      " error [" + std::to_string(res) + "] = " + std::string(cudaGetErrorString(res));
+    cudaError_t sticky = cudaGetLastError();
+    if (sticky != cudaSuccess && sticky != res) {
+      msg += "; also sticky error [" + std::to_string(sticky) + "] = " + std::string(cudaGetErrorString(sticky));
+    }
+    THROW_EXCEPTION(msg.c_str());
   }
 
 
@@ -152,28 +168,22 @@ class SD_LIB_EXPORT DebugHelper {
     }
   }
 
+  // Non-blocking post-launch error check; see checkErrorCode(cudaStream_t*, int).
   static SD_INLINE void checkErrorCode(cudaStream_t* stream, const char* failMessage = nullptr) {
-    // Skip the host sync during CUDA graph capture — illegal (error 900) + unnecessary.
-    // One source of truth: inGraphCapture(). See currentCaptureStream().
-    if (inGraphCapture(stream)) return;
+    if (stream == nullptr || inGraphCapture(stream)) return;
+    reportStreamError(stream, failMessage ? std::string(failMessage) : std::string("CUDA call"));
+  }
 
+  // Host readback barrier: waits for `stream` only (never the device) before the host reads
+  // memory produced on it. No-op under graph capture (recorded work has not run; the sync is
+  // illegal there). The single stream-scoped sync for kept readback sites.
+  static SD_INLINE void syncForHostRead(cudaStream_t* stream, const char* what) {
+    if (stream == nullptr || inGraphCapture(stream)) return;
     cudaError_t res = cudaStreamSynchronize(*stream);
-    if (res != 0) {
-      std::string msg = failMessage ? std::string(failMessage) : std::string("CUDA call");
-      msg += " cudaStreamSynchronize error code [" + std::to_string(res) + "] = " + std::string(cudaGetErrorString(res));
-      cudaError_t sticky = cudaGetLastError();
-      if (sticky != 0 && sticky != res) {
-        msg += "; also sticky error [" + std::to_string(sticky) + "] = " + std::string(cudaGetErrorString(sticky));
-      }
-      THROW_EXCEPTION(msg.c_str());
-    }
-
-    // Preserve synchronous launch failures even when the stream had no work.
-    cudaError_t launchError = cudaGetLastError();
-    if (launchError != cudaSuccess) {
-      std::string msg = failMessage ? std::string(failMessage) : std::string("CUDA call");
-      msg += " CUDA launch error [" + std::to_string(launchError) + "] = " +
-             cudaGetErrorString(launchError);
+    if (res != cudaSuccess) {
+      std::string msg = std::string(what != nullptr ? what : "host readback") +
+                        ": cudaStreamSynchronize error [" + std::to_string(res) + "] = " +
+                        cudaGetErrorString(res);
       THROW_EXCEPTION(msg.c_str());
     }
   }

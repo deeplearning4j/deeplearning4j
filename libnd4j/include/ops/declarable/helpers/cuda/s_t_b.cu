@@ -116,8 +116,6 @@ void batchToSpace(sd::LaunchContext* context, NDArray input, NDArray& output,
     const int blocksPerGrid = (output.lengthOf() + threadsPerBlock - 1) / threadsPerBlock;
     const int sharedMem = threadsPerBlock * sizeof(LongType) * output.rankOf() + 128;
 
-    PointersManager manager(context, "batchToSpace");
-
     NDArray::prepareSpecialUse({&output}, {inputRearranged1});
     BUILD_SINGLE_SELECTOR(
         input.dataType(), batchToSpaceCudaLauncher,
@@ -126,7 +124,7 @@ void batchToSpace(sd::LaunchContext* context, NDArray input, NDArray& output,
         SD_COMMON_TYPES);
     NDArray::registerSpecialUse({&output}, {inputRearranged1});
 
-    manager.synchronize();
+    // Device frees of the rearranged arrays are ordered after the kernel (DataBuffer free ordering).
     delete inputRearranged1;
   }
   delete inputRearranged0;
@@ -250,8 +248,6 @@ void batchToSpaceND(sd::LaunchContext* context, NDArray& input, NDArray& blockSh
 
     dim3 launchDims = batchToSpaceNdLaunch(output.lengthOf(),output.rankOf());
 
-    PointersManager manager(context, "batchToSpaceND");
-
     NDArray::prepareSpecialUse({&output}, {inputRearranged1, &crop});
     BUILD_DOUBLE_SELECTOR(
         input.dataType(), crop.dataType(), batchToSpaceNDCudaLauncher,
@@ -261,7 +257,7 @@ void batchToSpaceND(sd::LaunchContext* context, NDArray& input, NDArray& blockSh
         SD_COMMON_TYPES, SD_INTEGER_TYPES);
     NDArray::registerSpecialUse({&output}, {inputRearranged1, &crop});
 
-    manager.synchronize();
+    // Device frees of the rearranged arrays are ordered after the kernel (DataBuffer free ordering).
     delete inputRearranged1;
   }
   delete inputRearranged0;
@@ -363,8 +359,6 @@ void spaceToBatch(LaunchContext* context, NDArray& input, NDArray& output, const
 
     dim3 launchDims = spaceToBatchLaunch(output.lengthOf(),output.rankOf());
 
-    PointersManager manager(context, "spaceToBatch");
-
     NDArray::prepareSpecialUse({outputRearranged1}, {&input});
     BUILD_SINGLE_SELECTOR(input.dataType(), spaceToBatchCudaLauncher,
                           (launchDims.y,launchDims.x,launchDims.z, context->getCudaStream(), input.specialBuffer(),
@@ -372,8 +366,6 @@ void spaceToBatch(LaunchContext* context, NDArray& input, NDArray& output, const
                            outputRearranged1->specialShapeInfo(), padBottom, padTop, padLeft, padRight),
                           SD_COMMON_TYPES);
     NDArray::registerSpecialUse({outputRearranged1}, {&input});
-
-    manager.synchronize();
 
     if (output.specialBuffer() != outputRearranged1->specialBuffer()) outputRearranged0->assign(outputRearranged1);
     delete outputRearranged1;
@@ -515,7 +507,6 @@ void spaceToBatchND(LaunchContext* context, NDArray& input, NDArray& blockShape,
     auto outputRearranged1 = outputRearranged0->reshape(output.ordering(), temp, false);
 
     dim3 launchDims = spaceToBatchNdLaunch(output.lengthOf(),output.rankOf());
-    PointersManager manager(context, "spaceToBatchND");
 
     NDArray::prepareSpecialUse({outputRearranged1}, {&input, &padding});
     BUILD_DOUBLE_SELECTOR(input.dataType(), padding.dataType(), spaceToBatchNDCudaLauncher,
@@ -524,8 +515,6 @@ void spaceToBatchND(LaunchContext* context, NDArray& input, NDArray& blockShape,
                            outputRearranged1->specialBuffer(), outputRearranged1->specialShapeInfo(), numOfSpatialDims),
                           SD_COMMON_TYPES, SD_INTEGER_TYPES);
     NDArray::registerSpecialUse({outputRearranged1}, {&input, &padding});
-
-    manager.synchronize();
 
     if (output.specialBuffer() != outputRearranged1->specialBuffer()) outputRearranged0->assign(outputRearranged1);
     delete outputRearranged1;

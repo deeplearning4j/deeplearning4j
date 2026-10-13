@@ -235,10 +235,8 @@ static void depthwiseConv2dBP_(NDArray* input, NDArray* weights, NDArray* bias, 
   helpers::col2im(*input->getContext(), &columns, gradI, sH, sW, pH, pW, iH, iW, dH,
                   dW);  // [bS, iC, kH, kW, oH, oW] is de-convoluted to [bS, iC, iH, iW]
 
-  // During CUDA graph capture, stream sync is illegal. Stream ordering guarantees correctness.
-  // Use the context from the (possibly permuted) input array before any cleanup.
-  auto* ctx = input->getContext();
-
+  // No host sync: every temporary below is an NDArray whose DataBuffer free is ordered on the
+  // GPU after all recorded use streams, so the queued GEMM/col2im/assign work stays valid.
   if (!isNCHW) {
     // gradI now points to gradINchw (fresh contiguous NCHW buffer).
     // Permute [bS, iC, iH, iW] -> [bS, iH, iW, iC] and assign to original NHWC gradI.
@@ -248,10 +246,6 @@ static void depthwiseConv2dBP_(NDArray* input, NDArray* weights, NDArray* bias, 
     delete gradINchwPermuted;
     delete gradINchw;
     delete input;
-  }
-
-  if (!tl_graphExecutionActive && !tl_dspReplayActive) {
-    cudaStreamSynchronize(*ctx->getCudaStream());
   }
 }
 

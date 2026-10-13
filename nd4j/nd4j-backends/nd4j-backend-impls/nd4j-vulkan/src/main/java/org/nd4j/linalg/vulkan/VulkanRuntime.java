@@ -13,6 +13,7 @@ package org.nd4j.linalg.vulkan;
 import org.nd4j.linalg.api.device.DeviceDescriptor;
 import org.nd4j.linalg.api.device.DeviceType;
 import org.nd4j.linalg.api.memory.deallocation.DeallocatorService;
+import org.nd4j.linalg.factory.DeviceLifecycle;
 import org.nd4j.linalg.vulkan.bindings.Nd4jVulkan;
 import org.nd4j.linalg.vulkan.ops.executioner.VulkanExecutioner;
 import org.nd4j.nativeblas.MultiBackendNativeOpsHolder;
@@ -90,6 +91,41 @@ public final class VulkanRuntime implements NativeBufferOwner {
     @Override
     public Nd4jVulkan nativeOps() {
         return nativeOps;
+    }
+
+    // ── Lifecycle (Android onPause/onResume, device loss) ───────────────────────────
+    // The contract lives on DeviceLifecycle and legacy/vulkan/NativeOpsVulkan.h.
+
+    /** Lifecycle control bound to this runtime's exact Vulkan binding. */
+    public DeviceLifecycle lifecycle() {
+        return DeviceLifecycle.forNativeOps(nativeOps);
+    }
+
+    /** Suspend the Vulkan backend: see {@link DeviceLifecycle#suspend()}. */
+    public void suspend() {
+        lifecycle().suspend();
+    }
+
+    /** Resume (or recover from a device loss): see {@link DeviceLifecycle#resume()}. */
+    public void resume() {
+        lifecycle().resume();
+    }
+
+    public boolean isSuspended() {
+        return nativeOps.vulkanIsSuspended();
+    }
+
+    public boolean isDeviceLost(int deviceId) {
+        return nativeOps.vulkanIsDeviceLost(deviceId);
+    }
+
+    /** Test hook: see {@link DeviceLifecycle#injectDeviceLost(int)}. */
+    public void injectDeviceLost(int deviceId) {
+        lifecycle().injectDeviceLost(deviceId);
+    }
+
+    public DeviceLifecycle.Stats lifecycleStats() {
+        return lifecycle().stats();
     }
 
     public VulkanAffinityManager affinityManager() {

@@ -24,9 +24,11 @@ import lombok.NoArgsConstructor;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.common.base.Preconditions;
+import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.OpContext;
 import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.ArrayList;
@@ -217,6 +219,15 @@ public class OnnxMultiHeadAttention extends DynamicCustomOp {
         return "onnx_multi_head_attention";
     }
 
+    /**
+     * In-place KV mode (cache_position input 6 wired): past_key/past_value (4/5) are written at
+     * cache_position directly in their persistent buffers.
+     */
+    @Override
+    public boolean writesInputInPlace(int index, int wiredInputs) {
+        return wiredInputs >= 7 && (index == 4 || index == 5);
+    }
+
     @Override
     public void configureFromArguments() {
         super.configureFromArguments();
@@ -233,6 +244,8 @@ public class OnnxMultiHeadAttention extends DynamicCustomOp {
 
     @Override
     public void setPropertiesForFunction(Map<String, Object> properties) {
+        // The op descriptor maps numHeads, useCausalMask and scale onto the op arguments the native
+        // op reads: INT_ARG(0), INT_ARG(1) and T_ARG(0). numOutputs is not an op argument.
         super.setPropertiesForFunction(properties);
         Object nOut = properties.get("numOutputs");
         if (nOut instanceof Number) {
@@ -242,8 +255,8 @@ public class OnnxMultiHeadAttention extends DynamicCustomOp {
 
     @Override
     public Map<String, Object> propertiesForFunction() {
-        // Descriptor fallback for local ops that may not yet exist in nd4j-op-def.pbtxt.
-        // This keeps clone/serialization paths working for graph optimizer and SDZ caching.
+        // Not derived from the op descriptor: numOutputs is not an op argument, and clones and SDZ
+        // reloads need it to rebuild the same outputs.
         Map<String, Object> ret = new LinkedHashMap<>();
         ret.put("numHeads", numHeads);
         ret.put("useCausalMask", useCausalMask);
@@ -274,6 +287,32 @@ public class OnnxMultiHeadAttention extends DynamicCustomOp {
             return Arrays.asList(outputType, outputType);
         }
         return Arrays.asList(outputType, outputType, outputType);
+    }
+
+    @Override
+    public List<DataBuffer> calculateOutputShape(OpContext oc) {
+        // The native shape function declares all three outputs whatever numOutputs is.
+        List<DataBuffer> shapes = super.calculateOutputShape(oc);
+        if (shapes == null || shapes.size() <= numOutputs) {
+            return shapes;
+        }
+        return new ArrayList<>(shapes.subList(0, numOutputs));
+    }
+
+    @Override
+    public boolean initializeOutputs(OpContext ctx) {
+        // The default allocates every shape the executioner returns, which would give an eager exec
+        // all three outputs. The native op writes only the present outputs it is given.
+        if (numOutputArguments() > 0 || isInplaceCall()) {
+            return false;
+        }
+        List<DataBuffer> shapes = calculateOutputShape(ctx);
+        Preconditions.checkState(shapes != null && !shapes.isEmpty(),
+                "Op %s failed to calculate output shapes", opName());
+        for (DataBuffer shape : shapes) {
+            addOutputArgument(Nd4j.createFromDescriptor(shape));
+        }
+        return true;
     }
 
     @Override

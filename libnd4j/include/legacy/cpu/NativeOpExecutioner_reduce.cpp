@@ -21,6 +21,7 @@
 #include <loops/reduce_float.h>
 #include <loops/reduce_long.h>
 #include <loops/reduce_same.h>
+#include <ops/declarable/OpRegistrator.h>
 #include <types/types.h>
 
 ////////////////////////////////////////////////////////////////////////
@@ -165,6 +166,10 @@ void NativeOpExecutioner::execReduce3Scalar(sd::LaunchContext *lc, int opNum, co
                                             const sd::LongType *hYShapeInfo, const void *dY,
                                             const sd::LongType *dYShapeInfo, void *hZ, const sd::LongType *hZShapeInfo,
                                             void *dZ, const sd::LongType *dZShapeInfo) {
+  // Full reduce3 (LegacyOpFamily::REDUCE3, e.g. the Accelerate Dot helper). The
+  // dimensional execReduce3 overloads reach this for a scalar z too.
+  if (sd::ops::OpRegistrator::getInstance().tryInvokeHelperLegacyReduce3(
+          opNum, lc, hX, hXShapeInfo, hY, hYShapeInfo, hZ, hZShapeInfo, extraParamsVals)) return;
   auto xType = sd::ArrayOptions::dataType(hXShapeInfo);
   auto zType = sd::ArrayOptions::dataType(hZShapeInfo);
   BUILD_DOUBLE_SELECTOR(xType, zType, functions::reduce3::Reduce3,
@@ -190,6 +195,13 @@ void NativeOpExecutioner::execReduce3(sd::LaunchContext *lc, int opNum, const vo
                                       void *dZ, const sd::LongType *dZShapeInfo,sd::LongType *dimension, sd::LongType dimensionLength,
                                       const sd::LongType *xTadOnlyShapeInfo, const sd::LongType *xTadOffsets,
                                       const sd::LongType *yTadOnlyShapeInfo, const sd::LongType *yTadOffsets) {
+  // A scalar z is a full reduction: Reduce3::exec delegates it to execScalar
+  // (reduce3.hpp:162-165), so it takes the same helper entry as execReduce3Scalar.
+  if (shape::isScalar(hZShapeInfo)) {
+    NativeOpExecutioner::execReduce3Scalar(lc, opNum, hX, hXShapeInfo, dX, dXShapeInfo, extraParamsVals, hY,
+                                           hYShapeInfo, dY, dYShapeInfo, hZ, hZShapeInfo, dZ, dZShapeInfo);
+    return;
+  }
   auto xType = sd::ArrayOptions::dataType(hXShapeInfo);
   auto zType = sd::ArrayOptions::dataType(hZShapeInfo);
 

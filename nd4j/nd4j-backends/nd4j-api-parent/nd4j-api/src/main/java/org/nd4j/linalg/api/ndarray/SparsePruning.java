@@ -95,9 +95,8 @@ public final class SparsePruning {
             // Flatten and compute absolute values — no host loop, all on active backend
             INDArray mag = Transforms.abs(weight.reshape(total), true);
 
-            // top_k: B_ARG(0)=sorted, INT_ARG(0)=k (native op contract).
-            // The TopK(INDArray, double, boolean) constructor puts sorted_as_int at
-            // INT_ARG(0) and k at INT_ARG(1), swapping them — use the builder instead.
+            // top_k: B_ARG(0)=sorted, INT_ARG(0)=k (native op contract, which the TopK
+            // constructors also follow).
             INDArray[] topKOut = Nd4j.exec(DynamicCustomOp.builder("top_k")
                     .addInputs(mag)
                     .addBooleanArguments(true)          // B_ARG(0) = sorted = true

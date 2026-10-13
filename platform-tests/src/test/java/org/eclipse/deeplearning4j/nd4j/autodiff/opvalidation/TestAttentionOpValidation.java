@@ -24,26 +24,35 @@ import lombok.extern.slf4j.Slf4j;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.execution.DspPlanAssertions;
 import org.nd4j.autodiff.validation.OpValidation;
 import org.nd4j.autodiff.validation.TestCase;
 import org.nd4j.common.tests.tags.NativeTag;
 import org.nd4j.common.tests.tags.TagNames;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.factory.Nd4jBackend;
 
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.OnnxMultiHeadAttention;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.DotProductAttentionV2;
 import org.nd4j.autodiff.samediff.optimize.GraphOptimizer;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
+import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * Validation tests for Attention operations.
@@ -547,9 +556,20 @@ public class TestAttentionOpValidation extends BaseOpValidation {
         }
     }
 
+    /**
+     * The replay tests below compile a native DSP plan and assert it replays. CUDA replays a
+     * captured graph; Vulkan's default (AUTO) mode resolves to VULKAN_REPLAY and records the
+     * same plan into command buffers, so both device backends exercise the replay path.
+     */
+    private static void assumeDeviceReplayBackend() {
+        assumeTrue(Nd4j.backends().isCudaAvailable()
+                        || Nd4j.getExecutioner().type() == OpExecutioner.ExecutionerType.VULKAN,
+                "requires a backend that replays DSP plans (CUDA or Vulkan)");
+    }
+
     @Test
     public void testPaddedPrefillBiasConversionReplay() {
-        org.junit.jupiter.api.Assumptions.assumeTrue(Nd4j.backends().isCudaAvailable());
+        assumeDeviceReplayBackend();
         try (SameDiff sd = SameDiff.create();
              INDArray query = Nd4j.zeros(DataType.FLOAT16, 1, 4, 8, 8);
              INDArray key = Nd4j.zeros(DataType.FLOAT16, 1, 4, 1, 8);
@@ -592,8 +612,123 @@ public class TestAttentionOpValidation extends BaseOpValidation {
                     result.values().forEach(INDArray::close);
                 }
             }
-            assertTrue(org.nd4j.autodiff.samediff.execution.DspPlanAssertions.getTotalGraphReplays(sd) > 0);
-            org.nd4j.autodiff.samediff.execution.DspPlanAssertions.assertNoCaptureFailures(sd, "padded bias cast");
+            assertTrue(DspPlanAssertions.getTotalGraphReplays(sd) > 0);
+            DspPlanAssertions.assertNoCaptureFailures(sd, "padded bias cast");
+        }
+    }
+
+    private static final int NO_GQA_BATCH = 2;
+    private static final int NO_GQA_SEQ_Q = 5;
+    private static final int NO_GQA_SEQ_KV = 7;
+    private static final int NO_GQA_HEADS = 4;
+    private static final int NO_GQA_HEAD_DIM = 8;
+
+    static Stream<Arguments> noGqaBiasCases() {
+        long b = NO_GQA_BATCH, q = NO_GQA_SEQ_Q, k = NO_GQA_SEQ_KV, h = NO_GQA_HEADS;
+        long[][] biasShapes = {
+                // shared by every batch and head: the fused kernel reads the bias in place
+                {1, 1, q, k}, {1, 1, 1, k}, {1, q, k}, {q, k},
+                // varies along batch or heads: broadcast into the attention workspace
+                {1, h, 1, k}, {b, 1, q, k}, {b, 1, 1, k}, {b, q, k},
+                // one row per batch, head and query: reshaped in place
+                {b, h, q, k}};
+        List<Arguments> cases = new ArrayList<>();
+        for (DataType dtype : new DataType[]{DataType.FLOAT, DataType.FLOAT16}) {
+            for (long[] biasShape : biasShapes) cases.add(Arguments.of(dtype, biasShape));
+        }
+        return cases.stream();
+    }
+
+    /** The bias row at (batch, head, query) of the bias itself leaves keys [0, allowed) visible. */
+    private static int noGqaAllowedKeys(int biasBatch, int biasHead, int biasQuery, int iteration) {
+        return 1 + (biasBatch * 3 + biasHead * 5 + biasQuery * 2 + iteration) % NO_GQA_SEQ_KV;
+    }
+
+    @ParameterizedTest(name = "{0} bias {1}")
+    @MethodSource("noGqaBiasCases")
+    @DisplayName("noGQA fused attention masks keys with a broadcast bias")
+    public void testNoGqaBroadcastBiasMasksKeys(DataType dtype, long[] biasShape) {
+        // With as many KV heads as query heads, CUDA runs the fused kernel with the bias read in
+        // place, broadcast into the workspace, or reshaped; Vulkan replay reads the same bias
+        // shapes through its recorded attention schedule. Every route must mask the same keys.
+        // Zero Q/K make every visible score equal, so each output row is the mean of V over its
+        // visible keys. The mask changes every iteration, so replays must read the live bias.
+        assumeDeviceReplayBackend();
+        int batch = NO_GQA_BATCH, seqQ = NO_GQA_SEQ_Q, seqKv = NO_GQA_SEQ_KV;
+        int heads = NO_GQA_HEADS, headDim = NO_GQA_HEAD_DIM;
+        // A rank 4 bias is [batch, heads, seqQ, seqKV], rank 3 [batch, seqQ, seqKV], rank 2 [seqQ, seqKV].
+        int rank = biasShape.length;
+        int biasBatch = rank >= 3 ? (int) biasShape[0] : 1;
+        int biasHeads = rank == 4 ? (int) biasShape[1] : 1;
+        int biasRows = (int) biasShape[rank - 2];
+        float[] valueData = new float[batch * seqKv * heads * headDim];
+        for (int b = 0; b < batch; b++) {
+            for (int k = 0; k < seqKv; k++) {
+                for (int h = 0; h < heads; h++) {
+                    for (int d = 0; d < headDim; d++) {
+                        valueData[((b * seqKv + k) * heads + h) * headDim + d] = b * 16 + k + h * 0.25f + d * 0.03125f;
+                    }
+                }
+            }
+        }
+        String context = dtype + " bias " + Arrays.toString(biasShape);
+        double tolerance = dtype == DataType.FLOAT16 ? 0.03 : 1e-4;
+        try (SameDiff sd = SameDiff.create();
+             INDArray query = Nd4j.zeros(dtype, batch, seqQ, heads, headDim);
+             INDArray key = Nd4j.zeros(dtype, batch, seqKv, heads, headDim);
+             INDArray value = Nd4j.create(valueData, new long[]{batch, seqKv, heads, headDim}, dtype)) {
+            SDVariable qVar = sd.placeHolder("q", dtype, query.shape());
+            SDVariable kVar = sd.placeHolder("k", dtype, key.shape());
+            SDVariable vVar = sd.placeHolder("v", dtype, value.shape());
+            SDVariable biasVar = sd.placeHolder("bias", DataType.FLOAT, biasShape);
+            SDVariable emptyK = sd.constant("emptyK", Nd4j.empty(dtype));
+            SDVariable emptyV = sd.constant("emptyV", Nd4j.empty(dtype));
+            SDVariable position = sd.constant("position", Nd4j.scalar(DataType.LONG, 0));
+            sd.nn.dotProductAttentionV2("out", qVar, vVar, kVar, null, null,
+                    emptyK, emptyV, position, biasVar, 1.0, 0.0, false, false);
+            // Only request the context output, exactly as production DSP inference does.
+            sd.compileDynamicShapePlan("out");
+            sd.compileNativeDynamicShapePlan("out");
+            for (int iteration = 0; iteration < 16; iteration++) {
+                float[] biasData = new float[biasBatch * biasHeads * biasRows * seqKv];
+                for (int bi = 0; bi < biasBatch; bi++) {
+                    for (int hi = 0; hi < biasHeads; hi++) {
+                        for (int qi = 0; qi < biasRows; qi++) {
+                            int allowed = noGqaAllowedKeys(bi, hi, qi, iteration);
+                            for (int k = 0; k < seqKv; k++) {
+                                biasData[((bi * biasHeads + hi) * biasRows + qi) * seqKv + k] = k < allowed ? 0f : -10000f;
+                            }
+                        }
+                    }
+                }
+                try (INDArray bias = Nd4j.create(biasData, biasShape, DataType.FLOAT)) {
+                    Map<String, INDArray> result = sd.output(
+                            Map.of("q", query, "k", key, "v", value, "bias", bias), "out");
+                    try (INDArray output = result.get("out").dup('c')) {
+                        assertEquals(dtype, output.dataType(), context);
+                        assertArrayEquals(new long[]{batch, seqQ, heads, headDim}, output.shape(), context);
+                        double[] actual = output.data().asDouble();
+                        for (int b = 0; b < batch; b++) {
+                            for (int q = 0; q < seqQ; q++) {
+                                for (int h = 0; h < heads; h++) {
+                                    int allowed = noGqaAllowedKeys(biasBatch == 1 ? 0 : b,
+                                            biasHeads == 1 ? 0 : h, biasRows == 1 ? 0 : q, iteration);
+                                    for (int d = 0; d < headDim; d++) {
+                                        double expected = b * 16 + (allowed - 1) / 2.0 + h * 0.25 + d * 0.03125;
+                                        assertEquals(expected, actual[((b * seqQ + q) * heads + h) * headDim + d],
+                                                tolerance, context + " iteration=" + iteration
+                                                        + " b=" + b + " q=" + q + " h=" + h + " d=" + d);
+                                    }
+                                }
+                            }
+                        }
+                    } finally {
+                        result.values().forEach(INDArray::close);
+                    }
+                }
+            }
+            assertTrue(DspPlanAssertions.getTotalGraphReplays(sd) > 0, context + ": the plan should replay");
+            DspPlanAssertions.assertNoCaptureFailures(sd, context);
         }
     }
 
@@ -649,6 +784,99 @@ public class TestAttentionOpValidation extends BaseOpValidation {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    static Stream<Arguments> cpuGqaAccumulatorCases() {
+        List<Arguments> cases = new ArrayList<>();
+        for (DataType dtype : new DataType[]{DataType.FLOAT16, DataType.BFLOAT16,
+                DataType.FLOAT, DataType.DOUBLE}) {
+            for (int queries : new int[]{1, 4}) {
+                for (boolean auxiliary : new boolean[]{false, true}) {
+                    for (char order : new char[]{'c', 'f'}) {
+                        for (boolean large : new boolean[]{false, true}) {
+                            cases.add(Arguments.of(dtype, queries, auxiliary, order, large));
+                        }
+                    }
+                }
+            }
+        }
+        return cases.stream();
+    }
+
+    @ParameterizedTest(name = "CPU GQA {0}, rows={1}, aux={2}, order={3}, large={4}")
+    @MethodSource("cpuGqaAccumulatorCases")
+    public void testCpuGqaAccumulatorStorage(DataType dtype, int queries, boolean auxiliary,
+                                             char order, boolean large) {
+        assumeTrue(Nd4j.getBackend().getClass().getSimpleName().equals("CpuBackend"),
+                "CPU workspace/direct-row accumulator contract; device kernels have separate coverage");
+        int seq = 800;
+        int[] firstKeys = {255, 256, 512, seq};
+        double magnitude = !large ? 128.0 : Math.scalb(1.0,
+                dtype == DataType.FLOAT16 ? 11 : dtype == DataType.DOUBLE ? 1022 : 126);
+        double[] uniformWeights = new double[queries];
+        for (int q = 0; q < queries; q++) {
+            uniformWeights[q] = firstKeys[q] == seq ? 0.0 : 1.0 / (seq - firstKeys[q]);
+        }
+        try (SameDiff sd = SameDiff.create();
+             INDArray query = Nd4j.create(dtype, new long[]{1, queries, 8, 8}, order).assign(0);
+             INDArray key = Nd4j.create(dtype, new long[]{1, seq, 1, 8}, order).assign(0);
+             INDArray value = Nd4j.create(dtype, new long[]{1, seq, 1, 8}, order).assign(magnitude);
+             INDArray bias = Nd4j.create(dtype, new long[]{1, 1, queries, seq}, order);
+             INDArray referenceWeights = Nd4j.createFromArray(uniformWeights);
+             INDArray expectedScores = referenceWeights.castTo(dtype)) {
+            // Cast the independent mathematical reference using native storage rounding.
+            // JavaCPP's BF16 indexer used by putScalar truncates instead of rounding to nearest.
+            bias.assign(Double.NEGATIVE_INFINITY);
+            for (int q = 0; q < queries; q++) {
+                for (int k = firstKeys[q]; k < seq; k++) bias.putScalar(new long[]{0, 0, q, k}, 0.0);
+            }
+            SDVariable qVar = sd.placeHolder("q", dtype, query.shape());
+            SDVariable kVar = sd.placeHolder("k", dtype, key.shape());
+            SDVariable vVar = sd.placeHolder("v", dtype, value.shape());
+            SDVariable biasVar = sd.placeHolder("bias", dtype, bias.shape());
+            SDVariable emptyK = sd.constant("emptyK", Nd4j.empty(dtype));
+            SDVariable emptyV = sd.constant("emptyV", Nd4j.empty(dtype));
+            SDVariable position = sd.constant("position", Nd4j.scalar(DataType.LONG, 0));
+            SDVariable[] outputs = new DotProductAttentionV2(sd, qVar, vVar, kVar, null, null,
+                    emptyK, emptyV, position, biasVar, 1.0, 0.0, false, false).outputVariables();
+            String[] requested = auxiliary ? Arrays.stream(outputs).map(SDVariable::name).toArray(String[]::new)
+                    : new String[]{outputs[0].name()};
+            sd.compileDynamicShapePlan(requested);
+            sd.compileNativeDynamicShapePlan(requested);
+            for (int repeat = 0; repeat < 2; repeat++) {
+                Map<String, INDArray> result = sd.output(Map.of("q", query, "k", key,
+                        "v", value, "bias", bias), requested);
+                INDArray output = result.get(requested[0]);
+                assertEquals(dtype, output.dataType());
+                for (int q = 0; q < queries; q++) {
+                    // The raw numerator exceeds even FLOAT/DOUBLE's range in the large cases.
+                    double expected = firstKeys[q] == seq ? 0.0 : magnitude;
+                    double tolerance = !large ? 1e-5 : Math.abs(expected)
+                            * (dtype == DataType.DOUBLE ? 1e-13 : 1e-6);
+                    for (int h = 0; h < 8; h++) {
+                        for (int d = 0; d < 8; d++) {
+                            assertEquals(expected, output.getDouble(0, q, h, d), tolerance,
+                                    "context q=" + q + " repeat=" + repeat);
+                        }
+                        if (auxiliary) {
+                            INDArray scores = result.get(requested[1]);
+                            INDArray logits = result.get(requested[2]);
+                            for (int k = 0; k < seq; k++) {
+                                assertEquals(k < firstKeys[q] ? 0.0 : expectedScores.getDouble(q),
+                                        scores.getDouble(0, h, q, k), 1e-9,
+                                        "normalized score q=" + q + " k=" + k);
+                                assertEquals(k < firstKeys[q] ? Double.NEGATIVE_INFINITY : 0.0,
+                                        logits.getDouble(0, h, q, k), "masked logit");
+                            }
+                        }
+                    }
+                }
+                assertEquals(0.0, query.sumNumber().doubleValue(), 0.0, "query is read-only");
+                assertEquals(0.0, key.sumNumber().doubleValue(), 0.0, "key is read-only");
+                assertEquals(magnitude, value.minNumber().doubleValue(), 0.0, "value is read-only");
+                assertEquals(magnitude, value.maxNumber().doubleValue(), 0.0, "value is read-only");
             }
         }
     }

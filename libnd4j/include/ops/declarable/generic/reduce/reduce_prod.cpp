@@ -43,11 +43,6 @@ CUSTOM_OP_IMPL(reduce_prod, -1, 1, false, 0, 0) {
   if (block.width() > 1) {
     auto axesVector = INPUT_VARIABLE(1);
     helpers::adjustAxis(input->rankOf(), axesVector, dimensions);
-    // TF semantics: empty axis input means no reduction (return input unchanged)
-    if (dimensions.empty()) {
-      output->assign(input);
-      return sd::Status::OK;
-    }
   } else if (block.getIArguments()->size())
     dimensions = *block.getIArguments();
 
@@ -83,16 +78,12 @@ DECLARE_SHAPE_FN(reduce_prod) {
   if (block.width() > 1) {
     auto axesVector = INPUT_VARIABLE(1);
     helpers::adjustAxis(shape::rank(inputShape->at(0)), axesVector, dimensions);
-    // TF semantics: empty axis input means no reduction (return input shape unchanged)
-    if (dimensions.empty()) {
-      return SHAPELIST(CONSTANT(inputShape->at(0)));
-    }
   } else if (block.getIArguments()->size())
     dimensions = *block.getIArguments();
 
-  // When dimensions are empty (no axes specified), this means "reduce all dimensions".
-  // The TF case where empty axis tensor means "no reduction" is already handled
-  // inside the (block.width() > 1) branch above.
+  // Empty dimensions means "reduce all dimensions" at the native level -- see
+  // reduce_max.cpp's analogous comment. TF's noop-on-empty-axis-tensor semantic is
+  // resolved at the import layer (TensorflowReduceOps.kt's TFReduceProd).
 
   REQUIRE_TRUE(
       dimensions.size() <= static_cast<size_t>(inputShape->at(0)[0]), 0,

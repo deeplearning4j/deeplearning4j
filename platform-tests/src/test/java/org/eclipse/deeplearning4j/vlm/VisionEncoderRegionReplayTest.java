@@ -14,6 +14,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.rendering.ImageType;
 import org.apache.pdfbox.rendering.PDFRenderer;
+import org.bytedeco.javacpp.Pointer;
 import org.eclipse.deeplearning4j.llm.config.PreprocessorConfig;
 import org.eclipse.deeplearning4j.llm.generation.GenerationResult;
 import org.eclipse.deeplearning4j.llm.generation.SameDiffMemoryUtils;
@@ -49,7 +50,7 @@ public class VisionEncoderRegionReplayTest {
 
     private static final int TARGET_SIZE = 512;
     private static final String DEFAULT_MODEL_DIR =
-            "/home/agibsonccc/Documents/GitHub/kompile/data/models/vlm-pipelines/smoldocling-256m";
+            System.getProperty("user.home") + "/.kompile/models/vlm/smoldocling-256m";
     private static final String DEFAULT_PDF =
             "/home/agibsonccc/Documents/GitHub/kompile/kompile-vlm-demo/sample-pdfs/sample.pdf";
 
@@ -58,8 +59,9 @@ public class VisionEncoderRegionReplayTest {
         File modelDir = new File(System.getProperty("vlm.test.modelDir", DEFAULT_MODEL_DIR));
         File pdfFile = new File(System.getProperty("vlm.test.pdf.path", DEFAULT_PDF));
         Assumptions.assumeTrue(new File(modelDir, "vision_encoder.onnx").isFile(),
-                "SmolDocling vision encoder is not available");
-        Assumptions.assumeTrue(pdfFile.isFile(), "OCR regression PDF is not available");
+                "SmolDocling vision encoder not found in " + modelDir + " (set -Dvlm.test.modelDir)");
+        Assumptions.assumeTrue(pdfFile.isFile(),
+                "OCR regression PDF not found: " + pdfFile + " (set -Dvlm.test.pdf.path)");
 
         SameDiff visionEncoder = OnnxModelCache.importWithCache(
                 new File(modelDir, "vision_encoder.onnx").getAbsolutePath());
@@ -125,8 +127,9 @@ public class VisionEncoderRegionReplayTest {
         File modelDir = new File(System.getProperty("vlm.test.modelDir", DEFAULT_MODEL_DIR));
         File pdfFile = new File(System.getProperty("vlm.test.pdf.path", DEFAULT_PDF));
         Assumptions.assumeTrue(new File(modelDir, "vision_encoder.onnx").isFile(),
-                "SmolDocling vision encoder is not available");
-        Assumptions.assumeTrue(pdfFile.isFile(), "OCR regression PDF is not available");
+                "SmolDocling vision encoder not found in " + modelDir + " (set -Dvlm.test.modelDir)");
+        Assumptions.assumeTrue(pdfFile.isFile(),
+                "OCR regression PDF not found: " + pdfFile + " (set -Dvlm.test.pdf.path)");
 
         SameDiff visionEncoder = OnnxModelCache.importWithCache(
                 new File(modelDir, "vision_encoder.onnx").getAbsolutePath());
@@ -199,8 +202,9 @@ public class VisionEncoderRegionReplayTest {
         File modelDir = new File(System.getProperty("vlm.test.modelDir", DEFAULT_MODEL_DIR));
         File pdfFile = new File(System.getProperty("vlm.test.pdf.path", DEFAULT_PDF));
         Assumptions.assumeTrue(new File(modelDir, "vision_encoder.onnx").isFile(),
-                "SmolDocling vision encoder is not available");
-        Assumptions.assumeTrue(pdfFile.isFile(), "OCR regression PDF is not available");
+                "SmolDocling vision encoder not found in " + modelDir + " (set -Dvlm.test.modelDir)");
+        Assumptions.assumeTrue(pdfFile.isFile(),
+                "OCR regression PDF not found: " + pdfFile + " (set -Dvlm.test.pdf.path)");
 
         SameDiff visionEncoder = OnnxModelCache.importWithCache(
                 new File(modelDir, "vision_encoder.onnx").getAbsolutePath());
@@ -252,8 +256,10 @@ public class VisionEncoderRegionReplayTest {
     void testFourthMultimodalPrefillMatchesFreshLeaf() throws Exception {
         File modelDir = new File(System.getProperty("vlm.test.modelDir", DEFAULT_MODEL_DIR));
         File pdfFile = new File(System.getProperty("vlm.test.pdf.path", DEFAULT_PDF));
-        Assumptions.assumeTrue(modelDir.isDirectory(), "SmolDocling model is not available");
-        Assumptions.assumeTrue(pdfFile.isFile(), "OCR regression PDF is not available");
+        Assumptions.assumeTrue(modelDir.isDirectory(),
+                "SmolDocling model not found: " + modelDir + " (set -Dvlm.test.modelDir)");
+        Assumptions.assumeTrue(pdfFile.isFile(),
+                "OCR regression PDF not found: " + pdfFile + " (set -Dvlm.test.pdf.path)");
 
         final String prompt = System.getProperty("vlm.test.prompt",
                 "Convert this document to DocTags format with structure tags and bounding boxes.");
@@ -298,8 +304,10 @@ public class VisionEncoderRegionReplayTest {
     void testRepeatedLeafPrefillCompileTransition() throws Exception {
         File modelDir = new File(System.getProperty("vlm.test.modelDir", DEFAULT_MODEL_DIR));
         File pdfFile = new File(System.getProperty("vlm.test.pdf.path", DEFAULT_PDF));
-        Assumptions.assumeTrue(modelDir.isDirectory(), "SmolDocling model is not available");
-        Assumptions.assumeTrue(pdfFile.isFile(), "OCR regression PDF is not available");
+        Assumptions.assumeTrue(modelDir.isDirectory(),
+                "SmolDocling model not found: " + modelDir + " (set -Dvlm.test.modelDir)");
+        Assumptions.assumeTrue(pdfFile.isFile(),
+                "OCR regression PDF not found: " + pdfFile + " (set -Dvlm.test.pdf.path)");
 
         final String prompt = System.getProperty("vlm.test.prompt",
                 "Convert this document to DocTags format with structure tags and bounding boxes.");
@@ -327,8 +335,10 @@ public class VisionEncoderRegionReplayTest {
     void testRepeatedLeafPrefillWithFixedVisionEmbeddings() throws Exception {
         File modelDir = new File(System.getProperty("vlm.test.modelDir", DEFAULT_MODEL_DIR));
         File pdfFile = new File(System.getProperty("vlm.test.pdf.path", DEFAULT_PDF));
-        Assumptions.assumeTrue(modelDir.isDirectory(), "SmolDocling model is not available");
-        Assumptions.assumeTrue(pdfFile.isFile(), "OCR regression PDF is not available");
+        Assumptions.assumeTrue(modelDir.isDirectory(),
+                "SmolDocling model not found: " + modelDir + " (set -Dvlm.test.modelDir)");
+        Assumptions.assumeTrue(pdfFile.isFile(),
+                "OCR regression PDF not found: " + pdfFile + " (set -Dvlm.test.pdf.path)");
 
         final String prompt = System.getProperty("vlm.test.prompt",
                 "Convert this document to DocTags format with structure tags and bounding boxes.");
@@ -431,14 +441,16 @@ public class VisionEncoderRegionReplayTest {
             Map<String, INDArray> placeholders = new LinkedHashMap<>();
             placeholders.put("pixel_values", pixels);
             placeholders.put("pixel_attention_mask", mask);
+            INDArray output = null;
             try {
-                INDArray encodedFrame = visionEncoder.output(placeholders, outputName)
-                        .get(outputName).dup();
+                output = visionEncoder.output(placeholders, outputName).get(outputName);
+                INDArray encodedFrame = output.dup();
                 encodedFrames.add(encodedFrame);
                 log.info("Vision frame output: label={}, frame={}/{}, content={}x{}, shape={}, sum={}",
                         label, i + 1, split.frames.size(), content.width, content.height,
                         encodedFrame.shape(), encodedFrame.sumNumber());
             } finally {
+                SameDiffMemoryUtils.safeClose(output);
                 SameDiffMemoryUtils.safeClose(pixels);
                 SameDiffMemoryUtils.safeClose(mask);
             }
@@ -468,7 +480,7 @@ public class VisionEncoderRegionReplayTest {
         if (!Boolean.getBoolean("vlm.test.dumpFingerprints")) {
             return;
         }
-        org.bytedeco.javacpp.Pointer planHandle = visionEncoder.dsp().getNativePlanHandle();
+        Pointer planHandle = visionEncoder.dsp().getNativePlanHandle();
         if (planHandle == null) {
             log.info("Vision fingerprint ring unavailable: no native plan handle");
             return;

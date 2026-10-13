@@ -26,6 +26,7 @@
 #include <graph/DspAnalysisUtils.h>
 #include <ops/declarable/platform/mkldnn/OnednnVersionProvider.h>
 #include <system/Environment.h>
+#include <system/common.h>
 
 #include <algorithm>
 #include <climits>
@@ -524,6 +525,7 @@ OneDnnGraphBackend::CompiledSegment OneDnnGraphBackend::buildGraph(
           g.add_op(lowered.operation);
           opsAdded++;
         } catch (const std::exception& e) {
+          safeSetErrorContext(1, e.what());
           DSP_DIAG(COMPILE, "OneDNN Graph: add_op failed for slot %d op '%s': %s",
                    s, slot.ident.opName.c_str(), e.what());
           return result;
@@ -619,6 +621,7 @@ OneDnnGraphBackend::CompiledSegment OneDnnGraphBackend::buildGraph(
             info.partitionIdx = static_cast<int>(result.partitions.size());
             result.partitions.push_back(std::move(entry));
           } catch (const std::exception& e) {
+            safeSetErrorContext(1, e.what());
             DSP_DIAG(COMPILE, "OneDnnGraphBackend: island [%d-%d] partition [%d-%d] compile failed: %s",
                      sr.first, sr.last, info.minSlot, info.maxSlot, e.what());
             return result;
@@ -646,6 +649,7 @@ OneDnnGraphBackend::CompiledSegment OneDnnGraphBackend::buildGraph(
                sr.first, sr.last, supportedCount);
 
     } catch (const std::exception& e) {
+      safeSetErrorContext(1, e.what());
       DSP_DIAG(COMPILE, "OneDnnGraphBackend: island [%d-%d] build failed: %s",
                sr.first, sr.last, e.what());
       return result;

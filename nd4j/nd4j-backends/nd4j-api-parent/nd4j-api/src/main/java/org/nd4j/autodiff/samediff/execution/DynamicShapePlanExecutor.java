@@ -30,6 +30,8 @@ import org.nd4j.autodiff.samediff.internal.Variable;
 import org.nd4j.autodiff.samediff.internal.memory.ArrayCacheMemoryMgr;
 import org.nd4j.autodiff.samediff.diagnostics.DspDiagnostics;
 import org.nd4j.common.config.ND4JSystemProperties;
+import org.nd4j.linalg.api.concurrency.AffinityManager;
+import org.nd4j.linalg.api.device.DeviceDescriptor;
 import org.nd4j.linalg.api.device.DeviceMemoryManager;
 import org.nd4j.linalg.api.device.MultiGpuTracer;
 import org.nd4j.linalg.api.shape.options.ArrayOptionsHelper;
@@ -37,6 +39,7 @@ import org.nd4j.linalg.api.buffer.BaseDataBuffer;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.executioner.DeviceAwareOpExecutioner;
 import org.nd4j.linalg.api.shape.Shape;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.framework.device.TransferDirection;
@@ -54,6 +57,7 @@ import org.nd4j.nativeblas.OpaqueLaunchContext;
 import org.nd4j.linalg.api.memory.deallocation.OpaqueDataBufferDeallocator;
 import org.nd4j.nativeblas.OpaqueContext;
 import org.nd4j.nativeblas.OpaqueNDArray;
+import org.nd4j.nativeblas.OpaqueRandomGenerator;
 import org.bytedeco.javacpp.BytePointer;
 import org.bytedeco.javacpp.LongPointer;
 import org.bytedeco.javacpp.Pointer;
@@ -166,6 +170,17 @@ public class DynamicShapePlanExecutor implements Closeable {
     /** Flat output array slots: stores op outputs by slot index. */
     private INDArray[] outputSlots;
 
+    /**
+     * Introspection snapshot of the Java-side output slot array (most recent execution results,
+     * indexed by slot). Returns a shallow copy — replacing entries in the returned array never
+     * affects this executor — or {@code null} before the plan has been initialized. The Java
+     * array is introspection-only: the native plan keeps its own output slots.
+     */
+    public INDArray[] getOutputSlotsSnapshot() {
+        INDArray[] slots = outputSlots;
+        return slots == null ? null : slots.clone();
+    }
+
     /** External input array cache: resolved constant/variable/placeholder arrays. */
     private INDArray[] externalInputs;
 
@@ -243,8 +258,9 @@ public class DynamicShapePlanExecutor implements Closeable {
     private int cachedEffectiveGraphModeCode = -1;   // -1 = leave default
     private final Set<Long> configuredHandleAddresses = new HashSet<>();
 
-    /** Cache leases owned by this executor, including both sides of a frozen prefill/decode switch. */
-    private final Map<Long, Pointer> pinnedPlanHandles = new HashMap<>();
+    /** Cache leases owned by this executor, including both sides of a frozen prefill/decode switch.
+     *  Exactly one lease per handle. */
+    final Map<Long, Pointer> pinnedPlanHandles = new HashMap<>();
 
     /** Independent bindings retain both native resources and their exact Java input owners. */
     private final Set<NativeExecutionBinding> nativeExecutionBindings = new HashSet<>();
@@ -256,9 +272,12 @@ public class DynamicShapePlanExecutor implements Closeable {
      *  time — the handle is cache-resident no matter what executor-side release paths run
      *  meanwhile (swap-path unpins, capacity ejection). proc-022 proved executor-level pins
      *  do NOT survive a decode generate; the independent lease is what does. */
-    private static final class RetainedFrozenPlan {
+    static final class RetainedFrozenPlan {
         final byte[] serialized;
         final Pointer handle;
+        /** The plan cache that issued the independent lease. The executor drops its own
+         *  borrowed cache handle on every teardown, so the release must not rely on it. */
+        final Pointer cache;
         final boolean independentLease;
         final String[] sortedOutputs;
         final String[] phKeys;
@@ -267,14 +286,11 @@ public class DynamicShapePlanExecutor implements Closeable {
          *  tail resets that field to AUTO, so restore must use this, not the live
          *  field, to validate against the caller's requested mode. */
         final GraphExecutionMode parkedMode;
-        RetainedFrozenPlan(byte[] serialized, Pointer handle, boolean independentLease,
-                           String[] sortedOutputs, String[] phKeys) {
-            this(serialized, handle, independentLease, sortedOutputs, phKeys, null);
-        }
-        RetainedFrozenPlan(byte[] serialized, Pointer handle, boolean independentLease,
+        RetainedFrozenPlan(byte[] serialized, Pointer handle, Pointer cache, boolean independentLease,
                            String[] sortedOutputs, String[] phKeys, GraphExecutionMode parkedMode) {
             this.serialized = serialized;
             this.handle = handle;
+            this.cache = cache;
             this.independentLease = independentLease;
             this.sortedOutputs = sortedOutputs;
             this.phKeys = phKeys;
@@ -287,7 +303,7 @@ public class DynamicShapePlanExecutor implements Closeable {
      *  so identity keys never match across generates (proc-013: parks fired 3x,
      *  restores 0x). The serialized bytes are the stable cross-generate identity. */
     private static final int RETAINED_FROZEN_PLAN_LIMIT = 2;
-    private final Map<Integer, RetainedFrozenPlan> retainedFrozenPlans = new LinkedHashMap<>();
+    final Map<Integer, RetainedFrozenPlan> retainedFrozenPlans = new LinkedHashMap<>();
     private DynamicShapePlan completedExecutionPlan;
     private INDArray[] completedExecutionInputs;
     private String[] completedExecutionKeys;
@@ -577,17 +593,17 @@ public class DynamicShapePlanExecutor implements Closeable {
     }
 
     private long planLeaseBudgetBytes() {
-        try {
-            DeviceMemoryManager dmm = DeviceMemoryManager.getInstance();
-            org.nd4j.linalg.api.device.DeviceDescriptor device = dmm.getRegisteredDevice(0);
-            if (device != null) {
-                long total = device.getTotalMemory();
-                if (total > 0) return (long) (total * planLeaseBudgetFraction);
-            }
-        } catch (Throwable ignore) {
-            // Non-CUDA or unsupported device manager: fall back to a conservative default.
-        }
-        return 1L << 32; // 4 GiB default budget when device total is unknown
+        // Budget against the registered descriptor of the device this executor's plans run
+        // on, resolved through the active backend's device type so any accelerator backend
+        // (CUDA, Vulkan, ...) supplies its own real capacity.
+        AffinityManager affinity = Nd4j.getAffinityManager();
+        int device = nativeExecutionDevice >= 0
+                ? nativeExecutionDevice : affinity.getDeviceForCurrentThread();
+        DeviceDescriptor descriptor = DeviceMemoryManager.getInstance()
+                .getRegisteredDevice(affinity.getDeviceType(device), device);
+        long total = descriptor != null ? descriptor.getTotalMemory() : 0;
+        if (total > 0) return (long) (total * planLeaseBudgetFraction);
+        return 1L << 32; // 4 GiB default budget for host-only backends without device memory
     }
 
     /**
@@ -669,6 +685,38 @@ public class DynamicShapePlanExecutor implements Closeable {
     /** Bitmap: true for external inputs that are placeholders (may be modified on host).
      *  Only these need syncToSpecial on the frozen fast path. Constants never change. */
     private boolean[] inputIsPlaceholder;
+
+    /**
+     * Introspection snapshot of the frozen-path OpaqueNDArray wrapper cache, indexed by external
+     * input. Returns a shallow copy (element identity preserved, so callers can compare wrappers
+     * with {@code ==} against {@link #getContextInputRefsSnapshot()}), or {@code null} when the
+     * cache is not populated. Replacing entries in the returned array never affects this executor.
+     */
+    public OpaqueNDArray[] getCachedInputOpaquesSnapshot() {
+        OpaqueNDArray[] cached = cachedInputOpaques;
+        return cached == null ? null : cached.clone();
+    }
+
+    /**
+     * Introspection snapshot of the wrappers strongly retained for the persistent native context,
+     * indexed by external input. Every wrapper installed in the native context must appear here
+     * (same object) so GC cannot delete the native NDArray behind the context's raw pointer.
+     * Returns a shallow copy, or {@code null} when no context inputs are retained.
+     */
+    public OpaqueNDArray[] getContextInputRefsSnapshot() {
+        OpaqueNDArray[] retained = contextInputRefs;
+        return retained == null ? null : retained.clone();
+    }
+
+    /**
+     * Introspection snapshot of the placeholder classification for external inputs ({@code true}
+     * for placeholders that may change between executions). Returns a copy, or {@code null} when
+     * the classification has not been computed for the current plan.
+     */
+    public boolean[] getInputIsPlaceholderSnapshot() {
+        boolean[] placeholders = inputIsPlaceholder;
+        return placeholders == null ? null : placeholders.clone();
+    }
 
     /** Strong references to ALL constant DataBuffers used by this plan.
      *  Prevents session cleanup from closing constants that are shared across
@@ -834,7 +882,7 @@ public class DynamicShapePlanExecutor implements Closeable {
      *  draft model weights on device 1, execution on device 0), replicateToDevice() copies
      *  them to the execution device. Cached here to avoid re-copying 100s of MB of weights
      *  on every decode step. Cleared on close() and when nativeExecutionDevice changes. */
-    private Map<Integer, INDArray> nativeConstantReplicaCache;
+    Map<Integer, INDArray> nativeConstantReplicaCache;
 
     /** Mutable destinations belong to an input of one native plan lease, not a caller
      * array identity. Refresh their contents on EVERY call; A/B/A keeps separate owners. */
@@ -982,6 +1030,7 @@ public class DynamicShapePlanExecutor implements Closeable {
         // Plan changed — flush old slot cache when switching plans
         closeSlotArrayCache();
         closeZeroCopyOutputCache();
+        unbindNativeConstantReplicas();
         closeNativeConstantReplicaCache();
         currentPlan = plan;
         int totalSlots = plan.getTotalOutputSlots();
@@ -1029,40 +1078,56 @@ public class DynamicShapePlanExecutor implements Closeable {
             // 23s re-warm). The independent lease guarantees cache residency across all of
             // that; nothing executor-side releases it except restore adoption and teardown.
             boolean independentLease = false;
+            Pointer parkCache = nativePlanCacheHandle;
+            NativeOps parkOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
             try {
-                Pointer cache = nativePlanCacheHandle;
-                if (cache != null && !cache.isNull()) {
-                    NativeOps parkOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
-                    independentLease = parkOps.retainNativePlan(cache, nativePlanHandle) != 0;
+                if (parkCache != null && !parkCache.isNull()) {
+                    independentLease = parkOps.retainNativePlan(parkCache, nativePlanHandle) != 0;
                 }
             } catch (Exception retainFailure) {
                 log.warn("parked-plan retainNativePlan failed for 0x{}: {} — falling back to "
                                 + "executor-pin retention (may be unpinned by the other plan's generate)",
                         Long.toHexString(parkedHandleAddress), retainFailure.getMessage());
             }
-            retainedFrozenPlans.put(parkedKey,
-                    new RetainedFrozenPlan(cachedSerializedPlan, nativePlanHandle, independentLease,
+            if (independentLease) {
+                // Residency is now the independent lease's job. It replaces the executor's
+                // dispatch lease, so return that one, then remove executor-level bookkeeping
+                // so swap-path unpins, capacity ejection, and the freeNativePlanHandle release
+                // loop cannot touch the parked handle. If the return fails, the bookkeeping
+                // stays and teardown releases the executor lease.
+                boolean executorLeaseReturned = false;
+                try {
+                    parkOps.unpinNativePlan(parkCache, nativePlanHandle);
+                    executorLeaseReturned = true;
+                } catch (Exception unpinFailure) {
+                    log.warn("parked-plan executor lease release failed for 0x{}: {} — teardown releases it",
+                            Long.toHexString(parkedHandleAddress), unpinFailure.getMessage());
+                }
+                if (executorLeaseReturned) {
+                    pinnedPlanHandles.remove(parkedHandleAddress);
+                    pinnedPlanHandlesByIdentity.entrySet().removeIf(
+                            e -> e.getValue() != null && e.getValue().longValue() == parkedHandleAddress);
+                    pinnedLeaseLastUseNanos.keySet().retainAll(pinnedPlanHandlesByIdentity.keySet());
+                    pinnedLeaseEstimatedBytes.keySet().retainAll(pinnedPlanHandlesByIdentity.keySet());
+                    configuredHandleAddresses.remove(parkedHandleAddress);
+                    mutableExternalInputsConfiguredHandleAddresses.remove(parkedHandleAddress);
+                }
+            }
+            // A record already under this key (a restore rejected for a mode change, or a
+            // hash collision) holds its own lease; replacing it must release that lease.
+            RetainedFrozenPlan displaced = retainedFrozenPlans.put(parkedKey,
+                    new RetainedFrozenPlan(cachedSerializedPlan, nativePlanHandle, parkCache, independentLease,
                             cachedSortedOutputs, cachedPhKeys, configuredGraphExecutionMode));
+            releaseRetainedFrozenPlan(displaced);
             while (retainedFrozenPlans.size() > RETAINED_FROZEN_PLAN_LIMIT) {
                 Integer evictKey = retainedFrozenPlans.keySet().iterator().next();
                 releaseRetainedFrozenPlan(retainedFrozenPlans.remove(evictKey));
             }
-            if (independentLease) {
-                // Residency is now the independent lease's job. Remove executor-level
-                // bookkeeping so swap-path unpins, capacity ejection, and the
-                // freeNativePlanHandle release loop cannot touch the parked handle.
-                pinnedPlanHandles.remove(parkedHandleAddress);
-                pinnedPlanHandlesByIdentity.entrySet().removeIf(
-                        e -> e.getValue() != null && e.getValue().longValue() == parkedHandleAddress);
-                pinnedLeaseLastUseNanos.keySet().retainAll(pinnedPlanHandlesByIdentity.keySet());
-                pinnedLeaseEstimatedBytes.keySet().retainAll(pinnedPlanHandlesByIdentity.keySet());
-                configuredHandleAddresses.remove(parkedHandleAddress);
-                mutableExternalInputsConfiguredHandleAddresses.remove(parkedHandleAddress);
-            }
-            // Keep: nativePlanCacheHandle, pinnedPlanHandles (lease stays pinned),
-            // cachedOpContext + contextInputRefs (shared across plan swaps; only
-            // executeNative() may atomically replace the refs), configuredHandleAddresses,
-            // retainedExternalInputsByPlanHandle, registeredAsFrozen/global frozen count.
+            // Keep: nativePlanCacheHandle, the other executor leases (and this plan's own
+            // lease when no independent lease replaced it), cachedOpContext +
+            // contextInputRefs (shared across plan swaps; only executeNative() may
+            // atomically replace the refs), retainedExternalInputsByPlanHandle,
+            // registeredAsFrozen/global frozen count.
             // Drop only the CURRENT identity + per-execution input caches so the next
             // executeNative() compiles-or-restores for the incoming plan.
             nativePlanHandle = null;
@@ -1338,6 +1403,60 @@ public class DynamicShapePlanExecutor implements Closeable {
         }
     }
 
+    /**
+     * Copy a cross-device constant external into a new plan-device replica, the same way a
+     * mutable replica is refreshed: strided or offset sources are packed on their own device,
+     * and copyBuffer runs on the plan device's LC stream. That copy waits on the source's
+     * write event, syncs a host-only source and records the replica's write event, and the
+     * DSP stream waits on the LC stream at dispatch entry. The packed source (and, for a failed
+     * call, the destination) stays retired until readback or failed-call completion commits.
+     */
+    private INDArray migrateConstantReplica(NativeOps nativeOps, INDArray source, int sourceDevice,
+                                            int numDevices) {
+        DeviceMemoryManager devices = DeviceMemoryManager.getInstance();
+        Throwable failure = null;
+        INDArray migrated = null;
+        try {
+            migrationCopyDevices.add(sourceDevice);
+            devices.switchDevice(sourceDevice, "DSP.migrateConstantReplica", "prepare-source");
+            INDArray packedSource = source;
+            if (source.isView() || source.offset() != 0 || !Shape.hasDefaultStridesForShape(source)) {
+                // Raw DataBuffer copies do not understand strides or array offsets.
+                try (MemoryWorkspace ws = Nd4j.getMemoryManager().scopeOutOfWorkspaces()) {
+                    packedSource = source.dup(source.ordering());
+                }
+                retiredMigrationArrays.add(packedSource);
+                migrationCopyDevices.add(resolveArrayDevice(packedSource, numDevices, sourceDevice));
+            }
+            nativeOps.dbSyncToSpecial(packedSource.data().opaqueBuffer());
+            migrationCopyDevices.add(nativeExecutionDevice);
+            devices.switchDevice(nativeExecutionDevice, "DSP.migrateConstantReplica", "bind-destination");
+            try (MemoryWorkspace ws = Nd4j.getMemoryManager().scopeOutOfWorkspaces()) {
+                migrated = Nd4j.createUninitialized(source.dataType(), source.shape(), source.ordering());
+            }
+            nativeOps.copyBuffer(migrated.data().opaqueBuffer(), migrated.length(),
+                    packedSource.data().opaqueBuffer(), 0, 0);
+            return migrated;
+        } catch (RuntimeException | Error t) {
+            failure = t;
+            throw t;
+        } finally {
+            try {
+                devices.switchDevice(nativeExecutionDevice, "DSP.migrateConstantReplica", "restore-plan-device");
+            } catch (RuntimeException | Error restoreFailure) {
+                if (failure != null) {
+                    failure.addSuppressed(restoreFailure);
+                } else {
+                    failure = restoreFailure;
+                    throw restoreFailure;
+                }
+            } finally {
+                // An enqueued copy may still write a failed call's destination.
+                if (failure != null && migrated != null) retiredMigrationArrays.add(migrated);
+            }
+        }
+    }
+
     /** Unpin alone leaves replay state alive. Drain/release native borrowers and detach the
      * Java context BEFORE freeing our copies, while the lease still protects the handle. */
     private int releaseCopiedNativeResources(NativeOps nativeOps, Pointer handle) {
@@ -1578,6 +1697,30 @@ public class DynamicShapePlanExecutor implements Closeable {
     }
 
     /**
+     * Drop the current and retained external-input references to the constant replicas. While
+     * an input still names a replica its buffer counts as a protected caller input, so the
+     * replica close skips it and the cache drops it unfreed. The replicas are this executor's
+     * own copies; the next full input resolution migrates and binds fresh ones.
+     */
+    private void unbindNativeConstantReplicas() {
+        if (nativeConstantReplicaCache == null) return;
+        for (INDArray replica : nativeConstantReplicaCache.values()) {
+            if (replica == null) continue;
+            if (externalInputs != null) {
+                for (int i = 0; i < externalInputs.length; i++) {
+                    if (externalInputs[i] == replica) externalInputs[i] = null;
+                }
+            }
+            for (INDArray[] retained : retainedExternalInputsByPlanHandle.values()) {
+                if (retained == null) continue;
+                for (int i = 0; i < retained.length; i++) {
+                    if (retained[i] == replica) retained[i] = null;
+                }
+            }
+        }
+    }
+
+    /**
      * Clear replica caches to release GPU memory without destroying the compiled plan.
      * Call between pages/sessions to free cross-device constant copies while keeping
      * the native plan handle intact (avoiding expensive recompilation).
@@ -1592,17 +1735,18 @@ public class DynamicShapePlanExecutor implements Closeable {
             ensureExecutionDevice();
             // Mutable replicas remain owned by their live plan leases: clearing them here
             // would invalidate native baked aliases. Lease retirement/close releases them.
+            unbindNativeConstantReplicas();
             int nativeClosed = closeNativeConstantReplicaCache();
             if (nativeClosed > 0) {
                 log.info("DSP clearReplicaCaches: freed {} native replicas", nativeClosed);
             }
-            // Also clear cached input arrays since they may reference freed replicas.
-            if (cachedInputArrays != null) {
-                Arrays.fill(cachedInputArrays, null);
-            }
-            if (cachedInputOpaques != null) {
-                Arrays.fill(cachedInputOpaques, 0L);
-            }
+            // Drop the frozen input caches rather than emptying them: the fast path skips
+            // null entries, so the cleared constants would never be re-migrated or rebound
+            // and the native context would keep the closed replicas. Without the caches the
+            // next call resolves every input, migrates fresh replicas and rebinds them all.
+            cachedInputArrays = null;
+            cachedInputOpaques = null;
+            frozenExtInputsWorkingCopy = null;
             // Keep nativeExecutionDevice: the retained native plan and its streams are
             // device-specific. Replicas are lazily recreated on that same device.
             frozenOutputsInitialized = false;
@@ -1844,6 +1988,28 @@ public class DynamicShapePlanExecutor implements Closeable {
 
         for (int i = 0; i < inputs.length; i++) {
             retained[i] = inputs[i];
+        }
+    }
+
+    /**
+     * Retain {@code inputs} as the Java external-input owners of the pinned native plan whose
+     * handle address is {@code planHandleAddress}, exactly as native execution does when it pins
+     * a shape-keyed plan. Retained arrays are reported by {@link #isRetainedExternalInput(INDArray)}
+     * and protected by {@link #collectRetainedExternalInputBuffers(IdentityHashMap)} until the plan
+     * handle is evicted/freed or this executor is closed. The array container is copied; the
+     * INDArrays themselves are retained by identity and are not duplicated or closed by this call.
+     * A zero handle or {@code null} inputs is a no-op. Acquires the executor's native execution
+     * lock, so it is safe to call concurrently with execution and cleanup.
+     *
+     * @param planHandleAddress native address of the pinned plan handle (non-zero)
+     * @param inputs            external inputs owned by that plan, indexed as the plan's inputs
+     */
+    public void retainExternalInputsForPlanHandle(long planHandleAddress, INDArray[] inputs) {
+        nativeExecLock.lock();
+        try {
+            retainExternalInputsForPlan(planHandleAddress, inputs);
+        } finally {
+            nativeExecLock.unlock();
         }
     }
 
@@ -2517,7 +2683,14 @@ public class DynamicShapePlanExecutor implements Closeable {
                 // the executor pin bookkeeping was deliberately dropped at park time and
                 // must NOT be required here (proc-022: it never survives the other plan's
                 // generate; requiring it is what forced the disk-cache recompile).
-                boolean residencyOk = retained != null
+                // An adopted independent lease is released against the cache this executor
+                // borrows, so it must come from that cache. Teardown drops the borrowed handle;
+                // adoption then borrows the record's cache, and the next dispatch fails closed
+                // if SameDiff has replaced it in the meantime.
+                boolean leaseCacheOk = retained != null && (!retained.independentLease
+                        || nativePlanCacheHandle == null || nativePlanCacheHandle.isNull()
+                        || nativePlanCacheHandle.address() == retained.cache.address());
+                boolean residencyOk = retained != null && leaseCacheOk
                         && (retained.independentLease || pinOk);
                 if (retained != null
                         && retained.handle != null && !retained.handle.isNull()
@@ -2589,6 +2762,11 @@ public class DynamicShapePlanExecutor implements Closeable {
                         // the active handle), and the next generate boundary re-parks it
                         // with a fresh independent lease. Bookkeeping restored so the
                         // dispatch lease-acquire and teardown unpin paths stay balanced.
+                        // The adopted lease has no lease identity yet, so the next dispatch
+                        // acquires a second one; redispatchForCurrentShapes returns it.
+                        if (nativePlanCacheHandle == null || nativePlanCacheHandle.isNull()) {
+                            nativePlanCacheHandle = retained.cache;
+                        }
                         pinnedPlanHandles.put(retained.handle.address(), retained.handle);
                         configuredHandleAddresses.add(retained.handle.address());
                     }
@@ -2599,12 +2777,15 @@ public class DynamicShapePlanExecutor implements Closeable {
                     return configuredGraphExecutionMode;
                     }
                 }
-                if (retained != null) {
+                if (retained != null && !restoreRejectedForModeChange) {
                     // Name the exact failed condition — restore misses must be diagnosable
                     // from the log alone, not inferred across runs (proc-019 lesson).
                     String why;
                     if (retained.handle == null || retained.handle.isNull()) {
                         why = "parked handle is null";
+                    } else if (!leaseCacheOk) {
+                        why = "parked lease came from plan cache 0x" + Long.toHexString(retained.cache.address())
+                                + " but the executor borrows 0x" + Long.toHexString(nativePlanCacheHandle.address());
                     } else if (!retained.independentLease
                             && !pinnedPlanHandles.containsKey(retained.handle.address())) {
                         why = "parked handle 0x" + Long.toHexString(retained.handle.address())
@@ -2616,8 +2797,8 @@ public class DynamicShapePlanExecutor implements Closeable {
                     log.info("Native executor: parked-plan restore MISS ({}); falling through to compile", why);
                     // Hash collision or unpinned handle — put it back; fall through to compile.
                     retainedFrozenPlans.put(incomingKey, retained);
-                } else {
-                    log.info("Native executor: no parked plan for incoming hash {} (retained={})",
+                } else if (!restoreRejectedForModeChange) {
+                    log.debug("Native executor: no parked plan for incoming hash {} (retained={})",
                             incomingKey, retainedFrozenPlans.size());
                 }
             }
@@ -2626,9 +2807,10 @@ public class DynamicShapePlanExecutor implements Closeable {
                 cudaGraphsFailed = false;
             }
 
-            // Recompiling the OTHER plan must not evict parked frozen leases — that
-            // is what forced the 23s slot-by-slot re-warm on every generate (proc-015).
-            freeNativePlanHandle("PLAN_RECOMPILATION", true);
+            // Recompiling the OTHER plan must not evict parked frozen plans — that is what
+            // forced the 23s slot-by-slot re-warm on every generate (proc-015). Their
+            // independent leases survive freeNativePlanHandle; every executor lease is released.
+            freeNativePlanHandle("PLAN_RECOMPILATION");
             configuredHandleAddresses.clear();
             mutableExternalInputsConfiguredHandleAddresses.clear();
 
@@ -2749,7 +2931,7 @@ public class DynamicShapePlanExecutor implements Closeable {
             nativeExecutorFailed = false;
             maxAllocationConfigured = false;
             nativeExecutionDevice = -1;
-            log.info("Native executor: compiled plan with {} slots, {} external inputs, {} outputs (cudaGraphs={}, nativeFrozen={})",
+            log.debug("Native executor: compiled plan with {} slots, {} external inputs, {} outputs (cudaGraphs={}, nativeFrozen={})",
                     plan.getSlots().length, plan.getExternalInputKeys().length,
                     plan.getRequestedOutputs().size(), cachedCudaGraphsEnabled, isShapesFrozen());
             DspDiagnostics.record(DspDiagnostics.COMPILE,
@@ -2774,7 +2956,7 @@ public class DynamicShapePlanExecutor implements Closeable {
                 }
             }
             if (protectedCount > 0) {
-                log.info("Native executor: protecting {} constant/variable DataBuffers for plan lifetime", protectedCount);
+                log.debug("Native executor: protecting {} constant/variable DataBuffers for plan lifetime", protectedCount);
             }
         }
 
@@ -2792,7 +2974,7 @@ public class DynamicShapePlanExecutor implements Closeable {
         // to every handle the NativePlanCache returns on the next redispatch.
         configuredHandleAddresses.clear();
         mutableExternalInputsConfiguredHandleAddresses.clear();
-        log.info("Native executor: mode resolution requested={} resolved={} effective={} tritonAvailable={} fallbackToAuto={}",
+        log.debug("Native executor: mode resolution requested={} resolved={} effective={} tritonAvailable={} fallbackToAuto={}",
                 requestedMode, resolvedMode, effectiveMode, tritonAvailable, fallbackToAutoIfTritonUnavailable);
         DspDiagnostics.record(DspDiagnostics.BACKEND,
                 "Java: mode resolution requested=" + requestedMode + " effective=" + effectiveMode +
@@ -2900,12 +3082,12 @@ public class DynamicShapePlanExecutor implements Closeable {
         }
     }
 
+    /**
+     * Backend Triton capability query. A failing native query propagates: reporting it as
+     * "unavailable" would silently downgrade a TRITON request to AUTO and hide the failure.
+     */
     private boolean isTritonAvailable(NativeOps nativeOps) {
-        try {
-            return nativeOps.isTritonAvailable();
-        } catch (Exception e) {
-            return false;
-        }
+        return nativeOps.isTritonAvailable();
     }
 
     /**
@@ -3090,7 +3272,7 @@ public class DynamicShapePlanExecutor implements Closeable {
      * while real plans hold hundreds of MB, so capacity ejection never fired in
      * real e2e runs. Every pinned plan carries structure (2527 slots on Gemma),
      * workspaces, and captured replay state; the DEFAULT floor is the
-     * conservative minimum, refreshed upward from measured slot bytes at
+     * conservative minimum, refreshed upward from measured owned array bytes at
      * eviction time.</p>
      */
     private long estimateLeaseCostBytes() {
@@ -3104,39 +3286,31 @@ public class DynamicShapePlanExecutor implements Closeable {
     }
 
     /**
-     * Measure a pinned plan's actual device footprint by summing its output
-     * slot lengths. Slots are allocated lazily on first execution, so this is
-     * only meaningful for plans that have run at least once — exactly the case
-     * that matters for eviction of LRU victims. Returns 0 when the handle is
-     * not a pinned lease or no slots have allocated.
+     * Measure the arrays a pinned plan allocated itself. Slots are allocated
+     * lazily on first execution, so this is only meaningful for plans that have
+     * run at least once — exactly the case that matters for eviction of LRU
+     * victims. Never walk the slots from here: this runs between that plan's
+     * calls, when a slot may still hold a caller's input or a view of one that
+     * the caller has already freed. Workspaces are left out because
+     * DEFAULT_LEASE_COST_ESTIMATE_BYTES already stands in for them; charging the
+     * per-device capture and cuBLAS workspaces as well admits fewer resident
+     * leases than the budget was calibrated for, so shape switches eject leases
+     * the caller is about to revisit. Returns 0 when the handle is not a pinned
+     * lease or nothing has been allocated.
      */
-    private long measurePlanSlotBytes(PlanLeaseKey victim) {
+    private long measurePlanOwnedBytes(PlanLeaseKey victim) {
         Long handleAddress = pinnedPlanHandlesByIdentity.get(victim);
         if (handleAddress == null) return 0;
         Pointer handle = pinnedPlanHandles.get(handleAddress.longValue());
         if (handle == null) return 0;
-        NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
-        int slots = nativeOps.getTotalPlanOutputSlots(handle);
-        if (slots <= 0) return 0;
-        long slotBytes = 0;
-        for (int i = 0; i < slots; i++) {
-            OpaqueNDArray opaque = nativeOps.getPlanSlotOutputArray(handle, i);
-            if (opaque == null) continue;
-            try {
-                long length = nativeOps.getOpaqueNDArrayLength(opaque);
-                if (length > 0) slotBytes += length * dataTypeWidthOrDefault();
-            } finally {
-                opaque.setNull();
-            }
-        }
-        return slotBytes;
+        return Math.max(0L, NativeOpsHolder.getInstance().getDeviceNativeOps().getPlanOwnedArrayBytes(handle));
     }
 
     /** Fallback per-lease cost when nothing better is known (0.5 GiB). */
     private static final long DEFAULT_LEASE_COST_ESTIMATE_BYTES = 512L * 1024 * 1024;
 
     /**
-     * Refresh every pinned lease's recorded cost from its measured slot bytes.
+     * Refresh every pinned lease's recorded cost from its measured owned array bytes.
      * Costs recorded at lease time cover only the external input buffers; the
      * slot intermediates an executed plan holds (KV caches, fused activations)
      * are the dominant device footprint and only exist after that plan has run.
@@ -3145,7 +3319,7 @@ public class DynamicShapePlanExecutor implements Closeable {
      */
     private void refreshPinnedLeaseCosts() {
         for (PlanLeaseKey identity : pinnedPlanHandlesByIdentity.keySet().toArray(new PlanLeaseKey[0])) {
-            long measured = measurePlanSlotBytes(identity);
+            long measured = measurePlanOwnedBytes(identity);
             if (measured <= 0) continue;
             pinnedLeaseEstimatedBytes.merge(identity, measured, Math::max);
         }
@@ -3295,7 +3469,14 @@ public class DynamicShapePlanExecutor implements Closeable {
             // switches intentionally retain both handles until the executor is reset or
             // capacity-based ejection removes an inactive lease.
             if (newBorrower != 0) {
-                pinnedPlanHandles.put(newHandle.address(), newHandle);
+                if (pinnedPlanHandles.containsKey(newHandle.address())) {
+                    // The executor already holds this handle's lease without this identity (a
+                    // restored parked plan adopts its park-time lease). One lease per handle:
+                    // return the one this dispatch just acquired.
+                    nativeOps.unpinNativePlan(cache, newHandle);
+                } else {
+                    pinnedPlanHandles.put(newHandle.address(), newHandle);
+                }
                 pinnedPlanHandlesByIdentity.put(leaseIdentity, newHandle.address());
                 pinnedLeaseLastUseNanos.put(leaseIdentity, System.nanoTime());
                 pinnedLeaseEstimatedBytes.put(leaseIdentity, estimateLeaseCostBytes());
@@ -3461,13 +3642,37 @@ public class DynamicShapePlanExecutor implements Closeable {
         }
     }
 
+    /**
+     * Whether the active ND4J backend compiles native DSP plans: its binding overrides the
+     * current 9-argument {@code dispatchNativePlan} ABI instead of inheriting the
+     * {@link NativeOps} default that throws {@link UnsupportedOperationException}.
+     *
+     * <p>Every graph routed through DSP is executed by the native C++ plan executor, so on a
+     * backend that answers {@code true} a successful {@code sd.output()} with DSP enabled
+     * always leaves a compiled native plan behind. That holds independently of which segment
+     * backends (CUDA graphs, Triton, Vulkan compute, MLIR CPU JIT) the build offers: those
+     * only decide how segments of an already-compiled plan are lowered.
+     */
+    public static boolean isNativePlanCompilationSupported() {
+        try {
+            return dispatchAbiMethod(NativeOpsHolder.getInstance().getDeviceNativeOps())
+                    .getDeclaringClass() != NativeOps.class;
+        } catch (NoSuchMethodException e) {
+            return false;
+        }
+    }
+
+    private static java.lang.reflect.Method dispatchAbiMethod(NativeOps nativeOps) throws NoSuchMethodException {
+        return nativeOps.getClass().getMethod(
+                "dispatchNativePlan",
+                Pointer.class, Pointer.class, long.class,
+                Pointer.class, long.class, Pointer.class, long.class,
+                int.class, int.class);
+    }
+
     private static void requireCurrentDispatchAbi(NativeOps nativeOps) {
         try {
-            java.lang.reflect.Method dispatch = nativeOps.getClass().getMethod(
-                    "dispatchNativePlan",
-                    Pointer.class, Pointer.class, long.class,
-                    Pointer.class, long.class, Pointer.class, long.class,
-                    int.class, int.class);
+            java.lang.reflect.Method dispatch = dispatchAbiMethod(nativeOps);
             if (dispatch.getDeclaringClass() == NativeOps.class) {
                 Package bindingPackage = nativeOps.getClass().getPackage();
                 String implementationVersion = bindingPackage == null
@@ -3741,14 +3946,19 @@ public class DynamicShapePlanExecutor implements Closeable {
                                               DynamicShapePlan plan,
                                               Map<String, INDArray> staticKvBuffers,
                                               LongPointer kvPositionPtr) {
-        if (nativePlanHandle == null || nativePlanHandle.isNull()) return;
-        if (firstStepResults == null || staticKvBuffers == null || staticKvBuffers.isEmpty()) return;
-        if (kvPositionPtr == null) return;
+        if (nativePlanHandle == null || nativePlanHandle.isNull()) {
+            throw new IllegalStateException("configureNativePlanKvScatter requires a compiled native plan");
+        }
+        if (plan == null || firstStepResults == null || staticKvBuffers == null || staticKvBuffers.isEmpty()
+                || kvPositionPtr == null || kvPositionPtr.isNull()) {
+            throw new IllegalArgumentException("configureNativePlanKvScatter requires outputs, static KV buffers and position");
+        }
 
         Map<String, Integer> outputNameToSlot = plan.getOutputNameToSlotIndex();
 
         List<Integer> presentSlotIndices = new ArrayList<>();
         List<OpaqueNDArray> staticBufList = new ArrayList<>();
+        Set<String> matchedStaticNames = new HashSet<>();
         long heads = -1, srcSeqLen = -1, dstSeqLen = -1, dim = -1;
         int dtypeInt = -1;
 
@@ -3759,22 +3969,31 @@ public class DynamicShapePlanExecutor implements Closeable {
             if (!isKvPresent) continue;
 
             Integer slotIdx = outputNameToSlot.get(outputName);
-            if (slotIdx == null || slotIdx < 0) continue;
+            if (slotIdx == null || slotIdx < 0) {
+                throw new IllegalArgumentException("KV present output has no native slot: " + outputName);
+            }
 
             INDArray presentArr = entry.getValue();
-            if (presentArr == null || presentArr.rank() != 4) continue;
+            if (presentArr == null || presentArr.rank() != 4 || presentArr.isEmpty()) {
+                throw new IllegalArgumentException("KV present output must be nonempty rank 4: " + outputName);
+            }
 
             // Find the corresponding static buffer
             // The static buffer is keyed by the past input name, which is derived from the present name.
             // Try several common naming conventions:
-            INDArray staticBuf = staticKvBuffers.get(outputName);
+            String staticName = outputName;
+            INDArray staticBuf = staticKvBuffers.get(staticName);
             if (staticBuf == null) {
-                // Try replacing 'present_' with 'past_'
-                String pastName = outputName.replace("present_", "past_");
-                staticBuf = staticKvBuffers.get(pastName);
+                staticName = outputName.replace("present_", "past_");
+                staticBuf = staticKvBuffers.get(staticName);
             }
-            if (staticBuf == null) continue;
-            if (staticBuf.rank() != 4) continue;
+            if (staticBuf == null || staticBuf.rank() != 4 || staticBuf.isEmpty()
+                    || !presentArr.dataType().isFPType() || staticBuf.dataType() != presentArr.dataType()
+                    || staticBuf.size(0) != presentArr.size(0) || staticBuf.size(1) != presentArr.size(1)
+                    || staticBuf.size(3) != presentArr.size(3)) {
+                throw new IllegalArgumentException("Missing/incompatible static KV buffer for " + outputName);
+            }
+            matchedStaticNames.add(staticName);
 
             presentSlotIndices.add(slotIdx);
             staticBufList.add(OpaqueNDArray.fromINDArray(staticBuf));
@@ -3786,24 +4005,28 @@ public class DynamicShapePlanExecutor implements Closeable {
                 dstSeqLen = staticBuf.size(2);
                 dim = presentArr.size(3);
                 dtypeInt = presentArr.dataType().toInt();
+            } else if (heads != presentArr.size(1) || dim != presentArr.size(3)
+                    || dstSeqLen != staticBuf.size(2) || dtypeInt != presentArr.dataType().toInt()) {
+                throw new IllegalArgumentException("Plan KV scatter pairs must share heads, dim, capacity and dtype");
             }
 
             log.debug("KV scatter: slot {} ({}) -> static buf shape={}", slotIdx, outputName,
                     Arrays.toString(staticBuf.shape()));
         }
 
-        if (presentSlotIndices.isEmpty() || heads < 0) {
-            log.warn("configureNativePlanKvScatter: no KV output pairs found — skipping");
-            return;
+        if (presentSlotIndices.isEmpty() || heads < 0 || !matchedStaticNames.containsAll(staticKvBuffers.keySet())) {
+            throw new IllegalArgumentException("configureNativePlanKvScatter: missing present outputs for static KV buffers");
         }
 
         int numPairs = presentSlotIndices.size();
         int[] slotIndicesArr = presentSlotIndices.stream().mapToInt(Integer::intValue).toArray();
 
-        // Build Pointer[] containing OpaqueNDArray* for each static buffer
+        // The native side reads each element as an sd::NDArray*. The OpaqueNDArray wrapper
+        // address is the slot holding that pointer, not the array. The wrappers are cached on
+        // the static INDArrays, which the caller keeps alive while the scatter is configured.
         Pointer[] staticPtrs = new Pointer[numPairs];
         for (int i = 0; i < numPairs; i++) {
-            staticPtrs[i] = staticBufList.get(i);
+            staticPtrs[i] = OpaqueNDArray.rawNDArrayPointer(staticBufList.get(i));
         }
 
         NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
@@ -3811,6 +4034,11 @@ public class DynamicShapePlanExecutor implements Closeable {
                 slotIndicesArr, staticPtrs, numPairs,
                 dtypeInt, heads, srcSeqLen, dstSeqLen, dim,
                 kvPositionPtr);
+        if (nativeOps.lastErrorCode() != 0) {
+            String errMsg = nativeOps.lastErrorMessage();
+            nativeOps.clearLastError();
+            throw new IllegalStateException("configureNativePlanKvScatter: " + errMsg);
+        }
 
         log.info("Configured native plan KV scatter: {} pairs, heads={}, srcSeq={}, dstSeq={}, dim={}",
                 numPairs, heads, srcSeqLen, dstSeqLen, dim);
@@ -3823,9 +4051,16 @@ public class DynamicShapePlanExecutor implements Closeable {
      * @param position  new cache position (e.g., prefill sequence length)
      */
     public void resetNativePlanKvPosition(long position) {
-        if (nativePlanHandle == null || nativePlanHandle.isNull()) return;
-        NativeOpsHolder.getInstance().getDeviceNativeOps()
-                .resetPlanKvCachePosition(nativePlanHandle, position);
+        if (nativePlanHandle == null || nativePlanHandle.isNull()) {
+            throw new IllegalStateException("resetNativePlanKvPosition requires a compiled native plan");
+        }
+        NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
+        nativeOps.resetPlanKvCachePosition(nativePlanHandle, position);
+        if (nativeOps.lastErrorCode() != 0) {
+            String errMsg = nativeOps.lastErrorMessage();
+            nativeOps.clearLastError();
+            throw new IllegalStateException("resetNativePlanKvPosition: " + errMsg);
+        }
     }
 
     /**
@@ -3834,8 +4069,14 @@ public class DynamicShapePlanExecutor implements Closeable {
      */
     public long getNativePlanKvPosition() {
         if (nativePlanHandle == null || nativePlanHandle.isNull()) return -1L;
-        return NativeOpsHolder.getInstance().getDeviceNativeOps()
-                .getPlanKvCachePosition(nativePlanHandle);
+        NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
+        long position = nativeOps.getPlanKvCachePosition(nativePlanHandle);
+        if (nativeOps.lastErrorCode() != 0) {
+            String errMsg = nativeOps.lastErrorMessage();
+            nativeOps.clearLastError();
+            throw new IllegalStateException("getNativePlanKvPosition: " + errMsg);
+        }
+        return position;
     }
 
     /**
@@ -3914,20 +4155,9 @@ public class DynamicShapePlanExecutor implements Closeable {
                         ? configuredGraphExecutionMode : null;
                 compileNativePlan(plan, recompileMode, sd.isDspFallbackToAutoIfTritonUnavailable());
             }
-            // Suppress DeviceAwareOpExecutioner input-location re-routing for the whole
-            // native plan execution (warmup, frozen, replay). Inside a plan, all slots
-            // live in plan-managed pools and the plan itself performs cross-segment
-            // movement; a DeviceAware-triggered migrate of a plan-internal buffer
-            // fights the plan's allocator and target-device caps (observed as
-            // MIGRATION_ADMISSION_REJECT → "copy failed: invalid argument" on slot
-            // 3901/3970 during Gemma serving prefill). Restored in finally.
-            org.nd4j.linalg.api.ops.executioner.DeviceAwareOpExecutioner.setDspRoutingSuppressed(true);
-            try {
-                // No try/catch — native executor failures must crash, not be masked
-                return executeNative(plan, placeholderArrays);
-            } finally {
-                org.nd4j.linalg.api.ops.executioner.DeviceAwareOpExecutioner.setDspRoutingSuppressed(false);
-            }
+            // No try/catch — native executor failures must crash, not be masked.
+            // executeNative suppresses DeviceAware re-routing for the whole execution.
+            return executeNative(plan, placeholderArrays);
         }
 
         // Java slot-by-slot execution path has been removed. Native execution is always used.
@@ -4085,7 +4315,7 @@ public class DynamicShapePlanExecutor implements Closeable {
     private void closeSlotArrayCache() {
         completeOutputReadbacks();
         if (slotArrayCache == null) return;
-        log.info("    closeSlotArrayCache: START (length={})", slotArrayCache.length);
+        log.debug("    closeSlotArrayCache: START (length={})", slotArrayCache.length);
 
         // Merge any remaining deferred buffers from mid-execution flushes.
         if (!deferredClose.isEmpty()) {
@@ -4143,16 +4373,16 @@ public class DynamicShapePlanExecutor implements Closeable {
             slotArrayCache[i] = null;
         }
         if (protectedOutputCount > 0) {
-            log.info("    closeSlotArrayCache: protected {} output buffers from premature free",
+            log.debug("    closeSlotArrayCache: protected {} output buffers from premature free",
                      protectedOutputCount);
         }
 
         if (collected == 0) {
-            log.info("    closeSlotArrayCache: nothing to free");
+            log.debug("    closeSlotArrayCache: nothing to free");
             return;
         }
 
-        log.info("    closeSlotArrayCache: collected {} buffers, calling freePendingBuffers", collected);
+        log.debug("    closeSlotArrayCache: collected {} buffers, calling freePendingBuffers", collected);
 
         NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
         Pointer stream = null;
@@ -4167,7 +4397,7 @@ public class DynamicShapePlanExecutor implements Closeable {
         int[] stats = freePendingBuffers(nativeOps, stream, null);
         pendingClose.clear();
 
-        log.info("    closeSlotArrayCache: freePendingBuffers done ({}/{} freed, {}MB)", stats[0], stats[1], stats[2]);
+        log.debug("    closeSlotArrayCache: freePendingBuffers done ({}/{} freed, {}MB)", stats[0], stats[1], stats[2]);
 
         // Trim memory pool so freed memory is immediately available
         if (stream != null) {
@@ -4180,7 +4410,7 @@ public class DynamicShapePlanExecutor implements Closeable {
                 }
             }
         }
-        log.info("    closeSlotArrayCache: DONE");
+        log.debug("    closeSlotArrayCache: DONE");
     }
 
     /**
@@ -4224,7 +4454,7 @@ public class DynamicShapePlanExecutor implements Closeable {
         requireNoNativeBindings("releaseGpuIntermediates");
         invalidateCompletedExecution();
         if (migrationCleanupPending) cleanupFailedMigrations();
-        log.info("releaseGpuIntermediates: START");
+        log.debug("releaseGpuIntermediates: START");
 
         // Step 1: Clear Java-side slot array cache (frees Java-managed DataBuffers)
         closeSlotArrayCache();
@@ -4235,7 +4465,7 @@ public class DynamicShapePlanExecutor implements Closeable {
         if (nativePlanHandle != null && !nativePlanHandle.isNull()) {
             NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
             freedCount = releaseCopiedNativeResources(nativeOps, nativePlanHandle);
-            log.info("releaseGpuIntermediates: C++ freed {} intermediate arrays", freedCount);
+            log.debug("releaseGpuIntermediates: C++ freed {} intermediate arrays", freedCount);
 
             // Step 3: Trim CUDA memory pool so freed memory is returned to CUDA
             Pointer stream = DeviceMemoryManager.getInstance().getFreshExecutionStream();
@@ -4250,7 +4480,7 @@ public class DynamicShapePlanExecutor implements Closeable {
                 }
             }
         } else {
-            log.info("releaseGpuIntermediates: no native plan handle, skipping C++ release");
+            log.debug("releaseGpuIntermediates: no native plan handle, skipping C++ release");
         }
 
         // Step 4: Reset Java-side execution state for re-warming
@@ -4258,7 +4488,7 @@ public class DynamicShapePlanExecutor implements Closeable {
         frozenCallCount = 0;
         closeZeroCopyOutputCache();
 
-        log.info("releaseGpuIntermediates: DONE (freed {} C++ arrays)", freedCount);
+        log.debug("releaseGpuIntermediates: DONE (freed {} C++ arrays)", freedCount);
         return freedCount;
     }
 
@@ -4402,16 +4632,30 @@ public class DynamicShapePlanExecutor implements Closeable {
                                                boolean steadyState) {
         DeviceMemoryManager devices = DeviceMemoryManager.getInstance();
         int callerDevice = devices.getCurrentDeviceId();
+        // Every native entry (ordinary, steady-state decode, test access) suppresses
+        // DeviceAwareOpExecutioner input-location re-routing from input resolution through
+        // readback. Inside a plan, all slots live in plan-managed pools and the plan itself
+        // performs cross-segment movement; a DeviceAware-triggered migrate of a plan-internal
+        // buffer fights the plan's allocator and target-device caps (observed as
+        // MIGRATION_ADMISSION_REJECT → "copy failed: invalid argument" on slot 3901/3970
+        // during Gemma serving prefill). The caller's own marker is restored afterwards, so
+        // a nested execution never clears an enclosing suppression.
+        boolean callerSuppressed = DeviceAwareOpExecutioner.isDspRoutingSuppressionMarked();
         Throwable executionFailure = null;
         nativeExecLock.lock();
         try {
+            DeviceAwareOpExecutioner.setDspRoutingSuppressed(true);
             if (closed) throw new IllegalStateException("Cannot execute a closed DSP executor");
             if (activeNativeBinding != null) throw new IllegalStateException("Complete binding use before executor execution");
             invalidateCompletedExecution();
             // A failed completion/close must be retried BEFORE another dispatch can evict
             // leases or rebind contexts. Never free a still-pending async source on success.
             if (migrationCleanupPending) cleanupFailedMigrations();
-            try {
+            // Everything allocated here is owned by this executor (closed explicitly) or
+            // handed to the caller as a result, and both outlive the caller's session
+            // workspace. Allocated inside it, the readback copies would train a FIRST_LOOP
+            // workspace to a one-off prefill peak and be detached (copied) again on return.
+            try (MemoryWorkspace ignored = Nd4j.getMemoryManager().scopeOutOfWorkspaces()) {
                 Map<String, INDArray> result = executeNativeLocked(plan, placeholderArrays, steadyState);
                 // Commit the actual installed inputs only after migration, execution and
                 // readback succeed. Inactive handle snapshots retain their own borrowers.
@@ -4455,6 +4699,7 @@ public class DynamicShapePlanExecutor implements Closeable {
                 if (executionFailure == null) throw restoreFailure;
                 executionFailure.addSuppressed(restoreFailure);
             } finally {
+                DeviceAwareOpExecutioner.setDspRoutingSuppressed(callerSuppressed);
                 nativeExecLock.unlock();
             }
         }
@@ -4865,9 +5110,9 @@ public class DynamicShapePlanExecutor implements Closeable {
                     // pool-aware free-memory selection.
                     bestDevice = DeviceMemoryManager.getInstance().selectBestGpu();
                 }
-                long bestFree = nOps.getDeviceFreeMemory(bestDevice);
                 nativeExecutionDevice = bestDevice;
-                {
+                // The report queries every device's free/total memory: build it only when it is logged.
+                if (log.isDebugEnabled()) {
                     StringBuilder sb = new StringBuilder("DSP device selection: ");
                     for (int d = 0; d < numDevices; d++) {
                         long freeMem = nOps.getDeviceFreeMemory(d);
@@ -4877,12 +5122,12 @@ public class DynamicShapePlanExecutor implements Closeable {
                                 .append("MB total=").append(totalMem / (1024 * 1024)).append("MB) ");
                     }
                     sb.append("-> execution on device ").append(bestDevice);
-                    log.info(sb.toString());
+                    log.debug(sb.toString());
                 }
-                if (nativeExecutionDevice != previousDevice) {
-                    log.info("DSP native executor: best device={} ({}MB free), switching from device {}",
+                if (nativeExecutionDevice != previousDevice && log.isDebugEnabled()) {
+                    log.debug("DSP native executor: best device={} ({}MB free), switching from device {}",
                             nativeExecutionDevice,
-                            bestFree / (1024 * 1024),
+                            nOps.getDeviceFreeMemory(bestDevice) / (1024 * 1024),
                             previousDevice);
                 }
             }
@@ -5025,42 +5270,13 @@ public class DynamicShapePlanExecutor implements Closeable {
                                 }
                             }
 
-                            // Cross-device migration via async peer copy on the DSP stream.
-                            // Uses cudaMemcpyPeerAsync — the CUDA driver handles P2P or
-                            // host-staging internally, all async on the execution stream.
-                            // No sync D2H, no host relay, no pipeline drain.
+                            // Cross-device copy into a new plan-device replica (async, no host relay).
                             log.info("DSP MIGRATE: ext[{}] '{}' shape={} dtype={} from device {} to {} (placeholder={}, view={})",
                                     i, extKeys != null && i < extKeys.length ? extKeys[i] : "?",
                                     Arrays.toString(arr.shape()), arr.dataType(),
                                     arrDevice, nativeExecutionDevice, isPlaceholder, arr.isView());
                             long startTime = System.nanoTime();
-
-                            // For views, dup first to get a contiguous buffer
-                            INDArray srcArr = arr.isView() ? arr.dup() : arr;
-
-                            // Allocate destination buffer on the target device
-                            INDArray migrated;
-                            try (MemoryWorkspace ws =
-                                    Nd4j.getMemoryManager().scopeOutOfWorkspaces()) {
-                                migrated = Nd4j.createUninitialized(srcArr.dataType(), srcArr.shape(), srcArr.ordering());
-                            }
-
-                            // Async cross-device copy: cudaMemcpyPeerAsync on DSP stream.
-                            // The copy is ordered on the same stream the plan executes on,
-                            // so data is visible when the plan reads it — no sync needed.
-                            Pointer execStream = nativePlanHandle != null
-                                    ? nativeOps.dspGetExecutionStream(nativePlanHandle)
-                                    : null;
-                            nativeOps.dbAsyncCrossDeviceCopy(
-                                    migrated.data().opaqueBuffer(),
-                                    srcArr.data().opaqueBuffer(),
-                                    execStream);
-
-                            // Clean up view dup if we created one
-                            if (srcArr != arr) {
-                                srcArr.close();
-                            }
-
+                            INDArray migrated = migrateConstantReplica(nativeOps, arr, arrDevice, numDevices);
                             long durationNs = System.nanoTime() - startTime;
 
                             extInputs[i] = migrated;
@@ -5121,9 +5337,9 @@ public class DynamicShapePlanExecutor implements Closeable {
                     }
                 }
                 if (migratedCount > 0) {
-                    // No commit() needed: dbAsyncCrossDeviceCopy uses cudaMemcpyPeerAsync
-                    // on the DSP execution stream — the plan executes on the same stream,
-                    // so CUDA stream ordering guarantees the copy completes first.
+                    // No commit() needed: each copy ran on the plan device's LC stream, which
+                    // the DSP stream waits on at dispatch entry. Packed sources stay retired
+                    // until readback (or failed-call completion) commits the copies.
 
                     // Value updates do not invalidate output storage: frozen direct readback
                     // refreshes every cached output after execution. Shape/plan/dtype changes
@@ -5614,6 +5830,14 @@ public class DynamicShapePlanExecutor implements Closeable {
                         nativePlanHandle != null ? "0x" + Long.toHexString(nativePlanHandle.address()) : "null",
                         lifecycleExecutionCount(), numInputs, numOutputs, isShapesFrozen());
             }
+            // Random ops inside the plan must draw from (and advance) the same native
+            // generator as eager execution, so a seed set via Nd4j.getRandom().setSeed(..)
+            // reproduces the eager stream under DSP and CUDA graph replay. The native side
+            // is O(1) when the binding is unchanged; null state (pure-Java Random) is skipped.
+            Pointer rngState = Nd4j.getRandom().getStatePointer();
+            if (rngState != null && !rngState.isNull()) {
+                nativeOps.setPlanRandomGenerator(nativePlanHandle, new OpaqueRandomGenerator(rngState));
+            }
             long execStart = System.nanoTime();
             int status = steadyState
                     ? nativeOps.executeSteadyStatePlan(nativePlanHandle, opContext, execStream)
@@ -5628,7 +5852,10 @@ public class DynamicShapePlanExecutor implements Closeable {
                 String errMsg = nativeOps.lastErrorMessage();
                 nativeOps.clearLastError();
                 String planSlotContext = describePlanOutputSlot(plan, errMsg);
-                DspDiagnostics.recordTimed(DspDiagnostics.FALLBACK, -1, -1, "executeNative",
+                // A rejected device index or kernel failure is an execution
+                // failure, not evidence that another backend/SBS was used.
+                // Actual fallback paths record their own FALLBACK events.
+                DspDiagnostics.recordTimed(DspDiagnostics.EXECUTE, -1, -1, "executeNative",
                         execMs * 1000, "Java: native execution FAILED status=" + status +
                         " msg=" + errMsg + planSlotContext + " executionCount=" + lifecycleExecutionCount());
                 if (DspDiagnostics.isEnabled(DspDiagnostics.LIFECYCLE)) {
@@ -5712,7 +5939,7 @@ public class DynamicShapePlanExecutor implements Closeable {
                     if (!registeredAsFrozen) {
                         GLOBAL_FROZEN_EXECUTOR_COUNT.incrementAndGet();
                         registeredAsFrozen = true;
-                        log.info("DSP_TAD_GUARD: plan reached native phase {} — registered in global frozen count {}",
+                        log.debug("DSP_TAD_GUARD: plan reached native phase {} — registered in global frozen count {}",
                                 nativePhaseCode, GLOBAL_FROZEN_EXECUTOR_COUNT.get());
                     }
                     // Retain only the cross-handle policy bit; phase state itself remains native.
@@ -5771,14 +5998,11 @@ public class DynamicShapePlanExecutor implements Closeable {
             // whose writes land directly in Java-owned static buffers, so nothing gets skipped).
             //
             // IMPORTANT: Only use the zeroCopyOutputCache when directOutputMode=true.
-            // When called from SameDiff.output() (directOutputMode=false), the caller DUPs all
-            // results into independent copies. KV close in the decode loop only closes
-            // those duped copies — NOT the cached originals — leaving zeroCopyOutputCache holding
-            // stale data (previous step's logits) while appearing valid to the staleness guard.
-            // Using the stale cache on the next outputDirect() call returns wrong tokens.
-            // By skipping the cache entirely for non-direct calls we force fresh allocation,
-            // and the cache is only built/used for direct calls where the caller uses the
-            // returned references directly (no dup), so KV close invalidates the cache correctly.
+            // SameDiff.output() (directOutputMode=false) hands the caller arrays it owns and
+            // may hold across calls; writing the next step into them would change results the
+            // caller already has. Non-direct calls therefore always get fresh arrays, and the
+            // cache is only built/used for direct calls, whose results are valid until the
+            // next call and whose KV close invalidates the cache.
             //
             // Guard: if any cached output array has been externally closed (e.g., KV outputs
             // closed by the GenerationPipeline after scatter), the cache is stale. Drop it so
@@ -5804,13 +6028,6 @@ public class DynamicShapePlanExecutor implements Closeable {
                     INDArray cached = zeroCopyOutputCache.get(outputName);
                     if (cached == null) continue;
 
-                    // Empty arrays have no data to copy — skip the buffer copy entirely.
-                    // The cached array already has ARRAY_EMPTY from first execution.
-                    if (cached.isEmpty()) {
-                        copiedOutputs++;
-                        continue;
-                    }
-
                     long length = OpaqueNDArray.getOpaqueNDArrayLength(opaqueOut);
 
                     // CRITICAL: Use the dtype reported by C++ for the actual output array, NOT
@@ -5825,57 +6042,63 @@ public class DynamicShapePlanExecutor implements Closeable {
                     long[] nativeShapeInfo = OpaqueNDArray.getOpaqueNDArrayShapeInfo(opaqueOut);
                     DataType nativeDtype = ArrayOptionsHelper.dataType(nativeShapeInfo);
 
-                    if (nativeDtype != cached.dataType()) {
-                        // C++ output dtype changed since cache was built (e.g. Triton fallback
+                    // Empty arrays have no data to copy. A runtime-sized output (e.g. the
+                    // selected indices of non_max_suppression) can be empty on one step and
+                    // non-empty on the next, so the cached array is only reusable while the
+                    // native output has the same empty descriptor.
+                    boolean nativeEmpty = Shape.isEmpty(nativeShapeInfo) || length == 0;
+                    if (cached.isEmpty() && nativeEmpty && nativeDtype == cached.dataType()
+                            && Arrays.equals(Shape.shape(nativeShapeInfo), cached.shape())) {
+                        copiedOutputs++;
+                        continue;
+                    }
+
+                    if (cached.isEmpty() || nativeEmpty
+                            || nativeDtype != cached.dataType() || length != cached.length()
+                            || !Arrays.equals(Shape.shape(nativeShapeInfo), cached.shape())
+                            || !Arrays.equals(Shape.stride(nativeShapeInfo), cached.stride())) {
+                        // C++ output descriptor changed since cache was built (e.g. Triton fallback
                         // path changed dtype from DOUBLE warmup to FLOAT native execution).
                         // The cache is no longer valid — drop it and rebuild below.
-                        log.info("Native executor: zeroCopyOutputCache dtype mismatch for '{}' " +
+                        log.info("Native executor: zeroCopyOutputCache descriptor mismatch for '{}' " +
                                  "(cached={}, native={}) — invalidating cache and rebuilding",
                                  outputName, cached.dataType(), nativeDtype);
                         cacheDtypeMismatch = true;
                         break;
                     }
 
-                    DataType dtype = nativeDtype;  // guaranteed == cached.dataType() here
-
-                    // Read the captured output allocation without synchronizing or
-                    // migrating it to the caller's current device. A migration here can
-                    // invalidate an address already baked into the replay graph.
-                    Pointer nativeSpecial = nativeOps.getOpaqueNDArraySpecialBufferNoSync(opaqueOut);
-                    // Prefer the current device buffer. The primary buffer is only a
-                    // fallback when the native output has no special allocation.
-                    Pointer nativePrimary = (nativeSpecial == null || nativeSpecial.isNull())
-                            ? nativeOps.getOpaqueNDArrayPrimaryBufferNoSync(opaqueOut) : null;
-                    OpaqueDataBuffer srcOdb = nativeOps.dbCreateExternalDataBuffer(
-                            length, dtype.toInt(), nativePrimary, nativeSpecial);
-                    if (srcOdb != null) {
-                        try {
-                            OpaqueDataBuffer dstOdb = cached.data().opaqueBuffer();
-                            if (dstOdb != null) {
-                                // Readback trace (-Dnd4j.dsp.readbackTrace=true): source vs
-                                // destination device addresses for the frozen zero-copy refresh.
-                                // Ground-truth instrument for the close-weight readback mis-map
-                                // (batch-only wrong 'afterClose' values with correct native slots):
-                                // correlates with native DB_DELETE_BUFFERS / pool-reuse traces to
-                                // show whether src or dst was freed-and-repurposed.
-                                if (READBACK_TRACE) {
-                                    Pointer dstSpecial = nativeOps.dbSpecialBuffer(dstOdb);
-                                    Pointer dstPrimary = nativeOps.dbPrimaryBuffer(dstOdb);
-                                    log.info("READBACK_TRACE out='{}' i={} len={} srcSpecial=0x{} "
-                                            + "dstSpecial=0x{} dstPrimary=0x{} dstArrId={} dstClosed={}",
-                                            outputName, i, length,
-                                            Long.toHexString(nativeSpecial != null ? nativeSpecial.address() : 0L),
-                                            Long.toHexString(dstSpecial != null ? dstSpecial.address() : 0L),
-                                            Long.toHexString(dstPrimary != null ? dstPrimary.address() : 0L),
-                                            System.identityHashCode(cached),
-                                            cached.wasClosed());
-                                }
-                                beginOutputReadback(cached);
-                                nativeOps.copyBuffer(dstOdb, length, srcOdb, 0, 0);
-                            }
-                        } finally {
-                            nativeOps.deleteDataBuffer(srcOdb);
-                        }
+                    OpaqueDataBuffer dstOdb = cached.data().opaqueBuffer();
+                    if (dstOdb == null || dstOdb.isNull()) {
+                        throw new IllegalStateException("Missing publication storage for '" + outputName + "'");
+                    }
+                    // Readback trace (-Dnd4j.dsp.readbackTrace=true): source vs
+                    // destination device addresses for the frozen zero-copy refresh.
+                    // Ground-truth instrument for the close-weight readback mis-map
+                    // (batch-only wrong 'afterClose' values with correct native slots):
+                    // correlates with native DB_DELETE_BUFFERS / pool-reuse traces to
+                    // show whether src or dst was freed-and-repurposed.
+                    if (READBACK_TRACE) {
+                        // NoSync: never migrate an address already baked into the replay graph.
+                        Pointer nativeSpecial = nativeOps.getOpaqueNDArraySpecialBufferNoSync(opaqueOut);
+                        Pointer dstSpecial = nativeOps.dbSpecialBuffer(dstOdb);
+                        Pointer dstPrimary = nativeOps.dbPrimaryBuffer(dstOdb);
+                        log.info("READBACK_TRACE out='{}' i={} len={} srcSpecial=0x{} "
+                                + "dstSpecial=0x{} dstPrimary=0x{} dstArrId={} dstClosed={}",
+                                outputName, i, length,
+                                Long.toHexString(nativeSpecial != null ? nativeSpecial.address() : 0L),
+                                Long.toHexString(dstSpecial != null ? dstSpecial.address() : 0L),
+                                Long.toHexString(dstPrimary != null ? dstPrimary.address() : 0L),
+                                System.identityHashCode(cached),
+                                cached.wasClosed());
+                    }
+                    beginOutputReadback(cached);
+                    // Copy from the output's own DataBuffer so its pending events order
+                    // the read and record its retirement; no sync or migration.
+                    nativeOps.clearLastError();
+                    int copyStatus = nativeOps.copyBufferFromNDArray(dstOdb, length, opaqueOut, 0, cached.offset());
+                    if (copyStatus != 0) {
+                        throw new IllegalStateException("Native output publication failed for '"
+                                + outputName + "': " + nativeOps.lastErrorMessage());
                     }
                     copiedOutputs++;
                 }
@@ -5986,36 +6209,33 @@ public class DynamicShapePlanExecutor implements Closeable {
                 // results transfer to their caller in executeNative.
                 retiredMigrationArrays.add(result);
 
-                // Read the captured output allocation without synchronizing or
-                // migrating it to the caller's current device. A migration here can
-                // invalidate an address already baked into the replay graph.
-                Pointer nativeSpecial = nativeOps.getOpaqueNDArraySpecialBufferNoSync(opaqueOut);
-                Pointer nativePrimary = (nativeSpecial == null || nativeSpecial.isNull())
-                        ? nativeOps.getOpaqueNDArrayPrimaryBufferNoSync(opaqueOut) : null;
-                OpaqueDataBuffer srcOdb = nativeOps.dbCreateExternalDataBuffer(
-                        length, dtype.toInt(), nativePrimary, nativeSpecial);
-                if (srcOdb != null) {
-                    try {
-                        OpaqueDataBuffer dstOdb = result.data().opaqueBuffer();
-                        if (dstOdb != null) {
-                            if (READBACK_TRACE) {
-                                Pointer dstSpecial = nativeOps.dbSpecialBuffer(dstOdb);
-                                Pointer dstPrimary = nativeOps.dbPrimaryBuffer(dstOdb);
-                                log.info("READBACK_TRACE FRESH out='{}' i={} len={} opaque=0x{} srcSpecial=0x{} "
-                                                + "srcPrimary=0x{} dstSpecial=0x{} dstPrimary=0x{} dstArrId={}",
-                                        outputName, i, length, Long.toHexString(opaqueOut.address()),
-                                        Long.toHexString(nativeSpecial != null ? nativeSpecial.address() : 0L),
-                                        Long.toHexString(nativePrimary != null ? nativePrimary.address() : 0L),
-                                        Long.toHexString(dstSpecial != null ? dstSpecial.address() : 0L),
-                                        Long.toHexString(dstPrimary != null ? dstPrimary.address() : 0L),
-                                        System.identityHashCode(result));
-                            }
-                            beginOutputReadback(result);
-                            nativeOps.copyBuffer(dstOdb, length, srcOdb, 0, 0);
-                        }
-                    } finally {
-                        nativeOps.deleteDataBuffer(srcOdb);
-                    }
+                OpaqueDataBuffer dstOdb = result.data().opaqueBuffer();
+                if (dstOdb == null || dstOdb.isNull()) {
+                    throw new IllegalStateException("Missing publication storage for '" + outputName + "'");
+                }
+                if (READBACK_TRACE) {
+                    // NoSync: never migrate an address already baked into the replay graph.
+                    Pointer nativeSpecial = nativeOps.getOpaqueNDArraySpecialBufferNoSync(opaqueOut);
+                    Pointer nativePrimary = nativeOps.getOpaqueNDArrayPrimaryBufferNoSync(opaqueOut);
+                    Pointer dstSpecial = nativeOps.dbSpecialBuffer(dstOdb);
+                    Pointer dstPrimary = nativeOps.dbPrimaryBuffer(dstOdb);
+                    log.info("READBACK_TRACE FRESH out='{}' i={} len={} opaque=0x{} srcSpecial=0x{} "
+                                    + "srcPrimary=0x{} dstSpecial=0x{} dstPrimary=0x{} dstArrId={}",
+                            outputName, i, length, Long.toHexString(opaqueOut.address()),
+                            Long.toHexString(nativeSpecial != null ? nativeSpecial.address() : 0L),
+                            Long.toHexString(nativePrimary != null ? nativePrimary.address() : 0L),
+                            Long.toHexString(dstSpecial != null ? dstSpecial.address() : 0L),
+                            Long.toHexString(dstPrimary != null ? dstPrimary.address() : 0L),
+                            System.identityHashCode(result));
+                }
+                beginOutputReadback(result);
+                // Copy from the output's own DataBuffer so its pending events order
+                // the read and record its retirement; no sync or migration.
+                nativeOps.clearLastError();
+                int copyStatus = nativeOps.copyBufferFromNDArray(dstOdb, length, opaqueOut, 0, result.offset());
+                if (copyStatus != 0) {
+                    throw new IllegalStateException("Native output publication failed for '"
+                            + outputName + "': " + nativeOps.lastErrorMessage());
                 }
 
                 // If the C++ output had non-contiguous strides (from view ops like permute),
@@ -6084,9 +6304,8 @@ public class DynamicShapePlanExecutor implements Closeable {
             }
 
             // Cache allocated arrays for reuse on subsequent frozen direct-mode executions.
-            // Only cache when directOutputMode=true: when called from SameDiff.output() the
-            // results are duped by the caller so caching here would create a stale cache that
-            // holds previous-step logits yet appears valid to the staleness guard.
+            // Only cache when directOutputMode=true: SameDiff.output() results belong to the
+            // caller, so a later call must never write into them.
             if (directOutputMode && isShapesFrozen() && zeroCopyOutputCache == null && !results.isEmpty()) {
                 zeroCopyOutputCache = new LinkedHashMap<>(results);
                 // Mark cached outputs as non-closeable — they are reused across steps
@@ -6176,23 +6395,23 @@ public class DynamicShapePlanExecutor implements Closeable {
         return false;
     }
 
-    /** Unpin and forget one parked frozen plan (LRU eviction beyond the retention limit).
-     *  Handles independent-lease entries: their residency lease must be unpinned even
-     *  though the executor pin bookkeeping was dropped at park time. */
+    /** Release one parked frozen plan: LRU eviction beyond the retention limit, or a record
+     *  displaced by a re-park under the same key. Releases its mutable replicas, its independent
+     *  lease against the cache recorded at park time, and any executor lease still held on it. */
     private void releaseRetainedFrozenPlan(RetainedFrozenPlan retained) {
         if (retained == null || retained.handle == null || retained.handle.isNull()) return;
-        Pointer cache = nativePlanCacheHandle;
         boolean executorPinned = pinnedPlanHandles.containsKey(retained.handle.address());
         if (!retained.independentLease && !executorPinned) return;
-        if (cache == null || cache.isNull()) return;
+        // Executor leases are held against the borrowed cache; the independent lease against
+        // the cache recorded at park time, which survives the executor's teardowns.
+        Pointer executorCache = nativePlanCacheHandle;
+        if (executorPinned && (executorCache == null || executorCache.isNull())) return;
         try {
             NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
-            if (executorPinned) prepareMutableReplicaRelease(nativeOps, retained.handle);
-            nativeOps.unpinNativePlan(cache, retained.handle);
-            if (retained.independentLease && executorPinned) {
-                // executor lease + independent lease both held: release the second too.
-                nativeOps.unpinNativePlan(cache, retained.handle);
-            }
+            // Replicas and intermediates go first, while a lease still protects the handle.
+            prepareMutableReplicaRelease(nativeOps, retained.handle);
+            if (executorPinned) nativeOps.unpinNativePlan(executorCache, retained.handle);
+            if (retained.independentLease) nativeOps.unpinNativePlan(retained.cache, retained.handle);
         } catch (Exception unpinFailure) {
             log.warn("retained frozen plan unpin failed for handle 0x{}: {}",
                     Long.toHexString(retained.handle.address()), unpinFailure.getMessage());
@@ -6201,6 +6420,8 @@ public class DynamicShapePlanExecutor implements Closeable {
             pinnedPlanHandles.remove(address);
             pinnedPlanHandlesByIdentity.entrySet().removeIf(
                     e -> e.getValue() != null && e.getValue().longValue() == address);
+            pinnedLeaseLastUseNanos.keySet().retainAll(pinnedPlanHandlesByIdentity.keySet());
+            pinnedLeaseEstimatedBytes.keySet().retainAll(pinnedPlanHandlesByIdentity.keySet());
             configuredHandleAddresses.remove(address);
             mutableExternalInputsConfiguredHandleAddresses.remove(address);
             retainedExternalInputsByPlanHandle.remove(address);
@@ -6210,25 +6431,14 @@ public class DynamicShapePlanExecutor implements Closeable {
     /**
      * Release the native plan handle with a descriptive reason for diagnostics.
      * Handles are always destroyed here so replay state cannot survive across
-     * plan changes or session resets.
+     * plan changes or session resets. Every executor lease is released; parked plans
+     * keep their independent leases (see {@link #retainedFrozenPlans}), so recompiling
+     * the OTHER plan cannot evict them (proc-015: every PLAN_RECOMPILATION unpinned all
+     * leases, evicting the parked plan and forcing the 23s slot-by-slot warm each generate).
      *
      * @param reason descriptive reason for plan destruction (e.g., "SESSION_RESET", "PLAN_RECOMPILATION")
      */
     private void freeNativePlanHandle(String reason) {
-        freeNativePlanHandle(reason, false);
-    }
-
-    /**
-     * Release the native plan handle.
-     *
-     * @param retainParkedLeases when true, leases backing entries in
-     *        {@link #retainedFrozenPlans} are NOT unpinned — parked frozen plans
-     *        must survive a recompilation of the OTHER plan so the next generate
-     *        can restore them without re-warm (proc-015: every PLAN_RECOMPILATION
-     *        unpinned all leases, evicting the parked plan and forcing the 23s
-     *        slot-by-slot warm each generate).
-     */
-    private void freeNativePlanHandle(String reason, boolean retainParkedLeases) {
         requireNoNativeBindings(reason);
         invalidateCompletedExecution();
         if (migrationCleanupPending) cleanupFailedMigrations();
@@ -6250,22 +6460,18 @@ public class DynamicShapePlanExecutor implements Closeable {
         // Parked entries holding INDEPENDENT leases survive every path: their residency is
         // owned by the cache lease taken at park time, which nothing here may consume.
         // (proc-044: decode's PLAN_CHANGED teardown cleared the parked prefill entry,
-        // erasing the restore candidate.) Only full executor close (retainParkedLeases
-        // false AND close()) drops independent-lease entries.
+        // erasing the restore candidate.) Only close() releases them. Every executor lease
+        // IS released, including one a parked entry relied on because its independent lease
+        // could not be taken: that entry is dropped below, so skipping it orphaned the lease.
         java.util.Set<Long> parkedAddresses = new java.util.HashSet<>();
         for (RetainedFrozenPlan retained : retainedFrozenPlans.values()) {
-            if (retained.handle != null && !retained.handle.isNull()
-                    && (retainParkedLeases || retained.independentLease)) {
+            if (retained.handle != null && !retained.handle.isNull() && retained.independentLease) {
                 parkedAddresses.add(retained.handle.address());
             }
         }
-        Map<Long, Pointer> handles = new LinkedHashMap<>();
-        for (Map.Entry<Long, Pointer> entry : pinnedPlanHandles.entrySet()) {
-            if (retainParkedLeases && parkedAddresses.contains(entry.getKey())) continue;
-            handles.put(entry.getKey(), entry.getValue());
-        }
+        Map<Long, Pointer> handles = new LinkedHashMap<>(pinnedPlanHandles);
         if (handles.isEmpty() && nativePlanHandle != null && !nativePlanHandle.isNull()
-                && !(retainParkedLeases && parkedAddresses.contains(nativePlanHandle.address()))) {
+                && !parkedAddresses.contains(nativePlanHandle.address())) {
             handles.put(nativePlanHandle.address(), nativePlanHandle);
         }
         if (!handles.isEmpty()) {
@@ -6312,9 +6518,9 @@ public class DynamicShapePlanExecutor implements Closeable {
             }
         }
         // Parked entries with independent leases survive this call unconditionally —
-        // see the parkedAddresses contract above. Executor-pin-only entries and full
-        // teardown behave as before (proc-044: the unconditional clear erased the
-        // parked prefill entry when the decode plan tore down).
+        // see the parkedAddresses contract above. Entries that relied on an executor
+        // lease lost it in the release loop, so they go too (proc-044: the unconditional
+        // clear erased the parked prefill entry when the decode plan tore down).
         retainedFrozenPlans.keySet().removeIf(key -> {
             RetainedFrozenPlan r = retainedFrozenPlans.get(key);
             return !r.independentLease;
@@ -6323,8 +6529,6 @@ public class DynamicShapePlanExecutor implements Closeable {
             pinnedPlanHandles.remove(parkedAddress);
             pinnedPlanHandlesByIdentity.entrySet().removeIf(
                     e -> e.getValue() != null && e.getValue().longValue() == parkedAddress);
-            pinnedLeaseLastUseNanos.remove(parkedAddress);
-            pinnedLeaseEstimatedBytes.remove(parkedAddress);
             retainedExternalInputsByPlanHandle.remove(parkedAddress);
         }
         pinnedLeaseLastUseNanos.keySet().retainAll(pinnedPlanHandlesByIdentity.keySet());
@@ -6361,6 +6565,7 @@ public class DynamicShapePlanExecutor implements Closeable {
         cachedExecStream = null;
         execStreamCached = false;
         closeZeroCopyOutputCache();
+        unbindNativeConstantReplicas();
         closeNativeConstantReplicaCache();
         cachedRequestedOutputNames = null;
         nativeExecutionDevice = -1;
@@ -6382,11 +6587,12 @@ public class DynamicShapePlanExecutor implements Closeable {
 
             int nativeReplicaCount = nativeConstantReplicaCache != null ? nativeConstantReplicaCache.size() : 0;
             if (nativeReplicaCount > 0) {
-                log.info("  DSP close() step 2: native constant replicas ({})", nativeReplicaCount);
+                log.debug("  DSP close() step 2: native constant replicas ({})", nativeReplicaCount);
             }
+            unbindNativeConstantReplicas();
             int nativeReplicasClosed = closeNativeConstantReplicaCache();
 
-            log.info("  DSP close() step 3: outputSlots");
+            log.debug("  DSP close() step 3: outputSlots");
             if (outputSlots != null) {
                 Arrays.fill(outputSlots, null);
             }
@@ -6396,7 +6602,7 @@ public class DynamicShapePlanExecutor implements Closeable {
 
             int zeroCopyEntries = zeroCopyOutputCache != null ? zeroCopyOutputCache.size() : 0;
             if (zeroCopyEntries > 0) {
-                log.info("  DSP close() step 4: zeroCopyOutputCache ({} entries)", zeroCopyEntries);
+                log.debug("  DSP close() step 4: zeroCopyOutputCache ({} entries)", zeroCopyEntries);
             }
             int zeroCopyClosed = closeZeroCopyOutputCache();
 
@@ -6410,7 +6616,7 @@ public class DynamicShapePlanExecutor implements Closeable {
             execStreamCached = false;
 
             if (cachedOpContext != null) {
-                log.info("  DSP close() step 5: deleteGraphContext");
+                log.debug("  DSP close() step 5: deleteGraphContext");
                 NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
                 nativeOps.deleteGraphContext(cachedOpContext);
                 cachedOpContext = null;
@@ -6418,12 +6624,22 @@ public class DynamicShapePlanExecutor implements Closeable {
 
             lastDispatchedShapeHash = 0;
 
-            log.info("  DSP close() step 6: freeNativePlanHandle");
-            // Full executor close: parked entries (independent leases) are dropped too —
-            // residency dies with the executor's cache, so keeping entries would leave
-            // restore candidates pointing at unpinned handles.
-            retainedFrozenPlans.clear();
-            freeNativePlanHandle("EXECUTOR_CLOSE", false);
+            log.debug("  DSP close() step 6: freeNativePlanHandle");
+            // Full executor close releases the parked entries too. SameDiff frees the plan cache
+            // right after closing its sessions, and the cache refuses to free while any lease
+            // remains, so each independent lease goes back to the cache it came from. A failed
+            // release propagates and keeps the remaining entries for a retried close.
+            NativeOps parkedOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
+            for (Iterator<RetainedFrozenPlan> it = retainedFrozenPlans.values().iterator(); it.hasNext();) {
+                RetainedFrozenPlan parked = it.next();
+                if (parked.handle != null && !parked.handle.isNull()) {
+                    // Replicas and intermediates go first, while the lease still protects the handle.
+                    prepareMutableReplicaRelease(parkedOps, parked.handle);
+                    if (parked.independentLease) parkedOps.unpinNativePlan(parked.cache, parked.handle);
+                }
+                it.remove();
+            }
+            freeNativePlanHandle("EXECUTOR_CLOSE");
 
             // Only after every native lease has been released may global TAD-cache guards
             // and protected Java buffer owners be dropped.

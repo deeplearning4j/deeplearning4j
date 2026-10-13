@@ -63,7 +63,14 @@ CUSTOM_OP_IMPL(squared_relu_bp, 2, 1, true, 0, 0) {
   auto dLdO  = INPUT_VARIABLE(1);
   auto dLdI  = OUTPUT_VARIABLE(0);
 
-  helpers::squaredReluBp(block.launchContext(), input, dLdO, dLdI);
+  // The helpers take dLdO in the input's type, as lrelu_bp and thresholdedrelu_bp do.
+  if (dLdO->dataType() != input->dataType()) {
+    auto dLdOCast = dLdO->cast(input->dataType());
+    helpers::squaredReluBp(block.launchContext(), input, dLdOCast, dLdI);
+    delete dLdOCast;
+  } else {
+    helpers::squaredReluBp(block.launchContext(), input, dLdO, dLdI);
+  }
 
   return sd::Status::OK;
 }

@@ -23,6 +23,7 @@
 //
 
 #include <cuda_runtime.h>
+#include <helpers/DebugHelper.h>
 #include <helpers/PointersManager.h>
 #include <ops/declarable/helpers/ctc_decode.h>
 #include <system/selective_rendering.h>
@@ -84,13 +85,16 @@ SD_KERNEL static void ctcGreedyDecodeKernel(
     for (sd::LongType t = 0; t < seqLen; t++) {
         const T* timeLogits = batchLogits + t * logitsTimeStride;
 
-        // Parallel argmax using all threads in block
-        T localMax = -1e38f;
-        sd::LongType localIdx = 0;
+        // Parallel argmax using all threads in block. Validity is carried by the index (-1 = no
+        // candidate), not by a sentinel value: the former -1e38 seed sat above logits at -FLT_MAX /
+        // -inf, so such a row returned index 0 with a phantom -1e38 log-prob. Ties resolve to the
+        // smallest class index, matching the CPU first-max scan (cpu/ctc_decode.cpp).
+        T localMax = static_cast<T>(0);
+        sd::LongType localIdx = -1;
 
         for (sd::LongType c = threadIdx.x; c < numClasses; c += blockDim.x) {
             T val = timeLogits[c * logitsClassStride];
-            if (val > localMax) {
+            if (localIdx < 0 || val > localMax) {
                 localMax = val;
                 localIdx = c;
             }
@@ -103,7 +107,12 @@ SD_KERNEL static void ctcGreedyDecodeKernel(
         // Reduce to find global max
         for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
             if (threadIdx.x < stride) {
-                if (sharedVals[threadIdx.x + stride] > sharedVals[threadIdx.x]) {
+                const sd::LongType otherIdx = sharedIdx[threadIdx.x + stride];
+                const sd::LongType mineIdx = sharedIdx[threadIdx.x];
+                const T otherVal = sharedVals[threadIdx.x + stride];
+                const T mineVal = sharedVals[threadIdx.x];
+                if (otherIdx >= 0 &&
+                    (mineIdx < 0 || otherVal > mineVal || (otherVal == mineVal && otherIdx < mineIdx))) {
                     sharedVals[threadIdx.x] = sharedVals[threadIdx.x + stride];
                     sharedIdx[threadIdx.x] = sharedIdx[threadIdx.x + stride];
                 }
@@ -177,7 +186,11 @@ static void ctcGreedyDecodeCuda_(sd::LaunchContext* context,
     dim3 grid(batchSize);
     dim3 block(blockSize);
 
-    PointersManager manager(context, "ctcGreedyDecode");
+    // Register reads/writes so device copies are current and the outputs' host copies are
+    // marked stale (host reads then go through the stream-scoped syncToPrimary path; no host
+    // sync here). Writables are synchronized because the kernel only writes the decoded
+    // prefix and the caller pre-fills `decoded` with -1.
+    NDArray::prepareSpecialUse({decoded, logProb}, {logits, sequenceLength}, true);
 
     const T* logitsBuffer = logits->specialBufferasT<T>();
     const I* seqLenBuffer = sequenceLength != nullptr ? sequenceLength->specialBufferasT<I>() : nullptr;
@@ -199,8 +212,9 @@ static void ctcGreedyDecodeCuda_(sd::LaunchContext* context,
         logitsClassStride,
         decodedBatchStride,
         decodedTimeStride);
+    sd::DebugHelper::checkErrorCode(context->getCudaStream(), "ctcGreedyDecodeKernel failed");
 
-    manager.synchronize();
+    NDArray::registerSpecialUse({decoded, logProb}, {logits, sequenceLength});
 }
 
 void ctcGreedyDecode(sd::LaunchContext* context,

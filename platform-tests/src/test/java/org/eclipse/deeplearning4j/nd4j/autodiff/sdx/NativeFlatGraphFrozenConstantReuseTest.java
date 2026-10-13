@@ -60,12 +60,6 @@ public class NativeFlatGraphFrozenConstantReuseTest extends BaseND4JTest {
         assumeTrue(Nd4j.getBackend().getClass().getName().toLowerCase(Locale.ROOT).contains("cpu"),
                 "CPU-native regression; run with -Dbackend.artifactId=nd4j-native");
         NativeOps api = Nd4j.getNativeOps();
-        // These existing JavaCPP methods are not exposed by the common interface.
-        // Reflect only the concrete binding so this CPU test still compiles in CUDA reactors.
-        var externalInputName = api.getClass().getMethod("getPlanExternalInputName", Pointer.class, int.class);
-        var loadedVariable = api.getClass().getMethod("getLoadedModelVariable", Pointer.class, String.class);
-        var slotIOCounts = api.getClass().getMethod("getPlanSlotIOCounts", Pointer.class, int.class,
-                int[].class, int[].class);
 
         SameDiff sd = SameDiff.create();
         SDVariable activation = sd.placeHolder("x", DataType.FLOAT, 1, WIDTH);
@@ -112,7 +106,7 @@ public class NativeFlatGraphFrozenConstantReuseTest extends BaseND4JTest {
                         "Expected cast/consumer interleaving at slot " + slot);
                 int[] inputs = new int[1];
                 int[] outputs = new int[1];
-                assertEquals(0, (int) slotIOCounts.invoke(api, plan, slot, inputs, outputs));
+                assertEquals(0, api.getPlanSlotIOCounts(plan, slot, inputs, outputs));
                 assertEquals(slot % 2 == 0 ? 1 : 2, inputs[0]);
                 // One output per op establishes op-index == output-slot-index.
                 assertEquals(1, outputs[0]);
@@ -123,7 +117,7 @@ public class NativeFlatGraphFrozenConstantReuseTest extends BaseND4JTest {
             assertEquals(LAYERS + 1, api.getPlanNumExternalInputs(plan));
             int liveInput = -1;
             for (int i = 0; i < api.getPlanNumExternalInputs(plan); i++) {
-                String name = (String) externalInputName.invoke(api, plan, i);
+                String name = api.getPlanExternalInputName(plan, i);
                 if ("x".equals(name)) {
                     assertEquals(-1, liveInput, "Duplicate placeholder");
                     liveInput = i;
@@ -131,7 +125,7 @@ public class NativeFlatGraphFrozenConstantReuseTest extends BaseND4JTest {
                 } else {
                     assertTrue(name != null && name.matches("w[0-2]"), "Unexpected external " + name);
                     assertFalse(api.getPlanIsExternalInputVariable(plan, i), "Weights must be constant");
-                    OpaqueNDArray weight = (OpaqueNDArray) loadedVariable.invoke(api, model, name);
+                    OpaqueNDArray weight = api.getLoadedModelVariable(model, name);
                     assertNotNull(weight, "Missing model-owned " + name);
                     assertNativeShapeAndType(api, weight, WIDTH, WIDTH, DataType.BFLOAT16);
                     api.setGraphContextInputArray(context, i, weight);

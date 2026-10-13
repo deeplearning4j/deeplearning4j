@@ -160,19 +160,11 @@ bool TritonGraphBackend::compileSegment(GraphSegment& seg, NativeSlot* slots,
   // kernels for the same shapes produce distinct cache entries.
   // computeSegmentShapeKey() only hashes dtype for cross-segment inputs; this
   // covers the segment-owned intermediates (e.g. dequantised INT8 K/V arrays).
+  // The ONNX MHA cache_position contract is mixed inside the shared hash so the
+  // execute and capture-lease lookups reconstruct this exact key.
   size_t cacheDtypeHash = computeSegInternalDtypeHash(slots, seg.def.startSlot, seg.def.endSlot,
                                                        externalInputs, numExternalInputs,
                                                        outputSlots, totalOutputSlots);
-  // Seven-input ONNX MHA carries cache_position and mutates the past-KV inputs.
-  // Distinguish this native-gap contract from older cached segments that compiled
-  // the same shapes as pure attention and silently dropped the side effect.
-  for (int s = seg.def.startSlot; s <= seg.def.endSlot; s++) {
-    if (slots[s].wiring.numInputs > 6
-        && slots[s].ident.opName.find("onnx_multi_head_attention") != std::string::npos) {
-      cacheDtypeHash ^= static_cast<size_t>(0x4f4e4e584b565031ULL);
-      break;
-    }
-  }
   SegmentCacheKey key{seg.def.startSlot, seg.def.endSlot, shapeKey, compileDevice,
                       cacheCompileAll, cacheExcludeHash, cacheIncludeHash,
                       cacheGraphCapture, &seg};
@@ -188,21 +180,12 @@ bool TritonGraphBackend::compileSegment(GraphSegment& seg, NativeSlot* slots,
       // Modules are still resident on cache hit — check the warn threshold
       // here too so the diagnostic fires even when no fresh module load
       // happened during this compileSegment call.
-      const int64_t warnBytes =
-          sd::Environment::getInstance().triton().moduleResidencyWarnBytes();
-      if (warnBytes > 0) {
-        const size_t devBytes = getTritonModuleMemory(compileDevice);
-        if (static_cast<int64_t>(devBytes) > warnBytes) {
-          bool expected = false;
-          if (residencyWarned_[compileDevice].compare_exchange_strong(
-                  expected, true, std::memory_order_acq_rel)) {
-            sd::Environment::getInstance().triton().incrementModuleResidencyWarnFireCount();
-            sd_printf("TritonGraphBackend: module residency on device %d (%zu bytes) "
-                      "exceeds warn threshold (%lld bytes). Consider raising "
-                      "ND4J_TRITON_MODULE_RESIDENCY_BUDGET_BYTES or the warn ceiling.\n",
-                      compileDevice, devBytes, static_cast<long long>(warnBytes));
-          }
-        }
+      auto& residencyKnobs = sd::Environment::getInstance().triton();
+      if (residencyKnobs.moduleResidencyWarnBytes() > 0) {
+        residencyWarn_.check("TritonGraphBackend", compileDevice,
+                             static_cast<int64_t>(getResidentModuleBytes(compileDevice)),
+                             residencyKnobs.moduleResidencyBudgetBytes(),
+                             kTritonResidencyRemedy);
       }
       return true;
     }
@@ -489,9 +472,9 @@ bool TritonGraphBackend::compileSegment(GraphSegment& seg, NativeSlot* slots,
             continue;
           }
 
-          std::string opLower = slot.ident.opName;
-          std::transform(opLower.begin(), opLower.end(), opLower.begin(), ::tolower);
-          bool isDpaV2 = (opLower.find("dot_product_attention") != std::string::npos);
+          // Only dot_product_attention_v2 takes BSHD (Q, V, K) inputs; v1, the
+          // ONNX MHA and the attention backward ops are not v2.
+          bool isDpaV2 = tritonOpKey(slot) == "dot_product_attention_v2";
           bool qIsBSHD = isDpaV2;
           int kInputIdx = isDpaV2 ? 2 : 1;
 
@@ -752,7 +735,70 @@ bool TritonGraphBackend::compileSegment(GraphSegment& seg, NativeSlot* slots,
     }
   }
 
+  // MLIR integers are signless and the arithmetic, comparison, min/max,
+  // reduction, widening and int->float emitters use the signed forms, so an
+  // unsigned operand would be computed as its two's-complement reinterpretation.
+  // Only emitDtypeCast reads the source dtype, and copies and views never
+  // interpret a value. Until the lowering IR carries signedness (ADR-0123),
+  // any other slot that reads or writes unsigned data is not admitted.
+  auto slotNeedsUnsignedArithmetic = [&](const NativeSlot& slot) -> bool {
+    const TritonOpCategory category = getOpCategoryFromName(slot.ident.opName);
+    if (category == TritonOpCategory::CAST || category == TritonOpCategory::SHAPE_MANIPULATION ||
+        category == TritonOpCategory::DATA_MOVEMENT) {
+      return false;
+    }
+    bool unsignedOperand = false;
+    bool sawType = false;
+    bool mixedTypes = false;
+    DataType firstType = DataType::INHERIT;
+    auto inspect = [&](int slotIndex) {
+      NDArray* array = resolveArray(slotIndex);
+      if (array == nullptr) return;
+      const DataType type = array->dataType();
+      unsignedOperand = unsignedOperand || DataTypeUtils::isU(type);
+      if (!sawType) {
+        firstType = type;
+        sawType = true;
+      } else if (type != firstType) {
+        mixedTypes = true;
+      }
+    };
+    for (int i = 0; i < slot.wiring.numInputs; i++) inspect(slot.wiring.inputSourceIndices[i]);
+    for (int o = 0; o < slot.wiring.numOutputs; o++) inspect(slot.wiring.outputSlotIndices[o]);
+    if (!unsignedOperand) return false;
+    // Forwarding one value unchanged is sign-agnostic; a converting assign is not.
+    return category != TritonOpCategory::IDENTITY || mixedTypes;
+  };
+
   auto isNativeOrderedSection = [&](const KernelSection& section) -> bool {
+    // A slot that reads device data on the host mid-op (dynamic output size,
+    // host readback, host-orchestrated loop) cannot be emitted into a fused
+    // kernel or a captured launch: it always runs as a live native gap. This
+    // precedes every admission rule, including explicit includes.
+    for (int si = section.startSlot; si <= section.endSlot; si++) {
+      if (si >= 0 && si < totalSlots && slots[si].requiresLiveHostExecution()) {
+        return true;
+      }
+    }
+    // Unsigned value semantics have no lowering yet; this also precedes explicit includes.
+    for (int si = section.startSlot; si <= section.endSlot; si++) {
+      if (si >= 0 && si < totalSlots && slotNeedsUnsignedArithmetic(slots[si])) {
+        DSP_DIAG(COMPILE, "TritonGraphBackend: slot %d '%s' computes on unsigned data; section [%d-%d] stays native",
+                 si, slots[si].ident.opName.c_str(), section.startSlot, section.endSlot);
+        return true;
+      }
+    }
+    // buildModule lowers every slot of a compiled range or discards the module, so
+    // a section type admitted by compileAll or an explicit include never admits a
+    // slot without a lowering. Frozen constant slots are loaded, not lowered.
+    for (int si = section.startSlot; si <= section.endSlot; si++) {
+      if (si >= 0 && si < totalSlots && !slots[si].frozenConstantSlot() &&
+          !TritonIRBuilder::isTritonMappable(slots[si].ident.opName)) {
+        DSP_DIAG(COMPILE, "TritonGraphBackend: slot %d '%s' has no Triton lowering; section [%d-%d] stays native",
+                 si, slots[si].ident.opName.c_str(), section.startSlot, section.endSlot);
+        return true;
+      }
+    }
     // An explicitly admitted serial matmul has a compiled arithmetic recipe.
     // Do not send it through the legacy matmul/cuBLAS policy or native gaps.
     if (dsp::hasNonLegacyMatmulArithmetic(slots, section.startSlot, section.endSlot)) return false;
@@ -804,27 +850,73 @@ bool TritonGraphBackend::compileSegment(GraphSegment& seg, NativeSlot* slots,
     return r;
   };
 
+  // Section index of every slot in the segment. A slot outside every section
+  // carries the index of the section before it.
+  const int segmentFirstSlot = seg.def.startSlot;
+  std::vector<int> sectionOfSlot(std::max(0, seg.def.endSlot - segmentFirstSlot + 1), -1);
+  for (int sectionIndex = 0; sectionIndex < static_cast<int>(sections.size()); sectionIndex++) {
+    const int first = std::max(sections[sectionIndex].startSlot, segmentFirstSlot);
+    const int last = std::min(sections[sectionIndex].endSlot, seg.def.endSlot);
+    for (int slotIndex = first; slotIndex <= last; slotIndex++) {
+      sectionOfSlot[slotIndex - segmentFirstSlot] = sectionIndex;
+    }
+  }
+  for (size_t i = 1; i < sectionOfSlot.size(); i++) {
+    if (sectionOfSlot[i] < 0) sectionOfSlot[i] = sectionOfSlot[i - 1];
+  }
+
+  // A slot sub-range of `range`, with section indices clamped to the range's own.
+  auto subRange = [&](const SubSegmentRange& range, int startSlot, int endSlot) -> SubSegmentRange {
+    auto clampSection = [&](int slotIndex) {
+      return std::min(std::max(sectionOfSlot[slotIndex - segmentFirstSlot], range.startSectionIdx),
+                      range.endSectionIdx);
+    };
+    return makeSlotRange(startSlot, endSlot, clampSection(startSlot), clampSection(endSlot));
+  };
+
   auto splitRange = [&](const SubSegmentRange& range) {
     const int sectionCount = range.endSectionIdx - range.startSectionIdx + 1;
     if (sectionCount > 1) {
       int midSec = range.startSectionIdx + (range.endSectionIdx - range.startSectionIdx) / 2;
-      auto left = makeRange(range.startSectionIdx, midSec);
-      auto right = makeRange(midSec + 1, range.endSectionIdx);
-      // Process left first to preserve slot order.
-      pendingRanges.push_front(right);
-      pendingRanges.push_front(left);
-      return;
+      // Split on the section boundary but keep the range's own first and last
+      // slot: a storage-hazard cut can start or end a range inside a section.
+      const int rightStart = sections[midSec + 1].startSlot;
+      if (rightStart > range.startSlot && rightStart <= range.endSlot) {
+        auto left = subRange(range, range.startSlot, rightStart - 1);
+        auto right = subRange(range, rightStart, range.endSlot);
+        // Process left first to preserve slot order.
+        pendingRanges.push_front(right);
+        pendingRanges.push_front(left);
+        return;
+      }
     }
 
     if (range.opsCount <= 1) return;
     int midSlot = range.startSlot + (range.endSlot - range.startSlot) / 2;
-    auto left = makeSlotRange(range.startSlot, midSlot, range.startSectionIdx, range.endSectionIdx);
-    auto right = makeSlotRange(midSlot + 1, range.endSlot, range.startSectionIdx, range.endSectionIdx);
+    auto left = subRange(range, range.startSlot, midSlot);
+    auto right = subRange(range, midSlot + 1, range.endSlot);
     DSP_DIAG(COMPILE, "TritonGraphBackend: splitting single-section range [%d-%d] by slots -> [%d-%d] + [%d-%d]",
              range.startSlot, range.endSlot,
              left.startSlot, left.endSlot, right.startSlot, right.endSlot);
     pendingRanges.push_front(right);
     pendingRanges.push_front(left);
+  };
+
+  // Requeue a range at the cuts compileToGpuBinary found between fused stores
+  // and other accesses to the same storage (see findStorageHazardCuts).
+  auto splitAtStorageHazards = [&](const SubSegmentRange& range, const std::vector<int>& cuts) {
+    std::vector<SubSegmentRange> pieces;
+    int pieceStart = range.startSlot;
+    for (int cut : cuts) {
+      if (cut <= pieceStart || cut > range.endSlot) continue;
+      pieces.push_back(subRange(range, pieceStart, cut - 1));
+      pieceStart = cut;
+    }
+    pieces.push_back(subRange(range, pieceStart, range.endSlot));
+    DSP_DIAG(COMPILE, "TritonGraphBackend: range [%d-%d] has storage hazards; recompiling as %d piece(s)",
+             range.startSlot, range.endSlot, static_cast<int>(pieces.size()));
+    // Process the first piece first to preserve slot order.
+    for (auto it = pieces.rbegin(); it != pieces.rend(); ++it) pendingRanges.push_front(*it);
   };
 
   // Pre-compute cooperative launch capacity for this device.
@@ -992,6 +1084,7 @@ bool TritonGraphBackend::compileSegment(GraphSegment& seg, NativeSlot* slots,
   std::atomic<long long> successfulRanges{0};
   std::atomic<long long> failedRanges{0};
   std::atomic<long long> inFlightRanges{0};
+  std::atomic<long long> hazardSplitRanges{0};
   long long splitRetryCount = 0;
   int batchIndex = 0;
 
@@ -1030,14 +1123,18 @@ bool TritonGraphBackend::compileSegment(GraphSegment& seg, NativeSlot* slots,
                                          outputSlots, totalOutputSlots,
                                          requestedOutputSlotIndices,
                                          numRequestedOutputs);
-    const bool success = (result.compiled.gpuModule && result.compiled.kernelFunction);
-    if (result.compiled.gpuModule && result.compiled.kernelFunction) {
+    // A compile result holding a shared module succeeded (installed or shared);
+    // a concurrent eviction may null the handles, which the launch path reloads.
+    const bool success = static_cast<bool>(result.compiled.module);
+    const bool hazardSplit = !success && !result.compiled.storageHazardCuts.empty();
+    if (success) {
       result.compiled.startSlot_ = range.startSlot;
       result.compiled.endSlot_ = range.endSlot;
     }
     const long long completedNow = completedRanges.fetch_add(1) + 1;
     const long long successNow = success ? (successfulRanges.fetch_add(1) + 1) : successfulRanges.load();
-    const long long failedNow = success ? failedRanges.load() : (failedRanges.fetch_add(1) + 1);
+    const long long failedNow = (success || hazardSplit) ? failedRanges.load() : (failedRanges.fetch_add(1) + 1);
+    if (hazardSplit) hazardSplitRanges.fetch_add(1);
     const long long inflightAfter = inFlightRanges.fetch_sub(1) - 1;
     const auto elapsedMs = static_cast<long long>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1045,7 +1142,7 @@ bool TritonGraphBackend::compileSegment(GraphSegment& seg, NativeSlot* slots,
     DSP_DIAG(COMPILE, "TritonGraphBackend: compile progress seg[%d-%d] launch#%lld range[%d-%d] "
              "DONE status=%s elapsedMs=%lld completed=%lld success=%lld failed=%lld inflight=%lld",
              seg.def.startSlot, seg.def.endSlot, launchIndex, range.startSlot, range.endSlot,
-             success ? "OK" : "FAILED", elapsedMs,
+             success ? "OK" : (hazardSplit ? "STORAGE_HAZARD" : "FAILED"), elapsedMs,
              completedNow, successNow, failedNow, inflightAfter);
     return result;
   };
@@ -1110,7 +1207,7 @@ bool TritonGraphBackend::compileSegment(GraphSegment& seg, NativeSlot* slots,
       }
 
       auto result = compileRange(range);
-      const bool success = (result.compiled.gpuModule && result.compiled.kernelFunction);
+      const bool success = static_cast<bool>(result.compiled.module);
 
       {
         std::lock_guard<std::mutex> lock(workMtx);
@@ -1120,7 +1217,9 @@ bool TritonGraphBackend::compileSegment(GraphSegment& seg, NativeSlot* slots,
           cudaGetLastError();
           const int sectionCount = range.endSectionIdx - range.startSectionIdx + 1;
           const bool canSplit = (sectionCount > 1) || (range.opsCount > 1);
-          if (canSplit) {
+          if (!result.compiled.storageHazardCuts.empty()) {
+            splitAtStorageHazards(range, result.compiled.storageHazardCuts);
+          } else if (canSplit) {
             DSP_DIAG(COMPILE, "TritonGraphBackend: adaptive range [%d-%d] compile failed; "
                      "splitting by section graph",
                      range.startSlot, range.endSlot);
@@ -1246,14 +1345,16 @@ bool TritonGraphBackend::compileSegment(GraphSegment& seg, NativeSlot* slots,
         pendingRanges.pop_front();
 
         auto result = compileRange(range);
-        const bool success = (result.compiled.gpuModule && result.compiled.kernelFunction);
+        const bool success = static_cast<bool>(result.compiled.module);
         if (success) {
           allResults.push_back(std::move(result));
         } else {
           cudaGetLastError();
           const int sectionCount = range.endSectionIdx - range.startSectionIdx + 1;
           const bool canSplit = (sectionCount > 1) || (range.opsCount > 1);
-          if (canSplit) {
+          if (!result.compiled.storageHazardCuts.empty()) {
+            splitAtStorageHazards(range, result.compiled.storageHazardCuts);
+          } else if (canSplit) {
             DSP_DIAG(COMPILE, "TritonGraphBackend: adaptive range [%d-%d] compile failed; "
                      "splitting by section graph",
                      range.startSlot, range.endSlot);
@@ -1332,17 +1433,12 @@ bool TritonGraphBackend::compileSegment(GraphSegment& seg, NativeSlot* slots,
   if (serialCompileFailed.load()) {
     // Workers have joined. Release successfully compiled siblings before
     // reporting failure; never install a native replacement for SERIAL_FMA.
+    // Dropping a sibling's reference leaves its shared module to the residency
+    // LRU (bytes stay counted once until it is evicted or shared again).
     for (auto& r : allResults) {
-      auto& kernel = r.compiled;
-      if (kernel.gpuModule) {
-        recordModuleFree(kernel.loadedDeviceId >= 0 ? kernel.loadedDeviceId : compileDevice,
-                         kernel.estimatedModuleBytes);
-        if (sd::graph::modreg::releaseFromOwner(kernel.gpuModule))
-          TritonTargetDispatch::unloadModule(kernel.gpuModule);
-        kernel.gpuModule = nullptr;
-        kernel.kernelFunction = nullptr;
-      }
+      r.compiled.module.reset();
     }
+    evictAllDevicesIfOverBudget();
     THROW_EXCEPTION("Triton SERIAL_FMA compilation failed; native substitution is not permitted");
   }
 
@@ -1371,10 +1467,12 @@ bool TritonGraphBackend::compileSegment(GraphSegment& seg, NativeSlot* slots,
   }
 
   DSP_DIAG(COMPILE, "TritonGraphBackend: compile progress seg[%d-%d] summary "
-           "(launched=%lld, completed=%lld, success=%lld, failed=%lld, splitRetries=%lld)",
+           "(launched=%lld, completed=%lld, success=%lld, failed=%lld, splitRetries=%lld, "
+           "storageHazardSplits=%lld)",
            seg.def.startSlot, seg.def.endSlot,
            launchedRanges.load(), completedRanges.load(),
-           successfulRanges.load(), failedRanges.load(), splitRetryCount);
+           successfulRanges.load(), failedRanges.load(), splitRetryCount,
+           hazardSplitRanges.load());
 
   std::sort(compiledSeg.subKernels.begin(), compiledSeg.subKernels.end(),
             [](const CompiledKernel& a, const CompiledKernel& b) {
@@ -1424,18 +1522,9 @@ bool TritonGraphBackend::compileSegment(GraphSegment& seg, NativeSlot* slots,
                 compileDevice, cudaGetErrorString(setDevErr));
       cudaGetLastError();
       for (auto& kernel : compiledSeg.subKernels) {
-        if (kernel.gpuModule) {
-          recordModuleFree(kernel.loadedDeviceId >= 0 ? kernel.loadedDeviceId : compileDevice,
-                           kernel.estimatedModuleBytes);
-          if (sd::graph::modreg::releaseFromOwner(kernel.gpuModule)) {
-          TritonTargetDispatch::unloadModule(kernel.gpuModule);
-        }
-        kernel.moduleCaptureOwned = false;
-          kernel.gpuModule = nullptr;
-          kernel.kernelFunction = nullptr;
-          kernel.loadedDeviceId = -1;
-        }
+        kernel.module.reset();
       }
+      evictAllDevicesIfOverBudget();
       return false;
     }
     // Ensure zero-length argument kernels have a valid per-device dummy pointer
@@ -1522,6 +1611,17 @@ bool TritonGraphBackend::compileSegment(GraphSegment& seg, NativeSlot* slots,
                            k.cachedGlobalScratchBytes);
         }
       }
+      // Per-kernel pinned host tables are independent pool allocations only
+      // without consolidation (otherwise interior views of the consolidated
+      // buffer released above). Nothing was captured yet, so none is
+      // capture-owned unless marked.
+      if (!useConsolidatedArgTable && k.cachedArgTableHostPinned != nullptr &&
+          !k.cachedArgTableCaptureOwned) {
+        sd::memory::CudaMemoryPool::getInstance().freePinnedHost(k.cachedArgTableHostPinned);
+      }
+      k.cachedArgTableHostPinned = nullptr;
+      k.cachedArgTableHostPinnedBytes = 0;
+      k.cachedArgTableCaptureOwned = false;
       k.cachedArgTableDevice = nullptr;
       k.cachedArgTableBytes = 0;
       k.cachedArgTableDeviceId = -1;
@@ -1530,17 +1630,8 @@ bool TritonGraphBackend::compileSegment(GraphSegment& seg, NativeSlot* slots,
       k.cachedGlobalScratchDevice = nullptr;
       k.cachedGlobalScratchBytes = 0;
       k.cachedGlobalScratchDeviceId = -1;
-      if (k.gpuModule) {
-        recordModuleFree(k.loadedDeviceId >= 0 ? k.loadedDeviceId : compileDevice,
-                         k.estimatedModuleBytes);
-        if (sd::graph::modreg::releaseFromOwner(k.gpuModule)) {
-          TritonTargetDispatch::unloadModule(k.gpuModule);
-        }
-        k.moduleCaptureOwned = false;
-        k.gpuModule = nullptr;
-        k.kernelFunction = nullptr;
-        k.loadedDeviceId = -1;
-      }
+      // Drop the segment reference; the shared module stays with the LRU.
+      k.module.reset();
     }
     if (ownPreallocStream && preallocStream != nullptr) {
       cudaStreamDestroy(preallocStream);
@@ -1804,8 +1895,7 @@ bool TritonGraphBackend::compileSegment(GraphSegment& seg, NativeSlot* slots,
   // reconstruct the exact SegmentCacheKey via CompiledSegment::segInternalDtypeHash.
   compiledSeg.segInternalDtypeHash = cacheDtypeHash;
 
-  // Stable references to register with ModuleResidencyCache after the move.
-  CompiledSegment* installedSeg = nullptr;
+  bool reusedExistingEntry = false;
   {
     std::lock_guard<std::mutex> lock(cacheMtx_);
     // ── SINGLE-RESOLUTION INVARIANT (fail-closed) ────────────────────────
@@ -1830,31 +1920,52 @@ bool TritonGraphBackend::compileSegment(GraphSegment& seg, NativeSlot* slots,
                  seg.def.startSlot, seg.def.endSlot);
         lastCompilationAudit_ = it->second.audit;
         totalCacheHits_++;
-        return true;  // existing entry is authoritative; drop the recompile
+        reusedExistingEntry = true;  // existing entry is authoritative
+        break;
       }
       // Same instance+shapeKey but different device or dtype: distinct kernel,
       // keep both (they are genuinely different compilations).
     }
-    failedCache_.erase(key);
-    cache_[key] = std::move(compiledSeg);
-    installedSeg = &cache_[key];
-    // Populate secondary dtype index so lookup sites without outputSlots can
-    // find the right dtype hash for this live segment instance.
-    dtypeIndex_[DtypeIndexKey{seg.def.startSlot, seg.def.endSlot, shapeKey,
-                              compileDevice, &seg}] = cacheDtypeHash;
-  }
-
-  // Register each freshly-installed sub-kernel with the residency cache.
-  // This MUST happen after the std::move into cache_ so the pointer is stable
-  // for the lifetime of the cache entry — the per-device tracking list stores
-  // raw CompiledKernel* and would dangle if we registered the moved-from copy.
-  if (installedSeg != nullptr) {
-    for (auto& kernel : installedSeg->subKernels) {
-      if (kernel.gpuModule == nullptr) continue;
-      const int kernDev = kernel.loadedDeviceId >= 0 ? kernel.loadedDeviceId : compileDevice;
-      registerLoadedKernel(&kernel, kernDev);
+    if (!reusedExistingEntry) {
+      failedCache_.erase(key);
+      cache_[key] = std::move(compiledSeg);
+      // Populate secondary dtype index so lookup sites without outputSlots can
+      // find the right dtype hash for this live segment instance.
+      dtypeIndex_[DtypeIndexKey{seg.def.startSlot, seg.def.endSlot, shapeKey,
+                                compileDevice, &seg}] = cacheDtypeHash;
     }
   }
+
+  if (reusedExistingEntry) {
+    // Drop the duplicate compile WITHOUT leaking it: its modules were loaded
+    // and counted (recordModuleAlloc) but never registered with the residency
+    // LRU, and its arg tables / scratch were allocated. Release all of it.
+    // The owned pre-allocation stream was destroyed above, so order the frees
+    // after its recorded work on the default stream (no host wait).
+    if (ownPreallocStream) {
+      preallocStream = nullptr;
+      ownPreallocStream = false;
+    }
+    if (compiledSeg.preallocReadyEvent != nullptr) {
+      auto readyEvent = reinterpret_cast<cudaEvent_t>(compiledSeg.preallocReadyEvent);
+      auto waitErr = cudaStreamWaitEvent(preallocStream, readyEvent, 0);
+      if (waitErr != cudaSuccess) {
+        DSP_DIAG(MEMORY, "TritonGraphBackend: ordering the dropped duplicate compile's frees "
+                 "after its pre-allocation failed for segment [%d-%d]: %s; waiting on the event",
+                 seg.def.startSlot, seg.def.endSlot, cudaGetErrorString(waitErr));
+        cudaGetLastError();
+        cudaEventSynchronize(readyEvent);
+      }
+      cudaEventDestroy(readyEvent);
+      compiledSeg.preallocReadyEvent = nullptr;
+    }
+    cleanupCompiledWorkspace();
+    return true;
+  }
+
+  // Residency tracking needs no registration here: every sub-kernel's module
+  // was installed in (or shared from) the per-device shared module table when
+  // it was loaded, and the cache entry holds a reference on it.
 
   DSP_DIAG(COMPILE, "TritonGraphBackend: compiled segment [%d-%d] (%d sub-kernels, shape key %lld, deviceId=%d)",
             seg.def.startSlot, seg.def.endSlot, compiledKernelCount, shapeKey, compileDevice);

@@ -106,45 +106,35 @@ static void reverseArray(sd::LaunchContext* context, void const* vinArr, sd::Lon
 template <typename T>
 static void reverseSequence_(sd::LaunchContext* context, NDArray* input, NDArray* seqLengths,
                              NDArray* output, int seqDim, const int batchDim) {
-  // Simple element-wise copy with reversal along seqDim for each batch element
+  NDArray::preparePrimaryUse({output}, {input, seqLengths});
   auto inBuf = input->bufferAsT<T>();
   auto outBuf = output->bufferAsT<T>();
-  sd::LongType totalElements = input->lengthOf();
-  
-  // Calculate strides for seqDim and batchDim
-  sd::LongType seqStride = input->strideAt(seqDim);
-  sd::LongType batchStride = input->strideAt(batchDim);
-  sd::LongType seqSize = input->sizeAt(seqDim);
-  sd::LongType batchSize = input->sizeAt(batchDim);
-  
-  // Iterate over all elements
-  for (sd::LongType i = 0; i < totalElements; ++i) {
-    // Calculate coordinates
-    sd::LongType remaining = i;
-    sd::LongType batchIdx = 0;
-    sd::LongType seqIdx = 0;
-    
-    // Extract batch and seq indices from linear index
-    for (int d = 0; d < input->rankOf(); ++d) {
-      sd::LongType coord = remaining / input->strideAt(d);
-      remaining -= coord * input->strideAt(d);
-      if (d == batchDim) batchIdx = coord;
-      if (d == seqDim) seqIdx = coord;
+  const auto rank = input->rankOf();
+  const auto inShape = input->shapeOf();
+  const auto inStride = input->stridesOf();
+  const auto outStride = output->stridesOf();
+  // Read integer metadata once per batch, outside the elementwise loop; e() handles
+  // both integer dtypes and offset/stepped length vectors.
+  std::vector<sd::LongType> lengths(input->sizeAt(batchDim));
+  for (sd::LongType batch = 0; batch < input->sizeAt(batchDim); ++batch)
+    lengths[batch] = seqLengths->e<sd::LongType>(batch);
+
+  auto loop = PRAGMA_THREADS_FOR {
+    for (sd::LongType linearIndex = start; linearIndex < stop; linearIndex += increment) {
+      sd::LongType coords[SD_MAX_RANK], inOffset, outOffset;
+      // Logical coordinates are common to both operands, regardless of C/F order.
+      INDEX2COORDS(linearIndex, rank, inShape, coords);
+      COORDS2INDEX(rank, inStride, coords, inOffset);
+      const auto length = lengths[coords[batchDim]];
+      if (coords[seqDim] < length)
+        coords[seqDim] = length - 1 - coords[seqDim];
+      // Zero-length batches and the padded tail are copied without reversal.
+      COORDS2INDEX(rank, outStride, coords, outOffset);
+      outBuf[outOffset] = inBuf[inOffset];
     }
-    
-    // Get sequence length for this batch element
-    sd::LongType seqLen = seqLengths->e<sd::LongType>(batchIdx);
-    
-    // Determine output position
-    sd::LongType outSeqIdx = seqIdx;
-    if (seqIdx < seqLen) {
-      outSeqIdx = seqLen - 1 - seqIdx;  // Reverse within sequence
-    }
-    
-    // Calculate output linear index
-    sd::LongType outIdx = i + (outSeqIdx - seqIdx) * seqStride;
-    outBuf[outIdx] = inBuf[i];
-  }
+  };
+  samediff::Threads::parallel_for(loop, 0, input->lengthOf());
+  NDArray::registerPrimaryUse({output}, {input, seqLengths});
 }
 
 void reverseSequence(sd::LaunchContext* context, NDArray* input, NDArray* seqLengths, NDArray* output,

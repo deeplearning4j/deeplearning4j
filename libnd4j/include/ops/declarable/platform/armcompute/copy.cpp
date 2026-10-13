@@ -29,8 +29,8 @@ namespace ops {
 namespace platforms {
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_IMPL(copy, ENGINE_CPU) {
-  auto input = INPUT_VARIABLE(0);
+PLATFORM_IMPL(assign, ENGINE_ARM) {
+  auto input = INPUT_VARIABLE(1);  // copy is assign(X, Y): Y is the source
   auto output = OUTPUT_VARIABLE(0);
 
   auto inInfo = getArmTensorInfo(*input, Arm_DataLayout::UNKNOWN);
@@ -68,10 +68,16 @@ PLATFORM_IMPL(copy, ENGINE_CPU) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(copy, ENGINE_CPU) {
-  auto input = INPUT_VARIABLE(0);
+PLATFORM_CHECK(assign, ENGINE_ARM) {
+  if (block.width() != 2) return false;
+  const auto sdk = HelperVersionRegistry::getInstance().getHelperInfo(HelperNames::ARM_COMPUTE);
+  if (!sdk.available || !sdk.versionCompatible) return false;
+  auto input = INPUT_VARIABLE(1);  // copy is assign(X, Y): Y is the source
   auto output = OUTPUT_VARIABLE(0);
 
+  if (input->isEmpty() || output->isEmpty() || !input->isSameShape(output) ||
+      !isPackedLegacyShape(input->shapeInfo()) || !isPackedLegacyShape(output->shapeInfo()) ||
+      legacyBuffersOverlap(input->buffer(), output->buffer(), input->lengthOf() * input->sizeOfT())) return false;
   Requirements req("ARMCOMPUTE COPY OP");
   req.expectEq(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT), DataType::FLOAT32) &&
       req.expectEq(makeInfoVariable(output->dataType(), TYPE_MSG_OUTPUT), DataType::FLOAT32) &&

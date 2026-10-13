@@ -20,6 +20,9 @@
 
 package org.nd4j.linalg.api.device;
 
+import org.nd4j.nativeblas.MultiBackendNativeOpsHolder;
+import org.nd4j.nativeblas.NativeOps;
+
 import java.util.Map;
 import java.util.Set;
 
@@ -259,10 +262,14 @@ public interface DeviceDescriptor {
 }
 
 /**
- * Descriptor for accelerators whose backend currently exposes identity and
- * device count, but not detailed hardware telemetry.
+ * Descriptor for accelerators without a specialized descriptor class. Memory
+ * telemetry comes from the device's own backend NativeOps (the same
+ * getDeviceTotalMemory/getDeviceFreeMemory authority CUDA discovery uses), so
+ * framework consumers see real capacity for every accelerator backend.
  */
 final class GenericAcceleratorDeviceDescriptor extends BaseDeviceDescriptor {
+
+    private volatile long totalMemory = -1;
 
     GenericAcceleratorDeviceDescriptor(String backendId, DeviceType deviceType, int deviceIndex) {
         super(backendId, deviceType, deviceIndex,
@@ -270,14 +277,32 @@ final class GenericAcceleratorDeviceDescriptor extends BaseDeviceDescriptor {
                 deviceIndex == 0);
     }
 
+    private NativeOps backendOps() {
+        MultiBackendNativeOpsHolder holder = MultiBackendNativeOpsHolder.getInstance();
+        return holder.isBackendAvailable(getDeviceType()) ? holder.getOpsForDevice(this) : null;
+    }
+
     @Override
     public long getTotalMemory() {
-        return 0;
+        long cached = totalMemory;
+        if (cached >= 0) {
+            return cached;
+        }
+        NativeOps ops = backendOps();
+        if (ops == null) {
+            return 0;
+        }
+        cached = Math.max(0L, ops.getDeviceTotalMemory(getDeviceIndex()));
+        if (cached > 0) {
+            totalMemory = cached;
+        }
+        return cached;
     }
 
     @Override
     public long getAvailableMemory() {
-        return 0;
+        NativeOps ops = backendOps();
+        return ops == null ? 0 : Math.max(0L, ops.getDeviceFreeMemory(getDeviceIndex()));
     }
 
     @Override

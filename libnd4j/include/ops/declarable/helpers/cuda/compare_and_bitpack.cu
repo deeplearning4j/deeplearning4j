@@ -188,7 +188,8 @@ static SD_HOST void cmpBitpackCudaLauncher(graph::Context& block, NDArray& input
   }
 
   NDArray::registerSpecialUse({&output}, {&input});
-  manager.synchronize();
+  // extendedStrides (stack) is staged by replicatePointer; the device copy is freed
+  // stream-ordered at scope exit. No host sync needed.
 }
 
 void compareAndBitpack(graph::Context& block, NDArray& input, NDArray& threshold, NDArray& output) {

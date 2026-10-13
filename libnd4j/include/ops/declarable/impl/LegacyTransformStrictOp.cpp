@@ -22,25 +22,61 @@
 #include <legacy/NativeOpExecutioner.h>
 #include <ops/declarable/LegacyTransformStrictOp.h>
 #include <ops/declarable/OpRegistrator.h>
+#include <system/op_enums.h>
 
 namespace sd {
 namespace ops {
 SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
+namespace {
+// Every legacy wrapper shares the "LegacyOp" descriptor, so a plan slot that
+// resolves to one (DSP legacy-first resolution) only sees the activation trait
+// the matching declarable op carries if the opNum supplies it.
+bool isActivationStrictOp(int opNum) {
+  switch (opNum) {
+    case transform::Sigmoid:
+    case transform::SoftPlus:
+    case transform::Tanh:
+    case transform::HardTanh:
+    case transform::SoftSign:
+    case transform::HardSigmoid:
+    case transform::RationalTanh:
+    case transform::RectifiedTanh:
+    case transform::SELU:
+    case transform::Swish:
+    case transform::LogSigmoid:
+    case transform::GELU:
+    case transform::PreciseGELU:
+    case transform::Mish:
+      return true;
+    default:
+      return false;
+  }
+}
+}  // namespace
+
 LegacyTransformStrictOp::LegacyTransformStrictOp() : LegacyOp(1) {
   this->getOpDescriptor()->allowInplace(true);
+  this->getOpDescriptor()->setSameMode(true);
+  this->getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS});
+  this->getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
   this->getOpDescriptor()->addTraits(
       OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
 }
 
 LegacyTransformStrictOp::LegacyTransformStrictOp(int opNum) : LegacyOp(1, opNum) {
   this->getOpDescriptor()->allowInplace(true);
+  this->getOpDescriptor()->setSameMode(true);
+  this->getOpDescriptor()->setAllowedInputTypes({ALL_FLOATS});
+  this->getOpDescriptor()->setAllowedOutputTypes({ALL_FLOATS});
   this->getOpDescriptor()->addTraits(
       OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING);
+  if (isActivationStrictOp(opNum)) this->getOpDescriptor()->addTraits(OP_TRAIT_ACTIVATION);
 }
 
 LegacyOp *LegacyTransformStrictOp::clone() { return new LegacyTransformStrictOp(this->_opNum); }
 
 Status LegacyTransformStrictOp::validateAndExecute(Context &block) {
+  platforms::LegacyHelperScope helperPolicy(block);
   auto input = INPUT_VARIABLE(0);
   auto z = OUTPUT_VARIABLE(0);
 
@@ -56,6 +92,7 @@ Status LegacyTransformStrictOp::validateAndExecute(Context &block) {
                                            z->shapeInfo(), z->specialBuffer(), z->specialShapeInfo(),
                                            extras.argumentsAsT(z->dataType()));
 
+  NDArray::registerSpecialUse({z}, {input});
   manager.synchronize();
   STORE_RESULT(*z);
   traceExecIfNeeded(block);

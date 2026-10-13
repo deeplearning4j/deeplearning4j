@@ -40,10 +40,12 @@
 #include <ops/declarable/OpDescriptor.h>
 #include <system/op_boilerplate.h>
 #include <system/Environment.h>
+#include <system/common.h>
 #include <ops/declarable/helpers/fusedElementwiseChain.h>
 #include <helpers/ConstantShapeHelper.h>
 #include <helpers/ShapeBuilders.h>
 #include <ops/declarable/OpRegistrator.h>
+#include <ops/declarable/OwnedOutputShapes.h>
 
 #include <algorithm>
 #include <cstring>
@@ -318,11 +320,13 @@ static bool outputWrapperMatchesExpectedShape(NDArray* array, const LongType* ex
   try {
     validShapeInfo = array->hasValidShapeInfo();
   } catch (const std::exception& e) {
+    safeSetErrorContext(1, e.what());
     DSP_DIAG(MEMORY,
              "SAFE_SHAPE_CHECK_EXCEPTION: array=%p exception=%s",
              (void*)array, e.what());
     return false;
   } catch (...) {
+    safeSetErrorContext(1, "DSP output wrapper: shape validation failed");
     DSP_DIAG(MEMORY,
              "SAFE_SHAPE_CHECK_EXCEPTION: array=%p unknown exception",
              (void*)array);
@@ -361,11 +365,13 @@ static bool outputWrapperShapeAndTypeMatch(NDArray* array, const LongType* expec
   try {
     validShapeInfo = array->hasValidShapeInfo();
   } catch (const std::exception& e) {
+    safeSetErrorContext(1, e.what());
     DSP_DIAG(MEMORY,
              "SAFE_SHAPE_CHECK_EXCEPTION: array=%p exception=%s",
              (void*)array, e.what());
     return false;
   } catch (...) {
+    safeSetErrorContext(1, "DSP output wrapper: shape validation failed");
     DSP_DIAG(MEMORY,
              "SAFE_SHAPE_CHECK_EXCEPTION: array=%p unknown exception",
              (void*)array);
@@ -387,11 +393,13 @@ static bool safeHasValidShapeInfo(NDArray* array) {
   try {
     return array->hasValidShapeInfo();
   } catch (const std::exception& e) {
+    safeSetErrorContext(1, e.what());
     DSP_DIAG(MEMORY,
              "SAFE_SHAPE_CHECK_EXCEPTION: array=%p exception=%s",
              (void*)array, e.what());
     return false;
   } catch (...) {
+    safeSetErrorContext(1, "DSP output wrapper: shape validation failed");
     DSP_DIAG(MEMORY,
              "SAFE_SHAPE_CHECK_EXCEPTION: array=%p unknown exception",
              (void*)array);
@@ -1464,6 +1472,9 @@ int NativeDynamicShapePlan::refreshStaleViewWrappersInSegment(
 // from deserialization, and from markExternalInputVariable() when the variable
 // set changes at runtime.
 void NativeDynamicShapePlan::computeSlotVariableDependency() {
+  // Every builder (compiler, deserialization, markExternalInputVariable) passes
+  // through here once the wiring is final; derive the in-place-written set with it.
+  computeExternalInputsWrittenInPlace();
   slotDependsOnVariableExtInput_.assign(numSlots_, false);
   if (externalInputIsVariable_.empty()) return;
 
@@ -1504,6 +1515,91 @@ void NativeDynamicShapePlan::computeSlotVariableDependency() {
   }
 }
 
+// External inputs whose storage some slot writes in place, from op metadata
+// (OpDescriptor::writesInputInPlace with the slot's wired input count), never
+// from op names. A written operand reached through a view (OP_TRAIT_VIEW_PRODUCING
+// producer) or through an op whose output aliases its in-place-written input 0
+// (kv_scatter) resolves back to the external that owns the storage. A replayed
+// graph that writes such an external must publish the device bytes (and, when
+// the captured address drifted, write them back to the live buffer).
+void NativeDynamicShapePlan::computeExternalInputsWrittenInPlace() {
+  externalInputWrittenInPlace_.assign(numExternalInputs_ > 0 ? numExternalInputs_ : 0, false);
+  externalInPlaceWriterSlots_.assign(numExternalInputs_ > 0 ? numExternalInputs_ : 0, std::vector<int>());
+  externalStorageAccessorSlots_.assign(numExternalInputs_ > 0 ? numExternalInputs_ : 0, std::vector<int>());
+  if (numExternalInputs_ <= 0 || numSlots_ <= 0 || slots_ == nullptr) return;
+
+  std::vector<int> outputSlotToStep(totalOutputSlots_ > 0 ? totalOutputSlots_ : 0, -1);
+  for (int s = 0; s < numSlots_; s++) {
+    const auto& slot = slots_[s];
+    for (int oi = 0; oi < slot.wiring.numOutputs; oi++) {
+      const int outIdx = slot.wiring.outputSlotIndices[oi];
+      if (outIdx >= 0 && outIdx < totalOutputSlots_) outputSlotToStep[outIdx] = s;
+    }
+  }
+
+  // Resolves an input source to the external owning its storage, or -1.
+  auto owningExternal = [&](int srcIdx) -> int {
+    for (int hops = 0; hops <= numSlots_; hops++) {
+      if (srcIdx < 0) {
+        const int extIdx = -(srcIdx + 1);
+        return extIdx < numExternalInputs_ ? extIdx : -1;
+      }
+      if (srcIdx >= totalOutputSlots_) return -1;
+      const int producer = outputSlotToStep[srcIdx];
+      if (producer < 0) return -1;
+      const auto& p = slots_[producer];
+      if (p.wiring.numInputs <= 0 || p.wiring.inputSourceIndices == nullptr) return -1;
+      const bool viewOfInput0 = (p.opTraits() & sd::ops::OP_TRAIT_VIEW_PRODUCING) != 0;
+      auto* producerDescriptor = p.ident.op != nullptr ? p.ident.op->getOpDescriptor() : nullptr;
+      const bool aliasesInput0 =
+          producerDescriptor != nullptr && producerDescriptor->writesInputInPlace(0, p.wiring.numInputs);
+      if (!viewOfInput0 && !aliasesInput0) return -1;
+      srcIdx = p.wiring.inputSourceIndices[0];
+    }
+    return -1;
+  };
+
+  int marked = 0;
+  for (int s = 0; s < numSlots_; s++) {
+    const auto& slot = slots_[s];
+    if (slot.ident.op == nullptr || slot.wiring.inputSourceIndices == nullptr) continue;
+    auto* descriptor = slot.ident.op->getOpDescriptor();
+    if (descriptor == nullptr || !descriptor->hasInPlaceWrittenInputs()) continue;
+    for (int j = 0; j < slot.wiring.numInputs; j++) {
+      if (!descriptor->writesInputInPlace(j, slot.wiring.numInputs)) continue;
+      const int extIdx = owningExternal(slot.wiring.inputSourceIndices[j]);
+      if (extIdx < 0) continue;
+      auto& writers = externalInPlaceWriterSlots_[extIdx];
+      if (writers.empty() || writers.back() != s) writers.push_back(s);
+      if (externalInputWrittenInPlace_[extIdx]) continue;
+      externalInputWrittenInPlace_[extIdx] = true;
+      marked++;
+    }
+  }
+  // Every slot that touches an in-place-written external's storage (any input
+  // resolving to it). A drifted external's captured-copy writes are published
+  // before such a slot runs eagerly against the live buffer.
+  int accessors = 0;
+  if (marked > 0) {
+    for (int s = 0; s < numSlots_; s++) {
+      const auto& slot = slots_[s];
+      if (slot.wiring.inputSourceIndices == nullptr) continue;
+      for (int j = 0; j < slot.wiring.numInputs; j++) {
+        const int extIdx = owningExternal(slot.wiring.inputSourceIndices[j]);
+        if (extIdx < 0 || !externalInputWrittenInPlace_[extIdx]) continue;
+        auto& slotsOfExt = externalStorageAccessorSlots_[extIdx];
+        if (slotsOfExt.empty() || slotsOfExt.back() != s) {
+          slotsOfExt.push_back(s);
+          accessors++;
+        }
+      }
+    }
+  }
+  DSP_DIAG(EXECUTE, "IN_PLACE_WRITTEN_EXTERNALS: %d of %d externals written in place by slot metadata "
+           "(%d storage accessor slots)",
+           marked, numExternalInputs_, accessors);
+}
+
 // slots whose output never changes between decode steps. These slots are
 // skipped entirely during subsequent executions (including graph capture),
 // removing their kernels, memsets, and memcpys from the captured graph.
@@ -1530,6 +1626,29 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
 
   std::vector<bool> dependsOnExternal(totalOutputSlots_, false);
   std::vector<bool> isValueIndependentSlot(numSlots_, false);
+
+  // Tracks a DIFFERENT property than dependsOnExternal: dependsOnExternal
+  // tracks whether an output's VALUES can change across steps.
+  // dynOutputSizeTainted tracks whether an output's SHAPE itself is
+  // runtime-data-dependent because the slot IS, or is transitively
+  // downstream of, a dynamic-output-size producer (e.g.
+  // non_max_suppression's kept-box count). A SHAPE_ONLY_OUTPUT consumer
+  // (e.g. size()) is safe to freeze when its input's shape is frozen even if
+  // the input's VALUES are externally variable, but it is NOT safe to freeze
+  // when its input's shape comes from such a producer, because that
+  // producer's output shape genuinely differs every step.
+  //
+  // Computed once via computeDynamicOutputSizeTaintedSlots()
+  // (DspAnalysisUtils.h) and shared with buildSegments()'s capture-range
+  // exclusion, rather than duplicating the propagation here. Deliberately
+  // seeded ONLY from hasDynamicOutputSize() — NOT the broader
+  // requiresLiveHostExecution() (which also covers OP_TRAIT_HOST_READBACK /
+  // OP_TRAIT_NATIVE_HOST_LOOP ops like ggml_dequantize, whose output SHAPE is
+  // static even though the op reads device data on the host; seeding on
+  // those would incorrectly keep constant-weight dequantize slots live
+  // forever instead of letting them freeze into capture glue).
+  const std::vector<bool> dynOutputSizeTainted =
+      dsp::computeDynamicOutputSizeTaintedSlots(slots_, numSlots_, totalOutputSlots_);
 
   // Step 1: Identify output slots NOT produced by any op in the plan.
   // These are "Java-managed" slots — populated externally by Java before each
@@ -1571,7 +1690,23 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
     auto& sl = slots_[s];
 
     const auto* descriptor = sl.ident.op != nullptr ? sl.ident.op->getOpDescriptor() : nullptr;
-    if (descriptor != nullptr && descriptor->hasAnyTrait(sd::ops::OP_TRAIT_STATEFUL)) {
+
+    // The slot trait, not the descriptor's: an argument-gated random op
+    // (OpDescriptor::setRandomStateArgumentGate) is stateful only for the
+    // argument values that draw (NativeSlot::resolveArgumentGatedRandomState).
+    // Only OP_TRAIT_STATEFUL belongs here. requiresLiveHostExecution() must
+    // NOT be folded in: it is true for every OP_TRAIT_HOST_READBACK op
+    // (e.g. ggml_dequantize — see llm_ops.cpp DECLARE_TYPES comment,
+    // "Constant-weight dequantize slots freeze and stay capture glue"), and
+    // at this point in the pass frozenConstantSlot() is still false for
+    // everything, so requiresLiveHostExecution() would be true for those ops
+    // too — unconditionally marking them dependsOnExternal and permanently
+    // preventing GGUF constant-weight dequantize slots from ever freezing
+    // into capture glue. Dynamic-output-size producers (NMS, single-arg
+    // Where, Unique, NonZero) are excluded from freezing separately below via
+    // dynOutputSizeTainted, which is seeded only from hasDynamicOutputSize()
+    // — never from the broader requiresLiveHostExecution().
+    if (descriptor != nullptr && sl.hasOpTrait(sd::ops::OP_TRAIT_STATEFUL)) {
       for (int o = 0; o < sl.wiring.numOutputs; o++) {
         int si = sl.wiring.outputSlotIndices[o];
         if (si >= 0 && si < totalOutputSlots_) {
@@ -1581,13 +1716,26 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
       continue;
     }
 
-    // Check if this op is value-independent via trait.
-    bool isShapeOnly = descriptor != nullptr &&
-                       descriptor->hasAnyTrait(sd::ops::OP_TRAIT_SHAPE_ONLY_OUTPUT);
-    if (isShapeOnly) {
-      isValueIndependentSlot[s] = true;
-      shapeOnlyCount++;
-      continue;
+    // SHAPE_ONLY_OUTPUT describes the result's role, not value independence:
+    // metadata ops may read changing integer control values at fixed shapes.
+    // Only proven value-independent shape outputs take the fast path, and only
+    // when this slot is not itself tainted by a dynamic-output-size
+    // producer (dynOutputSizeTainted, precomputed above) — otherwise this
+    // op's own output shape is just as unstable (e.g. size() downstream of
+    // non_max_suppression) and it must fall through to the normal
+    // anyInputDependsOnExternal propagation below so it is never frozen.
+    if (sl.isValueIndependentShapeOutput()) {
+      if (!dynOutputSizeTainted[s]) {
+        isValueIndependentSlot[s] = true;
+        shapeOnlyCount++;
+        continue;
+      }
+      DSP_DIAG(SHAPE,
+          "SHAPE_ONLY_OUTPUT_UNSTABLE_INPUT: slot %d (%s) reads shape from a "
+          "runtime-data-dependent producer — skipping shape-only freeze "
+          "fast path, falling through to normal dependency propagation",
+          s, sl.ident.opName.c_str());
+      // fall through to normal anyInputDependsOnExternal propagation below
     }
 
     bool anyInputDependsOnExternal = false;
@@ -1756,11 +1904,12 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
       }
     }
 
-    if ((!allOutputsConstant || sl.flags.isDynamicShape) && sl.frozenConstantSlot()) {
+    if ((!allOutputsConstant || sl.flags.isDynamicShape || dynOutputSizeTainted[s]) &&
+        sl.frozenConstantSlot()) {
       sl.slotPhase.unseal();
       sl.frozenOutputPtrs.clear();
     }
-    if (allOutputsConstant && !sl.flags.isDynamicShape) {
+    if (allOutputsConstant && !sl.flags.isDynamicShape && !dynOutputSizeTainted[s]) {
       // ── Pre-freeze validation ─────────────────────────────────────────
       // Every output slot MUST have a populated, valid buffer. Freezing a slot
       // with null/closed outputs means executeSlot will skip it and downstream
@@ -2170,7 +2319,7 @@ static void dspPropagateSlotError(int stepIdx, const NativeSlot& slot,
                                    const std::string& inShapes,
                                    const std::string& outShapes,
                                    const std::string& iArgs) {
-  char errBuf[1024];
+  char errBuf[4096];
   auto* errorReference =
       sd::LaunchContext::defaultContext()->errorReference();
   const char* existing = errorReference->errorMessage();
@@ -2199,7 +2348,9 @@ Status NativeDynamicShapePlan::executeSlot(
     void* readStream = dspGetExecutionStream();
     if (readStream == nullptr) readStream = dspStreamPtrToValue(stream);
     for (int i = 0; i < slot.wiring.numInputs; ++i) {
-      colorMap_.noteWarmupRead(slot.wiring.inputSourceIndices[i], dspGetCurrentDevice(), readStream);
+      const int si = slot.wiring.inputSourceIndices[i];
+      colorMap_.noteWarmupRead(si, (si >= 0 && si < totalOutputSlots_) ? outputSlots_[si] : nullptr,
+                               dspGetCurrentDevice(), readStream);
     }
   }
   auto* execCtx = static_cast<PlanExecutionContext*>(activeExecutionContext());
@@ -3061,6 +3212,11 @@ Status NativeDynamicShapePlan::executeSlot(
       discardCachedSlotArray(slotIdx, cached, tag);
       return nullptr;
     }
+
+    // An empty output owns no storage, so a null DataBuffer is its normal
+    // state, not a freed one. The caller's shape check keeps it while the
+    // output stays empty and replaces it once the output grows.
+    if (db == nullptr && cached->lengthOf() == 0) return cached;
 
     // A freed/closed DataBuffer at a bound slot is an invariant violation.
     // Slots are immutable once bound; if the backing buffer was freed while
@@ -4014,6 +4170,7 @@ Status NativeDynamicShapePlan::executeSlot(
               dspSetCurrentDevice(altDeviceFrozen);
               status = platformExecuteSlot(slot, ctx);
             } catch (const std::exception& e2) {
+              safeSetErrorContext(1, e2.what());
               DSP_DIAG(EXECUTE,
                        "CAPACITY_SHIFT_EXEC RETRY FAILED [frozen-ctx]: slot %d on device %d: %s",
                        stepIdx, altDeviceFrozen, e2.what());
@@ -4030,6 +4187,7 @@ Status NativeDynamicShapePlan::executeSlot(
         dspFormatSlotExecContext(slot, ctx.fastpath_in().data(), slot.wiring.numInputs,
                                  ctx.fastpath_out().data(), slot.wiring.numOutputs,
                                  inputShapes, outputShapesStr, iArgsStr);
+        safeSetErrorContext(1, e.what());
         DSP_DIAG(EXECUTE,
                  "SLOT EXEC EXCEPTION [frozen-ctx]: slot %d (%s) exception='%s', "
                  "inputs=[%s] outputs=[%s] iArgs=[%s] execCount=%d",
@@ -4473,6 +4631,7 @@ Status NativeDynamicShapePlan::executeSlot(
     }
     if (hasPendingInternalControl) {
       void* executionStream = dspGetExecutionStream();
+      if (executionStream != nullptr) noteHostWait();
       if (executionStream != nullptr && !dspSynchronizeStream(executionStream)) {
         DSP_DIAG_SLOT(STREAM_SYNC, stepIdx,
             "VALUE_SHAPE_PRODUCER_SYNC_FAILED: slot=%d op=%s stream=%p exec=%d",
@@ -5089,12 +5248,14 @@ Status NativeDynamicShapePlan::executeSlot(
         auto& shapeHelper = ConstantShapeHelper::getInstance();
         auto* rawShape = const_cast<LongType*>(shapeList->at(i));
         // Preserve ARRAY_IS_VIEW for trait-declared view outputs so later
-        // logical materialization honors this shape's strides.
+        // logical materialization honors this shape's strides. Every other
+        // output owns its buffer and must not inherit an input view's strides.
         auto cached = i == 0 && slot.isViewCapableOp()
                           ? shapeHelper.bufferForShapeInfoWithView(rawShape)->primary()
-                          : shapeHelper.createFromExisting(rawShape);
+                          : sd::ops::ownedOutputShapeInfo(rawShape);
         outputShapes[i] = cached;
       } catch (const std::exception& e) {
+        safeSetErrorContext(1, e.what());
         DSP_DIAG_SLOT(SHAPE, stepIdx, "shape cache interning EXCEPTION at slot %d (%s) output[%d]: %s",
                   stepIdx, slot.ident.opName.c_str(), i, e.what());
         delete shapeList;
@@ -5824,6 +5985,25 @@ Status NativeDynamicShapePlan::executeSlot(
               DataTypeUtils::asString(cachedDt).c_str(),
               DataTypeUtils::asString(dt).c_str());
         }
+        // Runtime-sized outputs (OP_TRAIT_DYNAMIC_OUTPUT_SIZE) narrow their own shape after
+        // execution while the data buffer keeps the capacity the shape function asked for.
+        // Restore the inferred capacity shape before the reuse check so the slot keeps its
+        // buffer across steps instead of being discarded and reallocated.
+        if (slot.hasDynamicOutputSize() && cachedDt == dt &&
+            !shape::isEmpty(const_cast<LongType*>(shapeInfo)) && shape::length(shapeInfo) > 0 &&
+            !shape::equalsSoft(cachedShape, shapeInfo)) {
+          auto* cachedDb = cached->dataBuffer();
+          const size_t capacityBytes = static_cast<size_t>(shape::length(shapeInfo)) * DataTypeUtils::sizeOf(dt);
+          if (cachedDb != nullptr && capacityBytes <= cachedDb->getLenInBytes()) {
+            DSP_DIAG_SLOT(SHAPE, slotIdx,
+                "DYNAMIC_OUTPUT_REWIDEN: slot %d (%s) output %d restored from %lld to capacity %lld elements "
+                "(execCount=%d)",
+                slotIdx, slot.ident.opName.c_str(), i, static_cast<long long>(cached->lengthOf()),
+                static_cast<long long>(shape::length(shapeInfo)), executeCount_);
+            cached->setShapeInfo(const_cast<LongType*>(shapeInfo));
+            cachedShape = cached->shapeInfo();
+          }
+        }
         if (shape::equalsSoft(cachedShape, shapeInfo) &&
             cachedDt == dt) {
           // Buffer capacity guard: verify the cached DataBuffer is large enough
@@ -5990,6 +6170,7 @@ Status NativeDynamicShapePlan::executeSlot(
             maxDb->expand(maxBytes);
           }
         } catch (const std::exception& e) {
+          safeSetErrorContext(1, e.what());
           DSP_DIAG_SLOT(MEMORY, stepIdx, "max-allocation FAILED at slot %d (%s): %s",
                     stepIdx, slot.ident.opName.c_str(), e.what());
           // Fallback to original shape — use shapeInfo-preserving constructor
@@ -6094,6 +6275,7 @@ Status NativeDynamicShapePlan::executeSlot(
             if (out != nullptr) { delete out; out = nullptr; }
             out = new NDArray(const_cast<LongType*>(shapeInfo), dt, true);
           } catch (const std::exception& e2) {
+            safeSetErrorContext(1, e2.what());
             DSP_DIAG_SLOT(MEMORY, stepIdx,
                       "CAPACITY_SHIFT FAILED: slot %d output[%d] alt device %d: %s",
                       stepIdx, i, altDevice, e2.what());
@@ -6112,6 +6294,7 @@ Status NativeDynamicShapePlan::executeSlot(
           }
         }
       }
+      safeSetErrorContext(1, e.what());
       DSP_DIAG_SLOT(MEMORY, stepIdx, "output ALLOC EXCEPTION at slot %d (%s) output[%d]: %s",
                 stepIdx, slot.ident.opName.c_str(), i, e.what());
       dspPropagateSlotError(
@@ -6414,6 +6597,7 @@ Status NativeDynamicShapePlan::executeSlot(
       void* debugDefaultStream = dspGetLcDefaultStream();
       auto debugSync = [&](void* stream, const char* source) {
         if (stream == nullptr || dspStreamIsCapturing(stream)) return;
+        noteHostWait();  // debug+verbose fault localization only
         if (!dspSynchronizeStream(stream)) {
           char msg[512];
           snprintf(msg, sizeof(msg),
@@ -6463,6 +6647,7 @@ Status NativeDynamicShapePlan::executeSlot(
           dspSetCurrentDevice(altDevice);
           retryStatus = platformExecuteSlot(slot, ctx);
         } catch (const std::exception& e2) {
+          safeSetErrorContext(1, e2.what());
           DSP_DIAG(EXECUTE,
                    "CAPACITY_SHIFT_EXEC RETRY FAILED: slot %d on device %d: %s",
                    stepIdx, altDevice, e2.what());
@@ -6475,6 +6660,7 @@ Status NativeDynamicShapePlan::executeSlot(
       }
     }
     // Reshape failures and other exceptions land here — log with DSP_DIAG
+    safeSetErrorContext(1, e.what());
     std::string inputShapes, outputShapesStr, iArgsStr;
     dspFormatSlotExecContext(slot, inputs.data(), slot.wiring.numInputs,
                              outputs.data(), numActualOutputs,

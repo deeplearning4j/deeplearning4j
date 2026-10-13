@@ -57,9 +57,18 @@ class SD_LIB_EXPORT RandomGenerator {
 
   SD_INLINE SD_HOST void setSeed(int seed) { _nodeState._ulong = static_cast<uint64_t>(seed); }
   SD_INLINE SD_HOST void setSeed(uint64_t seed) { _nodeState._ulong = seed; }
+  // Node seed with the constructor's rule (0 maps to the default node state), usable on the
+  // device: a kernel that derives a stateless generator from a device-resident state (dropout's
+  // RandomGenerator(DROPOUT_ROOT_SEED, nodeState)) builds it from a host-made template plus this.
+  // Root state only (the node state is kept). The root never advances, so a device-side
+  // copy of another generator's state (randomStateAssign) carries its root to the host here.
+  SD_INLINE SD_HOST void setRootState(LongType rootState) { _rootState._long = rootState; }
+  SD_INLINE SD_HOST_DEVICE void setNodeSeed(LongType nodeSeed) {
+    _nodeState._long = (nodeSeed != 0) ? nodeSeed : 1298567341LL;
+  }
 
-  SD_INLINE SD_HOST_DEVICE LongType rootState() { return _rootState._long; }
-  SD_INLINE SD_HOST_DEVICE LongType nodeState() { return _nodeState._long; }
+  SD_INLINE SD_HOST_DEVICE LongType rootState() const { return _rootState._long; }
+  SD_INLINE SD_HOST_DEVICE LongType nodeState() const { return _nodeState._long; }
 
   SD_INLINE SD_HOST_DEVICE uint32_t xoroshiro32(uint64_t index);
   SD_INLINE SD_HOST_DEVICE uint64_t xoroshiro64(uint64_t index);

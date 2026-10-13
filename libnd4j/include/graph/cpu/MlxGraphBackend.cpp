@@ -25,6 +25,7 @@
 #include <graph/DspAnalysisUtils.h>
 #include <helpers/logger.h>
 #include <system/Environment.h>
+#include <system/common.h>
 
 #include <algorithm>
 #include <cctype>
@@ -72,6 +73,7 @@ bool MlxGraphBackend::isAvailable() const {
     DSP_DIAG(BACKEND, "MlxGraphBackend: Metal compute verified OK");
     available_ = true;
   } catch (...) {
+    safeSetErrorContext(1, "MlxGraphBackend: Metal availability verification failed");
     DSP_DIAG(BACKEND, "MlxGraphBackend: Metal not available (exception during verification)");
     available_ = false;
   }
@@ -103,6 +105,12 @@ bool MlxGraphBackend::canFuseSegment(NativeSlot* slots, int start, int end) {
                slots[i].ident.opName.c_str(), i);
       return false;
     }
+    std::string reason;
+    if (!MlxIRBuilder::isSlotContractSupported(slots[i], -1, &reason)) {
+      DSP_DIAG(BACKEND, "MlxGraphBackend::canFuseSegment: slot %d (op '%s') rejected: %s",
+               i, slots[i].ident.opName.c_str(), reason.c_str());
+      return false;
+    }
   }
 
   DSP_DIAG(SEGMENT, "MlxGraphBackend::canFuseSegment [%d-%d]: all %d ops mappable", start, end, segSize);
@@ -119,20 +127,21 @@ bool MlxGraphBackend::compileSegment(GraphSegment& seg, NativeSlot* slots,
   int startSlot = seg.def.startSlot;
   int endSlot = seg.def.endSlot;
 
-  // Check cache first
-  SegmentCacheKey key{startSlot, endSlot, shapeKey};
-  {
-    std::lock_guard<std::mutex> lock(cacheMtx_);
-    auto it = cache_.find(key);
-    if (it != cache_.end() && it->second.valid) {
-      DSP_DIAG(JIT, "MlxGraphBackend::compileSegment [%d-%d]: cache HIT (shapeKey=0x%llx)",
+  if (seg.compiledGraphBackendArtifactOwner == this &&
+      seg.compiledGraphBackendArtifactShapeKey == shapeKey &&
+      seg.compiledGraphBackendArtifact) {
+    auto existing = std::static_pointer_cast<CompiledSegment>(seg.compiledGraphBackendArtifact);
+    std::lock_guard<std::mutex> registryLock(cacheMtx_);
+    std::lock_guard<std::mutex> executionLock(*existing->executionMtx);
+    if (existing->valid) {
+      lastCompilationAudit_ = existing->compilationAudit;
+      DSP_DIAG(JIT, "MlxGraphBackend::compileSegment [%d-%d]: segment artifact HIT (shapeKey=0x%llx)",
                startSlot, endSlot, (long long)shapeKey);
-      lastCompilationAudit_ = it->second.compilationAudit;
       return true;
     }
   }
 
-  DSP_DIAG(COMPILE, "MlxGraphBackend::compileSegment [%d-%d]: cache MISS, compiling (shapeKey=0x%llx)",
+  DSP_DIAG(COMPILE, "MlxGraphBackend::compileSegment [%d-%d]: artifact MISS, compiling (shapeKey=0x%llx)",
            startSlot, endSlot, (long long)shapeKey);
 
   // Analyze the segment
@@ -146,54 +155,85 @@ bool MlxGraphBackend::compileSegment(GraphSegment& seg, NativeSlot* slots,
     return false;
   }
 
-  // Build MLX computation graph
-  auto mlxGraph = irBuilder_.buildGraph(slots, startSlot, endSlot, totalSlots,
-                                         externalInputs, numExternalInputs,
-                                         outputSlots, totalOutputSlots);
+  // Trial build: MLX infers result dtypes and shapes lazily, so every emitter
+  // and every framework output contract is checked here, before the segment is
+  // admitted. Nothing is evaluated.
+  MlxIRBuilder::MlxGraph trialGraph;
+  try {
+    trialGraph = irBuilder_.buildGraph(slots, startSlot, endSlot, totalSlots,
+                                       externalInputs, numExternalInputs,
+                                       outputSlots, totalOutputSlots);
+  } catch (const std::exception& e) {
+    DSP_DIAG(COMPILE, "MlxGraphBackend: building the MLX graph for segment [%d-%d] threw: %s",
+             startSlot, endSlot, e.what());
+    return false;
+  }
 
-  if (!mlxGraph.valid) {
+  if (!trialGraph.valid) {
     DSP_DIAG(COMPILE, "MlxGraphBackend: failed to build MLX graph for segment [%d-%d]",
               startSlot, endSlot);
     return false;
   }
 
-  // Build argument mapping
-  CompiledSegment compiled;
-  compiled.mlxGraph = std::move(mlxGraph);
-  compiled.shapeKey = shapeKey;
-  compiled.valid = true;
+  for (int si = startSlot; si <= endSlot; si++) {
+    for (int o = 0; o < slots[si].wiring.numOutputs; o++) {
+      const int outIdx = slots[si].wiring.outputSlotIndices[o];
+      auto it = trialGraph.outputArrays.find(outIdx);
+      if (it == trialGraph.outputArrays.end()) {
+        DSP_DIAG(COMPILE, "MlxGraphBackend: segment [%d-%d] slot %d output %d has no MLX result",
+                 startSlot, endSlot, si, outIdx);
+        return false;
+      }
+      NDArray* output = (outIdx >= 0 && outIdx < totalOutputSlots && outputSlots) ? outputSlots[outIdx] : nullptr;
+      std::string reason;
+      if (!MlxIRBuilder::matchesOutputContract(it->second, output, &reason)) {
+        DSP_DIAG(COMPILE, "MlxGraphBackend: segment [%d-%d] slot %d (op '%s') output %d rejected: %s",
+                 startSlot, endSlot, si, slots[si].ident.opName.c_str(), outIdx, reason.c_str());
+        return false;
+      }
+    }
+  }
+
+  auto compiled = std::make_shared<CompiledSegment>();
+  compiled->shapeKey = shapeKey;
+  compiled->valid = true;
+  compiled->totalSlots = totalSlots;
 
   // Reconstruct arg ordering via shared buildArgMappings() (GraphBackendCommon.h)
-  compiled.argMappings = buildArgMappings(
+  compiled->argMappings = buildArgMappings(
       slots, startSlot, endSlot,
       externalInputs, numExternalInputs,
       outputSlots, totalOutputSlots, totalSlots,
       MlxIRBuilder::computeExternallyVisibleOutputs);
 
-  // Build compilation audit
+  // Every slot passed admission and the trial build, so the whole segment is compiled.
   for (int i = startSlot; i <= endSlot; i++) {
     CompilationAuditEntry entry;
     entry.slotIndex = i;
     entry.opName = slots[i].ident.opName;
-    entry.wasCompiled = MlxIRBuilder::isMlxMappable(slots[i].ident.opName);
-    if (!entry.wasCompiled) {
-      entry.reason = "unsupported op category";
-    }
-    compiled.compilationAudit.push_back(entry);
+    entry.wasCompiled = true;
+    compiled->compilationAudit.push_back(entry);
   }
 
-  lastCompilationAudit_ = compiled.compilationAudit;
+  lastCompilationAudit_ = compiled->compilationAudit;
 
   DSP_DIAG(COMPILE, "MlxGraphBackend: compiled segment [%d-%d] with %d buffer args (%d ops fused)",
-            startSlot, endSlot, static_cast<int>(compiled.argMappings.size()),
+            startSlot, endSlot, static_cast<int>(compiled->argMappings.size()),
             endSlot - startSlot + 1);
 
-  // Cache the result
   {
-    std::lock_guard<std::mutex> lock(cacheMtx_);
-    cache_[key] = std::move(compiled);
+    std::lock_guard<std::mutex> registryLock(cacheMtx_);
+    compiledArtifacts_.erase(
+        std::remove_if(compiledArtifacts_.begin(), compiledArtifacts_.end(),
+                       [](const std::weak_ptr<CompiledSegment>& artifact) {
+                         return artifact.expired();
+                       }),
+        compiledArtifacts_.end());
+    compiledArtifacts_.push_back(compiled);
   }
-
+  seg.compilationAudit = compiled->compilationAudit;
+  seg.setCompiledGraphBackendArtifact(this, shapeKey, compiled);
+  seg.def.shapeKeyState.markCompiled(shapeKey);
   return true;
 }
 
@@ -203,6 +243,22 @@ Status MlxGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
                                         void* stream) {
   int startSlot = seg.def.startSlot;
   int endSlot = seg.def.endSlot;
+
+  if (seg.compiledGraphBackendArtifactOwner != this || !seg.compiledGraphBackendArtifact) {
+    DSP_DIAG(EXECUTE, "MlxGraphBackend::executeSegment [%d-%d]: no owned compiled artifact",
+             startSlot, endSlot);
+    return Status::BAD_GRAPH;
+  }
+  auto compiled = std::static_pointer_cast<CompiledSegment>(seg.compiledGraphBackendArtifact);
+  std::lock_guard<std::mutex> executionLock(*compiled->executionMtx);
+  if (!compiled->valid ||
+      compiled->shapeKey != seg.def.shapeKeyState.compiledShapeKey ||
+      seg.compiledGraphBackendArtifactShapeKey != compiled->shapeKey) {
+    DSP_DIAG(EXECUTE, "MlxGraphBackend::executeSegment [%d-%d]: stale compiled artifact",
+             startSlot, endSlot);
+    return Status::BAD_GRAPH;
+  }
+
   auto fail = [&](const std::string& reason) {
     const std::string message =
         reason + " [MLX segment " + std::to_string(startSlot) + "-" +
@@ -210,37 +266,30 @@ Status MlxGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
     safeSetErrorContext(static_cast<int>(Status::KERNEL_FAILURE), message.c_str());
     return Status::KERNEL_FAILURE;
   };
-  SegmentCacheKey key{startSlot, endSlot, seg.def.shapeKeyState.compiledShapeKey};
-
-  CompiledSegment* compiled = nullptr;
-  {
-    std::lock_guard<std::mutex> lock(cacheMtx_);
-    auto it = cache_.find(key);
-    if (it == cache_.end() || !it->second.valid) {
-      DSP_DIAG(EXECUTE, "MlxGraphBackend::executeSegment [%d-%d]: no compiled graph found", startSlot, endSlot);
-      return fail("compiled MLX graph is absent from the segment cache");
-    }
-    compiled = &it->second;
-  }
-
-  if (!compiled->mlxGraph.valid) {
-    DSP_DIAG(EXECUTE, "MlxGraphBackend::executeSegment [%d-%d]: graph invalid", startSlot, endSlot);
-    return fail("compiled MLX graph is invalid");
-  }
 
   DSP_DIAG(EXECUTE, "MlxGraphBackend::executeSegment [%d-%d]: executing MLX graph", startSlot, endSlot);
 
-  // For each output in the MLX graph, evaluate and copy back to NDArray
+  // Build from the current inputs: an MLX array copies its source buffer when
+  // constructed, so a graph built at compile time would replay compile-time data.
+  // Inputs are snapshotted before any output is written, so in-place outputs
+  // cannot feed back into later results.
   try {
-    for (auto& [outIdx, mlxArr] : compiled->mlxGraph.outputArrays) {
-      if (outIdx >= 0 && outIdx < totalOutputSlots && outputSlots && outputSlots[outIdx]) {
-        MlxIRBuilder::mlxArrayToNDArray(mlxArr, outputSlots[outIdx]);
+    auto graph = irBuilder_.buildGraph(slots, startSlot, endSlot, compiled->totalSlots,
+                                       externalInputs, numExternalInputs,
+                                       outputSlots, totalOutputSlots);
+    if (!graph.valid) return fail("MLX graph rebuild from the current inputs failed");
+
+    // Every framework slot output is materialized.
+    for (auto& [outIdx, mlxArr] : graph.outputArrays) {
+      if (outIdx < 0 || outIdx >= totalOutputSlots || !outputSlots || !outputSlots[outIdx]) {
+        return fail("framework output slot " + std::to_string(outIdx) + " is absent");
       }
+      MlxIRBuilder::mlxArrayToNDArray(mlxArr, outputSlots[outIdx]);
     }
   } catch (const std::exception& e) {
     DSP_DIAG(EXECUTE, "MlxGraphBackend: execution failed for segment [%d-%d]: %s",
               startSlot, endSlot, e.what());
-    return fail(std::string("MLX output evaluation/copyback threw: ") + e.what());
+    return fail(std::string("MLX graph build/evaluation/copyback threw: ") + e.what());
   }
 
   return Status::OK;
@@ -248,7 +297,10 @@ Status MlxGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
 
 void MlxGraphBackend::invalidateCache() {
   std::lock_guard<std::mutex> lock(cacheMtx_);
-  cache_.clear();
+  for (auto& weakArtifact : compiledArtifacts_) {
+    if (auto artifact = weakArtifact.lock()) artifact->invalidate();
+  }
+  compiledArtifacts_.clear();
 }
 
 std::vector<CompilationAuditEntry> MlxGraphBackend::getLastCompilationAudit() const {

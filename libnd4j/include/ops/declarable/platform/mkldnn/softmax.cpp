@@ -26,6 +26,7 @@
 #include <ops/declarable/OpRegistrator.h>
 #include <ops/declarable/PlatformHelper.h>
 #include <system/platform_boilerplate.h>
+#include <ops/declarable/helpers/cpu/SoftmaxNumerics.h>
 
 #include "mkldnnUtils.h"
 
@@ -130,8 +131,11 @@ PLATFORM_IMPL(softmax, ENGINE_ONEDNN) {
   REQUIRE_TRUE(rank <= 6, 0, "SOFTMAX_MKLDNN OP: the rank of input must be less or qual 6, but got rank = %i instead !",
                rank);
 
-  // mkldnnSoftMax
-  softmaxMKLDNN(input, output, dim);
+  helpers::softmaxnumerics::withReadableInput(input, output, [&](NDArray* readable) {
+    softmaxMKLDNN(readable, output, dim);
+    BUILD_SINGLE_SELECTOR(readable->dataType(), helpers::softmaxnumerics::rows,
+                          (readable, output, dim, false, true), SD_FLOAT_TYPES);
+  });
 
   return sd::Status::OK;
 }
@@ -211,33 +215,29 @@ static void softmaxBpMKLDNN(NDArray* x, NDArray* dLdz, NDArray* dLdx, const sd::
                                                           dLdx_mkl_md, dLdz_mkl_md, x_mkl_md, axis, op_ff_prim_desc);
 
   // arguments (memory buffers) necessary for calculations
-  std::unordered_map<int, dnnl::memory> argsbp, argsff;
+  std::unordered_map<int, dnnl::memory> argsbp;
 
   dnnl::stream stream(engine);
 
   // provide memory buffers and check whether reorder is required for forward
   // input
-  onednnUtils::loadDataToMklStream(*x, engine, stream, x_user_md, op_ff_prim_desc.src_desc(), argsff[DNNL_ARG_SRC]);
+  onednnUtils::loadDataToMklStream(*x, engine, stream, x_user_md, op_bp_prim_desc.dst_desc(), argsbp[DNNL_ARG_DST]);
 
   // dLdz
   onednnUtils::loadDataToMklStream(*dLdz, engine, stream, dLdz_user_md, op_bp_prim_desc.diff_dst_desc(),
                                    argsbp[DNNL_ARG_DIFF_DST]);
 
   // dLdx
-  auto dLdx_user_mem = onednnUtils::loadDataToMklStream(*dLdx, engine, stream, dLdx_user_md, op_ff_prim_desc.src_desc(),
-                                                        argsff[DNNL_ARG_DST]);
-
-  // check and arg set for backprob
-  argsbp[DNNL_ARG_DIFF_SRC] = argsff[DNNL_ARG_DST];
-  argsbp[DNNL_ARG_DST] = argsff[DNNL_ARG_DST];
+  auto dLdx_user_mem = onednnUtils::loadDataToMklStream(
+      *dLdx, engine, stream, dLdx_user_md, op_bp_prim_desc.diff_src_desc(), argsbp[DNNL_ARG_DIFF_SRC]);
 
 
   // run calculations backward
   dnnl::softmax_backward(op_bp_prim_desc).execute(stream, argsbp);
 
   // reorder outputs if necessary
-  if (op_ff_prim_desc.dst_desc() != dLdx_user_mem.get_desc())
-    dnnl::reorder(argsff[DNNL_ARG_DST], dLdx_user_mem).execute(stream, argsff[DNNL_ARG_DST], dLdx_user_mem);
+  if (op_bp_prim_desc.diff_src_desc() != dLdx_user_mem.get_desc())
+    dnnl::reorder(argsbp[DNNL_ARG_DIFF_SRC], dLdx_user_mem).execute(stream, argsbp[DNNL_ARG_DIFF_SRC], dLdx_user_mem);
 
   stream.wait();
 }
@@ -247,7 +247,6 @@ PLATFORM_IMPL(softmax_bp, ENGINE_ONEDNN) {
   auto dLdz = INPUT_VARIABLE(1);
   auto softmaxOutput = INPUT_VARIABLE(2);
   auto dLdx = OUTPUT_VARIABLE(0);
-  dLdx->assign(softmaxOutput);
 
   const sd::LongType rank = input->rankOf();
   const sd::LongType dLdzRank = dLdz->rankOf();
@@ -268,7 +267,7 @@ PLATFORM_IMPL(softmax_bp, ENGINE_ONEDNN) {
                rank, dLdzRank);
 
   // mkldnnSoftMax
-  softmaxBpMKLDNN(input, dLdz, dLdx, dim);
+  softmaxBpMKLDNN(softmaxOutput, dLdz, dLdx, dim);
 
   return sd::Status::OK;
 }
@@ -278,10 +277,16 @@ PLATFORM_CHECK(softmax_bp, ENGINE_ONEDNN) {
   auto dLdz = INPUT_VARIABLE(1);
   auto softmaxOutput = INPUT_VARIABLE(2);
   auto dLdx = OUTPUT_VARIABLE(0);
-  dLdx->assign(softmaxOutput);
 
+  // This library binding describes DST, DIFF_DST and DIFF_SRC with one storage type.
+  // Check all three before invocation; the op's generic mixed-type semantics are separate.
   Requirements req("ONEDNN SOFTMAX_BP OP");
-  req.expectFalse(makeInfoVariable(x->isEmpty(), IS_EMPTY_MSG_INPUT0), EXPECTED_FALSE) &&
+  req.expectTrue(makeInfoVariable(softmaxOutput != nullptr, "forward result exists"), EXPECTED_TRUE) &&
+      req.expectEq(makeInfoVariable(softmaxOutput->dataType(), TYPE_MSG_INPUT2), x->dataType()) &&
+      req.expectEq(makeInfoVariable(dLdx->dataType(), TYPE_MSG_OUTPUT), x->dataType()) &&
+      req.expectTrue(makeInfoVariable(softmaxOutput->isSameShapeStrict(*x) && dLdx->isSameShapeStrict(*x),
+                                      "forward result and gradient output shapes"), EXPECTED_TRUE) &&
+      req.expectFalse(makeInfoVariable(x->isEmpty(), IS_EMPTY_MSG_INPUT0), EXPECTED_FALSE) &&
       req.expectFalse(makeInfoVariable(dLdz->isEmpty(), IS_EMPTY_MSG_INPUT1), EXPECTED_FALSE) &&
       req.expectLess(makeInfoVariable(x->rankOf(), RANK_MSG_INPUT0), 7) &&
       req.expectEq(makeInfoVariable(x->rankOf(), RANK_MSG_INPUT0), makeInfoVariable(dLdz->rankOf(), RANK_MSG_INPUT1)) &&

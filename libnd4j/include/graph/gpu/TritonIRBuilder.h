@@ -190,20 +190,6 @@ class TritonIRBuilder {
                                        int* requestedOutputSlotIndices = nullptr,
                                        int numRequestedOutputs = 0);
 
-  /**
-   * Build a dedicated Triton MLIR module for matmul segments (MATMUL_2D / MATMUL_EPILOGUE).
-   *
-   * Creates a 2D tiled matmul kernel with K-loop using tt.dot.
-   * For MATMUL_EPILOGUE, element-wise ops after the matmul are fused into the
-   * same kernel (applied to the 2D tile before final store).
-   */
-  TritonIRModule buildMatmulModule(NativeSlot* slots, int startSlot, int endSlot,
-                                    int totalSlots,
-                                    NDArray** externalInputs, int numExternalInputs,
-                                    NDArray** outputSlots, int totalOutputSlots,
-                                    int* requestedOutputSlotIndices = nullptr,
-                                    int numRequestedOutputs = 0);
-
   // ── Analysis (TritonIRBuilder_analysis.cpp) ──
 
   // Determine optimal tile sizes based on op categories in the segment
@@ -233,8 +219,11 @@ class TritonIRBuilder {
 
   // ── Op emitters (TritonIRBuilder_emitters.cpp) ──
 
+ public:
   // Emit CUDA-native math and rounded-arithmetic semantics for replay paths
   // that must remain raw-bit identical to native slot-by-slot execution.
+  // Public so the file-local reduction emitters in TritonIRBuilder_module.cpp
+  // use the same libdevice entry points as the member emitters.
   static mlir::Value emitNativeCudaExp(mlir::OpBuilder& builder, mlir::Location loc,
                                        mlir::Value input);
   static mlir::Value emitNativeCudaLog(mlir::OpBuilder& builder, mlir::Location loc,
@@ -253,6 +242,7 @@ class TritonIRBuilder {
   static mlir::Value emitNativeCudaDiv(mlir::OpBuilder& builder, mlir::Location loc,
                                        mlir::Value lhs, mlir::Value rhs);
 
+ private:
   // Emit a binary element-wise op (add, sub, mul, div, min, max, activation backward)
   static mlir::Value emitBinaryElementwise(mlir::OpBuilder& builder, mlir::Location loc,
                                            const TritonOpMapping& mapping,
@@ -281,12 +271,6 @@ class TritonIRBuilder {
   static mlir::Value emitTernaryOp(mlir::OpBuilder& builder, mlir::Location loc,
                                    mlir::Value condition, mlir::Value trueVal,
                                    mlir::Value falseVal, int blockSize);
-
-  // Emit a reduction kernel pattern
-  static mlir::Value emitReductionOp(mlir::OpBuilder& builder, mlir::Location loc,
-                                     const std::string& opName,
-                                     mlir::Value input, int reductionAxis,
-                                     mlir::RankedTensorType outputType);
 
   // Emit a normalization kernel pattern (softmax, layer_norm, rms_norm)
   static mlir::Value emitNormalizationOp(mlir::OpBuilder& builder, mlir::Location loc,
@@ -326,22 +310,10 @@ class TritonIRBuilder {
                                   int M, int N, int K,
                                   int blockM, int blockN, int blockK);
 
-  // Emit a fused two-layer MLP kernel (FastVLA pattern):
-  //   out = tanh(ReLU(x @ W1 + b1) @ W2 + b2)
-  // Outer loop tiles over H (hidden dim) so the intermediate activation h1
-  // stays in registers. Inner K-loop accumulates x @ W1_tile. After each
-  // H-tile: add b1, apply ReLU, multiply by W2_tile into output accumulator.
-  // After all H-tiles: add b2, apply tanh.
-  // Inputs:  x [M, D], W1 [D, H], b1 [H], W2 [H, A], b2 [A]
-  // Output:  out [M, A]
-  // Grid:    (ceil(M/blockM), ceil(A/blockA)) — 2D
-  static void emitFusedTwoLayerMLPKernel(mlir::OpBuilder& builder, mlir::Location loc,
-                                          mlir::Value xPtr, mlir::Value w1Ptr,
-                                          mlir::Value b1Ptr, mlir::Value w2Ptr,
-                                          mlir::Value b2Ptr, mlir::Value outPtr,
-                                          int M, int D, int H, int A,
-                                          int blockM, int blockH, int blockK, int blockA);
-
+  // Dense C-order [M, K] @ [K, N] tile kernel; it ignores transposes, strides,
+  // batch and alpha/beta and has no caller. Matmul ranges lower through the
+  // per-element matmul section; a caller of this kernel must first admit only
+  // the dense untransposed alpha=1/beta=0 contract (ADR 0104 tile configs).
   static void emitMatmulKernel(mlir::OpBuilder& builder, mlir::Location loc,
                                mlir::Value aPtr, mlir::Value bPtr, mlir::Value cPtr,
                                int M, int N, int K,

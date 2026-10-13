@@ -97,7 +97,10 @@ SD_HOST static void scatterSimpleCopyCudaLauncher(
   dim3 launchDims = getLaunchDims("scatter_simple");
   scatterSimpleCopyCuda<T><<<launchDims.y, launchDims.x, launchDims.z, *stream>>>(
       vInput, vUpdates, indicesBuffer, tadShapeInfo, tadOffsets, numTads, tadLen);
-  sd::DebugHelper::checkErrorCode(const_cast<cudaStream_t*>(stream), "scatterSimpleCopy");
+  // capture-aware sticky launch-error check (checkErrorCode would synchronize the stream)
+  if (!DebugHelper::inGraphCapture(const_cast<cudaStream_t*>(stream))) {
+    DebugHelper::checkGlobalErrorCode("scatterSimpleCopy failed");
+  }
 }
 
 ///////////////////////////////////////////////////////////////////

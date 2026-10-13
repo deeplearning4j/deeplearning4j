@@ -99,6 +99,9 @@ public class CudaZeroHandler implements MemoryHandler {
 
     private final List<cublasHandle_t> cublasHandles = new ArrayList<>();
 
+    // Per-device count of cublasHandle_t wrappers created (see getBlasHandleWrapperCreations).
+    private final Map<Integer, AtomicLong> cublasHandleWrapperCreations = new ConcurrentHashMap<>();
+
     // Per-device context cache - each device has its own streams that must be used for operations on that device
     private final List<CudaContext> deviceContexts = new ArrayList<>();
     private final Object deviceContextLock = new Object();
@@ -938,6 +941,7 @@ public class CudaZeroHandler implements MemoryHandler {
                 // the existing Java object instead of allocating one per operation.
                 handle = new cublasHandle_t(nativeHandle);
                 cublasHandles.set(deviceId, handle);
+                countCublasHandleWrapperCreation(deviceId);
             }
 
             if (handle.isNull()) {
@@ -1103,12 +1107,23 @@ public class CudaZeroHandler implements MemoryHandler {
                     throw new ND4JIllegalStateException("cuBLAS handle is null for device " + deviceId);
                 }
                 cublasHandles.set(deviceId, new cublasHandle_t(nativeHandle));
+                countCublasHandleWrapperCreation(deviceId);
             }
 
             return cublasHandles.get(deviceId);
         } finally {
             lock.writeLock().unlock();
         }
+    }
+
+    private void countCublasHandleWrapperCreation(int deviceId) {
+        cublasHandleWrapperCreations.computeIfAbsent(deviceId, d -> new AtomicLong()).incrementAndGet();
+    }
+
+    @Override
+    public long getBlasHandleWrapperCreations(int deviceId) {
+        AtomicLong count = cublasHandleWrapperCreations.get(deviceId);
+        return count == null ? 0L : count.get();
     }
 
     @Override

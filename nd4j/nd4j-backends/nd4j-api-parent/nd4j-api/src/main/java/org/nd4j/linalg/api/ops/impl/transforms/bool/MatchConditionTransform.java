@@ -54,6 +54,9 @@ public class MatchConditionTransform extends BaseTransformBoolOp {
     public MatchConditionTransform(@NonNull INDArray x, @NonNull INDArray y, @NonNull INDArray z, @NonNull Condition condition) {
         this(x, z, Nd4j.EPS_THRESHOLD, condition);
         this.y = y;
+        // Pairwise MatchCondition compares against y, so it reads only {eps, mode};
+        // the unary layout {compare, eps, mode} would shift eps into the mode slot.
+        this.extraArgs = new Object[] {eps, mode.index};
     }
 
     public MatchConditionTransform(@NonNull INDArray x, @NonNull INDArray z, @NonNull Condition condition) {
@@ -76,6 +79,17 @@ public class MatchConditionTransform extends BaseTransformBoolOp {
 
     public MatchConditionTransform(INDArray x, double eps, @NonNull Condition condition) {
         this(x, null, eps, condition);
+    }
+
+    /**
+     * Compares x against {@code compare} using the condition's mode. Most conditions ignore
+     * {@link Condition#setValue}, so an explicit comparand has to travel with the op.
+     */
+    public static MatchConditionTransform against(@NonNull INDArray x, double compare, @NonNull Condition condition) {
+        MatchConditionTransform op = new MatchConditionTransform(x, null, Nd4j.EPS_THRESHOLD, condition);
+        op.compare = compare;
+        op.extraArgs = new Object[] {compare, op.eps, op.mode.index};
+        return op;
     }
 
     @Override

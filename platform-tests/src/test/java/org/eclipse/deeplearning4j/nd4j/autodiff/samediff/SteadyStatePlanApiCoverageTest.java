@@ -4,26 +4,31 @@
 package org.eclipse.deeplearning4j.nd4j.autodiff.samediff;
 
 import java.io.IOException;
-import java.lang.reflect.Method;
-import java.lang.reflect.Modifier;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
-import org.bytedeco.javacpp.Pointer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.nd4j.linalg.api.device.DeviceType;
+import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.nativeblas.MultiBackendNativeOpsHolder;
 import org.nd4j.nativeblas.NativeOps;
-import org.nd4j.nativeblas.OpaqueContext;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/** Source coverage for every preset, plus declaration checks without loading native libraries. */
+/**
+ * Source coverage for every preset (all rows, no native load), plus a live call into the steady-state
+ * entry of every NativeOps binding already loaded in this JVM.
+ */
 class SteadyStatePlanApiCoverageTest {
     private static final String BACKENDS = "nd4j/nd4j-backends/nd4j-backend-impls/";
     private static final String STEADY_STATE_DECLARATION =
@@ -134,30 +139,54 @@ class SteadyStatePlanApiCoverageTest {
     /**
      * Requires full CPU + bindings regeneration/install, then CUDA + bindings regeneration/install
      * when both artifacts are installed. Installing preset JARs alone cannot update this API.
-     * Keep getDeclaredMethod strict: inherited defaults must not hide stale installed bindings.
+     *
+     * <p>The NativeOps interface default throws UnsupportedOperationException, so calling the entry
+     * with a null plan proves the installed binding: only the real JNI override reaches the native
+     * executePlanContext, which reports "executeSteadyStatePlan: null plan handle" with status 1
+     * through the native error channel (cpu/NativeOps_dsp.cpp, cuda/NativeOps_dsp.cu,
+     * vulkan/NativeOps_dsp_plan.cpp). An inherited default or a stale installed binding fails here.
+     *
+     * <p>Coverage boundary: only bindings already loaded in this JVM can be called. The active backend
+     * ({@link Nd4j#getNativeOps()}) is always checked; when multi-backend mode is already enabled every
+     * backend it loaded is checked too. Discovery is deliberately NOT triggered here, so no extra native
+     * backend is loaded just for this check. BACKEND_ROWS whose binding is not loaded (for example
+     * Minimal, Hexagon, Metal or TPU on a CUDA run, and Minimal/Hexagon which the multi-backend registry
+     * never loads) are not dropped: their preset mapping, regenerated declaration and native owner are
+     * still asserted by {@link #everyNativeOpsPresetExposesSteadyState} and
+     * {@link #availableRegeneratedSourcesDeclareNativeInstanceOverride}.
      */
     @Test
-    void installedGeneratedBindingsDeclareNativeInstanceOverride() throws Exception {
-        int inspected = 0;
-        for (String[] row : BACKEND_ROWS) {
-            Class<?> binding;
-            try {
-                // initialize=false: declaration inspection is NOT hardware/runtime validation.
-                binding = Class.forName(row[3], false, getClass().getClassLoader());
-            } catch (ClassNotFoundException absentArtifact) {
-                // All absent artifacts are still covered by the source matrix above.
-                continue;
+    void loadedNativeOpsBindingsOverrideSteadyStateEntry() {
+        Map<String, NativeOps> live = new LinkedHashMap<>();
+        NativeOps active = Nd4j.getNativeOps();
+        live.put(active.getClass().getName(), active);
+        if (MultiBackendNativeOpsHolder.isMultiBackendEnabled()) {
+            MultiBackendNativeOpsHolder holder = MultiBackendNativeOpsHolder.getInstance();
+            for (DeviceType type : holder.getAvailableBackendTypes()) {
+                NativeOps ops = holder.getOpsForDeviceType(type);
+                live.putIfAbsent(ops.getClass().getName(), ops);
             }
-            Method method = binding.getDeclaredMethod("executeSteadyStatePlan",
-                    Pointer.class, OpaqueContext.class, Pointer.class);
-            assertTrue(NativeOps.class.isAssignableFrom(binding), row[3]);
-            assertEquals(int.class, method.getReturnType(), row[3]);
-            assertTrue(Modifier.isNative(method.getModifiers()), row[3]);
-            assertTrue(Modifier.isPublic(method.getModifiers()), row[3]);
-            assertFalse(Modifier.isStatic(method.getModifiers()), row[3]);
-            inspected++;
         }
-        assertTrue(inspected > 0, "The selected platform-tests backend must supply regenerated bindings");
+
+        for (Map.Entry<String, NativeOps> entry : live.entrySet()) {
+            String binding = entry.getKey();
+            NativeOps nativeOps = entry.getValue();
+            nativeOps.clearLastError();
+            try {
+                int status = assertDoesNotThrow(() -> nativeOps.executeSteadyStatePlan(null, null, null),
+                        "BINDING BLOCKER: " + binding
+                                + " inherits NativeOps.executeSteadyStatePlan rather than a real native override. "
+                                + "Regenerate and install the bindings so the JNI method reaches "
+                                + "NativeDynamicShapePlan::executeSteadyState.");
+                assertEquals(1, status, binding + ": native null-plan-handle status expected");
+                String error = nativeOps.lastErrorMessage();
+                assertTrue(error != null && error.contains("executeSteadyStatePlan: null plan handle"),
+                        binding + ": JavaCPP native override required: expected the native "
+                                + "null-plan-handle error, got " + error);
+            } finally {
+                nativeOps.clearLastError();
+            }
+        }
     }
 
     @Test

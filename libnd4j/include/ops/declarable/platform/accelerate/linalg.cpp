@@ -88,7 +88,7 @@ namespace platforms {
 // LU - LU Decomposition: A = P * L * U
 //==============================================================================
 
-PLATFORM_IMPL(lu, ENGINE_CPU) {
+PLATFORM_IMPL(lu, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto outputLU = OUTPUT_VARIABLE(0);
     auto outputP = OUTPUT_NULLIFIED(1);  // Permutation indices
@@ -124,7 +124,7 @@ PLATFORM_IMPL(lu, ENGINE_CPU) {
     return Status::OK;
 }
 
-PLATFORM_CHECK(lu, ENGINE_CPU) {
+PLATFORM_CHECK(lu, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto output = OUTPUT_VARIABLE(0);
 
@@ -134,14 +134,15 @@ PLATFORM_CHECK(lu, ENGINE_CPU) {
     reqs.expectTrue(accelerateUtils::isAccelerateSupported(input->dataType()), TYPE_MSG_INPUT0);
     reqs.expectTrue(input->rankOf() == 2, RANK_MSG_INPUT0);
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 //==============================================================================
 // CHOLESKY - Cholesky Decomposition: A = L * L^T (for positive definite)
 //==============================================================================
 
-PLATFORM_IMPL(cholesky, ENGINE_CPU) {
+PLATFORM_IMPL(cholesky, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto output = OUTPUT_VARIABLE(0);
 
@@ -181,7 +182,7 @@ PLATFORM_IMPL(cholesky, ENGINE_CPU) {
     return Status::OK;
 }
 
-PLATFORM_CHECK(cholesky, ENGINE_CPU) {
+PLATFORM_CHECK(cholesky, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto output = OUTPUT_VARIABLE(0);
 
@@ -192,14 +193,15 @@ PLATFORM_CHECK(cholesky, ENGINE_CPU) {
     reqs.expectTrue(input->rankOf() == 2, RANK_MSG_INPUT0);
     reqs.expectTrue(input->sizeAt(0) == input->sizeAt(1), "Input must be square matrix");
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 //==============================================================================
 // QR - QR Decomposition: A = Q * R
 //==============================================================================
 
-PLATFORM_IMPL(qr, ENGINE_CPU) {
+PLATFORM_IMPL(qr, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto outputQ = OUTPUT_VARIABLE(0);
     auto outputR = OUTPUT_VARIABLE(1);
@@ -300,7 +302,7 @@ PLATFORM_IMPL(qr, ENGINE_CPU) {
     return Status::OK;
 }
 
-PLATFORM_CHECK(qr, ENGINE_CPU) {
+PLATFORM_CHECK(qr, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
 
     Requirements reqs("QR ACCELERATE");
@@ -309,14 +311,15 @@ PLATFORM_CHECK(qr, ENGINE_CPU) {
     reqs.expectTrue(accelerateUtils::isAccelerateSupported(input->dataType()), TYPE_MSG_INPUT0);
     reqs.expectTrue(input->rankOf() == 2, RANK_MSG_INPUT0);
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 //==============================================================================
 // SVD - Singular Value Decomposition: A = U * S * V^T
 //==============================================================================
 
-PLATFORM_IMPL(svd, ENGINE_CPU) {
+PLATFORM_IMPL(svd, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
 
     // Check what outputs are requested
@@ -411,7 +414,7 @@ PLATFORM_IMPL(svd, ENGINE_CPU) {
     return Status::OK;
 }
 
-PLATFORM_CHECK(svd, ENGINE_CPU) {
+PLATFORM_CHECK(svd, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
 
     Requirements reqs("SVD ACCELERATE");
@@ -420,14 +423,15 @@ PLATFORM_CHECK(svd, ENGINE_CPU) {
     reqs.expectTrue(accelerateUtils::isAccelerateSupported(input->dataType()), TYPE_MSG_INPUT0);
     reqs.expectTrue(input->rankOf() == 2, RANK_MSG_INPUT0);
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 //==============================================================================
 // SOLVE - Linear System Solver: solve A * X = B for X
 //==============================================================================
 
-PLATFORM_IMPL(solve, ENGINE_CPU) {
+PLATFORM_IMPL(solve, ENGINE_ACCELERATE) {
     auto a = INPUT_VARIABLE(0);  // Coefficient matrix A
     auto b = INPUT_VARIABLE(1);  // Right-hand side B
     auto x = OUTPUT_VARIABLE(0); // Solution X
@@ -466,7 +470,7 @@ PLATFORM_IMPL(solve, ENGINE_CPU) {
     return Status::OK;
 }
 
-PLATFORM_CHECK(solve, ENGINE_CPU) {
+PLATFORM_CHECK(solve, ENGINE_ACCELERATE) {
     auto a = INPUT_VARIABLE(0);
     auto b = INPUT_VARIABLE(1);
 
@@ -478,14 +482,15 @@ PLATFORM_CHECK(solve, ENGINE_CPU) {
     reqs.expectTrue(a->rankOf() == 2, RANK_MSG_INPUT0);
     reqs.expectTrue(a->sizeAt(0) == a->sizeAt(1), "Coefficient matrix must be square");
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 //==============================================================================
 // MATRIX_INVERSE - Matrix Inverse via LU decomposition
 //==============================================================================
 
-PLATFORM_IMPL(matrix_inverse, ENGINE_CPU) {
+PLATFORM_IMPL(matrix_inverse, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto output = OUTPUT_VARIABLE(0);
 
@@ -534,7 +539,7 @@ PLATFORM_IMPL(matrix_inverse, ENGINE_CPU) {
     return Status::OK;
 }
 
-PLATFORM_CHECK(matrix_inverse, ENGINE_CPU) {
+PLATFORM_CHECK(matrix_inverse, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto output = OUTPUT_VARIABLE(0);
 
@@ -545,91 +550,19 @@ PLATFORM_CHECK(matrix_inverse, ENGINE_CPU) {
     reqs.expectTrue(input->rankOf() == 2, RANK_MSG_INPUT0);
     reqs.expectTrue(input->sizeAt(0) == input->sizeAt(1), "Input must be square matrix");
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 //==============================================================================
 // EIGVALSH - Eigenvalues of symmetric matrix
 //==============================================================================
 
-PLATFORM_IMPL(eigvalsh, ENGINE_CPU) {
-    auto input = INPUT_VARIABLE(0);
-    auto outputW = OUTPUT_VARIABLE(0);  // Eigenvalues
-    auto outputV = block.width() > 1 ? OUTPUT_VARIABLE(1) : nullptr;  // Eigenvectors (optional)
-
-    const __CLPK_integer n = static_cast<__CLPK_integer>(input->sizeAt(0));
-    const __CLPK_integer lda = n;
-    char jobz = outputV != nullptr ? 'V' : 'N';
-    char uplo = 'U';
-    __CLPK_integer info = 0;
-
-    // Copy input (LAPACK destroys it, but if we want eigenvectors, we need it)
-    std::vector<float> aCopyF;
-    std::vector<double> aCopyD;
-
-    if (input->dataType() == DataType::FLOAT32) {
-        aCopyF.resize(n * n);
-        std::memcpy(aCopyF.data(), input->buffer(), n * n * sizeof(float));
-
-        __CLPK_integer lwork = -1;
-        float workQuery;
-        ssyev_(&jobz, &uplo, &n, aCopyF.data(), &lda, outputW->bufferAsT<float>(),
-               &workQuery, &lwork, &info);
-
-        lwork = static_cast<__CLPK_integer>(workQuery);
-        std::vector<float> work(lwork);
-
-        ssyev_(&jobz, &uplo, &n, aCopyF.data(), &lda, outputW->bufferAsT<float>(),
-               work.data(), &lwork, &info);
-
-        if (outputV != nullptr) {
-            std::memcpy(outputV->buffer(), aCopyF.data(), n * n * sizeof(float));
-        }
-    } else if (input->dataType() == DataType::DOUBLE) {
-        aCopyD.resize(n * n);
-        std::memcpy(aCopyD.data(), input->buffer(), n * n * sizeof(double));
-
-        __CLPK_integer lwork = -1;
-        double workQuery;
-        dsyev_(&jobz, &uplo, &n, aCopyD.data(), &lda, outputW->bufferAsT<double>(),
-               &workQuery, &lwork, &info);
-
-        lwork = static_cast<__CLPK_integer>(workQuery);
-        std::vector<double> work(lwork);
-
-        dsyev_(&jobz, &uplo, &n, aCopyD.data(), &lda, outputW->bufferAsT<double>(),
-               work.data(), &lwork, &info);
-
-        if (outputV != nullptr) {
-            std::memcpy(outputV->buffer(), aCopyD.data(), n * n * sizeof(double));
-        }
-    }
-
-    if (info != 0) {
-        return Status::KERNEL_FAILURE;
-    }
-
-    return Status::OK;
-}
-
-PLATFORM_CHECK(eigvalsh, ENGINE_CPU) {
-    auto input = INPUT_VARIABLE(0);
-
-    Requirements reqs("EIGVALSH ACCELERATE");
-    accelerateUtils::checkAccelerateRequirements(reqs, block, input, nullptr);
-    reqs.expectTrue(accelerateUtils::isContiguous(*input), EWS_MSG_INPUT0);
-    reqs.expectTrue(accelerateUtils::isAccelerateSupported(input->dataType()), TYPE_MSG_INPUT0);
-    reqs.expectTrue(input->rankOf() == 2, RANK_MSG_INPUT0);
-    reqs.expectTrue(input->sizeAt(0) == input->sizeAt(1), "Input must be square matrix");
-
-    return reqs.ok();
-}
-
 //==============================================================================
 // MATRIX_DETERMINANT - Determinant via LU decomposition
 //==============================================================================
 
-PLATFORM_IMPL(matrix_determinant, ENGINE_CPU) {
+PLATFORM_IMPL(matrix_determinant, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto output = OUTPUT_VARIABLE(0);
 
@@ -681,7 +614,7 @@ PLATFORM_IMPL(matrix_determinant, ENGINE_CPU) {
     return Status::OK;
 }
 
-PLATFORM_CHECK(matrix_determinant, ENGINE_CPU) {
+PLATFORM_CHECK(matrix_determinant, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto output = OUTPUT_VARIABLE(0);
 
@@ -693,7 +626,8 @@ PLATFORM_CHECK(matrix_determinant, ENGINE_CPU) {
     reqs.expectTrue(input->sizeAt(0) == input->sizeAt(1), "Input must be square matrix");
     reqs.expectTrue(output->isScalar(), "Output must be scalar");
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 }  // namespace platforms

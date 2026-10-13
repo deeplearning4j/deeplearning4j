@@ -599,27 +599,55 @@ class ScopedCudaAllocationRequestTracking {
   bool active_ = true;
 };
 
-// cuFuncGetParamInfo (CUDA 12.4 driver) is the only way to learn how many
-// entries a captured node's kernelParams array holds: the array has one
-// pointer per kernel parameter and no terminator. Resolved through
-// cuGetProcAddress so this diagnostics-only query does not raise the minimum
-// driver libnd4jcuda loads against. nullptr = the driver lacks it.
-using DspFuncGetParamInfoFn = CUresult (CUDAAPI*)(CUfunction, size_t, size_t*, size_t*);
-
-static DspFuncGetParamInfoFn dspResolveFuncGetParamInfo() {
-#if defined(CUDA_VERSION) && CUDA_VERSION >= 12000
-  static const DspFuncGetParamInfoFn fn = [] {
-    void* pfn = nullptr;
-    CUdriverProcAddressQueryResult status = CU_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND;
-    if (cuGetProcAddress("cuFuncGetParamInfo", &pfn, 12040, CU_GET_PROC_ADDRESS_DEFAULT, &status) != CUDA_SUCCESS ||
-        status != CU_GET_PROC_ADDRESS_SUCCESS)
-      return static_cast<DspFuncGetParamInfoFn>(nullptr);
-    return reinterpret_cast<DspFuncGetParamInfoFn>(pfn);
-  }();
-  return fn;
-#else
-  return nullptr;
+static void auditCapturedKernelArguments(const sd::cuda::CudaGraphNodeInfo& node,
+                                        GraphBackend* backend, int deviceId, int groupId) {
+#if HAVE_TRITON
+  auto* triton = dynamic_cast<TritonGraphBackend*>(backend);
+  const auto abi = triton != nullptr
+      ? triton->getKernelParameterAudit(node.kernelFuncPtr, deviceId)
+      : TritonGraphBackend::KernelParameterAudit{};
+  if (abi.count >= 0) {
+    // kernelParams is not terminated. Its bounds and value types must come
+    // from the actual launch ABI, never an out-of-range CUDA API probe.
+    CUDA_KERNEL_NODE_PARAMS params{};
+    const auto status = cuGraphKernelNodeGetParams(
+        reinterpret_cast<CUgraphNode>(node.nodeHandle), &params);
+    if (status != CUDA_SUCCESS) {
+      DSP_DIAG(EXECUTE, "NODE_AUDIT: group=%d node[%zu] PARAM_QUERY_FAILED driverStatus=%d",
+               groupId, node.nodeIndex, static_cast<int>(status));
+      return;
+    }
+    DSP_DIAG(EXECUTE, "NODE_AUDIT: group=%d node[%zu] paramCount=%d source=launch-abi",
+             groupId, node.nodeIndex, abi.count);
+    if (params.kernelParams == nullptr) {
+      DSP_DIAG(EXECUTE, "NODE_AUDIT: group=%d node[%zu] PARAM_VALUES_UNAVAILABLE packed=%d",
+               groupId, node.nodeIndex, params.extra != nullptr ? 1 : 0);
+      return;
+    }
+    for (int p = 0; p < abi.count && p < 4; p++) {
+      if (params.kernelParams[p] == nullptr) continue;
+      if (abi.pointers[p] && abi.widths[p] == sizeof(void*)) {
+        void* value = nullptr;
+        memcpy(&value, params.kernelParams[p], sizeof(value));
+        DSP_DIAG(EXECUTE, "NODE_AUDIT: group=%d node[%zu] PARAM[%d] ptr=%p",
+                 groupId, node.nodeIndex, p, value);
+      } else if (!abi.pointers[p] && abi.widths[p] == sizeof(int32_t)) {
+        int32_t value = 0;
+        memcpy(&value, params.kernelParams[p], sizeof(value));
+        DSP_DIAG(EXECUTE, "NODE_AUDIT: group=%d node[%zu] PARAM[%d] i32=%d",
+                 groupId, node.nodeIndex, p, value);
+      } else {
+        DSP_DIAG(EXECUTE, "NODE_AUDIT: group=%d node[%zu] PARAM[%d] size=%zu (not decoded)",
+                 groupId, node.nodeIndex, p, abi.widths[p]);
+      }
+    }
+    return;
+  }
 #endif
+  // Opaque native/vendor launches still report names and geometry. No
+  // signature is guessed and no unbounded parameter array is dereferenced.
+  DSP_DIAG(EXECUTE, "NODE_AUDIT: group=%d node[%zu] PARAM_METADATA_UNAVAILABLE",
+           groupId, node.nodeIndex);
 }
 
 static bool instantiateAndStoreMergedCapture(
@@ -629,7 +657,13 @@ static bool instantiateAndStoreMergedCapture(
     ReplaySchedule& sched,
     int mergedGroupId, int startSlot, int endSlot,
     size_t nodeCount, size_t executionHeadroomBytes,
-    bool* captureHeadroomLimited, cudaStream_t cudaStr) {
+    bool* captureHeadroomLimited, cudaStream_t cudaStr, GraphBackend* backend) {
+
+  if (nativeHandle == nullptr || !nativeHandle->validateCaptureAudit()) {
+    DSP_DIAG(COMPILE, "%s: group=%d [%d-%d] has unverified captured-output coverage",
+             diagPrefix, mergedGroupId, startSlot, endSlot);
+    return false;
+  }
 
   // ── Node type breakdown ──────────────────────────────────────────────
   // Log the full graph composition so crashes are self-diagnosing.
@@ -727,88 +761,17 @@ static bool instantiateAndStoreMergedCapture(
         }
       }
     }
-    // ── per-node KERNEL/MEMCPY manifest (driver-API fallback for kernels) ──
+    // ── per-node KERNEL/MEMCPY manifest ──
     for (const auto& ni : nodeInfos) {
       if (ni.type == cudaGraphNodeTypeKernel) {
-        if (ni.kernelFuncPtr != nullptr) {
-          DSP_DIAG(EXECUTE,
-                   "NODE_AUDIT: group=%d node[%zu] KERNEL func=%p grid=%ux%ux%u block=%ux%ux%u "
-                   "sharedMem=%u name='%s'",
-                   mergedGroupId, ni.nodeIndex, ni.kernelFuncPtr,
-                   ni.gridX, ni.gridY, ni.gridZ,
-                   ni.blockX, ni.blockY, ni.blockZ,
-                   ni.sharedMemBytes, ni.kernelName.c_str());
-        } else {
-          // Driver-API fallback: the graph handle is a runtime graph, but the
-          // underlying CUgraphNode is interchangeable (same object under the
-          // hood); cuGraphKernelNodeGetParams works where the runtime flavor
-          // cannot validate the CUfunction's context.
-          CUDA_KERNEL_NODE_PARAMS dkp; memset(&dkp, 0, sizeof(dkp));
-          cudaGraphNode_t nodeCopy = ni.nodeHandle;  // opaque pointer, value-copy
-          CUresult drvRes = cuGraphKernelNodeGetParams(
-              reinterpret_cast<CUgraphNode>(nodeCopy), &dkp);
-          if (drvRes == CUDA_SUCCESS) {
-            // -1 = unknown (driver without cuFuncGetParamInfo, or a node that
-            // names its kernel through CUkernel instead of func).
-            const DspFuncGetParamInfoFn getParamInfo = dspResolveFuncGetParamInfo();
-            int paramCount = -1;
-            if (getParamInfo != nullptr && dkp.func != nullptr) {
-              size_t paramOffset = 0, paramSize = 0;
-              paramCount = 0;
-              while (paramCount < 4096 &&
-                     getParamInfo(dkp.func, paramCount, &paramOffset, &paramSize) == CUDA_SUCCESS)
-                paramCount++;
-            }
-            DSP_DIAG(EXECUTE,
-                     "NODE_AUDIT: group=%d node[%zu] KERNEL(driver) func=%p grid=%ux%ux%u "
-                     "block=%ux%ux%u sharedMem=%u paramCount=%d",
-                     mergedGroupId, ni.nodeIndex, (void*)dkp.func,
-                     dkp.gridDimX, dkp.gridDimY, dkp.gridDimZ,
-                     dkp.blockDimX, dkp.blockDimY, dkp.blockDimZ,
-                     dkp.sharedMemBytes, paramCount);
-            // Bake check: dereference the captured param VALUES (kernelParams is
-            // an array of pointers to the baked argument values). For indirect-
-            // args Triton kernels: [0]=argTable device ptr, [1]=n_elements i32,
-            // [2]=global scratch (null), [3]=profile (null). A baked n_elements
-            // differing from the live launch's, or a stale argTable pointer,
-            // directly explains replay-vs-live divergence. Only the first
-            // paramCount entries exist, and each value is read at its real size:
-            // entries past the end are unrelated heap words, and dereferencing
-            // one faulted the serving JVM (SIGSEGV) on a 1-parameter kernel.
-            if (dkp.kernelParams != nullptr) {
-              for (int p = 0; p < paramCount && p < 4; p++) {
-                size_t paramOffset = 0, paramSize = 0;
-                if (getParamInfo(dkp.func, p, &paramOffset, &paramSize) != CUDA_SUCCESS ||
-                    dkp.kernelParams[p] == nullptr)
-                  break;
-                if (paramSize == sizeof(int32_t)) {
-                  int32_t ival = 0;
-                  memcpy(&ival, dkp.kernelParams[p], sizeof(ival));
-                  DSP_DIAG(EXECUTE,
-                           "NODE_AUDIT: group=%d node[%zu] PARAM[%d] i32=%d",
-                           mergedGroupId, ni.nodeIndex, p, ival);
-                } else if (paramSize == sizeof(void*)) {
-                  void* pval = nullptr;
-                  memcpy(&pval, dkp.kernelParams[p], sizeof(pval));
-                  DSP_DIAG(EXECUTE,
-                           "NODE_AUDIT: group=%d node[%zu] PARAM[%d] ptr=%p",
-                           mergedGroupId, ni.nodeIndex, p, pval);
-                } else {
-                  DSP_DIAG(EXECUTE,
-                           "NODE_AUDIT: group=%d node[%zu] PARAM[%d] size=%zu (not decoded)",
-                           mergedGroupId, ni.nodeIndex, p, paramSize);
-                }
-              }
-            }
-          } else {
-            const char* drvErr = nullptr;
-            cuGetErrorString(drvRes, &drvErr);
-            DSP_DIAG(EXECUTE,
-                     "NODE_AUDIT: group=%d node[%zu] KERNEL UNREADABLE runtimeErr=98 driverErr=%d (%s)",
-                     mergedGroupId, ni.nodeIndex, static_cast<int>(drvRes),
-                     drvErr ? drvErr : "unknown");
-          }
-        }
+        DSP_DIAG(EXECUTE,
+                 "NODE_AUDIT: group=%d node[%zu] KERNEL(driver) func=%p grid=%ux%ux%u block=%ux%ux%u "
+                 "sharedMem=%u name='%s'",
+                 mergedGroupId, ni.nodeIndex, ni.kernelFuncPtr,
+                 ni.gridX, ni.gridY, ni.gridZ,
+                 ni.blockX, ni.blockY, ni.blockZ,
+                 ni.sharedMemBytes, ni.kernelName.c_str());
+        auditCapturedKernelArguments(ni, backend, nativeHandle->getDeviceId(), mergedGroupId);
       } else if (ni.type == cudaGraphNodeTypeMemcpy) {
         // H2D dst addresses map each arg-table node to its owning
         // CompiledKernel; a dst matching NO sub-kernel's argTableDevice
@@ -1735,6 +1698,16 @@ static bool isGapRangeCaptureSafe(NativeSlot* slots, int startSlot, int endSlot,
   int externalWorkspaceSlots = 0;
   int firstExternalWorkspaceSlot = -1;
   for (int s = startSlot; s <= endSlot; s++) {
+    // Host-readback / dynamic-output / host-loop slots read device data on the
+    // host mid-op: they must stay live gaps. isCapturable() also rejects them;
+    // this check runs first so the diagnostic names the actual cause.
+    if (slots[s].requiresLiveHostExecution()) {
+      DSP_DIAG(SEGMENT,
+               "isGapRangeCaptureSafe [%d-%d] UNSAFE: slot=%d op='%s' requires live host "
+               "execution (DYNAMIC_OUTPUT_SIZE|HOST_READBACK|NATIVE_HOST_LOOP)",
+               startSlot, endSlot, s, slots[s].ident.opName.c_str());
+      return false;
+    }
     if (!slots[s].isCapturable(mergeViews)) {
       DSP_DIAG(SEGMENT,
                "isGapRangeCaptureSafe [%d-%d] UNSAFE: slot=%d op='%s' isCapturable=false",
@@ -1747,14 +1720,6 @@ static bool isGapRangeCaptureSafe(NativeSlot* slots, int startSlot, int endSlot,
     // any changed graph-baked control values before replay.
     if (slots[s].aliasesInput() || slots[s].frozenConstantSlot()) continue;
     computeSlots++;
-
-    if (slots[s].hasDynamicOutputSize()) {
-      DSP_DIAG(SEGMENT,
-               "isGapRangeCaptureSafe [%d-%d] UNSAFE: slot=%d op='%s' has "
-               "OP_TRAIT_DYNAMIC_OUTPUT_SIZE",
-               startSlot, endSlot, s, slots[s].ident.opName.c_str());
-      return false;
-    }
 
     bool usesExternalWorkspace = slots[s].hasOpTrait(sd::ops::OP_TRAIT_EXTERNAL_WORKSPACE);
     if (slots[s].hasOpTrait(sd::ops::OP_TRAIT_ATTENTION)) {
@@ -2126,12 +2091,21 @@ Status NativeDynamicShapePlan::compositeReplay(
       auto* db = arr->dataBuffer();
       uint64_t h = 0xcbf29ce484222325ULL;  // FNV-1a offset basis
       if (db != nullptr) {
-        uintptr_t specialAddr = reinterpret_cast<uintptr_t>(db->special());
-        h ^= static_cast<uint64_t>(specialAddr);
+        // Content-identity key, not address: ensureAndSyncStagingBuffers keeps
+        // staging addresses stable for the plan's lifetime by design, so a
+        // steady-state KV cache that is updated in place (same address, same
+        // length, same isSpecialActual bi-actual state every step) previously
+        // fingerprinted identically every step regardless of whether the
+        // captured graph actually wrote new data — a permanent false positive.
+        // (contentGeneration(), lastWriteTick()) is the framework's dedicated
+        // per-content version key (see DataBuffer.h) and is bumped by
+        // tickWriteDevice()/writeSpecial() on every device write the replay
+        // performs on this buffer, so it changes exactly when the content does.
+        h ^= static_cast<uint64_t>(db->contentGeneration());
+        h *= 0x100000001b3ULL;
+        h ^= static_cast<uint64_t>(db->lastWriteTick());
         h *= 0x100000001b3ULL;
         h ^= static_cast<uint64_t>(arr->lengthOf());
-        h *= 0x100000001b3ULL;
-        h ^= static_cast<uint64_t>(db->isSpecialActual() ? 1 : 0);
         h *= 0x100000001b3ULL;
       }
       currentFingerprints[ei] = h;
@@ -2393,6 +2367,16 @@ Status NativeDynamicShapePlan::compositeReplay(
    auto* tritonBackend =
        dynamic_cast<TritonGraphBackend*>(seg.resolvedGraphBackend);
    if (tritonBackend != nullptr) {
+     // The re-recorded arg tables address the LIVE externals and the
+     // identity baseline is re-baked below: captured-copy writes not yet
+     // published would become unidentifiable. Publish them first.
+     const std::string prePublishError = publishDirtyReboundWritebacksBeforeCapture(
+         cudaStr, "composite arg-table re-record");
+     if (!prePublishError.empty()) {
+       return setGpuBackendFailureDetail(
+           seg, "composite replay seg[" + std::to_string(seg.def.startSlot) + "-" +
+                    std::to_string(seg.def.endSlot) + "]: " + prePublishError);
+     }
      auto refreshStatus = tritonBackend->refreshArgTablesForReplay(
          seg, effectiveExternals, numExt, outputSlots_, totalOutputSlots_, stream);
      if (refreshStatus != Status::OK) {
@@ -2405,6 +2389,13 @@ Status NativeDynamicShapePlan::compositeReplay(
      // Mark arg table as current — generation now matches, enabling fast-replay
      // on the next step without needing to recompute address hashes.
      seg.exec.markArgsCurrent();
+     // The refreshed arg tables now address the LIVE device-managed externals
+     // (KV/state caches), exactly as a recapture would. Re-baseline their
+     // identity on this device the same way: otherwise the staging identity
+     // check keeps comparing against the pre-refresh address and reports
+     // REBOUND on every later call - a full refresh copy into a captured
+     // address no island reads any more, plus a queued write-back.
+     recordManagedExtBakedAddrsForCapture(seg, effectiveExternals, numExt);
      // Legacy keys kept for diagnostic VERIFY checks
      seg.exec.recordReplayAddressKeys(
          computeSegmentInputAddrKey(seg, effectiveExternals, numExt),
@@ -2429,8 +2420,11 @@ Status NativeDynamicShapePlan::compositeReplay(
   {
     // Cache prezero targets after first compute — gap slot set and slot flags are
     // static once shapes are frozen. Only device pointers need refreshing, and those
-    // are stable in replay mode (no reallocation after freeze).
-    if (!gapPrezeroTargetsCached_) {
+    // are stable in replay mode (no reallocation after freeze). The cache lives in
+    // this segment's schedule: batchZeroEntries_ is plan-wide scratch that the next
+    // segment's collection (on another device, possibly) overwrites.
+    auto& targets = sched.gapPrezeroTargets;
+    if (!sched.gapPrezeroTargetsCached) {
       std::unordered_set<int> gapSlots;
       for (const auto& unit : sched.units) {
         if (unit.kind != REPLAY_UNIT_GAP) continue;
@@ -2440,39 +2434,47 @@ Status NativeDynamicShapePlan::compositeReplay(
       }
 
       collectBatchZeroTargets(gapSlots);
-      cachedGapPrezeroCount_ = static_cast<int>(batchZeroEntries_.size());
+      targets = batchZeroEntries_;
       if (!planLifecycle_.isSlotBySlot()) {
-        gapPrezeroTargetsCached_ = true;
-        DSP_DIAG(MEMORY, "compositeReplay: cached %d prezero targets (will skip recompute on subsequent steps)",
-                 cachedGapPrezeroCount_);
+        sched.gapPrezeroTargetsCached = true;
+        DSP_DIAG(MEMORY, "compositeReplay: cached %d prezero targets for seg=[%d-%d] "
+                 "(will skip recompute on subsequent steps)",
+                 static_cast<int>(targets.size()), seg.def.startSlot, seg.def.endSlot);
       }
     } else {
       // Fast path: refresh device pointers from cached output slot indices.
       // N19: Skip refresh entirely when pointers are stable — outputSlots_ addresses
       // don't change after pointer stabilization, so cached ptrs are still valid.
       if (!planLifecycle_.pointersStable()) {
-        for (int i = 0; i < cachedGapPrezeroCount_; i++) {
-          int outIdx = batchZeroEntries_[i].outputSlotIndex;
-          NDArray* cached = outputSlots_[outIdx];
+        for (auto& entry : targets) {
+          NDArray* cached = outputSlots_[entry.outputSlotIndex];
           if (cached != nullptr) {
-            batchZeroEntries_[i].ptr = cached->specialBuffer();
-            batchZeroEntries_[i].bytes = static_cast<int>(cached->dataBuffer()->getLenInBytes());
+            entry.ptr = cached->specialBuffer();
+            entry.bytes = static_cast<int>(cached->dataBuffer()->getLenInBytes());
           }
         }
       }
     }
 
-    int gapZeroCount = cachedGapPrezeroCount_;
+    int gapZeroCount = static_cast<int>(targets.size());
     if (gapZeroCount > 0) {
       DSP_DIAG_SEG(MEMORY, seg.def.startSlot,
                    "compositeReplay prezero seg=[%d-%d] stream=%p execCount=%d zeroTargets=%d cached=%d",
                    seg.def.startSlot, seg.def.endSlot, (void*)cudaStr, seg.exec.executionCount,
-                   gapZeroCount, (int)gapPrezeroTargetsCached_);
+                   gapZeroCount, (int)sched.gapPrezeroTargetsCached);
 
       if (gapZeroCount == 1) {
-        auto& entry = batchZeroEntries_[0];
+        auto& entry = targets[0];
         if (entry.ptr != nullptr && entry.bytes > 0) {
-          cudaMemsetAsync(entry.ptr, 0, entry.bytes, cudaStr);
+          // Checked here: an unchecked failure stays pending and is reported by
+          // whichever unrelated call reads the error next (unit-entry, 10-03).
+          const cudaError_t memsetErr = cudaMemsetAsync(entry.ptr, 0, entry.bytes, cudaStr);
+          if (memsetErr != cudaSuccess) {
+            DSP_THROW_CUDA(MEMORY, memsetErr,
+                           "compositeReplay prezero: cudaMemsetAsync failed for seg=[%d-%d] outIdx=%d bytes=%d stream=%p",
+                           seg.def.startSlot, seg.def.endSlot, entry.outputSlotIndex, entry.bytes,
+                           (void*)cudaStr);
+          }
         }
       } else {
         // Stack arrays avoid heap alloc/free per decode step (up to 128 entries).
@@ -2482,8 +2484,8 @@ Status NativeDynamicShapePlan::compositeReplay(
         void** dstPtrs = (gapZeroCount <= kStackCap) ? stackPtrs : new void*[gapZeroCount];
         size_t* sizes = (gapZeroCount <= kStackCap) ? stackSizes : new size_t[gapZeroCount];
         for (int i = 0; i < gapZeroCount; i++) {
-          dstPtrs[i] = batchZeroEntries_[i].ptr;
-          sizes[i] = static_cast<size_t>(batchZeroEntries_[i].bytes);
+          dstPtrs[i] = targets[i].ptr;
+          sizes[i] = static_cast<size_t>(targets[i].bytes);
         }
         launchBatchMemset(cudaStr, dstPtrs, sizes, gapZeroCount);
         if (gapZeroCount > kStackCap) { delete[] dstPtrs; delete[] sizes; }
@@ -2536,9 +2538,10 @@ Status NativeDynamicShapePlan::compositeReplay(
            seg.exec.executionCount);
 
   // ── Per-category timing accumulators (active when executionTimingEnabled_) ──
+  // Islands replay only inside merged groups, so there are no per-island counters.
   long long tMergedLaunchUs = 0, tMergedDirtyUs = 0, tGapExecUs = 0;
-  long long tIslandLaunchUs = 0, tIslandDirtyUs = 0, tArgRefreshUs = 0;
-  int nMergedLaunches = 0, nGapUnits = 0, nIslandLaunches = 0, nArgRefreshes = 0;
+  long long tArgRefreshUs = 0;
+  int nMergedLaunches = 0, nGapUnits = 0, nArgRefreshes = 0;
   int nExecSlots = 0, nTickSlots = 0, nBatchedGemmSlots = 0;
   long long tGapFastSlotUs = 0, tGapShapeAwareSlotUs = 0;
   int nGapFastSlots = 0, nGapShapeAwareSlots = 0;
@@ -2627,36 +2630,24 @@ Status NativeDynamicShapePlan::compositeReplay(
       int mgId = unit.mergedGroupId;
       if (mgId < 0 || mgId >= static_cast<int>(sched.mergedReplayHandles.size()) ||
           !sched.mergedReplayHandles[mgId] || !sched.mergedReplayHandles[mgId]->isReady()) {
-        int fallbackStart = unit.startSlot;
-        int fallbackEnd = unit.endSlot;
-        if (mgId >= 0 && mgId < static_cast<int>(sched.mergedGroupSlotRanges.size())) {
-          fallbackStart = sched.mergedGroupSlotRanges[mgId].minSlot;
-          fallbackEnd = sched.mergedGroupSlotRanges[mgId].maxSlot;
-        }
-        DSP_DIAG(EXECUTE,
-                 "MERGED_REPLAY: group %d handle not ready — executing full group "
-                 "range [%d-%d] slot-by-slot",
-                 mgId, fallbackStart, fallbackEnd);
-        // A merged handle represents the complete island+gap group. If it is
-        // unavailable, execute every slot in that full range in program order;
-        // running only the leader silently omits the group's other islands/gaps.
-        for (int s = fallbackStart; s <= fallbackEnd; s++) {
-          if (s < 0 || s >= numSlots_) continue;
-          auto slotStatus = executeSlot(s, effectiveExternals, numExt, stream);
-          if (slotStatus != Status::OK) {
-            DSP_DIAG(EXECUTE,
-                     "MERGED_REPLAY: fallback slot %d FAILED status=%s (%d)",
-                     s, statusName_gpu(slotStatus), static_cast<int>(slotStatus));
-            setGpuBackendFailureDetail(
-                seg, "merged replay fallback slot " + std::to_string(s) +
-                         " (" + slots_[s].ident.opName + ") returned " +
-                         statusName_gpu(slotStatus) + " (" +
-                         std::to_string(static_cast<int>(slotStatus)) + ")");
-            return slotStatus;
-          }
-        }
-        gapSlotsExecutedSinceArgCopy = true;
-        continue;
+        // Every caller admits this schedule only through hasCompositeHandles() /
+        // segmentHasReadyCompositeHandles(), which require each merged leader's
+        // handle to be ready, and nothing inside compositeReplay() invalidates a
+        // handle before this point. Reaching here is a lifecycle defect: running the
+        // group slot-by-slot would hide it as a silent replay-to-eager perf cliff.
+        DSP_DIAG(FALLBACK,
+                 "MERGED_REPLAY: group %d leader [%d-%d] has no ready replay handle "
+                 "(handles=%d) — failing closed",
+                 mgId, unit.startSlot, unit.endSlot,
+                 static_cast<int>(sched.mergedReplayHandles.size()));
+        SegmentLifecycle::markFailed(seg.exec, "merged_replay_handle_not_ready",
+                                     seg.def.startSlot, seg.def.endSlot);
+        return setGpuBackendFailureDetail(
+            seg, "composite replay reached merged group " + std::to_string(mgId) +
+                     " leader [" + std::to_string(unit.startSlot) + "-" +
+                     std::to_string(unit.endSlot) +
+                     "] without a ready replay handle; the replay-ready gate and "
+                     "schedule disagree");
       }
 
       DSP_DIAG(EXECUTE, "MERGED_REPLAY: group %d leader [%d-%d] launching",
@@ -2801,8 +2792,21 @@ Status NativeDynamicShapePlan::compositeReplay(
 #endif
       bool launchOk = sched.mergedReplayHandles[mgId]->replay(stream);
 #if HAVE_TRITON
-      if (auto* backend = dynamic_cast<TritonGraphBackend*>(seg.resolvedGraphBackend))
-        backend->recordArgumentSubmission(seg, stream);
+      if (auto* backend = dynamic_cast<TritonGraphBackend*>(seg.resolvedGraphBackend)) {
+        // This merged group's CUDA graph only captured the sub-kernels whose
+        // compiled range falls inside [minSlot, maxSlot] (see
+        // mergedGroupSlotRanges population below and MERGED_CAPTURE above) —
+        // scope the argument-submission event recording to that same range
+        // instead of the whole segment (see recordArgumentSubmission's
+        // comment for why the unscoped call was a ~40,000 cudaEventRecord/step
+        // host-time regression).
+        int argRangeMin = unit.startSlot, argRangeMax = unit.endSlot;
+        if (mgId < static_cast<int>(sched.mergedGroupSlotRanges.size())) {
+          argRangeMin = sched.mergedGroupSlotRanges[mgId].minSlot;
+          argRangeMax = sched.mergedGroupSlotRanges[mgId].maxSlot;
+        }
+        backend->recordArgumentSubmission(seg, stream, argRangeMin, argRangeMax);
+      }
 #endif
       checkReplayCudaError("merged-launch", unit.startSlot, unit.endSlot);
       long long mergedUnitUs = 0;  // per-unit ledger (G3): launch + fixup for this leader
@@ -3500,129 +3504,21 @@ Status NativeDynamicShapePlan::compositeReplay(
         sched.recordUnitPerf(static_cast<size_t>(&unit - sched.units.data()), geUs);
       }
 
-    } else {  // REPLAY_UNIT_TRITON_ISLAND (unmerged)
-      // ── Re-copy consolidated arg table if gap slots ran since the last H2D copy ──
-      // Gap slots (e.g., reshape/view) update outputSlots_[] pointers on the host side.
-      // The consolidated arg table H2D was done before gap execution, so the GPU copy
-      // has stale pointers for gap slot outputs. Re-refresh + re-copy ensures the
-      // island's Triton kernels read the updated pointers from the GPU arg table.
-      if (gapSlotsExecutedSinceArgCopy) {
-        auto tAR0 = executionTimingEnabled_ ? Clock::now() : Clock::time_point();
-#if HAVE_TRITON
-        auto* tritonBackend2 =
-            dynamic_cast<TritonGraphBackend*>(seg.resolvedGraphBackend);
-        if (tritonBackend2 != nullptr) {
-          auto refreshStatus = tritonBackend2->refreshArgTablesForReplay(
-              seg, effectiveExternals, numExt, outputSlots_, totalOutputSlots_, stream);
-          if (refreshStatus != Status::OK) {
-            seg.exec.markArgsStale();
-            DSP_DIAG(EXECUTE,
-                     "COMPOSITE_REPLAY: unmerged post-gap arg-table refresh failed "
-                     "status=%s (%d) seg[%d-%d] — aborting before next replay unit",
-                     statusName_gpu(refreshStatus), static_cast<int>(refreshStatus),
-                     seg.def.startSlot, seg.def.endSlot);
-            return refreshStatus;
-          }
-          tritonBackend2->copyConsolidatedArgTableToDevice(seg, stream);
-          DSP_DIAG(EXECUTE, "COMPOSITE_REPLAY: re-copied consolidated arg table after gap slots for seg[%d-%d]",
-                   seg.def.startSlot, seg.def.endSlot);
-        }
-#endif
-        if (executionTimingEnabled_) {
-          tArgRefreshUs += std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - tAR0).count();
-          nArgRefreshes++;
-        }
-        gapSlotsExecutedSinceArgCopy = false;
-      }
-
-      int idx = unit.islandIndex;
-      if (idx < 0 || idx >= static_cast<int>(sched.compositeReplayHandles.size()) ||
-          !sched.compositeReplayHandles[idx] || !sched.compositeReplayHandles[idx]->isReady()) {
-        // F2 (framework-proper): categorize this island-handle-not-ready degrade under the
-        // FALLBACK diagnostic category (was EXECUTE). The framework already counts events per
-        // category, so a SUSTAINED degrade (island never ready after freeze = permanent
-        // slot-by-slot perf cliff) surfaces natively as a high FALLBACK count in the plan
-        // report / JSON — no ad-hoc logging or counter. Enable DSP_DIAG=FALLBACK (or
-        // debug+verbose) for per-island detail.
-        DSP_DIAG(FALLBACK, "COMPOSITE_REPLAY: island %d handle not ready — executing slots [%d-%d] "
-                 "slot-by-slot (degraded; sustained = permanent slot-by-slot perf cliff)",
-                 idx, unit.startSlot, unit.endSlot);
-        // Fall back to slot-by-slot for this island's slots instead of failing.
-        // This handles the case where capture hasn't completed yet (e.g., after
-        // shape-drift recompilation or first frozen warmup).
-        for (int s = unit.startSlot; s <= unit.endSlot; s++) {
-          if (s < 0 || s >= numSlots_) continue;
-          auto slotStatus = executeSlot(s, effectiveExternals, numExt, stream);
-          if (slotStatus != Status::OK) {
-            DSP_DIAG(EXECUTE,
-                     "COMPOSITE_REPLAY: island fallback slot %d FAILED status=%s (%d)",
-                     s, statusName_gpu(slotStatus), static_cast<int>(slotStatus));
-            setGpuBackendFailureDetail(
-                seg, "composite replay island fallback slot " +
-                         std::to_string(s) + " (" + slots_[s].ident.opName +
-                         ") returned " + statusName_gpu(slotStatus) + " (" +
-                         std::to_string(static_cast<int>(slotStatus)) + ")");
-            return slotStatus;
-          }
-        }
-        gapSlotsExecutedSinceArgCopy = true;
-        DSP_DIAG(EXECUTE,
-                 "COMPOSITE_REPLAY: island %d [%d-%d] fallback slot-by-slot complete "
-                 "— gapSlotsExecutedSinceArgCopy=true (arg table refresh required before next island)",
-                 idx, unit.startSlot, unit.endSlot);
-        continue;
-      }
-
-      DSP_DIAG(EXECUTE, "COMPOSITE_REPLAY: island %d [%d-%d] launching", idx, unit.startSlot, unit.endSlot);
-
-      auto tIL0 = executionTimingEnabled_ ? Clock::now() : Clock::time_point();
-      bool launchOk = sched.compositeReplayHandles[idx]->replay(stream);
-#if HAVE_TRITON
-      if (auto* backend = dynamic_cast<TritonGraphBackend*>(seg.resolvedGraphBackend))
-        backend->recordArgumentSubmission(seg, stream);
-#endif
-      if (executionTimingEnabled_) {
-        long long ilUs = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - tIL0).count();
-        tIslandLaunchUs += ilUs;
-        nIslandLaunches++;
-        sched.recordUnitPerf(static_cast<size_t>(&unit - sched.units.data()), ilUs);
-      }
-      if (!launchOk) {
-        DSP_DIAG(EXECUTE, "COMPOSITE_REPLAY: island %d launch FAILED", idx);
-        return setGpuBackendFailureDetail(
-            seg, "composite replay island " + std::to_string(idx) + " launch failed");
-      }
-
-      // Mark island output slots as dirty + tick actuality in one pass.
-      // Use proper wiring.outputSlotIndices mapping (not step indices directly).
-      auto tID0 = executionTimingEnabled_ ? Clock::now() : Clock::time_point();
-      for (int stepIdx = unit.startSlot; stepIdx <= unit.endSlot; stepIdx++) {
-        if (stepIdx < 0 || stepIdx >= numSlots_) continue;
-        const NativeSlot& slot = slots_[stepIdx];
-        for (int o = 0; o < slot.wiring.numOutputs; o++) {
-          int outIdx = slot.wiring.outputSlotIndices[o];
-          if (outIdx < 0 || outIdx >= totalOutputSlots_) continue;
-          dirtySlotGenerations_[outIdx] = currentDirtyGeneration_;
-          NDArray* arr = outputSlots_[outIdx];
-          if (arr != nullptr && arr->dataBuffer() != nullptr && !arr->dataBuffer()->isClosed()) {
-            arr->tickWriteDevice();
-          }
-        }
-      }
-      if (executionTimingEnabled_) {
-        tIslandDirtyUs += std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - tID0).count();
-      }
-
-      // Cross-stream sync after island replay
-      {
-        auto* lcStream = LaunchContext::defaultContext()->getCudaStream();
-        cudaStream_t gapStream = lcStream ? *lcStream : nullptr;
-        if (gapStream != nullptr && gapStream != cudaStr) {
-          cudaEvent_t evt = reinterpret_cast<cudaEvent_t>(execCtx->crossStreamEvent);
-          cudaEventRecord(evt, cudaStr);
-          cudaStreamWaitEvent(gapStream, evt, 0);
-        }
-      }
+    } else {  // REPLAY_UNIT_TRITON_ISLAND without a merged group
+      // Composite capture tags every island as a merged-group leader or member, or
+      // aborts and clears every tag, so a replay-ready schedule never contains an
+      // untagged island. No per-island replay graph is ever recorded; executing the
+      // island slot-by-slot here would silently turn replay into eager execution.
+      DSP_DIAG(FALLBACK,
+               "COMPOSITE_REPLAY: island %d [%d-%d] has no merged replay group — failing closed",
+               unit.islandIndex, unit.startSlot, unit.endSlot);
+      SegmentLifecycle::markFailed(seg.exec, "composite_replay_unmerged_island",
+                                   seg.def.startSlot, seg.def.endSlot);
+      return setGpuBackendFailureDetail(
+          seg, "composite replay reached Triton island " + std::to_string(unit.islandIndex) +
+                   " [" + std::to_string(unit.startSlot) + "-" +
+                   std::to_string(unit.endSlot) +
+                   "] that composite capture never assigned to a merged replay group");
     }
   }
 
@@ -3642,18 +3538,15 @@ Status NativeDynamicShapePlan::compositeReplay(
     auto unitsUs = actTickUs - prezeroUs;
     DSP_DIAG(TIMING,
              "COMPOSITE_REPLAY_TIMING: total=%lldus prezero=%lldus units=%lldus "
-             "execCount=%d mergedGroups=%d islandsSched=%d islandsLaunched=%d "
+             "execCount=%d mergedGroups=%d "
              "BREAKDOWN: mergedLaunch=%lldus(%d) mergedDirty=%lldus gapExec=%lldus(%d) "
-             "islandLaunch=%lldus(%d) islandDirty=%lldus argRefresh=%lldus(%d) "
+             "argRefresh=%lldus(%d) "
              "GAP_SLOTS: exec=%d tick=%d bgemm=%d "
              "GAP_EXEC_PATHS: fast=%lldus(%d) shapeAware=%lldus(%d)",
              totalUs, prezeroUs, unitsUs, seg.exec.executionCount,
              static_cast<int>(sched.mergedReplayHandles.size()),
-             static_cast<int>(sched.compositeReplayHandles.size()),
-             nIslandLaunches,
              tMergedLaunchUs, nMergedLaunches, tMergedDirtyUs,
              tGapExecUs, nGapUnits,
-             tIslandLaunchUs, nIslandLaunches, tIslandDirtyUs,
              tArgRefreshUs, nArgRefreshes,
              nExecSlots, nTickSlots, nBatchedGemmSlots,
              tGapFastSlotUs, nGapFastSlots,
@@ -3709,11 +3602,11 @@ Status NativeDynamicShapePlan::compositeReplay(
 
   // Exit summary: total units replayed, breakdown by kind, no failures
   DSP_DIAG(EXECUTE,
-           "COMPOSITE_REPLAY_EXIT: seg[%d-%d] OK units=%d (merged=%d islands=%d gaps=%d) "
+           "COMPOSITE_REPLAY_EXIT: seg[%d-%d] OK units=%d (merged=%d gaps=%d) "
            "execCount=%d",
            seg.def.startSlot, seg.def.endSlot,
            static_cast<int>(sched.units.size()),
-           nMergedLaunches, nIslandLaunches, nGapUnits,
+           nMergedLaunches, nGapUnits,
            seg.exec.executionCount);
 
   // FORCE_RECAPTURE: invalidate after replay so next step re-captures
@@ -4577,6 +4470,24 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
                     "Replay handle creation failed — fix the root cause.",
                     seg.def.startSlot, seg.def.endSlot, deviceId);
     } else {
+      // Every capture this branch begins (merged island, monolithic Triton,
+      // native-only re-capture) bakes live addresses. A drifted in-place
+      // external's replayed writes still held only by an older captured copy
+      // are published first, before any capture TLS is installed (the copy
+      // and its write event must execute, not be recorded).
+      {
+        const std::string prePublishError =
+            publishDirtyReboundWritebacksBeforeCapture(ctx.cudaStr, "composite capture");
+        if (!prePublishError.empty()) {
+#if HAVE_TRITON
+          tritonOrderedRangeGuard.active = false;
+          TritonGraphBackend::clearOrderedRangeExecutor();
+#endif
+          setGpuBackendFailureDetail(seg, prePublishError);
+          DSP_THROW_SEG(COMPILE, seg.def.startSlot, "NativeDSP: capture of seg[%d-%d] blocked: %s",
+                        seg.def.startSlot, seg.def.endSlot, prePublishError.c_str());
+        }
+      }
       bindCaptureWorkspaceTls(seg.exec.replayHandle.get(), "composite_capture");
       clearCaptureScopedCachesTls("composite_capture");
 
@@ -4704,6 +4615,10 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
       // Enable via ND4J_TRITON_GRAPH_CTX_PUSH=1 for debugging.
       int tritonCaptureDevice = 0;
       cudaGetDevice(&tritonCaptureDevice);
+      // Segment reservation may choose a device different from the bind-time slot
+      // target. Preallocate its RNG copy before any island begins capture.
+      if (hasStatefulSlots_)
+        randomStatePrepareOnDevice(&planRandomState_, tritonCaptureDevice);
       CUcontext primaryCtx = nullptr;
       CUcontext prevCtx = nullptr;
       bool didPushCtx = pushPrimaryCtxIfConfigured(tritonCaptureDevice, &primaryCtx, &prevCtx);
@@ -4913,6 +4828,37 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
         }
       }
 
+#if HAVE_TRITON
+      // Reserve every module of this exact compiled segment before ANY capture
+      // begins. Holding only the kernel about to launch loses later kernels to
+      // preload/reload/other-plan sweeps under a small residency budget.
+      TritonGraphBackend::ModuleResidencyLease captureModuleLease(
+          ctx.tritonBackend != nullptr ? *ctx.tritonBackend : TritonGraphBackend::getInstance());
+      if (ctx.tritonBackend != nullptr && !ctx.nativeOnlyGraphCapture) {
+        const std::vector<SlotPhase> noDemotedSlots;
+        Status leaseStatus;
+        try {
+          leaseStatus = ctx.tritonBackend->leaseModulesForCapture(seg, slots_,
+              externalArrays, numExt, outputSlots_, totalOutputSlots_, captureModuleLease);
+        } catch (...) {
+          // Lease selection/reload can throw before the capture guard exists.
+          // Restore the already-established context/workspace through the same abort path.
+          abortCapture(seg, true, didPushCtx, tritonCaptureDevice,
+                       prevCaptureStream, noDemotedSlots, stream, true);
+          tritonOrderedRangeGuard.active = false;
+          TritonGraphBackend::clearOrderedRangeExecutor();
+          throw;
+        }
+        if (leaseStatus != Status::OK) {
+          abortCapture(seg, true, didPushCtx, tritonCaptureDevice,
+                       prevCaptureStream, noDemotedSlots, stream, true);
+          tritonOrderedRangeGuard.active = false;
+          TritonGraphBackend::clearOrderedRangeExecutor();
+          return leaseStatus;
+        }
+      }
+#endif
+
       // NOW set cuBLAS handle to capture stream — AFTER warmup completed.
       // During warmup, gap ops must use their default stream (gapStr) for cuBLAS.
       // Only during actual capture do we switch cuBLAS to tritonStr so GEMM nodes
@@ -4946,6 +4892,22 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
       // Save and restore frozenContextReady after capture so replay uses frozen fast path.
       std::vector<SlotPhase> savedSlotPhasesTriton;
       demoteFrozenSlotStates(slots_, seg.def.startSlot, seg.def.endSlot, savedSlotPhasesTriton);
+
+#if HAVE_TRITON
+      // Explicit success/abort paths consume TLS retains. Any other exit
+      // (including an exception after the locked handle snapshot) must discard
+      // capture and release them through the SAME existing abort lifecycle.
+      // Declared after the residency lease: abort/handle retirement runs first.
+      struct UntransferredCaptureModules {
+        std::function<void()> abort;
+        ~UntransferredCaptureModules() {
+          if (!tl_capturedModules.empty()) abort();
+        }
+      } untransferredCaptureModules{[&]() {
+        abortCapture(seg, true, didPushCtx, tritonCaptureDevice, prevCaptureStream,
+                     savedSlotPhasesTriton, stream);
+      }};
+#endif
 
       std::vector<std::pair<int, NDArray*>> savedExtForCapture;
       std::vector<std::pair<int, NDArray*>> savedSlotsForCapture;
@@ -5077,6 +5039,7 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
         // then tear down only capture-attempt state: retain compiled Triton
         // kernels, shape key, composite schedule, output buffers, and shared
         // workspaces for compiled direct execution.
+        noteHostWait();
         cudaError_t warmupSyncErr = cudaStreamSynchronize(ctx.cudaStr);
         cleanupCaptureTlsState(true, static_cast<void*>(prevCaptureStream));
         popPrimaryCtxIfPushed(didPushCtx, tritonCaptureDevice);
@@ -5277,6 +5240,7 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
            // recording only; falling through would execute stateful gaps twice.
            DSP_DIAG(COMPILE, "COMPOSITE_CAPTURE_DEFER: seg[%d-%d] another thread capturing, will retry next exec",
                     seg.def.startSlot, seg.def.endSlot);
+           noteHostWait();
            cudaError_t warmupSyncErr = cudaStreamSynchronize(ctx.cudaStr);
            cleanupCaptureTlsState(true, static_cast<void*>(prevCaptureStream));
            popPrimaryCtxIfPushed(didPushCtx, tritonCaptureDevice);
@@ -5474,8 +5438,9 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
                   // zero-length fast paths). Record actual node deltas so the merged
                   // replay tick only marks device-actual what the graph truly wrote.
                   if (mergedNativeHandle != nullptr) {
-                    mergedNativeHandle->recordSlotAudit(s, slots_[s].ident.opName,
-                                                        auditNodesBefore, ctx.cudaStr);
+                    mergedNativeHandle->recordAuditEntry(buildSlotCaptureAudit(
+                        s, auditNodesBefore, mergedNativeHandle->getNumNodesDuringCapture(ctx.cudaStr),
+                        effectiveExternalsForCapture, numExt, mergedNativeHandle->getCaptureAudit()));
                   }
                 }
 
@@ -5557,7 +5522,7 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
                  if (!instantiateAndStoreMergedCapture("MERGED_CAPTURE", mergedNativeHandle,
                          mergedHandle, sched, mergedGroupId, mergedStartSlot, mergedEndSlot,
                          nodeCount, seg.exec.peakWarmupAllocationBytes,
-                         &captureHeadroomLimited, ctx.cudaStr)) {
+                         &captureHeadroomLimited, ctx.cudaStr, ctx.backend)) {
                    allIslandsOk = false;
                    setCompositeCaptureFailureDetail(
                        "merged group=" + std::to_string(mergedGroupId) + " [" +
@@ -5850,7 +5815,7 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
                if (!instantiateAndStoreMergedCapture("MERGED_CAPTURE", mergedNativeHandle,
                        mergedHandle, sched, mergedGroupId, mergedStartSlot, mergedEndSlot,
                        nodeCount, seg.exec.peakWarmupAllocationBytes,
-                       &captureHeadroomLimited, ctx.cudaStr)) {
+                       &captureHeadroomLimited, ctx.cudaStr, ctx.backend)) {
                  DSP_DIAG(COMPILE, "COMPOSITE_CAPTURE_FAIL: instantiateAndStore FAILED group=%d [%d-%d] nodes=%zu",
                           mergedGroupId, mergedStartSlot, mergedEndSlot, nodeCount);
                  allIslandsOk = false;
@@ -5896,7 +5861,7 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
              if (!instantiateAndStoreMergedCapture("MERGED_CAPTURE_TAIL", mergedNativeHandle,
                      mergedHandle, sched, mergedGroupId, mergedStartSlot, mergedEndSlot,
                      nodeCount, seg.exec.peakWarmupAllocationBytes,
-                     &captureHeadroomLimited, ctx.cudaStr)) {
+                     &captureHeadroomLimited, ctx.cudaStr, ctx.backend)) {
                allIslandsOk = false;
                setCompositeCaptureFailureDetail(
                    "tail merged group=" + std::to_string(mergedGroupId) + " [" +
@@ -6068,11 +6033,15 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
            }
            if (!tl_capturedModules.empty() && !sched.mergedReplayHandles.empty() &&
                sched.mergedReplayHandles[0] != nullptr) {
-             for (auto* mod : tl_capturedModules) {
+             while (!tl_capturedModules.empty()) {
+               auto* mod = tl_capturedModules.back();
                DSP_DIAG(EXECUTE, "MERGED_CAPTURE: captured module=%p ownership -> mergedGroup[0]", mod);
                sched.mergedReplayHandles[0]->addCapturedModule(mod);
+               tl_capturedModules.pop_back();  // each successful transfer consumes exactly one retain
              }
            }
+           if (!tl_capturedModules.empty())
+             THROW_EXCEPTION("Triton captured modules have no merged replay handle owner");
            // A live-gap-only schedule never starts CUDA capture, so no replay
            // handle can own the pinned capture workspace. Free it immediately.
            // Captured island schedules transfer that ownership to their handle.
@@ -6143,6 +6112,7 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
            // we must NOT fall through to slot-by-slot — it would SIGSEGV.
            // Sync the stream to surface any pending async errors, then check.
            {
+             noteHostWait();
              cudaError_t syncErr = cudaStreamSynchronize(ctx.cudaStr);
              cudaError_t stickyErr = cudaGetLastError();
              if (syncErr == cudaErrorIllegalAddress || stickyErr == cudaErrorIllegalAddress) {
@@ -6369,9 +6339,9 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
               if (s < 0 || s >= numSlots_) continue;
               bool backendCapturedSlot = true;
 #if HAVE_TRITON
-              // Ordered-range monolithic capture skips native gap units. Attribute
-              // those slots as zero-node so replay fixup executes them live instead
-              // of falsely marking their never-written device buffers actual.
+              // Preserve explicit live-gap ownership: a compiled range may not claim
+              // writes for a native unit it did not record. Handle validation rejects
+              // an invalid monolithic mixed representation before its first launch.
               for (const auto& unit : seg.exec.compositeReplaySchedule.units) {
                 if (unit.kind == REPLAY_UNIT_GAP &&
                     s >= unit.startSlot && s <= unit.endSlot) {
@@ -6382,9 +6352,7 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
 #endif
               handle->recordSlotAudit(s, slots_[s].ident.opName,
                                       monolithicAuditNodesBefore,
-                                      backendCapturedSlot
-                                          ? monolithicAuditNodesAfter
-                                          : monolithicAuditNodesBefore);
+                                      backendCapturedSlot ? monolithicAuditNodesAfter : monolithicAuditNodesBefore);
             }
           }
         }
@@ -6583,6 +6551,9 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
                   }
                 }
                 if (allOutputsPopulated) {
+                  const size_t nodes = handle->getNumNodesDuringCapture(ctx.cudaStr);
+                  handle->recordAuditEntry(buildSlotCaptureAudit(
+                      s, nodes, nodes, effectiveExternalsForCapture, numExt, handle->getCaptureAudit()));
                   frozenSkipped++;
                   continue;
                 }
@@ -6602,6 +6573,9 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
                 // view slot (reshape of a non-contiguous permute) whose output
                 // buffer was recycled from an in-graph producer's output would
                 // otherwise replay stale/clobbered values indefinitely.
+                const size_t nodes = handle->getNumNodesDuringCapture(ctx.cudaStr);
+                handle->recordAuditEntry(buildSlotCaptureAudit(
+                    s, nodes, nodes, effectiveExternalsForCapture, numExt, handle->getCaptureAudit()));
                 excludedViewSlots.push_back(s);
                 continue;
               }
@@ -6632,8 +6606,9 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
               }
               // Per-slot audit entry (task #53): 0 contributed nodes →
               // host-only → the fixup re-executes instead of ticking.
-              handle->recordSlotAudit(s, slots_[s].ident.opName,
-                                      auditNodesBefore, ctx.cudaStr);
+              handle->recordAuditEntry(buildSlotCaptureAudit(
+                  s, auditNodesBefore, handle->getNumNodesDuringCapture(ctx.cudaStr),
+                  effectiveExternalsForCapture, numExt, handle->getCaptureAudit()));
               {
                 if (probeCaptureStatusAlways(ctx.cudaStr, s, "AFTER_NATIVE_SLOT",
                                              slots_[s].ident.opName.c_str())) {
@@ -6946,12 +6921,17 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
             }
           }
 
-          // Not OOM or retries exhausted — permanent failure
-          // Use the actual error stored by the handle, not cudaGetLastError() which
-          // was already cleared at line 4342 before instantiation.
-          int actualInstErr = cudaReplayForOom ? cudaReplayForOom->getLastInstantiateError() : 0;
-          cudaError_t reportErr = actualInstErr != 0
-                                  ? static_cast<cudaError_t>(actualInstErr)
+          // Not OOM or retries exhausted — permanent failure.
+          // Report the step that actually failed with the error the handle saved:
+          // endCapture and instantiate each clear the sticky error, so
+          // cudaGetLastError() here is cudaSuccess or unrelated.
+          const char* failedStep = !endOk ? "endCapture" : "instantiate";
+          int actualErr = 0;
+          if (cudaReplayForOom != nullptr)
+            actualErr = !endOk ? cudaReplayForOom->getLastCaptureError()
+                               : cudaReplayForOom->getLastInstantiateError();
+          cudaError_t reportErr = actualErr != 0
+                                  ? static_cast<cudaError_t>(actualErr)
                                   : cudaGetLastError();
           abortCapture(seg, true, didPushCtx, tritonCaptureDevice,
                       prevCaptureStream, savedSlotPhasesTriton, stream);
@@ -6960,11 +6940,23 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
           tritonOrderedRangeGuard.active = false;
           TritonGraphBackend::clearOrderedRangeExecutor();
 #endif
-          return reportCaptureError(this, seg, "instantiate", reportErr, deviceId);
+          return reportCaptureError(this, seg, failedStep, reportErr, deviceId);
         }
 
         // POST-INSTANTIATE MEMORY CHECK removed: the validation launch immediately
         // below will reveal if the graph is usable. No speculative memory gate needed.
+
+        // Coverage belongs to the newly built handle and must pass before its first launch.
+        if (!handle->validateCaptureAudit()) {
+          abortCapture(seg, true, didPushCtx, tritonCaptureDevice,
+                       prevCaptureStream, savedSlotPhasesTriton, stream);
+#if HAVE_TRITON
+          tritonOrderedRangeGuard.active = false;
+          TritonGraphBackend::clearOrderedRangeExecutor();
+#endif
+          return setGpuBackendFailureDetail(
+              seg, "CUDA capture handle has unverified output coverage before launch");
+        }
 
         // Graph instantiated — launch to validate the graph is not corrupted.
         // Warmup results are restored from savedWarmupOutputSlots below regardless.
@@ -7342,6 +7334,19 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
         }
         DSP_DIAG(MEMORY, "preserved %zu pinned host ptrs for Triton graph replay",
                  seg.exec.replayHandle->getCapturedHostPtrs().size());
+        // The capture's module retains (one per module baked into this graph,
+        // taken at launch by executeSingleKernel) move to the handle that owns
+        // the graph: its destruction releases them, which is what unpins the
+        // modules for the residency LRU. Without this transfer the retains
+        // outlived the graph and pinned the modules forever.
+        while (!tl_capturedModules.empty()) {
+          auto* mod = tl_capturedModules.back();
+          seg.exec.replayHandle->addCapturedModule(mod);
+          tl_capturedModules.pop_back();
+        }
+        DSP_DIAG(MEMORY, "preserved %zu captured modules for Triton graph replay",
+                 seg.exec.replayHandle->getCapturedModules().size());
+        tl_capturedModules.clear();
         cleanupCaptureTlsState(false, static_cast<void*>(prevCaptureStream));  // false = ptrs moved
       } else {
         cleanupCaptureTlsState(true, static_cast<void*>(prevCaptureStream));   // true = free ptrs
@@ -7871,8 +7876,9 @@ Status NativeDynamicShapePlan::executeSegmentWithGpuGraph(
           auto* db = outputSlots_[srcIdx]->dataBuffer();
           if (db == nullptr || !db->isValid()) {
             outputSlots_[srcIdx] = nullptr;
-            if (srcIdx < numSlots_ && slots_[srcIdx].slotPhase.isSealed() && slots_[srcIdx].slotPhase.isConstant) {
-              slots_[srcIdx].slotPhase.isConstant = false;  // PRIMARY: demote constant → sealed
+            if (producerOp >= 0 && slots_[producerOp].slotPhase.isSealed() &&
+                slots_[producerOp].slotPhase.isConstant) {
+              slots_[producerOp].slotPhase.isConstant = false;  // PRIMARY: demote constant → sealed
             }
           }
         }

@@ -154,13 +154,15 @@ using PlatformUInt64 = sd::PlatformUInt64;
 /*
 * @brief type related Macrosses to help with template instantiations.
 *
-*  To restrict certain types one should define SD_SELECTIVE_TYPES and desired types using HAS_${TYPENAME}
-*  where ${TYPENAME} is a type name written in capital letters:
-*    #define SD_SELECTIVE_TYPES
+*  To restrict certain types one should define SD_SELECTIVE_TYPES to 1 and desired types using HAS_${TYPENAME}
+*  where ${TYPENAME} is a type name written in capital letters. config.h always defines
+*  SD_SELECTIVE_TYPES (0 or 1, #cmakedefine01), so test it with
+*  `defined(SD_SELECTIVE_TYPES) && SD_SELECTIVE_TYPES`, never a bare defined()/#ifdef:
+*    #define SD_SELECTIVE_TYPES 1
 *    #define HAS_FLOAT
 *    #define HAS_INT8
 *    // and et cetera
-*    For gcc as compiler args: -DSD_SELECTIVE_TYPES -DHAS_FLOAT -DHAS_INT8
+*    For gcc as compiler args: -DSD_SELECTIVE_TYPES=1 -DHAS_FLOAT -DHAS_INT8
 *
 *  Some types are grouped for the template usages.
 *  For example:
@@ -224,7 +226,7 @@ using PlatformUInt64 = sd::PlatformUInt64;
 #define WARN(exp) ("WARNING: " exp)
 #endif
 
-#if defined(SD_ALL_TYPES_ENABLED) || !defined(SD_SELECTIVE_TYPES)
+#if defined(SD_ALL_TYPES_ENABLED) || !(defined(SD_SELECTIVE_TYPES) && SD_SELECTIVE_TYPES)
 #define HAS_BFLOAT16 1
 #define HAS_BOOL 1
 #define HAS_DOUBLE 1

@@ -73,16 +73,31 @@ SD_BACKEND_ROOT_INLINE_NAMESPACE_END
 //   ALG        - dnnl::algorithm::eltwise_*
 //   ALPHA_EXPR - expression yielding the alpha param (may reference `block`)
 //   BETA_EXPR  - expression yielding the beta param
-#define DEFINE_MKLDNN_ELTWISE_FWD(OPNAME, DISPLAY, ALG, ALPHA_EXPR, BETA_EXPR)                          \
-  PLATFORM_IMPL(OPNAME, ENGINE_ONEDNN) {                                                                   \
+#define DEFINE_MKLDNN_ELTWISE_FWD(OPNAME, DISPLAY, ALG, ALPHA_EXPR, BETA_EXPR) \
+  DEFINE_MKLDNN_ELTWISE_FWD_BODY(PLATFORM_IMPL, PLATFORM_CHECK, OPNAME, DISPLAY, ALG, ALPHA_EXPR, BETA_EXPR, (void)0)
+// Typed legacy transform (PLATFORM_TRANSFORM_{SAME,FLOAT,STRICT}) whose oneDNN kernel equals the
+// native functor over the whole domain its CHECK admits.
+#define DEFINE_MKLDNN_LEGACY_ELTWISE_FWD(FAMILY, OPNAME, DISPLAY, ALG, ALPHA_EXPR, BETA_EXPR)                     \
+  DEFINE_MKLDNN_ELTWISE_FWD_BODY(PLATFORM_##FAMILY##_IMPL, PLATFORM_##FAMILY##_CHECK, OPNAME, DISPLAY, ALG,       \
+                                 ALPHA_EXPR, BETA_EXPR, (void)0)
+// Typed legacy transform whose oneDNN kernel matches the native functor on the bulk of the domain
+// but not at the edges the native functor defines (sd_exp clamp, p_log zero, NaN): FIXUP is one
+// statement run after the primitive, with `input`/`output` in scope -- a legacyedges::fixupEdges
+// call that recomputes exactly the untrusted elements natively (legacy_transform_edges.h).
+#define DEFINE_MKLDNN_LEGACY_ELTWISE_FWD_FIXUP(FAMILY, OPNAME, DISPLAY, ALG, ALPHA_EXPR, BETA_EXPR, FIXUP)        \
+  DEFINE_MKLDNN_ELTWISE_FWD_BODY(PLATFORM_##FAMILY##_IMPL, PLATFORM_##FAMILY##_CHECK, OPNAME, DISPLAY, ALG,       \
+                                 ALPHA_EXPR, BETA_EXPR, FIXUP)
+#define DEFINE_MKLDNN_ELTWISE_FWD_BODY(IMPL, CHECK, OPNAME, DISPLAY, ALG, ALPHA_EXPR, BETA_EXPR, FIXUP)                   \
+  IMPL(OPNAME, ENGINE_ONEDNN) {                                                                           \
     auto input = INPUT_VARIABLE(0);                                                                     \
     auto output = OUTPUT_VARIABLE(0);                                                                   \
     const sd::LongType rank = input->rankOf();                                                          \
     REQUIRE_TRUE(rank <= 6, 0, DISPLAY "_MKLDNN OP: the rank of input must be <= 6, but got %i", rank); \
     sd::onednnUtils::eltwiseFwdMKLDNN(input, output, ALG, (ALPHA_EXPR), (BETA_EXPR));                   \
+    FIXUP;                                                                                              \
     return sd::Status::OK;                                                                              \
   }                                                                                                     \
-  PLATFORM_CHECK(OPNAME, ENGINE_ONEDNN) {                                                                  \
+  CHECK(OPNAME, ENGINE_ONEDNN) {                                                                          \
     auto x = INPUT_VARIABLE(0);                                                                         \
     auto z = OUTPUT_VARIABLE(0);                                                                        \
     Requirements req("ONEDNN " DISPLAY " OP");                                                          \

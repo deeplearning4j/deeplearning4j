@@ -206,27 +206,20 @@ public class DspMultiPlanShapeSwitchTest {
         }
     }
 
-    private static Object readExecutorField(
-            DynamicShapePlanExecutor executor, String fieldName) throws Exception {
-        java.lang.reflect.Field field = DynamicShapePlanExecutor.class.getDeclaredField(fieldName);
-        field.setAccessible(true);
-        return field.get(executor);
-    }
-
     /**
      * Every wrapper installed in the persistent native context must have the exact same Java
      * wrapper retained strongly. Retaining another wrapper around the same INDArray does not work:
      * each OpaqueNDArray owns a distinct native NDArray object.
      */
-    private static void assertPlaceholderContextRefsRetained(
-            SameDiff sd, String phase) throws Exception {
+    private static void assertPlaceholderContextRefsRetained(SameDiff sd, String phase) {
         InferenceSession session = sd.getOrCreateSession();
         DynamicShapePlanExecutor executor = session.getDynamicShapePlanExecutor();
         assertNotNull(executor, phase + ": missing DSP executor");
 
-        Object[] cached = (Object[]) readExecutorField(executor, "cachedInputOpaques");
-        Object[] retained = (Object[]) readExecutorField(executor, "contextInputRefs");
-        boolean[] placeholders = (boolean[]) readExecutorField(executor, "inputIsPlaceholder");
+        // Shallow snapshots preserve wrapper identity, so the == check below is unchanged.
+        OpaqueNDArray[] cached = executor.getCachedInputOpaquesSnapshot();
+        OpaqueNDArray[] retained = executor.getContextInputRefsSnapshot();
+        boolean[] placeholders = executor.getInputIsPlaceholderSnapshot();
         assertNotNull(cached, phase + ": missing frozen wrapper cache");
         assertNotNull(retained, phase + ": native context has no strong wrapper references");
         assertNotNull(placeholders, phase + ": missing placeholder classification");
@@ -1144,31 +1137,34 @@ public class DspMultiPlanShapeSwitchTest {
         Map<String, INDArray> ph = new LinkedHashMap<>();
         ph.put("input", input1);
 
+        float[] w1 = sd.getVariable("w1").getArr().data().asFloat();
+        float[] w2 = sd.getVariable("w2").getArr().data().asFloat();
+
         for (int step = 0; step < warmupSteps; step++) {
             input1.assign(Nd4j.randn(DataType.FLOAT, 1, dim));
-            sd.output(ph, "output");
+            INDArray result = sd.output(ph, "output").get("output");
+            assertFixedDecodeReference(input1, w1, w2, result, "page 1 step " + step);
         }
 
-        int stableAfterPage1 = DspPlanAssertions.getPointersStable(sd);
         log.info("After page 1 ({} steps): pointersStable={}",
-                warmupSteps, stableAfterPage1);
+                warmupSteps, DspPlanAssertions.getPointersStable(sd));
 
-        // If page 1 can't reach stability, skip the negative test — the backend
-        // may not support pointer tracking for this graph.
-        if (stableAfterPage1 != 1) {
-            log.warn("Skipping negative test: page 1 never reached pointer stability " +
-                    "(may be backend-specific). stableAfterPage1={}", stableAfterPage1);
-            return;
-        }
+        // Page 1 is the exact warm-up of TEST 8 (same graph, same configureDsp, same step
+        // count, same reused input array). Reaching pointer stability there is the plan
+        // contract, so it is asserted here as well rather than treated as optional.
+        DspPlanAssertions.assertPointersStable(sd,
+                "Page 1 after " + warmupSteps + " steps with a reused input array");
 
         // Page 2: create FRESH array — this is the bug pattern
         INDArray input2 = Nd4j.randn(DataType.FLOAT, 1, dim);
         Map<String, INDArray> ph2 = new LinkedHashMap<>();
         ph2.put("input", input2);
 
-        // Execute with the new array — pointers change
+        // Execute with the new array — pointers change. Whatever the plan does about
+        // stability, every output must still be correct for the fresh input.
         for (int step = 0; step < postSteps; step++) {
-            sd.output(ph2, "output");
+            INDArray result = sd.output(ph2, "output").get("output");
+            assertFixedDecodeReference(input2, w1, w2, result, "fresh-array page 2 step " + step);
         }
 
         int stableAfterPage2 = DspPlanAssertions.getPointersStable(sd);

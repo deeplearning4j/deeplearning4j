@@ -30,12 +30,12 @@ namespace platforms {
 
 //////////////////////////////////////////////////////////////////////////
 // ThresholdedReLU: f(x) = x if x > theta, else 0
-PLATFORM_IMPL(thresholded_relu, ENGINE_CPU) {
+PLATFORM_IMPL(thresholdedrelu, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 
-  // Get threshold parameter (default 1.0)
-  float theta = 1.0f;
+  // Match generic/nn/activations/thresholdedrelu.cpp: the omitted threshold is zero.
+  float theta = 0.0f;
   if (block.numT() > 0) theta = T_ARG(0);
 
   auto inInfo = getArmTensorInfo(*input, Arm_DataLayout::UNKNOWN);
@@ -88,9 +88,14 @@ PLATFORM_IMPL(thresholded_relu, ENGINE_CPU) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(thresholded_relu, ENGINE_CPU) {
+PLATFORM_CHECK(thresholdedrelu, ENGINE_ARM) {
+  if (block.width() != 1) return false;
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
+  if (input->isEmpty() || output->isEmpty() || input->rankOf() == 0 || output->rankOf() == 0 ||
+      !input->isSameShape(output) || input->hasPaddedBuffer() || output->hasPaddedBuffer() ||
+      !shape::strideDescendingCAscendingF(input->shapeInfo()) ||
+      !shape::strideDescendingCAscendingF(output->shapeInfo())) return false;
 
   Requirements req("ARMCOMPUTE THRESHOLDED_RELU OP");
   req.expectEq(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT), DataType::FLOAT32) &&

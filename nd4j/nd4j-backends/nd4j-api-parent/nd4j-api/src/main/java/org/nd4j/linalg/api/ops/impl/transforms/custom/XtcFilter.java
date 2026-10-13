@@ -41,6 +41,8 @@ import java.util.List;
  *
  * Input:
  *   0: logits [vocabSize] or [batch, vocabSize]
+ *   1: optional token mask ({@link #withTokenMask}): INT32 packed allow-bits [ceil(V/32)] or
+ *      [batch, ceil(V/32)]; cleared tokens are masked before the filter
  *
  * Output:
  *   0: filtered logits (same shape and type as input)
@@ -51,11 +53,17 @@ import java.util.List;
  *
  * Int args:
  *   0: seed
+ *   1..: optional decode-policy tail {@code [minNewTokens, generatedOffset, stopCount, stopIds...]}
+ *        ({@link #withStopTokenSuppression}): stop ids masked before the filter while
+ *        {@code generatedOffset < minNewTokens}.
  *
  * Adam Gibson
  */
 @NoArgsConstructor
 public class XtcFilter extends DynamicCustomOp {
+
+    /** Int args the op itself takes before the optional decode-policy tail: seed. */
+    public static final int BASE_IARGS = 1;
 
     @Getter private double xtcProbability = 0.0;
     @Getter private double xtcThreshold = 0.1;
@@ -77,6 +85,41 @@ public class XtcFilter extends DynamicCustomOp {
         this.seed = seed;
         addTArgument(xtcProbability, xtcThreshold);
         addIArgument(seed);
+    }
+
+    /** SameDiff constructor with the optional token mask as input 1 (see {@link #withTokenMask}). */
+    public XtcFilter(SameDiff sameDiff, SDVariable logits, SDVariable tokenMask,
+                     double xtcProbability, double xtcThreshold, long seed) {
+        super(null, sameDiff, new SDVariable[]{logits, tokenMask}, false);
+        this.xtcProbability = xtcProbability;
+        this.xtcThreshold = xtcThreshold;
+        this.seed = seed;
+        addTArgument(xtcProbability, xtcThreshold);
+        addIArgument(seed);
+    }
+
+    /**
+     * Attach the native min-new-tokens stop-token suppression to this op (see
+     * {@link TokenSample#withStopTokenSuppression}); the stop ids are masked before the filter.
+     * Call once, right after construction.
+     *
+     * @return this op
+     */
+    public XtcFilter withStopTokenSuppression(int minNewTokens, int generatedTokenOffset,
+                                              long... stopTokenIds) {
+        TokenSample.appendStopTokenSuppression(this, BASE_IARGS, minNewTokens, generatedTokenOffset, stopTokenIds);
+        return this;
+    }
+
+    /**
+     * Attach the optional token mask (input 1, see {@link TokenSample#withTokenMask}): cleared
+     * tokens are masked before the filter, fused with the input copy.
+     *
+     * @return this op
+     */
+    public XtcFilter withTokenMask(INDArray tokenMask) {
+        TokenSample.appendTokenMask(this, 1, tokenMask);
+        return this;
     }
 
     @Override

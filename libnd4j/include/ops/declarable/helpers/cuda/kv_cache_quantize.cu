@@ -83,11 +83,12 @@ SD_KERNEL void kvCacheQuantizeInt8Kernel(
         int8_t* quantRow = quantized + quantOffsets[row];
 
         // Pass 1: absmax. blockAllReduceMax hands the row max to every thread and ends with a
-        // barrier, so the scratch is free for the next row.
+        // barrier, so the scratch is free for the next row. sd_max(a, b) is a > b ? a : b, so the
+        // element goes first: a NaN element keeps threadMax, as on the CPU path.
         AccT threadMax = static_cast<AccT>(0);
         for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
-            threadMax = sd::math::sd_max<AccT>(threadMax,
-                                               sd::math::sd_abs<AccT, AccT>(static_cast<AccT>(inputRow[i * inputStride])));
+            threadMax = sd::math::sd_max<AccT>(sd::math::sd_abs<AccT, AccT>(static_cast<AccT>(inputRow[i * inputStride])),
+                                               threadMax);
         }
         const AccT rowMax = sd::device::blockAllReduceMax(threadMax, reduceScratch);
 
@@ -116,6 +117,8 @@ SD_KERNEL void kvCacheQuantizeInt8Kernel(
 //////////////////////////////////////////////////////////////////////////////
 // INT8 dequantize: output = quantized * scale
 //////////////////////////////////////////////////////////////////////////////
+// ADR 0107 V2 ROW-INLINE: null `scales` = each quantized row is rowLen+4 unit-stride int8 elements
+// whose trailing 4 bytes hold the row's float32 scale (the layout kvCacheQuantizeInt8Kernel writes).
 template <typename T>
 SD_KERNEL void kvCacheDequantizeInt8Kernel(
     const int8_t* quantized, const LongType* quantOffsets, const LongType quantStride,
@@ -127,7 +130,14 @@ SD_KERNEL void kvCacheDequantizeInt8Kernel(
     for (LongType row = blockIdx.x; row < numRows; row += gridDim.x) {
         const int8_t* quantRow = quantized + quantOffsets[row];
         T* outputRow = output + outputOffsets[row];
-        const AccT scale = static_cast<AccT>(scales[kvRowScaleOffset(scalesShapeInfo, row)]);
+        float storedScale;
+        if (scales != nullptr) {
+            storedScale = scales[kvRowScaleOffset(scalesShapeInfo, row)];
+        } else {
+            // The inline slot starts rowLen bytes into the row, which is not float-aligned in general.
+            memcpy(&storedScale, quantRow + rowLen, sizeof(float));
+        }
+        const AccT scale = static_cast<AccT>(storedScale);
 
         for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
             outputRow[i * outputStride] = static_cast<T>(static_cast<AccT>(quantRow[i * quantStride]) * scale);
@@ -155,11 +165,12 @@ SD_KERNEL void kvCacheQuantizeInt4Kernel(
         const T* inputRow = input + inputOffsets[row];
         uint8_t* quantRow = quantized + quantOffsets[row];
 
-        // Pass 1: absmax, broadcast to every thread (the reduction ends with a barrier).
+        // Pass 1: absmax, broadcast to every thread (the reduction ends with a barrier). The
+        // element goes first so a NaN element keeps threadMax, as on the CPU path.
         AccT threadMax = static_cast<AccT>(0);
         for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
-            threadMax = sd::math::sd_max<AccT>(threadMax,
-                                               sd::math::sd_abs<AccT, AccT>(static_cast<AccT>(inputRow[i * inputStride])));
+            threadMax = sd::math::sd_max<AccT>(sd::math::sd_abs<AccT, AccT>(static_cast<AccT>(inputRow[i * inputStride])),
+                                               threadMax);
         }
         const AccT rowMax = sd::device::blockAllReduceMax(threadMax, reduceScratch);
 
@@ -266,6 +277,8 @@ static void validateKvQuantFormat(const KVQuantFormat format, const char* messag
 //////////////////////////////////////////////////////////////////////////////
 void kvCacheQuantize(NDArray* input, NDArray* quantized, NDArray* scales,
                      int quantFormat, LaunchContext* context) {
+    // The header defaults the context to nullptr: resolve it, never dereference a null stream.
+    if (context == nullptr) context = LaunchContext::defaultContext();
     const auto format = static_cast<KVQuantFormat>(quantFormat);
     validateKvQuantFormat(format, "kvCacheQuantize: unsupported quantization format");
 
@@ -295,14 +308,15 @@ void kvCacheQuantize(NDArray* input, NDArray* quantized, NDArray* scales,
     float* scalesBuf = inlineScale ? nullptr : reinterpret_cast<float*>(scales->specialBuffer());
     const LongType* scalesShapeInfo = inlineScale ? nullptr : scales->specialShapeInfo();
 
+    cudaStream_t* stream = context->getCudaStream();
     BUILD_SINGLE_SELECTOR(input->dataType(), kvCacheQuantizeLauncher,
-                          (launchDims, context->getCudaStream(), format == KVQuantFormat::INT4,
+                          (launchDims, stream, format == KVQuantFormat::INT4,
                            input->specialBuffer(), inRows->specialOffsets(), input->strideAt(-1),
                            quantized->specialBuffer(), quantRows->specialOffsets(), quantized->strideAt(-1),
                            scalesBuf, scalesShapeInfo, numRows, rowLen),
                           SD_FLOAT_TYPES);
 
-    DebugHelper::checkGlobalErrorCode("kvCacheQuantize failed");
+    if (!DebugHelper::inGraphCapture(stream)) DebugHelper::checkGlobalErrorCode("kvCacheQuantize failed");
     if (inlineScale) {
         NDArray::registerSpecialUse({quantized}, {input});
     } else {
@@ -315,8 +329,15 @@ void kvCacheQuantize(NDArray* input, NDArray* quantized, NDArray* scales,
 //////////////////////////////////////////////////////////////////////////////
 void kvCacheDequantize(NDArray* quantized, NDArray* scales, NDArray* output,
                        int quantFormat, LaunchContext* context) {
+    // The header defaults the context to nullptr: resolve it, never dereference a null stream.
+    if (context == nullptr) context = LaunchContext::defaultContext();
     const auto format = static_cast<KVQuantFormat>(quantFormat);
     validateKvQuantFormat(format, "kvCacheDequantize: unsupported quantization format");
+
+    // ADR 0107 V2 ROW-INLINE: null scales = each quantized row carries its float32 scale in its
+    // trailing 4 bytes (same contract as the CPU helper, see kv_cache_quantize.h).
+    const bool inlineScale = (scales == nullptr);
+    if (inlineScale) kvValidateRowInlineDequantize(quantized, output, quantFormat);
 
     if (output->lengthOf() == 0) return;
 
@@ -325,20 +346,32 @@ void kvCacheDequantize(NDArray* quantized, NDArray* scales, NDArray* output,
     auto outRows = kvRows(output);
     const LongType numRows = outRows->numberOfTads();
 
-    NDArray::prepareSpecialUse({output}, {quantized, scales});
+    if (inlineScale) {
+        NDArray::prepareSpecialUse({output}, {quantized});
+    } else {
+        NDArray::prepareSpecialUse({output}, {quantized, scales});
+    }
 
     const dim3 launchDims = getKvCacheQuantizeDims(numRows, rowLen);
+    const float* scalesBuf = inlineScale ? nullptr : reinterpret_cast<const float*>(scales->specialBuffer());
+    const LongType* scalesShapeInfo = inlineScale ? nullptr : scales->specialShapeInfo();
+    cudaStream_t* stream = context->getCudaStream();
 
     BUILD_SINGLE_SELECTOR(output->dataType(), kvCacheDequantizeLauncher,
-                          (launchDims, context->getCudaStream(), format == KVQuantFormat::INT4,
+                          (launchDims, stream, format == KVQuantFormat::INT4,
                            quantized->specialBuffer(), quantRows->specialOffsets(), quantized->strideAt(-1),
-                           reinterpret_cast<const float*>(scales->specialBuffer()), scales->specialShapeInfo(),
+                           scalesBuf, scalesShapeInfo,
                            output->specialBuffer(), outRows->specialOffsets(), output->strideAt(-1),
                            numRows, rowLen),
                           SD_FLOAT_TYPES);
 
-    DebugHelper::checkGlobalErrorCode("kvCacheDequantize failed");
-    NDArray::registerSpecialUse({output}, {quantized, scales});
+    // Capture-aware: the dequantize also runs inside the INT8 attention route, which may be captured.
+    if (!DebugHelper::inGraphCapture(stream)) DebugHelper::checkGlobalErrorCode("kvCacheDequantize failed");
+    if (inlineScale) {
+        NDArray::registerSpecialUse({output}, {quantized});
+    } else {
+        NDArray::registerSpecialUse({output}, {quantized, scales});
+    }
 }
 
 
@@ -394,11 +427,12 @@ SD_KERNEL void kvInPlaceWriteQuantisedBSHDKernel(
     // Destination row: quantCache[batchIdx, cachePos, kvHead, :]
     int8_t* dstRow = quantCache + batchIdx * qcStride0 + cachePos * qcStride1 + kvHead * qcStride2;
 
-    // Pass 1: find absmax over headDim
+    // Pass 1: find absmax over headDim. The element goes first so a NaN element keeps
+    // threadMax, as on the CPU path.
     AccT threadMax = static_cast<AccT>(0);
     for (LongType i = threadIdx.x; i < headDim; i += blockDim.x) {
-        threadMax = sd::math::sd_max<AccT>(threadMax,
-                                           sd::math::sd_abs<AccT, AccT>(static_cast<AccT>(srcRow[i * nkStride3])));
+        threadMax = sd::math::sd_max<AccT>(sd::math::sd_abs<AccT, AccT>(static_cast<AccT>(srcRow[i * nkStride3])),
+                                           threadMax);
     }
     const AccT rowMax = sd::device::blockReduceMax(threadMax, reduceScratch);
 

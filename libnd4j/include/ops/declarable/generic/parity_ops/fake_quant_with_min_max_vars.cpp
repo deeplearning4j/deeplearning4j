@@ -38,8 +38,9 @@ CONFIGURABLE_OP_IMPL(fake_quant_with_min_max_vars, 1, 1, true, 0, 0) {
   REQUIRE_TRUE(block.width() == 3 || block.getTArguments()->size() == 2, 0,
                "fake_quant_with_min_max_vars: No minimum/maximum values provided by either input arrays or TArgs");
 
-  NDArray *m;
-  NDArray *m2;
+  // only allocated when the range comes from TArgs; the deletes below rely on the null default
+  NDArray *m = nullptr;
+  NDArray *m2 = nullptr;
   if (block.width() == 3) {
     min = INPUT_VARIABLE(1);
     max = INPUT_VARIABLE(2);

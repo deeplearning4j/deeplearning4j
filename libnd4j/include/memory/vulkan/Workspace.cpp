@@ -144,7 +144,10 @@ void Workspace::init(LongType primaryBytes, LongType secondaryBytes) {
     if (_deviceId < 0) _deviceId = currentVulkanDevice();
   }
 
-  if (_currentSizeSecondary < secondaryBytes) {
+  // The HOST region is real storage and reallocation does not copy: a region
+  // that holds allocations keeps its storage. Later allocations spill and the
+  // next outermost scopeIn sizes it. DEVICE growth above is accounting only.
+  if (_currentSizeSecondary < secondaryBytes && _offsetSecondary.load() == 0) {
     if (_externalized) {
       THROW_EXCEPTION("Cannot expand an external Vulkan HOST workspace");
     }
@@ -312,7 +315,8 @@ void* Workspace::allocateBytes(MemoryType type, LongType numBytes) {
         std::string message =
             "Can't allocate Vulkan [DEVICE] memory on device [" +
             std::to_string(deviceId) + "]; size: [" +
-            std::to_string(numBytes) + "]";
+            std::to_string(numBytes) + "]: " +
+            graph::VulkanMemoryPool::lastAllocationError();
         THROW_EXCEPTION(message.c_str());
       }
 

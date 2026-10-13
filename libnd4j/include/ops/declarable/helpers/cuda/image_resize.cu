@@ -37,6 +37,7 @@ limitations under the License.
 //
 #include <array/NDArrayFactory.h>
 #include <helpers/DebugHelper.h>
+#include <helpers/PointersManager.h>
 #include <memory/cuda/CudaMemoryPool.h>
 #include <ops/declarable/helpers/image_resize.h>
 
@@ -137,14 +138,7 @@ static void resizeImage_(LaunchContext* context, NDArray * images, LongType batc
   resizeImageKernel<T, F><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(pInput, images->specialShapeInfo(), pOutput,
                                                       output->specialShapeInfo(), batchSize, outWidth, outHeight,
                                                       channels, inRowSize, outRowSize, inBatchNumValues, xs_, ys_);
-
-  // During CUDA graph capture, stream sync is illegal. Stream ordering guarantees correctness.
-  if (!tl_graphExecutionActive && !tl_dspReplayActive) {
-    auto err = cudaStreamSynchronize(*stream);
-    if (err != 0) {
-      { std::string msg = "helpers::resizeImage_: Cannot synchronize kernel execution; Error code: [" + std::to_string(err) + "]"; THROW_EXCEPTION(msg.c_str()); }
-    }
-  }
+  DebugHelper::checkErrorCode(stream, "helpers::resizeImage_: resizeImageKernel failed");
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -172,13 +166,14 @@ static Status resizeBilinearFunctor_(LaunchContext* context, NDArray * images, i
   BilinearInterpolationData* xs_;  // = xs.data();
   BilinearInterpolationData* ys_;  // = xs.data();
 
-  int irDevId = 0; cudaGetDevice(&irDevId);
-  xs_ = reinterpret_cast<BilinearInterpolationData*>(sd::memory::CudaMemoryPool::getInstance().allocate(sizeof(BilinearInterpolationData) * (outWidth + 1), irDevId, nullptr));
+  // Interpolation tables are stream-ordered temporaries on the launch stream; the manager frees
+  // them on that stream at scope exit, after the resize kernel that reads them.
+  PointersManager manager(context, "helpers::resizeBilinearFunctor_");
+  xs_ = reinterpret_cast<BilinearInterpolationData*>(manager.allocateDevMem(sizeof(BilinearInterpolationData) * (outWidth + 1)));
   if (xs_ == nullptr) THROW_EXCEPTION("helpers::resize_image: Cannot allocate memory for vertical parts rectangulars");
 
-  ys_ = reinterpret_cast<BilinearInterpolationData*>(sd::memory::CudaMemoryPool::getInstance().allocate(sizeof(BilinearInterpolationData) * (outHeight + 1), irDevId, nullptr));
+  ys_ = reinterpret_cast<BilinearInterpolationData*>(manager.allocateDevMem(sizeof(BilinearInterpolationData) * (outHeight + 1)));
   if (ys_ == nullptr) THROW_EXCEPTION("helpers::resize_image: Cannot allocate memory for horizontal parts rectangulars");
-  cudaError_t err;
   dim3 launchDims = getLaunchDims("image_resize_interp_weights");
 
   auto stream = context->getCudaStream();
@@ -194,13 +189,7 @@ static Status resizeBilinearFunctor_(LaunchContext* context, NDArray * images, i
 
   NDArray::prepareSpecialUse({output}, {images});
   resizeImage_<T, F>(context, images, batchSize, inHeight, inWidth, outHeight, outWidth, channels, xs_, ys_, output);
-  if (!tl_graphExecutionActive && !tl_dspReplayActive) {
-    err = cudaStreamSynchronize(*stream);
-  }
   NDArray::registerSpecialUse({output}, {images});
-
-  sd::memory::CudaMemoryPool::getInstance().free(xs_, irDevId, nullptr);
-  sd::memory::CudaMemoryPool::getInstance().free(ys_, irDevId, nullptr);
 
   return Status::OK;
 }
@@ -380,23 +369,18 @@ static SD_KERNEL void initCoefTableKernel(const float a, float* table, LongType 
   }
 }
 
-float* initCoeffsTable(const double a, cudaStream_t* stream) {
+// The table is a stream-ordered temporary owned by `manager` (freed on the launch stream when the
+// manager goes out of scope, after every kernel that reads it).
+static float* initCoeffsTable(const double a, PointersManager& manager, cudaStream_t* stream) {
   // Allocate and initialize coefficients table using Bicubic
   // convolution algorithm.
   // https://en.wikipedia.org/wiki/Bicubic_interpolation
-  float* coeffs_table;  // = new float[(kTableSize + 1) * 2];
-  int irDevId2 = 0; cudaGetDevice(&irDevId2);
-  coeffs_table = reinterpret_cast<float*>(sd::memory::CudaMemoryPool::getInstance().allocate(sizeof(float) * ((kTableSize + 1) * 2), irDevId2, nullptr));
+  float* coeffs_table = reinterpret_cast<float*>(manager.allocateDevMem(sizeof(float) * ((kTableSize + 1) * 2)));
   if (coeffs_table == nullptr) THROW_EXCEPTION("helpers::initCoeffsTable: Cannot allocate memory for coeffs table");
 
   dim3 launchDims = getLaunchDims("image_resize_init_coeffs");
   initCoefTableKernel<<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(static_cast<float>(a), coeffs_table, kTableSize);
-  if (!tl_graphExecutionActive && !tl_dspReplayActive) {
-    cudaError_t err = cudaStreamSynchronize(*stream);
-    if (err != 0) {
-      { std::string msg = "helpers::initCoeffsTable: Cannot synchronize kernel; Error code: [" + std::to_string(err) + "]"; THROW_EXCEPTION(msg.c_str()); }
-    }
-  }
+  DebugHelper::checkErrorCode(stream, "helpers::initCoeffsTable: initCoefTableKernel failed");
 
   return coeffs_table;
 }
@@ -435,43 +419,24 @@ static SD_KERNEL void advanceWeightsAndIndicesKernel(float const* cacheTable, Ca
 // resizerState and xWais are device allocated
 template <typename Scaler>
 static void computeXWeightsAndIndices(float const* coeffsTable, const ImageResizerState& resizerState,
-                                      WeightsAndIndices* pXWais, bool exclude_outside) {
+                                      WeightsAndIndices* pXWais, bool exclude_outside, PointersManager& manager) {
   auto stream = resizerState.stream;
   auto outWidth = resizerState.outWidth;
   CachedInterpolationCalculator calc;  // = new CachedInterpolationCalculator;
-  CachedInterpolationCalculator* pCalcD;
-  int irDevId3 = 0; cudaGetDevice(&irDevId3);
-  pCalcD = reinterpret_cast<CachedInterpolationCalculator*>(sd::memory::CudaMemoryPool::getInstance().allocate(sizeof(CachedInterpolationCalculator), irDevId3, nullptr));
+  // Uploaded through event-tracked staging on the launch stream; freed stream-ordered by `manager`.
+  auto pCalcD = reinterpret_cast<CachedInterpolationCalculator*>(
+      manager.replicatePointer(&calc, sizeof(CachedInterpolationCalculator)));
   if (pCalcD == nullptr) THROW_EXCEPTION("helpers::computeXWeightsAndIndices: Cannot allocate device memory for interpolate calculator");
-  cudaError_t err;
-  err = cudaMemcpyAsync(pCalcD, &calc, sizeof(CachedInterpolationCalculator), cudaMemcpyHostToDevice, *stream);
-  if (err != 0) {
-    std::string msg = "helpers::computeXWeightsAndIndices: Cannot set up device memory for interpolate calculator; Error code: [" + std::to_string(err) + "]";
-    THROW_EXCEPTION(msg.c_str());
-  }
   dim3 launchDims = getLaunchDims("image_resize_init_coeffs");
 
   advanceWeightsAndIndicesKernel<Scaler><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(coeffsTable, pCalcD, pXWais, resizerState.inWidth,
                                                                      resizerState.widthScale, outWidth,
                                                                      resizerState.channels, exclude_outside);
-  sd::memory::CudaMemoryPool::getInstance().free(pCalcD, irDevId3, nullptr);
-  if (!tl_graphExecutionActive && !tl_dspReplayActive) {
-    err = cudaStreamSynchronize(*stream);
-    if (err != 0) {
-      std::string msg = "helpers::computeXWeightsAndIndices: Cannot synchronize stream after advance weights and indicers; Error code: [" + std::to_string(err) + "]";
-      THROW_EXCEPTION(msg.c_str());
-    }
-  }
+  DebugHelper::checkErrorCode(stream, "helpers::computeXWeightsAndIndices: advanceWeightsAndIndicesKernel failed");
   dim3 launchDims2 = getLaunchDims("image_resize_coeffs_accum");
   // Scale the values so they can be used as offsets into buffers.
   accumulateChannelsKernel<<<launchDims2.x,launchDims.y,launchDims.z, *stream>>>(pXWais, outWidth, resizerState.wStride);
-  if (!tl_graphExecutionActive && !tl_dspReplayActive) {
-    err = cudaStreamSynchronize(*stream);
-    if (err != 0) {
-      std::string msg = "helpers::computeXWeightsAndIndices: Cannot synchronize stream after accumulate channels; Error code: [" + std::to_string(err) + "]";
-      THROW_EXCEPTION(msg.c_str());
-    }
-  }
+  DebugHelper::checkErrorCode(stream, "helpers::computeXWeightsAndIndices: accumulateChannelsKernel failed");
 }
 
 template <typename T, typename Scaler>
@@ -627,35 +592,22 @@ static SD_KERNEL void bicubicInterpolateWithCachingKernel(float const* cachedTab
 }
 
 template <typename T, typename Scaler>
-static void bicubicInterpolateWithCaching(NDArray * image, const ImageResizerState& resizerState,
+static void bicubicInterpolateWithCaching(LaunchContext* context, NDArray * image, const ImageResizerState& resizerState,
                                           const double coefficient, bool exclude_outside, NDArray* output) {
   const auto numChannels = resizerState.channels;
-  auto stream = resizerState.stream;  // output->getContext()->getCudaStream();
-  ImageResizerState* resizerStateD;
-  int irDevId4 = 0; cudaGetDevice(&irDevId4);
-  resizerStateD = reinterpret_cast<ImageResizerState*>(sd::memory::CudaMemoryPool::getInstance().allocate(sizeof(ImageResizerState), irDevId4, nullptr));
+  auto stream = resizerState.stream;  // == context->getCudaStream()
+  // All temporaries below are stream-ordered on the launch stream and freed by `manager` at
+  // scope exit, after the bicubic kernel that reads them.
+  PointersManager manager(context, "helpers::bicubicInterpolateWithCaching");
+  auto resizerStateD = reinterpret_cast<ImageResizerState*>(
+      manager.replicatePointer(&resizerState, sizeof(ImageResizerState)));
   if (resizerStateD == nullptr) THROW_EXCEPTION("helpers::bicubicInterpolateWithCaching: Cannot allocate memory for resizerState");
-  cudaError_t err;
-  err = cudaMemcpyAsync(resizerStateD, &resizerState, sizeof(ImageResizerState), cudaMemcpyHostToDevice, *stream);
-  if (err != 0) {
-    { std::string msg = "helpers::bicubicInterpolateWithCaching: Cannot set up memory for resizerState; Error code: [" + std::to_string(err) + "]"; THROW_EXCEPTION(msg.c_str()); }
-  }
 
-
-  WeightsAndIndices* xWais;
-  xWais = reinterpret_cast<WeightsAndIndices*>(sd::memory::CudaMemoryPool::getInstance().allocate(sizeof(WeightsAndIndices) * resizerState.outWidth, irDevId4, nullptr));
+  auto xWais = reinterpret_cast<WeightsAndIndices*>(manager.allocateDevMem(sizeof(WeightsAndIndices) * resizerState.outWidth));
   if (xWais == nullptr) THROW_EXCEPTION("helpers::bicubicInterpolateWithCaching: Cannot allocate memory for weights and indices");
 
-  auto coeffsTable = initCoeffsTable(
-      coefficient, stream);
-  if (err != 0) {
-    { std::string msg = "helpers::bicubicInterpolateWithCaching: computeXWeigtsAndInidces finished with error; Error code: [" + std::to_string(err) + "]"; THROW_EXCEPTION(msg.c_str()); }
-  }
-  computeXWeightsAndIndices<Scaler>(coeffsTable, resizerState, xWais, exclude_outside);
-  err = cudaStreamQuery(*stream);
-  if (err != 0) {
-    { std::string msg = "helpers::bicubicInterpolateWithCaching: computeXWeigtsAndInidces finished with error; Error code: [" + std::to_string(err) + "]"; THROW_EXCEPTION(msg.c_str()); }
-  }
+  auto coeffsTable = initCoeffsTable(coefficient, manager, stream);
+  computeXWeightsAndIndices<Scaler>(coeffsTable, resizerState, xWais, exclude_outside, manager);
 
   const T* pInput = image->getDataBuffer()->template specialAsT<T>();
   float* pOutput = output->dataBuffer()->specialAsT<float>();
@@ -663,16 +615,7 @@ static void bicubicInterpolateWithCaching(NDArray * image, const ImageResizerSta
   //128,1,512
   bicubicInterpolateWithCachingKernel<T, Scaler>
       <<<bicubDims.x, bicubDims.y, bicubDims.z, *stream>>>(coeffsTable, pInput, resizerStateD, xWais, exclude_outside, pOutput);
-  if (!tl_graphExecutionActive && !tl_dspReplayActive) {
-    err = cudaStreamSynchronize(*stream);
-    if (err != 0) {
-      { std::string msg = "helpers::bicubicInterpolateWithCaching: Kernels finished with error; Error code: [" + std::to_string(err) + "]"; THROW_EXCEPTION(msg.c_str()); }
-    }
-  }
-
-  sd::memory::CudaMemoryPool::getInstance().free(resizerStateD, irDevId4, nullptr);
-  sd::memory::CudaMemoryPool::getInstance().free(xWais, irDevId4, nullptr);
-  sd::memory::CudaMemoryPool::getInstance().free(coeffsTable, irDevId4, nullptr);
+  DebugHelper::checkErrorCode(stream, "helpers::bicubicInterpolateWithCaching: bicubicInterpolateWithCachingKernel failed");
 }
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 template <typename T>
@@ -762,37 +705,22 @@ static SD_KERNEL void resizeAreaKernel(ImageResizerState const* pSt, CachedInter
 }
 
 template <typename T>
-static void resizeArea(cudaStream_t* stream, ImageResizerState const& st, CachedInterpolation* cache,
-                       NDArray * input, NDArray* output) {
+static void resizeArea(cudaStream_t* stream, PointersManager& manager, ImageResizerState const& st,
+                       CachedInterpolation* cache, NDArray * input, NDArray* output) {
   T const* inputPtr = reinterpret_cast<T const*>(input->specialBuffer());
   float scale = 1.f / (st.heightScale * st.widthScale);
   auto outputPtr =
       reinterpret_cast<float*>(output->specialBuffer());  // output is always float. TO DO: provide another float types
                                                           // also with  template <typename X, typename Z> declaration
-  ImageResizerState* pSt;
-  int irDevId5 = 0; cudaGetDevice(&irDevId5);
-  pSt = reinterpret_cast<ImageResizerState*>(sd::memory::CudaMemoryPool::getInstance().allocate(sizeof(ImageResizerState), irDevId5, nullptr));
+  // Stream-ordered temporaries owned by the caller's `manager` (freed on the launch stream).
+  auto pSt = reinterpret_cast<ImageResizerState*>(manager.replicatePointer(&st, sizeof(ImageResizerState)));
   if (pSt == nullptr) THROW_EXCEPTION("helpers::resizeArea: Cannot allocate memory for ImageResizerState");
-  cudaError_t err;
-
-  err = cudaMemcpyAsync(pSt, &st, sizeof(ImageResizerState), cudaMemcpyHostToDevice, *stream);
-  if (err != 0) {
-    { std::string msg = "helpers::resizeArea: Cannot copy to device memory; Error code: [" + std::to_string(err) + "]"; THROW_EXCEPTION(msg.c_str()); }
-  }
-  ScaleCache<T>* cachePool;
   auto cachePoolSize = sizeof(ScaleCache<T>) * st.batchSize * st.outWidth * st.outHeight;
-  cachePool = reinterpret_cast<ScaleCache<T>*>(sd::memory::CudaMemoryPool::getInstance().allocate(cachePoolSize, irDevId5, nullptr));
+  auto cachePool = reinterpret_cast<ScaleCache<T>*>(manager.allocateDevMem(cachePoolSize));
   if (cachePool == nullptr) THROW_EXCEPTION("helpers::resizeArea: Cannot allocate memory for cache");
   resizeAreaKernel<T><<<128, 128, 2048, *stream>>>(pSt, cache, scale, inputPtr, input->specialShapeInfo(), outputPtr,
                                                    output->specialShapeInfo(), cachePool);
-  if (!tl_graphExecutionActive && !tl_dspReplayActive) {
-    err = cudaStreamSynchronize(*stream);
-    if (err != 0) {
-      { std::string msg = "helpers::resizeArea: An error occured with kernel running; Error code: [" + std::to_string(err) + "]"; THROW_EXCEPTION(msg.c_str()); }
-    }
-  }
-  sd::memory::CudaMemoryPool::getInstance().free(cachePool, irDevId5, nullptr);
-  sd::memory::CudaMemoryPool::getInstance().free(pSt, irDevId5, nullptr);
+  DebugHelper::checkErrorCode(stream, "helpers::resizeArea: resizeAreaKernel failed");
 }
 // ------------------------------------------------------------------------------------------------------------------ //
 template <typename T>
@@ -802,22 +730,14 @@ Status resizeAreaFunctor_(LaunchContext* context, NDArray * image, int const wid
   auto res = st.validateAndCalculateOutputSize(image, width, height);
   auto stream = context->getCudaStream();
   if (Status::OK == res) {
-    CachedInterpolation* xCached;
-    //(st.outWidth);
-    int irDevId6 = 0; cudaGetDevice(&irDevId6);
-    xCached = reinterpret_cast<CachedInterpolation*>(sd::memory::CudaMemoryPool::getInstance().allocate(sizeof(CachedInterpolation) * st.outWidth, irDevId6, nullptr));
+    // Temporaries are stream-ordered on the launch stream and freed by `manager` at scope exit.
+    PointersManager manager(context, "helpers::resizeAreaFunctor_");
+    auto xCached = reinterpret_cast<CachedInterpolation*>(manager.allocateDevMem(sizeof(CachedInterpolation) * st.outWidth));
     if (xCached == nullptr) THROW_EXCEPTION("helpers::resizeAreaFunctor_: Cannot allocate memory for cached interpolations");
     NDArray::prepareSpecialUse({output}, {image});
     dim3 launchDims = getLaunchDims("image_resize_fill_interp");
     fillInterpolationCache<<<128, 128, 256, *stream>>>(xCached, st.outWidth, st.inWidth, st.widthScale);
-    resizeArea<T>(stream, st, xCached, image, output);
-    if (!tl_graphExecutionActive && !tl_dspReplayActive) {
-      cudaError_t err = cudaStreamSynchronize(*stream);
-      if (err != 0) {
-        { std::string msg = "helpers::resizeAreaFunctor_: Error occured when kernel was running; Error code: [" + std::to_string(err) + "]"; THROW_EXCEPTION(msg.c_str()); }
-      }
-    }
-    sd::memory::CudaMemoryPool::getInstance().free(xCached, irDevId6, nullptr);
+    resizeArea<T>(stream, manager, st, xCached, image, output);
     NDArray::registerSpecialUse({output}, {image});
   }
 
@@ -843,13 +763,13 @@ Status resizeBicubicFunctorA_(LaunchContext* context, NDArray * image, int const
   if (res == Status::OK) {
     switch (coorMode) {
       case ASYMMETRIC:
-        bicubicInterpolateWithCaching<T, LegacyScaler>(image, st, coefficient, exclude_outside, output);
+        bicubicInterpolateWithCaching<T, LegacyScaler>(context, image, st, coefficient, exclude_outside, output);
         break;
       case HALF_PIXEL:
-        bicubicInterpolateWithCaching<T, HalfPixelScaler>(image, st, coefficient, exclude_outside, output);
+        bicubicInterpolateWithCaching<T, HalfPixelScaler>(context, image, st, coefficient, exclude_outside, output);
         break;
       case HALF_PIXEL_NN:
-        bicubicInterpolateWithCaching<T, HalfPixelScalerNN>(image, st, coefficient, exclude_outside, output);
+        bicubicInterpolateWithCaching<T, HalfPixelScalerNN>(context, image, st, coefficient, exclude_outside, output);
         break;
       default:
         break;

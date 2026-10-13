@@ -54,6 +54,15 @@ public class CpuEnvironment implements Environment {
         this.e = environment;
     }
 
+    /**
+     * The CPU preset parses config.h, so the generated binding carries the
+     * library's HAVE_MLIR as a compile-time constant (Nd4jCpu.HAVE_MLIR).
+     */
+    @Override
+    public boolean isMlirEnabled() {
+        return Nd4jCpu.HAVE_MLIR == 1;
+    }
+
     @Override
     public boolean isEnableBlas() {
         return e.isEnableBlas();
@@ -161,7 +170,7 @@ public class CpuEnvironment implements Environment {
 
     @Override
     public int blasPatchVersion() {
-        return e.blasMajorVersion();
+        return e.blasPatchVersion();
     }
 
     @Override
@@ -302,6 +311,11 @@ public class CpuEnvironment implements Environment {
     @Override
     public long getDeviceCounter(int deviceId) {
         return e.getDeviceCounter(deviceId);
+    }
+
+    @Override
+    public long getGroupCounter(int group) {
+        return e.getGroupCounter(group);
     }
 
     @Override
@@ -866,6 +880,23 @@ public class CpuEnvironment implements Environment {
     @Override public void setTritonConsolidatedArgTable(boolean v) { e.setTritonConsolidatedArgTable(v); }
     @Override public boolean tritonArgDirtyTracking() { return e.tritonArgDirtyTracking(); }
     @Override public void setTritonArgDirtyTracking(boolean v) { e.setTritonArgDirtyTracking(v); }
+    @Override public boolean tritonInvalidateOnPlanFree() { return e.tritonInvalidateOnPlanFree(); }
+    @Override public void setTritonInvalidateOnPlanFree(boolean v) { e.setTritonInvalidateOnPlanFree(v); }
+    // Residency budget/counters live on sd::config::TritonConfig (backend-neutral); a CPU
+    // build has no module cache to evict, so the counters read the native zeros.
+    @Override public long tritonModuleResidencyBudgetBytes() { return e.triton().moduleResidencyBudgetBytes(); }
+    @Override public void setTritonModuleResidencyBudgetBytes(long bytes) { e.triton().setModuleResidencyBudgetBytes(bytes); }
+    @Override public long tritonModuleResidencyWarnBytes() { return e.triton().moduleResidencyWarnBytes(); }
+    @Override public void setTritonModuleResidencyWarnBytes(long bytes) { e.triton().setModuleResidencyWarnBytes(bytes); }
+    @Override public long tritonModuleResidencyWarnFireCount() { return e.triton().moduleResidencyWarnFireCount(); }
+    @Override public void clearTritonModuleResidencyWarnFireCount() { e.triton().clearModuleResidencyWarnFireCount(); }
+    @Override public long moduleResidencyEvictionCount() { return e.triton().moduleEvictionCount(); }
+    @Override public long moduleResidencyEvictedBytes() { return e.triton().moduleEvictedBytes(); }
+    @Override public long moduleResidencyReloadCount() { return e.triton().moduleReloadCount(); }
+    @Override public long moduleResidencyPinnedOverBudgetCount() { return e.triton().modulePinnedOverBudgetCount(); }
+    @Override public void clearModuleResidencyEvictionCounters() { e.triton().clearModuleEvictionCounters(); }
+    @Override public boolean tritonBatchPreloadModules() { return e.triton().batchPreloadModules(); }
+    @Override public void setTritonBatchPreloadModules(boolean v) { e.triton().setBatchPreloadModules(v); }
 
     // ─── DSP settings ──────────────────────────────────────────────────────────
     @Override public boolean dspBatchZero() { return e.dspBatchZero(); }
@@ -896,4 +927,48 @@ public class CpuEnvironment implements Environment {
     @Override public void setDspFreezeMergeSegments(boolean v) { e.setDspFreezeMergeSegments(v); }
     @Override public boolean dspFreezeRecompile() { return e.dspFreezeRecompile(); }
     @Override public void setDspFreezeRecompile(boolean v) { e.setDspFreezeRecompile(v); }
+    @Override public boolean mtpMultiRowCommit() { return e.dsp().mtpMultiRowCommit(); }
+    @Override public void setMtpMultiRowCommit(boolean v) { e.dsp().setMtpMultiRowCommit(v); }
+    // Shared sd::config::DspConfig knobs (no CUDA guard natively): CPU does not read them,
+    // but delegating keeps get/set coherent for backend-neutral DSP test code.
+    @Override public int dspGraphMetadataSafetyMb() { return e.dspGraphMetadataSafetyMb(); }
+    @Override public void setDspGraphMetadataSafetyMb(int mb) { e.setDspGraphMetadataSafetyMb(mb); }
+    @Override public boolean dspGapCaptureBlockExternalWorkspace() { return e.dspGapCaptureBlockExternalWorkspace(); }
+    @Override public void setDspGapCaptureBlockExternalWorkspace(boolean v) { e.setDspGapCaptureBlockExternalWorkspace(v); }
+    @Override public boolean dspSymbolicShapes() { return e.dspSymbolicShapes(); }
+    @Override public void setDspSymbolicShapes(boolean v) { e.setDspSymbolicShapes(v); }
+    @Override public boolean dspCapturePoolEnabled() { return e.dspCapturePoolEnabled(); }
+    @Override public void setDspCapturePoolEnabled(boolean v) { e.setDspCapturePoolEnabled(v); }
+    @Override public long dspCapturePoolMaxBytes() { return e.dspCapturePoolMaxBytes(); }
+    @Override public void setDspCapturePoolMaxBytes(long bytes) { e.setDspCapturePoolMaxBytes(bytes); }
+    @Override public int dspCaptureOomMaxRetries() { return e.dspCaptureOomMaxRetries(); }
+    @Override public void setDspCaptureOomMaxRetries(int retries) { e.setDspCaptureOomMaxRetries(retries); }
+    @Override public int dspCaptureOomRetryInterval() { return e.dspCaptureOomRetryInterval(); }
+    @Override public void setDspCaptureOomRetryInterval(int interval) { e.setDspCaptureOomRetryInterval(interval); }
+    @Override public int dspCublasWorkspaceMb() { return e.dspCublasWorkspaceMb(); }
+    @Override public void setDspCublasWorkspaceMb(int mb) { e.setDspCublasWorkspaceMb(mb); }
+    @Override public boolean dspProactiveEvictBeforeCapture() { return e.dspProactiveEvictBeforeCapture(); }
+    @Override public void setDspProactiveEvictBeforeCapture(boolean v) { e.setDspProactiveEvictBeforeCapture(v); }
+    @Override public boolean dspLruEviction() { return e.dspLruEviction(); }
+    @Override public void setDspLruEviction(boolean v) { e.setDspLruEviction(v); }
+    @Override public int dspCaptureHostWorkspaceMb() { return e.dsp().captureHostWorkspaceMb(); }
+    @Override public void setDspCaptureHostWorkspaceMb(int mb) { e.dsp().setCaptureHostWorkspaceMb(mb); }
+    @Override public int dspCaptureWorkspaceMb() { return e.dsp().captureWorkspaceMb(); }
+    @Override public void setDspCaptureWorkspaceMb(int mb) { e.dsp().setCaptureWorkspaceMb(mb); }
+    @Override public String dspReplayCacheDir() { BytePointer p = e.dsp().replayCacheDir(); return p == null ? "" : p.getString(); }
+    @Override public void setDspReplayCacheDir(String dir) { e.dsp().setReplayCacheDir(dir == null ? "" : dir); }
+    @Override public boolean dspReplayCacheEnabled() { return e.dsp().replayCacheEnabled(); }
+    @Override public void setDspReplayCacheEnabled(boolean v) { e.dsp().setReplayCacheEnabled(v); }
+    @Override public int dspTraceSlot() { return e.dsp().traceSlot(); }
+    @Override public void setDspTraceSlot(int slot) { e.dsp().setTraceSlot(slot); }
+
+    // ─── NDArray print options (sd::config::PrintConfig) ──────────────────────
+    @Override public int printEdgeItems() { return e.printEdgeItems(); }
+    @Override public void setPrintEdgeItems(int v) { e.setPrintEdgeItems(v); }
+    @Override public int printThreshold() { return e.printThreshold(); }
+    @Override public void setPrintThreshold(int v) { e.setPrintThreshold(v); }
+    @Override public int printLineWidth() { return e.printLineWidth(); }
+    @Override public void setPrintLineWidth(int v) { e.setPrintLineWidth(v); }
+    @Override public int printPrecision() { return e.printPrecision(); }
+    @Override public void setPrintPrecision(int v) { e.setPrintPrecision(v); }
 }

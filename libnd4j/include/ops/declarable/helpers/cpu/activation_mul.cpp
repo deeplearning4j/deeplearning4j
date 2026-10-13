@@ -33,7 +33,7 @@ static constexpr float GELU_COEFF = 0.044715f;
 
 // ─── SiLU and Mul (SwiGLU) ──────────────────────────────────────────────────
 
-#if NOT_EXCLUDED(OP_swish_mul) || NOT_EXCLUDED(OP_silu_and_mul)
+#if NOT_EXCLUDED(OP_swish_mul) || NOT_EXCLUDED(OP_silu_and_mul) || NOT_EXCLUDED(OP_fused_rms_norm_swiglu)
 template <typename X, typename Y, typename Z>
 static void siluAndMulImpl(NDArray* gate, NDArray* up, NDArray* output) {
     using ComputeT = typename sd::math::promote_type3<X, Y, Z>::type;

@@ -31,7 +31,6 @@ import org.nd4j.linalg.api.device.DeviceType;
 import org.nd4j.linalg.api.memory.deallocation.DeallocatorService;
 import org.nd4j.linalg.api.memory.deallocation.OpaqueDataBufferDeallocator;
 import org.nd4j.linalg.api.ops.executioner.DeviceAwareOpExecutioner;
-import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
 import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.Arrays;
@@ -1095,59 +1094,101 @@ public class OpaqueDataBuffer extends Pointer {
         return primaryBackendOwner();
     }
 
+    private static final Object PRIMARY_OWNER_LOCK = new Object();
+    private static volatile PrimaryBackendOwner cachedPrimaryOwner;
+
+    /**
+     * Returns the one owner of the process-primary backend. Owners are compared by
+     * identity (an {@link OpaqueNDArrayArr} requires every array to share its owner),
+     * so a new owner per buffer would make any two buffers look like different backends.
+     * A new owner is created only when the backend itself is re-initialized.
+     */
     private static NativeBufferOwner primaryBackendOwner() {
         final NativeOps nativeOps = Nd4j.getNativeOps();
         final AffinityManager affinityManager = Nd4j.getAffinityManager();
-        final OpExecutioner executioner = Nd4j.getExecutioner();
-        final DeallocatorService deallocatorService = Nd4j.getDeallocatorService();
-        final DeviceMemoryManager deviceMemoryManager = DeviceMemoryManager.getInstance();
-
-        return new NativeBufferOwner() {
-            @Override
-            public NativeOps nativeOps() {
-                return nativeOps;
+        PrimaryBackendOwner owner = cachedPrimaryOwner;
+        if (owner != null && owner.isFor(nativeOps, affinityManager)) {
+            return owner;
+        }
+        synchronized (PRIMARY_OWNER_LOCK) {
+            owner = cachedPrimaryOwner;
+            if (owner == null || !owner.isFor(nativeOps, affinityManager)) {
+                owner = new PrimaryBackendOwner(nativeOps, affinityManager,
+                        Nd4j.getDeallocatorService(), DeviceMemoryManager.getInstance());
+                cachedPrimaryOwner = owner;
             }
+            return owner;
+        }
+    }
 
-            @Override
-            public DeallocatorService deallocatorService() {
-                return deallocatorService;
-            }
+    /**
+     * Owner of the process-primary backend, identified by its NativeOps and
+     * AffinityManager. The executioner is looked up on each commit because backend
+     * initialization and {@link DeviceAwareOpExecutioner#install()} replace it at runtime.
+     */
+    private static final class PrimaryBackendOwner implements NativeBufferOwner {
+        private final NativeOps nativeOps;
+        private final AffinityManager affinityManager;
+        private final DeallocatorService deallocatorService;
+        private final DeviceMemoryManager deviceMemoryManager;
 
-            @Override
-            public int currentDevice() {
-                return affinityManager.getDeviceForCurrentThread();
-            }
+        private PrimaryBackendOwner(NativeOps nativeOps, AffinityManager affinityManager,
+                                    DeallocatorService deallocatorService,
+                                    DeviceMemoryManager deviceMemoryManager) {
+            this.nativeOps = nativeOps;
+            this.affinityManager = affinityManager;
+            this.deallocatorService = deallocatorService;
+            this.deviceMemoryManager = deviceMemoryManager;
+        }
 
-            @Override
-            public int deviceCount() {
-                return affinityManager.getNumberOfDevices();
-            }
+        private boolean isFor(NativeOps nativeOps, AffinityManager affinityManager) {
+            return this.nativeOps == nativeOps && this.affinityManager == affinityManager;
+        }
 
-            @Override
-            public void setDevice(int deviceId) {
-                affinityManager.setDeviceForCurrentThread(deviceId);
-            }
+        @Override
+        public NativeOps nativeOps() {
+            return nativeOps;
+        }
 
-            @Override
-            public void commit() {
-                executioner.commit();
-            }
+        @Override
+        public DeallocatorService deallocatorService() {
+            return deallocatorService;
+        }
 
-            @Override
-            public DeviceDescriptor deviceDescriptor(int deviceId) {
-                return affinityManager.getDeviceDescriptor(deviceId);
-            }
+        @Override
+        public int currentDevice() {
+            return affinityManager.getDeviceForCurrentThread();
+        }
 
-            @Override
-            public void recordAllocation(DeviceDescriptor device, long bytes) {
-                deviceMemoryManager.recordAllocation(device, bytes);
-            }
+        @Override
+        public int deviceCount() {
+            return affinityManager.getNumberOfDevices();
+        }
 
-            @Override
-            public void recordDeallocation(DeviceDescriptor device, long bytes) {
-                deviceMemoryManager.recordDeallocation(device, bytes);
-            }
-        };
+        @Override
+        public void setDevice(int deviceId) {
+            affinityManager.setDeviceForCurrentThread(deviceId);
+        }
+
+        @Override
+        public void commit() {
+            Nd4j.getExecutioner().commit();
+        }
+
+        @Override
+        public DeviceDescriptor deviceDescriptor(int deviceId) {
+            return affinityManager.getDeviceDescriptor(deviceId);
+        }
+
+        @Override
+        public void recordAllocation(DeviceDescriptor device, long bytes) {
+            deviceMemoryManager.recordAllocation(device, bytes);
+        }
+
+        @Override
+        public void recordDeallocation(DeviceDescriptor device, long bytes) {
+            deviceMemoryManager.recordDeallocation(device, bytes);
+        }
     }
 
     private static DeviceDescriptor selectDeviceForAllocation(long bytes, DeviceMemoryManager memoryManager) {

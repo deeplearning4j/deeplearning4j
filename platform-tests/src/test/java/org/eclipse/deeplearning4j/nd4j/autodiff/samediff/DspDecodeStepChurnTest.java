@@ -23,6 +23,7 @@ import org.junit.jupiter.api.Test;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
+import org.nd4j.autodiff.samediff.execution.TritonCacheManager;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.SDVariable;
@@ -60,11 +61,10 @@ public class DspDecodeStepChurnTest {
     @Test
     public void frozenDecodeStepsDoNotAccumulateLiveMemory() {
         assumeTrue(Nd4j.backends().isCudaAvailable(), "CUDA required");
-        try {
-            assumeTrue(Nd4j.getNativeOps().isTritonAvailable(), "Triton required");
-        } catch (Throwable t) {
-            assumeTrue(false, "Triton required");
-        }
+        // Capability query only: an exception from the query itself is a real failure, not a skip.
+        assumeTrue(TritonCacheManager.isTritonAvailable(),
+                "Triton required: backend " + Nd4j.getBackend().getClass().getSimpleName()
+                        + " reports no Triton kernel support");
 
         Nd4j.getRandom().setSeed(42L);
 

@@ -52,6 +52,13 @@ import org.nd4j.presets.OpExclusionUtils;
                 "execution/Engine.h",
                 "execution/ExecutionMode.h",
                 "memory/MemoryType.h",
+                "system/config/CoreConfig.h",
+                "system/config/CudaDeviceConfig.h",
+                "system/config/TritonConfig.h",
+                "system/config/DspConfig.h",
+                "system/config/LifecycleConfig.h",
+                "system/config/MemoryConfig.h",
+                "system/config/PrintConfig.h",
                 "system/Environment.h",
                 "types/utf8string.h",
                 "legacy/NativeOps.h",
@@ -82,6 +89,7 @@ import org.nd4j.presets.OpExclusionUtils;
                 "system/op_boilerplate.h",
                 "ops/InputType.h",
                 "ops/declarable/OpDescriptor.h",
+                "helpers/HelperVersionRegistry.h",
                 "ops/declarable/PlatformHelper.h",
                 "ops/declarable/BroadcastableOp.h",
                 "ops/declarable/BroadcastableBoolOp.h",
@@ -125,7 +133,7 @@ import org.nd4j.presets.OpExclusionUtils;
                         "ops/declarable/headers/third_party.h",
                         "cnpy/cnpy.h"
                 },
-                compiler = {"cpp11", "nowarnings"},
+                compiler = {"cpp17", "nowarnings"},
                 library = "jnind4jhexagon", link = "nd4jhexagon", preload = "libnd4jhexagon"),
                 @Platform(value = "linux", preload = "gomp@.1", preloadpath = {"/lib64/", "/lib/", "/usr/lib64/", "/usr/lib/"}),
                 @Platform(value = "linux-arm64", preloadpath = {"/usr/aarch64-linux-gnu/lib/", "/usr/lib/aarch64-linux-gnu/"})})
@@ -183,8 +191,22 @@ public class Nd4jHexagonPresets implements LoadEnabled, BuildEnabled, InfoMapper
                .put(new Info("openblas_config.h", "cblas.h", "lapacke_config.h", "lapacke_mangling.h",
                         "lapack.h", "lapacke.h", "lapacke_utils.h").skip())
                .put(new Info("std::initializer_list", "cnpy::NpyArray", "cnpy::npz_t").skip())
+               .put(new Info("const char").valueTypes("byte")
+                        .pointerTypes("@Cast(\"char*\") String", "@Cast(\"char*\") BytePointer"))
+               .put(new Info("char").valueTypes("char")
+                        .pointerTypes("@Cast(\"char*\") BytePointer", "@Cast(\"char*\") String"))
                .put(new Info("std::string").annotations("@StdString").valueTypes("BytePointer", "String")
-                        .pointerTypes("BytePointer"))
+                        .pointerTypes("@Cast({\"char*\", \"std::string*\"}) BytePointer"))
+               // Keep vectors opaque: they contain C++ strings/pointers, not flat primitive buffers.
+               .put(new Info("std::vector<std::string>", "std::vector<std::string>*")
+                        .cast().pointerTypes("PointerPointer"))
+               .put(new Info("std::vector<const sd::LongType*>", "std::vector<const sd::LongType*>*")
+                        .cast().pointerTypes("PointerPointer"))
+               .put(new Info("shape::cuMalloc").skip())
+               .put(new Info("sd::LongType", "sd::UnsignedLong").cast().valueTypes("long")
+                        .pointerTypes("LongPointer", "LongBuffer", "long[]"))
+               .put(new Info("sd::Status", "sd::Unsigned").cast().valueTypes("int")
+                        .pointerTypes("IntPointer", "IntBuffer", "int[]"))
                .put(new Info("std::pair<int,int>").pointerTypes("IntIntPair").define())
                .put(new Info("std::vector<std::vector<int> >").pointerTypes("IntVectorVector").define())
                .put(new Info("std::vector<std::vector<sd::LongType> >").pointerTypes("LongVectorVector").define())
@@ -194,12 +216,39 @@ public class Nd4jHexagonPresets implements LoadEnabled, BuildEnabled, InfoMapper
 
         // MainBuildFlow shares the CPU-derived DSP ABI, not CPU tensor execution
         // in place of the selected Hexagon graph backend.
-        infoMap.put(new Info("NativeOps.h", "NativeOpsDsp.h", "build_info.h").objectify())
-                .put(new Info("OpaqueContext").pointerTypes("org.nd4j.nativeblas.OpaqueContext"))
+        infoMap.put(new Info("NativeOps.h", "NativeOpsDsp.h", "build_info.h").objectify());
+        // NativeOps owns these opaque handles. Preserve pointer typedefs rather than
+        // generating by-value NDArray wrappers with an incompatible JNI signature.
+        for (String handle : new String[]{"OpaqueNDArray", "OpaqueNDArrayArr", "OpaqueTadPack",
+                "OpaqueShapeList", "OpaqueVariablesSet", "OpaqueVariable", "OpaqueConstantDataBuffer",
+                "OpaqueConstantShapeBuffer", "OpaqueDataBuffer", "OpaqueContext",
+                "OpaqueRandomGenerator", "OpaqueLaunchContext"}) {
+            infoMap.put(new Info(handle).pointerTypes("org.nd4j.nativeblas." + handle));
+        }
+        infoMap.put(new Info("createOpaqueNDArray").javaNames("create"))
+                .put(new Info("ExecTrace").pointerTypes("Pointer"))
+                // These typedefs already contain a pointer. Pass the handle itself,
+                // not an allocated copy of the pointer or a pointer-to-handle.
+                .put(new Info("OpaqueWorkspace", "OpaqueMultiBackendWorkspace")
+                        .cast().valueTypes("Pointer").pointerTypes("PointerPointer"))
                 .put(new Info("sd::Pointer").cast().valueTypes("Pointer").pointerTypes("PointerPointer"))
                 // Do not map the bare function name as an annotation/C++ attribute.
                 .put(new Info("executeSteadyStatePlan").javaText(
                         "@Override public native int executeSteadyStatePlan(@Cast(\"sd::Pointer\") Pointer planHandle, org.nd4j.nativeblas.OpaqueContext opContext, @Cast(\"sd::Pointer\") Pointer stream);"));
+
+        // Preserve the mutable std::string reference via JavaCPP's string adapter.
+        infoMap.put(new Info("sd::ops::OpRegistrator::updateMSVC").javaText(
+                "public native void updateMSVC(@Cast(\"sd::LongType\") long newHash, @StdString BytePointer oldName);"));
+
+        // C++ callback/map APIs have no Java value representation in this preset.
+        infoMap.put(new Info("sd::ops::platforms::HelperVersion::toString").javaNames("toVersionString"))
+                .put(new Info("sd::ops::platforms::HelperInfo::getDetailedStatus").javaNames("getDetailedStatusString"))
+                .put(new Info("sd::ops::platforms::VersionProviderCallback",
+                        "sd::ops::platforms::VersionProviderRegistrar",
+                        "sd::ops::platforms::HelperVersionRegistry::registerProvider",
+                        "sd::ops::platforms::HelperVersionRegistry::getAllHelperInfo").skip())
+                .put(new Info("sd::ops::platforms::HelperCapability").cast().valueTypes("long")
+                        .pointerTypes("LongPointer", "LongBuffer", "long[]"));
 
         // Handle operations exclusion
         OpExclusionUtils.processOps(logger, properties, infoMap);

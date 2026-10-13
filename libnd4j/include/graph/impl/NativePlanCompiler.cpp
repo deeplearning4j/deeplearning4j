@@ -22,6 +22,7 @@
 #include <graph/NativePlanCompiler.h>
 #include <graph/PlanDefinition.h>
 #include <graph/ExecutionState.h>
+#include <graph/DspAnalysisUtils.h>
 #include <graph/DspDiagnostics.h>
 #include <graph/DspSegmentOutputUtils.h>
 #include <graph/GraphBackendResolver.h>
@@ -29,6 +30,7 @@
 #include <graph/generated/graph_generated.h>
 #include <helpers/helper_hash.h>
 #include <ops/declarable/OpRegistrator.h>
+#include <system/common.h>
 
 #include <algorithm>
 #include <cctype>
@@ -126,6 +128,7 @@ bool flatScalarAsDouble(const ::graph::FlatArray* flatScalar, double* value,
         sd::ByteOrderUtils::fromFlatByteOrder(flatScalar->byteOrder()), 1);
     return true;
   } catch (const std::exception& error) {
+    safeSetErrorContext(1, error.what());
     if (errorMessage != nullptr) *errorMessage = error.what();
     return false;
   }
@@ -536,6 +539,7 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
             legacyFlatOpType, numInputs, 0, 0,
             slot.legacy.legacyOpNum, nullptr);
       } catch (...) {
+        safeSetErrorContext(1, "NativePlanCompiler: failed to construct legacy operation");
         slot.ident.op = nullptr;
       }
       if (!slot.ident.op) {
@@ -547,6 +551,8 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
                     std::to_string(slot.legacy.legacyOpNum) + ")");
       }
       plan->ownedLegacyOps_.push_back(slot.ident.op);
+      slot.ident.op->getOpDescriptor()->setHash(
+          legacyOpIdentityHash(slot.legacy.legacyOpType, slot.legacy.legacyOpNum));
       slot.ident.opHash = slot.ident.op->getOpDescriptor()->getHash();
     } else if (slot.cf.controlFlowType == CF_NONE) {
       if (!slot.ident.opName.empty()) {
@@ -733,6 +739,9 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
         slot.args.bArgs[i] = extraBools->Get(i);
       }
     }
+    // Argument-gated random ops keep OP_TRAIT_STATEFUL only when these frozen
+    // T/B arguments draw from the context generator (training dropout).
+    slot.resolveArgumentGatedRandomState();
 
     auto* extraTypes = node->extraTypes();
     if (extraTypes && extraTypes->size() > 0) {
@@ -776,7 +785,37 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
           !slot.hasDynamicOutputSize() &&
           slot.wiring.numInputs == 1 &&
           slot.args.numIArgs > 0;
-      if (hasNoRuntimeInputs || argumentShapedView || argumentShapedTile) {
+      // slice is DATA_MOVEMENT, not view-producing, so the view rule above
+      // never reaches it. Its begin/size-tensor form has width==3; the width==1
+      // form carries begin/size as frozen iArgs and is argument-shaped.
+      const bool argumentShapedSlice =
+          slot.hasOpTrait(sd::ops::OP_TRAIT_SLICE) &&
+          !slot.hasDynamicOutputSize() &&
+          slot.wiring.numInputs == 1 &&
+          slot.args.numIArgs > 0;
+      // onehot's depth is mutually exclusive between two forms: a frozen iArg
+      // (block.numI() > 1 reads iArgs[1], axis is iArgs[0]) or, only when no
+      // depth iArg is present, a tensor at INPUT_VARIABLE(1) (block.width() > 1).
+      // Width==1 means only the index tensor is wired (no depth tensor), so
+      // numIArgs > 1 (axis + depth both frozen) proves this invocation's shape
+      // function reads only the index tensor's SHAPE plus iArgs — never a tensor
+      // value. A tensor-depth invocation has width==2 and keeps full
+      // value-dependent treatment.
+      const bool argumentShapedOneHot =
+          slot.hasOpTrait(sd::ops::OP_TRAIT_ONEHOT) &&
+          slot.wiring.numInputs == 1 &&
+          slot.args.numIArgs > 1;
+      // OP_TRAIT_OPTIONAL_SHAPE_TENSOR (resize_*): the only value-bearing shape
+      // control is the optional INPUT_VARIABLE(1). Width==1 with frozen iArgs is
+      // the argument form; a wired size tensor keeps value-dependent treatment.
+      const bool argumentShapedOptionalTensor =
+          slot.hasOpTrait(sd::ops::OP_TRAIT_OPTIONAL_SHAPE_TENSOR) &&
+          !slot.hasDynamicOutputSize() &&
+          slot.wiring.numInputs == 1 &&
+          slot.args.numIArgs > 0;
+      if (hasNoRuntimeInputs || argumentShapedView || argumentShapedTile ||
+          argumentShapedSlice || argumentShapedOneHot ||
+          argumentShapedOptionalTensor) {
         slot.flags.outputShapeDependsOnInputValues = false;
       }
     }
@@ -803,6 +842,39 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
     if (slot.hasDynamicOutputSize()) {
       slot.flags.outputShapeDependsOnInputValues = true;
       slot.markDynamicShape();
+    }
+  }
+
+  // ── Seed isDynamicShape for every slot transitively downstream of a
+  // hasDynamicOutputSize() producer ───────────────────────────────────────
+  // isDynamicShape means "this slot's own output extent must be re-proved on
+  // every execution." Above, only the producer itself (the op that directly
+  // carries OP_TRAIT_DYNAMIC_OUTPUT_SIZE) gets markDynamicShape(). Consumers
+  // downstream of it (gather/size/abs/sum on a NMS selection, etc.) need the
+  // SAME guarantee — the frozen-fast-path checks in slot execution
+  // (NativeDynamicShapePlan_slotexec.cpp) trust isDynamicShape alone to decide
+  // whether a slot's shape may be reused once sealed, and nothing else reaches
+  // every downstream consumer: the transitive drift-propagation in
+  // phaseWarmup() never runs on the AUTO_SEAL execute() path, and the runtime
+  // drift detector only promotes a slot when its OWN observed shape changes
+  // during warmup — it stays silent for a consumer whose shape happens to be
+  // stable for the first few steps and only diverges later (e.g. an NMS
+  // selection count that is unchanged across warmup and only drops to zero on
+  // a later step). Seed from the SAME narrow, backend-generic closure that
+  // buildSegments() and detectFrozenConstants() already consult — computed
+  // fresh here, read-only, no slot state feeds into it. The direction stays
+  // one-way: this closure seeds isDynamicShape; isDynamicShape (whether from
+  // this seed or later runtime drift/KV-cache-slice promotion) must never
+  // feed back into the closure itself.
+  {
+    const std::vector<bool> dynOutputSizeTainted =
+        dsp::computeDynamicOutputSizeTaintedSlots(plan->slots_, numSteps, totalOutputSlots);
+    for (int s = 0; s < numSteps; s++) {
+      if (dynOutputSizeTainted[s] && plan->slots_[s].markDynamicShape()) {
+        DSP_DIAG(SHAPE,
+                 "DYN_OUTPUT_SIZE_CLOSURE: slot %d (%s) marked isDynamicShape (static closure)",
+                 s, plan->slots_[s].ident.opName.c_str());
+      }
     }
   }
 
@@ -840,11 +912,13 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
     int aliasCount = 0;
     for (int s = 0; s < numSteps; s++) {
       auto& sl = plan->slots_[s];
-      // Must be unary elementwise and fully writing
-      if (!sl.hasOpTrait(sd::ops::OP_TRAIT_UNARY_ELEMENTWISE) ||
-          !sl.hasOpTrait(sd::ops::OP_TRAIT_FULLY_WRITING)) continue;
-      // Must have exactly 1 input
+      // Must have exactly 1 input and be a fully writing unary elementwise
+      // invocation. A binary-elementwise op invoked with one runtime input carries
+      // its second operand in its arguments (a legacy scalar op's scalar), so it
+      // computes elementwise over that input. Resolve by trait + arity.
       if (sl.wiring.numInputs != 1) continue;
+      if (!sl.hasOpTrait(sd::ops::OP_TRAIT_UNARY_ELEMENTWISE | sd::ops::OP_TRAIT_BINARY_ELEMENTWISE) ||
+          !sl.hasOpTrait(sd::ops::OP_TRAIT_FULLY_WRITING)) continue;
       // Input must come from another op's output (not external)
       int srcSlot = sl.wiring.inputSourceIndices[0];
       if (srcSlot < 0 || srcSlot >= totalOutputSlots) continue;

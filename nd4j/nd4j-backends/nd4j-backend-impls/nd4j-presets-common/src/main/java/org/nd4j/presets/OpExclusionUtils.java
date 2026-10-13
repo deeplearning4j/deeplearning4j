@@ -142,7 +142,7 @@ public class OpExclusionUtils {
             "sd::ops::dynamic_partition_bp", "sd::ops::dynamic_stitch", "sd::ops::zero_fraction", "sd::ops::xw_plus_b",
             "sd::ops::xw_plus_b_bp", "sd::ops::stop_gradient", "sd::ops::parallel_stack", "sd::ops::normalize_moments",
             "sd::ops::sufficient_statistics", "sd::ops::weighted_cross_entropy_with_logits", "sd::ops::dropout",
-            "sd::ops::dropout_bp", "sd::ops::alpha_dropout_bp", "sd::ops::bincount", "sd::ops::broadcast_dynamic_shape",
+            "sd::ops::dropout_bp", "sd::ops::alpha_dropout", "sd::ops::alpha_dropout_bp", "sd::ops::bincount", "sd::ops::broadcast_dynamic_shape",
             "sd::ops::matrix_determinant", "sd::ops::log_matrix_determinant", "sd::ops::logdet", "sd::ops::lstsq",
             "sd::ops::solve_ls", "sd::ops::matrix_inverse", "sd::ops::triangular_solve", "sd::ops::solve", "sd::ops::lu",
             "sd::ops::sequence_mask", "sd::ops::segment_max", "sd::ops::segment_max_bp", "sd::ops::segment_min",

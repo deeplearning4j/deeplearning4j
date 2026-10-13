@@ -20,8 +20,10 @@
 
 package org.eclipse.deeplearning4j.llm.generation.batch;
 
+import lombok.AccessLevel;
 import lombok.Getter;
 import org.eclipse.deeplearning4j.llm.generation.GenerationResult;
+import org.eclipse.deeplearning4j.llm.generation.StopSequenceMatcher;
 import org.nd4j.linalg.api.ndarray.INDArray;
 
 import java.util.ArrayList;
@@ -36,8 +38,10 @@ import java.util.Set;
  * <p>Each sequence in the batch has its own:
  * <ul>
  *   <li>Generated token list</li>
- *   <li>Finished flag (hit EOS or max tokens)</li>
+ *   <li>Finished flag (hit EOS, a stop sequence, or max tokens)</li>
  *   <li>Finish reason</li>
+ *   <li>Stop-sequence context: the row's history as the single-sequence decode matches it -
+ *       prompt tail plus generated tokens, through the shared {@link StopSequenceMatcher}</li>
  * </ul>
  *
  * <p>All sequences share the same KV cache (batched along dim 0) and
@@ -55,6 +59,14 @@ public class BatchGenerationState {
     private final long[] firstTokenLatencyNanos;
     private final int eosTokenId;
     private final Set<Integer> stopTokenIds;
+    /** Token stop sequences (single- and multi-token); a match finishes the row with STOP_SEQUENCE. */
+    private final List<int[]> stopSequences;
+    /** Longest stop sequence; each context keeps at most this many trailing tokens. */
+    @Getter(AccessLevel.NONE)
+    private final int longestStopSequence;
+    /** Per row: the trailing history the stop sequences are matched against. */
+    @Getter(AccessLevel.NONE)
+    private final List<List<Integer>> stopContexts;
 
     /**
      * Create a new batch generation state.
@@ -78,8 +90,52 @@ public class BatchGenerationState {
      * @param additionalStopTokenIds extra token IDs that should also terminate generation
      */
     public BatchGenerationState(int batchSize, int eosTokenId, int... additionalStopTokenIds) {
+        this(batchSize, eosTokenId, additionalStopTokenIds, null, null);
+    }
+
+    /**
+     * Create a batch generation state that also ends a row on token stop sequences, with the
+     * single-sequence semantics ({@code TextGenerator.generateWithMetrics}): after each recorded
+     * token that is not a stop token, the row's history - its prompt followed by its generated
+     * tokens - is matched by {@link StopSequenceMatcher#endsWithAny}; a match finishes the row
+     * with {@link GenerationResult.FinishReason#STOP_SEQUENCE}. A sequence may therefore span the
+     * prompt / generation boundary, exactly as in the single-sequence loop.
+     *
+     * @param batchSize              number of sequences in the batch
+     * @param eosTokenId             end-of-sequence token ID
+     * @param additionalStopTokenIds extra ids that end a row with {@code EOS} (nullable)
+     * @param stopSequences          token stop sequences (nullable; null / empty entries never match)
+     * @param promptTokenIds         per-row prompt ids (unpadded), the history a match may start in;
+     *                               null when no row has a prompt context
+     */
+    public BatchGenerationState(int batchSize, int eosTokenId, int[] additionalStopTokenIds,
+                                List<int[]> stopSequences, int[][] promptTokenIds) {
+        if (promptTokenIds != null && promptTokenIds.length != batchSize) {
+            throw new IllegalArgumentException("promptTokenIds has " + promptTokenIds.length
+                    + " rows for a batch of " + batchSize);
+        }
         this.batchSize = batchSize;
         this.eosTokenId = eosTokenId;
+        List<int[]> sequences = new ArrayList<>();
+        if (stopSequences != null) {
+            for (int[] sequence : stopSequences) {
+                if (sequence != null && sequence.length > 0) sequences.add(sequence.clone());
+            }
+        }
+        this.stopSequences = Collections.unmodifiableList(sequences);
+        this.longestStopSequence = StopSequenceMatcher.longest(sequences);
+        this.stopContexts = new ArrayList<>(batchSize);
+        for (int i = 0; i < batchSize; i++) {
+            List<Integer> context = new ArrayList<>(Math.max(longestStopSequence, 1));
+            int[] prompt = promptTokenIds == null ? null : promptTokenIds[i];
+            if (prompt != null && longestStopSequence > 1) {
+                // Only the last (longest - 1) prompt tokens can take part in a match.
+                for (int j = Math.max(0, prompt.length - (longestStopSequence - 1)); j < prompt.length; j++) {
+                    context.add(prompt[j]);
+                }
+            }
+            stopContexts.add(context);
+        }
 
         Set<Integer> stops = new HashSet<>();
         stops.add(eosTokenId);
@@ -122,9 +178,26 @@ public class BatchGenerationState {
                 if (stopTokenIds.contains(tokenId)) {
                     finished[i] = true;
                     finishReasons[i] = GenerationResult.FinishReason.EOS;
+                } else if (longestStopSequence > 0 && matchesStopSequence(i, tokenId)) {
+                    finished[i] = true;
+                    finishReasons[i] = GenerationResult.FinishReason.STOP_SEQUENCE;
                 }
             }
         }
+    }
+
+    /** Appends {@code tokenId} to row {@code index}'s context and matches the stop sequences. */
+    private boolean matchesStopSequence(int index, int tokenId) {
+        List<Integer> context = stopContexts.get(index);
+        context.add(tokenId);
+        if (StopSequenceMatcher.endsWithAny(context, stopSequences)) {
+            return true;
+        }
+        // A future match uses at most the last (longest - 1) tokens of this context.
+        while (context.size() >= longestStopSequence) {
+            context.remove(0);
+        }
+        return false;
     }
 
     /**

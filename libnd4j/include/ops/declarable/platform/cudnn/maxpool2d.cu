@@ -68,15 +68,7 @@ PLATFORM_IMPL(maxpool2d, ENGINE_CUDA) {
 
 //////////////////////////////////////////////////////////////////////////
 PLATFORM_CHECK(maxpool2d, ENGINE_CUDA) {
-  auto input = INPUT_VARIABLE(0);
-  auto output = OUTPUT_VARIABLE(0);
-  Requirements req("CUDNN MAXPOOL2d OP");
-  req.expectEq(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT),
-               makeInfoVariable(output->dataType(), TYPE_MSG_OUTPUT)) &&
-      req.expectIn(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT),
-                   {INT32, HALF, FLOAT32, DOUBLE});
-  req.logTheSuccess();
-  return req;
+  return pooling2dCudnnUsable("CUDNN MAXPOOL2d OP", block, INPUT_VARIABLE(0), OUTPUT_VARIABLE(0), nullptr, false);
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -134,22 +126,8 @@ PLATFORM_CHECK(maxpool2d_bp, ENGINE_CUDA) {
   auto gradO = INPUT_VARIABLE(1);   // [bS, oH, oW, oC] (NHWC) or [bS, oC, oH, oW] (NCHW), epsilon_next
   auto gradI = OUTPUT_VARIABLE(0);  // [bS, iH, iW, iC] (NHWC) or [bS, iC, iH, iW] (NCHW), epsilon
 
-  Requirements req("CUDNN MAXPOOL2d_BP OP");
-  req.expectEq(makeInfoVariable(input->ordering(), ORDERING_MSG_INPUT), 'c') &&
-      req.expectEq(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT0),
-                   makeInfoVariable(gradO->dataType(), TYPE_MSG_INPUT1)) &&
-      req.expectEq(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT),
-                   makeInfoVariable(gradI->dataType(), TYPE_MSG_OUTPUT)) &&
-      req.expectIn(makeInfoVariable(input->dataType(), TYPE_MSG_INPUT),
-                   {INT32, HALF, FLOAT32, DOUBLE}) &&
-      req.expect(
-          makeShapeInfoVariable(input, SHAPE_MSG_INPUT0), makeShapeInfoVariable(gradI, SHAPE_MSG_OUTPUT),
-          [](const decltype(input)& l, const decltype(gradI)& r) {
-            return shape::haveSameShapeAndStrides(l->shapeInfo(), r->shapeInfo());
-          },
-          EXPECTED_EQ_MSG);
-  req.logTheSuccess();
-  return req;
+  // gradI gets its own strided descriptor and the forward output is recomputed for cuDNN's max backward
+  return pooling2dCudnnUsable("CUDNN MAXPOOL2d_BP OP", block, input, gradO, gradI, false);
 }
 
 }  // namespace platforms

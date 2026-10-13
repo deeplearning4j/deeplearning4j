@@ -40,7 +40,6 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.CustomOp;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.api.ops.custom.*;
-import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
 import org.nd4j.linalg.api.ops.executioner.OpStatus;
 import org.nd4j.linalg.api.ops.impl.controlflow.Where;
 import org.nd4j.linalg.api.ops.impl.image.NonMaxSuppression;
@@ -68,6 +67,7 @@ import org.nd4j.linalg.indexing.conditions.Conditions;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.function.Supplier;
 
 import static java.lang.Float.NaN;
 import static org.junit.jupiter.api.Assertions.*;
@@ -422,36 +422,176 @@ public class CustomOpsTests extends BaseNd4jTestWithBackends {
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testRandomStandardNormal_1(Nd4jBackend backend) {
-        if (Nd4j.getExecutioner().type() == OpExecutioner.ExecutionerType.CUDA)
-            return;
-
+        // Op-allocated output: shape comes from a FLOAT shape tensor, no D arg -> FLOAT32 output.
         val shape = Nd4j.create(new float[] {5, 10});
         val op = new RandomStandardNormal(shape);
 
+        Nd4j.getRandom().setSeed(STAT_SEED);
         Nd4j.getExecutioner().exec(op);
 
         assertEquals(1, op.outputArguments().size());
         val output = op.getOutputArgument(0);
 
         assertArrayEquals(new long[]{5, 10}, output.shape());
+        assertEquals(DataType.FLOAT, output.dataType());
+        float[] values = hostValues(output);
+        assertAllFinite(values, "random_normal 5x10 (" + backend + ")");
+        assertStandardNormalMoments(values, 0, values.length, "random_normal 5x10 (" + backend + ")");
+
+        assertStandardNormalContract(
+                () -> {
+                    RandomStandardNormal statOp = new RandomStandardNormal(Nd4j.create(new float[] {STAT_ROWS, STAT_COLS}));
+                    Nd4j.getExecutioner().exec(statOp);
+                    INDArray out = statOp.getOutputArgument(0);
+                    assertEquals(DataType.FLOAT, out.dataType());
+                    return out;
+                },
+                "random_normal op-allocated output (" + backend + ")");
     }
 
 
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     public void testRandomStandardNormal_2(Nd4jBackend backend) {
-        if (Nd4j.getExecutioner().type() == OpExecutioner.ExecutionerType.CUDA)
-            return;
-
+        // Caller-provided output: the long[] constructor supplies a default-dtype output array.
         val shape = new long[]{5, 10};
         val op = new RandomStandardNormal(shape);
 
+        Nd4j.getRandom().setSeed(STAT_SEED);
         Nd4j.getExecutioner().exec(op);
 
         assertEquals(1, op.outputArguments().size());
         val output = op.getOutputArgument(0);
 
         assertArrayEquals(new long[]{5, 10}, output.shape());
+        assertTrue(output.dataType().isFPType(), "random_normal output must be floating point, got " + output.dataType());
+        float[] values = hostValues(output);
+        assertAllFinite(values, "random_normal 5x10 provided output (" + backend + ")");
+        assertStandardNormalMoments(values, 0, values.length, "random_normal 5x10 provided output (" + backend + ")");
+
+        assertStandardNormalContract(
+                () -> {
+                    RandomStandardNormal statOp = new RandomStandardNormal(new long[] {STAT_ROWS, STAT_COLS});
+                    Nd4j.getExecutioner().exec(statOp);
+                    return statOp.getOutputArgument(0);
+                },
+                "random_normal caller-provided output (" + backend + ")");
+
+        // Stepped, offset caller-provided view inside a sentinel-filled parent. The generator is
+        // counter based on the LOGICAL element index, so with the same seed the view must receive
+        // exactly the values a contiguous output receives, and nothing outside the view may change.
+        final float sentinel = 12345.0f;
+        INDArray parent = Nd4j.valueArrayOf(new long[] {10, 21}, sentinel, DataType.FLOAT);
+        INDArray view = parent.get(NDArrayIndex.interval(0, 2, 10), NDArrayIndex.interval(1, 2, 21));
+        assertArrayEquals(new long[] {5, 10}, view.shape());
+        assertTrue(view.isView());
+
+        Nd4j.getRandom().setSeed(STAT_SEED);
+        Nd4j.getExecutioner().exec(new RandomStandardNormal(Nd4j.createFromArray(new long[] {5, 10}), view));
+
+        Nd4j.getRandom().setSeed(STAT_SEED);
+        INDArray contiguous = Nd4j.create(DataType.FLOAT, 5, 10);
+        Nd4j.getExecutioner().exec(new RandomStandardNormal(Nd4j.createFromArray(new long[] {5, 10}), contiguous));
+
+        assertArrayEquals(hostValues(contiguous), hostValues(view.dup('c')), 0.0f,
+                "random_normal into a stepped offset view must match the contiguous result element-for-element (" + backend + ")");
+        float[] parentValues = hostValues(parent);
+        for (int r = 0; r < 10; r++) {
+            for (int c = 0; c < 21; c++) {
+                boolean insideView = r % 2 == 0 && c >= 1 && c % 2 == 1;
+                if (!insideView) {
+                    assertEquals(sentinel, parentValues[r * 21 + c], 0.0f,
+                            "random_normal wrote outside the output view at [" + r + "," + c + "] (" + backend + ")");
+                }
+            }
+        }
+    }
+
+    // 317 x 317 = 100489 samples. The length is odd on purpose: Box-Muller produces pairs
+    // (cos branch -> element e, sin branch -> element e + middle), so an odd length leaves the last
+    // cos-branch element unpaired, which is where pairing/length bugs show up.
+    private static final long STAT_ROWS = 317;
+    private static final long STAT_COLS = 317;
+    private static final long STAT_SEED = 42;
+    private static final long STAT_OTHER_SEED = 43;
+    // Number of standard errors allowed for a sample moment. For a correct N(0,1) generator the
+    // two-sided tail probability of a 6-sigma deviation is ~2e-9 per check, and the seed is fixed,
+    // so the check is deterministic per backend: it fails only for a generator whose sample
+    // moments are genuinely off, never by chance in practice.
+    private static final double MOMENT_SIGMAS = 6.0;
+
+    /**
+     * Backend-independent contract for a standard-normal sampler: finite values, sample moments of
+     * N(0,1) for the whole sample and separately for each Box-Muller half, same-seed reproducibility,
+     * generator state advancing between calls, and different seeds giving different samples.
+     * No values are compared across backends.
+     */
+    private static void assertStandardNormalContract(Supplier<INDArray> sampler, String label) {
+        Nd4j.getRandom().setSeed(STAT_SEED);
+        float[] first = hostValues(sampler.get());
+        // No reseed: the op must have pulled the advanced generator state back, so this differs.
+        float[] advanced = hostValues(sampler.get());
+        Nd4j.getRandom().setSeed(STAT_SEED);
+        float[] repeat = hostValues(sampler.get());
+        Nd4j.getRandom().setSeed(STAT_OTHER_SEED);
+        float[] otherSeed = hostValues(sampler.get());
+
+        assertEquals(STAT_ROWS * STAT_COLS, (long) first.length, label);
+        assertAllFinite(first, label);
+        assertArrayEquals(first, repeat, 0.0f, label + ": the same seed must reproduce the sample exactly");
+        assertFalse(Arrays.equals(first, advanced),
+                label + ": consecutive calls without reseeding returned identical samples (generator state not advanced)");
+        assertFalse(Arrays.equals(first, otherSeed), label + ": different seeds returned identical samples");
+
+        int middle = (first.length + 1) / 2;
+        assertStandardNormalMoments(first, 0, first.length, label + " [all]");
+        assertStandardNormalMoments(first, 0, middle, label + " [cos half]");
+        assertStandardNormalMoments(first, middle, first.length, label + " [sin half]");
+    }
+
+    /**
+     * Sample mean and standard deviation of values[from, to) against N(0, 1).
+     * For m i.i.d. N(0,1) samples the standard error of the mean is 1/sqrt(m) and the standard
+     * error of the sample standard deviation is ~1/sqrt(2(m-1)); each moment must lie within
+     * MOMENT_SIGMAS standard errors. Deterministic generator effects are far below these bounds:
+     * uniforms are clamped to [1e-5, 1), which lowers the variance by ~1.2e-4 (std by ~6e-5), versus
+     * a std bound of ~0.013 at m = 100489 and ~0.019 per half.
+     */
+    private static void assertStandardNormalMoments(float[] values, int from, int to, String label) {
+        int m = to - from;
+        assertTrue(m > 1, label + ": need at least two samples");
+        double sum = 0.0;
+        for (int i = from; i < to; i++) {
+            sum += values[i];
+        }
+        double mean = sum / m;
+        double squares = 0.0;
+        for (int i = from; i < to; i++) {
+            double d = values[i] - mean;
+            squares += d * d;
+        }
+        double std = Math.sqrt(squares / (m - 1));
+
+        double meanBound = MOMENT_SIGMAS / Math.sqrt(m);
+        double stdBound = MOMENT_SIGMAS / Math.sqrt(2.0 * (m - 1));
+        assertEquals(0.0, mean, meanBound, label + ": sample mean " + mean + " over " + m + " samples");
+        assertEquals(1.0, std, stdBound, label + ": sample std " + std + " over " + m + " samples");
+    }
+
+    private static void assertAllFinite(float[] values, String label) {
+        for (int i = 0; i < values.length; i++) {
+            assertTrue(Float.isFinite(values[i]), label + ": non-finite value " + values[i] + " at " + i);
+        }
+    }
+
+    /** Host copy of a contiguous, non-view c-order array (one bulk device-to-host sync). */
+    private static float[] hostValues(INDArray array) {
+        assertFalse(array.isView(), "hostValues expects a non-view array");
+        assertEquals('c', array.ordering());
+        float[] all = array.data().asFloat();
+        int n = (int) array.length();
+        assertTrue(all.length >= n, "buffer shorter than array length");
+        return all.length == n ? all : Arrays.copyOf(all, n);
     }
 
 
@@ -1205,6 +1345,24 @@ public class CustomOpsTests extends BaseNd4jTestWithBackends {
         Nd4j.exec(op);
     }
 
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testRangeIntegerArguments(Nd4jBackend backend) {
+        // One integer argument is the limit, two are {start, limit}, three are {start, limit, delta}.
+        long[][] arguments = {{5}, {2, 6}, {1, 10, 3}};
+        long[][] expected = {{0, 1, 2, 3, 4}, {2, 3, 4, 5}, {1, 4, 7}};
+        for (int i = 0; i < arguments.length; i++) {
+            DynamicCustomOp op = DynamicCustomOp.builder("range")
+                    .addIntegerArguments(arguments[i])
+                    .build();
+            List<DataBuffer> lsd = op.calculateOutputShape();
+            INDArray output = Nd4j.createFromDescriptor(lsd.get(0));
+            op.setOutputArgument(0, output);
+            Nd4j.exec(op);
+            assertArrayEquals(expected[i], output.data().asLong(), Arrays.toString(arguments[i]));
+        }
+    }
+
 
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
@@ -1314,13 +1472,13 @@ public class CustomOpsTests extends BaseNd4jTestWithBackends {
         INDArray x = Nd4j.linspace(DataType.DOUBLE, 1.0, 1.0, 2*3*3).reshape(2,3,3);
         val op = new MatrixBandPart(x,1,1);
         INDArray expected = Nd4j.linspace(DataType.DOUBLE, 1.0, 1.0, 2*3*3).reshape(2,3,3);
-        /*expected.putScalar(0, 0, 2, 0.);
+        expected.putScalar(0, 0, 2, 0.);
         expected.putScalar(1, 0, 2, 0.);
         expected.putScalar(0, 2, 0, 0.);
-        expected.putScalar(1, 2, 0, 0.);*/
+        expected.putScalar(1, 2, 0, 0.);
 
         INDArray[] out = Nd4j.exec(op);
-        assertEquals(expected, x);
+        assertEquals(expected, out[0]);
     }
 
 
@@ -1404,6 +1562,7 @@ public class CustomOpsTests extends BaseNd4jTestWithBackends {
         val op = new NonMaxSuppression(boxes,scores,2,0.5,0.5);
         val res = Nd4j.exec(op);
         assertArrayEquals(new long[]{1}, res[0].shape());
+        assertEquals(1L, res[0].getLong(0), "Only box 1 passes the score threshold");
     }
 
 

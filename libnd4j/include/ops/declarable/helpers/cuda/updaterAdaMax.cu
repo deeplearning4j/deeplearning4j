@@ -175,8 +175,6 @@ BUILD_SINGLE_TEMPLATE(void adaMaxUpdaterCudaLauncher, (const int blocksPerGrid, 
 void updaterAdaMax(LaunchContext* context, NDArray& gradient, NDArray& initStateU,
                    NDArray& initStateM, NDArray& update, NDArray& stateU, NDArray& stateM, const double dLr,
                    const double dBeta1, const double dBeta2, const double dEpsilon, const int nIteration) {
-  PointersManager manager(context, "adaMaxUpdater");
-
   dim3 launchDims = updaterDims(gradient.lengthOf());
   NDArray::prepareSpecialUse({&update, &stateU, &stateM}, {&gradient, &initStateU, &initStateM});
   BUILD_SINGLE_SELECTOR(gradient.dataType(), adaMaxUpdaterCudaLauncher,
@@ -187,8 +185,6 @@ void updaterAdaMax(LaunchContext* context, NDArray& gradient, NDArray& initState
                             stateM.specialBuffer(), stateM.specialShapeInfo(), dLr, dBeta1, dBeta2, dEpsilon, nIteration),
                         SD_FLOAT_TYPES);
   NDArray::registerSpecialUse({&update, &stateU, &stateM}, {&gradient, &initStateU, &initStateM});
-
-  manager.synchronize();
 }
 
 }  // namespace helpers

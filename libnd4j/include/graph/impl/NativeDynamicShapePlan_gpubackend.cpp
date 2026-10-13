@@ -23,6 +23,7 @@
 //   - segDispatchCompile(): backend compilation and audit
 //   - cleanupSegmentForRebuild(): segment cleanup with diagnostics
 //   - hasCompositeHandles(): composite replay readiness check
+//   - getSegmentReplayMode() and the other segment replay introspection queries
 //
 // CUDA-specific execution (sync, capture, replay, eviction) is in
 // NativeDynamicShapePlan_gpubackend.cu, compiled only by NVCC.
@@ -30,6 +31,7 @@
 #include <graph/NativeDynamicShapePlan.h>
 #include <graph/GraphBackendResolver.h>
 #include <graph/ModeContract.h>
+#include <graph/DspAnalysisUtils.h>
 #include <graph/DspDiagnostics.h>
 #include <graph/DspPhaseUtils.h>
 #include <graph/DspSegmentLifecycle.h>
@@ -183,6 +185,95 @@ bool NativeDynamicShapePlan::hasCompositeHandles(const GraphSegment& seg) const 
   return false;
 }
 
+// ═══════════════════════════════════════════════════════════════════════════════
+// Segment replay introspection (NativeOpsDsp.h getPlanSegment* queries)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+namespace {
+
+int countReplayUnits(const ReplaySchedule& sched, ReplayUnitKind kind) {
+  int count = 0;
+  for (const auto& unit : sched.units) {
+    if (unit.kind == kind) count++;
+  }
+  return count;
+}
+
+}  // namespace
+
+// Same precedence as the replay dispatch: a segment of frozen constants dispatches
+// nothing once shapes freeze, a forbidden segment runs slot-by-slot, ready composite
+// handles win unless the gaps are baked into a monolithic graph, and a ready monolithic
+// handle comes next. The per-step gates (shape key, baked create values, external
+// addresses) only decide whether this step replays, not through which path.
+int NativeDynamicShapePlan::getSegmentReplayMode(int segIdx) const {
+  if (segIdx < 0 || segIdx >= static_cast<int>(segments_.size())) return 0;
+  const auto& seg = segments_[segIdx];
+  // dispatchSegment's FROZEN_CONST_SKIP: the outputs were populated at warmup and the
+  // segment executes nothing, so it is neither a replay nor a slot-by-slot fallback.
+  if (seg.def.allFrozenConstants && !planLifecycle_.isSlotBySlot()) return 3;
+  if (seg.exec.replayForbidden) return 0;
+  if (hasCompositeHandles(seg) &&
+      (!seg.exec.hasGapsInGraph() || seg.exec.replayStability.gapSlotCount() > 0)) {
+    return 2;
+  }
+  if (seg.exec.replayHandle != nullptr && seg.exec.replayHandle->isReady()) return 1;
+  // A direct-compiled GraphBackend artifact (OneDnn/OpenVino on CPU, for
+  // example) has no platform replay handle, but it is just as much a
+  // steady-state "replay" as a monolithic handle: the backend binds the
+  // current arrays and invokes its cached compiled artifact on every call
+  // instead of falling back to slot-by-slot dispatch.
+  // SegmentLifecycle::markDirectGraphBackendCompiled already publishes this
+  // as REPLAYING (lifecycleState) and segmentIsFullyReplayingForPlanPhase /
+  // allFrozenDispatchUnitsReady already treat it as a ready steady-state
+  // unit; report it here too so getSegmentReplayMode agrees with the rest
+  // of the plan's own steady-state bookkeeping instead of only recognizing
+  // platform-replay-handle-based backends.
+  if (dsp::segmentHasReadyDirectArtifact(seg)) return 1;
+  return 0;
+}
+
+int NativeDynamicShapePlan::getSegmentGapUnitCount(int segIdx) const {
+  if (segIdx < 0 || segIdx >= static_cast<int>(segments_.size())) return 0;
+  return countReplayUnits(segments_[segIdx].exec.compositeReplaySchedule, REPLAY_UNIT_GAP);
+}
+
+int NativeDynamicShapePlan::getSegmentIslandUnitCount(int segIdx) const {
+  if (segIdx < 0 || segIdx >= static_cast<int>(segments_.size())) return 0;
+  return countReplayUnits(segments_[segIdx].exec.compositeReplaySchedule,
+                          REPLAY_UNIT_TRITON_ISLAND);
+}
+
+int NativeDynamicShapePlan::getSegmentGapSlotCount(int segIdx) const {
+  if (segIdx < 0 || segIdx >= static_cast<int>(segments_.size())) return 0;
+  int slots = 0;
+  for (const auto& unit : segments_[segIdx].exec.compositeReplaySchedule.units) {
+    if (unit.kind == REPLAY_UNIT_GAP) slots += unit.endSlot - unit.startSlot + 1;
+  }
+  return slots;
+}
+
+int NativeDynamicShapePlan::getSegmentIslandHandleReady(int segIdx, int islandIdx) const {
+  if (segIdx < 0 || segIdx >= static_cast<int>(segments_.size())) return -1;
+  const auto& sched = segments_[segIdx].exec.compositeReplaySchedule;
+  for (const auto& unit : sched.units) {
+    if (unit.kind != REPLAY_UNIT_TRITON_ISLAND || unit.islandIndex != islandIdx) continue;
+    // A merged island replays through its group's handle, as in hasCompositeHandles.
+    const bool merged = unit.mergedGroupId >= 0;
+    const auto& handles = merged ? sched.mergedReplayHandles : sched.compositeReplayHandles;
+    const int handleIdx = merged ? unit.mergedGroupId : unit.islandIndex;
+    if (handleIdx >= static_cast<int>(handles.size()) || handles[handleIdx] == nullptr) return 0;
+    return handles[handleIdx]->isReady() ? 1 : 0;
+  }
+  return -1;
+}
+
+int NativeDynamicShapePlan::getSegmentMonolithicHandleReady(int segIdx) const {
+  if (segIdx < 0 || segIdx >= static_cast<int>(segments_.size())) return -1;
+  const auto& handle = segments_[segIdx].exec.replayHandle;
+  return handle != nullptr && handle->isReady() ? 1 : 0;
+}
+
 // ─── DSP Verify Helpers ────────────────────────────────────────────────────
 
 // Source type name for diagnostics
@@ -281,8 +372,12 @@ Status NativeDynamicShapePlan::segDispatchWarmup(
     int demoted = 0;
     for (int s = seg.def.startSlot; s <= seg.def.endSlot; s++) {
       auto& sl = slots_[s];
-      if (sl.slotPhase.shapeCacheValid || sl.slotPhase.isSealed()) {
-        sl.slotPhase.reset();  // PRIMARY: demote to BUILDING
+      // Backend warmup invalidates execution/context caches, not the semantic
+      // constant classification established at freeze. Its retained outputs already
+      // have the frozen-slot lifetime validation; real shape/storage drift explicitly
+      // unseals and reclassifies them through the normal invalidation path.
+      if (!sl.frozenConstantSlot() && (sl.slotPhase.shapeCacheValid || sl.slotPhase.isSealed())) {
+        sl.slotPhase.reset();  // PRIMARY: demote only live execution to BUILDING
         demoted++;
       }
     }

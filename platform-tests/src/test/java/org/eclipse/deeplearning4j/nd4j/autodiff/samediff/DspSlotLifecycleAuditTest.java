@@ -20,6 +20,7 @@
 package org.eclipse.deeplearning4j.nd4j.autodiff.samediff;
 
 import lombok.extern.slf4j.Slf4j;
+import org.bytedeco.javacpp.LongPointer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -29,6 +30,7 @@ import org.nd4j.common.tests.tags.TagNames;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.VariableType;
@@ -50,9 +52,15 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -811,6 +819,189 @@ public class DspSlotLifecycleAuditTest {
     }
 
     // ──────────────────────────────────────────────────────────────────────
+    // Test: owner-release of a still-frozen weight's DataBuffer must defer
+    // the native free instead of throwing (Vulkan) or silently freeing
+    // memory out from under a live frozen DSP plan (CPU/CUDA).
+    //
+    // Regression for: when a SameDiff with DSP plans compiled/frozen on it
+    // becomes unreachable WITHOUT sd.close(), GC can enqueue the plan's
+    // native teardown and a pinned variable's OpaqueDataBuffer deallocator
+    // in the same cycle, in arbitrary order. If the deallocator ran first,
+    // DataBuffer::throwIfFrozen used to throw:
+    //
+    //   DataBuffer LIFECYCLE VIOLATION: freeGpuOnly called on frozen
+    //   DataBuffer ... frozenRefCount=N
+    //
+    // from the GC-driven deallocator thread, poisoning that thread's native
+    // error context so the NEXT unrelated op on the thread failed too. This
+    // test reproduces the dangerous ordering deterministically through
+    // public API only (close the weight's buffer while the plan is still
+    // frozen, THEN close the SameDiff) instead of relying on GC timing or
+    // reflection, and verifies: (a) no exception at either step, (b) the
+    // native free is actually deferred until the plan releases its frozen
+    // pin (checked via NativeOps#dbCloseGetDiagnostics -- index 7 = buffers
+    // deleted, index 8 = bytes freed), and (c) a subsequent unrelated op is
+    // unaffected.
+    // ──────────────────────────────────────────────────────────────────────
+
+    @ParameterizedTest(name = "ownerReleaseAfter[{0} executions]")
+    @ValueSource(ints = {1, REPLAYS})
+    @DisplayName("Closing a plan-pinned weight after warmup or frozen replay, "
+            + "then closing the SameDiff, must defer the free instead of throwing")
+    public void testOwnerReleaseOfFrozenBufferDefersInsteadOfThrowing(int executions) {
+        sd = SameDiff.create();
+        SDVariable w = sd.var("w", randFloat(0.1, 4, 4));
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, 4, 4);
+        sd.mmul("out", x, w);
+        sd.setOutputs("out");
+        configureDsp(sd, GraphExecutionMode.AUTO);
+
+        // Native warmup already pins protected external buffers. Cover both
+        // one execution and the original fully frozen/replaying lifecycle.
+        for (int i = 0; i < executions; i++) {
+            Map<String, INDArray> warm = new LinkedHashMap<>();
+            warm.put("x", Nd4j.ones(DataType.FLOAT, 4, 4));
+            try {
+                sd.output(warm, "out");
+            } finally {
+                closeAll(warm);
+            }
+        }
+        if (executions == REPLAYS) {
+            DspPlanAssertions.assertPhaseReached(sd, PlanPhase.SHAPES_FROZEN,
+                    "owner-release-while-frozen warmup");
+        }
+
+        INDArray wArr = w.getArr();
+        assertNotNull(wArr, "weight must have a backing array after warmup");
+        // Variable arrays are marked non-closeable by SameDiff; undo that so
+        // close() below actually runs the native dbClose() path instead of
+        // being a no-op (same unpoisoning testCloseWeightBetweenReplays uses
+        // above).
+        wArr.setCloseable(true);
+        if (wArr.data() != null) wArr.data().setConstant(false);
+
+        Nd4j.getNativeOps().dbCloseResetDiagnostics();
+
+        // THE BUG: this used to either throw a native LIFECYCLE VIOLATION
+        // straight out of close() (Vulkan) or silently free memory a live
+        // frozen plan still depends on (CPU/CUDA) -- neither may happen. The
+        // free of `w`'s storage must be deferred until the plan releases its
+        // frozen pin on it.
+        assertDoesNotThrow(wArr::close,
+                "closing a weight's buffer while its DSP plan is still frozen must defer, not throw");
+
+        try (LongPointer stats = new LongPointer(9)) {
+            Nd4j.getNativeOps().dbCloseGetDiagnostics(stats);
+            assertEquals(0L, stats.get(7),
+                    "the weight's native buffer must not be freed yet -- "
+                            + "the frozen DSP plan on sd still pins it");
+        }
+
+        // Drop the SameDiff's ownership of the plan via the public close()
+        // API -- the documented, correct way to release a SameDiff -- rather
+        // than relying on GC order to reproduce "became unreachable without
+        // close()". This drains the plan's frozen pin on `w`'s buffer and
+        // must perform the deferred free exactly once.
+        sd.close();
+        sd = null;
+
+        try (LongPointer stats = new LongPointer(9)) {
+            Nd4j.getNativeOps().dbCloseGetDiagnostics(stats);
+            assertEquals(1L, stats.get(7),
+                    "sd.close() must drain the frozen pin and perform the "
+                            + "deferred weight-buffer free exactly once");
+            assertTrue(stats.get(8) > 0L,
+                    "the deferred free must report freed bytes");
+        }
+
+        // The bug also poisons the *thread's* native error context, so the
+        // NEXT op on this thread fails even though it has nothing to do
+        // with the closed weight. Assert a fresh, unrelated op still
+        // succeeds with correct results.
+        INDArray randomResult = Nd4j.randn(DataType.FLOAT, 3, 3);
+        try {
+            assertEquals(3, randomResult.rows());
+            assertEquals(3, randomResult.columns());
+        } finally {
+            randomResult.close();
+        }
+    }
+
+    @ParameterizedTest(name = "concurrentOwnerReleaseAfter[{0} executions]")
+    @ValueSource(ints = {1, REPLAYS})
+    @DisplayName("Weight owner release racing plan teardown retains object lifetime through migration")
+    public void testOwnerReleaseConcurrentWithPlanTeardown(int executions) throws Exception {
+        int device = Nd4j.getAffinityManager().getDeviceForCurrentThread();
+        ExecutorService ownerThread = Executors.newSingleThreadExecutor();
+        try {
+            for (int attempt = 0; attempt < 16; attempt++) {
+                SameDiff graph = SameDiff.create();
+                INDArray weightArray = Nd4j.ones(DataType.FLOAT, 64, 64);
+                INDArray input = Nd4j.ones(DataType.FLOAT, 1, 64);
+                List<INDArray> readbacks = new ArrayList<>();
+                try {
+                    SDVariable weight = graph.var("w", weightArray);
+                    SDVariable placeholder = graph.placeHolder("x", DataType.FLOAT, 1, 64);
+                    graph.mmul("out", placeholder, weight);
+                    configureDsp(graph, GraphExecutionMode.AUTO);
+                    for (int i = 0; i < executions; i++) {
+                        Map<String, INDArray> result = graph.output(Map.of("x", input), "out");
+                        readbacks.add(result.get("out"));
+                        assertEquals(64.0, result.get("out").getDouble(0), 0.0);
+                    }
+                    weightArray.setCloseable(true);
+                    weightArray.data().setConstant(false);
+                    Nd4j.getNativeOps().dbCloseResetDiagnostics();
+                    CountDownLatch start = new CountDownLatch(1);
+                    Future<?> ownerRelease = ownerThread.submit(() -> {
+                        Nd4j.getAffinityManager().setDeviceForCurrentThread(device);
+                        try {
+                            if (!start.await(30, TimeUnit.SECONDS)) {
+                                throw new IllegalStateException("plan teardown did not start");
+                            }
+                            weightArray.close();
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new IllegalStateException(e);
+                        }
+                    });
+                    start.countDown();
+                    // Generation boundary: all executions have completed. This
+                    // tests real cache/session teardown, never clears mid-inference.
+                    try {
+                        graph.clearDynamicShapePlanCache();
+                    } finally {
+                        // Join even if teardown reports an error; cleanup must
+                        // not race a still-running owner close on this array.
+                        ownerRelease.get(30, TimeUnit.SECONDS);
+                    }
+                    try (LongPointer stats = new LongPointer(9)) {
+                        Nd4j.getNativeOps().dbCloseGetDiagnostics(stats);
+                        assertEquals(1L, stats.get(7),
+                                "racing owner/plan release must delete the weight once, attempt=" + attempt);
+                    }
+                    try (INDArray fresh = Nd4j.ones(DataType.FLOAT, 8)) {
+                        assertEquals(8.0, fresh.sumNumber().doubleValue(), 0.0);
+                    }
+                } finally {
+                    graph.close();
+                    // Keep caller-owned readbacks alive until the measured
+                    // owner-release window ends, then release them explicitly.
+                    for (INDArray readback : readbacks) {
+                        if (readback.closeable() && !readback.wasClosed()) readback.close();
+                    }
+                    input.close();
+                    if (!weightArray.wasClosed()) weightArray.close();
+                }
+            }
+        } finally {
+            ownerThread.shutdownNow();
+            assertTrue(ownerThread.awaitTermination(30, TimeUnit.SECONDS), "owner-release worker did not exit");
+        }
+    }
+
+    // ──────────────────────────────────────────────────────────────────────
     // Test: rebind a weight with a fresh INDArray wrapper containing the
     // same data. This swaps the wrapper (and its DataBuffer) without
     // changing the values, exactly mirroring Bug 2's "NDArray pointer
@@ -1243,6 +1434,13 @@ public class DspSlotLifecycleAuditTest {
 
     private INDArray[] captureReference(Fixture fix) {
         SameDiff ref = buildGraph(fix.graphBuilder);
+        // Save/restore InferenceSession's global plan-enabled flag around the
+        // reference capture. disableDsp() below now really disables the
+        // plan (see its javadoc); without the restore here, every mode this
+        // fixture subsequently runs through configureDsp() in the same test
+        // method would silently execute with the DSP plan disabled too,
+        // since configureDsp() never re-enables it.
+        boolean priorPlanEnabled = InferenceSession.isDynamicShapePlanEnabled();
         try {
             disableDsp(ref);
             Map<String, INDArray> inputs = fix.inputBuilder.get();
@@ -1253,6 +1451,7 @@ public class DspSlotLifecycleAuditTest {
                 closeAll(inputs);
             }
         } finally {
+            InferenceSession.setDynamicShapePlanEnabled(priorPlanEnabled);
             try { ref.close(); } catch (Throwable ignored) { }
         }
     }
@@ -1345,7 +1544,30 @@ public class DspSlotLifecycleAuditTest {
     }
 
     private static void disableDsp(SameDiff target) {
-        target.setGraphExecutionMode(GraphExecutionMode.SLOT_BY_SLOT);
+        // This method must produce a TRUE eager reference: no DSP plan, and
+        // no forced GraphExecutionMode. Earlier revisions called
+        // target.setGraphExecutionMode(GraphExecutionMode.SLOT_BY_SLOT)
+        // here, reasoning that SLOT_BY_SLOT was "closest to eager". That was
+        // wrong on two counts:
+        //   (1) with InferenceSession's plan flag left enabled (the default
+        //       after setUp()), SLOT_BY_SLOT still executes through the
+        //       native DSP plan machinery one slot at a time — it is DSP
+        //       slot-by-slot execution, not eager at all.
+        //   (2) forcing GraphExecutionMode as a workaround is itself a
+        //       banned pattern (AGENTS.md): it prevents DSP from advancing
+        //       through its own lifecycle and the only sanctioned call site
+        //       for setGraphExecutionMode is BenchmarkConfigApplier
+        //       resetting to AUTO.
+        // A DspOpenVinoAttentionBisectionTest bisection (ADR-0123 Phase 0)
+        // proved true eager (plan fully disabled, GraphExecutionMode left
+        // untouched) agrees with the OpenVINO AUTO path and an independent
+        // fp64 oracle on the attnSingleLayer/bgeEncoder fixtures, while the
+        // DSP SLOT_BY_SLOT path this method used to force disagreed with
+        // all three. So disabling the plan is necessary AND sufficient:
+        // with no plan, SameDiff falls back to its legacy node-by-node
+        // interpreter regardless of GraphExecutionMode, which is exactly
+        // the real eager reference this method is supposed to capture.
+        InferenceSession.setDynamicShapePlanEnabled(false);
     }
 
     private static void assumeBackendAvailable(GraphExecutionMode mode) {

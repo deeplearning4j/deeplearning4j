@@ -292,6 +292,37 @@ public class BasicBroadcastTests extends BaseNd4jTestWithBackends {
         assertEquals(0, z.length());
     }
 
+    /**
+     * NumPy broadcast semantics for a zero-length axis: 0-vs-1 resolves to 0
+     * (emptyBroadcastTest_1) and 0-vs-0 resolves to 0 (emptyBroadcastTest_3),
+     * but 0-vs-N with N>1 is NOT broadcastable -- NumPy raises a ValueError,
+     * it never silently resolves to N. This exercises
+     * ShapeUtils::areShapesBroadcastable's "same-or-one" gate inside
+     * evalBroadcastShapeInfo (libnd4j/include/helpers/impl/ShapeUtils.cpp),
+     * which runs before the per-dimension resolution loop and must reject
+     * this pairing for every dimension position, regardless of which operand
+     * carries the 0.
+     */
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void emptyBroadcastTest_4_zeroVsNGreaterThanOneThrows(Nd4jBackend backend) {
+        val x = Nd4j.create(DataType.FLOAT, 3, 0);
+        val y = Nd4j.create(DataType.FLOAT, 3, 5);
+
+        assertThrows(Exception.class, () -> x.add(y));
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void emptyBroadcastTest_5_zeroVsNGreaterThanOneThrowsReversed(Nd4jBackend backend) {
+        // Same as emptyBroadcastTest_4 with operands swapped, to confirm the
+        // rejection doesn't depend on which side is passed as "max" vs "min".
+        val x = Nd4j.create(DataType.FLOAT, 3, 5);
+        val y = Nd4j.create(DataType.FLOAT, 3, 0);
+
+        assertThrows(Exception.class, () -> x.add(y));
+    }
+
 
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")

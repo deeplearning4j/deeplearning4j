@@ -54,10 +54,23 @@ namespace segment_ops {
 //   atomic(addr, v)       - atomic fold into global memory (device, TAD path)
 //   finalize(acc, len)    - post-reduction transform for the linear write
 //   tadValue(v, len)      - per-element transform before the TAD atomic
+//   emptyValue<T>(sorted) - value of a segment with NO elements (CPU segment.cpp parity):
+//                           segment_max/min hold 0 (the op nullifies its output),
+//                           unsorted_segment_max/min hold -max<T>/+max<T> (lowest/highest
+//                           FINITE value); sum/prod/mean keep their neutral.
+//   kDistinctEmpty        - emptyValue may differ from neutral (needs the empty-segment fill)
+//
+// neutral<T>() is the TRUE identity of the fold (-inf / +inf for max / min on float types), so a
+// non-empty segment whose elements are all -inf (max) or +inf (min) reduces to that infinity, as
+// on CPU, instead of to the empty-segment value.
 // ============================================================================ //
 
 struct MaxReduce {
-  template <typename T> static SD_HOST_DEVICE SD_INLINE T neutral() { return -DataTypeUtils::max<T>(); }
+  static constexpr bool kDistinctEmpty = true;
+  template <typename T> static SD_HOST_DEVICE SD_INLINE T neutral() { return -DataTypeUtils::infOrMax<T>(); }
+  template <typename T> static SD_HOST_DEVICE SD_INLINE T emptyValue(bool sorted) {
+    return sorted ? static_cast<T>(0) : -DataTypeUtils::max<T>();
+  }
   template <typename T> static SD_DEVICE SD_INLINE void combine(T& acc, T v) { if (v > acc) acc = v; }
   template <typename T> static SD_DEVICE SD_INLINE void atomic(T* addr, T v) { math::atomics::sd_atomicMax<T>(addr, v); }
   template <typename T> static SD_DEVICE SD_INLINE T finalize(T acc, LongType) { return acc; }
@@ -65,7 +78,11 @@ struct MaxReduce {
 };
 
 struct MinReduce {
+  static constexpr bool kDistinctEmpty = true;
   template <typename T> static SD_HOST_DEVICE SD_INLINE T neutral() { return DataTypeUtils::infOrMax<T>(); }
+  template <typename T> static SD_HOST_DEVICE SD_INLINE T emptyValue(bool sorted) {
+    return sorted ? static_cast<T>(0) : DataTypeUtils::max<T>();
+  }
   template <typename T> static SD_DEVICE SD_INLINE void combine(T& acc, T v) { if (v < acc) acc = v; }
   template <typename T> static SD_DEVICE SD_INLINE void atomic(T* addr, T v) { math::atomics::sd_atomicMin<T>(addr, v); }
   template <typename T> static SD_DEVICE SD_INLINE T finalize(T acc, LongType) { return acc; }
@@ -73,6 +90,8 @@ struct MinReduce {
 };
 
 struct SumReduce {
+  static constexpr bool kDistinctEmpty = false;
+  template <typename T> static SD_HOST_DEVICE SD_INLINE T emptyValue(bool) { return static_cast<T>(0); }
   template <typename T> static SD_HOST_DEVICE SD_INLINE T neutral() { return static_cast<T>(0); }
   template <typename T> static SD_DEVICE SD_INLINE void combine(T& acc, T v) { acc += v; }
   template <typename T> static SD_DEVICE SD_INLINE void atomic(T* addr, T v) { math::atomics::sd_atomicAdd<T>(addr, v); }
@@ -81,6 +100,8 @@ struct SumReduce {
 };
 
 struct ProdReduce {
+  static constexpr bool kDistinctEmpty = false;
+  template <typename T> static SD_HOST_DEVICE SD_INLINE T emptyValue(bool) { return static_cast<T>(1); }
   template <typename T> static SD_HOST_DEVICE SD_INLINE T neutral() { return static_cast<T>(1); }
   template <typename T> static SD_DEVICE SD_INLINE void combine(T& acc, T v) { acc *= v; }
   template <typename T> static SD_DEVICE SD_INLINE void atomic(T* addr, T v) { math::atomics::sd_atomicMul<T>(addr, v); }
@@ -89,6 +110,8 @@ struct ProdReduce {
 };
 
 struct MeanReduce {
+  static constexpr bool kDistinctEmpty = false;
+  template <typename T> static SD_HOST_DEVICE SD_INLINE T emptyValue(bool) { return static_cast<T>(0); }
   template <typename T> static SD_HOST_DEVICE SD_INLINE T neutral() { return static_cast<T>(0); }
   template <typename T> static SD_DEVICE SD_INLINE void combine(T& acc, T v) { acc += v; }
   template <typename T> static SD_DEVICE SD_INLINE void atomic(T* addr, T v) { math::atomics::sd_atomicAdd<T>(addr, v); }
@@ -171,11 +194,18 @@ static SD_KERNEL void segmentLinearKernel(void* input, LongType const* inputShap
 
   auto start = starts[segment];
   auto len = lengths[segment];
-  if (len == 0) return;
-  auto finish = start + len;
-
   const LongType* inputStridePtr = shape::stride(inputShape);
   const LongType* outputStridePtr = shape::stride(outputShape);
+  if (len == 0) {
+    if (threadIdx.x == 0) {
+      LongType segmentCoords[] = {segment};
+      LongType zIndex;
+      COORDS2INDEX(1, outputStridePtr, segmentCoords, zIndex);
+      z[zIndex] = Op::template emptyValue<T>(true);
+    }
+    return;
+  }
+  auto finish = start + len;
 
   T threadAcc = Op::template neutral<T>();
   for (auto e = start + threadIdx.x; e < finish; e += blockDim.x) {
@@ -213,7 +243,6 @@ static SD_KERNEL void unsortedSegmentLinearKernel(void* input, LongType const* i
 
   auto segment = blockIdx.x;
   if (segment >= numOfClasses) return;
-  if (lengths[segment] == 0) return;
 
   const T* x = reinterpret_cast<const T*>(input);
   T* z = reinterpret_cast<T*>(output);
@@ -223,6 +252,16 @@ static SD_KERNEL void unsortedSegmentLinearKernel(void* input, LongType const* i
   const LongType* inputStridePtr = shape::stride(inputShape);
   const LongType* indicesStridePtr = shape::stride(indicesShape);
   const LongType* outputStridePtr = shape::stride(outputShape);
+
+  if (lengths[segment] == 0) {
+    if (threadIdx.x == 0) {
+      LongType segmentCoords[] = {segment};
+      LongType zIndex;
+      COORDS2INDEX(1, outputStridePtr, segmentCoords, zIndex);
+      z[zIndex] = Op::template emptyValue<T>(false);
+    }
+    return;
+  }
 
   T threadAcc = Op::template neutral<T>();
   for (auto e = threadIdx.x; e < xLen; e += blockDim.x) {
@@ -298,6 +337,31 @@ static SD_KERNEL void segmentTadKernel(void* inputBuf, LongType const* inputShap
         COORDS2INDEX(outputTadRank, outputTadStridePtr, zCoords, zIndex);
         Op::template atomic<T>(&z[zIndex], Op::template tadValue<T>(x[xIndex], lengths[segment]));
       }
+    }
+  }
+}
+
+// TAD (multi-dim) forward, second pass: a segment with no elements still holds the fold identity
+// (neutral) after segmentTadKernel; overwrite it with Op::emptyValue (see the policy comment).
+// Only launched for policies whose empty value differs from the identity (kDistinctEmpty).
+template <typename Op, typename T>
+static SD_KERNEL void segmentTadEmptyFillKernel(void* outputBuf, LongType const* outputTads,
+                                                LongType const* outputTadOffsets, LongType const* lengths,
+                                                LongType numOfClasses, bool sorted) {
+  const LongType tadLen = shape::length(outputTads);
+  const LongType tadRank = shape::rank(outputTads);
+  const LongType* tadShapePtr = shape::shapeOf(outputTads);
+  const LongType* tadStridePtr = shape::stride(outputTads);
+  const T emptyVal = Op::template emptyValue<T>(sorted);
+  for (LongType segment = blockIdx.x; segment < numOfClasses; segment += gridDim.x) {
+    if (lengths[segment] != 0) continue;
+    auto z = reinterpret_cast<T*>(outputBuf) + outputTadOffsets[segment];
+    for (LongType e = threadIdx.x; e < tadLen; e += blockDim.x) {
+      LongType zCoords[SD_MAX_RANK];
+      LongType zIndex;
+      INDEX2COORDS(e, tadRank, tadShapePtr, zCoords);
+      COORDS2INDEX(tadRank, tadStridePtr, zCoords, zIndex);
+      z[zIndex] = emptyVal;
     }
   }
 }
@@ -471,7 +535,7 @@ static void segmentForward_(LaunchContext* context, NDArray* input, NDArray* ind
   T neutralVal = Op::template neutral<T>();
   output->assign(neutralVal);
   auto stream = context->getCudaStream();
-  indices->syncToHost();
+  // e<>() reads through preparePrimaryUse (DataBuffer::syncToPrimary), the stream-scoped D2H.
   LongType numOfClasses = indices->e<LongType>(indices->lengthOf() - 1) + 1;
   auto ranges = buildSegmentRanges<I>(context, indices, numOfClasses);
   NDArray* rBegs = ranges.begs;
@@ -499,6 +563,13 @@ static void segmentForward_(LaunchContext* context, NDArray* input, NDArray* ind
         output->specialBuffer(), output->specialShapeInfo(), packZ->specialShapeInfo(), packZ->specialOffsets(),
         indices->lengthOf(), packX->numberOfTads());
     sd::DebugHelper::checkErrorCode(stream, "segmentTadKernel failed");
+    if (Op::kDistinctEmpty && numOfClasses > 0) {
+      dim3 fillDims = segmentTad(numOfClasses);
+      segmentTadEmptyFillKernel<Op, T><<<fillDims.y, fillDims.x, 0, *stream>>>(
+          output->specialBuffer(), packZ->specialShapeInfo(), packZ->specialOffsets(), ranges.lengths, numOfClasses,
+          true);
+      sd::DebugHelper::checkErrorCode(stream, "segmentTadEmptyFillKernel failed");
+    }
     delete dimensions;
   }
   NDArray::registerSpecialUse({output}, {input, indices, rBegs, rLens});
@@ -538,6 +609,13 @@ static void unsortedSegmentForward_(LaunchContext* context, NDArray* input, NDAr
         output->specialBuffer(), output->specialShapeInfo(), packZ->specialShapeInfo(), packZ->specialOffsets(),
         indices->lengthOf(), packX->numberOfTads());
     sd::DebugHelper::checkErrorCode(stream, "segmentTadKernel(unsorted) failed");
+    if (Op::kDistinctEmpty && numOfClasses > 0) {
+      dim3 fillDims = segmentTad(numOfClasses);
+      segmentTadEmptyFillKernel<Op, T><<<fillDims.y, fillDims.x, 0, *stream>>>(
+          output->specialBuffer(), packZ->specialShapeInfo(), packZ->specialOffsets(), ranges.lengths, numOfClasses,
+          false);
+      sd::DebugHelper::checkErrorCode(stream, "segmentTadEmptyFillKernel(unsorted) failed");
+    }
     delete dimensions;
   }
   NDArray::registerSpecialUse({output}, {input, indices, rBegs, rLens});

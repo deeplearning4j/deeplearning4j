@@ -143,7 +143,7 @@ void Schur<T>::evalData(NDArray& matrix) {
   const T scale = res->template t<T>(0);
   delete res;
 
-  if (scale < DataTypeUtils::min_positive<T>()) {
+  if (scale < DataTypeUtils::min<T>()) {
     t = matrix.ulike();
     u = matrix.ulike();
 

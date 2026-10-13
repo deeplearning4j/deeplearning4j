@@ -29,13 +29,10 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.memory.MemoryWorkspace;
 import org.nd4j.linalg.api.memory.conf.WorkspaceConfiguration;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ndarray.LazyINDArray;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.NDArrayIndex;
 
-import java.lang.reflect.Field;
-import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.Method;
-import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
@@ -157,9 +154,9 @@ public class PlaceholderMaterializationOwnershipTest extends BaseND4JTest {
              INDArray secondCopy = Nd4j.ones(DataType.FLOAT, 4)) {
             InferenceSession session = session(sd, training);
             try {
-                INDArray first = intercept(caller, "castTo", () -> firstCopy);
-                INDArray second = intercept(caller, "castTo", () -> {
-                    assertTrue(ownsUnchecked(session, firstCopy),
+                INDArray first = interceptCastTo(caller, () -> firstCopy);
+                INDArray second = interceptCastTo(caller, () -> {
+                    assertTrue(owns(session, firstCopy),
                             "First allocation must have an owner before the second allocation starts");
                     return secondCopy;
                 });
@@ -183,10 +180,10 @@ public class PlaceholderMaterializationOwnershipTest extends BaseND4JTest {
              INDArray newCopy = Nd4j.ones(DataType.FLOAT, 4)) {
             InferenceSession session = session(sd, training);
             try {
-                materialize(session, Map.of("a", intercept(caller, "castTo", () -> olderCopy)));
+                materialize(session, Map.of("a", interceptCastTo(caller, () -> olderCopy)));
                 IllegalStateException allocationFailure = new IllegalStateException("second cast failed");
-                INDArray first = intercept(caller, "castTo", () -> newCopy);
-                INDArray second = intercept(caller, "castTo", () -> { throw allocationFailure; });
+                INDArray first = interceptCastTo(caller, () -> newCopy);
+                INDArray second = interceptCastTo(caller, () -> { throw allocationFailure; });
                 DataBuffer newBuffer = newCopy.data();
                 assertSame(allocationFailure, assertThrows(IllegalStateException.class,
                         () -> materialize(session, inputs(first, second))));
@@ -211,15 +208,14 @@ public class PlaceholderMaterializationOwnershipTest extends BaseND4JTest {
             InferenceSession session = session(sd, training);
             AtomicBoolean rejectClose = new AtomicBoolean(true);
             IllegalStateException closeFailure = new IllegalStateException("close failed");
-            INDArray ownedCopy = intercept(copy, "close", () -> {
+            INDArray ownedCopy = interceptClose(copy, () -> {
                 if (rejectClose.get()) throw closeFailure;
                 copy.close();
-                return null;
             });
             try {
                 IllegalStateException allocationFailure = new IllegalStateException("second cast failed");
-                INDArray first = intercept(caller, "castTo", () -> ownedCopy);
-                INDArray second = intercept(caller, "castTo", () -> { throw allocationFailure; });
+                INDArray first = interceptCastTo(caller, () -> ownedCopy);
+                INDArray second = interceptCastTo(caller, () -> { throw allocationFailure; });
                 Throwable thrown = assertThrows(IllegalStateException.class,
                         () -> materialize(session, inputs(first, second)));
                 assertSame(allocationFailure, thrown);
@@ -248,12 +244,11 @@ public class PlaceholderMaterializationOwnershipTest extends BaseND4JTest {
              INDArray copy = Nd4j.ones(DataType.FLOAT, 4)) {
             InferenceSession session = session(sd, training);
             AtomicBoolean noOp = new AtomicBoolean(true);
-            INDArray ownedCopy = intercept(copy, "close", () -> {
+            INDArray ownedCopy = interceptClose(copy, () -> {
                 if (!noOp.get()) copy.close();
-                return null;
             });
             try {
-                materialize(session, Map.of("a", intercept(caller, "castTo", () -> ownedCopy)));
+                materialize(session, Map.of("a", interceptCastTo(caller, () -> ownedCopy)));
                 assertTrue(owns(session, ownedCopy));
                 DataBuffer buffer = copy.data();
                 assertThrows(IllegalStateException.class, session::closePooledResources,
@@ -281,7 +276,7 @@ public class PlaceholderMaterializationOwnershipTest extends BaseND4JTest {
     }
 
     private static InferenceSession session(SameDiff sd, boolean training) {
-        return training ? new TrainingSession(sd) : new InferenceSession(sd);
+        return training ? new ProbedTrainingSession(sd) : new ProbedInferenceSession(sd);
     }
 
     private static Map<String, INDArray> inputs(INDArray first, INDArray second) {
@@ -291,51 +286,106 @@ public class PlaceholderMaterializationOwnershipTest extends BaseND4JTest {
         return inputs;
     }
 
-    @SuppressWarnings("unchecked")
-    private static Map<String, INDArray> materialize(InferenceSession session,
-                                                    Map<String, INDArray> inputs) throws Exception {
-        Method method = InferenceSession.class.getDeclaredMethod("castPlaceholderTypes", Map.class);
-        method.setAccessible(true);
-        try {
-            return (Map<String, INDArray>) method.invoke(session, inputs);
-        } catch (InvocationTargetException e) {
-            if (e.getCause() instanceof RuntimeException) throw (RuntimeException) e.getCause();
-            if (e.getCause() instanceof Error) throw (Error) e.getCause();
-            throw e;
-        }
+    private static Map<String, INDArray> materialize(InferenceSession session, Map<String, INDArray> inputs) {
+        return ((PlaceholderProbe) session).probeCastPlaceholderTypes(inputs);
     }
 
-    @SuppressWarnings("unchecked")
-    private static Collection<INDArray> owned(InferenceSession session) throws Exception {
-        Field field = InferenceSession.class.getDeclaredField("pendingCastPlaceholderCloses");
-        field.setAccessible(true);
-        return new ArrayList<>((Collection<INDArray>) field.get(session));
+    private static Collection<INDArray> owned(InferenceSession session) {
+        return ((PlaceholderProbe) session).ownedPlaceholderCopies();
     }
 
-    private static boolean owns(InferenceSession session, INDArray array) throws Exception {
+    private static boolean owns(InferenceSession session, INDArray array) {
         // Never INDArray.equals(): it reads data and may be called after that data is closed.
         return owned(session).stream().anyMatch(candidate -> candidate == array);
     }
 
-    private static boolean ownsUnchecked(InferenceSession session, INDArray array) {
-        try {
-            return owns(session, array);
-        } catch (Exception e) {
-            throw new AssertionError(e);
+    /**
+     * Read access to the protected placeholder-materialization boundary through ordinary subclassing:
+     * {@code castPlaceholderTypes} and {@code pendingCastPlaceholderCloses} are protected members of
+     * {@link InferenceSession}, so the probing subclasses below reach them without a production hook.
+     */
+    private interface PlaceholderProbe {
+        Map<String, INDArray> probeCastPlaceholderTypes(Map<String, INDArray> inputs);
+
+        /** Snapshot of the session's registered copies (a defensive copy, so callers can't mutate ownership). */
+        List<INDArray> ownedPlaceholderCopies();
+    }
+
+    private static final class ProbedInferenceSession extends InferenceSession implements PlaceholderProbe {
+        ProbedInferenceSession(SameDiff sameDiff) {
+            super(sameDiff);
+        }
+
+        @Override
+        public Map<String, INDArray> probeCastPlaceholderTypes(Map<String, INDArray> inputs) {
+            return castPlaceholderTypes(inputs);
+        }
+
+        @Override
+        public List<INDArray> ownedPlaceholderCopies() {
+            return new ArrayList<>(pendingCastPlaceholderCloses);
         }
     }
 
-    /** Fault injection at the INDArray boundary without adding a production test hook. */
-    private static INDArray intercept(INDArray delegate, String methodName, Supplier<?> action) {
-        return (INDArray) Proxy.newProxyInstance(INDArray.class.getClassLoader(),
-                new Class<?>[]{INDArray.class}, (proxy, method, args) -> {
-                    if (method.getName().equals(methodName)) return action.get();
-                    try {
-                        return method.invoke(delegate, args);
-                    } catch (InvocationTargetException e) {
-                        throw e.getCause();
-                    }
-                });
+    private static final class ProbedTrainingSession extends TrainingSession implements PlaceholderProbe {
+        ProbedTrainingSession(SameDiff sameDiff) {
+            super(sameDiff);
+        }
+
+        @Override
+        public Map<String, INDArray> probeCastPlaceholderTypes(Map<String, INDArray> inputs) {
+            return castPlaceholderTypes(inputs);
+        }
+
+        @Override
+        public List<INDArray> ownedPlaceholderCopies() {
+            return new ArrayList<>(pendingCastPlaceholderCloses);
+        }
+    }
+
+    /**
+     * Fault injection at the INDArray boundary without a production test hook: a {@link LazyINDArray}
+     * materialized to {@code delegate} forwards every call to it, and only {@code castTo} is replaced.
+     */
+    private static INDArray interceptCastTo(INDArray delegate, Supplier<INDArray> onCastTo) {
+        return new CastToInterceptor(delegate, onCastTo);
+    }
+
+    /** As {@link #interceptCastTo}, but only {@code close} is replaced. */
+    private static INDArray interceptClose(INDArray delegate, Runnable onClose) {
+        return new CloseInterceptor(delegate, onClose);
+    }
+
+    private static final class CastToInterceptor extends LazyINDArray {
+        private static final long serialVersionUID = 1L;
+        private final transient Supplier<INDArray> onCastTo;
+
+        CastToInterceptor(INDArray delegate, Supplier<INDArray> onCastTo) {
+            super("castTo-interceptor", delegate.shape(), delegate.dataType());
+            this.onCastTo = onCastTo;
+            super.materialize(delegate);
+        }
+
+        @Override
+        public INDArray castTo(DataType dataType) {
+            return onCastTo.get();
+        }
+    }
+
+    private static final class CloseInterceptor extends LazyINDArray {
+        private static final long serialVersionUID = 1L;
+        private final transient Runnable onClose;
+
+        CloseInterceptor(INDArray delegate, Runnable onClose) {
+            super("close-interceptor", delegate.shape(), delegate.dataType());
+            this.onClose = onClose;
+            super.materialize(delegate);
+        }
+
+        @Override
+        public void close() {
+            onClose.run();
+        }
     }
 
     private static boolean hasSuppressedFailure(Throwable primary, Throwable expected) {

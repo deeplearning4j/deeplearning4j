@@ -260,13 +260,8 @@ public class DspAccuracyValidator {
         model.setDspAutoCompileEnabled(false);
         model.resetSession();
         try {
-            Map<String, INDArray> result = model.output(placeholders, outputNames);
-            // Dup all outputs so they survive session reset
-            Map<String, INDArray> duped = new LinkedHashMap<>();
-            for (Map.Entry<String, INDArray> e : result.entrySet()) {
-                duped.put(e.getKey(), e.getValue().dup());
-            }
-            return duped;
+            // output() returns copies that belong to the caller and survive resetSession().
+            return model.output(placeholders, outputNames);
         } finally {
             model.setDspAutoCompileEnabled(wasDspEnabled);
         }

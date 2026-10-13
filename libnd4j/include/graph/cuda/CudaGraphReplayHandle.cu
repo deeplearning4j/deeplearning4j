@@ -21,11 +21,14 @@
 #include <graph/cuda/CudaGraphReplayHandle.h>
 #include <graph/gpu/CaptureBufferRegistry.h>
 #include <graph/DspDiagnostics.h>
+#include <graph/RandomGeneratorDeviceState.h>
 #include <memory/cuda/CudaMemoryPool.h>
 #include <cuda_runtime.h>
 #include <cuda.h>
 #include <graph/gpu/CapturedModuleRegistry.h>
 #include <execution/LaunchContext.h>
+
+#include <exception>
 
 namespace sd {
 namespace graph {
@@ -118,13 +121,41 @@ bool CudaGraphReplayHandle::replay(void* stream) {
   //   4. getGraphExec() is stable after instantiate — no concurrent mutation during replay
   cudaGraphExec_t exec = handle_->getGraphExec();
   if (exec != nullptr) {
+    // Random ops in this graph read their generator's device-resident state: a host reseed since
+    // the last launch reaches it through an ordered device write first (one atomic load when no
+    // generator has a device copy). The slow path below flushes again inside launchAsync, which
+    // is a no-op once the write was issued.
+    try {
+      randomStateFlushForLaunch(handle_.get(), cudaStr);
+    } catch (const std::exception& e) {
+      DSP_DIAG_DEV(FALLBACK, deviceId_, "CudaGraphReplayHandle::replay random-state flush FAILED: %s", e.what());
+      auto* errorRef = LaunchContext::defaultContext()->errorReference();
+      errorRef->setErrorCode(static_cast<int>(Status::KERNEL_FAILURE));
+      errorRef->setErrorMessage(e.what());
+      return false;
+    }
     DSP_DIAG_DEV(EXECUTE, deviceId_,
                  "CudaGraphReplayHandle::replay cudaGraphLaunch exec=%p stream=%p device=%d "
                  "nodes=%zu state=%d",
                  (void*)exec, (void*)cudaStr, deviceId_,
                  handle_->getNumNodes(), (int)handle_->getState());
     cudaError_t err = cudaGraphLaunch(exec, cudaStr);
-    if (err == cudaSuccess) { replayCount_++; return true; }
+    if (err == cudaSuccess) {
+      // The generator device states this graph read/advanced are in use until the launch
+      // completes: their next use on any stream, and their stream-ordered free, wait for it.
+      try {
+        randomStateLaunched(handle_.get(), cudaStr);
+      } catch (const std::exception& e) {
+        DSP_DIAG_DEV(FALLBACK, deviceId_, "CudaGraphReplayHandle::replay random-state use record FAILED: %s",
+                     e.what());
+        auto* errorRef = LaunchContext::defaultContext()->errorReference();
+        errorRef->setErrorCode(static_cast<int>(Status::KERNEL_FAILURE));
+        errorRef->setErrorMessage(e.what());
+        return false;
+      }
+      replayCount_++;
+      return true;
+    }
     fastLaunchError = err;
     // Launch failed — fall through to full launchAsync for detailed diagnostics
     DSP_DIAG_DEV(FALLBACK, deviceId_,

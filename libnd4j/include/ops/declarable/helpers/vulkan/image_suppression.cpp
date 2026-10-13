@@ -20,6 +20,8 @@
 #include <string>
 #include <vector>
 
+#if NOT_EXCLUDED(OP_non_max_suppression) || NOT_EXCLUDED(OP_non_max_suppression_v3) || \
+    NOT_EXCLUDED(OP_non_max_suppression_overlaps)
 namespace sd {
 namespace ops {
 namespace helpers {
@@ -39,83 +41,86 @@ graph::VulkanExecutionStream* resolveStream(LaunchContext* context, int deviceId
   return stream;
 }
 
+// Runs the op descriptor's Vulkan lowering with outputs {selected indices, selected count}.
+// No NMS lowering is registered yet, so the executor reports the missing lowering and this throws.
 template <typename Op>
-LongType executeNms(Op& descriptor, LaunchContext* context, NDArray* boxes,
-                    NDArray* scores, int maxSize, double overlapThreshold,
-                    double scoreThreshold, NDArray* output) {
-  if (output == nullptr) {
-    THROW_EXCEPTION(
-        "Vulkan NMS shape discovery requires a device-produced selected-count "
-        "scalar API; VulkanEagerExecutor currently exposes tensor outputs only");
-  }
-  if (boxes == nullptr || scores == nullptr || boxes->getDataBuffer() == nullptr ||
-      scores->getDataBuffer() == nullptr || output->getDataBuffer() == nullptr) {
+void executeNms(Op& descriptor, LaunchContext* context, NDArray* boxes, NDArray* scores,
+                double overlapThreshold, double scoreThreshold, NDArray* output, NDArray* count) {
+  if (boxes == nullptr || scores == nullptr || output == nullptr || count == nullptr ||
+      boxes->getDataBuffer() == nullptr || scores->getDataBuffer() == nullptr ||
+      output->getDataBuffer() == nullptr || count->getDataBuffer() == nullptr) {
     THROW_EXCEPTION("Vulkan NMS received an invalid tensor buffer");
   }
 
   const int deviceId = boxes->getDataBuffer()->deviceId();
   if (deviceId < 0 || scores->getDataBuffer()->deviceId() != deviceId ||
       output->getDataBuffer()->deviceId() != deviceId ||
+      count->getDataBuffer()->deviceId() != deviceId ||
       (context != nullptr && context->getDeviceID() != deviceId)) {
     THROW_EXCEPTION("Vulkan NMS tensors and launch context must use one device");
   }
 
   std::vector<NDArray*> inputs{boxes, scores};
-  std::vector<NDArray*> outputs{output};
+  std::vector<NDArray*> outputs{output, count};
   NDArray::prepareSpecialUse(outputs, inputs);
 
   graph::Context opContext(0);
   opContext.setInputArrays(static_cast<int>(inputs.size()), inputs.data(), false);
   opContext.setOutputArrays(static_cast<int>(outputs.size()), outputs.data(), false);
-  opContext.setIArguments(std::vector<LongType>{maxSize});
-  opContext.setTArguments(
-      std::vector<double>{overlapThreshold, scoreThreshold});
+  opContext.setIArguments(std::vector<LongType>{output->lengthOf()});
+  opContext.setTArguments(std::vector<double>{overlapThreshold, scoreThreshold});
 
   std::string error;
   const Status status = graph::VulkanEagerExecutor::execute(
-      descriptor.getOpHash(), opContext, *resolveStream(context, deviceId), &error);
+      descriptor.getOpHash(), opContext, *resolveStream(context, deviceId),
+      graph::GraphCompilationPolicy::standaloneEagerOp(), &error);
   if (status != Status::OK) {
     if (error.empty()) error = "Vulkan NMS descriptor execution failed";
     THROW_EXCEPTION(error.c_str());
   }
 
   NDArray::registerSpecialUse(outputs, inputs);
-  return output->lengthOf();
 }
 
 }  // namespace
 
-LongType nonMaxSuppressionV3(LaunchContext* context, NDArray* boxes,
-                             NDArray* scores, int maxSize,
-                             double overlapThreshold, double scoreThreshold,
-                             NDArray* output) {
+void nonMaxSuppression(LaunchContext* context, NmsVariant variant, NDArray* boxes, NDArray* scores,
+                       double overlapThreshold, double scoreThreshold, NDArray* output, NDArray* count) {
+  switch (variant) {
+    case NmsVariant::V2: {
+#if NOT_EXCLUDED(OP_non_max_suppression)
+      sd::ops::non_max_suppression descriptor;
+      executeNms(descriptor, context, boxes, scores, overlapThreshold, scoreThreshold, output, count);
+      return;
+#else
+      THROW_EXCEPTION("Vulkan non_max_suppression is excluded from this build");
+#endif
+    }
+    case NmsVariant::V3: {
 #if NOT_EXCLUDED(OP_non_max_suppression_v3)
-  sd::ops::non_max_suppression_v3 descriptor;
-  return executeNms(descriptor, context, boxes, scores, maxSize,
-                    overlapThreshold, scoreThreshold, output);
+      sd::ops::non_max_suppression_v3 descriptor;
+      executeNms(descriptor, context, boxes, scores, overlapThreshold, scoreThreshold, output, count);
+      return;
 #else
-  THROW_EXCEPTION("Vulkan non_max_suppression_v3 is excluded from this build");
-  return 0;
+      THROW_EXCEPTION("Vulkan non_max_suppression_v3 is excluded from this build");
 #endif
-}
-
-LongType nonMaxSuppressionGeneric(LaunchContext* context, NDArray* boxes,
-                                  NDArray* scores, int maxSize,
-                                  double overlapThreshold,
-                                  double scoreThreshold, NDArray* output) {
+    }
+    case NmsVariant::OVERLAPS: {
 #if NOT_EXCLUDED(OP_non_max_suppression_overlaps)
-  sd::ops::non_max_suppression_overlaps descriptor;
-  return executeNms(descriptor, context, boxes, scores, maxSize,
-                    overlapThreshold, scoreThreshold, output);
+      sd::ops::non_max_suppression_overlaps descriptor;
+      executeNms(descriptor, context, boxes, scores, overlapThreshold, scoreThreshold, output, count);
+      return;
 #else
-  THROW_EXCEPTION(
-      "Vulkan non_max_suppression_overlaps is excluded from this build");
-  return 0;
+      THROW_EXCEPTION("Vulkan non_max_suppression_overlaps is excluded from this build");
 #endif
+    }
+  }
+  THROW_EXCEPTION("Vulkan NMS received an unknown variant");
 }
 
 }  // namespace helpers
 }  // namespace ops
 }  // namespace sd
+#endif
 
 #endif  // SD_VULKAN && HAVE_VULKAN

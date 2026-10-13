@@ -29,6 +29,7 @@ import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 public class BatchMmulBp extends DynamicCustomOp {
@@ -46,21 +47,21 @@ public class BatchMmulBp extends DynamicCustomOp {
         this(sameDiff, ArrayUtil.concat(SDVariable.class,matricesA, matricesB,eps), transposeA, transposeB);
     }
 
+    /**
+     * The A matrices, then the B matrices, then the output gradients, for the plain product: alpha 1 and
+     * beta 0 as constants.
+     */
     public BatchMmulBp(SameDiff sameDiff,
                        SDVariable[] matrices,
                        boolean transposeA,
                        boolean transposeB) {
-        super(null, sameDiff,
-                ArrayUtil.concat(SDVariable.class,
-                        new SDVariable[]{
-                                sameDiff.var(Nd4j.ones(matrices[0].dataType(), matrices.length / 3)), // alphas
-                                sameDiff.var(Nd4j.zeros(matrices[1].dataType(), matrices.length / 3))
-                        }, // betas
-                        matrices));
-        this.transposeA = transposeA ? 1 : 0;
-        this.transposeB = transposeB ? 1 : 0;
-        this.batchSize = matrices.length / 3;
-
+        this(sameDiff,
+                sameDiff.constant(Nd4j.scalar(matrices[0].dataType(), 1.0)),
+                sameDiff.constant(Nd4j.scalar(matrices[0].dataType(), 0.0)),
+                Arrays.copyOfRange(matrices, 0, matrices.length / 3),
+                Arrays.copyOfRange(matrices, matrices.length / 3, 2 * matrices.length / 3),
+                Arrays.copyOfRange(matrices, 2 * matrices.length / 3, matrices.length),
+                transposeA, transposeB);
     }
 
 
@@ -172,9 +173,12 @@ public class BatchMmulBp extends DynamicCustomOp {
 
     @Override
     public void configureFromArguments() {
-        if(!iArguments.isEmpty()) {
+        // transposeA, transposeB, then (once the shapes were known) M, N, K, lda, ldb, ldc, batchSize
+        if(iArguments.size() >= 2) {
             this.transposeA = iArguments.get(0).intValue();
             this.transposeB = iArguments.get(1).intValue();
+        }
+        if(iArguments.size() >= 9) {
             this.M = iArguments.get(2).intValue();
             this.N = iArguments.get(3).intValue();
             this.K = iArguments.get(4).intValue();

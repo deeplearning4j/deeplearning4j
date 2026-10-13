@@ -19,7 +19,11 @@
  */
 
 //
-// OneDNN implementation of round: round to nearest integer
+// OneDNN eltwise_round rounds half to EVEN (round_fwd = nearbyintf; the JIT uses vroundps with
+// the round-to-nearest-even immediate). That is legacy TRANSFORM_STRICT Rint (48, sd_rint =
+// rintf), not legacy Round (4, sd_round = roundf, half AWAY from zero: Round(2.5) = 3,
+// Rint(2.5) = 2). Registered as Rint: exact over the whole domain (+-0, +-inf and NaN pass
+// through), so no edge fix-up.
 //
 
 #include "mkldnnEltwise.h"
@@ -28,7 +32,7 @@ namespace sd {
 namespace ops {
 namespace platforms {
 
-DEFINE_MKLDNN_ELTWISE_FWD(Round, "ROUND", dnnl::algorithm::eltwise_round, 0.f, 0.f)
+DEFINE_MKLDNN_LEGACY_ELTWISE_FWD(TRANSFORM_STRICT, Rint, "RINT", dnnl::algorithm::eltwise_round, 0.f, 0.f)
 
 }  // namespace platforms
 }  // namespace ops

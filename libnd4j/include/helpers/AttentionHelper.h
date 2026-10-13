@@ -35,6 +35,11 @@
 
 
 namespace sd {
+/**
+ * The multi-head input/output projections of multi_head_dot_product_attention. Attention itself
+ * (query/value masks, causal exclusion, dropout, scores and their gradients) lives in
+ * FlashAttentionHelper (forward, forwardMasked, backward).
+ */
 class SD_LIB_EXPORT AttentionHelper {
  public:
   static NDArray multiHeadProject(NDArray *input, NDArray *projectionMatrix,
@@ -42,136 +47,6 @@ class SD_LIB_EXPORT AttentionHelper {
   static void multiHeadProjectBp(NDArray *input, NDArray *projectionMatrix, NDArray *eps,
                                  NDArray * dLdInput, NDArray * dLdProjectionMatrix,
                                  LaunchContext * context = LaunchContext ::defaultContext());
-
-  /**
-   * @param shape
-   * @return
-   */
-  static NDArray * lowerTriangularMask(std::vector<LongType> *shape);
-
-  /**
-   *
-   * @param query
-   * @param value
-   * @return
-   */
-  static NDArray *computeCasualMask(NDArray *query, NDArray *value, bool multiHead);
-
-
-  static NDArray * mergeMasks(NDArray *x, NDArray *y);
-
-  /**
-   * @param query
-   * @param value
-   * @param attentionMask
-   * @param useCausalMask
-   * @return
-   */
-  static NDArray *computeAttentionMask(NDArray *query, NDArray *value, NDArray *queryMask, NDArray *valueMask,
-                                       NDArray *attentionMask, bool useCausalMask);
-
-
-  /**
-   *
-   * @return
-   */
-  static void applyAttentionScores(NDArray *scores, NDArray *value, NDArray *scoresMask, double dropout,
-                                   int randomSeed,
-                                   NDArray *applyScoresOut, NDArray *attentionLogits, NDArray *dropoutMask);
-
-
-
-
-  /**
-   *
-   * @param query
-   * @param key
-   * @param scoreMode
-   * @param scale
-   * @return
-   */
-  static void attentionHelper(NDArray *query, NDArray *key, double scale, NDArray *attentionLogits);
-
-  /**
-   *
-   * @param query
-   * @param key
-   * @param scoreMode
-   * @param scale
-   * @param concatWeights
-   * @return
-   */
-  static void attentionBpHelper(NDArray *query, NDArray *key, NDArray *values, double scale, NDArray *dLdq,
-                                NDArray *dLdk, NDArray *dLdv, NDArray *eps,
-                                LongType dropoutSeed, NDArray *qMask,
-                                NDArray *vMask, bool useCausalMask,
-                                double dropout, bool training, NDArray *attentionScoresOut,
-                                NDArray *attentionScoresWeights,
-                                NDArray *attentionScoresLogits,
-                                NDArray *dropoutMask);
-
-
-
-  /**
-   *
-   * @param query
-   * @param key
-   * @param scoreMode
-   * @param scale
-   * @param concatWeights
-   * @return
-   */
-  static void additiveAttentionBpHelper(NDArray *query, NDArray *key, NDArray *values, double scale,
-                                        NDArray *concatWeights, NDArray *dLdq, NDArray *dLdk, NDArray *dLdv,
-                                        NDArray *eps, LongType dropoutSeed, NDArray *qMask, NDArray *vMask, bool useCausalMask, double dropout, bool training);
-
-  /**
-   *
-   * @param query
-   * @param key
-   * @param scoreMode
-   * @param scale
-   * @param concatWeights
-   * @return
-   */
-  static void dotProductAttentionBpHelper(NDArray *query, NDArray *key, NDArray *values, double scale, NDArray *dLdq,
-                                          NDArray *dLdk, NDArray *dLdv, NDArray *eps,
-                                          LongType dropoutSeed,
-                                          NDArray *qMask, NDArray *vMask,
-                                          bool useCausalMask, double dropout, bool training,
-                                          NDArray *attentionScoresWeights, NDArray *attentionLogits,
-                                          NDArray *dropoutMask);
-
-
-
-  /**
-   *
-   * @param inputs
-   * @param mask
-   * @param training
-   * @param returnAttentionScores
-   * @param useCausalMask
-   */
-  static void doAttention(std::vector<NDArray *> &inputs, std::vector<NDArray *> &masks, bool training,
-                          bool useCausalMask, double dropout, double scale, NDArray *attentionScores,
-                          int dropoutSeed,
-                          NDArray *applyScoresOut, NDArray *attentionLogits, NDArray *dropoutMask);
-
-
-
-  /**
-   *
-   * @param inputs
-   * @param mask
-   * @param training
-   * @param returnAttentionScores
-   * @param useCausalMask
-   */
-  static void doAttentionBp(std::vector<NDArray *> &inputs, std::vector<NDArray *> &masks, bool training,
-                            bool useCausalMask, double dropout, double scale, std::vector<NDArray *> outputs,
-                            LongType dropoutSeed);
-
-
 };
 }  // namespace sd
 

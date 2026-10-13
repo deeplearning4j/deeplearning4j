@@ -2,6 +2,10 @@ cmake_minimum_required(VERSION 3.9)
 project(dev_tests)
 message("Starting up tests build")
 set(CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/../../cmake" ${CMAKE_MODULE_PATH})
+# genCompilation() (used for the *.cpp.in compilation units below) lives in the main build's
+# TemplateProcessing module. Include it before any source globs: it resets the
+# CUSTOMOPS_GENERIC_SOURCES cache entry, which the glob below must shadow.
+include(TemplateProcessing)
 
 # Download and unpack googletest at configure time
 configure_file(../CMakeLists.txt.in googletest-download/CMakeLists.txt)
@@ -40,7 +44,9 @@ if ("${BUILD_ONEDNN}")
         EXCLUDE_FROM_ALL)
     set(onednn_SOURCE_DIR ${CMAKE_CURRENT_BINARY_DIR}/onednn-src)
     set(HAVE_ONEDNN 1)
-    add_definitions("-DHAVE_ONEDNN")
+    # HAVE_* follow config.h's #cmakedefine01 contract (always 0/1, tested as
+    # `defined(HAVE_X) && HAVE_X`), so define the value explicitly.
+    add_definitions("-DHAVE_ONEDNN=1")
     include_directories(${onednn_SOURCE_DIR}/include ${onednn_SOURCE_DIR})
     set(ONEDNN dnnl)
 endif()
@@ -51,6 +57,7 @@ if (${HELPERS_armcompute})
  if(ARMCOMPUTE_FOUND)
     message("Found ARMCOMPUTE: ${ARMCOMPUTE_LIBRARIES}")
     set(HAVE_ARMCOMPUTE 1)
+    add_definitions(-DHAVE_ARMCOMPUTE=1)
     # Add preprocessor definition for ARM Compute NEON
     add_definitions(-DARMCOMPUTENEON_ENABLED)
     include_directories(${ARMCOMPUTE_INCLUDE})
@@ -79,6 +86,7 @@ add_subdirectory(${CMAKE_CURRENT_BINARY_DIR}/flatbuffers-src
         EXCLUDE_FROM_ALL)
 
 set(HAVE_FLATBUFFERS 1)
+add_definitions(-DHAVE_FLATBUFFERS=1)
 set(FLATBUFFERS_PATH ${CMAKE_CURRENT_BINARY_DIR}/flatbuffers-src)
 include_directories(${FLATBUFFERS_PATH}/include)
 
@@ -232,7 +240,7 @@ if ("${BUILD_ONEDNN}")
 endif()
 
 if(HAVE_ARMCOMPUTE)
-    file(GLOB_RECURSE CUSTOMOPS_ARMCOMPUTE_SOURCES false ../include/ops/declarable/platform/armcompute/*.cpp ../include/ops/declarable/platform/armcompute/armcomputeUtils.h)
+    file(GLOB_RECURSE CUSTOMOPS_ARMCOMPUTE_SOURCES false ../../include/ops/declarable/platform/armcompute/*.cpp ../../include/ops/declarable/platform/armcompute/armcomputeUtils.h)
 endif()
 
 message("CPU backend")
@@ -243,13 +251,16 @@ if (CMAKE_BUILD_TYPE STREQUAL "Debug" AND NOT(MINGW) AND NOT(APPLE))
     SET(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -export-dynamic")
 endif()
 
-file(GLOB_RECURSE COMPILATION_UNITS false ../include/ops/declarable/helpers/cpu/compilation_units/*.cpp.in
-../include/loops/cpu/compilation_units/*.cpp.in ../include/helpers/cpu/loops/*.cpp.in
-../include/ops/impl/compilation_units/*.cpp.in)
+file(GLOB_RECURSE COMPILATION_UNITS false ../../include/ops/declarable/helpers/cpu/compilation_units/*.cpp.in
+../../include/loops/cpu/compilation_units/*.cpp.in ../../include/helpers/cpu/loops/*.cpp.in
+../../include/ops/impl/compilation_units/*.cpp.in)
 
-    foreach(FL_ITEM ${COMPILATION_UNITS})   
-        genCompilation(FL_ITEM)
-    endforeach() 
+# genCompilation(<template> <out-list-var>): configures each type-indexed instance of the
+# template into ${CMAKE_BINARY_DIR}/compilation_units and appends it to <out-list-var>.
+set(COMPILATION_GENERATED_SOURCES "")
+foreach(FL_ITEM ${COMPILATION_UNITS})
+    genCompilation(${FL_ITEM} COMPILATION_GENERATED_SOURCES)
+endforeach()
 
 # this function strips path from file name, basically making up short file name, i.e. file.cpp
 function(SHORTNAME LONG_NAME OUTPUT)
@@ -297,7 +308,7 @@ endforeach(TMP_PATH)
 add_executable(runtests ${LOOPS_SOURCES} ${CALLSTACK_SRC} ${LEGACY_SOURCES} ${EXEC_SOURCES} ${HELPERS_SOURCES}  ${ARRAY_SOURCES} ${TYPES_SOURCES}
     ${MEMORY_SOURCES} ${GRAPH_SOURCES} ${CUSTOMOPS_SOURCES} ${EXCEPTIONS_SOURCES} ${INDEXING_SOURCES} ${CUSTOMOPS_PLATFORM_SOURCES} 
     ${CUSTOMOPS_ARMCOMPUTE_SOURCES} ${CUSTOMOPS_GENERIC_SOURCES}
-    ${OPS_SOURCES} ${TEST_SOURCES} ${PERF_SOURCES})
+    ${OPS_SOURCES} ${TEST_SOURCES} ${PERF_SOURCES} ${COMPILATION_GENERATED_SOURCES})
 
 target_link_libraries(runtests gtest ${EXTERNAL_DEPENDENCY_LIBS}  ${ONEDNN}  ${ARMCOMPUTE_LIBRARIES} gtest_main ${BLAS_LIBRARIES})
 

@@ -282,8 +282,8 @@ public class VideoVisionLanguageModel implements AutoCloseable {
         }
 
         long encodeTime = System.currentTimeMillis() - encodeStart;
-        log.info("Encoded {} frames in {}ms ({:.1f}ms/frame)",
-                numFrames, encodeTime, (double) encodeTime / numFrames);
+        log.info("Encoded {} frames in {}ms ({}ms/frame)",
+                numFrames, encodeTime, String.format("%.1f", (double) encodeTime / numFrames));
 
         // Concatenate all frame embeddings along sequence dimension
         // Each embedding is [1, tokens_per_frame, hidden_dim]

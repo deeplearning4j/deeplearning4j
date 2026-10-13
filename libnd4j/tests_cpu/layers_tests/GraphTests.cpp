@@ -107,17 +107,25 @@ TEST_F(GraphTests, FunctionalReplayExplicitFactoryCreatesFunctionalBackend) {
 TEST_F(GraphTests, ReplayCapabilityMatrixRequiresBothHandleAndRecorder) {
   ReplayCapabilityMatrix matrix;
   matrix.functional = {true, true};
-  matrix.hip = {true, false};
+  matrix.levelZero = {true, false};
 
-  ASSERT_TRUE(matrix.canCreate(ReplayBackend::HIP));
-  ASSERT_FALSE(matrix.canExecute(ReplayBackend::HIP));
+  ASSERT_TRUE(matrix.canCreate(ReplayBackend::LEVEL_ZERO));
+  ASSERT_FALSE(matrix.canExecute(ReplayBackend::LEVEL_ZERO));
   ASSERT_FALSE(matrix.hasExecutableHardwareReplay());
   ASSERT_EQ(ReplayBackend::FUNCTIONAL, matrix.preferredExecutable());
 
-  matrix.hip.recorderAvailable = true;
-  ASSERT_TRUE(matrix.canExecute(ReplayBackend::HIP));
+  matrix.levelZero.recorderAvailable = true;
+  ASSERT_TRUE(matrix.canExecute(ReplayBackend::LEVEL_ZERO));
   ASSERT_TRUE(matrix.hasExecutableHardwareReplay());
-  ASSERT_EQ(ReplayBackend::HIP, matrix.preferredExecutable());
+  ASSERT_EQ(ReplayBackend::LEVEL_ZERO, matrix.preferredExecutable());
+}
+
+TEST_F(GraphTests, ReplayCapabilityMatrixReservedHipNeverCreatesOrExecutes) {
+  auto matrix = GraphReplayFactory::capabilities();
+
+  ASSERT_FALSE(matrix.canCreate(ReplayBackend::HIP));
+  ASSERT_FALSE(matrix.canExecute(ReplayBackend::HIP));
+  ASSERT_NE(ReplayBackend::HIP, matrix.preferredExecutable());
 }
 
 TEST_F(GraphTests, ReplayCapabilityMatrixUsesStablePortablePriority) {
@@ -142,9 +150,6 @@ TEST_F(GraphTests, CurrentReplayFactoryNeverSelectsHandleOnlyScaffolds) {
 
   ASSERT_TRUE(preferred == ReplayBackend::NONE ||
               matrix.canExecute(preferred));
-  if (matrix.hip.handleAvailable && !matrix.hip.recorderAvailable) {
-    ASSERT_NE(ReplayBackend::HIP, preferred);
-  }
   if (matrix.levelZero.handleAvailable &&
       !matrix.levelZero.recorderAvailable) {
     ASSERT_NE(ReplayBackend::LEVEL_ZERO, preferred);

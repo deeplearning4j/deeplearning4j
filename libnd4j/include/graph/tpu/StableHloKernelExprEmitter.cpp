@@ -31,6 +31,9 @@ const char* unaryOpcode(kernelspec::ExprOp op) {
     case ExprOp::ABS: return "abs";
     case ExprOp::EXP: return "exponential";
     case ExprOp::LOG: return "log";
+    // The dedicated accurate primitives, never exponential - 1 / log(1 + x).
+    case ExprOp::EXPM1: return "exponential_minus_one";
+    case ExprOp::LOG1P: return "log_plus_one";
     case ExprOp::SQRT: return "sqrt";
     case ExprOp::TANH: return "tanh";
     case ExprOp::SIN: return "sine";
@@ -92,6 +95,31 @@ StableHloExprResult StableHloKernelExprEmitter::emit(
       static_cast<int>(scalarValues.size()) < expression.scalarArity()) {
     result.error = "KernelExpr invocation arity mismatch";
     return result;
+  }
+
+  // I2 extends the authored vocabulary, not TPU admission. Reject additions
+  // before emitting any body text; existing primitives retain their mappings.
+  for (const auto& node : expression.nodes()) {
+    switch (node.op) {
+      case kernelspec::ExprOp::ERFC:
+      case kernelspec::ExprOp::ATAN2:
+      case kernelspec::ExprOp::FMOD:
+      case kernelspec::ExprOp::RINT:
+      case kernelspec::ExprOp::ASIN:
+      case kernelspec::ExprOp::ACOS:
+      case kernelspec::ExprOp::ATAN:
+      case kernelspec::ExprOp::SINH:
+      case kernelspec::ExprOp::COSH:
+      case kernelspec::ExprOp::ASINH:
+      case kernelspec::ExprOp::ACOSH:
+      case kernelspec::ExprOp::ATANH:
+      case kernelspec::ExprOp::TRUNC:
+        result.error = std::string("StableHLO KernelExpr emitter does not implement ") +
+                       kernelspec::exprOpName(node.op) + " in ADR-0123 I2";
+        return result;
+      default:
+        break;
+    }
   }
 
   // KernelExpr arithmetic uses FLOAT for HALF/BFLOAT16 storage. Keep the

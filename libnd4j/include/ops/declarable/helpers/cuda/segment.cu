@@ -79,19 +79,42 @@ static bool unsortedSegmentIndicesValidate_(LaunchContext* context, NDArray* ind
   I found = output;
   I exp = expected;
   auto stream = context->getCudaStream();
-  I* devFound;
-  int devId = 0; cudaGetDevice(&devId);
-  devFound = reinterpret_cast<I*>(sd::memory::CudaMemoryPool::getInstance().allocate(sizeof(I), devId, nullptr));
-  if (devFound == nullptr) THROW_EXCEPTION("Cannot allocate memory for segment validation");
-  cudaMemcpy(devFound, &found, sizeof(I), cudaMemcpyHostToDevice);
+
+  if (sd::DebugHelper::inGraphCapture(stream)) {
+    // The validation result is a host decision; recorded work has not run under capture, so the
+    // device maximum cannot be read back. Validate from the host copy when it is current
+    // (constant / placeholder indices), otherwise reject the capture explicitly.
+    if (!indices->isActualOnHostSide())
+      THROW_EXCEPTION("unsorted_segment: segment index validation reads the indices on the host and cannot run "
+                      "under CUDA graph capture when the indices are produced on the device");
+    LongType hostMax = expected;
+    const LongType len = indices->lengthOf();
+    for (LongType e = 0; e < len; ++e) {
+      const LongType v = indices->e<LongType>(e);
+      if (v > hostMax) hostMax = v;
+    }
+    output = hostMax;
+    return expected == output;
+  }
+
+  // Seed value uploaded through event-tracked pinned staging; freed stream-ordered at scope exit.
+  PointersManager manager(context, "unsortedSegmentIndicesValidate");
+  I* devFound = reinterpret_cast<I*>(manager.replicatePointer(&found, sizeof(I)));
 
   dim3 launchDims = segmentValidateIndices(indices->lengthOf());
+  NDArray::prepareSpecialUse({}, {indices});
   unsortedSegmentIndexValidateKernel<I><<<launchDims.y,launchDims.x, launchDims.z, *stream>>>(
       reinterpret_cast<I*>(indices->specialBuffer()), indices->specialShapeInfo(), exp, devFound);
   sd::DebugHelper::checkErrorCode(stream, "unsortedSegmentIndexValidateKernel failed");
+  NDArray::registerSpecialUse({}, {indices});
 
-  cudaMemcpy(&found, devFound, sizeof(I), cudaMemcpyDeviceToHost);
-  sd::memory::CudaMemoryPool::getInstance().free(devFound, devId, nullptr);
+  const cudaError_t copyStatus =
+      sd::memory::CudaMemoryPool::memcpyAsync(&found, devFound, sizeof(I), cudaMemcpyDeviceToHost, *stream);
+  if (copyStatus != cudaSuccess)
+    THROW_EXCEPTION(("unsorted_segment: readback of the maximum segment index failed: " +
+                     std::string(cudaGetErrorString(copyStatus))).c_str());
+  // Host readback: the validation result below is read on the host.
+  sd::DebugHelper::syncForHostRead(stream, "unsorted_segment: maximum segment index");
   output = found;
   return expected == output;
 }

@@ -24,8 +24,13 @@ import org.nd4j.common.io.ClassPathResource;
 import org.nd4j.common.io.Resource;
 import org.nd4j.linalg.factory.Environment;
 import org.nd4j.linalg.factory.Nd4jBackend;
+import org.nd4j.presets.metal.Nd4jMetalHelper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 /**
  * Apple Metal / MLX backend for ND4J.
@@ -76,6 +81,19 @@ public class JMetalBackend extends Nd4jBackend {
      * only CPU execution desired.
      */
     public static final String METAL_DISABLED_PROPERTY = "nd4j.metal.disabled";
+
+    /** {@link #getCapabilities()} key: whether the JVM runs on macOS arm64 (Boolean). */
+    public static final String CAPABILITY_MACOS_ARM64 = "metal.macOSArm64";
+    /** {@link #getCapabilities()} key: whether the MLX runtime is available (Boolean). */
+    public static final String CAPABILITY_MLX_AVAILABLE = "metal.mlxAvailable";
+    /** {@link #getCapabilities()} key: whether the Metal native library is available (Boolean). */
+    public static final String CAPABILITY_METAL_AVAILABLE = "metal.available";
+    /**
+     * {@link #getCapabilities()} key: number of Metal devices (Integer), from
+     * {@link MetalEnvironment#getMetalDeviceCount()}; {@code -1} means unknown (libnd4j exports
+     * no Metal device-enumeration call to bind yet).
+     */
+    public static final String CAPABILITY_DEVICE_COUNT = "metal.deviceCount";
 
     @Override
     public boolean isAvailable() {
@@ -142,12 +160,23 @@ public class JMetalBackend extends Nd4jBackend {
 
     @Override
     public Environment getEnvironment() {
-        // MetalEnvironment does not yet implement the Environment interface — the
-        // native bindings are required first. canRun() returns false so this is
-        // unreachable in practice until bindings land.
-        throw new UnsupportedOperationException(
-                "Metal backend environment requires MLX/MPS native bindings (not yet generated). "
-                        + "See JMetalBackend for status and ADR 0XXX for the design.");
+        // Forwards to the native sd::Environment through the Nd4jMetal binding; the native
+        // library loads on the first environment query, not here.
+        return MetalEnvironment.getInstance();
+    }
+
+    /**
+     * Platform and Metal/MLX availability facts from {@link MetalEnvironment} and the
+     * {@link Nd4jMetalHelper} preset; available on any host.
+     */
+    @Override
+    public Map<String, Object> getCapabilities() {
+        Map<String, Object> capabilities = new LinkedHashMap<>();
+        capabilities.put(CAPABILITY_MACOS_ARM64, MetalEnvironment.isMacOSArm64());
+        capabilities.put(CAPABILITY_MLX_AVAILABLE, MetalEnvironment.isMlxAvailable());
+        capabilities.put(CAPABILITY_METAL_AVAILABLE, Nd4jMetalHelper.isMetalAvailable());
+        capabilities.put(CAPABILITY_DEVICE_COUNT, MetalEnvironment.getMetalDeviceCount());
+        return Collections.unmodifiableMap(capabilities);
     }
 
     @Override

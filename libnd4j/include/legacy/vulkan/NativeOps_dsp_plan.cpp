@@ -11,6 +11,7 @@
 #include <graph/DspVerifyUtils.h>
 #include <graph/NativeDynamicShapePlan.h>
 #include <graph/NativePlanCache.h>
+#include <graph/vulkan/VulkanDeviceContext.h>
 #include <graph/vulkan/VulkanDeviceManager.h>
 #include <graph/SdnbReader.h>
 #include <graph/SdzReader.h>
@@ -202,6 +203,11 @@ sd::Pointer compileDynamicShapePlan(sd::Pointer serializedPlan, sd::LongType pla
 static int executePlanContext(sd::Pointer planHandle, OpaqueContext* opContext,
                               sd::Pointer stream, bool steadyState) {
   const char* entryPoint = steadyState ? "executeSteadyStatePlan" : "executeDynamicShapePlan";
+  // Null-context and other JNI validation exits precede the publish guard below.
+  struct RandomBindingReset {
+    NativeDynamicShapePlan* plan;
+    ~RandomBindingReset() { if (plan != nullptr) plan->bindRandomGenerator(nullptr); }
+  } randomBindingReset{planHandle != nullptr ? planOf(planHandle) : nullptr};
   try {
     if (planHandle == nullptr) {
       setPlanError(1, steadyState ? "executeSteadyStatePlan: null plan handle"
@@ -215,6 +221,14 @@ static int executePlanContext(sd::Pointer planHandle, OpaqueContext* opContext,
     }
 
     auto* plan = planOf(planHandle);
+    // The slot contexts draw from the plan-owned generator that setPlanRandomGenerator()
+    // loaded from the framework generator; copy it back on every exit (including
+    // failures, which may have consumed draws) so the framework generator advances
+    // exactly as eager execution would.
+    struct RandomStatePublish {
+      NativeDynamicShapePlan* plan;
+      ~RandomStatePublish() { plan->publishRandomGenerator(); }
+    } randomStatePublish{plan};
     const int numInputs = static_cast<int>(opContext->width());
     const int boundOutputCount = static_cast<int>(opContext->outputWidth());
     const int numOutputs = plan->resolveExecutionOutputCount(boundOutputCount);
@@ -351,6 +365,24 @@ void clearNativePlanCacheHandle(sd::Pointer handle) {
   if (handle != nullptr) reinterpret_cast<NativePlanCache*>(handle)->clear();
 }
 
+void releaseOrphanedNativePlanCache(sd::Pointer handle) {
+  if (handle == nullptr || NativePlanCache::isShutdownInProgress()) return;
+  try {
+    auto* cache = reinterpret_cast<NativePlanCache*>(handle);
+    // The owning SameDiff is unreachable, so every borrower of these leases is too.
+    cache->releaseOrphanedLeasesAndClear();
+    if (cache->size() != 0 || cache->pinnedCount() != 0) return;
+    delete cache;
+  } catch (const std::exception& e) {
+    setPlanError(-1, e.what());
+  }
+}
+
+// Vulkan has no CudaMemoryPool::allocateDirect or cuBLAS workspace.
+sd::LongType getDirectAllocationFailureCount(int deviceId) { return 0; }
+
+sd::LongType getCublasWorkspaceAllocationFailureCount(int deviceId) { return 0; }
+
 sd::Pointer dispatchNativePlan(sd::Pointer cacheHandle, sd::Pointer planBytes,
                                sd::LongType planBytesLen, sd::Pointer outputNames,
                                sd::LongType numOutputs,
@@ -486,13 +518,38 @@ void configurePlanKvScatter(sd::Pointer h, const int* present,
                             sd::LongType heads, sd::LongType srcSeq,
                             sd::LongType dstSeq, sd::LongType dim,
                             sd::LongType* position) {
-  if (h) planOf(h)->configureKvScatter(present,
+  setPlanError(0, "");
+  try {
+  if (!h || !present || !staticBuffers || !position || pairs <= 0 || pairs > 2147483647LL) {
+    THROW_EXCEPTION("configurePlanKvScatter: missing plan, KV buffers or position / invalid pair count");
+  }
+  planOf(h)->configureKvScatter(present,
       reinterpret_cast<NDArray**>(const_cast<sd::Pointer*>(staticBuffers)),
       static_cast<int>(pairs), static_cast<sd::DataType>(dtype), heads,
       srcSeq, dstSeq, dim, position);
+  } catch (const std::exception& failure) {
+    setPlanError(1, failure.what());
+  }
 }
-void resetPlanKvCachePosition(sd::Pointer h, sd::LongType p) { if (h) planOf(h)->resetKvCachePosition(p); }
-sd::LongType getPlanKvCachePosition(sd::Pointer h) { return h ? planOf(h)->getKvCachePosition() : -1; }
+void resetPlanKvCachePosition(sd::Pointer h, sd::LongType p) {
+  setPlanError(0, "");
+  try {
+    if (!h) THROW_EXCEPTION("resetPlanKvCachePosition: missing plan");
+    planOf(h)->resetKvCachePosition(p);
+  } catch (const std::exception& failure) {
+    setPlanError(1, failure.what());
+  }
+}
+sd::LongType getPlanKvCachePosition(sd::Pointer h) {
+  setPlanError(0, "");
+  try {
+    if (!h) THROW_EXCEPTION("getPlanKvCachePosition: missing plan");
+    return planOf(h)->getKvCachePosition();
+  } catch (const std::exception& failure) {
+    setPlanError(1, failure.what());
+    return -1;
+  }
+}
 
 unsigned long long getPlanReplaySignatureHash(sd::Pointer h, int s) {
   return validSegment(planOf(h), s) ? planOf(h)->getSegments()[s].exec.replaySignatureHash : 0;
@@ -538,6 +595,8 @@ int getPlanSlotFlags(sd::Pointer h, int s) {
   if (slot.slotPhase.isSealed() && slot.slotPhase.isConstant) flags |= 1 << 10;
   return flags;
 }
+int getPlanSlotTargetDevice(sd::Pointer h, int s) { return h ? planOf(h)->getSlotTargetDevice(s) : -2; }
+int getPlanSegmentTargetDevice(sd::Pointer h, int s) { return h ? planOf(h)->getSegmentTargetDevice(s) : -2; }
 int getPlanSlotIOCounts(sd::Pointer h, int s, int* in, int* out) {
   if (!h || s < 0 || s >= planOf(h)->getNumSlots()) return -1;
   if (in) *in = planOf(h)->getSlots()[s].wiring.numInputs;
@@ -669,6 +728,60 @@ const char* getPlanCaptureStats(sd::Pointer h) {
         << " nonCapturableSlots=" << nonCapturableSlots
         << " totalReplays=" << replays
         << " totalCaptureMs=" << captureMs;
+  // Step-submission structure of the devices this plan replays on (cumulative
+  // per device; diff two reads around a step). One vkQueueSubmit and one host
+  // wait per decode step is the CUDA-equivalent shape: every submission of the
+  // step joins the device's deferred batch and the token readback is the only
+  // host wait. Devices come from the plan's own replay handles, never a
+  // default device.
+  std::vector<int> planDevices;
+  for (const auto& segment : planOf(h)->getSegments()) {
+    const GraphReplayHandle* replay = segmentRepresentativeReplay(segment);
+    if (replay == nullptr) continue;
+    const int deviceId = replay->getDeviceId();
+    if (deviceId >= 0 &&
+        std::find(planDevices.begin(), planDevices.end(), deviceId) == planDevices.end()) {
+      planDevices.push_back(deviceId);
+    }
+  }
+  // teardownHostWaits: the subset of hostWaits made inside plan/segment
+  // resource release, replay-handle or stream destruction
+  // (VulkanTeardownWaitScope) -- by any plan on these devices, so a plan that
+  // outlives another one reads that teardown's waits here. 0 by contract.
+  uint64_t queueSubmits = 0, hostWaits = 0, teardownHostWaits = 0, deferredFlushes = 0,
+           deferredEntries = 0, replayBarriers = 0;
+  for (const int deviceId : planDevices) {
+    const VulkanDeviceContext* context = VulkanDeviceContext::getContext(deviceId);
+    if (context == nullptr) continue;
+    queueSubmits += context->queueSubmitCount();
+    hostWaits += context->hostWaitCount();
+    teardownHostWaits += context->teardownHostWaitCount();
+    deferredFlushes += context->deferredFlushCount();
+    deferredEntries += context->deferredEntryCount();
+    replayBarriers += context->replayBarrierCount();
+  }
+  stats << " vkQueueSubmits=" << queueSubmits
+        << " hostWaits=" << hostWaits
+        << " teardownHostWaits=" << teardownHostWaits
+        << " deferredFlushes=" << deferredFlushes
+        << " deferredEntries=" << deferredEntries
+        << " replayBarriers=" << replayBarriers
+        << " submitDevices=" << planDevices.size();
+  // Writable-state replica traffic of the shared multi-device protocol
+  // (NativeDynamicShapePlan_multidevice.cpp): copy-ins are skipped while the
+  // caller and replica still hold the same bytes, so a steady decode adds none.
+  // REBOUND copies are the recorder's rebind-by-copy refreshes of a drifted
+  // frozen input (VulkanSegmentRecorder::prepareReplayInputs). Vulkan has no
+  // REBOUND write-back: a moved in-place-written input re-records instead.
+  const NativeDynamicShapePlan* statePlan = planOf(h);
+  stats << " reboundCopies=" << statePlan->getReboundCopyCount()
+        << " reboundCopyBytes=" << statePlan->getReboundCopyBytes()
+        << " reboundWritebacks=" << statePlan->getReboundWritebackCount()
+        << " reboundWritebackBytes=" << statePlan->getReboundWritebackBytes();
+  stats << " stateCopies=" << statePlan->getStateCopyCount()
+        << " stateCopyBytes=" << statePlan->getStateCopyBytes()
+        << " stateWritebacks=" << statePlan->getStateWritebackCount()
+        << " stateWritebackBytes=" << statePlan->getStateWritebackBytes();
   result = stats.str();
   return result.c_str();
 }
@@ -1002,9 +1115,18 @@ void setDspFreezeMergeSegments(bool v) { sd::Environment::getInstance().setDspFr
 void setDspFreezeRecompile(bool v) { sd::Environment::getInstance().setDspFreezeRecompile(v); }
 bool getDspFreezeMergeSegments() { return sd::Environment::getInstance().dspFreezeMergeSegments(); }
 bool getDspFreezeRecompile() { return sd::Environment::getInstance().dspFreezeRecompile(); }
+void setMtpMultiRowCommit(bool v) { sd::Environment::getInstance().dsp().setMtpMultiRowCommit(v); }
+bool getMtpMultiRowCommit() { return sd::Environment::getInstance().dsp().mtpMultiRowCommit(); }
 
 int getPlanNumStagingBuffers(sd::Pointer h) { return h ? planOf(h)->getNumStagingBuffers() : 0; }
 long long getPlanStagingBufferAddress(sd::Pointer h, int i) { return h ? planOf(h)->getStagingBufferAddress(i) : 0; }
+long long getPlanStagingBufferAddressOnDevice(sd::Pointer h, int i, int d) {
+  // -1 is an unplaced slot (getSlotTargetDevice): it runs, and stages, on the
+  // calling thread's device.
+  return h ? planOf(h)->getStagingBufferAddressOnDevice(
+                 i, d < 0 ? VulkanDeviceManager::currentDeviceId() : d)
+           : 0;
+}
 long long getPlanEffectiveExternalAddress(sd::Pointer h, int i) { return h ? planOf(h)->getEffectiveExternalAddress(i) : 0; }
 long long getPlanLastExternalInputAddress(sd::Pointer h, int i) { return h ? planOf(h)->getLastExternalInputAddress(i) : 0; }
 OpaqueNDArray getPlanStagingBufferArray(sd::Pointer h, int i) { return h ? planOf(h)->getStagingBufferArray(i) : nullptr; }
@@ -1017,9 +1139,19 @@ OpaqueNDArray getPlanSlotOutputArray(sd::Pointer h, int i) {
   if (!h || i < 0 || i >= planOf(h)->getNumSlots()) return nullptr;
   return planOf(h)->getSlotOutputArray(i);
 }
+sd::LongType getPlanOwnedArrayBytes(sd::Pointer h) {
+  return h ? static_cast<sd::LongType>(planOf(h)->estimatedOwnedBytes(false)) : 0;
+}
 int getTotalPlanOutputSlots(sd::Pointer h) { return h ? planOf(h)->getTotalOutputSlots() : 0; }
 int getPlanSlotGeneration(sd::Pointer h, int i) { return h ? planOf(h)->getSlotGeneration(i) : -1; }
 int getPlanSegmentReplayMode(sd::Pointer h, int i) { return h ? planOf(h)->getSegmentReplayMode(i) : 0; }
+int getPlanSegmentGapUnitCount(sd::Pointer h, int i) { return h ? planOf(h)->getSegmentGapUnitCount(i) : 0; }
+int getPlanSegmentIslandUnitCount(sd::Pointer h, int i) { return h ? planOf(h)->getSegmentIslandUnitCount(i) : 0; }
+int getPlanSegmentGapSlotCount(sd::Pointer h, int i) { return h ? planOf(h)->getSegmentGapSlotCount(i) : 0; }
+int getPlanSegmentIslandHandleReady(sd::Pointer h, int i, int island) {
+  return h ? planOf(h)->getSegmentIslandHandleReady(i, island) : -1;
+}
+int getPlanSegmentMonolithicHandleReady(sd::Pointer h, int i) { return h ? planOf(h)->getSegmentMonolithicHandleReady(i) : -1; }
 long long getPlanSegmentArgGeneration(sd::Pointer h, int i) { return h ? planOf(h)->getSegmentArgGeneration(i) : -1; }
 long long getPlanSegmentCapturedArgGeneration(sd::Pointer h, int i) { return h ? planOf(h)->getSegmentCapturedArgGeneration(i) : -1; }
 int getPlanSegmentNeedsArgRefresh(sd::Pointer h, int i) { return h ? planOf(h)->getSegmentNeedsArgRefresh(i) : 0; }

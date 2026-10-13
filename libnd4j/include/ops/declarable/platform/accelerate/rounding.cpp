@@ -18,7 +18,12 @@
 
 //
 // Apple Accelerate framework - Rounding functions
-// Uses vForce for optimized ceil, floor, round, rint, trunc
+// The declarable rint (vvnint rounds ties to even, like rintf) and square ops.
+//
+// No legacy Ceiling / Floor helpers: vvceilf/vvfloorf are exact but one memory-bound
+// pass that the native transform already runs at memory bandwidth on more threads, and a
+// legacy helper preempts native whenever its CHECK passes (accelerateUtils.h, legacy
+// helper admission).
 //
 
 #include <ops/declarable/PlatformHelper.h>
@@ -34,74 +39,10 @@ namespace ops {
 namespace platforms {
 
 //==============================================================================
-// CEIL - Ceiling function (round up)
-//==============================================================================
-
-PLATFORM_IMPL(ceil, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    const int n = static_cast<int>(x->lengthOf());
-
-    if (x->dataType() == DataType::FLOAT32) {
-        vvceilf(z->bufferAsT<float>(), x->bufferAsT<float>(), &n);
-    } else if (x->dataType() == DataType::DOUBLE) {
-        vvceil(z->bufferAsT<double>(), x->bufferAsT<double>(), &n);
-    }
-
-    return Status::OK;
-}
-
-PLATFORM_CHECK(ceil, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    Requirements reqs("CEIL ACCELERATE");
-    accelerateUtils::checkAccelerateRequirements(reqs, block, x, z);
-    reqs.expectTrue(accelerateUtils::isContiguous(*x), EWS_MSG_INPUT0);
-    reqs.expectTrue(accelerateUtils::isContiguous(*z), EWS_MSG_OUTPUT0);
-    reqs.expectTrue(accelerateUtils::isAccelerateSupported(x->dataType()), TYPE_MSG_INPUT0);
-
-    return reqs.ok();
-}
-
-//==============================================================================
-// FLOOR - Floor function (round down)
-//==============================================================================
-
-PLATFORM_IMPL(floor, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    const int n = static_cast<int>(x->lengthOf());
-
-    if (x->dataType() == DataType::FLOAT32) {
-        vvfloorf(z->bufferAsT<float>(), x->bufferAsT<float>(), &n);
-    } else if (x->dataType() == DataType::DOUBLE) {
-        vvfloor(z->bufferAsT<double>(), x->bufferAsT<double>(), &n);
-    }
-
-    return Status::OK;
-}
-
-PLATFORM_CHECK(floor, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    Requirements reqs("FLOOR ACCELERATE");
-    accelerateUtils::checkAccelerateRequirements(reqs, block, x, z);
-    reqs.expectTrue(accelerateUtils::isContiguous(*x), EWS_MSG_INPUT0);
-    reqs.expectTrue(accelerateUtils::isContiguous(*z), EWS_MSG_OUTPUT0);
-    reqs.expectTrue(accelerateUtils::isAccelerateSupported(x->dataType()), TYPE_MSG_INPUT0);
-
-    return reqs.ok();
-}
-
-//==============================================================================
 // RINT - Round to nearest integer
 //==============================================================================
 
-PLATFORM_IMPL(rint, ENGINE_CPU) {
+PLATFORM_IMPL(rint, ENGINE_ACCELERATE) {
     auto x = INPUT_VARIABLE(0);
     auto z = OUTPUT_VARIABLE(0);
 
@@ -116,9 +57,11 @@ PLATFORM_IMPL(rint, ENGINE_CPU) {
     return Status::OK;
 }
 
-PLATFORM_CHECK(rint, ENGINE_CPU) {
+PLATFORM_CHECK(rint, ENGINE_ACCELERATE) {
     auto x = INPUT_VARIABLE(0);
     auto z = OUTPUT_VARIABLE(0);
+
+    if (x->dataType() != z->dataType() || !x->isSameShape(z) || x->ordering() != z->ordering()) return false;
 
     Requirements reqs("RINT ACCELERATE");
     accelerateUtils::checkAccelerateRequirements(reqs, block, x, z);
@@ -126,143 +69,26 @@ PLATFORM_CHECK(rint, ENGINE_CPU) {
     reqs.expectTrue(accelerateUtils::isContiguous(*z), EWS_MSG_OUTPUT0);
     reqs.expectTrue(accelerateUtils::isAccelerateSupported(x->dataType()), TYPE_MSG_INPUT0);
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 //==============================================================================
-// ROUND - Round to nearest integer (away from zero for .5)
+// No round, truncate, reciprocal, rsqrt, log10, log1p or expm1 helpers.
+// None of these names is a declarable op (log1p is only a DECLARE_SYN alias that
+// carries Log1p's descriptor hash), so a named registration is never reached.
+// Round, Reciprocal and RSqrt legacy transforms are not reproduced by vForce either:
+// Round is roundf (ties away from zero, vvnint ties to even), Reciprocal/RSqrt are
+// IEEE 1/x and 1/sqrt(x). The legacy Expm1 / Log1p transforms (true sd_expm1 /
+// sd_log1p) DO match vForce vvexpm1f / vvlog1pf and are typed legacy helpers in
+// transcendental.cpp (PLATFORM_TRANSFORM_STRICT_IMPL(Expm1 / Log1p, ...)).
 //==============================================================================
-
-PLATFORM_IMPL(round, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    const int n = static_cast<int>(x->lengthOf());
-
-    if (x->dataType() == DataType::FLOAT32) {
-        // vvnintf rounds to nearest, which is close to round behavior
-        vvnintf(z->bufferAsT<float>(), x->bufferAsT<float>(), &n);
-    } else if (x->dataType() == DataType::DOUBLE) {
-        vvnint(z->bufferAsT<double>(), x->bufferAsT<double>(), &n);
-    }
-
-    return Status::OK;
-}
-
-PLATFORM_CHECK(round, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    Requirements reqs("ROUND ACCELERATE");
-    accelerateUtils::checkAccelerateRequirements(reqs, block, x, z);
-    reqs.expectTrue(accelerateUtils::isContiguous(*x), EWS_MSG_INPUT0);
-    reqs.expectTrue(accelerateUtils::isContiguous(*z), EWS_MSG_OUTPUT0);
-    reqs.expectTrue(accelerateUtils::isAccelerateSupported(x->dataType()), TYPE_MSG_INPUT0);
-
-    return reqs.ok();
-}
-
-//==============================================================================
-// TRUNCATE - Truncate toward zero
-//==============================================================================
-
-PLATFORM_IMPL(truncate, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    const int n = static_cast<int>(x->lengthOf());
-
-    if (x->dataType() == DataType::FLOAT32) {
-        vvintf(z->bufferAsT<float>(), x->bufferAsT<float>(), &n);
-    } else if (x->dataType() == DataType::DOUBLE) {
-        vvint(z->bufferAsT<double>(), x->bufferAsT<double>(), &n);
-    }
-
-    return Status::OK;
-}
-
-PLATFORM_CHECK(truncate, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    Requirements reqs("TRUNCATE ACCELERATE");
-    accelerateUtils::checkAccelerateRequirements(reqs, block, x, z);
-    reqs.expectTrue(accelerateUtils::isContiguous(*x), EWS_MSG_INPUT0);
-    reqs.expectTrue(accelerateUtils::isContiguous(*z), EWS_MSG_OUTPUT0);
-    reqs.expectTrue(accelerateUtils::isAccelerateSupported(x->dataType()), TYPE_MSG_INPUT0);
-
-    return reqs.ok();
-}
-
-//==============================================================================
-// RECIPROCAL - 1/x
-//==============================================================================
-
-PLATFORM_IMPL(reciprocal, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    const int n = static_cast<int>(x->lengthOf());
-
-    if (x->dataType() == DataType::FLOAT32) {
-        vvrecf(z->bufferAsT<float>(), x->bufferAsT<float>(), &n);
-    } else if (x->dataType() == DataType::DOUBLE) {
-        vvrec(z->bufferAsT<double>(), x->bufferAsT<double>(), &n);
-    }
-
-    return Status::OK;
-}
-
-PLATFORM_CHECK(reciprocal, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    Requirements reqs("RECIPROCAL ACCELERATE");
-    accelerateUtils::checkAccelerateRequirements(reqs, block, x, z);
-    reqs.expectTrue(accelerateUtils::isContiguous(*x), EWS_MSG_INPUT0);
-    reqs.expectTrue(accelerateUtils::isContiguous(*z), EWS_MSG_OUTPUT0);
-    reqs.expectTrue(accelerateUtils::isAccelerateSupported(x->dataType()), TYPE_MSG_INPUT0);
-
-    return reqs.ok();
-}
-
-//==============================================================================
-// RSQRT - Reciprocal square root (1/sqrt(x))
-//==============================================================================
-
-PLATFORM_IMPL(rsqrt, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    const int n = static_cast<int>(x->lengthOf());
-
-    if (x->dataType() == DataType::FLOAT32) {
-        vvrsqrtf(z->bufferAsT<float>(), x->bufferAsT<float>(), &n);
-    } else if (x->dataType() == DataType::DOUBLE) {
-        vvrsqrt(z->bufferAsT<double>(), x->bufferAsT<double>(), &n);
-    }
-
-    return Status::OK;
-}
-
-PLATFORM_CHECK(rsqrt, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    Requirements reqs("RSQRT ACCELERATE");
-    accelerateUtils::checkAccelerateRequirements(reqs, block, x, z);
-    reqs.expectTrue(accelerateUtils::isContiguous(*x), EWS_MSG_INPUT0);
-    reqs.expectTrue(accelerateUtils::isContiguous(*z), EWS_MSG_OUTPUT0);
-    reqs.expectTrue(accelerateUtils::isAccelerateSupported(x->dataType()), TYPE_MSG_INPUT0);
-
-    return reqs.ok();
-}
 
 //==============================================================================
 // SQUARE - x^2
 //==============================================================================
 
-PLATFORM_IMPL(square, ENGINE_CPU) {
+PLATFORM_IMPL(square, ENGINE_ACCELERATE) {
     auto x = INPUT_VARIABLE(0);
     auto z = OUTPUT_VARIABLE(0);
 
@@ -278,9 +104,11 @@ PLATFORM_IMPL(square, ENGINE_CPU) {
     return Status::OK;
 }
 
-PLATFORM_CHECK(square, ENGINE_CPU) {
+PLATFORM_CHECK(square, ENGINE_ACCELERATE) {
     auto x = INPUT_VARIABLE(0);
     auto z = OUTPUT_VARIABLE(0);
+
+    if (x->dataType() != z->dataType() || !x->isSameShape(z) || x->ordering() != z->ordering()) return false;
 
     Requirements reqs("SQUARE ACCELERATE");
     accelerateUtils::checkAccelerateRequirements(reqs, block, x, z);
@@ -288,103 +116,8 @@ PLATFORM_CHECK(square, ENGINE_CPU) {
     reqs.expectTrue(accelerateUtils::isContiguous(*z), EWS_MSG_OUTPUT0);
     reqs.expectTrue(accelerateUtils::isAccelerateSupported(x->dataType()), TYPE_MSG_INPUT0);
 
-    return reqs.ok();
-}
-
-//==============================================================================
-// LOG10 - Logarithm base 10
-//==============================================================================
-
-PLATFORM_IMPL(log10, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    const int n = static_cast<int>(x->lengthOf());
-
-    if (x->dataType() == DataType::FLOAT32) {
-        vvlog10f(z->bufferAsT<float>(), x->bufferAsT<float>(), &n);
-    } else if (x->dataType() == DataType::DOUBLE) {
-        vvlog10(z->bufferAsT<double>(), x->bufferAsT<double>(), &n);
-    }
-
-    return Status::OK;
-}
-
-PLATFORM_CHECK(log10, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    Requirements reqs("LOG10 ACCELERATE");
-    accelerateUtils::checkAccelerateRequirements(reqs, block, x, z);
-    reqs.expectTrue(accelerateUtils::isContiguous(*x), EWS_MSG_INPUT0);
-    reqs.expectTrue(accelerateUtils::isContiguous(*z), EWS_MSG_OUTPUT0);
-    reqs.expectTrue(accelerateUtils::isAccelerateSupported(x->dataType()), TYPE_MSG_INPUT0);
-
-    return reqs.ok();
-}
-
-//==============================================================================
-// LOG1P - log(1 + x)
-//==============================================================================
-
-PLATFORM_IMPL(log1p, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    const int n = static_cast<int>(x->lengthOf());
-
-    if (x->dataType() == DataType::FLOAT32) {
-        vvlog1pf(z->bufferAsT<float>(), x->bufferAsT<float>(), &n);
-    } else if (x->dataType() == DataType::DOUBLE) {
-        vvlog1p(z->bufferAsT<double>(), x->bufferAsT<double>(), &n);
-    }
-
-    return Status::OK;
-}
-
-PLATFORM_CHECK(log1p, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    Requirements reqs("LOG1P ACCELERATE");
-    accelerateUtils::checkAccelerateRequirements(reqs, block, x, z);
-    reqs.expectTrue(accelerateUtils::isContiguous(*x), EWS_MSG_INPUT0);
-    reqs.expectTrue(accelerateUtils::isContiguous(*z), EWS_MSG_OUTPUT0);
-    reqs.expectTrue(accelerateUtils::isAccelerateSupported(x->dataType()), TYPE_MSG_INPUT0);
-
-    return reqs.ok();
-}
-
-//==============================================================================
-// EXPM1 - exp(x) - 1
-//==============================================================================
-
-PLATFORM_IMPL(expm1, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    const int n = static_cast<int>(x->lengthOf());
-
-    if (x->dataType() == DataType::FLOAT32) {
-        vvexpm1f(z->bufferAsT<float>(), x->bufferAsT<float>(), &n);
-    } else if (x->dataType() == DataType::DOUBLE) {
-        vvexpm1(z->bufferAsT<double>(), x->bufferAsT<double>(), &n);
-    }
-
-    return Status::OK;
-}
-
-PLATFORM_CHECK(expm1, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto z = OUTPUT_VARIABLE(0);
-
-    Requirements reqs("EXPM1 ACCELERATE");
-    accelerateUtils::checkAccelerateRequirements(reqs, block, x, z);
-    reqs.expectTrue(accelerateUtils::isContiguous(*x), EWS_MSG_INPUT0);
-    reqs.expectTrue(accelerateUtils::isContiguous(*z), EWS_MSG_OUTPUT0);
-    reqs.expectTrue(accelerateUtils::isAccelerateSupported(x->dataType()), TYPE_MSG_INPUT0);
-
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 }  // namespace platforms

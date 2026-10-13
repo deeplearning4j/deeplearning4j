@@ -199,39 +199,14 @@ public class CompareAndSet extends BaseTransformSameOp {
 
     @Override
     public void setPropertiesForFunction(Map<String, Object> properties) {
-        if(properties.containsKey("mode")) {
-            if(properties.get("mode") instanceof Integer) {
-                Integer mode = (Integer) properties.get("mode");
-                this.mode = Conditions.ConditionMode.fromNumber(mode);
-                // no comparison value, just use default
-                if(!properties.containsKey("compare")) {
-                    this.condition = Conditions.fromInt(mode);
-                }
-            } else if(properties.get("mode") instanceof Conditions.ConditionMode) {
-                Conditions.ConditionMode mode = (Conditions.ConditionMode) properties.get("mode");
-                this.mode = mode;
-                // no comparison value, just use default
-                if(!properties.containsKey("compare")) {
-                    this.condition = Conditions.fromInt(mode.index);
-                }
-            }
-
+        if(properties.containsKey("compare")) {
+            this.compare = ((Number) properties.get("compare")).doubleValue();
         }
 
-        if(properties.containsKey("compare")) {
-            Double compare = (Double) properties.get("compare");
-            this.compare = compare;
-            //condition was set
-            if(properties.containsKey("mode")) {
-                if(properties.get("mode") instanceof  String) {
-                    Conditions.ConditionMode mode = Conditions.ConditionMode.valueOf(properties.get("mode").toString());
-                    this.condition = Conditions.fromInt(mode.index,compare);
-                } else {
-                    Integer mode2 = (Integer) properties.get("mode");
-                    this.condition = Conditions.fromInt(mode2,compare);
-                }
-
-            }
+        if(properties.containsKey("mode")) {
+            this.mode = Conditions.ConditionMode.fromProperty(properties.get("mode"));
+            // Without a comparison value the condition uses its default.
+            this.condition = properties.containsKey("compare") ? Conditions.fromInt(mode.index, compare) : Conditions.fromInt(mode.index);
         }
 
         if(properties.containsKey("set")) {

@@ -31,6 +31,10 @@ namespace sd {
 namespace ops {
 SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
 Status LegacyReduce3Op::validateAndExecute(Context &block) {
+  // The full-reduction path reaches LegacyOpFamily::REDUCE3 helpers through
+  // execReduce3Scalar: carry this Context's helper policy (helpersAllowed and the
+  // ONEDNN/MPS/Accelerate flags) into that raw entry, as the legacy transforms do.
+  platforms::LegacyHelperScope helperPolicy(block);
   auto x = INPUT_VARIABLE(0);
   auto y = INPUT_VARIABLE(1);
   auto z = OUTPUT_VARIABLE(0);

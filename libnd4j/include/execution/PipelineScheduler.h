@@ -84,6 +84,14 @@ struct SD_LIB_EXPORT MicroBatch {
     std::vector<NDArray*> gradInputs;
     std::vector<NDArray*> gradOutputs;
 
+    // Arrays receiveActivations/receiveGradients allocated on the consuming stage's device when it
+    // differs from the producer's; inputs/gradInputs point at these instead of at the producer's
+    // buffers (same-device hand-offs alias and add nothing here). This list owns them. The scheduler
+    // deletes them when the micro-batch is reinitialized by the next forward() or cleared by reset()
+    // or destruction, so arrays a stage stashed for backward, and the gradInputs backward() returns,
+    // stay valid until then. Whoever drives a MicroBatch outside the scheduler deletes them.
+    std::vector<NDArray*> receivedCopies;
+
     // Tracking
     bool forwardComplete = false;
     bool backwardComplete = false;

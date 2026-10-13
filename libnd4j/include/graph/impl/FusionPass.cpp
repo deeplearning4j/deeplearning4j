@@ -149,8 +149,12 @@ static bool canChainAfter(const NativeSlot& slotA, const NativeSlot& slotB,
     if (!isElementwiseSlot(slotB)) return false;
     if (slotB.hasValueDependentShape()) return false;
 
-    // Check that B has exactly the right number of inputs
-    bool bIsBinary = slotHasTrait(slotB, sd::ops::OP_TRAIT_BINARY_ELEMENTWISE);
+    // Check that B has exactly the right number of inputs. A binary-elementwise op
+    // invoked with one runtime input carries its second operand in its arguments
+    // (a legacy scalar op's scalar), so it chains as a unary op over that input.
+    // Resolve by trait + arity, never by op name.
+    bool bIsBinary = slotHasTrait(slotB, sd::ops::OP_TRAIT_BINARY_ELEMENTWISE) &&
+                     slotB.wiring.numInputs != 1;
     bool bIsTernary = slotHasTrait(slotB, sd::ops::OP_TRAIT_TERNARY_ELEMENTWISE);
 
     if (bIsTernary) {

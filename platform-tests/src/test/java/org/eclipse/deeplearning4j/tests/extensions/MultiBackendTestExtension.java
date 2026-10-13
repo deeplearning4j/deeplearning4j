@@ -21,10 +21,10 @@
 package org.eclipse.deeplearning4j.tests.extensions;
 
 import org.junit.jupiter.api.extension.*;
+import org.junit.platform.commons.support.AnnotationSupport;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.lang.reflect.Method;
 import java.util.*;
 import java.util.stream.Stream;
 
@@ -229,24 +229,13 @@ public class MultiBackendTestExtension implements
     }
 
     private Optional<BackendTest> findAnnotation(ExtensionContext context) {
-        // Check method first, then class
-        Optional<Method> testMethod = context.getTestMethod();
-        if (testMethod.isPresent()) {
-            BackendTest annotation = testMethod.get().getAnnotation(BackendTest.class);
-            if (annotation != null) {
-                return Optional.of(annotation);
-            }
+        // Check method first, then class (JUnit AnnotationSupport, no reflection)
+        Optional<BackendTest> methodAnnotation =
+                AnnotationSupport.findAnnotation(context.getTestMethod(), BackendTest.class);
+        if (methodAnnotation.isPresent()) {
+            return methodAnnotation;
         }
-
-        Optional<Class<?>> testClass = context.getTestClass();
-        if (testClass.isPresent()) {
-            BackendTest annotation = testClass.get().getAnnotation(BackendTest.class);
-            if (annotation != null) {
-                return Optional.of(annotation);
-            }
-        }
-
-        return Optional.empty();
+        return AnnotationSupport.findAnnotation(context.getTestClass(), BackendTest.class);
     }
 
     private void recordTestResult(ExtensionContext context, String testName,

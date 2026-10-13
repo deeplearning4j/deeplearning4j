@@ -24,88 +24,33 @@
 #include <system/platform_boilerplate.h>
 #include <ops/declarable/platform/mlir/mlirUtils.h>
 
-#if defined(HAVE_MLIR)
+#if defined(HAVE_MLIR) && HAVE_MLIR
 
 namespace sd {
 namespace ops {
 namespace platforms {
 
-//////////////////////////////////////////////////////////////////////////
-// exp MLIR implementation
-//////////////////////////////////////////////////////////////////////////
-
-DECLARE_PLATFORM(exp, ENGINE_CPU)
-
-PLATFORM_IMPL(exp, ENGINE_CPU) {
-    auto* input = INPUT_VARIABLE(0);
-    auto* output = OUTPUT_VARIABLE(0);
-
-    std::vector<NDArray*> inputs = {input};
-    std::vector<NDArray*> outputs = {output};
-
-    auto status = executeMlir("exp", block, inputs, outputs);
-
-    if (status != Status::OK) {
-        return Status::BAD_ARGUMENTS;
-    }
-
-    return Status::OK;
-}
-
-PLATFORM_CHECK(exp, ENGINE_CPU) {
-    auto* input = INPUT_VARIABLE(0);
-
-    Requirements req("MLIR EXP");
-
-    req.expectTrue(mlirEnabled(), "MLIR enabled") &&
-    req.expectIn(input->dataType(), {FLOAT32, DOUBLE, HALF, BFLOAT16}) &&
-    req.expectTrue(input->lengthOf() >= MLIR_MIN_TENSOR_SIZE, "Size threshold") &&
-    req.expectTrue(shape::strideDescendingCAscendingF(input->shapeInfo()), "Contiguous memory");
-
-    return req;
-}
-
-//////////////////////////////////////////////////////////////////////////
-// log MLIR implementation
-//////////////////////////////////////////////////////////////////////////
-
-DECLARE_PLATFORM(log, ENGINE_CPU)
-
-PLATFORM_IMPL(log, ENGINE_CPU) {
-    auto* input = INPUT_VARIABLE(0);
-    auto* output = OUTPUT_VARIABLE(0);
-
-    std::vector<NDArray*> inputs = {input};
-    std::vector<NDArray*> outputs = {output};
-
-    auto status = executeMlir("log", block, inputs, outputs);
-
-    if (status != Status::OK) {
-        return Status::BAD_ARGUMENTS;
-    }
-
-    return Status::OK;
-}
-
-PLATFORM_CHECK(log, ENGINE_CPU) {
-    auto* input = INPUT_VARIABLE(0);
-
-    Requirements req("MLIR LOG");
-
-    req.expectTrue(mlirEnabled(), "MLIR enabled") &&
-    req.expectIn(input->dataType(), {FLOAT32, DOUBLE, HALF, BFLOAT16}) &&
-    req.expectTrue(input->lengthOf() >= MLIR_MIN_TENSOR_SIZE, "Size threshold");
-
-    return req;
+// Establish compilation/capability before invocation, never after-start fallback.
+// Used by the custom-op registrations (square, Floor) too: output must match the input's dtype and
+// dense layout exactly (the legacy admission already guarantees that for the typed transforms).
+// The legacy transform dispatcher (OpRegistrator::tryInvokeHelperLegacy) offers helpers FLOAT32 and
+// DOUBLE only, so the legacy CHECKs below admit exactly those: a wider list is a contract no call
+// can reach.
+static bool legacyMlirUsable(const char* name, graph::Context& block, NDArray* output) {
+    auto input = block.array(0);
+    if (input == nullptr || input->lengthOf() < MLIR_MIN_TENSOR_SIZE) return false;
+    if (output == nullptr || output->dataType() != input->dataType() || !mlirDenseSameLayout(output, input))
+        return false;
+    return mlirKernelCompiles(name, {input});
 }
 
 //////////////////////////////////////////////////////////////////////////
 // sqrt MLIR implementation
 //////////////////////////////////////////////////////////////////////////
 
-DECLARE_PLATFORM(sqrt, ENGINE_CPU)
+DECLARE_PLATFORM_TRANSFORM_FLOAT(Sqrt, ENGINE_MLIR)
 
-PLATFORM_IMPL(sqrt, ENGINE_CPU) {
+PLATFORM_TRANSFORM_FLOAT_IMPL(Sqrt, ENGINE_MLIR) {
     auto* input = INPUT_VARIABLE(0);
     auto* output = OUTPUT_VARIABLE(0);
 
@@ -121,13 +66,15 @@ PLATFORM_IMPL(sqrt, ENGINE_CPU) {
     return Status::OK;
 }
 
-PLATFORM_CHECK(sqrt, ENGINE_CPU) {
+PLATFORM_TRANSFORM_FLOAT_CHECK(Sqrt, ENGINE_MLIR) {
+    if (!legacyMlirUsable("sqrt", block, OUTPUT_VARIABLE(0))) return false;
     auto* input = INPUT_VARIABLE(0);
 
     Requirements req("MLIR SQRT");
 
     req.expectTrue(mlirEnabled(), "MLIR enabled") &&
-    req.expectIn(input->dataType(), {FLOAT32, DOUBLE, HALF, BFLOAT16}) &&
+    req.expectIn(input->dataType(), {FLOAT32, DOUBLE}) &&
+    req.expectTrue(OUTPUT_VARIABLE(0)->dataType() == input->dataType(), "Output dtype == input dtype") &&
     req.expectTrue(input->lengthOf() >= MLIR_MIN_TENSOR_SIZE, "Size threshold") &&
     req.expectTrue(shape::strideDescendingCAscendingF(input->shapeInfo()), "Contiguous memory");
 
@@ -135,12 +82,13 @@ PLATFORM_CHECK(sqrt, ENGINE_CPU) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-// rsqrt (reciprocal sqrt) MLIR implementation
+// rsqrt (reciprocal sqrt) MLIR implementation -- legacy TRANSFORM_FLOAT RSqrt (no custom op
+// named rsqrt exists; this was a phantom registration).
 //////////////////////////////////////////////////////////////////////////
 
-DECLARE_PLATFORM(rsqrt, ENGINE_CPU)
+DECLARE_PLATFORM_TRANSFORM_FLOAT(RSqrt, ENGINE_MLIR)
 
-PLATFORM_IMPL(rsqrt, ENGINE_CPU) {
+PLATFORM_TRANSFORM_FLOAT_IMPL(RSqrt, ENGINE_MLIR) {
     auto* input = INPUT_VARIABLE(0);
     auto* output = OUTPUT_VARIABLE(0);
 
@@ -156,14 +104,17 @@ PLATFORM_IMPL(rsqrt, ENGINE_CPU) {
     return Status::OK;
 }
 
-PLATFORM_CHECK(rsqrt, ENGINE_CPU) {
+PLATFORM_TRANSFORM_FLOAT_CHECK(RSqrt, ENGINE_MLIR) {
+    if (!legacyMlirUsable("rsqrt", block, OUTPUT_VARIABLE(0))) return false;
     auto* input = INPUT_VARIABLE(0);
 
     Requirements req("MLIR RSQRT");
 
     req.expectTrue(mlirEnabled(), "MLIR enabled") &&
-    req.expectIn(input->dataType(), {FLOAT32, DOUBLE, HALF, BFLOAT16}) &&
-    req.expectTrue(input->lengthOf() >= MLIR_MIN_TENSOR_SIZE, "Size threshold");
+    req.expectIn(input->dataType(), {FLOAT32, DOUBLE}) &&
+    req.expectTrue(OUTPUT_VARIABLE(0)->dataType() == input->dataType(), "Output dtype == input dtype") &&
+    req.expectTrue(input->lengthOf() >= MLIR_MIN_TENSOR_SIZE, "Size threshold") &&
+    req.expectTrue(shape::strideDescendingCAscendingF(input->shapeInfo()), "Contiguous memory");
 
     return req;
 }
@@ -172,9 +123,9 @@ PLATFORM_CHECK(rsqrt, ENGINE_CPU) {
 // abs MLIR implementation
 //////////////////////////////////////////////////////////////////////////
 
-DECLARE_PLATFORM(abs, ENGINE_CPU)
+DECLARE_PLATFORM_TRANSFORM_SAME(Abs, ENGINE_MLIR)
 
-PLATFORM_IMPL(abs, ENGINE_CPU) {
+PLATFORM_TRANSFORM_SAME_IMPL(Abs, ENGINE_MLIR) {
     auto* input = INPUT_VARIABLE(0);
     auto* output = OUTPUT_VARIABLE(0);
 
@@ -190,13 +141,14 @@ PLATFORM_IMPL(abs, ENGINE_CPU) {
     return Status::OK;
 }
 
-PLATFORM_CHECK(abs, ENGINE_CPU) {
+PLATFORM_TRANSFORM_SAME_CHECK(Abs, ENGINE_MLIR) {
+    if (!legacyMlirUsable("abs", block, OUTPUT_VARIABLE(0))) return false;
     auto* input = INPUT_VARIABLE(0);
 
     Requirements req("MLIR ABS");
 
     req.expectTrue(mlirEnabled(), "MLIR enabled") &&
-    req.expectIn(input->dataType(), {FLOAT32, DOUBLE, HALF, BFLOAT16, INT32, INT64}) &&
+    req.expectIn(input->dataType(), {FLOAT32, DOUBLE}) &&
     req.expectTrue(input->lengthOf() >= MLIR_MIN_TENSOR_SIZE, "Size threshold") &&
     req.expectTrue(shape::strideDescendingCAscendingF(input->shapeInfo()), "Contiguous memory");
 
@@ -207,9 +159,9 @@ PLATFORM_CHECK(abs, ENGINE_CPU) {
 // neg MLIR implementation
 //////////////////////////////////////////////////////////////////////////
 
-DECLARE_PLATFORM(neg, ENGINE_CPU)
+DECLARE_PLATFORM_TRANSFORM_SAME(Neg, ENGINE_MLIR)
 
-PLATFORM_IMPL(neg, ENGINE_CPU) {
+PLATFORM_TRANSFORM_SAME_IMPL(Neg, ENGINE_MLIR) {
     auto* input = INPUT_VARIABLE(0);
     auto* output = OUTPUT_VARIABLE(0);
 
@@ -225,32 +177,35 @@ PLATFORM_IMPL(neg, ENGINE_CPU) {
     return Status::OK;
 }
 
-PLATFORM_CHECK(neg, ENGINE_CPU) {
+PLATFORM_TRANSFORM_SAME_CHECK(Neg, ENGINE_MLIR) {
+    if (!legacyMlirUsable("neg", block, OUTPUT_VARIABLE(0))) return false;
     auto* input = INPUT_VARIABLE(0);
 
     Requirements req("MLIR NEG");
 
     req.expectTrue(mlirEnabled(), "MLIR enabled") &&
-    req.expectIn(input->dataType(), {FLOAT32, DOUBLE, HALF, BFLOAT16, INT32, INT64}) &&
+    req.expectIn(input->dataType(), {FLOAT32, DOUBLE}) &&
     req.expectTrue(input->lengthOf() >= MLIR_MIN_TENSOR_SIZE, "Size threshold");
 
     return req;
 }
 
 //////////////////////////////////////////////////////////////////////////
-// reciprocal MLIR implementation
+// reciprocal MLIR implementation -- legacy TRANSFORM_SAME Reciprocal (1/x; no custom op named
+// reciprocal exists).
 //////////////////////////////////////////////////////////////////////////
 
-DECLARE_PLATFORM(reciprocal, ENGINE_CPU)
+DECLARE_PLATFORM_TRANSFORM_SAME(Reciprocal, ENGINE_MLIR)
 
-PLATFORM_IMPL(reciprocal, ENGINE_CPU) {
+PLATFORM_TRANSFORM_SAME_IMPL(Reciprocal, ENGINE_MLIR) {
     auto* input = INPUT_VARIABLE(0);
     auto* output = OUTPUT_VARIABLE(0);
 
     std::vector<NDArray*> inputs = {input};
     std::vector<NDArray*> outputs = {output};
 
-    auto status = executeMlir("reciprocal", block, inputs, outputs);
+    // OpCategoryTable key is "Reciprocal" (exact-case lookup): "reciprocal" never compiled.
+    auto status = executeMlir("Reciprocal", block, inputs, outputs);
 
     if (status != Status::OK) {
         return Status::BAD_ARGUMENTS;
@@ -259,14 +214,16 @@ PLATFORM_IMPL(reciprocal, ENGINE_CPU) {
     return Status::OK;
 }
 
-PLATFORM_CHECK(reciprocal, ENGINE_CPU) {
+PLATFORM_TRANSFORM_SAME_CHECK(Reciprocal, ENGINE_MLIR) {
+    if (!legacyMlirUsable("Reciprocal", block, OUTPUT_VARIABLE(0))) return false;
     auto* input = INPUT_VARIABLE(0);
 
     Requirements req("MLIR RECIPROCAL");
 
     req.expectTrue(mlirEnabled(), "MLIR enabled") &&
-    req.expectIn(input->dataType(), {FLOAT32, DOUBLE, HALF, BFLOAT16}) &&
-    req.expectTrue(input->lengthOf() >= MLIR_MIN_TENSOR_SIZE, "Size threshold");
+    req.expectIn(input->dataType(), {FLOAT32, DOUBLE}) &&
+    req.expectTrue(input->lengthOf() >= MLIR_MIN_TENSOR_SIZE, "Size threshold") &&
+    req.expectTrue(shape::strideDescendingCAscendingF(input->shapeInfo()), "Contiguous memory");
 
     return req;
 }
@@ -275,9 +232,9 @@ PLATFORM_CHECK(reciprocal, ENGINE_CPU) {
 // square MLIR implementation
 //////////////////////////////////////////////////////////////////////////
 
-DECLARE_PLATFORM(square, ENGINE_CPU)
+DECLARE_PLATFORM(square, ENGINE_MLIR)
 
-PLATFORM_IMPL(square, ENGINE_CPU) {
+PLATFORM_IMPL(square, ENGINE_MLIR) {
     auto* input = INPUT_VARIABLE(0);
     auto* output = OUTPUT_VARIABLE(0);
 
@@ -293,7 +250,8 @@ PLATFORM_IMPL(square, ENGINE_CPU) {
     return Status::OK;
 }
 
-PLATFORM_CHECK(square, ENGINE_CPU) {
+PLATFORM_CHECK(square, ENGINE_MLIR) {
+    if (!legacyMlirUsable("square", block, OUTPUT_VARIABLE(0))) return false;
     auto* input = INPUT_VARIABLE(0);
 
     Requirements req("MLIR SQUARE");
@@ -310,9 +268,9 @@ PLATFORM_CHECK(square, ENGINE_CPU) {
 // sin MLIR implementation
 //////////////////////////////////////////////////////////////////////////
 
-DECLARE_PLATFORM(sin, ENGINE_CPU)
+DECLARE_PLATFORM_TRANSFORM_STRICT(Sin, ENGINE_MLIR)
 
-PLATFORM_IMPL(sin, ENGINE_CPU) {
+PLATFORM_TRANSFORM_STRICT_IMPL(Sin, ENGINE_MLIR) {
     auto* input = INPUT_VARIABLE(0);
     auto* output = OUTPUT_VARIABLE(0);
 
@@ -328,7 +286,8 @@ PLATFORM_IMPL(sin, ENGINE_CPU) {
     return Status::OK;
 }
 
-PLATFORM_CHECK(sin, ENGINE_CPU) {
+PLATFORM_TRANSFORM_STRICT_CHECK(Sin, ENGINE_MLIR) {
+    if (!legacyMlirUsable("sin", block, OUTPUT_VARIABLE(0))) return false;
     auto* input = INPUT_VARIABLE(0);
 
     Requirements req("MLIR SIN");
@@ -344,9 +303,9 @@ PLATFORM_CHECK(sin, ENGINE_CPU) {
 // cos MLIR implementation
 //////////////////////////////////////////////////////////////////////////
 
-DECLARE_PLATFORM(cos, ENGINE_CPU)
+DECLARE_PLATFORM_TRANSFORM_STRICT(Cosine, ENGINE_MLIR)
 
-PLATFORM_IMPL(cos, ENGINE_CPU) {
+PLATFORM_TRANSFORM_STRICT_IMPL(Cosine, ENGINE_MLIR) {
     auto* input = INPUT_VARIABLE(0);
     auto* output = OUTPUT_VARIABLE(0);
 
@@ -362,7 +321,8 @@ PLATFORM_IMPL(cos, ENGINE_CPU) {
     return Status::OK;
 }
 
-PLATFORM_CHECK(cos, ENGINE_CPU) {
+PLATFORM_TRANSFORM_STRICT_CHECK(Cosine, ENGINE_MLIR) {
+    if (!legacyMlirUsable("cos", block, OUTPUT_VARIABLE(0))) return false;
     auto* input = INPUT_VARIABLE(0);
 
     Requirements req("MLIR COS");
@@ -378,9 +338,9 @@ PLATFORM_CHECK(cos, ENGINE_CPU) {
 // floor MLIR implementation
 //////////////////////////////////////////////////////////////////////////
 
-DECLARE_PLATFORM(Floor, ENGINE_CPU)
+DECLARE_PLATFORM(Floor, ENGINE_MLIR)
 
-PLATFORM_IMPL(Floor, ENGINE_CPU) {
+PLATFORM_IMPL(Floor, ENGINE_MLIR) {
     auto* input = INPUT_VARIABLE(0);
     auto* output = OUTPUT_VARIABLE(0);
 
@@ -396,7 +356,8 @@ PLATFORM_IMPL(Floor, ENGINE_CPU) {
     return Status::OK;
 }
 
-PLATFORM_CHECK(Floor, ENGINE_CPU) {
+PLATFORM_CHECK(Floor, ENGINE_MLIR) {
+    if (!legacyMlirUsable("floor", block, OUTPUT_VARIABLE(0))) return false;
     auto* input = INPUT_VARIABLE(0);
 
     Requirements req("MLIR FLOOR");
@@ -409,12 +370,12 @@ PLATFORM_CHECK(Floor, ENGINE_CPU) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-// ceil MLIR implementation
+// ceil MLIR implementation -- legacy TRANSFORM_SAME Ceiling (no custom op named ceil exists).
 //////////////////////////////////////////////////////////////////////////
 
-DECLARE_PLATFORM(ceil, ENGINE_CPU)
+DECLARE_PLATFORM_TRANSFORM_SAME(Ceiling, ENGINE_MLIR)
 
-PLATFORM_IMPL(ceil, ENGINE_CPU) {
+PLATFORM_TRANSFORM_SAME_IMPL(Ceiling, ENGINE_MLIR) {
     auto* input = INPUT_VARIABLE(0);
     auto* output = OUTPUT_VARIABLE(0);
 
@@ -430,25 +391,27 @@ PLATFORM_IMPL(ceil, ENGINE_CPU) {
     return Status::OK;
 }
 
-PLATFORM_CHECK(ceil, ENGINE_CPU) {
+PLATFORM_TRANSFORM_SAME_CHECK(Ceiling, ENGINE_MLIR) {
+    if (!legacyMlirUsable("ceil", block, OUTPUT_VARIABLE(0))) return false;
     auto* input = INPUT_VARIABLE(0);
 
     Requirements req("MLIR CEIL");
 
     req.expectTrue(mlirEnabled(), "MLIR enabled") &&
-    req.expectIn(input->dataType(), {FLOAT32, DOUBLE, HALF, BFLOAT16}) &&
-    req.expectTrue(input->lengthOf() >= MLIR_MIN_TENSOR_SIZE, "Size threshold");
+    req.expectIn(input->dataType(), {FLOAT32, DOUBLE}) &&
+    req.expectTrue(input->lengthOf() >= MLIR_MIN_TENSOR_SIZE, "Size threshold") &&
+    req.expectTrue(shape::strideDescendingCAscendingF(input->shapeInfo()), "Contiguous memory");
 
     return req;
 }
 
 //////////////////////////////////////////////////////////////////////////
-// round MLIR implementation
+// round MLIR implementation -- legacy TRANSFORM_SAME Round (no custom op named Round exists).
 //////////////////////////////////////////////////////////////////////////
 
-DECLARE_PLATFORM(Round, ENGINE_CPU)
+DECLARE_PLATFORM_TRANSFORM_SAME(Round, ENGINE_MLIR)
 
-PLATFORM_IMPL(Round, ENGINE_CPU) {
+PLATFORM_TRANSFORM_SAME_IMPL(Round, ENGINE_MLIR) {
     auto* input = INPUT_VARIABLE(0);
     auto* output = OUTPUT_VARIABLE(0);
 
@@ -464,48 +427,16 @@ PLATFORM_IMPL(Round, ENGINE_CPU) {
     return Status::OK;
 }
 
-PLATFORM_CHECK(Round, ENGINE_CPU) {
+PLATFORM_TRANSFORM_SAME_CHECK(Round, ENGINE_MLIR) {
+    if (!legacyMlirUsable("round", block, OUTPUT_VARIABLE(0))) return false;
     auto* input = INPUT_VARIABLE(0);
 
     Requirements req("MLIR ROUND");
 
     req.expectTrue(mlirEnabled(), "MLIR enabled") &&
-    req.expectIn(input->dataType(), {FLOAT32, DOUBLE, HALF, BFLOAT16}) &&
-    req.expectTrue(input->lengthOf() >= MLIR_MIN_TENSOR_SIZE, "Size threshold");
-
-    return req;
-}
-
-//////////////////////////////////////////////////////////////////////////
-// erf MLIR implementation
-//////////////////////////////////////////////////////////////////////////
-
-DECLARE_PLATFORM(erf, ENGINE_CPU)
-
-PLATFORM_IMPL(erf, ENGINE_CPU) {
-    auto* input = INPUT_VARIABLE(0);
-    auto* output = OUTPUT_VARIABLE(0);
-
-    std::vector<NDArray*> inputs = {input};
-    std::vector<NDArray*> outputs = {output};
-
-    auto status = executeMlir("erf", block, inputs, outputs);
-
-    if (status != Status::OK) {
-        return Status::BAD_ARGUMENTS;
-    }
-
-    return Status::OK;
-}
-
-PLATFORM_CHECK(erf, ENGINE_CPU) {
-    auto* input = INPUT_VARIABLE(0);
-
-    Requirements req("MLIR ERF");
-
-    req.expectTrue(mlirEnabled(), "MLIR enabled") &&
     req.expectIn(input->dataType(), {FLOAT32, DOUBLE}) &&
-    req.expectTrue(input->lengthOf() >= MLIR_MIN_TENSOR_SIZE, "Size threshold");
+    req.expectTrue(input->lengthOf() >= MLIR_MIN_TENSOR_SIZE, "Size threshold") &&
+    req.expectTrue(shape::strideDescendingCAscendingF(input->shapeInfo()), "Contiguous memory");
 
     return req;
 }

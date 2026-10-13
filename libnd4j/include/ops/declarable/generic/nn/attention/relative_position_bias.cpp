@@ -76,6 +76,27 @@ CUSTOM_OP_IMPL(relative_position_bias, 1, 1, false, 0, 3) {
                      biasTable->rankOf());
         REQUIRE_TRUE(biasTable->sizeAt(1) == numHeads, 0,
                      "relative_position_bias: biasTable second dimension must equal numHeads");
+        // Relative-position ids (supplied or computed) are clamped into
+        // [0, num_rel_pos - 1] by the helpers (gather-family contract); the
+        // clamp needs at least one table row.
+        REQUIRE_TRUE(biasTable->sizeAt(0) > 0, 0,
+                     "relative_position_bias: biasTable must have at least one relative position row");
+        // The helpers read the table with the output element type.
+        REQUIRE_TRUE(biasTable->dataType() == output->dataType(), 0,
+                     "relative_position_bias: biasTable data type must match the output data type in learned mode");
+        const sd::LongType windowArea = static_cast<sd::LongType>(windowSize) * windowSize;
+        REQUIRE_TRUE(output->rankOf() == 3 && output->sizeAt(0) == numHeads &&
+                         output->sizeAt(1) == windowArea && output->sizeAt(2) == windowArea,
+                     0, "relative_position_bias: output must be [numHeads, windowSize^2, windowSize^2]");
+        if (relativePositionIndex != nullptr) {
+            REQUIRE_TRUE(relativePositionIndex->rankOf() == 2 &&
+                             relativePositionIndex->sizeAt(0) == windowArea &&
+                             relativePositionIndex->sizeAt(1) == windowArea,
+                         0, "relative_position_bias: relativePositionIndex must be [windowSize^2, windowSize^2]");
+            REQUIRE_TRUE(relativePositionIndex->dataType() == sd::DataType::INT32 ||
+                             relativePositionIndex->dataType() == sd::DataType::INT64,
+                         0, "relative_position_bias: relativePositionIndex must be INT32 or INT64");
+        }
     }
 
     // Use helper for CPU/GPU implementation
@@ -90,7 +111,8 @@ DECLARE_TYPES(relative_position_bias) {
     getOpDescriptor()->addTraits(OP_TRAIT_ATTENTION | OP_TRAIT_FULLY_WRITING);
     getOpDescriptor()
         ->setAllowedInputTypes(0, {ALL_FLOATS, ALL_INTS})
-        ->setAllowedInputTypes(1, {ALL_INTS})
+        // Index dtype is dispatched over SD_INDEXING_TYPES (INT32, INT64) in the helpers.
+        ->setAllowedInputTypes(1, {sd::DataType::INT32, sd::DataType::INT64})
         ->setAllowedOutputTypes({ALL_FLOATS});
 }
 

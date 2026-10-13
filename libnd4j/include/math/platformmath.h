@@ -471,6 +471,12 @@ template <typename T>
 SD_INLINE SD_HOST_DEVICE T p_log2(T value);
 
 template <typename T>
+SD_INLINE SD_HOST_DEVICE T p_expm1(T value);
+
+template <typename T>
+SD_INLINE SD_HOST_DEVICE T p_log1p(T value);
+
+template <typename T>
 SD_INLINE SD_HOST_DEVICE T p_floor(T value);
 
 template <typename T>
@@ -845,6 +851,58 @@ SD_INLINE SD_HOST_DEVICE T p_log2(T value) {
    value = static_cast<T>(SD_EPSILON);
  T result = static_cast<T>(log2f(static_cast<float>(value)));
  SD_PRINT_MATH_FUNC("p_log2<T>", value, result,float);
+ return result;
+}
+
+// p_expm1 / p_log1p: the C99 expm1/log1p (std::expm1/std::log1p on the host,
+// the CUDA math library's expm1f/expm1/log1pf/log1p on the device), which stay
+// accurate near 0 where exp(x) - 1 and log(1 + x) cancel. No clamp and no
+// epsilon substitution here: sd_expm1/sd_log1p (templatemath.h) apply the
+// sd_exp/sd_log edge policies. float16/bfloat16 (and the generic fallback)
+// evaluate in float and round once.
+#ifdef HAS_FLOAT32
+template <>
+SD_INLINE SD_HOST_DEVICE float p_expm1(float value) {
+ float result = expm1f(value);
+ SD_PRINT_MATH_FUNC("p_expm1<float>", value, result,float);
+ return result;
+}
+
+template <>
+SD_INLINE SD_HOST_DEVICE float p_log1p(float value) {
+ float result = log1pf(value);
+ SD_PRINT_MATH_FUNC("p_log1p<float>", value, result,float);
+ return result;
+}
+#endif
+
+#ifdef HAS_DOUBLE
+template <>
+SD_INLINE SD_HOST_DEVICE double p_expm1(double value) {
+ double result = expm1(value);
+ SD_PRINT_MATH_FUNC("p_expm1<double>", value, result,double);
+ return result;
+}
+
+template <>
+SD_INLINE SD_HOST_DEVICE double p_log1p(double value) {
+ double result = log1p(value);
+ SD_PRINT_MATH_FUNC("p_log1p<double>", value, result,double);
+ return result;
+}
+#endif
+
+template <typename T>
+SD_INLINE SD_HOST_DEVICE T p_expm1(T value) {
+ T result = static_cast<T>(expm1f(static_cast<float>(value)));
+ SD_PRINT_MATH_FUNC("p_expm1<T>", value, result,T);
+ return result;
+}
+
+template <typename T>
+SD_INLINE SD_HOST_DEVICE T p_log1p(T value) {
+ T result = static_cast<T>(log1pf(static_cast<float>(value)));
+ SD_PRINT_MATH_FUNC("p_log1p<T>", value, result,T);
  return result;
 }
 

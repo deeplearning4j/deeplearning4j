@@ -30,8 +30,10 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.random.custom.RandomExponential;
 import org.nd4j.linalg.api.ops.random.impl.BernoulliDistribution;
 import org.nd4j.linalg.api.ops.random.impl.BinomialDistribution;
+import org.nd4j.linalg.api.ops.random.impl.GammaDistribution;
 import org.nd4j.linalg.api.ops.random.impl.GaussianDistribution;
 import org.nd4j.linalg.api.ops.random.impl.LogNormalDistribution;
+import org.nd4j.linalg.api.ops.random.impl.PoissonDistribution;
 import org.nd4j.linalg.api.ops.random.impl.TruncatedNormalDistribution;
 import org.nd4j.linalg.api.ops.random.impl.UniformDistribution;
 import org.nd4j.linalg.factory.Nd4j;
@@ -100,6 +102,21 @@ public class NDRandom {
   }
 
   /**
+   * Generate a new random INDArray, where values are randomly sampled according to a Gamma distribution
+   * with shape alpha and rate beta (mean alpha / beta, variance alpha / beta^2)
+   *
+   * @param alpha Shape parameter alpha (alpha <= 0 or NaN gives 0)
+   * @param beta Rate parameter beta (beta <= 0 or NaN gives NaN)
+   * @param datatype Data type of the output variable
+   * @param shape Shape of the new random INDArray, as a 1D array (Size: AtLeast(min=0))
+   * @return output Tensor with the given shape where values are randomly sampled according to a %OP_NAME% distribution (NUMERIC type)
+   */
+  public INDArray gamma(double alpha, double beta, DataType datatype, long... shape) {
+    Preconditions.checkArgument(shape.length >= 0, "shape has incorrect size/length. Expected: shape.length >= 0, got %s", shape.length);
+    return Nd4j.exec(new GammaDistribution(alpha, beta, datatype, shape));
+  }
+
+  /**
    * Generate a new random INDArray, where values are randomly sampled according to a Log Normal distribution,
    * i.e., {@code log(x) ~ N(mean, stdev)}
    *
@@ -142,6 +159,20 @@ public class NDRandom {
   public INDArray normalTruncated(double mean, double stddev, DataType datatype, long... shape) {
     Preconditions.checkArgument(shape.length >= 0, "shape has incorrect size/length. Expected: shape.length >= 0, got %s", shape.length);
     return Nd4j.exec(new TruncatedNormalDistribution(mean, stddev, datatype, shape));
+  }
+
+  /**
+   * Generate a new random INDArray, where values are randomly sampled according to a Poisson distribution
+   * with rate lambda. Values are whole numbers stored in the requested data type.
+   *
+   * @param lambda Rate (mean) parameter lambda (lambda <= 0 or NaN gives 0)
+   * @param datatype Data type of the output variable
+   * @param shape Shape of the new random INDArray, as a 1D array (Size: AtLeast(min=0))
+   * @return output Tensor with the given shape where values are randomly sampled according to a %OP_NAME% distribution (NUMERIC type)
+   */
+  public INDArray poisson(double lambda, DataType datatype, long... shape) {
+    Preconditions.checkArgument(shape.length >= 0, "shape has incorrect size/length. Expected: shape.length >= 0, got %s", shape.length);
+    return Nd4j.exec(new PoissonDistribution(lambda, datatype, shape));
   }
 
   /**

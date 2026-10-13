@@ -271,9 +271,13 @@ CUSTOM_OP_IMPL(onnx_multi_head_attention, 3, -1, false, -2, 2) {
       NDArray* pastKeyBSHD = pastKey->permute(permBHSDtoBSHD, false, false);
       NDArray* pastValueBSHD = pastValue->permute(permBHSDtoBSHD, false, false);
 
+      // The slice views keep their unit dims, so they stay rank 4 like the K/V copied into them.
+      // A view that drops them (one past or current token, one KV head, one sequence) no longer
+      // lines up with a [batch, seq, heads, dim] source: the broadcast copy then reads batch row 0
+      // for every sequence.
       std::vector<LongType> pastSliceIdx = {0, batch, 0, pastSeq, 0, numKvHeads, 0, headDim};
-      NDArray* kPastSlice = (*kFinal)(pastSliceIdx);
-      NDArray* vPastSlice = (*vFinal)(pastSliceIdx);
+      NDArray* kPastSlice = (*kFinal)(pastSliceIdx, true);
+      NDArray* vPastSlice = (*vFinal)(pastSliceIdx, true);
       kPastSlice->assign(pastKeyBSHD);
       vPastSlice->assign(pastValueBSHD);
       delete kPastSlice;
@@ -283,8 +287,8 @@ CUSTOM_OP_IMPL(onnx_multi_head_attention, 3, -1, false, -2, 2) {
 
       // Write current K/V to [pastSeq:totalSeqKV] position
       std::vector<LongType> curSliceIdx = {0, batch, pastSeq, totalSeqKV, 0, numKvHeads, 0, headDim};
-      NDArray* kCurSlice = (*kFinal)(curSliceIdx);
-      NDArray* vCurSlice = (*vFinal)(curSliceIdx);
+      NDArray* kCurSlice = (*kFinal)(curSliceIdx, true);
+      NDArray* vCurSlice = (*vFinal)(curSliceIdx, true);
 
       if (kCurSlice->lengthOf() > 0 && kReshaped->lengthOf() > 0) {
         kCurSlice->applyTrueBroadcast(BroadcastOpsTuple::Assign(), kReshaped, kCurSlice, false);
@@ -307,15 +311,16 @@ CUSTOM_OP_IMPL(onnx_multi_head_attention, 3, -1, false, -2, 2) {
       std::vector<LongType> pastSliceIdx = {0, batch, 0, pastSeq, 0, numKvHeads, 0, headDim};
       std::vector<LongType> curSliceIdx = {0, batch, pastSeq, totalSeqKV, 0, numKvHeads, 0, headDim};
 
-      NDArray* kPastSlice = (*kFinal)(pastSliceIdx);
-      NDArray* vPastSlice = (*vFinal)(pastSliceIdx);
+      // Rank-4 views, as in the direct-write branch above.
+      NDArray* kPastSlice = (*kFinal)(pastSliceIdx, true);
+      NDArray* vPastSlice = (*vFinal)(pastSliceIdx, true);
       kPastSlice->assign(pastKeyBSHD);
       vPastSlice->assign(pastValueBSHD);
       delete kPastSlice;
       delete vPastSlice;
 
-      NDArray* kCurSlice = (*kFinal)(curSliceIdx);
-      NDArray* vCurSlice = (*vFinal)(curSliceIdx);
+      NDArray* kCurSlice = (*kFinal)(curSliceIdx, true);
+      NDArray* vCurSlice = (*vFinal)(curSliceIdx, true);
       kCurSlice->assign(kReshaped);
       vCurSlice->assign(vReshaped);
       delete kCurSlice;
@@ -447,6 +452,9 @@ DECLARE_TYPES(onnx_multi_head_attention) {
       ->setAllowedInputTypes(5, {ALL_FLOATS})   // past_value (optional)
       ->setAllowedInputTypes(6, {DataType::INT64})  // cache_position (optional scalar)
       ->setAllowedOutputTypes({ALL_FLOATS})
+      // In-place KV mode (cache_position input 6 wired): past_key/past_value are
+      // written at cache_position directly in their persistent buffers.
+      ->setInPlaceWrittenInputs({4, 5}, 7)
       ;
 }
 

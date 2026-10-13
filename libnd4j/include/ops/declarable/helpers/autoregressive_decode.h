@@ -35,6 +35,7 @@ namespace sd {
 // Forward declaration — full definition in NativeDynamicShapePlan.h
 namespace graph {
 class NativeDynamicShapePlan;
+class RandomGenerator;
 }
 
 namespace ops {
@@ -98,6 +99,11 @@ struct AutoregressiveDecodeConfig {
     NDArray** planOutputs;                      // pre-allocated output pointer array
     int numPlanOutputs;
     void* extInputContext;                      // OpaqueContext* with ext inputs registered (persistent)
+    // Random generator every nested plan execution binds (bindRandomGenerator) before it
+    // runs, so random slots draw from and advance this stream exactly as the eager graph
+    // would. Null: the extInputContext's generator. A plan with live random slots and
+    // neither fails with "plan executed without a bound random generator".
+    graph::RandomGenerator* randomGenerator = nullptr;
 
     // Mutable input indices in the plan's external input array
     int embeddingsExtIdx;       // inputs_embeds

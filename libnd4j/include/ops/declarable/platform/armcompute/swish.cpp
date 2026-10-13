@@ -20,6 +20,7 @@
 
 #include <ops/declarable/OpRegistrator.h>
 #include <ops/declarable/PlatformHelper.h>
+#include <ops/declarable/platform/legacy_transform_edges.h>
 #include <system/platform_boilerplate.h>
 
 #include "armcomputeUtils.h"
@@ -29,51 +30,27 @@ namespace ops {
 namespace platforms {
 
 //////////////////////////////////////////////////////////////////////////
-// Swish: f(x) = x * sigmoid(x) (same as SiLU)
-PLATFORM_IMPL(swish, ENGINE_CPU) {
+// Legacy TRANSFORM_STRICT Swish (43): x * sigmoid(x). ACL SWISH is x / (1 + exp(-a * x)); the
+// slope a is passed explicitly as 1 (ActivationLayerInfo's default a is 0, which would compute
+// x / 2). The native functor recomputes the sd_exp-clamped negative tail (x <= -87), NaN, +-inf
+// and subnormals.
+PLATFORM_TRANSFORM_STRICT_IMPL(Swish, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 
-  auto inInfo = getArmTensorInfo(*input, Arm_DataLayout::UNKNOWN);
-  auto outInfo = getArmTensorInfo(*output, Arm_DataLayout::UNKNOWN);
-
-  Arm_Tensor inTensor, outTensor;
-  inTensor.allocator()->init(inInfo);
-  outTensor.allocator()->init(outInfo);
-
-  // ARM Compute has SWISH activation
-  arm_compute::ActivationLayerInfo activationInfo(
-      arm_compute::ActivationLayerInfo::ActivationFunction::SWISH);
-
-  arm_compute::NEActivationLayer activation;
-  activation.configure(&inTensor, &outTensor, activationInfo);
-
-  if (!input->hasPaddedBuffer() && !inTensor.info()->has_padding()) {
-    inTensor.allocator()->import_memory(input->buffer());
-  } else {
-    inTensor.allocator()->allocate();
-    copyToTensor(*input, inTensor);
-  }
-
-  bool copyOutput = false;
-  if (!output->hasPaddedBuffer() && !outTensor.info()->has_padding()) {
-    outTensor.allocator()->import_memory(output->buffer());
-  } else {
-    outTensor.allocator()->allocate();
-    copyOutput = true;
-  }
-
+  arm_compute::ActivationLayerInfo info(arm_compute::ActivationLayerInfo::ActivationFunction::SWISH, 1.0f);
+  ArmFunction<arm_compute::NEActivationLayer> activation;
+  activation.configure(input, output, Arm_DataLayout::UNKNOWN, info);
   activation.run();
 
-  if (copyOutput) {
-    copyFromTensor(outTensor, *output);
-  }
-
+  legacyedges::fixupEdges<float>(
+      *input, *output, [](float v) { return legacyedges::sigmoidTailTrusted(v, -87.0f); },
+      [](float v) { return simdOps::Swish<float>::op(v, nullptr); });
   return sd::Status::OK;
 }
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(swish, ENGINE_CPU) {
+PLATFORM_TRANSFORM_STRICT_CHECK(Swish, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 
@@ -82,9 +59,10 @@ PLATFORM_CHECK(swish, ENGINE_CPU) {
       req.expectEq(makeInfoVariable(output->dataType(), TYPE_MSG_OUTPUT), DataType::FLOAT32) &&
       req.expectLessEq(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT), arm_compute::MAX_DIMS) &&
       req.expectGreater(makeInfoVariable(input->rankOf(), RANK_MSG_INPUT), 0) &&
+      req.expectGreaterEq(makeInfoVariable(input->lengthOf(), "input#length"), kArmLegacyTranscendentalMinLength) &&
       req.expectEq(makeInfoVariable(input->ordering(), ORDERING_MSG_INPUT), 'c') &&
-      req.expectEq(makeInfoVariable(output->ordering(), ORDERING_MSG_OUTPUT), 'c') &&
       req.expectEq(makeInfoVariable(input->stridesOf()[input->rankOf() - 1], "input#lastStride"), 1) &&
+      req.expectEq(makeInfoVariable(output->ordering(), ORDERING_MSG_OUTPUT), 'c') &&
       req.expectEq(makeInfoVariable(output->stridesOf()[output->rankOf() - 1], "output#lastStride"), 1);
   req.logTheSuccess();
   return req;

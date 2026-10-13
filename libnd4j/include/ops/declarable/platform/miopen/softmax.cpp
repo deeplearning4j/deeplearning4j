@@ -62,10 +62,9 @@ static void softmaxMIOpen(const LaunchContext* context,
     const auto tensor = softmaxTensor(input, dimension);
 
     NDArray::prepareSpecialUse({output}, {input});
-    synchronizeZludaForMIOpen(context);
     checkMIOpenBridge(
         miopen_bridge::softmaxForward(
-            context->getDeviceID(), tensor,
+            context->getDeviceID(), miopenOpStream(context), tensor,
             input->specialBuffer(), output->specialBuffer(), isLog),
         "softmaxForward");
     NDArray::registerSpecialUse({output}, {input});
@@ -130,10 +129,9 @@ static void softmaxBpMIOpen(const LaunchContext* context,
     const auto tensor = softmaxTensor(input, dimension);
 
     NDArray::prepareSpecialUse({gradI}, {input, gradO});
-    synchronizeZludaForMIOpen(context);
     checkMIOpenBridge(
         miopen_bridge::softmaxBackward(
-            context->getDeviceID(), tensor,
+            context->getDeviceID(), miopenOpStream(context), tensor,
             input->specialBuffer(), gradO->specialBuffer(),
             gradI->specialBuffer(), isLog),
         "softmaxBackward");

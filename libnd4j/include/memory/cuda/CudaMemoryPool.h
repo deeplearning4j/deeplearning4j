@@ -32,31 +32,12 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <functional>
+// MemoryPressureEvent / MemoryPressureCallback / FailoverDeviceExclusions are the
+// backend-neutral failover types shared with the Vulkan pool.
+#include <memory/DeviceFailoverTypes.h>
 
 namespace sd {
 namespace memory {
-
-/**
- * Memory pressure event information
- */
-struct SD_LIB_EXPORT MemoryPressureEvent {
-  int requestedDeviceId;           // Device where allocation was requested
-  size_t requestedSize;            // Size of allocation that failed
-  size_t availableMemory;          // Available memory on requested device
-  int alternativeDeviceId;         // Alternative device that has memory (-1 if none)
-  bool isPeerAccessible;           // Whether alternative device is peer-accessible
-  enum class Action {
-    FAIL,           // Fail the allocation
-    FAILOVER,       // Failover to alternative device (if peer)
-    USE_PINNED_HOST // Use pinned host memory
-  } recommendedAction;
-};
-
-/**
- * Callback type for memory pressure events
- * Return true to allow the allocation to proceed, false to fail
- */
-using MemoryPressureCallback = std::function<bool(const MemoryPressureEvent& event)>;
 
 /**
  * CudaMemoryPool - Manages CUDA memory pools for efficient allocation
@@ -77,12 +58,15 @@ class SD_LIB_EXPORT CudaMemoryPool {
    */
   static CudaMemoryPool& getInstance();
 
-  // Copies preserve the supplied stream and wait for stream-ordered allocation
-  // readiness (not subsequent writes). Both endpoints may be interior pointers.
+  // Copies and memsets preserve the supplied stream and wait for stream-ordered
+  // allocation readiness (not subsequent writes). Every pointer may be an interior
+  // pointer; a range that runs past the end of its pool allocation fails with
+  // cudaErrorInvalidValue.
   static cudaError_t memcpyAsync(void* dst, const void* src, size_t bytes,
                                  cudaMemcpyKind kind, cudaStream_t stream);
   static cudaError_t memcpyPeerAsync(void* dst, int dstDevice, const void* src,
                                      int srcDevice, size_t bytes, cudaStream_t stream);
+  static cudaError_t memsetAsync(void* dst, int value, size_t bytes, cudaStream_t stream);
 
   /**
    * Check if peer-to-peer access is enabled between two devices.
@@ -265,6 +249,19 @@ class SD_LIB_EXPORT CudaMemoryPool {
    * @return true if pointer was found in tracked allocations, false otherwise
    */
   bool freePinnedHost(void* ptr);
+
+  /**
+   * Release pinned host memory obtained from cudaHostAlloc outside the pool (NativeOps
+   * mallocHost) without blocking the host on device work. The memory may still be the source
+   * or destination of in-flight async copies on any stream of any device in use, and
+   * cudaFreeHost is synchronous, so the free is deferred: an event is recorded on the legacy
+   * stream of every device in use (every blocking stream publishes to it), and the
+   * cudaFreeHost runs once all of them completed (reaped at pool choke points, forced at
+   * releaseAll). While this thread is capturing a CUDA graph nothing can be recorded on the
+   * legacy stream, so the pointer is parked and gets its events on the next free outside capture.
+   * @return cudaSuccess when the free was queued (or completed)
+   */
+  cudaError_t deferPinnedHostFree(void* ptr);
 
   /**
    * Hand ownership of a pinned host allocation to an external holder (e.g. a
@@ -598,10 +595,14 @@ class SD_LIB_EXPORT CudaMemoryPool {
     int deviceId;
     void* readyEvent;   // cudaEvent_t recorded on the consumer stream
     bool isHostAlloc;   // true → cudaFreeHost, false → cudaFree
+    // Further events that must also complete (deferPinnedHostFree: one per other device in use).
+    std::vector<void*> extraReadyEvents;
   };
   std::vector<DeferredDirectFree> deferredDirectFrees_;
   std::mutex deferredFreeMutex_;
   std::atomic<int> deferredFreeCount_{0};
+  // deferPinnedHostFree calls made while this thread was capturing; guarded by deferredFreeMutex_.
+  std::vector<void*> pinnedHostFreesAwaitingEvents_;
   // Enqueue a deferred free ordered after orderStream's current work; frees
   // immediately (legacy behavior) when no orderable stream exists.
   void deferDirectFree(void* ptr, size_t size, int deviceId, bool isHostAlloc, cudaStream_t orderStream);
@@ -656,9 +657,8 @@ class SD_LIB_EXPORT CudaMemoryPool {
   // Device exclusion list for failover — prevents allocateFailover() from
   // placing memory on these devices. Used to isolate subprocess memory:
   // the staging process excludes device 1 so it never displaces the
-  // embedding subprocess's resident pages.
-  std::unordered_set<int> excludedFailoverDevices_;
-  mutable std::mutex exclusionMutex_;
+  // embedding subprocess's resident pages. Backend-neutral (shared with Vulkan).
+  FailoverDeviceExclusions excludedFailoverDevices_;
 
   // Graph-baked address pins: ptr → {refCount, deviceId, freeRequested}.
   // A pin is PURE PROTECTION: addresses a live segment references (baked into a CUDA

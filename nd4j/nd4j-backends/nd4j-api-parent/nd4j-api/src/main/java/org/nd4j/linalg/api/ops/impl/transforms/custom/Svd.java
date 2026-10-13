@@ -96,6 +96,46 @@ public class Svd extends DynamicCustomOp {
         addIArgument(ArrayUtil.fromBoolean(fullUV), ArrayUtil.fromBoolean(computeUv), switchNum);
     }
 
+    /**
+     * The native op reads its flags as INT_ARG(0) fullUV, INT_ARG(1) calcUV, INT_ARG(2) switchNum and no B_ARG.
+     * An op built from its arguments alone (the framework importers add the i-args to a default-constructed op)
+     * must take the flags from there: computeUv decides how many outputs the op has.
+     */
+    @Override
+    public void configureFromArguments() {
+        if(iArguments.size() > 0)
+            fullUV = iArguments.get(0) != 0;
+        if(iArguments.size() > 1)
+            computeUv = iArguments.get(1) != 0;
+        if(iArguments.size() > 2)
+            switchNum = iArguments.get(2).intValue();
+    }
+
+    @Override
+    public void setPropertiesForFunction(Map<String, Object> properties) {
+        super.setPropertiesForFunction(properties);
+        boolean changed = false;
+        Boolean full = getBooleanFromProperty("fullUV", properties);
+        if(full != null) {
+            fullUV = full;
+            changed = true;
+        }
+        Boolean compute = getBooleanFromProperty(properties.containsKey("calcUV") ? "calcUV" : "computeUv", properties);
+        if(compute != null) {
+            computeUv = compute;
+            changed = true;
+        }
+        Integer switchValue = getIntValueFromProperty("switchNum", properties);
+        if(switchValue != null) {
+            switchNum = switchValue;
+            changed = true;
+        }
+        if(changed) {
+            iArguments.clear();
+            addIArgument(ArrayUtil.fromBoolean(fullUV), ArrayUtil.fromBoolean(computeUv), switchNum);
+        }
+    }
+
     @Override
     public List<SDVariable> doDiff(List<SDVariable> i_v) {
         throw new UnsupportedOperationException("Not supported");

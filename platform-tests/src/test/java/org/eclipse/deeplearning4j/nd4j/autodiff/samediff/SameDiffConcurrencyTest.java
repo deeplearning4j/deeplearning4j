@@ -60,10 +60,29 @@ public class SameDiffConcurrencyTest extends BaseNd4jTestWithBackends {
         Nd4j.getRandom().setSeed(123);
     }
 
+    // Graphs a test shares across its threads, closed once the threads are done; graphs a single
+    // iteration or thread uses are closed where they are used. Closing a graph frees its sessions
+    // and DSP plans. Each CUDA plan holds its own cuBLAS workspace that nothing frees when the
+    // graph is only dropped, so open graphs ran the GPU out of memory part-way through this class.
+    private final List<SameDiff> graphs = new ArrayList<>();
+
     @AfterEach
     public void after() {
-        Nd4j.getNativeOps().enableDebugMode(false);
-        Nd4j.getNativeOps().enableVerboseMode(false);
+        try {
+            for (SameDiff sd : graphs) {
+                sd.close();
+            }
+        } finally {
+            graphs.clear();
+            Nd4j.getNativeOps().enableDebugMode(false);
+            Nd4j.getNativeOps().enableVerboseMode(false);
+        }
+    }
+
+    /** Registers a graph for {@link #after()} to close. Call it from the test thread only. */
+    private SameDiff closeAfterTest(SameDiff sd) {
+        graphs.add(sd);
+        return sd;
     }
 
     /**
@@ -78,7 +97,7 @@ public class SameDiffConcurrencyTest extends BaseNd4jTestWithBackends {
         int nIterationsPerThread = 50;
         int seqLength = 512;
 
-        SameDiff sd = SameDiff.create();
+        SameDiff sd = closeAfterTest(SameDiff.create());
         SDVariable inputIds = sd.placeHolder("input_ids", DataType.LONG, -1, -1);
         SDVariable inputIdsInt32 = inputIds.castTo("input_ids_int32", DataType.INT);
 
@@ -168,24 +187,25 @@ public class SameDiffConcurrencyTest extends BaseNd4jTestWithBackends {
                 try {
                     startLatch.await();
 
-                    SameDiff sd = SameDiff.create();
-                    SDVariable inputIds = sd.placeHolder("input_ids", DataType.LONG, -1, -1);
-                    SDVariable inputIdsInt32 = inputIds.castTo("input_ids_int32", DataType.INT);
+                    try (SameDiff sd = SameDiff.create()) {
+                        SDVariable inputIds = sd.placeHolder("input_ids", DataType.LONG, -1, -1);
+                        SDVariable inputIdsInt32 = inputIds.castTo("input_ids_int32", DataType.INT);
 
-                    for (int iter = 0; iter < 20; iter++) {
-                        int batchSize = (iter % 4) + 1;
-                        INDArray input = Nd4j.zeros(DataType.LONG, batchSize, seqLength);
-                        input.putScalar(0, 0, 101 + threadId);
+                        for (int iter = 0; iter < 20; iter++) {
+                            int batchSize = (iter % 4) + 1;
+                            INDArray input = Nd4j.zeros(DataType.LONG, batchSize, seqLength);
+                            input.putScalar(0, 0, 101 + threadId);
 
-                        Map<String, INDArray> outputs = sd.output(
-                            Collections.singletonMap("input_ids", input), "input_ids_int32");
+                            Map<String, INDArray> outputs = sd.output(
+                                Collections.singletonMap("input_ids", input), "input_ids_int32");
 
-                        INDArray result = outputs.get("input_ids_int32");
-                        assertEquals(DataType.INT, result.dataType());
-                        assertEquals(101 + threadId, result.getInt(0, 0));
+                            INDArray result = outputs.get("input_ids_int32");
+                            assertEquals(DataType.INT, result.dataType());
+                            assertEquals(101 + threadId, result.getInt(0, 0));
 
-                        result.close();
-                        input.close();
+                            result.close();
+                            input.close();
+                        }
                     }
                 } catch (Throwable e) {
                     failed.set(true);
@@ -217,7 +237,7 @@ public class SameDiffConcurrencyTest extends BaseNd4jTestWithBackends {
         int nIterationsPerThread = 25;
         int seqLength = 512;
 
-        SameDiff original = SameDiff.create();
+        SameDiff original = closeAfterTest(SameDiff.create());
         SDVariable inputIds = original.placeHolder("input_ids", DataType.LONG, -1, -1);
         SDVariable attentionMask = original.placeHolder("attention_mask", DataType.LONG, -1, -1);
         SDVariable inputIdsInt32 = inputIds.castTo("input_ids_int32", DataType.INT);
@@ -227,7 +247,7 @@ public class SameDiffConcurrencyTest extends BaseNd4jTestWithBackends {
         tempFile.deleteOnExit();
         original.asFlatFile(tempFile);
 
-        SameDiff loaded = SameDiff.fromFlatFile(tempFile);
+        SameDiff loaded = closeAfterTest(SameDiff.fromFlatFile(tempFile));
 
         CountDownLatch startLatch = new CountDownLatch(1);
         CountDownLatch doneLatch = new CountDownLatch(nThreads);
@@ -298,7 +318,7 @@ public class SameDiffConcurrencyTest extends BaseNd4jTestWithBackends {
         int nIterationsPerThread = 200;
         int seqLength = 512;
 
-        SameDiff sd = SameDiff.create();
+        SameDiff sd = closeAfterTest(SameDiff.create());
         SDVariable inputIds = sd.placeHolder("input_ids", DataType.LONG, -1, -1);
         SDVariable inputIdsInt32 = inputIds.castTo("input_ids_int32", DataType.INT);
 
@@ -355,7 +375,7 @@ public class SameDiffConcurrencyTest extends BaseNd4jTestWithBackends {
         int nThreads = 8;
         int nLoadsPerThread = 10;
 
-        SameDiff original = SameDiff.create();
+        SameDiff original = closeAfterTest(SameDiff.create());
 
         SDVariable input = original.placeHolder("input", DataType.FLOAT, -1, 128);
 
@@ -391,23 +411,23 @@ public class SameDiffConcurrencyTest extends BaseNd4jTestWithBackends {
                     startLatch.await();
 
                     for (int i = 0; i < nLoadsPerThread; i++) {
-                        SameDiff loaded = SameDiff.fromFlatFile(tempFile);
+                        try (SameDiff loaded = SameDiff.fromFlatFile(tempFile)) {
+                            assertNotNull(loaded, "Loaded model should not be null");
+                            assertNotNull(loaded.getVariable("scale"), "Scale constant should exist");
+                            assertNotNull(loaded.getVariable("bias"), "Bias constant should exist");
+                            assertNotNull(loaded.getVariable("epsilon"), "Epsilon constant should exist");
 
-                        assertNotNull(loaded, "Loaded model should not be null");
-                        assertNotNull(loaded.getVariable("scale"), "Scale constant should exist");
-                        assertNotNull(loaded.getVariable("bias"), "Bias constant should exist");
-                        assertNotNull(loaded.getVariable("epsilon"), "Epsilon constant should exist");
+                            INDArray inputData = Nd4j.randn(DataType.FLOAT, 2, 128);
 
-                        INDArray inputData = Nd4j.randn(DataType.FLOAT, 2, 128);
+                            Map<String, INDArray> placeholders = new HashMap<>();
+                            placeholders.put("input", inputData);
 
-                        Map<String, INDArray> placeholders = new HashMap<>();
-                        placeholders.put("input", inputData);
+                            Map<String, INDArray> outputs = loaded.output(placeholders, "output");
+                            assertNotNull(outputs.get("output"), "Output should not be null");
 
-                        Map<String, INDArray> outputs = loaded.output(placeholders, "output");
-                        assertNotNull(outputs.get("output"), "Output should not be null");
-
-                        outputs.get("output").close();
-                        inputData.close();
+                            outputs.get("output").close();
+                            inputData.close();
+                        }
 
                         successCount.incrementAndGet();
 
@@ -451,7 +471,7 @@ public class SameDiffConcurrencyTest extends BaseNd4jTestWithBackends {
         int nThreads = 8;
         int nLoadsPerThread = 5;
 
-        SameDiff original = SameDiff.create();
+        SameDiff original = closeAfterTest(SameDiff.create());
 
         SDVariable input = original.placeHolder("input", DataType.FLOAT, -1, 768);
 
@@ -491,24 +511,24 @@ public class SameDiffConcurrencyTest extends BaseNd4jTestWithBackends {
                     startLatch.await();
 
                     for (int i = 0; i < nLoadsPerThread; i++) {
-                        SameDiff loaded = SameDiff.load(tempFile, true);
+                        try (SameDiff loaded = SameDiff.load(tempFile, true)) {
+                            assertNotNull(loaded.getVariable("dim_0"), "dim_0 should exist");
+                            assertNotNull(loaded.getVariable("dim_1"), "dim_1 should exist");
+                            assertNotNull(loaded.getVariable("ln_eps"), "ln_eps should exist");
+                            assertNotNull(loaded.getVariable("matmul_dim0"), "matmul_dim0 should exist");
+                            assertNotNull(loaded.getVariable("matmul_dim1"), "matmul_dim1 should exist");
 
-                        assertNotNull(loaded.getVariable("dim_0"), "dim_0 should exist");
-                        assertNotNull(loaded.getVariable("dim_1"), "dim_1 should exist");
-                        assertNotNull(loaded.getVariable("ln_eps"), "ln_eps should exist");
-                        assertNotNull(loaded.getVariable("matmul_dim0"), "matmul_dim0 should exist");
-                        assertNotNull(loaded.getVariable("matmul_dim1"), "matmul_dim1 should exist");
+                            INDArray inputData = Nd4j.randn(DataType.FLOAT, 2, 768);
+                            Map<String, INDArray> placeholders = new HashMap<>();
+                            placeholders.put("input", inputData);
 
-                        INDArray inputData = Nd4j.randn(DataType.FLOAT, 2, 768);
-                        Map<String, INDArray> placeholders = new HashMap<>();
-                        placeholders.put("input", inputData);
+                            Map<String, INDArray> outputs = loaded.output(placeholders, "output");
+                            assertNotNull(outputs.get("output"));
+                            assertEquals(DataType.FLOAT, outputs.get("output").dataType());
 
-                        Map<String, INDArray> outputs = loaded.output(placeholders, "output");
-                        assertNotNull(outputs.get("output"));
-                        assertEquals(DataType.FLOAT, outputs.get("output").dataType());
-
-                        outputs.get("output").close();
-                        inputData.close();
+                            outputs.get("output").close();
+                            inputData.close();
+                        }
 
                         successCount.incrementAndGet();
                     }
@@ -616,7 +636,7 @@ public class SameDiffConcurrencyTest extends BaseNd4jTestWithBackends {
         int nThreads = 8;
         int nLoadsPerThread = 10;
 
-        SameDiff original = SameDiff.create();
+        SameDiff original = closeAfterTest(SameDiff.create());
         SDVariable input = original.placeHolder("input", DataType.FLOAT, -1, 256);
 
         SDVariable w1 = original.var("w1", Nd4j.randn(DataType.FLOAT, 256, 512).mul(0.01));
@@ -655,17 +675,17 @@ public class SameDiffConcurrencyTest extends BaseNd4jTestWithBackends {
                     startLatch.await();
 
                     for (int i = 0; i < nLoadsPerThread; i++) {
-                        SameDiff loaded = SameDiff.fromFlatFile(tempFile);
+                        try (SameDiff loaded = SameDiff.fromFlatFile(tempFile)) {
+                            INDArray inputData = Nd4j.randn(DataType.FLOAT, 4, 256);
+                            Map<String, INDArray> placeholders = new HashMap<>();
+                            placeholders.put("input", inputData);
 
-                        INDArray inputData = Nd4j.randn(DataType.FLOAT, 4, 256);
-                        Map<String, INDArray> placeholders = new HashMap<>();
-                        placeholders.put("input", inputData);
+                            Map<String, INDArray> outputs = loaded.output(placeholders, "output");
+                            assertNotNull(outputs.get("output"));
 
-                        Map<String, INDArray> outputs = loaded.output(placeholders, "output");
-                        assertNotNull(outputs.get("output"));
-
-                        outputs.get("output").close();
-                        inputData.close();
+                            outputs.get("output").close();
+                            inputData.close();
+                        }
 
                         if (i % 3 == 0) {
                             Nd4j.getMemoryManager().invokeGc();
@@ -720,25 +740,24 @@ public class SameDiffConcurrencyTest extends BaseNd4jTestWithBackends {
                     startLatch.await();
 
                     for (int i = 0; i < nModelsPerThread; i++) {
-                        SameDiff sd = SameDiff.create();
-                        SDVariable input = sd.placeHolder("input", DataType.FLOAT, -1, 64);
-                        SDVariable w = sd.var("w", Nd4j.randn(DataType.FLOAT, 64, 32).mul(0.1));
-                        SDVariable b = sd.var("b", Nd4j.zeros(DataType.FLOAT, 32));
+                        try (SameDiff sd = SameDiff.create()) {
+                            SDVariable input = sd.placeHolder("input", DataType.FLOAT, -1, 64);
+                            SDVariable w = sd.var("w", Nd4j.randn(DataType.FLOAT, 64, 32).mul(0.1));
+                            SDVariable b = sd.var("b", Nd4j.zeros(DataType.FLOAT, 32));
 
-                        sd.constant("s1", Nd4j.scalar(DataType.INT, threadId));
-                        sd.constant("s2", Nd4j.scalar(DataType.FLOAT, (float) i));
+                            sd.constant("s1", Nd4j.scalar(DataType.INT, threadId));
+                            sd.constant("s2", Nd4j.scalar(DataType.FLOAT, (float) i));
 
-                        SDVariable output = sd.nn.softmax("output", input.mmul(w).add(b), -1);
+                            SDVariable output = sd.nn.softmax("output", input.mmul(w).add(b), -1);
 
-                        INDArray inputData = Nd4j.randn(DataType.FLOAT, 2, 64);
-                        Map<String, INDArray> outputs = sd.output(
-                            Collections.singletonMap("input", inputData), "output");
+                            INDArray inputData = Nd4j.randn(DataType.FLOAT, 2, 64);
+                            Map<String, INDArray> outputs = sd.output(
+                                Collections.singletonMap("input", inputData), "output");
 
-                        assertNotNull(outputs.get("output"));
-                        outputs.get("output").close();
-                        inputData.close();
-
-                        sd = null;
+                            assertNotNull(outputs.get("output"));
+                            outputs.get("output").close();
+                            inputData.close();
+                        }
 
                         successCount.incrementAndGet();
                     }
@@ -1197,7 +1216,7 @@ public class SameDiffConcurrencyTest extends BaseNd4jTestWithBackends {
     public void testRepeatedModelSaveLoadMemoryStress(Nd4jBackend backend) throws Exception {
         File tempFile = new File(System.getProperty("java.io.tmpdir"), "stress_test_model.sdz");
         try {
-            SameDiff sd = SameDiff.create();
+            SameDiff sd = closeAfterTest(SameDiff.create());
             INDArray input = Nd4j.randn(DataType.FLOAT, 16, 128);
             INDArray w1 = Nd4j.randn(DataType.FLOAT, 128, 256);
             INDArray w2 = Nd4j.randn(DataType.FLOAT, 256, 128);
@@ -1225,11 +1244,12 @@ public class SameDiffConcurrencyTest extends BaseNd4jTestWithBackends {
             sd.save(tempFile, true);
 
             for (int i = 0; i < 10; i++) {
-                SameDiff loaded = SameDiff.load(tempFile, true);
-                INDArray result = loaded.output(placeholders, "output").get("output");
-                assertNotNull(result);
-                assertEquals(16, result.shape()[0]);
-                assertEquals(64, result.shape()[1]);
+                try (SameDiff loaded = SameDiff.load(tempFile, true)) {
+                    INDArray result = loaded.output(placeholders, "output").get("output");
+                    assertNotNull(result);
+                    assertEquals(16, result.shape()[0]);
+                    assertEquals(64, result.shape()[1]);
+                }
 
                 if (i % 3 == 0) {
                     System.gc();
@@ -1248,7 +1268,7 @@ public class SameDiffConcurrencyTest extends BaseNd4jTestWithBackends {
     public void testConcurrentModelLoadingMemoryStress(Nd4jBackend backend) throws Exception {
         File tempFile = new File(System.getProperty("java.io.tmpdir"), "concurrent_stress_model.sdz");
         try {
-            SameDiff sd = SameDiff.create();
+            SameDiff sd = closeAfterTest(SameDiff.create());
             INDArray w = Nd4j.randn(DataType.FLOAT, 64, 64);
             SDVariable input = sd.placeHolder("input", DataType.FLOAT, -1, 64);
             SDVariable weight = sd.var("weight", w);
@@ -1259,20 +1279,23 @@ public class SameDiffConcurrencyTest extends BaseNd4jTestWithBackends {
             int numThreads = 4;
             int loadsPerThread = 5;
             Thread[] threads = new Thread[numThreads];
-            Exception[] errors = new Exception[numThreads];
+            Throwable[] errors = new Throwable[numThreads];
 
             for (int t = 0; t < numThreads; t++) {
                 final int threadId = t;
                 threads[t] = new Thread(() -> {
                     try {
                         for (int i = 0; i < loadsPerThread; i++) {
-                            SameDiff loaded = SameDiff.load(tempFile, true);
-                            Map<String, INDArray> ph = new HashMap<>();
-                            ph.put("input", Nd4j.randn(DataType.FLOAT, 8, 64));
-                            INDArray result = loaded.output(ph, "output").get("output");
-                            assertNotNull(result);
+                            try (SameDiff loaded = SameDiff.load(tempFile, true)) {
+                                Map<String, INDArray> ph = new HashMap<>();
+                                ph.put("input", Nd4j.randn(DataType.FLOAT, 8, 64));
+                                INDArray result = loaded.output(ph, "output").get("output");
+                                assertNotNull(result);
+                            }
                         }
-                    } catch (Exception e) {
+                    } catch (Throwable e) {
+                        // Throwable, not Exception: a failed assertion is an Error, and catching
+                        // only Exception let it end the thread without failing the test.
                         errors[threadId] = e;
                     }
                 });
@@ -1285,7 +1308,7 @@ public class SameDiffConcurrencyTest extends BaseNd4jTestWithBackends {
 
             for (int t = 0; t < numThreads; t++) {
                 if (errors[t] != null) {
-                    throw errors[t];
+                    throw new RuntimeException("Load thread " + t + " failed", errors[t]);
                 }
             }
         } finally {
@@ -1308,7 +1331,7 @@ public class SameDiffConcurrencyTest extends BaseNd4jTestWithBackends {
                 "BGE model not found at: " + modelFile.getAbsolutePath());
 
         log.info("Loading BGE model from: {}", modelFile.getAbsolutePath());
-        SameDiff sharedModel = SDZSerializer.load(modelFile, true);
+        SameDiff sharedModel = closeAfterTest(SDZSerializer.load(modelFile, true));
         log.info("Model loaded. Inputs: {}, Outputs: {}", sharedModel.inputs(), sharedModel.outputs());
 
         int seqLength = 512;
@@ -1422,6 +1445,11 @@ public class SameDiffConcurrencyTest extends BaseNd4jTestWithBackends {
 
         startLatch.countDown();
         boolean completed = doneLatch.await(300, TimeUnit.SECONDS);
+        if (!completed) {
+            // Threads still running inference on the shared graph would lose memory they are
+            // using if after() closed it. Leave it open; the assertion below fails the test.
+            graphs.remove(sharedModel);
+        }
 
         assertTrue(completed, "All threads should complete within timeout");
 
@@ -1448,8 +1476,7 @@ public class SameDiffConcurrencyTest extends BaseNd4jTestWithBackends {
         int seqLength = 512;
 
         log.info("Testing single load + inference first...");
-        {
-            SameDiff model = SDZSerializer.load(modelFile, true);
+        try (SameDiff model = SDZSerializer.load(modelFile, true)) {
             assertNotNull(model, "Loaded model should not be null");
             log.info("Model loaded. Inputs: {}, Outputs: {}", model.inputs(), model.outputs());
 
@@ -1476,9 +1503,8 @@ public class SameDiffConcurrencyTest extends BaseNd4jTestWithBackends {
             for (INDArray output : outputs.values()) {
                 output.close();
             }
-            model = null;
-            Nd4j.getMemoryManager().invokeGc();
         }
+        Nd4j.getMemoryManager().invokeGc();
 
         int nThreads = 2;
         int nLoadsPerThread = 2;
@@ -1501,33 +1527,32 @@ public class SameDiffConcurrencyTest extends BaseNd4jTestWithBackends {
                     for (int i = 0; i < nLoadsPerThread; i++) {
                         log.info("Thread {} starting load {}/{}", threadId, i + 1, nLoadsPerThread);
 
-                        SameDiff model = SDZSerializer.load(modelFile, true);
-                        assertNotNull(model, "Loaded model should not be null");
+                        try (SameDiff model = SDZSerializer.load(modelFile, true)) {
+                            assertNotNull(model, "Loaded model should not be null");
 
-                        Map<String, INDArray> inputMap = new HashMap<>();
-                        for (String inputName : model.inputs()) {
-                            INDArray input = Nd4j.zeros(org.nd4j.linalg.api.buffer.DataType.INT64, 1, finalSeqLength);
-                            if (inputName.toLowerCase().contains("input_id")) {
-                                input.putScalar(0, 0, 101);
-                                input.putScalar(0, 1, 102);
-                            } else if (inputName.toLowerCase().contains("attention") || inputName.toLowerCase().contains("mask")) {
-                                input.putScalar(0, 0, 1);
-                                input.putScalar(0, 1, 1);
+                            Map<String, INDArray> inputMap = new HashMap<>();
+                            for (String inputName : model.inputs()) {
+                                INDArray input = Nd4j.zeros(org.nd4j.linalg.api.buffer.DataType.INT64, 1, finalSeqLength);
+                                if (inputName.toLowerCase().contains("input_id")) {
+                                    input.putScalar(0, 0, 101);
+                                    input.putScalar(0, 1, 102);
+                                } else if (inputName.toLowerCase().contains("attention") || inputName.toLowerCase().contains("mask")) {
+                                    input.putScalar(0, 0, 1);
+                                    input.putScalar(0, 1, 1);
+                                }
+                                inputMap.put(inputName, input);
                             }
-                            inputMap.put(inputName, input);
-                        }
 
-                        Map<String, INDArray> outputs = model.output(inputMap, model.outputs());
-                        assertFalse(outputs.isEmpty(), "Should have outputs");
+                            Map<String, INDArray> outputs = model.output(inputMap, model.outputs());
+                            assertFalse(outputs.isEmpty(), "Should have outputs");
 
-                        for (INDArray input : inputMap.values()) {
-                            input.close();
+                            for (INDArray input : inputMap.values()) {
+                                input.close();
+                            }
+                            for (INDArray output : outputs.values()) {
+                                output.close();
+                            }
                         }
-                        for (INDArray output : outputs.values()) {
-                            output.close();
-                        }
-
-                        model = null;
 
                         Nd4j.getMemoryManager().invokeGc();
 
@@ -1599,16 +1624,17 @@ public class SameDiffConcurrencyTest extends BaseNd4jTestWithBackends {
                                 break;
                             }
                             case 2: {
-                                SameDiff sd = SameDiff.create();
-                                SDVariable in = sd.placeHolder("in", DataType.FLOAT, -1, 64);
-                                SDVariable w = sd.var("w", Nd4j.randn(DataType.FLOAT, 64, 32));
-                                SDVariable out = sd.mmul("out", in, w);
-                                INDArray input = Nd4j.randn(DataType.FLOAT, 4, 64);
-                                Map<String, INDArray> ph = new HashMap<>();
-                                ph.put("in", input);
-                                INDArray result = sd.output(ph, "out").get("out");
-                                result.close();
-                                input.close();
+                                try (SameDiff sd = SameDiff.create()) {
+                                    SDVariable in = sd.placeHolder("in", DataType.FLOAT, -1, 64);
+                                    SDVariable w = sd.var("w", Nd4j.randn(DataType.FLOAT, 64, 32));
+                                    SDVariable out = sd.mmul("out", in, w);
+                                    INDArray input = Nd4j.randn(DataType.FLOAT, 4, 64);
+                                    Map<String, INDArray> ph = new HashMap<>();
+                                    ph.put("in", input);
+                                    INDArray result = sd.output(ph, "out").get("out");
+                                    result.close();
+                                    input.close();
+                                }
                                 break;
                             }
                             case 3: {

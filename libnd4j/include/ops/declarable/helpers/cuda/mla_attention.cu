@@ -232,6 +232,8 @@ void mlaAttention(
 
     NDArray::prepareSpecialUse({output}, {query, latentKVCache, kvDownProj, ropeCache});
 
+    // The header defaults the context to nullptr: resolve it, never dereference a null stream.
+    if (context == nullptr) context = LaunchContext::defaultContext();
     auto stream = context->getCudaStream();
     auto dtype = query->dataType();
 

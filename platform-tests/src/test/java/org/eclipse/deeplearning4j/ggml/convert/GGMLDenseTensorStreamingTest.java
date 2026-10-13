@@ -5,7 +5,6 @@ package org.eclipse.deeplearning4j.ggml.convert;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.nd4j.autodiff.samediff.serde.ModelLoadingContext;
 import org.nd4j.ggml.convert.ConversionOptions;
 import org.nd4j.ggml.convert.GGMLToSameDiffConverter;
 import org.nd4j.ggml.format.GGMLDataType;
@@ -18,8 +17,6 @@ import org.nd4j.linalg.factory.Nd4j;
 
 import java.io.File;
 import java.io.IOException;
-import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Path;
@@ -199,7 +196,6 @@ class GGMLDenseTensorStreamingTest {
         return file;
     }
 
-    @SuppressWarnings("unchecked")
     private static INDArray loadOne(GGUFReader reader, DataType target) throws Exception {
         GGMLTensorInfo info = reader.getMetadata().getTensors().stream()
                 .filter(t -> TENSOR_NAME.equals(t.getName())).findFirst().orElseThrow();
@@ -208,23 +204,8 @@ class GGMLDenseTensorStreamingTest {
                 .architectureOverride("generic")
                 .quantizationMode(ConversionOptions.QuantizationMode.DEQUANTIZE_TO_FLOAT32)
                 .targetDataType(target).build();
-        Method method = GGMLToSameDiffConverter.class.getDeclaredMethod("loadWeightsFromGGUF",
-                GGUFReader.class, List.class, ModelLoadingContext.class);
-        method.setAccessible(true);
-        Map<String, INDArray> weights;
-        try {
-            weights = (Map<String, INDArray>) method.invoke(new GGMLToSameDiffConverter(options),
-                    reader, Collections.singletonList(info), null);
-        } catch (InvocationTargetException failure) {
-            Throwable cause = failure.getCause();
-            if (cause instanceof Exception) {
-                throw (Exception) cause;
-            }
-            if (cause instanceof Error) {
-                throw (Error) cause;
-            }
-            throw failure;
-        }
+        Map<String, INDArray> weights = new GGMLToSameDiffConverter(options)
+                .loadWeightsFromGGUF(reader, Collections.singletonList(info), null);
         if (weights.size() != 1 || weights.get(TENSOR_NAME) == null) {
             for (INDArray value : weights.values()) {
                 if (value != null) {

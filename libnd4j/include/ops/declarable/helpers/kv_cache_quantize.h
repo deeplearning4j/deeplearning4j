@@ -55,11 +55,35 @@ SD_LIB_HIDDEN void kvCacheQuantize(
     LaunchContext* context = nullptr);
 
 SD_LIB_HIDDEN void kvCacheDequantize(
-    NDArray* quantized,   // quantized data, same shape as output
-    NDArray* scales,      // FLOAT32 per-row scales, numRows elements
+    NDArray* quantized,   // quantized data, same shape as output, or [..., rowLen + 4] row-inline
+    NDArray* scales,      // FLOAT32 per-row scales, numRows elements; nullptr = row-inline
     NDArray* output,      // float output [..., rowLen]
     int quantFormat,
     LaunchContext* context = nullptr);
+
+// Row-inline dequantize contract (scales == nullptr), checked identically by the CPU and CUDA
+// kvCacheDequantize: INT8/FP8 only; quantized has output's rank and leading dimensions, a last
+// dimension of rowLen + 4 and a unit last-dimension stride, so each row's scale bytes follow its
+// rowLen values exactly as kvCacheQuantize writes them.
+inline void kvValidateRowInlineDequantize(NDArray* quantized, NDArray* output, int quantFormat) {
+    if (static_cast<KVQuantFormat>(quantFormat) == KVQuantFormat::INT4) {
+        THROW_EXCEPTION("kvCacheDequantize: row-inline scale mode supports INT8/FP8 only, not INT4");
+    }
+    if (quantized->rankOf() != output->rankOf() || output->rankOf() < 1) {
+        THROW_EXCEPTION("kvCacheDequantize: row-inline quantized data must have the output's rank (>= 1)");
+    }
+    for (int dim = 0; dim < output->rankOf() - 1; ++dim) {
+        if (quantized->sizeAt(dim) != output->sizeAt(dim)) {
+            THROW_EXCEPTION("kvCacheDequantize: row-inline quantized data must share the output's leading dimensions");
+        }
+    }
+    if (quantized->sizeAt(-1) != output->sizeAt(-1) + 4) {
+        THROW_EXCEPTION("kvCacheDequantize: row-inline quantized rows must be rowLen + 4 elements");
+    }
+    if (quantized->lengthOf() > 0 && quantized->strideAt(-1) != 1) {
+        THROW_EXCEPTION("kvCacheDequantize: row-inline quantized data must have a unit last-dimension stride");
+    }
+}
 
 // Offset of row `row`'s scale: the C-order element `row` of the scales array, through its strides.
 SD_HOST_DEVICE SD_INLINE LongType kvRowScaleOffset(const LongType* scalesShapeInfo, const LongType row) {

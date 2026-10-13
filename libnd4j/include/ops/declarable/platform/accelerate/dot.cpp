@@ -17,14 +17,35 @@
  ******************************************************************************/
 
 //
-// Apple Accelerate framework - Dot product implementation
-// Uses vecLib BLAS cblas_sdot/cblas_ddot for optimized dot product
+// Apple Accelerate framework - legacy reduce3 Dot (legacy_ops.h REDUCE3_OPS (3, Dot)),
+// reached from NativeOpExecutioner::execReduce3Scalar via
+// OpRegistrator::tryInvokeHelperLegacyReduce3. There is no declarable op named
+// "dot"; the only dot product in the op set is this legacy reduce3 functor
+// (ops.h: DECLARE_DISTANCE_OP_WITH_BOOL_SUPPORT(Dot, ..., d1 * d2, 0.0f)).
+//
+// Native Reduce3<X, X>::execScalar (loops/cpu/reduce3.hpp) splits [0, n) with
+// samediff::Threads::parallel_for(func, 0, n, 1, min(64, env_maxThreads())),
+// sums x[i] * y[i] serially in Z inside each chunk (a loop-carried dependency the
+// compiler may not reassociate), then merges the chunk partials serially in
+// thread order starting from 0. This helper keeps that chunking and that merge
+// and replaces only the per-chunk serial loop with cblas_sdot/cblas_ddot (vecLib,
+// multi-lane SIMD accumulation in the same precision), so it differs from native
+// only by in-chunk summation order: the same rounding spread native itself shows
+// across env_maxThreads values.
+//
+// Perf: the helper preempts native whenever its CHECK passes. Both split the array
+// over the same threads, so the saving per call is (native serial add chain, ~1 ns
+// per element, minus SIMD cblas, ~0.1 ns) times the elements of ONE chunk, against
+// a fixed dispatch cost of about 1-2 us. The CHECK therefore admits only chunks of
+// at least kAccelerateDotMinElementsPerThread elements (accelerateUtils.h).
+// PlatformLegacyHelperPerfTests measures it against native on an Accelerate build.
 //
 
-#include <ops/declarable/PlatformHelper.h>
+#include <execution/Threads.h>
 #include <ops/declarable/OpRegistrator.h>
+#include <ops/declarable/PlatformHelper.h>
+#include <system/env_functions.h>
 #include <system/platform_boilerplate.h>
-#include <helpers/MmulHelper.h>
 
 #include "accelerateUtils.h"
 
@@ -34,59 +55,64 @@ namespace sd {
 namespace ops {
 namespace platforms {
 
-PLATFORM_IMPL(dot, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto y = INPUT_VARIABLE(1);
-    auto z = OUTPUT_VARIABLE(0);
+template <typename T>
+static T chunkDot(const T* x, const T* y, int n);
 
-    // Validate inputs are vectors (1D arrays)
-    REQUIRE_TRUE(x->rankOf() == 1 && y->rankOf() == 1, 0,
-                 "DOT ACCELERATE: both inputs must be 1D vectors, got ranks %i and %i",
-                 x->rankOf(), y->rankOf());
-    REQUIRE_TRUE(x->lengthOf() == y->lengthOf(), 0,
-                 "DOT ACCELERATE: vectors must have equal length, got %lld and %lld",
-                 x->lengthOf(), y->lengthOf());
-
-    const auto n = static_cast<int>(x->lengthOf());
-    const int incX = 1;
-    const int incY = 1;
-
-    if (x->dataType() == DataType::FLOAT32) {
-        float result = cblas_sdot(n,
-                                   x->bufferAsT<float>(), incX,
-                                   y->bufferAsT<float>(), incY);
-        z->p(0, result);
-    } else if (x->dataType() == DataType::DOUBLE) {
-        double result = cblas_ddot(n,
-                                    x->bufferAsT<double>(), incX,
-                                    y->bufferAsT<double>(), incY);
-        z->p(0, result);
-    }
-
-    return Status::OK;
+template <>
+float chunkDot<float>(const float* x, const float* y, int n) {
+  return cblas_sdot(n, x, 1, y, 1);
 }
 
-PLATFORM_CHECK(dot, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto y = INPUT_VARIABLE(1);
+template <>
+double chunkDot<double>(const double* x, const double* y, int n) {
+  return cblas_ddot(n, x, 1, y, 1);
+}
 
-    Requirements reqs("DOT ACCELERATE");
-    // Check Accelerate requirements
-    accelerateUtils::checkAccelerateRequirements(reqs, block, x, nullptr);
+template <typename T>
+static void accelerateDot(const T* x, const T* y, T* z, LongType length) {
+  // Same partition and merge as native Reduce3::execScalar.
+  T partials[64];
+  int maxThreads = sd::math::sd_min<int>(64, sd::env_maxThreads());
+  for (int e = 0; e < maxThreads; e++) partials[e] = static_cast<T>(0);
+  auto func = PRAGMA_THREADS_FOR {
+    // Admission bounds length by INT_MAX, so every chunk fits cblas's int count.
+    partials[thread_id] = chunkDot<T>(x + start, y + start, static_cast<int>(stop - start));
+  };
+  maxThreads = samediff::Threads::parallel_for(func, 0, length, 1, maxThreads);
+  T result = static_cast<T>(0);
+  for (int e = 0; e < maxThreads; e++) result = result + partials[e];
+  z[0] = result;
+}
 
-    // Must be 1D vectors
-    reqs.expectTrue(x->rankOf() == 1, RANK_MSG_INPUT0);
-    reqs.expectTrue(y->rankOf() == 1, RANK_MSG_INPUT1);
+PLATFORM_REDUCE3_IMPL(Dot, ENGINE_ACCELERATE) {
+  auto x = INPUT_VARIABLE(0);
+  auto y = INPUT_VARIABLE(1);
+  auto z = OUTPUT_VARIABLE(0);
 
-    // Both arrays must be contiguous
-    reqs.expectTrue(accelerateUtils::isContiguous(*x), EWS_MSG_INPUT0);
-    reqs.expectTrue(accelerateUtils::isContiguous(*y), EWS_MSG_INPUT1);
+  if (x->dataType() == DataType::FLOAT32) {
+    accelerateDot<float>(x->bufferAsT<float>(), y->bufferAsT<float>(), z->bufferAsT<float>(), x->lengthOf());
+  } else {
+    accelerateDot<double>(x->bufferAsT<double>(), y->bufferAsT<double>(), z->bufferAsT<double>(), x->lengthOf());
+  }
+  return Status::OK;
+}
 
-    // Same supported data types
-    reqs.expectTrue(accelerateUtils::isAccelerateSupported(x->dataType()), TYPE_MSG_INPUT0);
-    reqs.expectTrue(x->dataType() == y->dataType(), "Inputs must have same data type");
-
-    return reqs.ok();
+PLATFORM_REDUCE3_CHECK(Dot, ENGINE_ACCELERATE) {
+  // tryInvokeHelperLegacyReduce3 already proved: host buffers; FLOAT32/DOUBLE x, y, z
+  // of one dtype; x and y packed with the same shape and order; non-empty; length
+  // <= INT_MAX; scalar z disjoint from x and y. The vendor gate and the work
+  // threshold remain: each native chunk must be long enough for cblas to win.
+  auto x = INPUT_VARIABLE(0);
+  auto z = OUTPUT_VARIABLE(0);
+  Requirements reqs("DOT ACCELERATE");
+  accelerateUtils::checkAccelerateRequirements(reqs, block, x, z);
+  reqs.expectTrue(accelerateUtils::isAccelerateSupported(x->dataType()), TYPE_MSG_INPUT0);
+  reqs.expectGreaterEq(
+      makeInfoVariable(accelerateElementsPerNativeThread(x->lengthOf(), sd::math::sd_min<int>(64, sd::env_maxThreads())),
+                       "elementsPerNativeChunk"),
+      kAccelerateDotMinElementsPerThread);
+  reqs.logTheSuccess();
+  return reqs;
 }
 
 }  // namespace platforms

@@ -103,7 +103,7 @@ inline bool isFeatureSupported(const char* featureName) {
 
     // Check for oneDNN support (Intel DNN library)
     if (std::strcmp(featureName, "onednn") == 0 || std::strcmp(featureName, "ONEDNN") == 0) {
-#if defined(HAVE_ONEDNN) && defined(ZLUDA_USE_ONEDNN)
+#if defined(HAVE_ONEDNN) && HAVE_ONEDNN && defined(ZLUDA_USE_ONEDNN)
         return true;
 #else
         return false;

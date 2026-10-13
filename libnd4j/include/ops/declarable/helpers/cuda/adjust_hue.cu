@@ -95,7 +95,6 @@ void adjustHue(LaunchContext* context, NDArray* input, NDArray* deltaScalarArr, 
   const int blocksPerGrid = (numOfTads + threadsPerBlock - 1) / threadsPerBlock;
 
   dim3 adjustDims = getAdjustDims(numOfTads);
-  PointersManager manager(context, "adjustHue");
 
   NDArray::prepareSpecialUse({output}, {input, deltaScalarArr});
   BUILD_SINGLE_SELECTOR(input->dataType(), adjustHueCudaLauncher,
@@ -104,8 +103,6 @@ void adjustHue(LaunchContext* context, NDArray* input, NDArray* deltaScalarArr, 
                          output->specialShapeInfo(), packZ->platformOffsets(), numOfTads, deltaScalarArr, dimC),
                         SD_FLOAT_TYPES);
   NDArray::registerSpecialUse({output}, {input, deltaScalarArr});
-
-  manager.synchronize();
 }
 
 }  // namespace helpers

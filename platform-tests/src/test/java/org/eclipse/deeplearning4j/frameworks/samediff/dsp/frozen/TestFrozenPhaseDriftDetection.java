@@ -43,13 +43,14 @@ import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.NDArrayIndex;
 import org.nd4j.nativeblas.OpaqueDataBuffer;
 
-import java.lang.reflect.Field;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -314,7 +315,7 @@ public class TestFrozenPhaseDriftDetection {
         long addr2 = shapeInfo2.addressPointer().address();
         log.info("Shape info pointer for arr1: 0x{}", Long.toHexString(addr1));
         log.info("Shape info pointer for arr2: 0x{}", Long.toHexString(addr2));
-        org.junit.jupiter.api.Assertions.assertEquals(addr1, addr2,
+        assertEquals(addr1, addr2,
                 "Arrays with same shape must share a ConstantShapeHelper shape info pointer " +
                 "(different pointer would cause C++ BufferPointerSnapshot drift detection to fire)");
 
@@ -359,7 +360,7 @@ public class TestFrozenPhaseDriftDetection {
 
         // Output slots from frozen plan must have zero offset (they are fresh allocations).
         long slotOffset = outputSlots[targetSlot].offset();
-        org.junit.jupiter.api.Assertions.assertEquals(0L, slotOffset,
+        assertEquals(0L, slotOffset,
                 "Frozen output slot must have offset=0 (non-view contiguous allocation)");
 
         // Create a large base array and take a row-view to obtain a non-zero offset.
@@ -371,7 +372,7 @@ public class TestFrozenPhaseDriftDetection {
         log.info("rowView.offset() = {}, shape = {}", viewOffset, Arrays.toString(rowView.shape()));
         assertTrue(viewOffset > 0,
                 "View obtained via NDArrayIndex.interval must have positive offset (got " + viewOffset + ")");
-        org.junit.jupiter.api.Assertions.assertArrayEquals(new long[]{BATCH, IN_DIM}, rowView.shape(),
+        assertArrayEquals(new long[]{BATCH, IN_DIM}, rowView.shape(),
                 "View shape must match placeholder shape");
 
         // Use the view as the placeholder input. The plan detects shape identity via
@@ -384,8 +385,12 @@ public class TestFrozenPhaseDriftDetection {
         assertNotNull(out.get("out"), "Output must be non-null after view-based placeholder input");
 
         // Verify the plan's output slot still has zero offset after execution with view input.
-        long slotOffsetAfter = outputSlots[targetSlot].offset();
-        org.junit.jupiter.api.Assertions.assertEquals(0L, slotOffsetAfter,
+        // Re-read the slots: the accessor returns a snapshot, and execution republishes slot arrays.
+        INDArray[] slotsAfter = getOutputSlots(dspExec);
+        assertNotNull(slotsAfter, "Output slots must remain available after view-input execution");
+        assertNotNull(slotsAfter[targetSlot], "Output slot " + targetSlot + " must remain populated");
+        long slotOffsetAfter = slotsAfter[targetSlot].offset();
+        assertEquals(0L, slotOffsetAfter,
                 "Frozen output slot offset must remain 0 after view-input execution");
     }
 
@@ -452,7 +457,7 @@ public class TestFrozenPhaseDriftDetection {
         Map<String, INDArray> restored = assertDoesNotThrow(() -> sd.output(ph, "out"),
                 "After shape change, original-batch execution must succeed");
         assertNotNull(restored.get("out"), "Output must be non-null after restoring original batch");
-        org.junit.jupiter.api.Assertions.assertEquals(originalLength, restored.get("out").length(),
+        assertEquals(originalLength, restored.get("out").length(),
                 "Output length must match original after restoring original batch size");
     }
 
@@ -540,11 +545,11 @@ public class TestFrozenPhaseDriftDetection {
             }
 
             // Verify the stub topology recorded the device topology correctly.
-            org.junit.jupiter.api.Assertions.assertTrue(dmm.isMemorySimulationEnabled(),
+            assertTrue(dmm.isMemorySimulationEnabled(),
                     "Stub topology must enable memory simulation");
-            org.junit.jupiter.api.Assertions.assertNotNull(dmm.getStubContextProvider(),
+            assertNotNull(dmm.getStubContextProvider(),
                     "Stub context provider must be set after configureStubTopology");
-            org.junit.jupiter.api.Assertions.assertEquals(2, dmm.getStubContextProvider().getDeviceCount(),
+            assertEquals(2, dmm.getStubContextProvider().getDeviceCount(),
                     "Stub topology must register 2 stub devices");
 
         } finally {
@@ -643,74 +648,36 @@ public class TestFrozenPhaseDriftDetection {
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
-    // Reflection helpers for internal state access
+    // Public-API helpers for internal state access
     // ═══════════════════════════════════════════════════════════════════════════
 
+    /** DSP executor of the current thread's inference session (the session output() used). */
     private DynamicShapePlanExecutor getDspExecutor() {
-        try {
-            long threadId = Thread.currentThread().getId();
-            Field sessionsField = SameDiff.class.getDeclaredField("sessions");
-            sessionsField.setAccessible(true);
-            @SuppressWarnings("unchecked")
-            Map<Long, InferenceSession> sessions = (Map<Long, InferenceSession>) sessionsField.get(sd);
-            if (sessions == null) return null;
-            InferenceSession session = sessions.get(threadId);
-            if (session == null) return null;
-            return session.getDynamicShapePlanExecutor();
-        } catch (Exception e) {
-            log.warn("Could not access DSP executor via reflection: {}", e.getMessage());
-            return null;
-        }
+        InferenceSession session = sd.getOrCreateSession();
+        return session == null ? null : session.getDynamicShapePlanExecutor();
     }
 
+    /**
+     * Snapshot of the executor's Java-side output slots. The Java array is introspection-only
+     * (the native plan keeps its own slots), so mutating entries of this copy has the same
+     * execution effect as mutating the executor's array: none.
+     */
     private INDArray[] getOutputSlots(DynamicShapePlanExecutor executor) {
-        try {
-            Field slotsField = DynamicShapePlanExecutor.class.getDeclaredField("outputSlots");
-            slotsField.setAccessible(true);
-            return (INDArray[]) slotsField.get(executor);
-        } catch (Exception e) {
-            log.warn("Could not access outputSlots via reflection: {}", e.getMessage());
-            return null;
-        }
+        return executor == null ? null : executor.getOutputSlotsSnapshot();
     }
 
     private OpaqueDataBuffer getOpaqueDataBuffer(DataBuffer db) {
         try {
-            Field opaqueField = findFieldInHierarchy(db.getClass(), "opaqueDataBuffer");
-            if (opaqueField == null) {
-                opaqueField = findFieldInHierarchy(db.getClass(), "ptrDataBuffer");
-            }
-            if (opaqueField == null) {
-                log.warn("Cannot find OpaqueDataBuffer field in {}", db.getClass().getName());
-                return null;
-            }
-            opaqueField.setAccessible(true);
-            return (OpaqueDataBuffer) opaqueField.get(db);
-        } catch (Exception e) {
+            return db.opaqueBuffer();
+        } catch (IllegalStateException e) {
             log.warn("Could not access OpaqueDataBuffer: {}", e.getMessage());
             return null;
         }
     }
 
-    private void setDataBuffer(INDArray arr, DataBuffer newBuf) throws Exception {
-        Field dataField = findFieldInHierarchy(arr.getClass(), "data");
-        if (dataField == null) {
-            throw new IllegalStateException("Cannot find 'data' field on " + arr.getClass().getName());
-        }
-        dataField.setAccessible(true);
-        dataField.set(arr, newBuf);
-    }
-
-    private static Field findFieldInHierarchy(Class<?> clazz, String fieldName) {
-        Class<?> current = clazz;
-        while (current != null) {
-            try {
-                return current.getDeclaredField(fieldName);
-            } catch (NoSuchFieldException e) {
-                current = current.getSuperclass();
-            }
-        }
-        return null;
+    /** Swap the array's DataBuffer through the public INDArray API. */
+    private void setDataBuffer(INDArray arr, DataBuffer newBuf) {
+        arr.setData(newBuf);
     }
 
     private static int findFirstNonNullSlot(INDArray[] slots) {

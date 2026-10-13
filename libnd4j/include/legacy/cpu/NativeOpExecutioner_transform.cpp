@@ -17,6 +17,7 @@
 
 #include <execution/Threads.h>
 #include <legacy/NativeOpExecutioner.h>
+#include <ops/declarable/OpRegistrator.h>
 #include <loops/transform_any.h>
 #include <loops/transform_bool.h>
 #include <loops/transform_float.h>
@@ -30,8 +31,13 @@ void NativeOpExecutioner::execTransformFloat(sd::LaunchContext *lc, int opNum, c
                                              const sd::LongType *hXShapeInfo, const void *dX,
                                              const sd::LongType *dXShapeInfo, void *hZ, const sd::LongType *hZShapeInfo,
                                              void *dZ, const sd::LongType *dZShapeInfo, void *extraParams) {
+  if (sd::ops::OpRegistrator::getInstance().tryInvokeHelperLegacy(
+          sd::ops::platforms::LegacyOpFamily::TRANSFORM_FLOAT, opNum, lc,
+          hX, hXShapeInfo, dX, hZ, hZShapeInfo, dZ, extraParams)) return;
   auto xType = sd::ArrayOptions::dataType(hXShapeInfo);
   auto zType = sd::ArrayOptions::dataType(hZShapeInfo);
+  if (!sd::DataTypeUtils::isR(zType))
+    THROW_EXCEPTION("NativeOpExecutioner::execTransformFloat requires a floating output type");
   auto func = PRAGMA_THREADS_DO {
     BUILD_DOUBLE_SELECTOR(xType, zType, functions::transform::TransformFloat,
                           ::exec(opNum, hX, hXShapeInfo, hZ, hZShapeInfo, extraParams, thread_id, numThreads),
@@ -112,8 +118,13 @@ void NativeOpExecutioner::execTransformSame(sd::LaunchContext *lc, int opNum, co
                                             const sd::LongType *dXShapeInfo, void *hZ, const sd::LongType *hZShapeInfo,
                                             void *dZ, const sd::LongType *dZShapeInfo, void *extraParams,
                                             const sd::LongType *tadShapeInfo, const sd::LongType *tadOffsets) {
+  if (sd::ops::OpRegistrator::getInstance().tryInvokeHelperLegacy(
+          sd::ops::platforms::LegacyOpFamily::TRANSFORM_SAME, opNum, lc,
+          hX, hXShapeInfo, dX, hZ, hZShapeInfo, dZ, extraParams)) return;
   auto xType = sd::ArrayOptions::dataType(hXShapeInfo);
   auto zType = sd::ArrayOptions::dataType(hZShapeInfo);
+  if (xType != zType)
+    THROW_EXCEPTION("NativeOpExecutioner::execTransformSame requires X & Z to have the same type");
 
   auto func = PRAGMA_THREADS_DO {
     BUILD_SINGLE_SELECTOR(xType, functions::transform::TransformSame,
@@ -132,8 +143,13 @@ void NativeOpExecutioner::execTransformStrict(sd::LaunchContext *lc, int opNum, 
                                               const sd::LongType *dXShapeInfo, void *hZ,
                                               const sd::LongType *hZShapeInfo, void *dZ,
                                               const sd::LongType *dZShapeInfo, void *extraParams) {
+  if (sd::ops::OpRegistrator::getInstance().tryInvokeHelperLegacy(
+          sd::ops::platforms::LegacyOpFamily::TRANSFORM_STRICT, opNum, lc,
+          hX, hXShapeInfo, dX, hZ, hZShapeInfo, dZ, extraParams)) return;
   auto xType = sd::ArrayOptions::dataType(hXShapeInfo);
   auto zType = sd::ArrayOptions::dataType(hZShapeInfo);
+  if (!sd::DataTypeUtils::isR(xType) || xType != zType)
+    THROW_EXCEPTION("NativeOpExecutioner::execTransformStrict requires matching floating types");
   auto func = PRAGMA_THREADS_DO {
     BUILD_SINGLE_SELECTOR(xType, functions::transform::TransformStrict,
                           ::exec(opNum, hX, hXShapeInfo, hZ, hZShapeInfo, extraParams, thread_id, numThreads),

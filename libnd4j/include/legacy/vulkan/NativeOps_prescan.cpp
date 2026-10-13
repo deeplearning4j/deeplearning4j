@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -502,31 +503,32 @@ void prescanArrayRecursive(sd::Pointer* extras, int* dZ, int* dX,
   const std::string& scanModule = blockScanModule();
   const std::string& addModule = uniformAddModule();
   auto* pipelineCache = deviceContext->shaderPipelineCache();
-  VkPipeline scanPipeline = pipelineCache->getOrCompile(
+  // Prescan is a standalone native entry point with no owning plan/session.
+  const sd::graph::GraphCompilationPolicy compilationPolicy =
+      sd::graph::GraphCompilationPolicy::standaloneEagerOp();
+  // Both pipelines are pinned until the enqueued command buffer's completion
+  // cleanup runs (or the enqueue fails), so the residency LRU cannot destroy
+  // them while the one-shot buffer may still execute.
+  auto pins = std::make_shared<sd::graph::VulkanPipelinePins>();
+  sd::graph::VulkanResolvedPipeline scanResolved;
+  sd::graph::VulkanResolvedPipeline addResolved;
+  const bool scanAcquired = pipelineCache->acquire(
       kBlockScanPipelineKey, scanModule, deviceContext->device(),
-      kPushConstantBytes);
-  VkPipelineLayout scanPipelineLayout = pipelineCache->getPipelineLayout(
-      kBlockScanPipelineKey, scanModule, kPushConstantBytes);
-  VkDescriptorSetLayout scanDescriptorLayout =
-      pipelineCache->getDescriptorSetLayout(
-          kBlockScanPipelineKey, scanModule, kPushConstantBytes);
-  const std::vector<uint32_t> scanBindings =
-      pipelineCache->getDescriptorBindings(
-          kBlockScanPipelineKey, scanModule, kPushConstantBytes);
-
-  VkPipeline addPipeline = pipelineCache->getOrCompile(
+      compilationPolicy, kPushConstantBytes, *pins, scanResolved);
+  const bool addAcquired = scanAcquired && pipelineCache->acquire(
       kUniformAddPipelineKey, addModule, deviceContext->device(),
-      kPushConstantBytes);
-  VkPipelineLayout addPipelineLayout = pipelineCache->getPipelineLayout(
-      kUniformAddPipelineKey, addModule, kPushConstantBytes);
-  VkDescriptorSetLayout addDescriptorLayout =
-      pipelineCache->getDescriptorSetLayout(
-          kUniformAddPipelineKey, addModule, kPushConstantBytes);
-  const std::vector<uint32_t> addBindings =
-      pipelineCache->getDescriptorBindings(
-          kUniformAddPipelineKey, addModule, kPushConstantBytes);
+      compilationPolicy, kPushConstantBytes, *pins, addResolved);
+  VkPipeline scanPipeline = scanResolved.pipeline;
+  VkPipelineLayout scanPipelineLayout = scanResolved.layout;
+  VkDescriptorSetLayout scanDescriptorLayout = scanResolved.descSetLayout;
+  const std::vector<uint32_t>& scanBindings = scanResolved.descriptorBindings;
+  VkPipeline addPipeline = addResolved.pipeline;
+  VkPipelineLayout addPipelineLayout = addResolved.layout;
+  VkDescriptorSetLayout addDescriptorLayout = addResolved.descSetLayout;
+  const std::vector<uint32_t>& addBindings = addResolved.descriptorBindings;
 
-  if (scanPipeline == VK_NULL_HANDLE ||
+  if (!scanAcquired || !addAcquired ||
+      scanPipeline == VK_NULL_HANDLE ||
       scanPipelineLayout == VK_NULL_HANDLE ||
       scanDescriptorLayout == VK_NULL_HANDLE ||
       scanBindings != std::vector<uint32_t>({0, 1, 2}) ||
@@ -535,8 +537,11 @@ void prescanArrayRecursive(sd::Pointer* extras, int* dZ, int* dX,
       addDescriptorLayout == VK_NULL_HANDLE ||
       addBindings != std::vector<uint32_t>({0, 1})) {
     releaseScratch(scratchPointers);
+    const std::string& cause =
+        sd::graph::VulkanPipelineCache::lastCompileFailureReason();
     setPrescanError(sd::Status::KERNEL_FAILURE,
-                    "Vulkan prescan SPIR-V pipeline compilation failed");
+                    std::string("Vulkan prescan SPIR-V pipeline compilation failed") +
+                        (cause.empty() ? std::string() : ": " + cause));
     return;
   }
 
@@ -582,13 +587,16 @@ void prescanArrayRecursive(sd::Pointer* extras, int* dZ, int* dX,
 
   std::vector<std::function<void()>> cleanup;
   cleanup.emplace_back(
-      [deviceContext, descriptorSets, scratchPointers]() {
+      [deviceContext, descriptorSets, scratchPointers, pins]() {
         if (!descriptorSets.empty()) {
           deviceContext->freeDescriptorSets(
               static_cast<uint32_t>(descriptorSets.size()),
               descriptorSets.data());
         }
         releaseScratch(scratchPointers);
+        // The command buffer that bound both pipelines has completed (or was
+        // never submitted): they become evictable again.
+        pins->releaseAll();
       });
 
   const uint64_t sequence = stream->enqueueCommands(

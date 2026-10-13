@@ -2,6 +2,7 @@
 #include <graph/NativeDynamicShapePlan.h>
 #include <graph/DspConstants.h>
 #include <system/env_functions.h>
+#include <system/common.h>
 
 #if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
 #include <graph/vulkan/VulkanDeviceManager.h>
@@ -351,6 +352,7 @@ std::string ReplayCacheManager::getOrCreateBackendCacheDir(
     if (fs::is_symlink(directory) || !fs::is_directory(directory)) return "";
     return directory.string();
   } catch (...) {
+    safeSetErrorContext(1, "ReplayCacheManager: failed to create backend cache directory");
     return "";
   }
 #else
@@ -401,12 +403,14 @@ int ReplayCacheManager::loadAllForDevice(const ReplayCacheDeviceKey& device) {
           count++;
         }
       } catch (...) {
+        safeSetErrorContext(1, "ReplayCacheManager: failed to load cache metadata entry");
         // One malformed or concurrently replaced entry must not hide valid peers.
       }
     }
     loadedDeviceKeys_.insert(deviceKey);
     return count;
   } catch (...) {
+    safeSetErrorContext(1, "ReplayCacheManager: failed to load device cache");
     return 0;
   }
 #else
@@ -506,6 +510,7 @@ bool ReplayCacheManager::saveEntry(const ReplayCacheDeviceKey& device,
     loadedDeviceKeys_.insert(device.toString());
     return true;
   } catch (...) {
+    safeSetErrorContext(1, "ReplayCacheManager: failed to store device cache entry");
     return false;
   }
 #else
@@ -561,7 +566,7 @@ void ReplayCacheManager::clearDevice(const ReplayCacheDeviceKey& device) {
 #if HAS_FILESYSTEM
   try {
     fs::remove_all(getDeviceCacheDir(device));
-  } catch (...) {}
+  } catch (...) { safeSetErrorContext(1, "ReplayCacheManager: failed to clear device cache"); }
 #endif
 }
 
@@ -639,7 +644,7 @@ void ReplayCacheManager::clearAll() {
 #if HAS_FILESYSTEM
   try {
     fs::remove_all(cacheDir_);
-  } catch (...) {}
+  } catch (...) { safeSetErrorContext(1, "ReplayCacheManager: failed to clear all caches"); }
 #endif
 }
 

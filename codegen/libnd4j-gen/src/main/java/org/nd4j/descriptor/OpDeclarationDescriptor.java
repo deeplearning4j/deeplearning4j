@@ -70,7 +70,6 @@ public class OpDeclarationDescriptor implements Serializable  {
         LEGACY_XYZ,
         PLATFORM_IMPL,
         PLATFORM_TRANSFORM_STRICT_IMPL,
-        PLATFORM_SCALAR_OP_IMPL,
         PLATFORM_CHECK
     }
 

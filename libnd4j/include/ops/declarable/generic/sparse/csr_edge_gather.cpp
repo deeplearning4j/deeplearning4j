@@ -51,6 +51,13 @@ CUSTOM_OP_IMPL(csr_edge_gather, 2, 1, false, 0, 0) {
                "csr_edge_gather: colIdx must be rank-1, got %d", colIdx->rankOf());
   REQUIRE_TRUE(X->rankOf() == 2, 0,
                "csr_edge_gather: X must be rank-2 [n, F], got %d", X->rankOf());
+  // Node ids are never validated against n here (that would read device memory
+  // on CUDA): the helpers clamp every id into [0, n - 1] (no wrap). The clamp
+  // needs at least one node row whenever any edge feature is produced. This is
+  // a metadata-only check.
+  REQUIRE_TRUE(colIdx->lengthOf() == 0 || X->sizeAt(1) == 0 || X->sizeAt(0) > 0, 0,
+               "csr_edge_gather: X has no node rows to gather %lld edges from",
+               (long long)colIdx->lengthOf());
 
   auto edgeFeat = OUTPUT_NULLIFIED(0);  // [nnz, F]
 

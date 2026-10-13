@@ -13,10 +13,20 @@
 #include <helpers/ConstantTadHelper.h>
 #include <helpers/ShapeUtils.h>
 #include <helpers/shape.h>
-#include <legacy/NativeOpExecutioner.h>
 #include <legacy/NativeOps.h>
+#include <legacy/vulkan/VulkanLegacyExecutor.h>
 #include <system/Environment.h>
 
+// Operands go in as NDArrays: a Vulkan device pointer cannot carry a view's
+// offset, so the raw NativeOpExecutioner ABI would address element zero.
+using sd::graph::VulkanLegacyOpFamily;
+using sd::graph::executeVulkanLegacyBroadcast;
+using sd::graph::executeVulkanLegacyPairwise;
+using sd::graph::executeVulkanLegacyReduce;
+using sd::graph::executeVulkanLegacyReduce3;
+using sd::graph::executeVulkanLegacyScalar;
+using sd::graph::executeVulkanLegacyTransform;
+using sd::graph::vulkanLegacyTensor;
 
 void execPairwiseTransform(sd::Pointer *extraPointers, int opNum,
                            OpaqueNDArray x, OpaqueNDArray y, OpaqueNDArray z,
@@ -25,20 +35,8 @@ void execPairwiseTransform(sd::Pointer *extraPointers, int opNum,
     x->prepareSpecialUse({z}, {x, y});
 
     auto lc = sd::LaunchContext::defaultContext();
-    NativeOpExecutioner::execPairwiseTransform(
-        lc, opNum,
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->buffer(),
-        x->shapeInfo(),
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->specialBuffer(),
-        x->specialShapeInfo(),
-        shape::isEmptyConst(y->shapeInfo()) ? nullptr : y->buffer(),
-        y->shapeInfo(),
-        shape::isEmptyConst(y->shapeInfo()) ? nullptr : y->specialBuffer(),
-        y->specialShapeInfo(),
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->buffer(),
-        z->shapeInfo(),
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->specialBuffer(),
-        z->specialShapeInfo(), extraParams);
+    executeVulkanLegacyPairwise(lc, VulkanLegacyOpFamily::PAIRWISE, opNum, vulkanLegacyTensor(x), vulkanLegacyTensor(y),
+                                vulkanLegacyTensor(z), extraParams);
 
     x->registerSpecialUse({z}, {x, y});
   } catch (std::exception &e) {
@@ -54,21 +52,8 @@ void execPairwiseTransformBool(sd::Pointer *extraPointers, int opNum, OpaqueNDAr
     x->prepareSpecialUse({z}, {x, y});
 
     auto lc = sd::LaunchContext::defaultContext();
-    NativeOpExecutioner::execPairwiseBoolTransform(
-        lc, opNum,
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->buffer(),
-        x->shapeInfo(),
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->specialBuffer(),
-        x->specialShapeInfo(),
-        shape::isEmptyConst(y->shapeInfo()) ? nullptr : y->buffer(),
-        y->shapeInfo(),
-        shape::isEmptyConst(y->shapeInfo()) ? nullptr : y->specialBuffer(),
-        y->specialShapeInfo(),
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->buffer(),
-        z->shapeInfo(),
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->specialBuffer(),
-        z->specialShapeInfo(),
-        extraParams);
+    executeVulkanLegacyPairwise(lc, VulkanLegacyOpFamily::PAIRWISE_BOOL, opNum, vulkanLegacyTensor(x),
+                                vulkanLegacyTensor(y), vulkanLegacyTensor(z), extraParams);
 
     x->registerSpecialUse({z}, {x, y});
   } catch (std::exception &e) {
@@ -83,19 +68,8 @@ void execSummaryStatsScalar(sd::Pointer *extraPointers, int opNum, OpaqueNDArray
     x->prepareSpecialUse({z}, {x});
 
     auto lc = sd::LaunchContext::defaultContext();
-    NativeOpExecutioner::execSummaryStatsScalar(
-        lc, opNum,
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->buffer(),
-        x->shapeInfo(),
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->specialBuffer(),
-        x->specialShapeInfo(),
-
-        extraParams,
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->buffer(),
-        z->shapeInfo(),
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->specialBuffer(),
-        z->specialShapeInfo(),
-        biasCorrected);
+    executeVulkanLegacyReduce(lc, VulkanLegacyOpFamily::SUMMARY_STATS, opNum, vulkanLegacyTensor(x),
+                              extraParams, vulkanLegacyTensor(z), nullptr, 0, &biasCorrected);
 
     x->registerSpecialUse({z}, {x});
   } catch (std::exception &e) {
@@ -114,24 +88,10 @@ void execSummaryStatsTad(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x,
     auto dimensionData = dimension != nullptr ? reinterpret_cast<sd::LongType *>(dimension->buffer()) : nullptr;
     int dimensionLength = static_cast<int>(shape::length(dimension->shapeInfo()));
 
-    auto tadPack =
-        sd::ConstantTadHelper::getInstance().tadForDimensions(x->shapeInfo(), dimensionData, dimensionLength);
-    auto tadShapeInfo = tadPack->specialShapeInfo();
-    auto tadOffsets = tadPack->specialOffsets();
-
     auto lc = sd::LaunchContext::defaultContext();
-    NativeOpExecutioner::execSummaryStats(
-        lc, opNum,
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->buffer(),
-        x->shapeInfo(),
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->specialBuffer(),
-        sd::ConstantShapeHelper::getInstance().bufferForShapeInfo(x->shapeInfo())->special(),
-        extraParams,
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->buffer(),
-        z->shapeInfo(),
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->specialBuffer(),
-        sd::ConstantShapeHelper::getInstance().bufferForShapeInfo(z->shapeInfo())->special(),
-        dimensionData, dimensionLength, tadShapeInfo, tadOffsets, biasCorrected);
+    executeVulkanLegacyReduce(lc, VulkanLegacyOpFamily::SUMMARY_STATS, opNum, vulkanLegacyTensor(x),
+                              extraParams, vulkanLegacyTensor(z), dimensionData, dimensionLength,
+                              &biasCorrected);
 
     x->registerSpecialUse({z}, {x});
     dimension->registerSpecialUse({}, {dimension});
@@ -149,34 +109,13 @@ void execBroadcastBool(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x, O
     auto dimensionBuffer = dimension != nullptr ? reinterpret_cast<sd::LongType *>(dimension->buffer()) : nullptr;
     sd::LongType dimensionLength = static_cast<sd::LongType>(shape::length(dimension->shapeInfo()));
 
-    auto hTADShapeInfo = reinterpret_cast<sd::LongType *>(extraPointers[9]);
-    auto tadOnlyShapeInfo = reinterpret_cast<sd::LongType *>(extraPointers[10]);
-    auto tadOffsets = reinterpret_cast<sd::LongType *>(extraPointers[11]);
-    auto tadOnlyShapeInfoZ = reinterpret_cast<sd::LongType *>(extraPointers[12]);
-    auto tadOffsetsZ = reinterpret_cast<sd::LongType *>(extraPointers[13]);
-
+    // The Vulkan kernel derives its indexing from the operand shapes and
+    // dimensions, so it takes none of the CUDA TAD caches in extraPointers.
     auto lc = sd::LaunchContext::defaultContext();
-    NativeOpExecutioner::execBroadcastBool(
-        lc, opNum,
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->buffer(),
-        x->shapeInfo(),
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->specialBuffer(),
-        x->specialShapeInfo(),
-        shape::isEmptyConst(y->shapeInfo()) ? nullptr : y->buffer(),
-        y->shapeInfo(),
-        shape::isEmptyConst(y->shapeInfo()) ? nullptr : y->specialBuffer(),
-        y->specialShapeInfo(),
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->buffer(),
-        z->shapeInfo(),
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->specialBuffer(),
-        z->specialShapeInfo(),
-        extraParams,
-        dimensionBuffer,
-        dimensionLength,
-        tadOnlyShapeInfo,
-        tadOffsets,
-        tadOnlyShapeInfoZ,
-        tadOffsetsZ);
+    executeVulkanLegacyBroadcast(lc, VulkanLegacyOpFamily::BROADCAST_BOOL, opNum, vulkanLegacyTensor(x),
+                                 vulkanLegacyTensor(y), vulkanLegacyTensor(z), extraParams,
+                                 dimensionBuffer, dimensionLength, nullptr, nullptr, nullptr,
+                                 nullptr);
 
     x->registerSpecialUse({z}, {x, y, dimension});
   } catch (std::exception &e) {
@@ -193,34 +132,12 @@ void execBroadcast(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x, Opaqu
     auto dimensionBuffer = dimension != nullptr ? reinterpret_cast<sd::LongType *>(dimension->buffer()) : nullptr;
     sd::LongType dimensionLength = static_cast<sd::LongType>(shape::length(dimension->shapeInfo()));
 
-    auto hTADShapeInfo = reinterpret_cast<sd::LongType *>(extraPointers[9]);
-    auto tadOnlyShapeInfo = reinterpret_cast<sd::LongType *>(extraPointers[10]);
-    auto tadOffsets = reinterpret_cast<sd::LongType *>(extraPointers[11]);
-    auto tadOnlyShapeInfoZ = reinterpret_cast<sd::LongType *>(extraPointers[12]);
-    auto tadOffsetsZ = reinterpret_cast<sd::LongType *>(extraPointers[13]);
-
+    // The Vulkan kernel derives its indexing from the operand shapes and
+    // dimensions, so it takes none of the CUDA TAD caches in extraPointers.
     auto lc = sd::LaunchContext::defaultContext();
-    NativeOpExecutioner::execBroadcast(
-        lc, opNum,
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->buffer(),
-        x->shapeInfo(),
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->specialBuffer(),
-        x->specialShapeInfo(),
-        shape::isEmptyConst(y->shapeInfo()) ? nullptr : y->buffer(),
-        y->shapeInfo(),
-        shape::isEmptyConst(y->shapeInfo()) ? nullptr : y->specialBuffer(),
-        y->specialShapeInfo(),
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->buffer(),
-
-        z->shapeInfo(),
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->specialBuffer(),
-        z->specialShapeInfo(),
-        dimensionBuffer,
-        dimensionLength,
-        tadOnlyShapeInfo,
-        tadOffsets,
-        tadOnlyShapeInfoZ,
-        tadOffsetsZ);
+    executeVulkanLegacyBroadcast(lc, VulkanLegacyOpFamily::BROADCAST, opNum, vulkanLegacyTensor(x),
+                                 vulkanLegacyTensor(y), vulkanLegacyTensor(z), nullptr, dimensionBuffer,
+                                 dimensionLength, nullptr, nullptr, nullptr, nullptr);
 
     x->registerSpecialUse({z}, {x, y, dimension});
   } catch (std::exception &e) {
@@ -235,20 +152,9 @@ void execScalarBool(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x, Opaq
     x->prepareSpecialUse({z}, {x, scalar});
 
     auto lc = sd::LaunchContext::defaultContext();
-    NativeOpExecutioner::execScalarBool(
-        lc, opNum,
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->buffer(),
-        x->shapeInfo(),
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->specialBuffer(),
-        sd::ConstantShapeHelper::getInstance().bufferForShapeInfo(x->shapeInfo())->special(),
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->buffer(),
-        z->shapeInfo(),
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->specialBuffer(),
-        sd::ConstantShapeHelper::getInstance().bufferForShapeInfo(z->shapeInfo())->special(),
-        shape::isEmptyConst(scalar->shapeInfo()) ? nullptr : scalar->buffer(),
-        scalar->shapeInfo(),
-        shape::isEmptyConst(scalar->shapeInfo()) ? nullptr : scalar->specialBuffer(),
-        sd::ConstantShapeHelper::getInstance().bufferForShapeInfo(scalar->shapeInfo())->special(), extraParams);
+    executeVulkanLegacyScalar(lc, VulkanLegacyOpFamily::SCALAR_BOOL, opNum, vulkanLegacyTensor(x),
+                              vulkanLegacyTensor(scalar), vulkanLegacyTensor(z), extraParams, nullptr, 0,
+                              nullptr, nullptr, nullptr, nullptr);
 
     x->registerSpecialUse({z}, {x, scalar});
   } catch (std::exception &e) {
@@ -275,24 +181,10 @@ void execScalarBoolTad(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x, O
     auto zOffsets = zTadPack->specialOffsets();
 
     auto lc = sd::LaunchContext::defaultContext();
-    NativeOpExecutioner::execScalarBool(
-        lc, opNum,
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->buffer(),
-        x->shapeInfo(),
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->specialBuffer(),
-        sd::ConstantShapeHelper::getInstance().bufferForShapeInfo(x->shapeInfo())->special(),
-        extraParams,
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->buffer(),
-        z->shapeInfo(),
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->specialBuffer(),
-        sd::ConstantShapeHelper::getInstance().bufferForShapeInfo(z->shapeInfo())->special(),
-        shape::isEmptyConst(scalar->shapeInfo()) ? nullptr : scalar->buffer(),
-        scalar->shapeInfo(),
-        shape::isEmptyConst(scalar->shapeInfo()) ? nullptr : scalar->specialBuffer(),
-        sd::ConstantShapeHelper::getInstance().bufferForShapeInfo(scalar->shapeInfo())->special(),
-
-        dim, dimensionLength,
-        xTadShapeInfo, xOffsets, zTadShapeInfo, zOffsets);
+    executeVulkanLegacyScalar(lc, VulkanLegacyOpFamily::SCALAR_BOOL, opNum, vulkanLegacyTensor(x),
+                              vulkanLegacyTensor(scalar), vulkanLegacyTensor(z), extraParams, dim,
+                              dimensionLength, xTadShapeInfo, xOffsets, zTadShapeInfo,
+                              zOffsets);
 
     x->registerSpecialUse({z}, {x, scalar});
     dimension->registerSpecialUse({}, {dimension});
@@ -308,20 +200,9 @@ void execScalar(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x, OpaqueND
     x->prepareSpecialUse({z}, {x, scalar});
 
     auto lc = sd::LaunchContext::defaultContext();
-    NativeOpExecutioner::execScalar(
-        lc, opNum,
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->buffer(),
-        x->shapeInfo(),
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->specialBuffer(),
-        sd::ConstantShapeHelper::getInstance().bufferForShapeInfo(x->shapeInfo())->special(),
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->buffer(),
-        z->shapeInfo(),
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->specialBuffer(),
-        sd::ConstantShapeHelper::getInstance().bufferForShapeInfo(z->shapeInfo())->special(),
-        shape::isEmptyConst(scalar->shapeInfo()) ? nullptr : scalar->buffer(),
-        scalar->shapeInfo(),
-        shape::isEmptyConst(scalar->shapeInfo()) ? nullptr : scalar->specialBuffer(),
-        sd::ConstantShapeHelper::getInstance().bufferForShapeInfo(scalar->shapeInfo())->special(), extraParams);
+    executeVulkanLegacyScalar(lc, VulkanLegacyOpFamily::SCALAR, opNum, vulkanLegacyTensor(x), vulkanLegacyTensor(scalar),
+                              vulkanLegacyTensor(z), extraParams, nullptr, 0, nullptr, nullptr,
+                              nullptr, nullptr);
 
     x->registerSpecialUse({z}, {x, scalar});
   } catch (std::exception &e) {
@@ -345,24 +226,10 @@ void execScalarTad(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x, Opaqu
         sd::ConstantTadHelper::getInstance().tadForDimensions(z->shapeInfo(), dimensionPtr, dimensionLength);
 
     auto lc = sd::LaunchContext::defaultContext();
-    NativeOpExecutioner::execScalar(
-        lc, opNum,
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->buffer(),
-        x->shapeInfo(),
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->specialBuffer(),
-        x->specialShapeInfo(),
-        extraParams,
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->buffer(),
-        z->shapeInfo(),
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->specialBuffer(),
-        z->specialShapeInfo(),
-        shape::isEmptyConst(scalar->shapeInfo()) ? nullptr : scalar->buffer(),
-        scalar->shapeInfo(),
-        shape::isEmptyConst(scalar->shapeInfo()) ? nullptr : scalar->specialBuffer(),
-        scalar->specialShapeInfo(),
-        dimensionPtr, dimensionLength,
-        xTadPack->specialShapeInfo(), xTadPack->specialOffsets(),
-        zTadPack->specialShapeInfo(), zTadPack->specialOffsets());
+    executeVulkanLegacyScalar(lc, VulkanLegacyOpFamily::SCALAR, opNum, vulkanLegacyTensor(x), vulkanLegacyTensor(scalar),
+                              vulkanLegacyTensor(z), extraParams, dimensionPtr, dimensionLength,
+                              xTadPack->specialShapeInfo(), xTadPack->specialOffsets(),
+                              zTadPack->specialShapeInfo(), zTadPack->specialOffsets());
 
     x->registerSpecialUse({z}, {x, scalar});
     dimension->registerSpecialUse({}, {dimension});
@@ -378,17 +245,8 @@ void execReduceFloat(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x, voi
     x->prepareSpecialUse({z}, {x});
 
     auto lc = sd::LaunchContext::defaultContext();
-    NativeOpExecutioner::execReduceFloatScalar(
-        lc, opNum,
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->buffer(),
-        x->shapeInfo(),
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->specialBuffer(),
-        x->specialShapeInfo(),
-        extraParams,
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->buffer(),
-        z->shapeInfo(),
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->specialBuffer(),
-        z->specialShapeInfo());
+    executeVulkanLegacyReduce(lc, VulkanLegacyOpFamily::REDUCE_FLOAT, opNum, vulkanLegacyTensor(x), extraParams,
+                              vulkanLegacyTensor(z), nullptr, 0);
 
     x->registerSpecialUse({z}, {x});
   } catch (std::exception &e) {
@@ -425,17 +283,9 @@ void execReduceFloat2(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x, vo
         (zLen != 1 && !isFullArrayReduce) ? sd::ShapeUtils::evalDimsForReduceOp(shape::rank(x->shapeInfo()), &dimensions) : new std::vector<sd::LongType>();
 
     auto lc = sd::LaunchContext::defaultContext();
-    NativeOpExecutioner::execReduceFloat(lc,
-                                         opNum,
-                                         shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->buffer(),
-                                         x->shapeInfo(),
-                                         shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->specialBuffer(),
-                                         x->specialShapeInfo(), extraParams,
-                                         shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->buffer(),
-                                         zShapeInfoH,
-                                         shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->specialBuffer(),
-                                         zShapeInfoD,
-                                         dims->data(), dims->size());
+    executeVulkanLegacyReduce(lc, VulkanLegacyOpFamily::REDUCE_FLOAT, opNum, vulkanLegacyTensor(x), extraParams,
+                              vulkanLegacyTensor(z, zShapeInfoH, zShapeInfoD), dims->data(),
+                              dims->size());
 
     x->registerSpecialUse({z}, {x});
     delete dims;
@@ -478,17 +328,8 @@ void execReduceSame(sd::Pointer *extraPointers,
     }
 
     auto lc = sd::LaunchContext::defaultContext();
-    NativeOpExecutioner::execReduceSameScalar(
-        lc, opNum,
-        xIsEmpty ? nullptr : x->buffer(),
-        x->shapeInfo(),
-        xIsEmpty ? nullptr : x->specialBuffer(),
-        x->specialShapeInfo(), extraParams,
-        z->buffer(),
-        z->shapeInfo(),
-        zIsEmpty ? nullptr : z->specialBuffer(),
-
-        z->specialShapeInfo());
+    executeVulkanLegacyReduce(lc, VulkanLegacyOpFamily::REDUCE_SAME, opNum, vulkanLegacyTensor(x), extraParams,
+                              vulkanLegacyTensor(z), nullptr, 0);
 
     x->registerSpecialUse({z}, {x});
   } catch (std::exception &e) {
@@ -525,17 +366,9 @@ void execReduceSame2(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x, voi
         (zLen != 1 && !isFullArrayReduce) ? sd::ShapeUtils::evalDimsForReduceOp(shape::rank(x->shapeInfo()), &dimensions) : new std::vector<sd::LongType>();
 
     auto lc = sd::LaunchContext::defaultContext();
-    NativeOpExecutioner::execReduceSame(lc,
-                                        opNum,
-                                        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->buffer(),
-                                        x->shapeInfo(),
-                                        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->specialBuffer(),
-                                        x->specialShapeInfo(), extraParams,
-                                        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->buffer(),
-                                        zShapeInfoH,
-                                        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->specialBuffer(),
-                                        zShapeInfoD,
-                                        dims->data(), dims->size());
+    executeVulkanLegacyReduce(lc, VulkanLegacyOpFamily::REDUCE_SAME, opNum, vulkanLegacyTensor(x), extraParams,
+                              vulkanLegacyTensor(z, zShapeInfoH, zShapeInfoD), dims->data(),
+                              dims->size());
 
     x->registerSpecialUse({z}, {x});
 
@@ -572,16 +405,9 @@ void execReduceLong(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x, void
         (zLen != 1) ? sd::ShapeUtils::evalDimsForReduceOp(shape::rank(x->shapeInfo()), &dimensions) : new std::vector<sd::LongType>();
 
     auto lc = sd::LaunchContext::defaultContext();
-    NativeOpExecutioner::execReduceLong(lc, opNum,
-                                        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->buffer(),
-                                        x->shapeInfo(),
-                                        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->specialBuffer(),
-                                        x->specialShapeInfo(), extraParams,
-                                        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->buffer(),
-                                        zShapeInfoH,
-                                        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->specialBuffer(),
-                                        zShapeInfoD,
-                                        dims->data(), dims->size());
+    executeVulkanLegacyReduce(lc, VulkanLegacyOpFamily::REDUCE_LONG, opNum, vulkanLegacyTensor(x), extraParams,
+                              vulkanLegacyTensor(z, zShapeInfoH, zShapeInfoD), dims->data(),
+                              dims->size());
 
     x->registerSpecialUse({z}, {x});
 
@@ -618,17 +444,9 @@ void execReduceBool(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x, void
         (zLen != 1) ? sd::ShapeUtils::evalDimsForReduceOp(shape::rank(x->shapeInfo()), &dimensions) : new std::vector<sd::LongType>();
 
     auto lc = sd::LaunchContext::defaultContext();
-    NativeOpExecutioner::execReduceBool(lc,
-                                        opNum,
-                                        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->buffer(),
-                                        x->shapeInfo(),
-                                        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->specialBuffer(),
-                                        x->specialShapeInfo(), extraParams,
-                                        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->buffer(),
-                                        zShapeInfoH,
-                                        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->specialBuffer(),
-                                        zShapeInfoD,
-                                        dims->data(), dims->size());
+    executeVulkanLegacyReduce(lc, VulkanLegacyOpFamily::REDUCE_BOOL, opNum, vulkanLegacyTensor(x), extraParams,
+                              vulkanLegacyTensor(z, zShapeInfoH, zShapeInfoD), dims->data(),
+                              dims->size());
 
     x->registerSpecialUse({z}, {x});
 
@@ -686,16 +504,9 @@ void execReduceLong2(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x,
             : new std::vector<sd::LongType>();
 
     auto lc = sd::LaunchContext::defaultContext();
-    NativeOpExecutioner::execReduceLong(
-        lc, opNum,
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->buffer(),
-        x->shapeInfo(),
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->specialBuffer(),
-        x->specialShapeInfo(), extraParams,
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->buffer(),
-        zShapeInfoH,
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->specialBuffer(),
-        zShapeInfoD, dims->data(), dims->size());
+    executeVulkanLegacyReduce(lc, VulkanLegacyOpFamily::REDUCE_LONG, opNum, vulkanLegacyTensor(x), extraParams,
+                              vulkanLegacyTensor(z, zShapeInfoH, zShapeInfoD), dims->data(),
+                              dims->size());
 
     x->registerSpecialUse({z}, {x});
 
@@ -735,17 +546,9 @@ void execReduceBool2(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x, voi
         (zLen != 1 && !isFullArrayReduce) ? sd::ShapeUtils::evalDimsForReduceOp(shape::rank(x->shapeInfo()), &dimensions) : new std::vector<sd::LongType>();
 
     auto lc = sd::LaunchContext::defaultContext();
-    NativeOpExecutioner::execReduceBool(lc,
-                                        opNum,
-                                        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->buffer(),
-                                        x->shapeInfo(),
-                                        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->specialBuffer(),
-                                        x->specialShapeInfo(), extraParams,
-                                        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->buffer(),
-                                        zShapeInfoH,
-                                        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->specialBuffer(),
-                                        zShapeInfoD,
-                                        dims->data(), dims->size());
+    executeVulkanLegacyReduce(lc, VulkanLegacyOpFamily::REDUCE_BOOL, opNum, vulkanLegacyTensor(x), extraParams,
+                              vulkanLegacyTensor(z, zShapeInfoH, zShapeInfoD), dims->data(),
+                              dims->size());
 
     x->registerSpecialUse({z}, {x});
 
@@ -766,21 +569,9 @@ void execIndexReduce(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x, voi
     auto dimensionData = dimension != nullptr ? reinterpret_cast<sd::LongType *>(dimension->buffer()) : nullptr;
     sd::LongType dimensionLength = static_cast<sd::LongType>(shape::length(dimension->shapeInfo()));
 
-    auto tadPack =
-        sd::ConstantTadHelper::getInstance().tadForDimensions(x->shapeInfo(), dimensionData, dimensionLength);
-
     auto lc = sd::LaunchContext::defaultContext();
-    NativeOpExecutioner::execIndexReduce(
-        lc, opNum,
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->buffer(),
-        x->shapeInfo(),
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->specialBuffer(),
-        x->specialShapeInfo(), extraParams,
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->buffer(),
-        z->shapeInfo(),
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->specialBuffer(),
-        z->specialShapeInfo(),
-        dimensionData, dimensionLength, tadPack->specialShapeInfo(), tadPack->specialOffsets());
+    executeVulkanLegacyReduce(lc, VulkanLegacyOpFamily::INDEX_REDUCE, opNum, vulkanLegacyTensor(x), extraParams,
+                              vulkanLegacyTensor(z), dimensionData, dimensionLength);
 
     x->registerSpecialUse({z}, {x});
   } catch (std::exception &e) {
@@ -795,16 +586,8 @@ void execIndexReduceScalar(sd::Pointer *extraPointers, int opNum, OpaqueNDArray 
     x->prepareSpecialUse({z}, {x});
 
     auto lc = sd::LaunchContext::defaultContext();
-    NativeOpExecutioner::execIndexReduceScalar(
-        lc, opNum,
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->buffer(),
-        x->shapeInfo(),
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->specialBuffer(),
-        x->specialShapeInfo(), extraParams,
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->buffer(),
-        z->shapeInfo(),
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->specialBuffer(),
-        z->specialShapeInfo());
+    executeVulkanLegacyReduce(lc, VulkanLegacyOpFamily::INDEX_REDUCE, opNum, vulkanLegacyTensor(x), extraParams,
+                              vulkanLegacyTensor(z), nullptr, 0);
 
     x->registerSpecialUse({z}, {x});
   } catch (std::exception &e) {
@@ -819,22 +602,8 @@ void execReduce3(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x, void *e
     x->prepareSpecialUse({z}, {x, y});
 
     auto lc = sd::LaunchContext::defaultContext();
-    NativeOpExecutioner::execReduce3(
-        lc,
-        opNum,
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->buffer(),
-        x->shapeInfo(),
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->specialBuffer(),
-        x->specialShapeInfo(),
-        extraParams,
-        shape::isEmptyConst(y->shapeInfo()) ? nullptr : y->buffer(),
-        y->shapeInfo(),
-        shape::isEmptyConst(y->shapeInfo()) ? nullptr : y->specialBuffer(),
-        y->specialShapeInfo(),
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->buffer(),
-        z->shapeInfo(),
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->specialBuffer(),
-        z->specialShapeInfo());
+    executeVulkanLegacyReduce3(lc, opNum, vulkanLegacyTensor(x), extraParams, vulkanLegacyTensor(y), vulkanLegacyTensor(z),
+                               nullptr, 0);
 
     x->registerSpecialUse({z}, {x, y});
   } catch (std::exception &e) {
@@ -849,20 +618,8 @@ void execReduce3Scalar(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x, v
     x->prepareSpecialUse({z}, {x, y});
 
     auto lc = sd::LaunchContext::defaultContext();
-    NativeOpExecutioner::execReduce3Scalar(
-        lc, opNum,
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->buffer(),
-        x->shapeInfo(),
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->specialBuffer(),
-        sd::ConstantShapeHelper::getInstance().bufferForShapeInfo(x->shapeInfo())->special(), extraParams,
-        shape::isEmptyConst(y->shapeInfo()) ? nullptr : y->buffer(),
-        y->shapeInfo(),
-        shape::isEmptyConst(y->shapeInfo()) ? nullptr : y->specialBuffer(),
-        sd::ConstantShapeHelper::getInstance().bufferForShapeInfo(y->shapeInfo())->special(),
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->buffer(),
-        z->shapeInfo(),
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->specialBuffer(),
-        sd::ConstantShapeHelper::getInstance().bufferForShapeInfo(z->shapeInfo())->special());
+    executeVulkanLegacyReduce3(lc, opNum, vulkanLegacyTensor(x), extraParams, vulkanLegacyTensor(y), vulkanLegacyTensor(z),
+                               nullptr, 0);
 
     x->registerSpecialUse({z}, {x, y});
   } catch (std::exception &e) {
@@ -880,56 +637,10 @@ void execReduce3Tad(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x, void
     auto dim = dimension != nullptr ? reinterpret_cast<sd::LongType *>(dimension->buffer()) : nullptr;
     sd::LongType dimensionLength = static_cast<sd::LongType>(shape::length(dimension->shapeInfo()));
 
-    // TAD-decompose x by the specified dimensions.
-    // For y, only create a TAD pack if all requested dimensions are within y's rank.
-    // When y has a lower rank than x (for example, a rank-1 needle versus rank-2 x),
-    // the dimensions used to TAD x are out of bounds for y, so omit y's derived TAD metadata.
-    auto xTadPack = sd::ConstantTadHelper::getInstance().tadForDimensions(x->shapeInfo(), dim, dimensionLength);
-    auto xTadShapeInfo = xTadPack->specialShapeInfo();
-    auto xOffsets = xTadPack->specialOffsets();
-
-    // Check if all dimensions are valid for y's rank before creating y's TAD pack
-    sd::LongType yRank = shape::rank(y->shapeInfo());
-    bool yDimsValid = true;
-    if (dim != nullptr) {
-      for (sd::LongType i = 0; i < dimensionLength; i++) {
-        sd::LongType d = dim[i];
-        if (d < 0) d += yRank;
-        if (d < 0 || d >= yRank) {
-          yDimsValid = false;
-          break;
-        }
-      }
-    }
-
-    const sd::LongType* yTadShapeInfo = nullptr;
-    const sd::LongType* yTadOffsets = nullptr;
-    std::shared_ptr<sd::TadPack> yTadPackHolder;  // keep alive until after the call
-
-    if (yDimsValid) {
-      yTadPackHolder = sd::ConstantTadHelper::getInstance().tadForDimensions(y->shapeInfo(), dim, dimensionLength);
-      yTadShapeInfo = yTadPackHolder->specialShapeInfo();
-      yTadOffsets = yTadPackHolder->specialOffsets();
-    }
-
     auto lc = sd::LaunchContext::defaultContext();
 
-    NativeOpExecutioner::execReduce3TAD(
-        lc, opNum,
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->buffer(),
-        x->shapeInfo(),
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->specialBuffer(),
-        x->specialShapeInfo(), extraParams,
-        shape::isEmptyConst(y->shapeInfo()) ? nullptr : y->buffer(),
-        y->shapeInfo(),
-        shape::isEmptyConst(y->shapeInfo()) ? nullptr : y->specialBuffer(),
-        y->specialShapeInfo(),
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->buffer(),
-        z->shapeInfo(),
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->specialBuffer(),
-        z->specialShapeInfo(),
-        dim, dimensionLength,
-        xTadShapeInfo, xOffsets, yTadShapeInfo, yTadOffsets);
+    executeVulkanLegacyReduce3(lc, opNum, vulkanLegacyTensor(x), extraParams, vulkanLegacyTensor(y), vulkanLegacyTensor(z),
+                               dim, dimensionLength);
 
     x->registerSpecialUse({z}, {x, y});
   } catch (std::exception &e) {
@@ -947,34 +658,9 @@ void execReduce3All(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x, Opaq
     auto dimensionPtr = dimension != nullptr ? reinterpret_cast<sd::LongType *>(dimension->buffer()) : nullptr;
     sd::LongType dimensionLength = static_cast<sd::LongType>(shape::length(dimension->shapeInfo()));
 
-    auto xTadPack =
-        sd::ConstantTadHelper::getInstance().tadForDimensions(x->shapeInfo(), dimensionPtr, dimensionLength);
-    auto xTadShapeInfo = xTadPack->specialShapeInfo();
-    auto xOffsets = xTadPack->specialOffsets();
-
-    auto yTadPack =
-        sd::ConstantTadHelper::getInstance().tadForDimensions(y->shapeInfo(), dimensionPtr, dimensionLength);
-    auto yTadShapeInfo = yTadPack->specialShapeInfo();
-    auto yOffsets = yTadPack->specialOffsets();
-
     auto lc = sd::LaunchContext::defaultContext();
-    NativeOpExecutioner::execReduce3All(lc, opNum,
-                                        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->buffer(),
-                                        x->shapeInfo(),
-                                        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->specialBuffer(),
-                                        x->specialShapeInfo(),
-                                        extraParams,
-                                        shape::isEmptyConst(y->shapeInfo()) ? nullptr : y->buffer(),
-                                        y->shapeInfo(),
-                                        shape::isEmptyConst(y->shapeInfo()) ? nullptr : y->specialBuffer(),
-                                        y->specialShapeInfo(),
-                                        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->buffer(),
-                                        z->shapeInfo(),
-                                        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->specialBuffer(),
-                                        z->specialShapeInfo(),
-                                        dimensionPtr,
-                                        dimensionLength, xTadShapeInfo,
-                                        xOffsets, yTadShapeInfo, yOffsets);
+    executeVulkanLegacyReduce3(lc, opNum, vulkanLegacyTensor(x), extraParams, vulkanLegacyTensor(y), vulkanLegacyTensor(z),
+                               dimensionPtr, dimensionLength);
 
     x->registerSpecialUse({z}, {x, y});
   } catch (std::exception &e) {
@@ -993,16 +679,8 @@ void execTransformSame(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x, v
     auto tadOffsets = reinterpret_cast<sd::LongType *>(extraPointers != nullptr ? extraPointers[1] : nullptr);
 
     auto lc = sd::LaunchContext::defaultContext();
-    NativeOpExecutioner::execTransformSame(lc, opNum,
-                                           shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->buffer(),
-                                           x->shapeInfo(),
-                                           shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->specialBuffer(),
-                                           x->specialShapeInfo(),
-                                           shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->buffer(),
-                                           z->shapeInfo(),
-                                           shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->specialBuffer(),
-                                           z->specialShapeInfo(),
-                                           extraParams, tadShapeInfo, tadOffsets);
+    executeVulkanLegacyTransform(lc, VulkanLegacyOpFamily::TRANSFORM_SAME, opNum, vulkanLegacyTensor(x), vulkanLegacyTensor(z),
+                                 extraParams, tadShapeInfo, tadOffsets);
 
     x->registerSpecialUse({z}, {x});
   } catch (std::exception &e) {
@@ -1023,11 +701,8 @@ void execTransformBool(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x, v
     bool zEmpty = shape::isEmptyConst(z->shapeInfo());
 
     auto lc = sd::LaunchContext::defaultContext();
-    NativeOpExecutioner::execTransformBool(
-        lc, opNum, xEmpty ? nullptr : x->buffer(), x->shapeInfo(),
-        xEmpty ? nullptr : x->specialBuffer(), x->specialShapeInfo(),
-        zEmpty ? nullptr : z->buffer(), z->shapeInfo(),
-        zEmpty ? nullptr : z->specialBuffer(), z->specialShapeInfo(), extraParams);
+    executeVulkanLegacyTransform(lc, VulkanLegacyOpFamily::TRANSFORM_BOOL, opNum, vulkanLegacyTensor(x), vulkanLegacyTensor(z),
+                                 extraParams);
 
     x->registerSpecialUse({z}, {x});
   } catch (std::exception &e) {
@@ -1042,11 +717,8 @@ void execTransformAny(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x, vo
     x->prepareSpecialUse({z}, {x});
     auto lc = sd::LaunchContext::defaultContext();
 
-    NativeOpExecutioner::execTransformAny(
-        lc, opNum, shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->buffer(), x->shapeInfo(),
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->specialBuffer(), x->specialShapeInfo(),
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->buffer(), z->shapeInfo(),
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->specialBuffer(), z->specialShapeInfo(), extraParams, false);
+    executeVulkanLegacyTransform(lc, VulkanLegacyOpFamily::TRANSFORM_ANY, opNum, vulkanLegacyTensor(x), vulkanLegacyTensor(z),
+                                 extraParams);
 
     x->registerSpecialUse({z}, {x});
   } catch (std::exception &e) {
@@ -1064,11 +736,8 @@ void execTransformStrict(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x,
     auto tadOffsets = reinterpret_cast<sd::LongType *>(extraPointers != nullptr ? extraPointers[11] : nullptr);
 
     auto lc = sd::LaunchContext::defaultContext();
-    NativeOpExecutioner::execTransformStrict(
-        lc, opNum, shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->buffer(), x->shapeInfo(),
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->specialBuffer(), x->specialShapeInfo(),
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->buffer(), z->shapeInfo(),
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->specialBuffer(), z->specialShapeInfo(), extraParams);
+    executeVulkanLegacyTransform(lc, VulkanLegacyOpFamily::TRANSFORM_STRICT, opNum, vulkanLegacyTensor(x), vulkanLegacyTensor(z),
+                                 extraParams);
 
     x->registerSpecialUse({z}, {x});
   } catch (std::exception &e) {
@@ -1086,11 +755,8 @@ void execTransformFloat(sd::Pointer *extraPointers, int opNum, OpaqueNDArray x, 
     auto tadOffsets = reinterpret_cast<sd::LongType *>(extraPointers != nullptr ? extraPointers[11] : nullptr);
 
     auto lc = sd::LaunchContext::defaultContext();
-    NativeOpExecutioner::execTransformFloat(
-        lc, opNum, shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->buffer(), x->shapeInfo(),
-        shape::isEmptyConst(x->shapeInfo()) ? nullptr : x->specialBuffer(), x->specialShapeInfo(),
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->buffer(), z->shapeInfo(),
-        shape::isEmptyConst(z->shapeInfo()) ? nullptr : z->specialBuffer(), z->specialShapeInfo(), extraParams);
+    executeVulkanLegacyTransform(lc, VulkanLegacyOpFamily::TRANSFORM_FLOAT, opNum, vulkanLegacyTensor(x), vulkanLegacyTensor(z),
+                                 extraParams);
 
     x->registerSpecialUse({z}, {x});
   } catch (std::exception &e) {

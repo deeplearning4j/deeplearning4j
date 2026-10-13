@@ -29,7 +29,7 @@ namespace ops {
 namespace platforms {
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_IMPL(crop_and_resize, ENGINE_CPU) {
+PLATFORM_IMPL(crop_and_resize, ENGINE_ARM) {
   auto image = INPUT_VARIABLE(0);
   auto boxes = INPUT_VARIABLE(1);
   auto boxIndices = INPUT_VARIABLE(2);
@@ -103,7 +103,7 @@ PLATFORM_IMPL(crop_and_resize, ENGINE_CPU) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(crop_and_resize, ENGINE_CPU) {
+PLATFORM_CHECK(crop_and_resize, ENGINE_ARM) {
   auto image = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 

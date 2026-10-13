@@ -16,7 +16,7 @@ path: `/home/agibsonccc/dev-apps/mvn/bin/mvn`. One build/benchmark at a time.
 | T0 Compile | `mvn install -DskipTests -pl :nd4j-api` (Java) or the native build | every change | 30 s (java) / 3-10 min (native ccache-warm) |
 | T1 Isolation | one class/method, `-Dtest=Class#method*` | reproduce a bug, first correctness check | 30 s - 2 min |
 | T2 Plan-cache keying | `DspHandleTest,DspHandleDataModelTest,DspConcurrentPlanSharingTest,TestDspShapePrePass` | any plan-cache / keying / executor change | ~2 min (104 tests) |
-| T3 DSP core gate | the 11-class batch (below), target **1590 / 0 / 0** | any DSP-internal / replay / DataBuffer change | 10-30 min |
+| T3 DSP core gate | the 11-class batch (below), target **1358 / 0 / 0** on CUDA (1 opt-in skip closed by the five staging-fault runs in AGENTS.md) | any DSP-internal / replay / DataBuffer change | 10-30 min |
 | T4 Config matrix | `run-dsp-matrix.sh` (8 configs vs SLOT_BY_SLOT golden) | Triton / capture / mode changes | model-dependent |
 | T5 Accuracy | `run-validation.sh --test outputAccuracy` | token-level correctness across modes | model-dependent |
 | T6 Benchmark | `run-benchmark.sh` (the real gate for perf claims) | any perf change; final validation | ~5 min CUDA / slow CPU |

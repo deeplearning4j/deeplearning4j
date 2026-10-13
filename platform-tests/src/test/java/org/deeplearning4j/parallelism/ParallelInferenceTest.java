@@ -53,7 +53,6 @@ import org.nd4j.linalg.dataset.api.iterator.DataSetIterator;
 import org.nd4j.linalg.factory.Nd4j;
 
 import java.io.File;
-import java.lang.reflect.Field;
 import java.util.*;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -274,16 +273,14 @@ public class ParallelInferenceTest extends BaseDL4JTest {
             bigOutput.getRow(i).assign((float) i);
 
 
-        Field f = BatchedInferenceObservable.class.getDeclaredField("outputBatchInputArrays");
-        f.setAccessible(true);
-        List<int[]> l = new ArrayList<>();
-        l.add(new int[]{0,2});
-        f.set(observable3, l);
-
-        f = BatchedInferenceObservable.class.getDeclaredField("inputs");
-        f.setAccessible(true);
-        f.set(observable3, Arrays.asList(new INDArray[]{bigOutput.getRow(0, true)},
-                new INDArray[]{bigOutput.getRow(1, true)}, new INDArray[]{bigOutput.getRow(2, true)}));
+        // All three [1, 100] inputs landed in the same observable (batch limit 4). Batching them
+        // records the input range [0, 2]; each input contributes one example, so the batched
+        // [3, 10] output is split back into one row per input.
+        assertTrue(observable1 == observable2);
+        assertTrue(observable2 == observable3);
+        List<Pair<INDArray[], INDArray[]>> batches = observable3.getInputBatches();
+        assertEquals(1, batches.size());
+        assertArrayEquals(new long[] {3, 100}, batches.get(0).getFirst()[0].shape());
 
 
         observable3.setOutputBatches(Collections.singletonList(new INDArray[]{bigOutput}));

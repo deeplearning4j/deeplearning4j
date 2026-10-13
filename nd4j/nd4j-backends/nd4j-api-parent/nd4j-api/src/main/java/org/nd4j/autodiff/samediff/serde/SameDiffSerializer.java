@@ -119,6 +119,21 @@ public class SameDiffSerializer {
     public static final String META_SHARD_TYPE = "shard.type";
     private static final String FORMAT_TYPE_APPENDED = "APPENDED_BLOB";
 
+    /**
+     * Version of the graph an existing file loads as. Caches that store a reloaded graph
+     * (samediff-vlm's {@code .sdz} files) fold it into their fingerprint, so bump it whenever a
+     * change alters what an existing file loads as.
+     *
+     * 2: a rank-0 empty array loads as an empty array instead of a 0.0 scalar, and
+     *    onnx_multi_head_attention keeps its causal flag across a reload.
+     *
+     * A method, not a constant: javac inlines constants into callers, so a cache module built
+     * against an older jar would keep the old version.
+     */
+    public static String loadSemanticsVersion() {
+        return "sdz-load-2";
+    }
+
     // Used by enrich metadata - prevent repeated reflection
     private static volatile String frameworkVersion = null;
     private static final Object fwVersionLock = new Object();
@@ -174,8 +189,9 @@ public class SameDiffSerializer {
                 }
             }
         }
-        log.info("Calculated total appendable data size for auto-sharding: {} bytes (~{:.2f} GB) from {} arrays.",
-                totalAppendableBytes, totalAppendableBytes / (1024.0 * 1024.0 * 1024.0), appendableCount);
+        log.info("Calculated total appendable data size for auto-sharding: {} bytes (~{} GB) from {} arrays.",
+                totalAppendableBytes, String.format("%.2f", totalAppendableBytes / (1024.0 * 1024.0 * 1024.0)),
+                appendableCount);
 
         // Estimate base metadata size + size needed for manifest entries if saved as single file
         long estimatedOverhead = calculateBaseMetadataSizeEstimate(sameDiff)
@@ -204,9 +220,11 @@ public class SameDiffSerializer {
         // Decide sharding based on estimated total size vs. limit
         boolean requiresSharding = estimatedTotalSizeSingleFile > MAX_SHARD_FILE_BYTES;
 
-        log.info("Auto-shard calculation: Estimated total size for single file: {} bytes (~{:.2f} GB). Shard limit: {} bytes. Requires sharding? {}",
+        log.info("Auto-shard calculation: Estimated total size for single file: {} bytes (~{} GB). Shard limit: {} bytes. Requires sharding? {}",
                 estimatedTotalSizeSingleFile >= 0 ? estimatedTotalSizeSingleFile : "Overflow",
-                estimatedTotalSizeSingleFile >= 0 ? estimatedTotalSizeSingleFile / (1024.0 * 1024.0 * 1024.0) : Double.POSITIVE_INFINITY,
+                estimatedTotalSizeSingleFile >= 0
+                        ? String.format("%.2f", estimatedTotalSizeSingleFile / (1024.0 * 1024.0 * 1024.0))
+                        : "Infinity",
                 MAX_SHARD_FILE_BYTES,
                 requiresSharding);
 
@@ -2413,6 +2431,26 @@ public class SameDiffSerializer {
                 // variable type and dispatches to the correct ArrayHolder. Repeating the
                 // holder assignment would turn initialization into DeviceLocalNDArray.update(),
                 // which creates an unnecessary delayed full-size copy on multi-device backends.
+                //
+                // Loaded arrays get the same immutability contract as the inline path
+                // (deserializeSmallNdArrayFromInlineBuffer): constant data/shape buffers and
+                // non-closeable. Without this, whether a loaded VARIABLE carried DataBuffer
+                // constness depended only on its serialized size (APPEND_THRESHOLD_BYTES), so
+                // every >= 1MB weight looked mutable to immutability-keyed consumers (the
+                // mixed-precision matmul cast cache re-cast them on every execution). Marking
+                // BEFORE association lets the array holders propagate constness to their copies.
+                resultArr = Nd4j.getDeallocatorService().registerPendingConstant(resultArr);
+                try {
+                    if (resultArr.data() != null) {
+                        resultArr.data().setConstant(true);
+                    }
+                    if (resultArr.shapeInfoDataBuffer() != null) {
+                        resultArr.shapeInfoDataBuffer().setConstant(true);
+                    }
+                    resultArr.setCloseable(false);
+                } finally {
+                    Nd4j.getDeallocatorService().releasePendingConstant(resultArr);
+                }
                 targetSD.setArrayForVariable(name, resultArr);
 
                 // Quick verification (only check for null, skip detailed logging)
@@ -3176,11 +3214,11 @@ public class SameDiffSerializer {
                 dataType = DataType.FLOAT;
             }
             log.debug("LOAD_INLINE [{}]: Creating true empty array with FRESH instance (DataType={})", varName, dataType);
-            // Create a FRESH empty array with its own DataBuffer — NOT the Nd4j.empty() singleton
-            // or NDArrayFactory.empty() which may return a shared/cached instance.
-            // When multiple constants share the same singleton, closing one DataBuffer closes
-            // all of them, causing 60+ dead constants and garbage model output.
-            INDArray emptyArr = Nd4j.create(dataType, new long[0]);
+            // A new instance per variable rather than the shared Nd4j.empty() singleton. An empty
+            // array has no DataBuffer, so there is nothing for one variable to close under another.
+            // Nd4j.create(dataType, new long[0]) is not empty: it returns a 0.0 scalar, which turns
+            // an absent optional input (an attention bias, an empty past KV) into a real one.
+            INDArray emptyArr = Nd4j.getNDArrayFactory().empty(dataType);
             log.debug("LOAD_INLINE [{}]: Created empty array isEmpty()={}, rank={}, shape={}, id={}",
                     varName, emptyArr.isEmpty(), emptyArr.rank(), Arrays.toString(emptyArr.shape()),
                     emptyArr.getId());
@@ -3921,7 +3959,11 @@ public class SameDiffSerializer {
     private static List<String> copyList(List<String> list) {
         return list == null ? null : new ArrayList<>(list);
     }
-    private static boolean isValidSdnbFile(File file) {
+    /**
+     * Whether {@code file} is a single-file SDNB model: a regular file at least one header long
+     * that starts with the SDNB magic. The rest of the header is checked when the file is loaded.
+     */
+    public static boolean isValidSdnbFile(File file) {
         if(!file.exists() || !file.isFile() || file.length() < HEADER_SIZE)
             return false;
         try(FileInputStream fis = new FileInputStream(file);

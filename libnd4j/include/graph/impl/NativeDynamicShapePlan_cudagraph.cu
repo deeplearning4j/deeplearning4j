@@ -38,6 +38,7 @@
 #include <graph/DspHashUtils.h>
 #include <graph/DspAnalysisUtils.h>
 #include <graph/DspThreadState.h>
+#include <graph/DspStreamGuard.h>
 #include <graph/DspVerifyUtils.h>
 #include <graph/DspSegmentLifecycle.h>
 #include <graph/DspSegmentHelpers.h>
@@ -50,13 +51,12 @@
 #include <memory/MemoryCounter.h>
 #include <memory/MemoryCounter.h>
 #include <helpers/AttentionWorkspace.h>
-#include <graph/gpu/NvrtcKernelBuilder.h>
-#include <graph/gpu/NvrtcKernelCache.h>
 #if HAVE_TRITON
 #include <graph/gpu/TritonGraphBackend.h>
 #endif
 
 #include <system/Environment.h>
+#include <system/common.h>
 #include <system/env_functions.h>
 #include <algorithm>
 #include <atomic>
@@ -360,69 +360,151 @@ static LongType computeSlotAddrHash(const NativeSlot* slots, int numSlots,
       });
 }
 
-static bool slotIsTransparentHostOnlyForGraphCoverage(
-    const NativeSlot& slot,
-    const SlotBufferInfo* ownership,
-    NDArray** outputSlots,
-    NDArray** externalArrays,
-    int numExt,
-    int totalOutputSlots) {
-  // Replay-stable host-only classes: shape metadata, constants, fused tails,
-  // and aliasing views/identity below. Constant-generation outputs are
-  // covered by the trait-driven value key when their values affect replay.
-  //
-  // CONST_GEN restricted to VALUE_DEPENDENT_SHAPE: fill ops (zeros_as, ones_as)
-  // are CUDA-graph-safe and must run inside the graph (see _gpubackend.cu comment).
-  // Only CONST_GEN+VALDEP ops (range, linspace, create) need pre-capture / host-sync.
-  if (slot.frozenConstantSlot() ||
-      slot.hasOpTrait(sd::ops::OP_TRAIT_SHAPE_ONLY_OUTPUT) ||
-      (slot.hasOpTrait(sd::ops::OP_TRAIT_CONSTANT_GENERATION) &&
-       slot.hasOpTrait(sd::ops::OP_TRAIT_VALUE_DEPENDENT_SHAPE)) ||
-      slot.fusedChain.isFusedChainTail) {
-    return true;
-  }
+// A declared view is not necessarily an alias: non-contiguous reshape can materialize.
+// Inspect only allocation/shape metadata; never migrate a buffer to manufacture this proof.
+static bool capturedDeviceAliasIsValid(NDArray* output, NDArray* input) {
+  if (output == nullptr || input == nullptr || output->isEmpty() ||
+      output->dataType() != input->dataType()) return false;
+  DataBuffer* buffer = output->dataBuffer();
+  if (buffer == nullptr || buffer != input->dataBuffer() || !buffer->isValid() ||
+      buffer->isClosed() || buffer->special() == nullptr) return false;
 
-  if (!(slot.isViewCapableOp() || slot.isIdentityOp()) ||
-      slot.wiring.numOutputs <= 0 ||
-      ownership == nullptr) {
-    return false;
-  }
-
-  for (int o = 0; o < slot.wiring.numOutputs; o++) {
-    int outIdx = slot.wiring.outputSlotIndices[o];
-    if (outIdx < 0 || outIdx >= totalOutputSlots) return false;
-
-    BufferOwnership owner = ownership[outIdx].ownership;
-    if (owner != BufferOwnership::VIEW_OF_SLOT &&
-        owner != BufferOwnership::VIEW_OF_WEIGHT) {
-      NDArray* out = (outputSlots != nullptr) ? outputSlots[outIdx] : nullptr;
-      DataBuffer* outDb = (out != nullptr) ? out->dataBuffer() : nullptr;
-      bool aliasesBoundInput = false;
-      if (outDb != nullptr && outDb->isValid()) {
-        // Ownership may have been classified between segments, after the
-        // producer slots were restored. A consumer-device migration view then
-        // looks SLOT_OWNED even though it aliases the input bound for capture.
-        // Prove the alias against those actual bindings, for internal as well
-        // as external sources; an independently materialized output still fails.
-        for (int i = 0; i < slot.wiring.numInputs; i++) {
-          int srcIdx = slot.wiring.inputSourceIndices[i];
-          NDArray* input = nullptr;
-          if (srcIdx >= 0 && srcIdx < totalOutputSlots && outputSlots != nullptr) {
-            input = outputSlots[srcIdx];
-          } else if (srcIdx < 0 && externalArrays != nullptr) {
-            int extIdx = -(srcIdx + 1);
-            if (extIdx < numExt) input = externalArrays[extIdx];
-          }
-          if (input != nullptr && input->dataBuffer() == outDb) {
-            aliasesBoundInput = true;
-            break;
-          }
-        }
-      }
-      if (!aliasesBoundInput) return false;
+  const LongType capacity = buffer->getNumElements();
+  LongType low = output->offset(), high = low;
+  if (low < 0 || low >= capacity) return false;
+  for (int d = 0; d < output->rankOf(); ++d) {
+    const LongType extent = output->sizeAt(d) - 1;
+    const LongType stride = output->strideAt(d);
+    if (extent < 0) return false;
+    if (stride > 0) {
+      if (extent > (capacity - 1 - high) / stride) return false;
+      high += extent * stride;
+    } else if (stride < 0) {
+      if (stride == std::numeric_limits<LongType>::min() || extent > low / (-stride)) return false;
+      low += extent * stride;
     }
   }
   return true;
+}
+
+// ResolveInput supplies the same maintained bindings used by view execution. Evidence is
+// per output (not per step index) and is copied into the handle before any replay can run.
+template <typename ResolveInput>
+static std::vector<::sd::cuda::CaptureOutputCoverage> classifyZeroNodeOutputs(
+    const NativeSlot& slot, NDArray** outputSlots, int totalOutputSlots,
+    ResolveInput resolveInput, const NativeSlot* slots, int numSlots,
+    const std::vector<::sd::cuda::CaptureAuditEntry>& priorAudit,
+    const int* requestedOutputs, int numRequestedOutputs) {
+  using Coverage = ::sd::cuda::CaptureOutputCoverage;
+  if (slot.wiring.numOutputs <= 0) return {};
+  std::vector<Coverage> result(static_cast<size_t>(slot.wiring.numOutputs), Coverage::UNVERIFIED);
+  for (int o = 0; o < slot.wiring.numOutputs; ++o) {
+    const int outIdx = slot.wiring.outputSlotIndices[o];
+    NDArray* out = outputSlots != nullptr && outIdx >= 0 && outIdx < totalOutputSlots
+        ? outputSlots[outIdx] : nullptr;
+    if (out == nullptr) continue;
+    if (out->isEmpty()) {
+      result[o] = Coverage::EMPTY;
+      continue;
+    }
+    DataBuffer* buffer = out->dataBuffer();
+    if (buffer == nullptr || !buffer->isValid() || buffer->isClosed()) continue;
+
+    if (slot.frozenConstantSlot()) {
+      result[o] = Coverage::FROZEN_CONSTANT;
+    } else if (slot.isValueIndependentShapeOutput() ||
+               (slot.hasOpTrait(sd::ops::OP_TRAIT_CONSTANT_GENERATION) &&
+                slot.hasOpTrait(sd::ops::OP_TRAIT_VALUE_DEPENDENT_SHAPE) &&
+                !slot.requiresLiveHostExecution())) {
+      // These values are guarded by the plan's shape/value key, not replay-time tensor work.
+      result[o] = Coverage::STABLE_METADATA;
+    } else if (slot.isViewCapableOp() || slot.isIdentityOp()) {
+      for (int i = 0; i < slot.wiring.numInputs; ++i) {
+        if (capturedDeviceAliasIsValid(out, resolveInput(slot.wiring.inputSourceIndices[i]))) {
+          result[o] = Coverage::MAINTAINED_ALIAS;
+          break;
+        }
+      }
+    } else if (slot.fusedChain.isFusedChainTail) {
+      // Fused execution writes the final member, not the head's private intermediate.
+      for (const auto& entry : priorAudit) {
+        if (entry.nodesContributed == 0 || entry.slotIndex < 0 || entry.slotIndex >= numSlots) continue;
+        for (int written : entry.deviceWrittenOutputSlots) {
+          if (written == outIdx && capturedDeviceAliasIsValid(out, outputSlots[written])) {
+            result[o] = Coverage::FUSED_PRODUCER;
+            break;
+          }
+        }
+        if (result[o] != Coverage::UNVERIFIED) break;
+
+        const NativeSlot& head = slots[entry.slotIndex];
+        const int count = head.fusedChain.fusedChainLength;
+        if (!entry.hasDeviceWriteSet || entry.deviceWrittenOutputSlots.empty() ||
+            !head.fusedChain.isFusedChainHead || count <= 0 || count > MAX_FUSED_CHAIN) continue;
+        bool privateMember = false;
+        for (int c = 0; c < count - 1; ++c) {
+          int member = head.fusedChain.fusedChainSlots[c];
+          if (member < 0 || member >= numSlots) continue;
+          for (int p = 0; p < slots[member].wiring.numOutputs; ++p) {
+            if (slots[member].wiring.outputSlotIndices[p] == outIdx) privateMember = true;
+          }
+        }
+        if (!privateMember) continue;
+        bool observed = false;
+        for (int r = 0; r < numRequestedOutputs; ++r) {
+          if (requestedOutputs == nullptr || requestedOutputs[r] == outIdx) observed = true;
+        }
+        for (int s = 0; s < numSlots && !observed; ++s) {
+          bool inChain = false;
+          for (int c = 0; c < count; ++c) {
+            if (head.fusedChain.fusedChainSlots[c] == s) inChain = true;
+          }
+          if (inChain) continue;
+          for (int i = 0; i < slots[s].wiring.numInputs; ++i) {
+            if (slots[s].wiring.inputSourceIndices[i] == outIdx) observed = true;
+          }
+        }
+        if (!observed) result[o] = Coverage::ELIDED_FUSED_INTERMEDIATE;
+        if (result[o] != Coverage::UNVERIFIED) break;
+      }
+    }
+  }
+  return result;
+}
+
+::sd::cuda::CaptureAuditEntry NativeDynamicShapePlan::buildSlotCaptureAudit(
+    int stepIndex, size_t nodesBefore, size_t nodesAfter,
+    NDArray** externalArrays, int numExt,
+    const std::vector<::sd::cuda::CaptureAuditEntry>& priorAudit) const {
+  ::sd::cuda::CaptureAuditEntry entry;
+  entry.slotIndex = stepIndex;
+  entry.nodesBefore = nodesBefore;
+  entry.nodesAfter = nodesAfter;
+  entry.nodesContributed = nodesAfter > nodesBefore ? nodesAfter - nodesBefore : 0;
+  if (stepIndex < 0 || stepIndex >= numSlots_) return entry;
+  const NativeSlot& slot = slots_[stepIndex];
+  entry.opName = slot.ident.opName;
+  if (entry.nodesContributed > 0) {
+    entry.kernels = 1;  // same conservative presence convention as recordSlotAudit
+    entry.hasDeviceWriteSet = true;
+    const NativeSlot* writer = &slot;
+    const int count = slot.fusedChain.fusedChainLength;
+    if (slot.fusedChain.isFusedChainHead && count > 0 && count <= MAX_FUSED_CHAIN) {
+      int finalStep = slot.fusedChain.fusedChainSlots[count - 1];
+      if (finalStep >= 0 && finalStep < numSlots_) writer = &slots_[finalStep];
+    }
+    for (int o = 0; o < writer->wiring.numOutputs; ++o) {
+      int output = writer->wiring.outputSlotIndices[o];
+      if (output >= 0 && output < totalOutputSlots_ && outputSlots_[output] != nullptr &&
+          !outputSlots_[output]->isEmpty()) entry.deviceWrittenOutputSlots.push_back(output);
+    }
+  } else {
+    entry.outputCoverage = classifyZeroNodeOutputs(
+        slot, outputSlots_, totalOutputSlots_,
+        [&](int source) { return resolveViewInput(source, externalArrays, numExt); },
+        slots_, numSlots_, priorAudit, requestedOutputSlotIndices_, numRequestedOutputs_);
+  }
+  return entry;
 }
 
 static bool slotSkipsPostReplayFixup(const NativeSlot& slot) {
@@ -578,13 +660,21 @@ LongType NativeDynamicShapePlan::computeCreateOpValueKey(
     // This keeps replay invalidation trait-driven instead of relying on op names.
     for (int i = 0; i < slot.wiring.numInputs; i++) {
       int srcIdx = slot.wiring.inputSourceIndices[i];
-      NDArray* inputArr = nullptr;
-      if (srcIdx < 0) {
-        int extIdx = -(srcIdx + 1);
-        if (extIdx < numExt) inputArr = externalInputs[extIdx];
-      } else if (srcIdx >= 0 && srcIdx < totalOutputSlots_) {
-        inputArr = outputSlots_[srcIdx];
-      }
+      // Resolve through resolveViewInput(), the single per-input storage
+      // selector every other consumer uses, instead of indexing externalInputs
+      // directly. The capture-time caller passes effectiveExternalsForCapture
+      // (composite capture substitutes the plan's stable staging array there),
+      // while the replay-time stability check in executeSegmentWithGpuGraph
+      // passes the raw, per-step Java-side externalArrays (fresh wrapper every
+      // step by design). The device-only fallback below hashes the input's
+      // buffer ADDRESS, not its content, so with two different arrays picked
+      // at capture vs lookup, a composite segment's create-op value key never
+      // matched post-capture even though the value never changed
+      // (composite_create_value_key_mismatch). resolveViewInput() substitutes
+      // the plan's own effectiveExternals_/stagingMaintainedThisExec_ state
+      // whenever staging applies, regardless of which externals array the
+      // caller passed in, so capture and lookup now hash the same buffer.
+      NDArray* inputArr = resolveViewInput(srcIdx, externalInputs, numExt);
       if (inputArr == nullptr || inputArr->lengthOf() == 0) continue;
 
       // Hash host-visible values when available. Async-only DSP execution must
@@ -830,6 +920,7 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
         WarmupAllocationTrackingGuard() : previous(tl_dspWarmupAllocationTracking) {
           tl_dspWarmupAllocationBytes = 0;
           tl_dspWarmupAllocationCount = 0;
+          tl_dspWarmupScratchBytes = 0;
           tl_dspWarmupAllocationTracking = true;
         }
         ~WarmupAllocationTrackingGuard() {
@@ -843,6 +934,12 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
           ? static_cast<size_t>(tl_dspWarmupAllocationBytes) : 0;
       const int warmupAllocationCount =
           tl_dspWarmupAllocationCount > 0 ? tl_dspWarmupAllocationCount : 0;
+      // Declared device scratch (PointersManager requests) keeps the largest
+      // sample, like the gross traffic below: capture replays the same requests.
+      if (!seg.exec.warmupWorkspaceAllocationObserved ||
+          tl_dspWarmupScratchBytes > seg.exec.warmupScratchBytes) {
+        seg.exec.warmupScratchBytes = tl_dspWarmupScratchBytes;
+      }
       if (!seg.exec.warmupWorkspaceAllocationObserved ||
           warmupAllocationBytes > seg.exec.warmupWorkspaceAllocationBytes ||
           (warmupAllocationBytes == seg.exec.warmupWorkspaceAllocationBytes &&
@@ -852,10 +949,12 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
       }
       seg.exec.warmupWorkspaceAllocationObserved = true;
       DSP_DIAG_SEG(MEMORY, segIdx,
-                   "warmup capture-workspace sample seg[%d-%d]: grossPoolRequests=%zu bytes count=%d",
+                   "warmup capture-workspace sample seg[%d-%d]: grossPoolRequests=%zu bytes count=%d "
+                   "declaredScratch=%zu bytes",
                    seg.def.startSlot, seg.def.endSlot,
                    seg.exec.warmupWorkspaceAllocationBytes,
-                   seg.exec.warmupWorkspaceAllocationCount);
+                   seg.exec.warmupWorkspaceAllocationCount,
+                   seg.exec.warmupScratchBytes);
 
       // This key represents a successfully materialized warmup shape. It cannot
       // become replay-visible until capture installs a ready replay handle.
@@ -987,6 +1086,21 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
   const size_t CAPTURE_WORKSPACE_HEADROOM_BYTES = 256ULL * 1024 * 1024;
   const bool hasWarmupAllocationSample =
       segments_.size() > 1 && seg.exec.warmupWorkspaceAllocationObserved;
+  // Declared device scratch (PointersManager::allocateDevMem requests observed in
+  // warmup, 256-aligned): capture serves each request from the bump workspace and
+  // throws when it does not fit (PointersManager.cu), so it is reserved on top of
+  // the sizing policy for every plan shape -- single-segment plans included, and
+  // never cut by the free-memory scale-down. The measured segmented target below
+  // already contains these bytes in its gross sample, so it subtracts them first.
+  const size_t reservedCaptureScratch =
+      seg.exec.warmupWorkspaceAllocationObserved ? seg.exec.warmupScratchBytes : 0;
+  auto addReservedCaptureScratch = [reservedCaptureScratch](size_t bytes) {
+    return bytes <= ((size_t)-1) - reservedCaptureScratch ? bytes + reservedCaptureScratch
+                                                          : (size_t)-1;
+  };
+  auto withoutReservedCaptureScratch = [reservedCaptureScratch](size_t bytes) {
+    return bytes > reservedCaptureScratch ? bytes - reservedCaptureScratch : size_t{0};
+  };
   size_t estimatedCaptureBytes = 0;
   for (int stepIdx = seg.def.startSlot; stepIdx <= seg.def.endSlot; stepIdx++) {
     NativeSlot& slot = slots_[stepIdx];
@@ -1028,13 +1142,17 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
           ? allocationCount * 256 : maxSize;
       measuredWorkspace = measuredWorkspace <= maxSize - alignmentBytes
           ? measuredWorkspace + alignmentBytes : maxSize;
+      measuredWorkspace = withoutReservedCaptureScratch(measuredWorkspace);
       const size_t minimumSegmentWorkspace =
           std::min(static_cast<size_t>(32) * 1024 * 1024, adaptiveCeiling);
       measuredWorkspace = std::max(minimumSegmentWorkspace,
                                    std::min(measuredWorkspace, adaptiveCeiling));
+      measuredWorkspace = addReservedCaptureScratch(measuredWorkspace);
       requiredFree = measuredWorkspace <= maxSize - CAPTURE_WORKSPACE_HEADROOM_BYTES
           ? measuredWorkspace + CAPTURE_WORKSPACE_HEADROOM_BYTES : maxSize;
       measuredWorkspaceBudget = true;
+    } else {
+      requiredFree = addReservedCaptureScratch(requiredFree);
     }
     auto& capturePool = memory::CudaMemoryPool::getInstance();
     const size_t configuredCublasWorkspace = !tl_cublasLtDisabled
@@ -1056,6 +1174,7 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
     try {
       capturePool.getStats(currentDevice, poolUsedBeforeTrim, poolReservedBeforeTrim);
     } catch (...) {
+      safeSetErrorContext(1, "CUDA graph capture: failed to query source pool statistics before trim");
       poolUsedBeforeTrim = 0;
       poolReservedBeforeTrim = 0;
     }
@@ -1071,6 +1190,7 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
       try {
         capturePool.getStats(currentDevice, poolUsedAfterTrim, poolReservedAfterTrim);
       } catch (...) {
+        safeSetErrorContext(1, "CUDA graph capture: failed to query source pool statistics after trim");
         poolUsedAfterTrim = 0;
         poolReservedAfterTrim = 0;
       }
@@ -1525,6 +1645,7 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
           try {
             capturePool.getStats(sourceDevice, viewPoolUsed, viewPoolReserved);
           } catch (...) {
+            safeSetErrorContext(1, "CUDA graph capture: failed to query view source pool statistics");
             viewPoolUsed = 0;
             viewPoolReserved = 0;
           }
@@ -1569,6 +1690,7 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
           capturePool.getStats(candidate, candidatePoolUsed,
                                candidatePoolReserved);
         } catch (...) {
+          safeSetErrorContext(1, "CUDA graph capture: failed to query candidate pool statistics");
           candidatePoolUsed = 0;
           candidatePoolReserved = 0;
         }
@@ -1750,6 +1872,9 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
           segmentWorkspaceTarget = segmentWorkspaceTarget <= maxSize - alignmentBytes
               ? segmentWorkspaceTarget + alignmentBytes
               : maxSize;
+          // The declared scratch inside the gross sample is reserved separately
+          // after the scale-down below; do not count it twice.
+          segmentWorkspaceTarget = withoutReservedCaptureScratch(segmentWorkspaceTarget);
           targetBasis = "warmup allocation traffic";
         }
         const size_t minimumSegmentWorkspace =
@@ -1819,6 +1944,16 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
                      workspaceSize / (1024*1024));
       }
     }
+    // Up-front reservation of the declared device scratch (see
+    // reservedCaptureScratch): whatever the policy above chose for the
+    // remaining capture traffic, these requests always fit.
+    if (reservedCaptureScratch > 0) {
+      DSP_DIAG_SEG(MEMORY, segIdx,
+                   "capture workspace reserves declared scratch seg[%d-%d]: policy=%zu "
+                   "scratch=%zu bytes",
+                   seg.def.startSlot, seg.def.endSlot, workspaceSize, reservedCaptureScratch);
+      workspaceSize = addReservedCaptureScratch(workspaceSize);
+    }
 
     DSP_DIAG_SEG(MEMORY, segIdx,
                  "capture workspace allocation: device=%d seg[%d-%d] configured=%zu "
@@ -1834,6 +1969,19 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
                     "cannot be replayed safely",
                     seg.def.startSlot, seg.def.endSlot,
                     gpuFree / (1024*1024), workspaceSize / (1024*1024));
+    }
+  }
+
+  // This capture bakes live addresses: a drifted in-place external whose
+  // replayed writes still sit only in an older captured copy is published to
+  // its live buffer first, while no capture TLS is installed (the copy and its
+  // write event must execute, not be recorded). Stream-ordered, no host wait.
+  {
+    const std::string prePublishError =
+        publishDirtyReboundWritebacksBeforeCapture(resolvedCaptureStream, "monolithic capture");
+    if (!prePublishError.empty()) {
+      DSP_THROW_SEG(COMPILE, seg.def.startSlot, "CUDA graph capture for seg[%d-%d] blocked: %s",
+                    seg.def.startSlot, seg.def.endSlot, prePublishError.c_str());
     }
   }
 
@@ -2060,6 +2208,10 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
   // the same rule or generic elementwise/broadcast ops run on the LC default
   // stream and appear as false "host-only" holes in the capture audit.
   ScopedDspGapStream gapStreamCaptureGuard(cudaStr);
+  // Capture reservation can rehome this segment AFTER bindRandomGenerator. Reserve
+  // the generator on its actual device now; capture must never allocate RNG state
+  // (including the synchronous allocation ABI used by ZLUDA).
+  if (hasStatefulSlots_) randomStatePrepare(&planRandomState_);
 
   // PRE-MATERIALIZE output device shape buffers BEFORE beginCapture. Allocation is illegal
   // once the thread is capturing (cudaMallocAsync → err900 cudaErrorStreamCaptureUnsupported,
@@ -2168,6 +2320,11 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
           }
         }
         if (allOutputsPopulated) {
+          const size_t nodes = handle->getNumNodesDuringCapture(cudaStr);
+          auto entry = buildSlotCaptureAudit(stepIdx, nodes, nodes, captureExternals, numExt,
+                                             lastCaptureAudit_);
+          handle->recordAuditEntry(entry);
+          lastCaptureAudit_.push_back(std::move(entry));
           frozenConstSkipped++;
           continue;
         }
@@ -2226,12 +2383,10 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
       size_t nodesContributed = (nodesAfter > nodesBefore) ? (nodesAfter - nodesBefore) : 0;
       bool isHostOnlyOp = (nodesContributed == 0);
       {
-        ::sd::cuda::CaptureAuditEntry entry;
-        entry.slotIndex = stepIdx;
-        entry.opName = slots_[stepIdx].ident.opName;
-        entry.nodesBefore = nodesBefore;
-        entry.nodesAfter = nodesAfter;
-        entry.nodesContributed = nodesContributed;
+        auto entry = buildSlotCaptureAudit(stepIdx, nodesBefore, nodesAfter,
+                                           captureExternals, numExt, lastCaptureAudit_);
+        entry.kernels = 0;  // exact node-type breakdown below replaces the presence estimate
+        isHostOnlyOp = entry.isHostOnly();
 
         // Populate per-op node type breakdown by querying the in-progress capture graph.
         // This lets postGraphReplayFixup distinguish ops with only memcpy/memset nodes
@@ -2680,59 +2835,34 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
       return Status::OK;
     }
 
-    // Interleaved non-transparent host-only check: after the gap-stream capture
-    // override above, ordinary GPU-capable ops must contribute graph nodes. If a
-    // materializing op still contributes 0 nodes before a downstream GPU op, the
-    // segment topology is invalid for monolithic capture and must be fixed at
-    // segmentation level rather than hidden behind permanent slot-by-slot.
-    if (!lastCaptureAudit_.empty()) {
-      bool hasInterleavedHostOnly = false;
-      for (size_t ai = 0; ai < lastCaptureAudit_.size(); ai++) {
-        if (lastCaptureAudit_[ai].nodesContributed == 0) {
-          int hostSlotIdx = lastCaptureAudit_[ai].slotIndex;
-          bool transparent =
-              hostSlotIdx >= 0 && hostSlotIdx < numSlots_ &&
-              slotIsTransparentHostOnlyForGraphCoverage(
-                  slots_[hostSlotIdx], slotOwnership_, outputSlots_, captureExternals,
-                  numExt, totalOutputSlots_);
-          if (transparent) continue;
-          for (size_t aj = ai + 1; aj < lastCaptureAudit_.size(); aj++) {
-            if (lastCaptureAudit_[aj].nodesContributed > 0) {
-              DSP_DIAG_SEG(COMPILE, segIdx,
-                           "INTERLEAVED_HOST_ONLY: seg[%d-%d] slot %d (%s) is host-only (0 nodes) "
-                           "but downstream slot %d (%s) has %zu GPU nodes after capture-stream "
-                           "unification. This is a segmentation/capture coverage bug, not a "
-                           "valid terminal slot-by-slot outcome.",
-                           seg.def.startSlot, seg.def.endSlot,
-                           lastCaptureAudit_[ai].slotIndex,
-                           lastCaptureAudit_[ai].opName.c_str(),
-                           lastCaptureAudit_[aj].slotIndex,
-                           lastCaptureAudit_[aj].opName.c_str(),
-                           lastCaptureAudit_[aj].nodesContributed);
-              hasInterleavedHostOnly = true;
-              break;
-            }
-          }
-          if (hasInterleavedHostOnly) break;
-        }
+    // Validate the same capture-time output evidence used by diagnostics and the public
+    // validation API. Reject unrecorded tensor work before launch, including terminal ops;
+    // enabling timing must not introduce a different coverage policy after sealing.
+    if (!validateCapturedGraph(segIdx)) {
+      tl_captureReplicateCache.clear();
+      clearGraphStreamError(cudaStr);
+      platformCleanupSegmentForRebuild(seg);
+      clearGraphStreamError(cudaStr);
+      std::memcpy(outputSlots_, preCapOutputSlots.data(), sizeof(NDArray*) * totalOutputSlots_);
+      for (int s = seg.def.startSlot; s <= seg.def.endSlot; s++) {
+        slots_[s].slotPhase = savedSlotPhases[s - seg.def.startSlot];
       }
-      if (hasInterleavedHostOnly) {
-        tl_captureReplicateCache.clear();
-        clearGraphStreamError(cudaStr);
-        platformCleanupSegmentForRebuild(seg);
-        clearGraphStreamError(cudaStr);
-        std::memcpy(outputSlots_, preCapOutputSlots.data(), sizeof(NDArray*) * totalOutputSlots_);
-        for (int s = seg.def.startSlot; s <= seg.def.endSlot; s++) {
-          slots_[s].slotPhase = savedSlotPhases[s - seg.def.startSlot];
-        }
-        invalidateSegmentShapeState(seg);
-        return cudaGraphFailure(
-            "CUDA graph capture coverage failed for seg[%d-%d]: a host-only "
-            "materializing slot precedes a downstream GPU slot",
-            seg.def.startSlot, seg.def.endSlot);
-      }
+      invalidateSegmentShapeState(seg);
+      return cudaGraphFailure(
+          "CUDA graph capture coverage failed for seg[%d-%d]: uncaptured tensor outputs",
+          seg.def.startSlot, seg.def.endSlot);
     }
   }
+
+  // Record the device address this capture baked in for every device-managed
+  // external input the segment reads. The staging passthrough later verifies
+  // ADDRESS IDENTITY against this baseline on every replay: a skip is only
+  // valid while the live address still equals the baked address. Recorded
+  // BEFORE the first launch: that launch writes the live buffer directly, and
+  // its post-replay fixup must not treat a REBOUND entry queued against the
+  // previous captured copy as current (it would copy that stale copy over the
+  // new writes).
+  recordManagedExtBakedAddrsForCapture(seg, captureExternals, numExt);
 
   const bool launchSucceeded = handle->launchAsync(cudaStr);
 #if HAVE_TRITON
@@ -2771,6 +2901,13 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
     seg.exec.replayHandle->addCapturedHostPtr(ptr);
   }
   tl_capturedHostPtrs.clear();
+  // Same for the capture's module retains (one per Triton module baked into
+  // this graph): the handle's destruction releases them, which unpins the
+  // modules for the residency LRU. Left in TLS they would never be released.
+  for (auto* mod : tl_capturedModules) {
+    seg.exec.replayHandle->addCapturedModule(mod);
+  }
+  tl_capturedModules.clear();
   tl_captureReplicateCache.clear();
   captureGuard.commit();  // ownership transferred — guard must NOT free host ptrs
 
@@ -2788,12 +2925,6 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
       "CUDA",
       /*gapsCaptured=*/false);
   snapshotExternalAddrs(seg, captureExternals, numExt);
-
-  // Record the device address this capture baked in for every device-managed
-  // external input the segment reads. The staging passthrough later verifies
-  // ADDRESS IDENTITY against this baseline on every replay: a skip is only
-  // valid while the live address still equals the baked address.
-  recordManagedExtBakedAddrsForCapture(seg, captureExternals, numExt);
 
   if (seg.exec.captureRehomePending) {
     // Verify every materialized output still uses its staged target allocation,
@@ -3071,6 +3202,7 @@ void NativeDynamicShapePlan::performReplayVerify(
     reportUnavailable("no_numeric_replay_outputs");
     return;
   }
+  noteHostWait();  // opt-in replay verification only (tritonVerifyKernels)
   if (cudaStreamSynchronize(verificationStream) != cudaSuccess) {
     cudaGetLastError();
     reportUnavailable("replay_output_sync_failed");
@@ -3084,6 +3216,7 @@ void NativeDynamicShapePlan::performReplayVerify(
         static_cast<LongType>(serializedPlanBytes_.size()),
         GraphExecutionMode::GEM_SLOT_BY_SLOT));
   } catch (...) {
+    safeSetErrorContext(1, "CUDA graph verification: failed to clone reference plan");
     referencePlan.reset();
   }
   if (!referencePlan) {
@@ -3109,6 +3242,14 @@ void NativeDynamicShapePlan::performReplayVerify(
   // table; the live plan's table is never touched.
   std::vector<NDArray*> verifyExternalTable(externalArrays, externalArrays + numExt);
   NDArray** verifyExternals = verifyExternalTable.data();
+
+  // The reference plan's random slots draw from a PRIVATE copy of the plan generator's value at
+  // this execution's entry (the value the live segments started from), never from the live
+  // generator: verification must not advance or diverge the live stream, host or device copy.
+  // The copy lives until the reference plan (bound to it, never published) is destroyed below.
+  RandomGenerator verifyRandomState =
+      verifyRandomStateValid_ ? verifyRandomState_ : randomStateSnapshot(&planRandomState_);
+  referencePlan->bindRandomGenerator(&verifyRandomState);
 
   Status referenceStatus = Status::OK;
   for (auto& referenceSegment : referencePlan->segments_) {
@@ -3159,6 +3300,7 @@ void NativeDynamicShapePlan::performReplayVerify(
       return;
     }
   }
+  noteHostWait();
   if (cudaStreamSynchronize(verificationStream) != cudaSuccess) {
     cudaGetLastError();
     reportUnavailable("reference_output_sync_failed");
@@ -3493,14 +3635,24 @@ Status NativeDynamicShapePlan::postReplayFixupRange(
   for (int stepIdx = startSlot; stepIdx <= endSlot; stepIdx++) {
     if (stepIdx < 0 || stepIdx >= numSlots_) continue;
     if (audit != nullptr) {
-      bool graphWrote = false;
+      const ::sd::cuda::CaptureAuditEntry* written = nullptr;
       for (const auto& entry : *audit) {
-        if (entry.slotIndex == stepIdx) {
-          graphWrote = entry.nodesContributed > 0;
+        if (entry.slotIndex == stepIdx && entry.nodesContributed > 0) {
+          written = &entry;
           break;
         }
       }
-      if (!graphWrote) continue;  // host-only/uncaptured: Step 2 handles it
+      if (written == nullptr) continue;
+      if (written->hasDeviceWriteSet) {
+        for (int output : written->deviceWrittenOutputSlots) {
+          if (output < 0 || output >= totalOutputSlots_) continue;
+          NDArray* arr = outputSlots_[output];
+          if (arr != nullptr && arr->dataBuffer() != nullptr && !arr->dataBuffer()->isClosed()) {
+            arr->tickWriteDevice();
+          }
+        }
+        continue;
+      }
     }
     const NativeSlot& slot = slots_[stepIdx];
     for (int o = 0; o < slot.wiring.numOutputs; o++) {
@@ -3510,6 +3662,28 @@ Status NativeDynamicShapePlan::postReplayFixupRange(
       if (arr != nullptr && arr->dataBuffer() != nullptr && !arr->dataBuffer()->isClosed()) {
         arr->tickWriteDevice();
       }
+    }
+  }
+
+  // Step 1b: drifted (REBOUND) device-managed externals this range writes in
+  // place were written at their captured address. Mark them dirty; copy them
+  // back into the caller's live buffers, ordered after the replay, once the
+  // range holding their LAST writer slot has replayed. Step 2's host
+  // re-executions and any other eager accessor publish a still-dirty entry
+  // first (platformExecuteSlot), as do the next staging pass and the end of
+  // the execution.
+  if (!pendingReboundWritebacks_.empty()) {
+    const std::string writebackError = flushReboundWritebacks(
+        stream != nullptr ? *static_cast<cudaStream_t*>(stream) : nullptr, startSlot, endSlot);
+    if (!writebackError.empty()) {
+      DSP_DIAG(EXECUTE, "%s: REBOUND write-back failed for [%d-%d]: %s",
+               diagTag, startSlot, endSlot, writebackError.c_str());
+      recordCudaGraphStatusDetailIfMissing(
+          Status::KERNEL_FAILURE,
+          std::string("CUDA graph replay REBOUND write-back [") +
+              std::to_string(startSlot) + "-" + std::to_string(endSlot) + "]: " +
+              writebackError);
+      return Status::KERNEL_FAILURE;
     }
   }
 
@@ -3529,12 +3703,37 @@ Status NativeDynamicShapePlan::postReplayFixupRange(
       if (entry.slotIndex >= startSlot &&
           entry.slotIndex <= endSlot &&
           (entry.nodesContributed == 0 || entry.kernels == 0)) {
-        if (entry.slotIndex >= 0 && entry.slotIndex < numSlots_ &&
-            slotSkipsPostReplayFixup(slots_[entry.slotIndex])) {
-          DSP_DIAG(EXECUTE, "%s: post-replay fixup skip slot %d (%s) — %s",
-                   diagTag, entry.slotIndex, entry.opName.c_str(),
-                   postReplayFixupSkipReason(slots_[entry.slotIndex]));
-          continue;
+        if (entry.slotIndex >= 0 && entry.slotIndex < numSlots_) {
+          if (entry.nodesContributed == 0) {
+            // Older composite capture sites have only node attribution. Prove their
+            // current bindings using the same classifier, never just a view-capable hint.
+            bool stableOutputs = entry.hasReplayStableOutputs();
+            if (entry.outputCoverage.empty()) {
+              const auto coverage = classifyZeroNodeOutputs(
+                  slots_[entry.slotIndex], outputSlots_, totalOutputSlots_,
+                  [&](int source) { return resolveViewInput(source, externalArrays, numExt); },
+                  slots_, numSlots_, *audit, requestedOutputSlotIndices_, numRequestedOutputs_);
+              stableOutputs = !coverage.empty();
+              for (auto output : coverage) {
+                if (output == ::sd::cuda::CaptureOutputCoverage::UNVERIFIED) stableOutputs = false;
+              }
+            }
+            if (stableOutputs) {
+              DSP_DIAG(EXECUTE, "%s: post-replay fixup skip slot %d (%s) — proven replay-stable outputs",
+                       diagTag, entry.slotIndex, entry.opName.c_str());
+              continue;
+            }
+            recordCudaGraphStatusDetailIfMissing(
+                Status::KERNEL_FAILURE, "CUDA replay has unverified zero-node tensor outputs at step " +
+                    std::to_string(entry.slotIndex) + " (" + entry.opName + ")");
+            return Status::KERNEL_FAILURE;
+          }
+          if (slotSkipsPostReplayFixup(slots_[entry.slotIndex])) {
+            DSP_DIAG(EXECUTE, "%s: post-replay fixup skip slot %d (%s) — %s",
+                     diagTag, entry.slotIndex, entry.opName.c_str(),
+                     postReplayFixupSkipReason(slots_[entry.slotIndex]));
+            continue;
+          }
         }
         const char* reason = (entry.nodesContributed == 0) ? "host-only (0 nodes)"
                              : "setup-only (0 kernels)";
@@ -3561,6 +3760,318 @@ Status NativeDynamicShapePlan::postReplayFixupRange(
   }
 
   return Status::OK;
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// flushReboundWritebacks — publish a drifted in-place external's graph writes.
+//
+// A device-managed external whose live allocation moved after capture is
+// refreshed INTO the captured address before replay (refreshCapturedManaged-
+// Address). When an op of the replayed range writes that external in place
+// (OpDescriptor in-place-written metadata, resolved per external by
+// computeExternalInputsWrittenInPlace), the graph's writes land in the captured
+// copy; the caller's live buffer must receive them too. Per queued entry of
+// this device whose writer slot lies in [startSlot, endSlot]:
+//   contiguous  -> stream-ordered copy captured -> live, ordered after the
+//                  replay (same device: on the replay stream; other device:
+//                  dspOrderedCrossDeviceCopy with the replay stream as the
+//                  RAW producer), then the live buffer's write event is
+//                  recorded on the issuing stream and the replay stream waits
+//                  for it (WAR: the next replay rewrites the captured copy);
+//   strided view -> stride-aware assign from a non-owning wrapper over the
+//                  captured address, on the replay stream (same rule as the
+//                  REBOUND refresh).
+// The live buffer is then marked device-authoritative. No host wait.
+//
+// Write-back happens ONCE per call per external, after the replay range that
+// holds its LAST in-place writer slot (externalInPlaceWriterSlots_.back()):
+// an earlier writer range only marks the entry dirty, because later graph
+// readers and writers use the captured copy. Anything that reads the LIVE
+// buffer before that point publishes the dirty entry first
+// (flushDirtyReboundWritebacks: eager accessor slot, next staging pass, end of
+// execution), and publishing clears the mark.
+// ═══════════════════════════════════════════════════════════════════════════
+bool NativeDynamicShapePlan::reboundBakedAddressCurrent(const PendingReboundWriteback& entry) const {
+  // A capture during this call re-baked the live address: the graph wrote
+  // the live buffer directly and the old captured copy is stale.
+  auto deviceBaked = managedExtBakedAddrs_.find(entry.device);
+  if (deviceBaked == managedExtBakedAddrs_.end()) return false;
+  auto baked = deviceBaked->second.find(entry.extIdx);
+  return baked != deviceBaked->second.end() && baked->second == entry.bakedAddr;
+}
+
+std::string NativeDynamicShapePlan::flushReboundWritebacks(cudaStream_t replayStream,
+                                                          int startSlot, int endSlot) {
+  if (pendingReboundWritebacks_.empty()) return {};
+  if (replayStream != nullptr && DebugHelper::streamIsCapturing(&replayStream)) {
+    // A capture is being recorded, not replayed: its graph will bake the live
+    // address, so there are no captured-copy writes to publish.
+    return {};
+  }
+  int device = -1;
+  const cudaError_t deviceErr = cudaGetDevice(&device);
+  if (deviceErr != cudaSuccess) {
+    cudaGetLastError();
+    return std::string("cudaGetDevice failed: ") + cudaGetErrorString(deviceErr);
+  }
+
+  for (PendingReboundWriteback& entry : pendingReboundWritebacks_) {
+    if (entry.device != device || entry.ext == nullptr || entry.bakedAddr == nullptr) continue;
+    if (entry.extIdx < 0 || entry.extIdx >= static_cast<int>(externalInPlaceWriterSlots_.size())) continue;
+    const auto& writers = externalInPlaceWriterSlots_[entry.extIdx];
+    if (writers.empty()) continue;
+    bool writerReplayed = false;
+    for (int writer : writers) {
+      if (writer >= startSlot && writer <= endSlot) {
+        writerReplayed = true;
+        break;
+      }
+    }
+    if (writerReplayed && reboundBakedAddressCurrent(entry)) {
+      entry.dirty = true;
+      entry.dirtyStream = replayStream;
+    }
+    // No writer after this range: the captured copy now holds the call's
+    // final in-place writes. Publish them once.
+    if (entry.dirty && writers.back() <= endSlot) {
+      std::string error = writeBackReboundEntry(entry);
+      if (!error.empty()) return error;
+    }
+  }
+  return {};
+}
+
+std::string NativeDynamicShapePlan::flushDirtyReboundWritebacks(int accessorSlot,
+                                                               cudaStream_t orderStream) {
+  return flushSelectedDirtyReboundWritebacks(accessorSlot, nullptr, orderStream);
+}
+
+std::string NativeDynamicShapePlan::flushDirtyReboundWritebacksForBuffers(
+    const std::vector<const DataBuffer*>& buffers, cudaStream_t orderStream) {
+  if (buffers.empty()) return {};
+  return flushSelectedDirtyReboundWritebacks(-1, &buffers, orderStream);
+}
+
+// Every dirty entry is published BEFORE a capture begins (or an arg table is
+// re-recorded): the capture bakes the live address, after which
+// reboundBakedAddressCurrent no longer recognises the captured copy that
+// holds the pending writes. Nothing here may leave an entry dirty silently.
+std::string NativeDynamicShapePlan::publishDirtyReboundWritebacksBeforeCapture(cudaStream_t orderStream,
+                                                                               const char* reason) {
+  if (pendingReboundWritebacks_.empty()) return {};
+  int dirtyCount = 0;
+  for (const PendingReboundWriteback& entry : pendingReboundWritebacks_) {
+    if (entry.dirty) dirtyCount++;
+  }
+  if (dirtyCount == 0) return {};
+  const char* why = reason != nullptr ? reason : "capture";
+  // A stream that is already recording would bake the write-back copy into
+  // the graph instead of executing it.
+  if (orderStream != nullptr && DebugHelper::streamIsCapturing(&orderStream)) {
+    return std::string("pre-capture REBOUND publish (") + why + "): " + std::to_string(dirtyCount) +
+           " dirty captured-copy write-back(s) pending while the order stream is already capturing";
+  }
+  const std::string error = flushSelectedDirtyReboundWritebacks(-1, nullptr, orderStream);
+  if (!error.empty()) return std::string("pre-capture REBOUND publish (") + why + "): " + error;
+  // flushSelected skips an entry whose producing stream is itself recording;
+  // such an entry would now be re-baked unpublished.
+  for (const PendingReboundWriteback& entry : pendingReboundWritebacks_) {
+    if (!entry.dirty) continue;
+    return std::string("pre-capture REBOUND publish (") + why + "): ext[" + std::to_string(entry.extIdx) +
+           "] dirty on device " + std::to_string(entry.device) +
+           " cannot be published: its replay stream is capturing";
+  }
+  DSP_DIAG(MEMORY, "STAGING_REBOUND: published %d dirty write-back(s) before %s", dirtyCount, why);
+  return {};
+}
+
+std::string NativeDynamicShapePlan::flushSelectedDirtyReboundWritebacks(
+    int accessorSlot, const std::vector<const DataBuffer*>* buffers, cudaStream_t orderStream) {
+  if (pendingReboundWritebacks_.empty()) return {};
+  auto selected = [&](const PendingReboundWriteback& entry) -> bool {
+    if (!entry.dirty) return false;
+    if (accessorSlot >= 0 && !slotAccessesExternalStorage(entry.extIdx, accessorSlot)) return false;
+    if (buffers != nullptr) {
+      const DataBuffer* live = entry.ext != nullptr ? entry.ext->dataBuffer() : nullptr;
+      if (live == nullptr || std::find(buffers->begin(), buffers->end(), live) == buffers->end()) return false;
+    }
+    return true;
+  };
+  int callerDevice = -1;
+  bool anyDirty = false;
+  for (const PendingReboundWriteback& entry : pendingReboundWritebacks_) {
+    if (!selected(entry)) continue;
+    anyDirty = true;
+    break;
+  }
+  if (!anyDirty) return {};
+  const cudaError_t deviceErr = cudaGetDevice(&callerDevice);
+  if (deviceErr != cudaSuccess) {
+    cudaGetLastError();
+    return std::string("cudaGetDevice failed: ") + cudaGetErrorString(deviceErr);
+  }
+  // A capturing order stream records, it does not execute: a copy ordered
+  // into it would be baked into the graph. The entries stay dirty for the
+  // next uncaptured flush point.
+  if (orderStream != nullptr && DebugHelper::streamIsCapturing(&orderStream)) return {};
+
+  std::string error;
+  for (PendingReboundWriteback& entry : pendingReboundWritebacks_) {
+    if (!selected(entry)) continue;
+    cudaStream_t dirtyStream = entry.dirtyStream;
+    if (dirtyStream != nullptr && DebugHelper::streamIsCapturing(&dirtyStream)) continue;
+    DataBuffer* liveBuffer = entry.ext != nullptr ? entry.ext->dataBuffer() : nullptr;
+    error = writeBackReboundEntry(entry);
+    if (!error.empty()) break;
+    if (orderStream != nullptr && liveBuffer != nullptr && !liveBuffer->isClosed()) {
+      if (cudaSetDevice(callerDevice) != cudaSuccess) {
+        cudaGetLastError();
+        error = "ext[" + std::to_string(entry.extIdx) + "] cannot rebind caller device " +
+                std::to_string(callerDevice);
+        break;
+      }
+      try {
+        // The accessor / exit stream reads the published live bytes.
+        liveBuffer->waitForSpecialWriteEvent(orderStream);
+      } catch (const std::exception& e) {
+        error = "ext[" + std::to_string(entry.extIdx) + "] write-back ordering failed: " + e.what();
+        break;
+      }
+    }
+  }
+  if (cudaSetDevice(callerDevice) != cudaSuccess) {
+    cudaGetLastError();
+    if (error.empty()) error = "cannot restore caller device " + std::to_string(callerDevice);
+  }
+  return error;
+}
+
+int NativeDynamicShapePlan::discardDirtyReboundWritebacks() {
+  int dropped = 0;
+  for (PendingReboundWriteback& entry : pendingReboundWritebacks_) {
+    if (entry.dirty) dropped++;
+    entry.dirty = false;
+    entry.dirtyStream = nullptr;
+  }
+  return dropped;
+}
+
+std::string NativeDynamicShapePlan::writeBackReboundEntry(PendingReboundWriteback& entry) {
+  // Cleared first: whatever the outcome, these replayed writes are published
+  // (or reported as failed) exactly once. A dirty entry holds writes the live
+  // buffer lacks, so every path that cannot publish them is a failure, never
+  // a silent drop.
+  const cudaStream_t replayStream = entry.dirtyStream;
+  entry.dirty = false;
+  entry.dirtyStream = nullptr;
+  const std::string label = "ext[" + std::to_string(entry.extIdx) + "] ";
+  if (entry.ext == nullptr || entry.bakedAddr == nullptr || entry.device < 0) {
+    return label + "dirty captured-copy writes have no live array, captured address or device";
+  }
+  if (!reboundBakedAddressCurrent(entry)) {
+    // A capture re-baked this external before its captured-copy writes were
+    // published (publishDirtyReboundWritebacksBeforeCapture must run first).
+    return label + "dirty captured-copy writes at " + std::to_string(reinterpret_cast<uintptr_t>(entry.bakedAddr)) +
+           " on device " + std::to_string(entry.device) + " were re-baked by a capture before publication";
+  }
+  NDArray* ext = entry.ext;
+  DataBuffer* liveBuffer = ext->dataBuffer();
+  if (liveBuffer == nullptr || liveBuffer->isClosed()) {
+    return label + "live buffer was closed while it still lacked replayed in-place writes";
+  }
+  if (ext->isEmpty()) return {};  // no bytes to publish
+  void* liveAddr = residentDeviceAddress(ext);
+  if (liveAddr == nullptr) {
+    return label + "live buffer has no resident device allocation to receive replayed in-place writes";
+  }
+  if (liveAddr == entry.bakedAddr) return {};  // the graph wrote the live buffer itself
+  const size_t bytes = static_cast<size_t>(ext->lengthOf()) * ext->sizeOfT();
+  if (bytes == 0) return {};
+
+  const int device = entry.device;
+  if (cudaSetDevice(device) != cudaSuccess) {
+    cudaGetLastError();
+    return "ext[" + std::to_string(entry.extIdx) + "] cannot bind replay device " + std::to_string(device);
+  }
+  // The replay stream (or, for a legacy-stream replay, this thread's blocking
+  // per-thread stream, which orders after legacy work) is the RAW producer.
+  const cudaStream_t producer = replayStream != nullptr ? replayStream : cudaStreamPerThread;
+
+  {
+    if (shape::strideDescendingCAscendingF(ext->shapeInfo())) {
+      cudaPointerAttributes liveAttrs;
+      const cudaError_t attrErr = cudaPointerGetAttributes(&liveAttrs, liveAddr);
+      if (attrErr != cudaSuccess) cudaGetLastError();
+      const int liveDevice = (attrErr == cudaSuccess && liveAttrs.type == cudaMemoryTypeDevice)
+          ? liveAttrs.device : device;
+      // Same device: on the replay stream itself. Other device: the per-thread
+      // stream there, after the replay by event (helper leaves liveDevice current).
+      const cudaStream_t issueStream = liveDevice == device ? replayStream : nullptr;
+      const cudaError_t copyErr = dspOrderedCrossDeviceCopy(
+          liveAddr, liveDevice, issueStream, entry.bakedAddr, device, producer, bytes);
+      if (copyErr != cudaSuccess) {
+        cudaGetLastError();
+        cudaSetDevice(device);
+        return "ext[" + std::to_string(entry.extIdx) + "] copy captured->live failed (source device " +
+               std::to_string(device) + ", live device " + std::to_string(liveDevice) + "): " +
+               cudaGetErrorString(copyErr);
+      }
+      try {
+        // Publish the live buffer's new contents for its own consumers and
+        // order its next free/reuse after the copy. The DSP stream guard is
+        // cleared so the record is not suppressed as in-plan traffic.
+        DspStreamGuard publishGuard(nullptr);
+        liveBuffer->recordSpecialWriteEvent(issueStream != nullptr ? issueStream : cudaStreamPerThread);
+        cudaSetDevice(device);
+        // WAR: the next replay rewrites the captured copy this copy reads.
+        if (liveDevice != device) liveBuffer->waitForSpecialWriteEvent(producer);
+      } catch (const std::exception& e) {
+        cudaSetDevice(device);
+        return "ext[" + std::to_string(entry.extIdx) + "] write-back publish failed: " + e.what();
+      }
+    } else {
+      DataBuffer* bakedSourceDb = new DataBuffer(nullptr, entry.bakedAddr,
+                                                 liveBuffer->getLenInBytes(), ext->dataType(),
+                                                 /*isOwnerPrimary=*/false, /*isOwnerSpecial=*/false);
+      // Device-only source: the captured bytes are authoritative.
+      bakedSourceDb->writeSpecial();
+      NDArray* bakedSource = nullptr;
+      try {
+        bakedSource = new NDArray(bakedSourceDb, ext->ordering(), *ext->getShapeAsVector(),
+                                  ext->dataType(), LaunchContext::defaultContext(),
+                                  /*isBuffAlloc=*/false, /*isView=*/false, /*offset=*/0);
+        bakedSource->setShapeInfo(ext->shapeInfo());
+        ScopedDspGapStream writebackGap(replayStream);
+        cudaGetLastError();
+        ext->assign(bakedSource);
+      } catch (const std::exception& e) {
+        delete bakedSource;
+        delete bakedSourceDb;
+        return "ext[" + std::to_string(entry.extIdx) + "] strided write-back failed: " + e.what();
+      }
+      const cudaError_t assignErr = cudaGetLastError();
+      delete bakedSource;
+      delete bakedSourceDb;
+      if (assignErr != cudaSuccess) {
+        return "ext[" + std::to_string(entry.extIdx) + "] strided write-back failed: " +
+               cudaGetErrorString(assignErr);
+      }
+      try {
+        // Publish the assign (issued on the replay stream) so a reader on
+        // another stream - an eager accessor, the exit stream - can order
+        // after it.
+        DspStreamGuard publishGuard(nullptr);
+        liveBuffer->recordSpecialWriteEvent(producer);
+      } catch (const std::exception& e) {
+        return "ext[" + std::to_string(entry.extIdx) + "] strided write-back publish failed: " + e.what();
+      }
+    }
+    ext->tickWriteDevice();
+    noteReboundWriteback(bytes);
+    DSP_DIAG(MEMORY, "STAGING_REBOUND[%d]: wrote back %zu in-place bytes captured=%p -> live=%p",
+             entry.extIdx, bytes, entry.bakedAddr, liveAddr);
+  }
+  return {};
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -3881,6 +4392,24 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
   // fall back to raw external arrays after a partial staging failure.
   stagingMaintainedThisExec_ = false;
 
+  // Staging storage is owned per CUDA device. A single NDArray cannot safely
+  // serve graph islands captured on different GPUs: its specialBuffer() may
+  // lazily rebind when the active device changes, invalidating a captured
+  // pointer. Keep the device-0 raw array for compatibility and use vectors for
+  // secondary devices; activeStagingBuffers_ is the only array consumed below.
+  int currentDevice = 0;
+  if (faultRequested("cuda_get_device")) {
+    return fail(DspStagingSyncStatus::DEVICE_SELECTION_FAILED,
+                cudaErrorUnknown, "cuda_get_device_injected");
+  }
+  auto deviceStatus = cudaGetDevice(&currentDevice);
+  if (deviceStatus != cudaSuccess) {
+    DSP_DIAG(MEMORY, "STAGING_DEVICE: cudaGetDevice failed: %s",
+             cudaGetErrorString(deviceStatus));
+    return fail(DspStagingSyncStatus::DEVICE_SELECTION_FAILED,
+                deviceStatus, "cuda_get_device");
+  }
+
   // ── LC→DSP ordering barrier ─────────────────────────────────────────────
   // Step 2 of performPreReplaySync H2Ds fresh external values via
   // prepareSpecialUse on the LC stream; the D2D copies below READ those same
@@ -3898,7 +4427,15 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
     cudaStream_t lcStream2 = (lcStreamPtr2 != nullptr) ? *lcStreamPtr2 : nullptr;
     if (lcStream2 != nullptr && lcStream2 != cudaStr &&
         !DebugHelper::streamIsCapturing(&captureProbe)) {
-      static thread_local cudaEvent_t tlStagingOrderEvt = nullptr;
+      // An event belongs to the device current at its creation and cannot be
+      // recorded on another device's stream; one thread stages for every GPU
+      // its plans' segments are bound to.
+      if (currentDevice < 0 || currentDevice >= kMaxSegmentDevices) {
+        return fail(DspStagingSyncStatus::DEVICE_SELECTION_FAILED,
+                    cudaErrorInvalidDevice, "cross_stream_event_device");
+      }
+      static thread_local cudaEvent_t tlStagingOrderEvts[kMaxSegmentDevices] = {};
+      cudaEvent_t& tlStagingOrderEvt = tlStagingOrderEvts[currentDevice];
       if (tlStagingOrderEvt == nullptr) {
         if (faultRequested("cross_stream")) {
           return fail(DspStagingSyncStatus::SYNCHRONIZATION_FAILED,
@@ -3934,29 +4471,31 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
     }
   }
 
-  // Staging storage is owned per CUDA device. A single NDArray cannot safely
-  // serve graph islands captured on different GPUs: its specialBuffer() may
-  // lazily rebind when the active device changes, invalidating a captured
-  // pointer. Keep the device-0 raw array for compatibility and use vectors for
-  // secondary devices; activeStagingBuffers_ is the only array consumed below.
-  int currentDevice = 0;
-  if (faultRequested("cuda_get_device")) {
-    return fail(DspStagingSyncStatus::DEVICE_SELECTION_FAILED,
-                cudaErrorUnknown, "cuda_get_device_injected");
-  }
-  auto deviceStatus = cudaGetDevice(&currentDevice);
-  if (deviceStatus != cudaSuccess) {
-    DSP_DIAG(MEMORY, "STAGING_DEVICE: cudaGetDevice failed: %s",
-             cudaGetErrorString(deviceStatus));
-    return fail(DspStagingSyncStatus::DEVICE_SELECTION_FAILED,
-                deviceStatus, "cuda_get_device");
-  }
   if (activeStagingDevice_ != -1 && activeStagingDevice_ != currentDevice) {
     // Address checks are per-device; comparing a dev0 capture against a dev1
     // capture is a false positive even when both buffers are stable.
     prevStagingAddresses_.clear();
   }
   activeStagingDevice_ = currentDevice;
+  // Replayed writes still held only by a captured copy are published before
+  // this pass: its REBOUND refresh reads the live buffer and would otherwise
+  // overwrite the captured copy with stale bytes. Ordered on GPU (write event
+  // waited by cudaStr), no host wait.
+  {
+    const std::string writebackError = flushDirtyReboundWritebacks(-1, cudaStr);
+    if (!writebackError.empty()) {
+      DSP_DIAG(MEMORY, "STAGING_REBOUND: pending write-back failed before staging: %s",
+               writebackError.c_str());
+      return fail(DspStagingSyncStatus::TRANSFER_FAILED, cudaErrorUnknown,
+                  "rebound_pending_writeback");
+    }
+  }
+  // A new staging pass for this device starts a new set of drifted in-place
+  // externals; entries for other devices stay until their replays flush them.
+  pendingReboundWritebacks_.erase(
+      std::remove_if(pendingReboundWritebacks_.begin(), pendingReboundWritebacks_.end(),
+                     [&](const PendingReboundWriteback& entry) { return entry.device == currentDevice; }),
+      pendingReboundWritebacks_.end());
 
   // The external table belongs to the whole plan, not this device. Preparing
   // or staging an unrelated input can migrate a primary-only weight merely
@@ -3996,12 +4535,55 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
       effectiveExternals_ = new NDArray*[numExt]();
     }
   } catch (const std::bad_alloc&) {
+    safeSetErrorContext(1, "CUDA input staging: failed to allocate staging array tables");
     return fail(DspStagingSyncStatus::ALLOCATION_FAILED,
                 cudaErrorMemoryAllocation, "staging_array_allocation");
   }
 
   auto isPlanManagedDeviceBuffer = [&](int extIdx, NDArray* ext) -> bool {
     return isDeviceManagedExternalInput(extIdx, ext);
+  };
+
+  // Writable state homed on another device is consumed through the
+  // segment-bound replica (platformMigrateSegmentInputs); its cleanup
+  // write-back is the device write that publishes the caller's new bytes.
+  // Ticking the caller here would record a write that has not happened yet
+  // and force the replica to be re-copied on every call even though neither
+  // side changed. Same predicate as the identity check's replica early-out.
+  auto servedByStateReplica = [&](int extIdx, NDArray* ext) -> bool {
+    return isExternalInputVariable(extIdx) && !isExternalInputPlaceholder(extIdx) &&
+           ext->dataBuffer() != nullptr && ext->dataBuffer()->deviceId() != currentDevice;
+  };
+  // Whether a slot that executes on THIS device writes the external in place.
+  // A device whose slots only read it must not mark the caller written: its
+  // writer runs elsewhere and publishes there (directly, or through the
+  // replica write-back). The writer's device is the one its segment was
+  // actually bound to at launch (slotLaunchDevice), never the planned
+  // assignment. A writer that has not launched under its current assignment
+  // has no known device yet and is conservatively treated as local (a tick
+  // of a buffer homed here never loses a write).
+  auto writtenInPlaceOnThisDevice = [&](int extIdx) -> bool {
+    if (extIdx < 0 || extIdx >= static_cast<int>(externalInPlaceWriterSlots_.size())) return false;
+    for (int writer : externalInPlaceWriterSlots_[extIdx]) {
+      if (writer < 0 || writer >= numSlots_) continue;
+      const int launchedDevice = slotLaunchDevice(writer);
+#ifndef NDEBUG
+      const int plannedDevice = slots_[writer].targetDeviceId;
+      if (launchedDevice >= 0 && plannedDevice >= 0 && launchedDevice != plannedDevice) {
+        throw std::logic_error("staging tick: writer slot " + std::to_string(writer) + " of ext[" +
+                               std::to_string(extIdx) + "] executed on device " +
+                               std::to_string(launchedDevice) + " but is assigned to device " +
+                               std::to_string(plannedDevice));
+      }
+#endif
+      if (launchedDevice < 0 || launchedDevice == currentDevice) return true;
+    }
+    return false;
+  };
+  auto publishesInPlaceWrites = [&](int extIdx, NDArray* ext) -> bool {
+    return isExternalInputWrittenInPlace(extIdx) && ext->dataBuffer() != nullptr &&
+           !ext->dataBuffer()->isClosed() && writtenInPlaceOnThisDevice(extIdx) &&
+           !servedByStateReplica(extIdx, ext);
   };
 
   // Host-side shape/control ops execute between captured device segments during
@@ -4041,6 +4623,38 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
     DSP_DIAG(STREAM_SYNC,
              "STAGING_CONTROL_HOST[%lld]: refreshed %zu host bytes dtype=%d",
              (long long)ext->lengthOf(), bytes, static_cast<int>(dataType));
+  };
+
+  // ── Stream-ordered staging copy of a contiguous external ────────────────
+  // Copies `bytes` of `source` (resident at `src` on sourceDevice) into `dst`
+  // on cudaStr (currentDevice): same-device/host copy, peer copy, or the bounded
+  // pinned relay with event hand-offs - never a host wait on the replay path.
+  // RAW: cudaStr first waits for the source's last recorded write. WAR: a
+  // source on another device re-records its write event behind the copy, so
+  // its next writer or free orders after the transfer that reads it (the
+  // relay used to guarantee this with two host syncs per chunk).
+  auto orderedStagingCopy = [&](NDArray* source, void* dst, const void* src, int sourceDevice,
+                                size_t bytes) -> cudaError_t {
+    DataBuffer* sourceBuffer = source != nullptr ? source->dataBuffer() : nullptr;
+    try {
+      if (sourceBuffer != nullptr) sourceBuffer->waitForSpecialWriteEvent(cudaStr);
+    } catch (const std::exception&) {
+      const cudaError_t waitErr = cudaGetLastError();
+      return waitErr != cudaSuccess ? waitErr : cudaErrorUnknown;
+    }
+    cudaError_t copyErr = dspOrderedCrossDeviceCopy(dst, currentDevice, cudaStr, src, sourceDevice,
+                                                    nullptr, bytes);
+    if (copyErr != cudaSuccess || sourceDevice == currentDevice || sourceBuffer == nullptr ||
+        DebugHelper::streamIsCapturing(&cudaStr))
+      return copyErr;
+    try {
+      DspStreamGuard sourceRetire(nullptr);
+      sourceBuffer->recordSpecialWriteEvent(cudaStr);
+    } catch (const std::exception&) {
+      const cudaError_t recordErr = cudaGetLastError();
+      return recordErr != cudaSuccess ? recordErr : cudaErrorUnknown;
+    }
+    return cudaSuccess;
   };
 
   // ── Captured-address refresh for a drifted device-managed external ──────
@@ -4102,50 +4716,14 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
     if (contiguous) {
       cudaPointerAttributes rebindAttrs;
       auto rebindAttrErr = cudaPointerGetAttributes(&rebindAttrs, refreshSrc);
+      if (rebindAttrErr != cudaSuccess) cudaGetLastError();
       int rebindSourceDevice = (rebindAttrErr == cudaSuccess &&
                                 rebindAttrs.type == cudaMemoryTypeDevice)
           ? rebindAttrs.device : currentDevice;
-      cudaError_t rebindErr = cudaErrorUnknown;
-      if (rebindSourceDevice == currentDevice) {
-        auto rebindKind = (rebindAttrErr == cudaSuccess &&
-                           rebindAttrs.type == cudaMemoryTypeHost)
-            ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
-        rebindErr = cudaMemcpyAsync(bakedDst, refreshSrc, refreshBytes, rebindKind,
-                                    cudaStr);
-      } else {
-        int canForward = 0, canReverse = 0;
-        cudaDeviceCanAccessPeer(&canForward, currentDevice, rebindSourceDevice);
-        cudaDeviceCanAccessPeer(&canReverse, rebindSourceDevice, currentDevice);
-        if (canForward && canReverse) {
-          rebindErr = cudaMemcpyPeerAsync(bakedDst, currentDevice, refreshSrc,
-                                          rebindSourceDevice, refreshBytes, cudaStr);
-        } else {
-          // No peer access: bounded pinned-host chunk relay (same policy as the
-          // ordinary staging cross-device copy).
-          void* hostStage = nullptr;
-          const size_t chunkBytes =
-              std::min(refreshBytes, static_cast<size_t>(64) * 1024 * 1024);
-          if (cudaMallocHost(&hostStage, chunkBytes) != cudaSuccess) {
-            rebindErr = cudaErrorMemoryAllocation;
-          } else {
-            rebindErr = cudaSuccess;
-            for (size_t offset = 0; offset < refreshBytes; offset += chunkBytes) {
-              const size_t chunk = std::min(chunkBytes, refreshBytes - offset);
-              cudaSetDevice(rebindSourceDevice);
-              rebindErr = cudaMemcpy(static_cast<char*>(hostStage),
-                                     static_cast<const char*>(refreshSrc) + offset,
-                                     chunk, cudaMemcpyDeviceToHost);
-              if (rebindErr != cudaSuccess) break;
-              cudaSetDevice(currentDevice);
-              rebindErr = cudaMemcpy(static_cast<char*>(bakedDst) + offset,
-                                     hostStage, chunk, cudaMemcpyHostToDevice);
-              if (rebindErr != cudaSuccess) break;
-            }
-            cudaSetDevice(currentDevice);
-            cudaFreeHost(hostStage);
-          }
-        }
-      }
+      // Stream-ordered on cudaStr: same-device / host copy, peer copy, or the
+      // bounded pinned relay with event hand-offs (no host wait).
+      cudaError_t rebindErr =
+          orderedStagingCopy(ext, bakedDst, refreshSrc, rebindSourceDevice, refreshBytes);
       if (rebindErr != cudaSuccess) {
         cudaGetLastError();
         DSP_DIAG(MULTI_DEVICE,
@@ -4175,8 +4753,90 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
 
     delete bakedTarget;
     delete bakedTargetDb;
+    noteReboundCopy(refreshBytes);
     ok = true;
     return {effectiveExternals_, DspStagingSyncStatus::SUCCESS, 0, true};
+  };
+
+  // A drifted external the graph writes in place: replay writes the captured
+  // copy at bakedAddr, so queue a stream-ordered write-back into the live
+  // buffer (flushReboundWritebacks, after the replay is enqueued). Read-only
+  // inputs (no in-place-writer op per OpDescriptor metadata) need nothing.
+  auto queueReboundWriteback = [&](int i, NDArray* ext, void* bakedAddr) {
+    if (!isExternalInputWrittenInPlace(i) || ext == nullptr || bakedAddr == nullptr) return;
+    for (auto& entry : pendingReboundWritebacks_) {
+      if (entry.extIdx == i && entry.device == currentDevice) {
+        entry.ext = ext;
+        entry.bakedAddr = bakedAddr;
+        return;
+      }
+    }
+    PendingReboundWriteback entry;
+    entry.extIdx = i;
+    entry.ext = ext;
+    entry.bakedAddr = bakedAddr;
+    entry.device = currentDevice;
+    pendingReboundWritebacks_.push_back(entry);
+  };
+
+  // A baked baseline describes a LIVE capture on this device. Capture
+  // invalidation (protected rebind, shape change, capture retry) destroys the
+  // graphs but leaves the per-device baseline, so the next pass reads the live
+  // buffer as drifted and refreshes a captured address no graph reads any more
+  // - one full copy of the external per call for as long as the segment stays
+  // uncaptured. Drop such a baseline; the next capture bakes the live address
+  // afresh. A segment still sealed or holding any graph handle on this device
+  // counts as baking it (conservative). This pass already published and
+  // cleared this device's pending write-backs, so none refers to the baseline.
+  auto pruneUncapturedManagedBaseline = [&](int extIdx) -> bool {
+    for (const auto& seg : segments_) {
+      bool holdsCapture = seg.exec.replayHandle != nullptr || seg.exec.segPhase.isSealed();
+      for (const auto& h : seg.exec.compositeReplaySchedule.mergedReplayHandles) {
+        if (holdsCapture) break;
+        holdsCapture = h != nullptr;
+      }
+      for (const auto& h : seg.exec.compositeReplaySchedule.compositeReplayHandles) {
+        if (holdsCapture) break;
+        holdsCapture = h != nullptr;
+      }
+      if (!holdsCapture) continue;
+      const int start = seg.def.startSlot;
+      if (start < 0 || start >= numSlots_) continue;
+      int segDevice = slotLaunchDevice(start);
+      if (segDevice < 0) segDevice = slots_[start].targetDeviceId;
+      if (segDevice >= 0 && segDevice != currentDevice) continue;
+      for (int s = start; s <= seg.def.endSlot && s < numSlots_; s++) {
+        const SlotWiring& w = slots_[s].wiring;
+        if (w.inputSourceIndices == nullptr) continue;
+        for (int j = 0; j < w.numInputs; j++) {
+          if (w.inputSourceIndices[j] == -(extIdx + 1)) return false;
+        }
+      }
+    }
+    auto deviceBaked = managedExtBakedAddrs_.find(currentDevice);
+    if (deviceBaked == managedExtBakedAddrs_.end()) return false;
+    auto baked = deviceBaked->second.find(extIdx);
+    if (baked == deviceBaked->second.end()) return false;
+    DSP_DIAG(MEMORY,
+             "MANAGED_EXT_BAKED: ext[%d] device=%d baseline %p pruned — no live "
+             "capture on this device bakes it (live=%p)",
+             extIdx, currentDevice, baked->second,
+             residentDeviceAddress(externalArrays[extIdx]));
+    deviceBaked->second.erase(baked);
+    auto deviceLive = managedExtLastLiveAddrs_.find(currentDevice);
+    if (deviceLive != managedExtLastLiveAddrs_.end()) deviceLive->second.erase(extIdx);
+    return true;
+  };
+  // Identity-checked managed routing with stale baselines dropped first.
+  auto routeManagedExternal = [&](int i, NDArray* ext, bool& drifted, void*& bakedAddr,
+                                  bool& reboundEvent) -> bool {
+    bool routed = isDeviceManagedExternalInputIdentityChecked(currentDevice, i, ext, drifted,
+                                                              bakedAddr, reboundEvent);
+    if (routed && drifted && pruneUncapturedManagedBaseline(i)) {
+      routed = isDeviceManagedExternalInputIdentityChecked(currentDevice, i, ext, drifted,
+                                                           bakedAddr, reboundEvent);
+    }
+    return routed;
   };
 
   // Fast path: after first call, only iterate variable input indices
@@ -4239,13 +4899,26 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
       bool managedDrifted = false;
       void* managedBakedAddr = nullptr;
       bool managedReboundEvent = false;
-      if (isDeviceManagedExternalInputIdentityChecked(currentDevice, i, ext,
-                                                      managedDrifted,
-                                                      managedBakedAddr,
-                                                      managedReboundEvent)) {
+      if (routeManagedExternal(i, ext, managedDrifted, managedBakedAddr,
+                               managedReboundEvent)) {
         if (!managedDrifted) {
           skippedManaged++;
           effectiveExternals_[i] = externalArrays[i];
+          // The captured graph consumes this caller buffer IN PLACE, and in-graph
+          // kernels may write it (KV/state caches, e.g. dot_product_attention_v2
+          // inputs 5/6 via kvInPlaceWrite*). Replay never runs the op's
+          // registerSpecialUse and postReplayFixupRange ticks slot outputs only,
+          // so without this the caller's host copy (made actual by any earlier
+          // host read) stays "authoritative" and later host reads return stale
+          // rows. Publish the device copy as authoritative here — after
+          // performPreReplaySync Step 2's H2D prepare, before replay is enqueued.
+          // Counter-only (no host sync); CUDA analogue of Vulkan's
+          // inPlaceWrittenInputMask -> writtenBySegment. Only for externals some
+          // slot's op declares as written in place (OpDescriptor metadata):
+          // read-only managed inputs keep their host copy authoritative.
+          if (publishesInPlaceWrites(i, ext)) {
+            ext->tickWriteDevice();
+          }
           DSP_DIAG(MEMORY,
                    "STAGING_D2D[%d]: SKIPPED — plan-managed device buffer "
                    "(devAddr=%p), passing through directly",
@@ -4266,6 +4939,7 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
         if (!reboundResult.ok() || !reboundOk) {
           return reboundResult;
         }
+        queueReboundWriteback(i, ext, managedBakedAddr);
         reboundCount++;
         effectiveExternals_[i] = externalArrays[i];
         continue;
@@ -4327,48 +5001,15 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
             int sourceDevice = (srcAttrErr == cudaSuccess &&
                                 srcAttrs.type == cudaMemoryTypeDevice)
                 ? srcAttrs.device : currentDevice;
-            cudaError_t copyErr = cudaSuccess;
-            if (sourceDevice == currentDevice) {
-              auto copyKind = (srcAttrErr == cudaSuccess &&
-                               srcAttrs.type == cudaMemoryTypeHost)
-                  ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
-              copyErr = cudaMemcpyAsync(dstBuf, srcBuf, bytes, copyKind, cudaStr);
-            } else {
-              int canAccessForward = 0;
-              int canAccessReverse = 0;
-              cudaDeviceCanAccessPeer(&canAccessForward, currentDevice, sourceDevice);
-              cudaDeviceCanAccessPeer(&canAccessReverse, sourceDevice, currentDevice);
-              if (canAccessForward && canAccessReverse) {
-                copyErr = cudaMemcpyPeerAsync(dstBuf, currentDevice, srcBuf,
-                                              sourceDevice, bytes, cudaStr);
-              } else {
-                void* hostStage = nullptr;
-                const size_t chunkBytes = std::min(bytes, static_cast<size_t>(64) * 1024 * 1024);
-                if (cudaMallocHost(&hostStage, chunkBytes) != cudaSuccess) {
-                  copyErr = cudaErrorMemoryAllocation;
-                } else {
-                  for (size_t offset = 0; offset < bytes; offset += chunkBytes) {
-                    const size_t chunk = std::min(chunkBytes, bytes - offset);
-                    cudaSetDevice(sourceDevice);
-                    copyErr = cudaMemcpy(hostStage,
-                                         static_cast<const char*>(srcBuf) + offset,
-                                         chunk, cudaMemcpyDeviceToHost);
-                    if (copyErr != cudaSuccess) break;
-                    cudaSetDevice(currentDevice);
-                    copyErr = cudaMemcpy(static_cast<char*>(dstBuf) + offset,
-                                         hostStage, chunk, cudaMemcpyHostToDevice);
-                    if (copyErr != cudaSuccess) break;
-                  }
-                  cudaSetDevice(currentDevice);
-                  cudaFreeHost(hostStage);
-                }
-              }
+            if (srcAttrErr != cudaSuccess) cudaGetLastError();
+            // Same-device/host copy, peer copy, or the bounded pinned relay with
+            // event hand-offs - all stream-ordered on cudaStr, no host wait.
+            cudaError_t copyErr = orderedStagingCopy(ext, dstBuf, srcBuf, sourceDevice, bytes);
+            if (sourceDevice != currentDevice) {
               DSP_DIAG(MULTI_DEVICE,
                        "STAGING_D2D[%d]: cross-device copy source=%d target=%d "
-                       "p2p=%d bytes=%zu err=%s",
-                       i, sourceDevice, currentDevice,
-                       canAccessForward && canAccessReverse ? 1 : 0,
-                       bytes, cudaGetErrorString(copyErr));
+                       "bytes=%zu err=%s",
+                       i, sourceDevice, currentDevice, bytes, cudaGetErrorString(copyErr));
             }
             if (copyErr != cudaSuccess) {
               DSP_DIAG(MULTI_DEVICE,
@@ -4528,15 +5169,19 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
     bool managedDrifted = false;
     void* managedBakedAddr = nullptr;
     bool managedReboundEvent = false;
-    if (isDeviceManagedExternalInputIdentityChecked(currentDevice, i, ext,
-                                                    managedDrifted,
-                                                    managedBakedAddr,
-                                                    managedReboundEvent)) {
+    if (routeManagedExternal(i, ext, managedDrifted, managedBakedAddr,
+                             managedReboundEvent)) {
       if (!managedDrifted) {
         DSP_DIAG(MEMORY,
                  "STAGING_D2D_SLOW[%d]: SKIPPED — plan-managed device buffer "
                  "(devAddr=%p), passing through directly",
                  i, residentDeviceAddress(ext));
+        // In-place consumed (and possibly in-graph written) caller buffer:
+        // publish the device copy as authoritative — see the fast-path branch.
+        // Only for externals an op declares as written in place.
+        if (publishesInPlaceWrites(i, ext)) {
+          ext->tickWriteDevice();
+        }
         effectiveExternals_[i] = externalArrays[i];
         continue;
       }
@@ -4554,6 +5199,7 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
       if (!reboundResult.ok() || !reboundOk) {
         return reboundResult;
       }
+      queueReboundWriteback(i, ext, managedBakedAddr);
       effectiveExternals_[i] = externalArrays[i];
       continue;
     }
@@ -4576,6 +5222,7 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
         staging = new NDArray(ext->shapeInfo(), ext->dataType(), false,
                               LaunchContext::defaultContext(), false);
       } catch (const std::bad_alloc&) {
+        safeSetErrorContext(1, "CUDA input staging: failed to allocate staging buffer");
         return fail(DspStagingSyncStatus::ALLOCATION_FAILED,
                     cudaErrorMemoryAllocation, "staging_buffer_allocation");
       }
@@ -4647,48 +5294,15 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
             int sourceDevice = (srcAttrErr == cudaSuccess &&
                                 srcAttrs.type == cudaMemoryTypeDevice)
                 ? srcAttrs.device : currentDevice;
-            cudaError_t copyErr = cudaSuccess;
-            if (sourceDevice == currentDevice) {
-              auto copyKind = (srcAttrErr == cudaSuccess &&
-                               srcAttrs.type == cudaMemoryTypeHost)
-                  ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
-              copyErr = cudaMemcpyAsync(dstBuf, srcBuf, bytes, copyKind, cudaStr);
-            } else {
-              int canAccessForward = 0;
-              int canAccessReverse = 0;
-              cudaDeviceCanAccessPeer(&canAccessForward, currentDevice, sourceDevice);
-              cudaDeviceCanAccessPeer(&canAccessReverse, sourceDevice, currentDevice);
-              if (canAccessForward && canAccessReverse) {
-                copyErr = cudaMemcpyPeerAsync(dstBuf, currentDevice, srcBuf,
-                                              sourceDevice, bytes, cudaStr);
-              } else {
-                void* hostStage = nullptr;
-                const size_t chunkBytes = std::min(bytes, static_cast<size_t>(64) * 1024 * 1024);
-                if (cudaMallocHost(&hostStage, chunkBytes) != cudaSuccess) {
-                  copyErr = cudaErrorMemoryAllocation;
-                } else {
-                  for (size_t offset = 0; offset < bytes; offset += chunkBytes) {
-                    const size_t chunk = std::min(chunkBytes, bytes - offset);
-                    cudaSetDevice(sourceDevice);
-                    copyErr = cudaMemcpy(hostStage,
-                                         static_cast<const char*>(srcBuf) + offset,
-                                         chunk, cudaMemcpyDeviceToHost);
-                    if (copyErr != cudaSuccess) break;
-                    cudaSetDevice(currentDevice);
-                    copyErr = cudaMemcpy(static_cast<char*>(dstBuf) + offset,
-                                         hostStage, chunk, cudaMemcpyHostToDevice);
-                    if (copyErr != cudaSuccess) break;
-                  }
-                  cudaSetDevice(currentDevice);
-                  cudaFreeHost(hostStage);
-                }
-              }
+            if (srcAttrErr != cudaSuccess) cudaGetLastError();
+            // Same-device/host copy, peer copy, or the bounded pinned relay with
+            // event hand-offs - all stream-ordered on cudaStr, no host wait.
+            cudaError_t copyErr = orderedStagingCopy(ext, dstBuf, srcBuf, sourceDevice, bytes);
+            if (sourceDevice != currentDevice) {
               DSP_DIAG(MULTI_DEVICE,
                        "STAGING_D2D[%d]: cross-device copy source=%d target=%d "
-                       "p2p=%d bytes=%zu err=%s",
-                       i, sourceDevice, currentDevice,
-                       canAccessForward && canAccessReverse ? 1 : 0,
-                       bytes, cudaGetErrorString(copyErr));
+                       "bytes=%zu err=%s",
+                       i, sourceDevice, currentDevice, bytes, cudaGetErrorString(copyErr));
             }
             if (copyErr != cudaSuccess) {
               DSP_DIAG(MULTI_DEVICE,

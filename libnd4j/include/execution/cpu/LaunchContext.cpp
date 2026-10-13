@@ -135,5 +135,7 @@ void LaunchContext::releaseBuffers() {
 
 sd::ErrorReference* LaunchContext::errorReference() { return contextBuffers.errorReference(); }
 
+sd::ErrorReference* LaunchContext::currentErrorReference() { return contextBuffers.errorReference(); }
+
 void* LaunchContext::engine() { return _engine; }
 }  // namespace sd

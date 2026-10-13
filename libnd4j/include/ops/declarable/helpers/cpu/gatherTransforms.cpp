@@ -103,10 +103,50 @@ static void gatherND_(NDArray& input, NDArray& indices, NDArray& output) {
 }
 
 ////////////////////////////////////////////////////////////////////////
+// gather_nd declares its indices as every integer dtype (ALL_INTS); the gather kernel is
+// instantiated for INT32/INT64 only. Any other integer dtype is widened once into a dense C-order
+// INT64 copy of the indices' shape, with the value semantics of the CUDA widening kernel
+// (helpers/cuda/gather_index_cast.cuh) and of the CPU gather helper: static_cast<LongType>, so
+// every int8/uint8/int16/uint16/uint32 value is exact and a uint64 above INT64_MAX becomes
+// negative and clamps to 0 per coordinate in gatherND_.
+template <typename Y>
+static void gatherNdWidenIndices_(NDArray& indices, NDArray& widened) {
+  const Y* y = indices.bufferAsT<Y>();
+  sd::LongType* out = widened.bufferAsT<sd::LongType>();
+  const sd::LongType rank = indices.rankOf();
+  const sd::LongType* yShape = shape::shapeOf(indices.shapeInfo());
+  const sd::LongType* yStride = shape::stride(indices.shapeInfo());
+  auto func = PRAGMA_THREADS_FOR {
+    sd::LongType yCoords[SD_MAX_RANK];
+    for (auto i = start; i < stop; i++) {
+      sd::LongType yOffset;
+      INDEX2COORDS(i, rank, yShape, yCoords);
+      COORDS2INDEX(rank, yStride, yCoords, yOffset);
+      out[i] = static_cast<sd::LongType>(y[yOffset]);
+    }
+  };
+  samediff::Threads::parallel_for(func, 0, indices.lengthOf());
+}
+
 void gatherND(sd::LaunchContext* context, NDArray& input, NDArray& indices, NDArray& output) {
-  auto inputDType = input.dataType();
-  auto indicesDType = indices.dataType();
-  BUILD_DOUBLE_SELECTOR(input.dataType(), indices.dataType(), gatherND_, (input, indices, output), SD_COMMON_TYPES,
+  const auto indicesDType = indices.dataType();
+  if (indicesDType == sd::DataType::INT32 || indicesDType == sd::DataType::INT64 || indices.isEmpty()) {
+    BUILD_DOUBLE_SELECTOR(input.dataType(), indicesDType, gatherND_, (input, indices, output), SD_COMMON_TYPES,
+                          SD_INDEXING_TYPES);
+    return;
+  }
+  if (!DataTypeUtils::isZ(indicesDType)) {
+    std::string error = "gather_nd: indices must have an integer data type, but got ";
+    error += DataTypeUtils::asString(indicesDType);
+    THROW_EXCEPTION(error.c_str());
+  }
+  std::vector<sd::LongType> widenedShape(shape::shapeOf(indices.shapeInfo()),
+                                         shape::shapeOf(indices.shapeInfo()) + indices.rankOf());
+  NDArray widened('c', widenedShape, sd::DataType::INT64, context);
+  NDArray::preparePrimaryUse({&widened}, {&indices});
+  BUILD_SINGLE_SELECTOR(indicesDType, gatherNdWidenIndices_, (indices, widened), SD_INTEGER_TYPES);
+  NDArray::registerPrimaryUse({&widened}, {&indices});
+  BUILD_DOUBLE_SELECTOR(input.dataType(), sd::DataType::INT64, gatherND_, (input, widened, output), SD_COMMON_TYPES,
                         SD_INDEXING_TYPES);
 }
 

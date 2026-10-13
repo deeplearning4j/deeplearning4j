@@ -30,6 +30,7 @@ SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
 class SD_LIB_EXPORT LegacyReduceFloatOp : public LegacyOp {
  protected:
   Status validateAndExecute(sd::graph::Context& block) override;
+  samediff::EmptyHandling emptyHandling() override;
 
  public:
   LegacyReduceFloatOp();

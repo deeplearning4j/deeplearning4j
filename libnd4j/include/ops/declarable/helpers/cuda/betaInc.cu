@@ -215,8 +215,6 @@ void betaInc(LaunchContext* context, NDArray& a, NDArray& b, NDArray& x, NDArray
 
   const auto xType = x.dataType();
 
-  PointersManager manager(context, "betaInc");
-
   NDArray::prepareSpecialUse({&output}, {&a, &b, &x});
   BUILD_SINGLE_SELECTOR(xType, betaIncForArrayCudaLauncher,
                         (launchDims.y, launchDims.x, launchDims.z, context->getCudaStream(), a.specialBuffer(),
@@ -224,8 +222,6 @@ void betaInc(LaunchContext* context, NDArray& a, NDArray& b, NDArray& x, NDArray
                             x.specialShapeInfo(), output.specialBuffer(), output.specialShapeInfo()),
                         SD_FLOAT_TYPES);
   NDArray::registerSpecialUse({&output}, {&a, &b, &x});
-
-  manager.synchronize();
 }
 
 }  // namespace helpers

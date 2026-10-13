@@ -35,7 +35,7 @@ namespace sd {
 namespace ops {
 
 //////////////////////////////////////////////////////////////////////////
-CUSTOM_OP_IMPL(sru, 5, 2, false, 0, 0) {
+CUSTOM_OP_IMPL(sru, 4, 2, false, 0, 0) {
   auto x = INPUT_VARIABLE(0);  // X, input 3d tensor [bS x inSize x time], time - number of time steps, bS - batch size,
   // inSize - number of features
   auto w = INPUT_VARIABLE(1);  // W, 2d tensor of weights [3*inSize x inSize]
@@ -163,14 +163,14 @@ DECLARE_SHAPE_FN(sru) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-CUSTOM_OP_IMPL(sru_bp, 8, 4, true, 0, 0) {
+CUSTOM_OP_IMPL(sru_bp, 7, 4, true, 0, 0) {
   auto x = INPUT_VARIABLE(0);
   // X, input 3d tensor [bS x K x N], N - number of time steps, bS - batch size, K - number of features
   auto w = INPUT_VARIABLE(1);         // W, 2d tensor of weights [3K x K]
   auto b = INPUT_VARIABLE(2);         // B, row of biases with twice length [1 x 2*K]
   auto c0 = INPUT_VARIABLE(3);        // C_{0}, 2d tensor of initial state [bS x K] at time t=0
   auto c = INPUT_VARIABLE(4);         // C, [bS x K x N]
-  auto inGradCt = INPUT_VARIABLE(5);  // [bS x K]
+  auto inGradCt = INPUT_VARIABLE(5);  // [bS x K] (last time step only) or [bS x K x N] (full per-timestep cotangent of c)
   auto inGradH = INPUT_VARIABLE(6);   // [bS x K x N]
   NDArray* mask = nullptr;            // optional,  2d tensor of dropout mask [bS x K]
 
@@ -181,13 +181,68 @@ CUSTOM_OP_IMPL(sru_bp, 8, 4, true, 0, 0) {
   }
 
   auto gradX = OUTPUT_VARIABLE(0);     // [bS x K x N]
-  auto gradW = OUTPUT_VARIABLE(1);     // [bS x 3K x K]
-  auto gradB = OUTPUT_VARIABLE(2);     // [1 x 2K]
+  auto gradW = OUTPUT_VARIABLE(1);     // [3K x K]
+  auto gradB = OUTPUT_VARIABLE(2);     // [2K]
   auto gradInit = OUTPUT_VARIABLE(3);  // [bS x K]
 
   const int bS = x->shapeOf()[0];
   const int K = x->shapeOf()[1];
   const int N = x->shapeOf()[2];  // N - number of time steps
+
+  // Input shapes validation mirroring sru's forward checks. sru_bp previously had none of
+  // these, which is how a rank-2 bias slice ({0,0,0,K}) on a rank-1 bias silently produced
+  // garbage instead of failing fast: see the bF/bR fix below.
+  const std::vector<LongType> wCorrectShape = {3 * K, K};
+  const std::vector<LongType> bCorrectShape = {2 * K};
+  const std::vector<LongType> c0CorrectShape = {bS, K};
+  const std::vector<LongType> cCorrectShape = {bS, K, N};
+  const std::vector<LongType> gradCtCorrectShape = {bS, K};
+  const std::vector<LongType> gradCtSeqCorrectShape = {bS, K, N};
+  const std::vector<LongType> gradHCorrectShape = {bS, K, N};
+
+  // inGradCt carries the cotangent of the SRU's cell-state output c. Historically this op only
+  // ever received the cotangent of the LAST time step (rank 2, [bS x K]): any graph that consumed
+  // c at an interior time step had its cotangent silently dropped before it ever reached here.
+  // inGradCt may now additionally be rank 3 [bS x K x N], carrying the full per-timestep
+  // cotangent of c so interior-timestep consumers are handled correctly -- see the
+  // fullSeqGradCt accumulation in the reverse-time loop below.
+  const bool fullSeqGradCt = inGradCt->rankOf() == 3;
+
+  REQUIRE_TRUE(w->rankOf() == 2, 0,
+               "SRU_BP operation: wrong rank of weights array, expected is %i, but got %i instead !", 2,
+               w->rankOf());
+  REQUIRE_TRUE(w->isSameShape(wCorrectShape), 0,
+               "SRU_BP operation: wrong shape of weights array, expected is %s, but got %s instead !",
+               ShapeUtils::shapeAsString(wCorrectShape).c_str(), ShapeUtils::shapeAsString(w).c_str());
+  REQUIRE_TRUE(b->rankOf() == 1, 0,
+               "SRU_BP operation: wrong rank of biases array, expected is %i, but got %i instead !", 1,
+               b->rankOf());
+  REQUIRE_TRUE(b->isSameShape(bCorrectShape), 0,
+               "SRU_BP operation: wrong shape of biases array, expected is %s, but got %s instead !",
+               ShapeUtils::shapeAsString(bCorrectShape).c_str(), ShapeUtils::shapeAsString(b).c_str());
+  REQUIRE_TRUE(c0->isSameShape(c0CorrectShape), 0,
+               "SRU_BP operation: wrong shape of initial state array, expected is %s, but got %s instead !",
+               ShapeUtils::shapeAsString(c0CorrectShape).c_str(), ShapeUtils::shapeAsString(c0).c_str());
+  REQUIRE_TRUE(c->isSameShape(cCorrectShape), 0,
+               "SRU_BP operation: wrong shape of cell state array, expected is %s, but got %s instead !",
+               ShapeUtils::shapeAsString(cCorrectShape).c_str(), ShapeUtils::shapeAsString(c).c_str());
+  REQUIRE_TRUE(inGradCt->rankOf() == 2 || inGradCt->rankOf() == 3, 0,
+               "SRU_BP operation: wrong rank of inGradCt array, expected is %i (last time step only) or %i "
+               "(full per-timestep cotangent of c), but got %i instead !",
+               2, 3, inGradCt->rankOf());
+  REQUIRE_TRUE(!fullSeqGradCt || inGradCt->isSameShape(gradCtSeqCorrectShape), 0,
+               "SRU_BP operation: wrong shape of rank-3 inGradCt array, expected is %s, but got %s instead !",
+               ShapeUtils::shapeAsString(gradCtSeqCorrectShape).c_str(), ShapeUtils::shapeAsString(inGradCt).c_str());
+  REQUIRE_TRUE(fullSeqGradCt || inGradCt->isSameShape(gradCtCorrectShape), 0,
+               "SRU_BP operation: wrong shape of rank-2 inGradCt array, expected is %s, but got %s instead !",
+               ShapeUtils::shapeAsString(gradCtCorrectShape).c_str(), ShapeUtils::shapeAsString(inGradCt).c_str());
+  REQUIRE_TRUE(inGradH->isSameShape(gradHCorrectShape), 0,
+               "SRU_BP operation: wrong shape of inGradH array, expected is %s, but got %s instead !",
+               ShapeUtils::shapeAsString(gradHCorrectShape).c_str(), ShapeUtils::shapeAsString(inGradH).c_str());
+  if (mask)
+  REQUIRE_TRUE(mask->isSameShape(c0CorrectShape), 0,
+               "SRU_BP operation: wrong shape of mask array, expected is %s, but got %s instead !",
+               ShapeUtils::shapeAsString(c0CorrectShape).c_str(), ShapeUtils::shapeAsString(mask).c_str());
 
   std::vector<sd::LongType> gradBiasShape = {bS, 2 * K, N};
   std::vector<sd::LongType> gradUShape = {bS, 3 * K, N};
@@ -210,17 +265,46 @@ CUSTOM_OP_IMPL(sru_bp, 8, 4, true, 0, 0) {
   auto rtMinus = NDArrayFactory::create_(c->ordering(), rtMinusShape, gradX->dataType(), block.launchContext());
   auto temp1 = NDArrayFactory::create_(c->ordering(), temp1Shape, gradX->dataType(), block.launchContext());
   auto temp2 = NDArrayFactory::create_(c->ordering(), temp2Shape, gradX->dataType(), block.launchContext());
+
+  // Ops must not mutate their inputs: DSP shares input buffers/views across replays, and the
+  // Java-level caller still owns x/inGradCt after this call returns. The previous implementation
+  // multiplied the mask into x in place and later permuted x in place (both visible to the
+  // caller afterwards), and ran its reverse-time accumulation directly on top of the inGradCt
+  // input. All three now operate on owned temporaries instead.
+  // dup() already returns a freshly allocated, fully-copied NDArray*. Wrapping it in
+  // new NDArray(ptr) would select the explicit NDArray(NDArray *other, ...) ctor
+  // (NDArray.h:385), which allocates ANOTHER new array matching other's shape but does
+  // NOT copy other's elements -- leaving xWork/gradCtRunning uninitialized garbage while
+  // leaking the dup() result. Use the dup() pointer directly.
+  auto xWork = x->dup();
+  // gradCtRunning accumulates the backward-flowing cotangent of the cell state, dL/dc_t, as the
+  // reverse-time loop below proceeds. Rank-2 inGradCt (legacy last-step-only contract): seed it
+  // with inGradCt up front, exactly as before -- the loop adds nothing further to it from
+  // inGradCt. Rank-3 inGradCt (full per-timestep contract): start the accumulator at zero and
+  // fold in each time step's own external slice, inGradCt[:,:,t], inside the loop instead.
+  NDArray* gradCtRunning = nullptr;
+  if (fullSeqGradCt) {
+    gradCtRunning = NDArrayFactory::create_(c0->ordering(), gctShape, gradX->dataType(), block.launchContext());
+    gradCtRunning->nullify();
+  } else {
+    gradCtRunning = inGradCt->dup();
+  }
+
   std::vector<LongType> axes = {0, 1};
-  //  x = x * mask
-  if (applyMask) x->applyBroadcast(broadcast::Multiply, &axes, mask, x);  // apply mask
-  // multiplication matrix wi = matmul(w,x), U = WX
-  auto wi = MmulHelper::mmul(w, x, nullptr, 1., 0.);  // U [bS x 3K x N]
+  //  xWork = x * mask
+  if (applyMask) xWork->applyBroadcast(broadcast::Multiply, &axes, mask, xWork);  // apply mask
+  // multiplication matrix wi = matmul(w,xWork), U = W*Xmasked
+  auto wi = MmulHelper::mmul(w, xWork, nullptr, 1., 0.);  // U [bS x 3K x N]
 
   auto wiZ = (*wi)({0, 0, 0, K, 0, 0}, true);                // [bS x K x N]
   auto wiF = (*wi)({0, 0, K, 2 * K, 0, 0}, true);            // forget gate [bS x K x N]
   auto wiR = (*wi)({0, 0, 2 * K, 3 * K, 0, 0}, true);        // reset gate [bS x K x N]
-  auto bF = (*b)({0, 0, 0, K}, true);                        // biases for forget gate [1 x K]
-  auto bR = (*b)({0, 0, K, 2 * K}, true);                    // biases for reset gate [1 x K]
+  // b is rank 1 [2K] (validated above), so its slice index must be a single (start,end) pair,
+  // not the rank-2-style 4-element spec used here before. The old 4-element spec on a rank-1
+  // source read past the intended K-length window, handing addRowVector a mis-shaped row and
+  // crashing with "Number of columns" != "Row length".
+  auto bF = (*b)({0, K}, true);                              // biases for forget gate [K]
+  auto bR = (*b)({K, 2 * K}, true);                          // biases for reset gate [K]
   auto gradBF = (*gradBias)({0, 0, 0, K, 0, 0}, true);       // [bS x K x N]
   auto gradBR = (*gradBias)({0, 0, K, 2 * K, 0, 0}, true);   // [bS x K x N]
   auto gradUZ = (*gradU)({0, 0, 0, K, 0, 0}, true);          // [bS x K x N]
@@ -235,12 +319,22 @@ CUSTOM_OP_IMPL(sru_bp, 8, 4, true, 0, 0) {
     // initialization
     idx[4] = t;
     idx[5] = t + 1;
-    auto xt = (*x)(idx);              // [bS x K x N] -> [bS x K x 1] -> [bS x K]
+    auto xt = (*xWork)(idx);           // [bS x K x N] -> [bS x K x 1] -> [bS x K]
     auto zt = (*wiZ)(idx);               // [bS x K x N] -> [bS x K x 1] -> [bS x K]
     auto ft = (*wiF)(idx);               // [bS x K x N] -> [bS x K x 1] -> [bS x K]
     auto rt = (*wiR)(idx);               // [bS x K x N] -> [bS x K x 1] -> [bS x K]
     auto ct = (*c)(idx);              // [bS x K x N] -> [bS x K x 1] -> [bS x K]
     auto inGradHt = (*inGradH)(idx);  // [bS x K x N] -> [bS x K x 1] -> [bS x K]
+
+    // Rank-3 inGradCt: fold this time step's own external cotangent of c into the running
+    // backward cell-state gradient before it is used below. Rank-2 inGradCt (legacy contract)
+    // already seeded gradCtRunning once, before the loop, and contributes nothing further here.
+    if (fullSeqGradCt) {
+      auto inGradCtT = (*inGradCt)(idx);  // [bS x K x N] -> [bS x K x 1] -> [bS x K]
+      gradCtRunning->applyPairwiseTransform(pairwise::Add, inGradCtT, gradCtRunning);
+      delete inGradCtT;
+    }
+
     auto gradBRt = (*gradBR)(idx);       // [bS x K x N] -> [bS x K x 1] -> [bS x K]
     auto gradBFt = (*gradBF)(idx);       // [bS x K x N] -> [bS x K x 1] -> [bS x K]
     auto gradHXt = (*gradHX)(idx);    // [bS x K x N] -> [bS x K x 1] -> [bS x K]
@@ -253,7 +347,10 @@ CUSTOM_OP_IMPL(sru_bp, 8, 4, true, 0, 0) {
     if (t != 0) {
       idx[4] = t - 1;
       idx[5] = t;
-      ct_1 = new NDArray((*c)(idx));  // previous c_{t-1}
+      // operator()(idx) already returns a view NDArray* over c's buffer; take ownership
+      // of it directly. Wrapping it in `new NDArray(...)` would allocate independent
+      // uninitialized storage instead of viewing c_{t-1}, corrupting the backward pass.
+      ct_1 = (*c)(idx);  // previous c_{t-1}
     } else
       ct_1 = c0;
 
@@ -284,29 +381,29 @@ CUSTOM_OP_IMPL(sru_bp, 8, 4, true, 0, 0) {
     // gradCt  = inGradHt * rt * gradTanh
     rt->applyPairwiseTransform(pairwise::Multiply, gradTanh, gradCt);      // gradCt = rt * gradTanh
     inGradHt->applyPairwiseTransform(pairwise::Multiply, gradCt, gradCt);  // gradCt = inGradHt * rt * gradTanh
-    // gradBFt = (gradCt + inGradCt) * (ct_1 - zt) * (1 - ft) * ft;
-    gradCt->applyPairwiseTransform(pairwise::Add, inGradCt, temp1);     // temp1 = (gradCt + inGradCt)
+    // gradBFt = (gradCt + gradCtRunning) * (ct_1 - zt) * (1 - ft) * ft;
+    gradCt->applyPairwiseTransform(pairwise::Add, gradCtRunning, temp1);     // temp1 = (gradCt + gradCtRunning)
     ct_1->applyPairwiseTransform(pairwise::Subtract, zt, temp2);         // temp2 = (ct_1 - zt)
-    temp1->applyPairwiseTransform(pairwise::Multiply, ftMinus, temp1);  // temp1 = (gradCt + inGradCt)*(1-ft)
-    temp1->applyPairwiseTransform(pairwise::Multiply, ft, temp1);        // temp1 = (gradCt + inGradCt)*(1-ft)*ft
+    temp1->applyPairwiseTransform(pairwise::Multiply, ftMinus, temp1);  // temp1 = (gradCt + gradCtRunning)*(1-ft)
+    temp1->applyPairwiseTransform(pairwise::Multiply, ft, temp1);        // temp1 = (gradCt + gradCtRunning)*(1-ft)*ft
     temp1->applyPairwiseTransform(pairwise::Multiply, temp2,
-                                  gradBFt);  // gradBFt = (gradCt + inGradCt) * (ct_1 - zt) * (1 - ft) * ft;
+                                  gradBFt);  // gradBFt = (gradCt + gradCtRunning) * (ct_1 - zt) * (1 - ft) * ft;
 
     // x_t (highway connection), gradHXt = inGradHt * (1.0f - rt);
     inGradHt->applyPairwiseTransform(pairwise::Multiply, rtMinus, gradHXt);
 
-    // U_t, gradUZt = (inGradHt * rt * grad_tanh + inGradCt) * (1.0f - ft);
+    // U_t, gradUZt = (inGradHt * rt * grad_tanh + gradCtRunning) * (1.0f - ft);
     rt->applyPairwiseTransform(pairwise::Multiply, gradTanh, temp1);     // temp1 = rt * grad_tanh
     inGradHt->applyPairwiseTransform(pairwise::Multiply, temp1,temp1);  // temp1 = inGradHt * rt * grad_tanh
-    temp1->applyPairwiseTransform(pairwise::Add, inGradCt, temp1);  // temp1 = inGradHt * rt * grad_tanh + inGradCt
+    temp1->applyPairwiseTransform(pairwise::Add, gradCtRunning, temp1);  // temp1 = inGradHt * rt * grad_tanh + gradCtRunning
     temp1->applyPairwiseTransform(pairwise::Multiply, ftMinus,
-                                  gradUZt);  // gradUZt = (inGradHt * rt * grad_tanh + inGradCt) * (1.0f - ft);
+                                  gradUZt);  // gradUZt = (inGradHt * rt * grad_tanh + gradCtRunning) * (1.0f - ft);
     gradUFt->assign(gradBFt);
     gradURt->assign(gradBRt);
 
-    // c_{t-1}, inGradCt = (gradCt + inGradCt) * ft;
-    gradCt->applyPairwiseTransform(pairwise::Add, inGradCt, temp1);  // temp1 = (gradCt + inGradCt)
-    temp1->applyPairwiseTransform(pairwise::Multiply, ft, inGradCt);  // inGradCt = (gradCt + inGradCt) * ft;
+    // c_{t-1}, gradCtRunning = (gradCt + gradCtRunning) * ft;
+    gradCt->applyPairwiseTransform(pairwise::Add, gradCtRunning, temp1);  // temp1 = (gradCt + gradCtRunning)
+    temp1->applyPairwiseTransform(pairwise::Multiply, ft, gradCtRunning);  // gradCtRunning = (gradCt + gradCtRunning) * ft;
 
     if (t != 0) delete ct_1;
 
@@ -317,6 +414,7 @@ CUSTOM_OP_IMPL(sru_bp, 8, 4, true, 0, 0) {
     delete ct;
     delete inGradHt;
     delete gradBRt;
+    delete gradBFt;
     delete gradHXt;
     delete gradUZt;
     delete gradUFt;
@@ -324,7 +422,7 @@ CUSTOM_OP_IMPL(sru_bp, 8, 4, true, 0, 0) {
   }
 
   // gradInit
-  gradInit->assign(inGradCt);
+  gradInit->assign(gradCtRunning);
 
   // gradX
   auto weightsT = w->transpose();                                                    // [K x 3K]
@@ -334,17 +432,26 @@ CUSTOM_OP_IMPL(sru_bp, 8, 4, true, 0, 0) {
   // + grad_highway_x
   if (applyMask) gradX->applyBroadcast(broadcast::Multiply, &axes3, mask, gradX);  // apply mask
 
-  // gradB
-  std::vector<sd::LongType> gradBShape = { 2 * K};
-  auto gradB2 = gradB->reshape(gradB->ordering(), gradBShape);
-  std::vector<LongType> axes2;
-  axes.push_back(0);
-  axes.push_back(2);
-  gradBias->reduceAlongDimension(reduce::Sum, gradB2, &axes2);  // [1 x 2K]
+  // gradB [2K]: gradB is parameter-shaped (summed over batch bS and time N), so it can be
+  // reduced directly into the output with no reshape/leak detour. The previous code pushed
+  // the {0,2} reduction axes onto the wrong vector (`axes`, already consumed by the mask
+  // multiply above) while leaving the vector actually passed to reduceAlongDimension
+  // (`axes2`) empty, which silently produced a meaningless reduction.
+  std::vector<LongType> axes2 = {0, 2};
+  gradBias->reduceAlongDimension(reduce::Sum, gradB, &axes2);  // [2K]
 
-  // gradW [bS x 3K x K]
-  x->permutei({0, 2, 1}, false, false);                     // [bS x N x K]
-  MmulHelper::mmul(gradU, x, gradW, 1., 0.);  // [bS x 3K x K]
+  // gradW [3K x K]: parameter-shaped (summed over batch bS), matching w's own shape. The
+  // batched [bS x 3K x K] product is computed into a temporary and reduced over bS, instead
+  // of writing the un-reduced batched result into gradW as before.
+  xWork->permutei({0, 2, 1}, false, false);  // [bS x N x K] -- xWork is an owned temporary, so
+                                              // this permute is not visible to the caller's x.
+  std::vector<sd::LongType> gradWBatchedShape = {bS, 3 * K, K};
+  auto gradWBatched =
+      NDArrayFactory::create_(x->ordering(), gradWBatchedShape, gradX->dataType(), block.launchContext());
+  MmulHelper::mmul(gradU, xWork, gradWBatched, 1., 0.);  // [bS x 3K x K]
+  std::vector<LongType> gradWAxes = {0};
+  gradWBatched->reduceAlongDimension(reduce::Sum, gradW, &gradWAxes);  // [3K x K]
+  delete gradWBatched;
 
   delete gct;
   delete gradU;
@@ -358,6 +465,18 @@ CUSTOM_OP_IMPL(sru_bp, 8, 4, true, 0, 0) {
   delete rtMinus;
   delete gradBias;
   delete weightsT;
+  delete xWork;
+  delete gradCtRunning;
+  delete wiZ;
+  delete wiF;
+  delete wiR;
+  delete bF;
+  delete bR;
+  delete gradBF;
+  delete gradBR;
+  delete gradUZ;
+  delete gradUF;
+  delete gradUR;
   return Status::OK;
 }
 
@@ -374,13 +493,16 @@ DECLARE_SHAPE_FN(sru_bp) {
   auto time = inShape[3];
   char order = (char)(inShape[9]);
 
+  // gradW and gradB are parameter-shaped (summed over batch bS in the implementation below),
+  // matching w's [3*inSize x inSize] and b's [2*inSize] shapes exactly -- not batched copies
+  // of them. gradX and gradInit already matched their parameters (x, c0) and are unchanged.
   auto ret = SHAPELIST(
       ConstantShapeHelper::getInstance().bufferForShapeInfo(ArrayOptions::dataType(inShape), order,
                                                             std::vector<sd::LongType>{bS, inSize, time})->primary(),
       ConstantShapeHelper::getInstance().bufferForShapeInfo(ArrayOptions::dataType(inShape), order,
-                                                            std::vector<sd::LongType>{bS, 3 * inSize, inSize})->primary(),
+                                                            std::vector<sd::LongType>{3 * inSize, inSize})->primary(),
       ConstantShapeHelper::getInstance().bufferForShapeInfo(ArrayOptions::dataType(inShape), order,
-                                                            std::vector<sd::LongType>{1, 2 * inSize})->primary(),
+                                                            std::vector<sd::LongType>{2 * inSize})->primary(),
       ConstantShapeHelper::getInstance().bufferForShapeInfo(ArrayOptions::dataType(inShape), order,
                                                             std::vector<sd::LongType>{bS, inSize})->primary()
   );
@@ -388,7 +510,7 @@ DECLARE_SHAPE_FN(sru_bp) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-CUSTOM_OP_IMPL(sru_bi, 5, 2, true, 0, 0) {
+CUSTOM_OP_IMPL(sru_bi, 4, 2, true, 0, 0) {
   auto x = INPUT_VARIABLE(0);   // X, input 3d tensor [time x bS x 2*inSize], time - number of time steps, bS - batch
   // size, inSize - number of features
   auto w = INPUT_VARIABLE(1);   // W, 2d tensor of weights [2*inSize x 6*inSize]
@@ -506,7 +628,7 @@ DECLARE_TYPES(sru_bi_bp) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-CUSTOM_OP_IMPL(sru_bi_bp, 8, 4, true, 0, 0) {
+CUSTOM_OP_IMPL(sru_bi_bp, 7, 4, true, 0, 0) {
   auto x = INPUT_VARIABLE(0);   // X, input 3d tensor [time x bS x 2*inSize], time - number of time steps, bS - batch
   // size, inSize - number of features
   auto w = INPUT_VARIABLE(1);   // W, 2d tensor of weights [2*inSize x 6*inSize]

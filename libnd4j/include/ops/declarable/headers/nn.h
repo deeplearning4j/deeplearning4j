@@ -33,7 +33,9 @@ DECLARE_CONFIGURABLE_OP(softmax_bp, 3, 1, true, 0, 0);
 #endif
 
 /**
- * Local response normalization implementation as TF.
+ * Local response normalization implementation as TF, along the LAST axis (NHWC channels):
+ *   y_i = x_i / (bias + alpha * sum_{s = i - depthBefore}^{i + depthAfter} x_s^2)^beta
+ * with the window clipped to the axis. alpha is applied as given (not divided by the window size).
  * input: 4D array
  *
  * T args:
@@ -42,7 +44,12 @@ DECLARE_CONFIGURABLE_OP(softmax_bp, 3, 1, true, 0, 0);
  * 1: alpha
  * 2: beta
  *
- * Int arg: depth - optional local radius
+ * Int args:
+ * 0: depthBefore - half window before the centre; also the half window after it when Int arg 1 is absent,
+ *    which is the symmetric TF depth_radius window of size 2 * depth + 1
+ * 1: depthAfter - optional half window after the centre (defaults to Int arg 0). An even ONNX LRN size maps to
+ *    depthBefore = floor((size - 1) / 2), depthAfter = ceil((size - 1) / 2). Platform helpers (cuDNN, oneDNN,
+ *    ARM Compute) only take the symmetric window.
  *
  * output - 4D array
  */
@@ -62,7 +69,8 @@ DECLARE_CONFIGURABLE_OP(lrn, 1, 1, true, 3, 0);
  * 1: alpha
  * 2: beta
  *
- * Int arg: depth - optional local radius
+ * Int args: as lrn (0: depthBefore, optional 1: depthAfter). Element j's gradient sums over the mirrored window
+ * [j - depthAfter, j + depthBefore], the set of i whose forward window contains j.
  *
  * output - next approximation as 4D array
  */
@@ -836,6 +844,28 @@ DECLARE_CUSTOM_OP(two_way_cross_attention_bp, 8, 6, false, 0, 0);
  */
 #if NOT_EXCLUDED(OP_kv_scatter)
 DECLARE_CUSTOM_OP(kv_scatter, 2, 1, false, 0, 1);
+#endif
+
+/**
+ * kv_scatter_dynamic - checked KV cache scatter at a device-resident position.
+ *
+ * Inputs: 3*N tensors, N >= 1 groups (static_i, present_i, position):
+ *   static_i  [batch, heads, maxKvLen, dim] float, written in place
+ *   present_i [batch, heads, seqLen, dim]   same dtype as static_i
+ *   position  INT64 [1], the SAME array in every group
+ *
+ * Int arg 0 (mode):
+ *   0 = scatter: static_i[b, h, pos, :] = present_i[b, h, seqLen - 1, :] where pos
+ *       is read on the execution device. A pos outside [0, maxKvLen) writes
+ *       nothing for that group and records the failure in output 0.
+ *   1 = advance: exactly one group; position += 1 on the execution device.
+ *
+ * Output 0: FLOAT32 [5] status record of raw 32-bit words (see
+ * helpers/kv_scatter.h KV_SCATTER_STATUS_WORDS). The caller zeroes it; the op
+ * only writes it to record the first failure.
+ */
+#if NOT_EXCLUDED(OP_kv_scatter_dynamic)
+DECLARE_CUSTOM_OP(kv_scatter_dynamic, 3, 1, false, 0, 1);
 #endif
 
 /**

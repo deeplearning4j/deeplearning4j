@@ -20,12 +20,15 @@
 #include <execution/vulkan/VulkanExecutionStream.h>
 #include <execution/vulkan/VulkanLaunchContext.h>
 #include <graph/Context.h>
+#include <graph/DspDiagnostics.h>
 #include <graph/NativeDynamicShapePlan.h>
 #include <graph/DspDeviceDispatch.h>
 #include <graph/vulkan/VulkanDeviceContext.h>
 #include <graph/vulkan/VulkanDeviceManager.h>
 #include <graph/vulkan/VulkanEagerExecutor.h>
 #include <graph/vulkan/VulkanMemoryPool.h>
+#include <graph/vulkan/VulkanReplayHandle.h>
+#include <graph/vulkan/VulkanSegmentRecorder.h>
 #include <helpers/DebugHelper.h>
 #include <helpers/shape.h>
 #include <legacy/vulkan/NativeOpsVulkan.h>
@@ -37,6 +40,7 @@
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -66,8 +70,14 @@ bool resolveCopyOwner(void* dst, void* src, int direction, int& ownerDevice,
   auto& pool = sd::graph::VulkanMemoryPool::getInstance();
   sd::graph::VulkanAllocRecord dstRecord;
   sd::graph::VulkanAllocRecord srcRecord;
+  // The host side of a copy is read or written through its pointer, and a
+  // device-local allocation's pointer is a registry token, not memory.
   switch (direction) {
     case 0:
+      if (!pool.isHostAddressable(dst) || !pool.isHostAddressable(src)) {
+        error = "Vulkan H2H endpoints must be host memory, not device-local allocations";
+        return false;
+      }
       ownerDevice = sd::graph::VulkanDeviceManager::currentDeviceId();
       return validDeviceId(ownerDevice);
     case 1:
@@ -75,11 +85,19 @@ bool resolveCopyOwner(void* dst, void* src, int direction, int& ownerDevice,
         error = "Vulkan H2D destination is not owned by VulkanMemoryPool";
         return false;
       }
+      if (!pool.isHostAddressable(src)) {
+        error = "Vulkan H2D source is a device-local allocation, not host memory";
+        return false;
+      }
       ownerDevice = dstRecord.deviceId;
       return true;
     case 2:
       if (!pool.queryRecord(src, srcRecord)) {
         error = "Vulkan D2H source is not owned by VulkanMemoryPool";
+        return false;
+      }
+      if (!pool.isHostAddressable(dst)) {
+        error = "Vulkan D2H destination is a device-local allocation, not host memory";
         return false;
       }
       ownerDevice = srcRecord.deviceId;
@@ -93,9 +111,9 @@ bool resolveCopyOwner(void* dst, void* src, int direction, int& ownerDevice,
       ownerDevice = dstRecord.deviceId;
       if (srcRecord.deviceId != dstRecord.deviceId) {
         std::string reason;
-        if (!sd::graph::VulkanExecutionStream::isCrossDeviceCopySupported(
+        if (!sd::graph::VulkanExecutionStream::isCrossDeviceTransferAvailable(
                 srcRecord.deviceId, dstRecord.deviceId, &reason)) {
-          error = "Vulkan cross-device copy is unsupported: " + reason;
+          error = "Vulkan cross-device transfer is unavailable: " + reason;
           return false;
         }
       }
@@ -268,10 +286,24 @@ sd::Status execCustomOp2(sd::Pointer* /*extraPointers*/, sd::LongType hash,
 
   std::string errorMessage;
   const sd::Status status = sd::graph::VulkanEagerExecutor::execute(
-      hash, *opContext, *stream, &errorMessage);
+      hash, *opContext, *stream,
+      sd::graph::GraphCompilationPolicy::standaloneEagerOp(), &errorMessage);
   if (status != sd::Status::OK) {
     if (errorMessage.empty()) {
-      errorMessage = "Vulkan eager execution failed without a diagnostic";
+      // VulkanEagerExecutor::execute() can return a non-OK status without
+      // populating its errorMessage out-param when the failure originated
+      // deeper in a path that published directly onto this device's
+      // ErrorReference (e.g. a REQUIRE_TRUE/safeSetErrorContext call inside
+      // an OP_TRAIT_NATIVE_HOST_LOOP op body that returns a status instead of
+      // throwing). Surface that already-published diagnostic instead of
+      // discarding it with the generic fallback below - mirrors how
+      // DeclarableOp::execute() on CPU/CUDA never loses a REQUIRE_TRUE
+      // message to a status-only check.
+      const char* published =
+          sd::LaunchContext::defaultContext()->errorReference()->errorMessage();
+      errorMessage = (published != nullptr && published[0] != '\0')
+                         ? std::string(published)
+                         : "Vulkan eager execution failed without a diagnostic";
     }
     setNativeError(status, errorMessage);
   }
@@ -405,7 +437,8 @@ sd::Pointer mallocDevice(sd::LongType memorySize, int deviceId, int /*flags*/) {
       deviceId, static_cast<VkDeviceSize>(memorySize) + 8);
   if (pointer == nullptr) {
     setNativeError(sd::Status::KERNEL_FAILURE,
-                   "Vulkan device allocation failed");
+                   "Vulkan device allocation failed: " +
+                       sd::graph::VulkanMemoryPool::lastAllocationError());
   }
   return pointer;
 }
@@ -418,6 +451,8 @@ int freeHost(sd::Pointer pointer) {
 int freeDevice(sd::Pointer pointer, int deviceId) {
   if (pointer == nullptr) return 1;
   auto& pool = sd::graph::VulkanMemoryPool::getInstance();
+  // Invalidated by vulkanSuspend(): only the address reservation is left.
+  if (pool.releaseInvalidated(pointer)) return 1;
   sd::graph::VulkanAllocRecord record;
   if (!pool.queryRecord(pointer, record)) {
     setNativeError(sd::Status::BAD_INPUT,
@@ -498,39 +533,51 @@ void trimMemoryPoolOnStream(int deviceId, void* opaqueStream) {
   }
 }
 
-sd::LongType getPinnedHostBytesUsed() { return 0; }
+// Out-of-memory failover controls: VulkanMemoryPool runs the same failover
+// policy as CudaMemoryPool (memory/DeviceFailoverPolicy.h).
+sd::LongType getPinnedHostBytesUsed() {
+  return static_cast<sd::LongType>(
+      sd::graph::VulkanMemoryPool::getInstance().getPinnedHostBytesUsed());
+}
 
-sd::LongType getPinnedHostBytesLimit() { return 0; }
+sd::LongType getPinnedHostBytesLimit() {
+  return static_cast<sd::LongType>(
+      sd::graph::VulkanMemoryPool::getInstance().getPinnedHostBytesLimit());
+}
 
 void setPinnedHostBytesLimit(sd::LongType maxBytes) {
-  if (maxBytes != 0) {
-    setNativeError(
-        sd::Status::BAD_INPUT,
-        "Vulkan has no pinned-host failover tier; a nonzero limit is invalid");
+  if (maxBytes < 0) {
+    setNativeError(sd::Status::BAD_INPUT,
+                   "Vulkan pinned-host failover limit must be >= 0 (0 = unlimited)");
+    return;
   }
+  sd::graph::VulkanMemoryPool::getInstance().setPinnedHostBytesLimit(
+      static_cast<uint64_t>(maxBytes));
 }
 
 void setMemoryPoolSoftLimitPercent(int percent) {
-  if (percent != 100) {
-    setNativeError(
-        sd::Status::BAD_INPUT,
-        "Vulkan memory placement has no host failover soft limit; use 100 percent");
-  }
+  sd::graph::VulkanMemoryPool::getInstance().setSoftLimitPercent(percent);
 }
 
-int getMemoryPoolSoftLimitPercent() { return 100; }
-
-void addExcludedFailoverDevice(int /*deviceId*/) {
-  setNativeError(
-      sd::Status::BAD_INPUT,
-      "Vulkan has no host failover device list; allocations fail explicitly");
+int getMemoryPoolSoftLimitPercent() {
+  return sd::graph::VulkanMemoryPool::getInstance().getSoftLimitPercent();
 }
 
-void removeExcludedFailoverDevice(int /*deviceId*/) {}
+void addExcludedFailoverDevice(int deviceId) {
+  sd::graph::VulkanMemoryPool::getInstance().addExcludedFailoverDevice(deviceId);
+}
 
-void clearExcludedFailoverDevices() {}
+void removeExcludedFailoverDevice(int deviceId) {
+  sd::graph::VulkanMemoryPool::getInstance().removeExcludedFailoverDevice(deviceId);
+}
 
-bool isDeviceExcludedFromFailover(int /*deviceId*/) { return false; }
+void clearExcludedFailoverDevices() {
+  sd::graph::VulkanMemoryPool::getInstance().clearExcludedFailoverDevices();
+}
+
+bool isDeviceExcludedFromFailover(int deviceId) {
+  return sd::graph::VulkanMemoryPool::getInstance().isDeviceExcludedFromFailover(deviceId);
+}
 
 sd::Pointer createContext() { return nullptr; }
 
@@ -935,7 +982,7 @@ void dbAsyncCrossDeviceCopy(OpaqueDataBuffer* dstBuffer,
   }
 
   std::string reason;
-  if (!sd::graph::VulkanExecutionStream::isCrossDeviceCopySupported(
+  if (!sd::graph::VulkanExecutionStream::isCrossDeviceTransferAvailable(
           srcDevice, dstDevice, &reason)) {
     const std::string message =
         "Vulkan dbAsyncCrossDeviceCopy capability error: " + reason;
@@ -955,16 +1002,43 @@ void dbAsyncCrossDeviceCopy(OpaqueDataBuffer* dstBuffer,
     THROW_EXCEPTION(message.c_str());
   }
 
+  // A pair without a direct path is read through host staging on the source
+  // device's copy queue; order that read after the source's last recorded
+  // device write (DataBuffer::migrate does the same).
+  sd::graph::VulkanAllocRecord sourceRecord;
+  if (pool.queryRecord(srcPointer, sourceRecord) &&
+      !sd::graph::VulkanExecutionStream::canReadDirectly(sourceRecord,
+                                                          dstDevice)) {
+    auto* sourceCopyStream =
+        sd::graph::VulkanExecutionStream::defaultCopy(srcDevice);
+    if (sourceCopyStream == nullptr) {
+      const std::string message =
+          "Vulkan dbAsyncCrossDeviceCopy source copy stream is unavailable";
+      setNativeError(sd::Status::KERNEL_FAILURE, message);
+      THROW_EXCEPTION(message.c_str());
+    }
+    src->waitForSpecialWriteEvent(sourceCopyStream);
+  }
+
   if (!pool.copyDeviceToDeviceAsync(
           dstPointer, srcPointer, static_cast<VkDeviceSize>(bytes), stream)) {
     const std::string message =
-        "Vulkan dbAsyncCrossDeviceCopy external-memory transfer enqueue failed";
+        "Vulkan dbAsyncCrossDeviceCopy device-to-device transfer enqueue failed";
     setNativeError(sd::Status::KERNEL_FAILURE, message);
     THROW_EXCEPTION(message.c_str());
   }
 
   dst->writeSpecial();
   dst->recordSpecialWriteEvent(stream);
+}
+
+void dbCaptureAndReplay(OpaqueDataBuffer* dstBuffer, OpaqueDataBuffer* srcBuffer,
+                        OpaqueDataBuffer* refillBuffer, int captureDevice,
+                        int operation, int launches) {
+  const std::string message =
+      "Vulkan dbCaptureAndReplay is unsupported: it records CUDA stream capture";
+  setNativeError(sd::Status::BAD_INPUT, message);
+  THROW_EXCEPTION(message.c_str());
 }
 
 // CUDA's device backend has no host-ISA admission tier: once its runtime and
@@ -1077,7 +1151,430 @@ int vulkanGetRetireListPendingCount(int deviceId) {
       .getRetireListPendingCount(deviceId);
 }
 
+int vulkanGetAllocationFailoverPlacement(sd::Pointer pointer, int deviceId) {
+  if (pointer == nullptr || !validDeviceId(deviceId)) return -1;
+  return sd::graph::VulkanMemoryPool::getInstance()
+      .getAllocationFailoverPlacement(pointer, deviceId);
+}
+
+const char* vulkanGetLastAllocationError() {
+  // Thread-local like the pool's own report, so it stays valid for the caller.
+  thread_local std::string report;
+  report = sd::graph::VulkanMemoryPool::lastAllocationError();
+  return report.c_str();
+}
+
+bool vulkanIsUnifiedMemoryDevice(int deviceId) {
+  if (!validDeviceId(deviceId)) return false;
+  auto* context = sd::graph::VulkanDeviceContext::getContext(deviceId);
+  return context != nullptr && context->caps().uma;
+}
+
+namespace {
+
+// Shared body of the enabled-feature probes: 1/0 from the caps of the device's
+// logical device (VulkanDeviceContext sets every numeric caps flag from exactly
+// the feature it enabled in VkDeviceCreateInfo, so these report ENABLED state,
+// not mere physical-device support), or -1 with the NativeOps error set for an
+// invalid id or a device whose context cannot be created. A probe failure is
+// never reported as "unsupported".
+template <typename Predicate>
+int vulkanEnabledFeatureProbe(int deviceId, const char* exportName,
+                              Predicate predicate) {
+  if (!validDeviceId(deviceId)) {
+    setNativeError(sd::Status::BAD_INPUT,
+                   std::string(exportName) + ": invalid Vulkan device id " +
+                       std::to_string(deviceId));
+    return -1;
+  }
+  auto* context = sd::graph::VulkanDeviceContext::getContext(deviceId);
+  if (context == nullptr) {
+    setNativeError(sd::Status::KERNEL_FAILURE,
+                   std::string(exportName) +
+                       ": no Vulkan device context for device " +
+                       std::to_string(deviceId));
+    return -1;
+  }
+  return predicate(context->caps()) ? 1 : 0;
+}
+
+}  // namespace
+
+int vulkanIsFp16Supported(int deviceId) {
+  // Same predicate VulkanReplayHandle::isFp16Supported() applies to the replay
+  // device: shaderFloat16 AND storageBuffer16BitAccess enabled on the logical device.
+  return vulkanEnabledFeatureProbe(
+      deviceId, "vulkanIsFp16Supported",
+      [](const sd::graph::VulkanDeviceCaps& caps) {
+        return caps.fp16 && caps.storage16;
+      });
+}
+
+int vulkanIsFp64Supported(int deviceId) {
+  // shaderFloat64 enabled on the logical device: the gate VulkanFloatType<double>
+  // and the pipeline target env (Float64 capability) apply to DOUBLE operands.
+  return vulkanEnabledFeatureProbe(
+      deviceId, "vulkanIsFp64Supported",
+      [](const sd::graph::VulkanDeviceCaps& caps) { return caps.fp64; });
+}
+
+int vulkanIsInt64Supported(int deviceId) {
+  // shaderInt64 enabled on the logical device: the gate for 64-bit integer
+  // storage, 64-bit kernel indexing and the f64 math expansion's bit casts.
+  return vulkanEnabledFeatureProbe(
+      deviceId, "vulkanIsInt64Supported",
+      [](const sd::graph::VulkanDeviceCaps& caps) { return caps.int64; });
+}
+
+sd::LongType vulkanGetEagerReplayCount() {
+  return static_cast<sd::LongType>(
+      sd::graph::VulkanEagerExecutor::callingThreadReplayCount());
+}
+
+int vulkanGetMaxStorageBuffersPerDispatch(int deviceId) {
+  if (!validDeviceId(deviceId)) return -1;
+  auto* context = sd::graph::VulkanDeviceContext::getContext(deviceId);
+  if (context == nullptr) return -1;
+  const uint32_t limit =
+      sd::graph::vulkanMaxStorageBuffersPerDispatch(context->caps());
+  if (limit == 0) return -1;
+  return limit > static_cast<uint32_t>(std::numeric_limits<int>::max())
+             ? std::numeric_limits<int>::max()
+             : static_cast<int>(limit);
+}
+
+bool vulkanHasBufferDeviceAddress(int deviceId) {
+  if (!validDeviceId(deviceId)) return false;
+  auto* context = sd::graph::VulkanDeviceContext::getContext(deviceId);
+  return context != nullptr && context->caps().bufferDeviceAddress;
+}
+
+bool vulkanGetBufferAddressPreference() {
+  return sd::graph::VulkanSegmentRecorder::bufferAddressPreference();
+}
+
+void vulkanSetBufferAddressPreference(bool enabled) {
+  sd::graph::VulkanSegmentRecorder::setBufferAddressPreference(enabled);
+}
+
+// ── Backend suspension and device loss ─────────────────────────────────────────
+
+namespace sd {
+// Defined in array/vulkan/DataBuffer.cpp.
+SD_LIB_EXPORT int vulkanSuspendDataBuffers(std::string& error, uint64_t& hostSynced,
+                                           uint64_t& released, uint64_t& lostNow);
+SD_LIB_EXPORT uint64_t vulkanLostDataBufferCount();
+}  // namespace sd
+
+namespace {
+
+std::mutex& lifecycleMutex() {
+  static auto* mutex = new std::mutex();
+  return *mutex;
+}
+
+bool anyDeviceLost(int deviceCount) {
+  for (int device = 0; device < deviceCount; ++device) {
+    auto* context = sd::graph::VulkanDeviceContext::existingContext(device);
+    if (context != nullptr && context->isLost()) return true;
+  }
+  return false;
+}
+
+// Host-wait accounting of the most recent suspend teardown (the
+// vulkanGetLastSuspend* exports). Written under lifecycleMutex().
+struct LastSuspendRecord {
+  std::atomic<sd::LongType> hostWaits{0};
+  std::atomic<sd::LongType> teardownHostWaits{0};
+  std::atomic<sd::LongType> drainedContexts{0};
+  std::atomic<sd::LongType> hostSynced{0};
+};
+
+LastSuspendRecord& lastSuspendRecord() {
+  static auto* record = new LastSuspendRecord();
+  return *record;
+}
+
+// Scope of one suspend teardown: every host wait the suspending thread makes
+// (stream drains, the per-device idle drain, DataBuffer host copies, replay
+// idle waits, stream and context destruction) is teardown-attributed, and the
+// process-wide deltas are published when the teardown ends, whatever its
+// outcome. The contexts it destroys take their own counters with them, so the
+// deltas come from the process-wide counters.
+class SuspendWaitAccounting {
+ public:
+  SuspendWaitAccounting()
+      : hostBefore_(sd::graph::VulkanDeviceContext::processHostWaitCount()),
+        teardownBefore_(sd::graph::VulkanDeviceContext::processTeardownHostWaitCount()) {}
+  ~SuspendWaitAccounting() {
+    auto& record = lastSuspendRecord();
+    record.hostWaits.store(static_cast<sd::LongType>(
+        sd::graph::VulkanDeviceContext::processHostWaitCount() - hostBefore_));
+    record.teardownHostWaits.store(static_cast<sd::LongType>(
+        sd::graph::VulkanDeviceContext::processTeardownHostWaitCount() - teardownBefore_));
+    record.drainedContexts.store(drainedContexts_);
+    record.hostSynced.store(hostSynced_);
+  }
+  SuspendWaitAccounting(const SuspendWaitAccounting&) = delete;
+  SuspendWaitAccounting& operator=(const SuspendWaitAccounting&) = delete;
+
+  void noteDrainedContext() { ++drainedContexts_; }
+  void setHostSynced(uint64_t hostSynced) { hostSynced_ = static_cast<sd::LongType>(hostSynced); }
+
+ private:
+  sd::graph::VulkanTeardownWaitScope teardownScope_;
+  const uint64_t hostBefore_;
+  const uint64_t teardownBefore_;
+  sd::LongType drainedContexts_ = 0;
+  sd::LongType hostSynced_ = 0;
+};
+
+// The vulkanSuspend() teardown (NativeOpsVulkan.h documents the contract).
+// Caller holds lifecycleMutex().
+int suspendVulkanBackendLocked() {
+  SuspendWaitAccounting waitAccounting;
+  auto& manager = sd::graph::VulkanDeviceManager::getInstance();
+  if (!manager.isInitialized()) {
+    // Nothing device-side exists yet; suspension only gates context creation.
+    sd::graph::VulkanDeviceContext::setSuspended(true);
+    return 0;
+  }
+  const int deviceCount = manager.deviceCount();
+
+  // 1. Drain every existing context. Never create one: a device nobody used
+  //    has nothing to drain.
+  for (int device = 0; device < deviceCount; ++device) {
+    auto* context = sd::graph::VulkanDeviceContext::existingContext(device);
+    if (context == nullptr || context->isLost()) continue;
+    waitAccounting.noteDrainedContext();
+    const bool streamsDrained = sd::graph::VulkanExecutionStream::synchronizeDevice(device);
+    const VkResult idle = context->waitDeviceIdleForTeardown();
+    if (idle == VK_ERROR_DEVICE_LOST || context->isLost()) continue;
+    if (idle != VK_SUCCESS || !streamsDrained) {
+      setNativeError(sd::Status::KERNEL_FAILURE,
+                     "vulkanSuspend: draining Vulkan device " + std::to_string(device) +
+                         " failed (vkDeviceWaitIdle VkResult " +
+                         std::to_string(static_cast<int>(idle)) + ", streams drained=" +
+                         (streamsDrained ? "true" : "false") + "); nothing was released");
+      return 1;
+    }
+  }
+
+  // 2. Host-authoritative DataBuffers. On failure nothing has been released
+  //    and the backend stays usable.
+  std::string error;
+  uint64_t hostSynced = 0;
+  uint64_t released = 0;
+  uint64_t lostNow = 0;
+  const int dataBufferStatus = sd::vulkanSuspendDataBuffers(error, hostSynced, released, lostNow);
+  waitAccounting.setHostSynced(hostSynced);
+  if (dataBufferStatus != 0) {
+    setNativeError(sd::Status::KERNEL_FAILURE, error);
+    return 1;
+  }
+
+  // 3. Replay handles borrow the device contexts: release them first.
+  const int invalidatedHandles = sd::graph::VulkanReplayHandle::invalidateAllForDeviceTeardown();
+  sd::graph::VulkanDeviceContext::releaseResidentCaches();
+
+  // 4. Streams (and every LaunchContext binding to one). Events survive,
+  //    detached and complete, so their holders keep valid handles.
+  const size_t droppedBindings = sd::graph::releaseAllVulkanExecutionStreamBindings();
+  sd::graph::VulkanExecutionStream::destroyAll();
+
+  // 5. Every remaining pool allocation, while its VkDevice still exists.
+  const uint64_t invalidatedAllocations =
+      sd::graph::VulkanMemoryPool::getInstance().suspendRelease();
+
+  // 6. Gate context creation, then destroy every context (generation bump).
+  sd::graph::VulkanDeviceContext::setSuspended(true);
+  sd::graph::VulkanDeviceContext::destroyAll();
+
+  DSP_DIAG(MEMORY,
+           "vulkanSuspend: hostSynced=%llu released=%llu lost=%llu replayHandles=%d "
+           "streamBindings=%zu invalidatedAllocations=%llu",
+           static_cast<unsigned long long>(hostSynced),
+           static_cast<unsigned long long>(released),
+           static_cast<unsigned long long>(lostNow), invalidatedHandles, droppedBindings,
+           static_cast<unsigned long long>(invalidatedAllocations));
+  (void)hostSynced;
+  (void)released;
+  (void)lostNow;
+  (void)invalidatedHandles;
+  (void)droppedBindings;
+  (void)invalidatedAllocations;
+  return 0;
+}
+
+}  // namespace
+
+int vulkanSuspend() {
+#ifdef __cpp_exceptions
+  try {
+#endif
+    std::lock_guard<std::mutex> lock(lifecycleMutex());
+    if (sd::graph::VulkanDeviceContext::isSuspended()) return 0;
+    return suspendVulkanBackendLocked();
+#ifdef __cpp_exceptions
+  } catch (const std::exception& e) {
+    setNativeError(sd::Status::KERNEL_FAILURE, std::string("vulkanSuspend: ") + e.what());
+    return 1;
+  }
+#endif
+}
+
+int vulkanResume() {
+#ifdef __cpp_exceptions
+  try {
+#endif
+    std::lock_guard<std::mutex> lock(lifecycleMutex());
+    if (!sd::graph::VulkanDeviceContext::isSuspended()) {
+      auto& manager = sd::graph::VulkanDeviceManager::getInstance();
+      if (!manager.isInitialized() || !anyDeviceLost(manager.deviceCount())) return 0;
+      // A lost device recovers only through the full teardown.
+      const int status = suspendVulkanBackendLocked();
+      if (status != 0) return status;
+    }
+    sd::graph::VulkanDeviceContext::setSuspended(false);
+    return 0;
+#ifdef __cpp_exceptions
+  } catch (const std::exception& e) {
+    setNativeError(sd::Status::KERNEL_FAILURE, std::string("vulkanResume: ") + e.what());
+    return 1;
+  }
+#endif
+}
+
+bool vulkanIsSuspended() { return sd::graph::VulkanDeviceContext::isSuspended(); }
+
+bool vulkanIsDeviceLost(int deviceId) {
+  auto* context = sd::graph::VulkanDeviceContext::existingContext(deviceId);
+  return context != nullptr && context->isLost();
+}
+
+int vulkanInjectDeviceLost(int deviceId) {
+  if (sd::graph::VulkanDeviceContext::isSuspended()) {
+    setNativeError(sd::Status::BAD_INPUT,
+                   "vulkanInjectDeviceLost: the Vulkan backend is suspended");
+    return 1;
+  }
+  if (!validDeviceId(deviceId)) {
+    setNativeError(sd::Status::BAD_INPUT,
+                   "vulkanInjectDeviceLost: invalid Vulkan device " + std::to_string(deviceId));
+    return 1;
+  }
+  auto* context = sd::graph::VulkanDeviceContext::getContext(deviceId);
+  if (context == nullptr) {
+    setNativeError(sd::Status::KERNEL_FAILURE,
+                   "vulkanInjectDeviceLost: no Vulkan context for device " +
+                       std::to_string(deviceId));
+    return 1;
+  }
+  context->markLost();
+  return 0;
+}
+
+sd::LongType vulkanGetContextGeneration() {
+  return static_cast<sd::LongType>(sd::graph::VulkanDeviceContext::generation());
+}
+
+sd::LongType vulkanGetLiveAllocationCount() {
+  return static_cast<sd::LongType>(
+      sd::graph::VulkanMemoryPool::getInstance().liveAllocationCount());
+}
+
+sd::LongType vulkanGetInvalidatedAllocationCount() {
+  return static_cast<sd::LongType>(
+      sd::graph::VulkanMemoryPool::getInstance().invalidatedAllocationCount());
+}
+
+sd::LongType vulkanGetLostDataBufferCount() {
+  return static_cast<sd::LongType>(sd::vulkanLostDataBufferCount());
+}
+
+int vulkanGetLiveReplayHandleCount() {
+  return sd::graph::VulkanReplayHandle::liveHandleCount();
+}
+
+sd::LongType vulkanGetHostWaitCount() {
+  return static_cast<sd::LongType>(sd::graph::VulkanDeviceContext::processHostWaitCount());
+}
+
+sd::LongType vulkanGetTeardownHostWaitCount() {
+  return static_cast<sd::LongType>(
+      sd::graph::VulkanDeviceContext::processTeardownHostWaitCount());
+}
+
+sd::LongType vulkanGetLastSuspendHostWaitCount() {
+  return lastSuspendRecord().hostWaits.load();
+}
+
+sd::LongType vulkanGetLastSuspendTeardownHostWaitCount() {
+  return lastSuspendRecord().teardownHostWaits.load();
+}
+
+sd::LongType vulkanGetLastSuspendDrainedContextCount() {
+  return lastSuspendRecord().drainedContexts.load();
+}
+
+sd::LongType vulkanGetLastSuspendHostSyncedCount() {
+  return lastSuspendRecord().hostSynced.load();
+}
+
+sd::LongType vulkanGetAllocationGeneration(sd::Pointer pointer) {
+  return static_cast<sd::LongType>(
+      sd::graph::VulkanMemoryPool::getInstance().allocationGeneration(pointer));
+}
+
+int vulkanFreeDeviceGeneration(sd::Pointer pointer, sd::LongType generation) {
+  if (pointer == nullptr) return 1;
+  if (generation <= 0) {
+    setNativeError(sd::Status::BAD_INPUT,
+                   "vulkanFreeDeviceGeneration: generation must be positive (it comes from "
+                   "vulkanGetAllocationGeneration)");
+    return 0;
+  }
+  auto& pool = sd::graph::VulkanMemoryPool::getInstance();
+  const uint64_t identity = static_cast<uint64_t>(generation);
+  // Invalidated with this identity (tombstone consumed) or a stale identity
+  // (counted no-op): either way the caller's free is complete.
+  if (pool.consumeStaleOrInvalidated(pointer, identity)) return 1;
+  sd::graph::VulkanAllocRecord record;
+  if (!pool.queryRecord(pointer, record)) {
+    setNativeError(sd::Status::BAD_INPUT,
+                   "vulkanFreeDeviceGeneration received an unknown allocation");
+    return 0;
+  }
+  auto* stream = sd::graph::VulkanExecutionStream::currentOrDefault(record.deviceId);
+  if (stream == nullptr || stream->deviceId() != record.deviceId ||
+      !stream->retireAllocation(pointer, identity)) {
+    setNativeError(sd::Status::KERNEL_FAILURE,
+                   "vulkanFreeDeviceGeneration could not enqueue the allocation retire");
+    return 0;
+  }
+  return 1;
+}
+
+sd::LongType vulkanGetStaleGenerationFreeCount() {
+  return static_cast<sd::LongType>(
+      sd::graph::VulkanMemoryPool::getInstance().staleGenerationFreeCount());
+}
+
+sd::LongType vulkanGetTombstoneCollisionCount() {
+  return static_cast<sd::LongType>(
+      sd::graph::VulkanMemoryPool::getInstance().tombstoneCollisionCount());
+}
+
+sd::LongType vulkanGetQuarantinedAllocationCount() {
+  return static_cast<sd::LongType>(
+      sd::graph::VulkanMemoryPool::getInstance().quarantinedAllocationCount());
+}
+
 void vulkanShutdown() {
+  // Process-wide caches of device-resident arrays (e.g. the token sampler's
+  // scratch / sentinel / no-history buffers) are freed while streams, the
+  // pool and the device contexts that own their memory are still alive.
+  sd::graph::VulkanDeviceContext::releaseResidentCaches();
   sd::graph::VulkanExecutionEvent::destroyAll();
   sd::graph::VulkanExecutionStream::destroyAll();
   sd::graph::VulkanMemoryPool::getInstance().shutdown();

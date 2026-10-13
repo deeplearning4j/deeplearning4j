@@ -39,6 +39,7 @@ import org.nd4j.ir.OpNamespace;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.CheckpointOffloadD2H;
 import org.nd4j.linalg.api.shape.LongShapeDescriptor;
 import org.nd4j.linalg.exception.ND4JIllegalStateException;
 import org.nd4j.linalg.factory.Nd4j;
@@ -151,7 +152,7 @@ public class DynamicCustomOp extends DifferentialFunction implements CustomOp {
     }
 
     public DynamicCustomOp(String opName, SameDiff sameDiff, SDVariable[] args) {
-        super(sameDiff, args);
+        super(sameDiff, false, args, opName);
         this.opName = opName;
         iArguments = new ArrayList<>();
         tArguments = new ArrayList<>();
@@ -242,7 +243,7 @@ public class DynamicCustomOp extends DifferentialFunction implements CustomOp {
      * @param inPlace  whether the operation is in place or not
      */
     public DynamicCustomOp(String opName, SameDiff sameDiff, SDVariable[] args, boolean inPlace) {
-        super(sameDiff, inPlace, args);
+        super(sameDiff, inPlace, args, opName);
         this.opName = opName;
         iArguments = new ArrayList<>();
         tArguments = new ArrayList<>();
@@ -1148,6 +1149,16 @@ public class DynamicCustomOp extends DifferentialFunction implements CustomOp {
         return false;
     }
 
+    /**
+     * Ops built by name through {@link #builder(String)} are plain DynamicCustomOp instances, so
+     * the host-writing native ops are recognised by their native name here; that covers both the
+     * typed op class and the by-name builder path with one definition.
+     */
+    @Override
+    public boolean outputsWrittenOnHost() {
+        return CheckpointOffloadD2H.OP_NAME.equals(opName());
+    }
+
     @Override
     public CustomOpDescriptor getDescriptor() {
         val map = Nd4j.getExecutioner().getCustomOperations();
@@ -1675,6 +1686,11 @@ public class DynamicCustomOp extends DifferentialFunction implements CustomOp {
             return;
         }
 
+        Map<Integer, String> stringValues = new TreeMap<>();
+        Map<Integer, Boolean> boolValues = new TreeMap<>();
+        Map<Integer, Double> doubleValues = new TreeMap<>();
+        Map<Integer, Long> longValues = new TreeMap<>();
+        Map<Integer, DataType> dataTypeValues = new TreeMap<>();
         for (OpNamespace.ArgDescriptor argDescriptor : opDescriptor.getArgDescriptorList()) {
             if (!properties.containsKey(argDescriptor.getName())) {
                 continue;
@@ -1685,37 +1701,43 @@ public class DynamicCustomOp extends DifferentialFunction implements CustomOp {
                 case STRING:
                     String stringValue = getStringFromProperty(argDescriptor.getName(), properties);
                     if (stringValue != null) {
-                        setListValue(sArguments, argIndex, stringValue);
+                        stringValues.put(argIndex, stringValue);
                     }
                     break;
                 case BOOL:
                     Boolean boolValue = getBooleanFromProperty(argDescriptor.getName(), properties);
                     if (boolValue != null) {
-                        setListValue(bArguments, argIndex, boolValue);
+                        boolValues.put(argIndex, boolValue);
                     }
                     break;
                 case FLOAT:
                 case DOUBLE:
                     Double doubleValue = getDoubleValueFromProperty(argDescriptor.getName(), properties);
                     if (doubleValue != null) {
-                        setListValue(tArguments, argIndex, doubleValue);
+                        doubleValues.put(argIndex, doubleValue);
                     }
                     break;
                 case INT32:
                 case INT64:
                     Long longValue = getLongValueFromProperty(argDescriptor.getName(), properties);
                     if (longValue != null) {
-                        setListValue(iArguments, argIndex, longValue);
+                        longValues.put(argIndex, longValue);
                     }
                     break;
                 case DATA_TYPE:
                     DataType dataType = getDataTypeFromProperty(argDescriptor.getName(), properties);
                     if (dataType != null) {
-                        setListValue(dArguments, argIndex, dataType);
+                        dataTypeValues.put(argIndex, dataType);
                     }
                     break;
             }
         }
+
+        setListValues(sArguments, stringValues);
+        setListValues(bArguments, boolValues);
+        setListValues(tArguments, doubleValues);
+        setListValues(iArguments, longValues);
+        setListValues(dArguments, dataTypeValues);
     }
 
     @Override
@@ -1828,10 +1850,24 @@ public class DynamicCustomOp extends DifferentialFunction implements CustomOp {
         }
     }
 
-    private static <T> void setListValue(List<T> list, int index, T value) {
-        while (list.size() <= index) {
-            list.add(null);
+    /**
+     * Applies descriptor-indexed property values to an argument list in ascending index order. The
+     * serialized argument arrays hold every slot the op was built with, so a value whose index lies
+     * past a slot nobody supplies comes from a field the op never passed to the native op. It is not
+     * written: reaching it would mean padding the missing slot with an invented (null) argument. The
+     * field itself is still restored by name through {@link DifferentialFunction#setPropertiesForFunction}.
+     */
+    private static <T> void setListValues(List<T> list, Map<Integer, T> valuesByIndex) {
+        for (Map.Entry<Integer, T> entry : valuesByIndex.entrySet()) {
+            int index = entry.getKey();
+            if (index > list.size()) {
+                break;
+            }
+            if (index == list.size()) {
+                list.add(entry.getValue());
+            } else {
+                list.set(index, entry.getValue());
+            }
         }
-        list.set(index, value);
     }
 }

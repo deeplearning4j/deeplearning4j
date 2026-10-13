@@ -137,7 +137,7 @@ public class CudaDoubleDataBuffer extends BaseCudaDataBuffer {
         if (data.length == 0)
             return;
         double[] doubleData = ArrayUtil.toDoubles(data);
-        copyDataFromSrc(new DoublePointer(doubleData), data.length, 0, 0);
+        copyTemporaryDataFromSrc(new DoublePointer(doubleData), data.length, 0, 0);
     }
 
     @Override
@@ -145,14 +145,14 @@ public class CudaDoubleDataBuffer extends BaseCudaDataBuffer {
         if (data.length == 0)
             return;
         double[] doubleData = ArrayUtil.toDoubles(data);
-        copyDataFromSrc(new DoublePointer(doubleData), data.length, 0, 0);
+        copyTemporaryDataFromSrc(new DoublePointer(doubleData), data.length, 0, 0);
     }
 
     @Override
     public void setData(double[] data) {
         if (data.length == 0)
             return;
-        copyDataFromSrc(new DoublePointer(data), data.length, 0, 0);
+        copyTemporaryDataFromSrc(new DoublePointer(data), data.length, 0, 0);
     }
 
     @Override

@@ -108,9 +108,6 @@ void dspDeviceFree(void* ptr);
 /** Enqueue host-to-device copy on a backend-native stream. */
 int dspMemcpyH2DAsync(void* dst, const void* src, size_t bytes, void* stream);
 
-/** Enqueue device-to-device copy on the default backend stream. */
-void dspMemcpyD2DDefaultStream(void* dst, const void* src, size_t bytes);
-
 // ═══════════════════════════════════════════════════════════════════════════════
 // Memory pool management
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -264,7 +261,6 @@ using cuda::dspStreamIsCapturing;
 using cuda::dspEndStaleCapture;
 using cuda::dspDeviceFree;
 using cuda::dspMemcpyH2DAsync;
-using cuda::dspMemcpyD2DDefaultStream;
 using cuda::dspMemPoolTrim;
 using cuda::dspGetDeviceTotalMemory;
 using cuda::dspHasDeviceMemory;
@@ -308,7 +304,6 @@ using vulkan::dspStreamIsCapturing;
 using vulkan::dspEndStaleCapture;
 using vulkan::dspDeviceFree;
 using vulkan::dspMemcpyH2DAsync;
-using vulkan::dspMemcpyD2DDefaultStream;
 using vulkan::dspMemPoolTrim;
 using vulkan::dspGetDeviceTotalMemory;
 using vulkan::dspHasDeviceMemory;
@@ -362,7 +357,6 @@ static inline bool dspEndStaleCapture(void*, const char*) { return false; }
 
 static inline void dspDeviceFree(void*) {}
 static inline int  dspMemcpyH2DAsync(void*, const void*, size_t, void*) { return 0; }
-static inline void dspMemcpyD2DDefaultStream(void*, const void*, size_t) {}
 
 static inline bool dspMemPoolTrim(int, size_t) { return false; }
 static inline size_t dspGetDeviceTotalMemory() { return 0; }

@@ -25,6 +25,7 @@
 #include <graph/ModeContract.h>
 #include <graph/DspDiagnostics.h>
 #include <memory/cuda/CudaMemoryPool.h>
+#include <memory/cuda/DeviceAllocationFailureCounters.h>
 #include <system/Environment.h>
 #include <cublas_v2.h>
 #include <helpers/cublasHelper.h>
@@ -61,6 +62,11 @@ void NativeDynamicShapePlan::ensureCublasWorkspace(size_t minBytes) {
   // capture/replay cycles without going through the async pool.
   cublasWorkspaceBuffer_ = pool.allocateDirect(minBytes, deviceId);
   if (cublasWorkspaceBuffer_ == nullptr) {
+    // Execution continues without a dedicated workspace (cuBLAS falls back to its
+    // internal one), so this is not fatal for the OOM-retry path. It is recorded so
+    // callers asserting clean execution can observe it via
+    // NativeOps getCublasWorkspaceAllocationFailureCount.
+    memory::recordCublasWorkspaceAllocationFailure(deviceId);
     DSP_DIAG(MEMORY, "failed to allocate cuBLAS workspace (%zu bytes) on device %d",
              minBytes, deviceId);
     return;

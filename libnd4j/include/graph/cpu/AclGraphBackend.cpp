@@ -21,6 +21,7 @@
 #if HAVE_ARMCOMPUTE
 
 #include <graph/cpu/AclGraphBackend.h>
+#include <system/common.h>
 #include <graph/DspDiagnostics.h>
 #include <graph/DspAnalysisUtils.h>
 #include <helpers/shape.h>
@@ -41,13 +42,80 @@ bool isDenseCOrder(NDArray* array) {
          shape::strideDescendingCAscendingF(array->shapeInfo());
 }
 
+// Exact names only: the declared op, its DECLARE_SYN synonyms, or the Java
+// opName(). gather: DECLARE_SYN(get_rows, gather).
 bool isGatherName(const std::string& name) {
-  return name == "gather" || name == "Gather";
+  return name == "gather" || name == "get_rows";
 }
 
+// subtract: DECLARE_SYN(Sub, subtract) and DECLARE_SYN(sub, subtract).
 bool isSubtractName(const std::string& name) {
-  return name == "subtract" || name == "Subtract" || name == "sub" ||
-         name == "Sub";
+  return name == "subtract" || name == "Sub" || name == "sub";
+}
+
+// matmul: DECLARE_SYN(mmul, matmul); Java Mmul.opName() is "matmul".
+bool isMatmulName(const std::string& name) {
+  return name == "matmul" || name == "mmul";
+}
+
+// multiply: DECLARE_SYN(Mul, multiply).
+bool isMultiplyName(const std::string& name) {
+  return name == "multiply" || name == "Mul";
+}
+
+// NEGEMM computes alpha * A * B + beta * C without transposes. Admit only the
+// eager matmul call that means exactly A * B: transX/transY/transZ all zero
+// (the arithmetic iArg is rejected by hasNonLegacyMatmulArithmetic) and
+// alpha = 1, beta = 0 (matmul.cpp defaults).
+bool isPlainMatmulContract(const NativeSlot& slot) {
+  if (slot.args.numIArgs > 0 && slot.args.iArgs == nullptr) return false;
+  for (int i = 0; i < slot.args.numIArgs && i < 3; ++i) {
+    if (slot.args.iArgs[i] != 0) return false;
+  }
+  if (slot.args.numTArgs > 0 && slot.args.tArgs == nullptr) return false;
+  if (slot.args.numTArgs > 2) return false;
+  if (slot.args.numTArgs > 0 && slot.args.tArgs[0] != 1.0) return false;
+  if (slot.args.numTArgs > 1 && slot.args.tArgs[1] != 0.0) return false;
+  return slot.args.numBArgs == 0 && slot.args.numDArgs == 0 && slot.args.numSArgs == 0;
+}
+
+// ACL activation parameters (a, b) that reproduce the eager op, or false when
+// the slot's arguments have no exact ACL equivalent:
+//   relu    : eager x < c ? c : x with cutoff c = tArg 0 (default 0); ACL RELU
+//             is max(0, x), so only c == 0 is expressible. As a legacy scalar
+//             op the cutoff is input 1 whenever there are two inputs.
+//   tanh    : ACL computes a * tanh(b * x); eager is tanh(x), so a = b = 1.
+//   elu     : declined. Eager is alpha * sd_expm1(x) (true expm1, exact near 0);
+//             ACL's ELU is a * (exp(x) - 1) on its vectorized exp approximation,
+//             which cancels near 0 (elu(-1e-10) -> 0), and ACL has no expm1.
+//   sigmoid / abs / sqrt / square: parameterless.
+bool aclActivationParams(arm_compute::ActivationLayerInfo::ActivationFunction fn,
+                         const NativeSlot& slot, float& a, float& b) {
+  using AF = arm_compute::ActivationLayerInfo::ActivationFunction;
+  a = 0.0f;
+  b = 0.0f;
+  if (slot.wiring.numInputs != 1 || slot.args.numIArgs != 0 || slot.args.numBArgs != 0 ||
+      slot.args.numDArgs != 0 || slot.args.numSArgs != 0)
+    return false;
+  if (slot.args.numTArgs > 0 && slot.args.tArgs == nullptr) return false;
+  switch (fn) {
+    case AF::RELU:
+      return slot.args.numTArgs == 0 || (slot.args.numTArgs == 1 && slot.args.tArgs[0] == 0.0);
+    case AF::TANH:
+      a = 1.0f;
+      b = 1.0f;
+      return slot.args.numTArgs == 0;
+    case AF::ELU:
+      // No exact ACL equivalent (see above): the slot stays native.
+      return false;
+    case AF::LOGISTIC:
+    case AF::ABS:
+    case AF::SQRT:
+    case AF::SQUARE:
+      return slot.args.numTArgs == 0;
+    default:
+      return false;
+  }
 }
 
 class StagedAclGatherFunction final : public arm_compute::IFunction {
@@ -243,21 +311,20 @@ arm_compute::TensorInfo AclGraphBackend::getTensorInfo(NDArray* arr) {
 
 arm_compute::ActivationLayerInfo::ActivationFunction AclGraphBackend::mapActivation(
     const std::string& opName) {
-  if (opName == "relu" || opName == "Relu")
+  // Exact declared / Java opName() spellings only (no case folding).
+  if (opName == "relu")
     return arm_compute::ActivationLayerInfo::ActivationFunction::RELU;
-  if (opName == "sigmoid" || opName == "Sigmoid")
+  if (opName == "sigmoid")
     return arm_compute::ActivationLayerInfo::ActivationFunction::LOGISTIC;
-  if (opName == "tanh" || opName == "Tanh")
+  if (opName == "tanh")
     return arm_compute::ActivationLayerInfo::ActivationFunction::TANH;
-  if (opName == "elu" || opName == "Elu")
+  if (opName == "elu")
     return arm_compute::ActivationLayerInfo::ActivationFunction::ELU;
-  if (opName == "hardswish" || opName == "HardSwish")
-    return arm_compute::ActivationLayerInfo::ActivationFunction::HARD_SWISH;
-  if (opName == "abs" || opName == "Abs")
+  if (opName == "abs")
     return arm_compute::ActivationLayerInfo::ActivationFunction::ABS;
-  if (opName == "sqrt" || opName == "Sqrt")
+  if (opName == "sqrt")
     return arm_compute::ActivationLayerInfo::ActivationFunction::SQRT;
-  if (opName == "square" || opName == "Square")
+  if (opName == "square")
     return arm_compute::ActivationLayerInfo::ActivationFunction::SQUARE;
 
   return arm_compute::ActivationLayerInfo::ActivationFunction::IDENTITY;
@@ -269,14 +336,18 @@ bool AclGraphBackend::isSupportedSlotContract(const NativeSlot& slot) {
   const auto& name = slot.ident.opName;
   const bool gather = isGatherName(name);
   const bool subtract = isSubtractName(name);
-  const bool binary =
-      name == "matmul" || name == "mmul" || name == "MatMul" ||
-      name == "add" || name == "Add" || subtract ||
-      name == "multiply" || name == "Mul";
-  const bool unary = name == "softmax" || name == "Softmax" ||
-                     mapActivation(name) !=
-                         arm_compute::ActivationLayerInfo::ActivationFunction::IDENTITY;
+  const bool matmul = isMatmulName(name);
+  const bool binary = matmul || name == "add" || subtract || isMultiplyName(name);
+  const auto activation = mapActivation(name);
+  const bool isActivation =
+      activation != arm_compute::ActivationLayerInfo::ActivationFunction::IDENTITY;
+  const bool unary = name == "softmax" || isActivation;
   if (!gather && !binary && !unary) return false;
+  if (matmul && !isPlainMatmulContract(slot)) return false;
+  if (isActivation) {
+    float a = 0.0f, b = 0.0f;
+    if (!aclActivationParams(activation, slot, a, b)) return false;
+  }
 
   const int requiredInputs = (binary || gather) ? 2 : 1;
   if (slot.wiring.numInputs != requiredInputs || slot.wiring.numOutputs != 1 ||
@@ -576,8 +647,12 @@ std::shared_ptr<AclGraphBackend::AclFunctionGroup> AclGraphBackend::buildFunctio
                    s, static_cast<void*>(left), static_cast<void*>(right),
                    static_cast<void*>(outArr));
         }
-      } else if (slot.ident.opName == "matmul" || slot.ident.opName == "mmul" || slot.ident.opName == "MatMul") {
-        if (slot.wiring.numInputs >= 2) {
+      } else if (isMatmulName(slot.ident.opName)) {
+        // NEGEMM over dense C-order tensors is the plain 2-D product; batched
+        // and vector forms have their own eager shape rules.
+        if (slot.wiring.numInputs >= 2 && isPlainMatmulContract(slot) &&
+            inputArrays[0]->rankOf() == 2 && inputArrays[1]->rankOf() == 2 &&
+            outArr->rankOf() == 2) {
           const float alpha = 1.0f, beta = 0.0f;
           const arm_compute::GEMMInfo gemmInfo;
           const auto validation = arm_compute::NEGEMM::validate(
@@ -592,7 +667,7 @@ std::shared_ptr<AclGraphBackend::AclFunctionGroup> AclGraphBackend::buildFunctio
             built = true;
           }
         }
-      } else if (slot.ident.opName == "add" || slot.ident.opName == "Add") {
+      } else if (slot.ident.opName == "add") {
         if (slot.wiring.numInputs >= 2) {
           const auto validation = arm_compute::NEArithmeticAddition::validate(
               inputTensors[0]->info(), inputTensors[1]->info(), outTensor->info(),
@@ -606,7 +681,7 @@ std::shared_ptr<AclGraphBackend::AclFunctionGroup> AclGraphBackend::buildFunctio
             built = true;
           }
         }
-      } else if (slot.ident.opName == "multiply" || slot.ident.opName == "Mul") {
+      } else if (isMultiplyName(slot.ident.opName)) {
         if (slot.wiring.numInputs >= 2) {
           const auto validation = arm_compute::NEPixelWiseMultiplication::validate(
               inputTensors[0]->info(), inputTensors[1]->info(), outTensor->info(),
@@ -622,8 +697,15 @@ std::shared_ptr<AclGraphBackend::AclFunctionGroup> AclGraphBackend::buildFunctio
             built = true;
           }
         }
-      } else if (slot.ident.opName == "softmax" || slot.ident.opName == "Softmax") {
-        if (slot.wiring.numInputs >= 1) {
+      } else if (slot.ident.opName == "softmax") {
+        // Eager softmax reduces over iArg 0 (default the last dimension); ACL
+        // NESoftmaxLayer's default axis 0 is the innermost (last) dimension.
+        const int rank = inputArrays[0]->rankOf();
+        int dimension = slot.args.numIArgs > 0 && slot.args.iArgs != nullptr
+                            ? static_cast<int>(slot.args.iArgs[0]) : rank - 1;
+        if (dimension < 0) dimension += rank;
+        if (slot.wiring.numInputs >= 1 && slot.args.numIArgs <= 1 && slot.args.numTArgs == 0 &&
+            rank >= 1 && dimension == rank - 1) {
           const float beta = 1.0f;
           const auto validation = arm_compute::NESoftmaxLayer::validate(
               inputTensors[0]->info(), outTensor->info(), beta);
@@ -638,11 +720,9 @@ std::shared_ptr<AclGraphBackend::AclFunctionGroup> AclGraphBackend::buildFunctio
       } else {
         // Check if it's a pure activation
         auto actFn = mapActivation(slot.ident.opName);
+        float alpha = 0.0f, beta = 0.0f;
         if (actFn != arm_compute::ActivationLayerInfo::ActivationFunction::IDENTITY &&
-            slot.wiring.numInputs >= 1) {
-          float alpha = 0.0f, beta = 0.0f;
-          if (slot.args.numTArgs > 0) alpha = static_cast<float>(slot.args.tArgs[0]);
-          if (slot.args.numTArgs > 1) beta = static_cast<float>(slot.args.tArgs[1]);
+            aclActivationParams(actFn, slot, alpha, beta)) {
           const arm_compute::ActivationLayerInfo activationInfo(actFn, alpha, beta);
           const auto validation = arm_compute::NEActivationLayer::validate(
               inputTensors[0]->info(), outTensor->info(), activationInfo);
@@ -686,6 +766,7 @@ std::shared_ptr<AclGraphBackend::AclFunctionGroup> AclGraphBackend::buildFunctio
     }
 
   } catch (const std::exception& e) {
+    safeSetErrorContext(1, e.what());
     DSP_DIAG(COMPILE, "AclGraphBackend: build failed: %s", e.what());
   }
 
@@ -787,13 +868,22 @@ Status AclGraphBackend::executeSegment(
 
   auto bindTensor = [](NDArray* array,
                        const std::shared_ptr<arm_compute::Tensor>& tensor,
-                       bool& staged) {
+                       bool producedHere, bool& staged) {
     staged = false;
     if (array == nullptr || tensor == nullptr || array->dataBuffer() == nullptr ||
         !array->dataBuffer()->isValid() || !isDenseCOrder(array)) {
       return false;
     }
     array->syncToHost();
+    // The CPU shape prepass publishes metadata-only arrays. Materialize only
+    // this segment's outputs, at execution time; never invent missing inputs.
+    // Keep the wrapper/DataBuffer identity so aliases and plan ownership survive.
+    const bool hadPayload = array->dataBuffer()->primary() != nullptr;
+    if (!hadPayload) {
+      if (!producedHere) return false;
+      array->dataBuffer()->allocatePrimary();
+    }
+    if (array->buffer() == nullptr) return false;
     if (tensor->allocator()->is_allocated()) tensor->allocator()->free();
     if (!array->hasPaddedBuffer() && !tensor->info()->has_padding() &&
         isDenseCOrder(array)) {
@@ -801,10 +891,14 @@ Status AclGraphBackend::executeSegment(
           tensor->allocator()->import_memory(array->buffer()));
     }
     tensor->allocator()->allocate();
-    if (array->rankOf() == 0) {
-      std::memcpy(tensor->buffer(), array->buffer(), array->sizeOfT());
-    } else {
-      sd::ops::platforms::copyToTensor(*array, *tensor);
+    // Existing payload may be an aliased input. A newly materialized output
+    // has no value to stage; ACL writes it before downstream functions read it.
+    if (hadPayload) {
+      if (array->rankOf() == 0) {
+        std::memcpy(tensor->buffer(), array->buffer(), array->sizeOfT());
+      } else {
+        sd::ops::platforms::copyToTensor(*array, *tensor);
+      }
     }
     staged = true;
     return true;
@@ -817,7 +911,7 @@ Status AclGraphBackend::executeSegment(
     if (slotIdx >= 0 && slotIdx < totalOutputSlots && outputSlots[slotIdx] != nullptr) {
       NDArray* arr = outputSlots[slotIdx];
       bool staged = false;
-      if (!bindTensor(arr, tensor, staged)) {
+      if (!bindTensor(arr, tensor, compiled->producedSlots.count(slotIdx) != 0, staged)) {
         return fail("ACL output-slot tensor binding failed: slot=" +
                     std::to_string(slotIdx));
       }
@@ -831,7 +925,7 @@ Status AclGraphBackend::executeSegment(
     if (extIdx >= 0 && extIdx < numExternalInputs && externalInputs[extIdx] != nullptr) {
       NDArray* arr = externalInputs[extIdx];
       bool staged = false;
-      if (!bindTensor(arr, tensor, staged)) {
+      if (!bindTensor(arr, tensor, false, staged)) {
         return fail("ACL external-input tensor binding failed: externalIndex=" +
                     std::to_string(extIdx));
       }

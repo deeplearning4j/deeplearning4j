@@ -51,6 +51,22 @@ class MultiPlatformDispatcher;
 SD_BACKEND_PLATFORMS_INLINE_NAMESPACE_END
 }
 
+}  // namespace ops
+
+#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
+// Forward declaration so VulkanEagerExecutor can be granted friend access
+// below. VulkanEagerExecutor is the Vulkan-artifact dispatcher that owns
+// descriptor execution (see DeclarableOp::execute()); ops carrying
+// OP_TRAIT_NATIVE_HOST_LOOP need it to reach their protected
+// validateAndExecute() body directly, mirroring the existing
+// MultiPlatformDispatcher friend precedent above.
+namespace graph {
+class VulkanEagerExecutor;
+}  // namespace graph
+#endif
+
+namespace ops {
+
 SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
 
 #ifndef __JAVACPP_HACK__
@@ -85,6 +101,16 @@ sd::Status resultHelper(T status, const char* func, const char* file, int line) 
  */
 class SD_LIB_EXPORT DeclarableOp {
   friend class ::sd::ops::platforms::MultiPlatformDispatcher;
+#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
+  // Grants VulkanEagerExecutor access to the protected validateAndExecute()
+  // body for ops carrying OP_TRAIT_NATIVE_HOST_LOOP (see OpDescriptor.h).
+  // Those ops implement a host-orchestrated control loop around backend-owned
+  // plan execution (e.g. autoregressive_decode) that cannot be expressed as a
+  // bounded Vulkan catalog/SPIR-V kernel; VulkanEagerExecutor::execute()
+  // bypasses the catalog for them and calls validateAndExecute() directly,
+  // exactly as CPU/CUDA builds already do for every op.
+  friend class ::sd::graph::VulkanEagerExecutor;
+#endif
 
  private:
   std::string _name;

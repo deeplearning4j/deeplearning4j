@@ -29,11 +29,10 @@ namespace ops {
 namespace helpers {
 
 //////////////////////////////////////////////////////////////////////////
-static SD_INLINE NDArray sigmoid(NDArray& arr) {
-  NDArray* result = (const_cast<NDArray&>(arr)).transform(transform::Sigmoid);
-  NDArray copy = *result;
-  delete result;
-  return copy;
+// sigmoid and tanh return a new array the caller deletes. Copying the result into an NDArray
+// value would make a view of it, which dangles once the result is deleted.
+static SD_INLINE NDArray* sigmoid(NDArray& arr) {
+  return arr.transform(transform::Sigmoid);
 }
 
 static SD_INLINE void sigmoidInplace(NDArray& arr) {
@@ -41,11 +40,8 @@ static SD_INLINE void sigmoidInplace(NDArray& arr) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-static SD_INLINE NDArray tanh(NDArray& arr) {
-  NDArray* result = (const_cast<NDArray&>(arr)).transform(transform::Tanh);
-  NDArray copy = *result;
-  delete result;
-  return copy;
+static SD_INLINE NDArray* tanh(NDArray& arr) {
+  return arr.transform(transform::Tanh);
 }
 
 static SD_INLINE void tanhInplace(NDArray& arr) {

@@ -75,7 +75,7 @@ CUSTOM_OP_IMPL(log_loss, 3, 1, false, 1, 1) {
   NDArray negLabels(predictions->shapeInfo(), false, ctx);
   NDArray term1(predictions->shapeInfo(), false, ctx);
   NDArray oneMinusLabels(predictions->shapeInfo(), false, ctx);
-  NDArray onePlusEpsMinusPred(predictions->shapeInfo(), false, ctx);
+  NDArray epsMinusPred(predictions->shapeInfo(), false, ctx);
   NDArray logOnePlusEpsMinusPred(predictions->shapeInfo(), false, ctx);
   NDArray term2(predictions->shapeInfo(), false, ctx);
   NDArray E(predictions->shapeInfo(), false, ctx);
@@ -90,10 +90,11 @@ CUSTOM_OP_IMPL(log_loss, 3, 1, false, 1, 1) {
   negLabels.applyPairwiseTransform(pairwise::Multiply, &logPredPlusEps, &term1);
   // oneMinusLabels = 1 - labels
   labels->applyScalar(scalar::ReverseSubtract, 1.0, &oneMinusLabels);
-  // onePlusEpsMinusPred = (1 + epsilon) - predictions
-  predictions->applyScalar(scalar::ReverseSubtract, (1.0 + epsilon), &onePlusEpsMinusPred);
-  // logOnePlusEpsMinusPred = log(1 + epsilon - predictions)
-  onePlusEpsMinusPred.applyTransform(transform::Log, &logOnePlusEpsMinusPred);
+  // epsMinusPred = epsilon - predictions
+  predictions->applyScalar(scalar::ReverseSubtract, epsilon, &epsMinusPred);
+  // logOnePlusEpsMinusPred = log1p(epsilon - predictions): forming 1 + epsilon - p first
+  // rounds a small prediction (and epsilon itself) away before the log sees it
+  epsMinusPred.applyTransform(transform::Log1p, &logOnePlusEpsMinusPred);
   // term2 = (1 - labels) * log(1 + epsilon - predictions)
   oneMinusLabels.applyPairwiseTransform(pairwise::Multiply, &logOnePlusEpsMinusPred, &term2);
   // E = term1 - term2
@@ -297,7 +298,9 @@ CUSTOM_OP_IMPL(log_loss_grad, 3, 3, false, 1, 1) {
     NDArray term2(predictions->shapeInfo(), false, ctx);
 
     predictPlusEps.applyTransform(transform::Log, &logPredPlusEps);
-    onePlusEpsMinusPredict.applyTransform(transform::Log, &logOnePlusEpsMinusPred);
+    // log1p(epsilon - p), as in the forward op
+    predictions->applyScalar(scalar::ReverseSubtract, epsilon, &logOnePlusEpsMinusPred);
+    logOnePlusEpsMinusPred.applyTransform(transform::Log1p, &logOnePlusEpsMinusPred);
     labels->applyTransform(transform::Neg, &negLabels);
     negLabels.applyPairwiseTransform(pairwise::Multiply, &logPredPlusEps, &term1);
     oneMinusLabels.applyPairwiseTransform(pairwise::Multiply, &logOnePlusEpsMinusPred, &term2);

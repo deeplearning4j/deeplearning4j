@@ -27,7 +27,9 @@ import lombok.val;
 import org.bytedeco.javacpp.Pointer;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
-import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.nativeblas.NativeBufferOwner;
+import org.nd4j.nativeblas.NativeOps;
+import org.nd4j.nativeblas.OpaqueContext;
 import org.nd4j.nativeblas.OpaqueNDArray;
 import org.nd4j.shade.guava.primitives.Booleans;
 import org.nd4j.shade.guava.primitives.Doubles;
@@ -72,62 +74,85 @@ public abstract class BaseOpContext implements OpContext {
 
     @Override
     public boolean bArgumentAtNative(int index) {
-        return false;
+        return contextNativeOps().bArgAtNative(contextPointer(), index);
     }
 
     @Override
     public INDArray getInputArrayNative(int idx) {
-        return OpaqueNDArray.toINDArray(Nd4j.getNativeOps().getInputArrayNative(contextPointer(), idx));
+        OpaqueContext context = contextPointer();
+        NativeBufferOwner owner = context.backendOwner();
+        return ownedArray(owner, owner.nativeOps().getInputArrayNative(context, idx));
     }
 
     @Override
     public INDArray getOutputArrayNative(int idx) {
-        return OpaqueNDArray.toINDArray(Nd4j.getNativeOps().getOutputArrayNative(contextPointer(), idx));
+        OpaqueContext context = contextPointer();
+        NativeBufferOwner owner = context.backendOwner();
+        return ownedArray(owner, owner.nativeOps().getOutputArrayNative(context, idx));
     }
 
     @Override
     public DataType dataTypeNativeAt(int index) {
-        return DataType.fromInt((int) Nd4j.getNativeOps().dataTypeNativeAt(contextPointer(), index));
+        return DataType.fromInt((int) contextNativeOps().dataTypeNativeAt(contextPointer(), index));
     }
 
     @Override
     public int iArgumentAtNative(int index) {
-        return (int) Nd4j.getNativeOps().iArgumentAtNative(contextPointer(), index);
+        return (int) contextNativeOps().iArgumentAtNative(contextPointer(), index);
     }
 
     @Override
     public int numDNative() {
-        return (int) Nd4j.getNativeOps().numDNative(contextPointer());
+        return (int) contextNativeOps().numDNative(contextPointer());
     }
 
     @Override
     public int numInputsNative() {
-        return (int) Nd4j.getNativeOps().numInputsNative(contextPointer());
+        return (int) contextNativeOps().numInputsNative(contextPointer());
     }
 
     @Override
     public int numTArgumentsNative() {
-        return (int) Nd4j.getNativeOps().numTArgumentsNative(contextPointer());
+        return (int) contextNativeOps().numTArgumentsNative(contextPointer());
     }
 
     @Override
     public Double tArgumentNative(int index) {
-        return Nd4j.getNativeOps().tArgumentNative(contextPointer(), index);
+        return contextNativeOps().tArgumentNative(contextPointer(), index);
     }
 
     @Override
     public int numOutArgumentsNative() {
-        return (int) Nd4j.getNativeOps().numOutputsNative(contextPointer());
+        return (int) contextNativeOps().numOutputsNative(contextPointer());
     }
 
 
     @Override
     public int numIArgumentsNative() {
-        return (int) Nd4j.getNativeOps().numIArgumentsNative(contextPointer());
+        return (int) contextNativeOps().numIArgumentsNative(contextPointer());
     }
     @Override
     public int numBArgumentsNative() {
-        return (int) Nd4j.getNativeOps().numBNative(contextPointer());
+        return (int) contextNativeOps().numBNative(contextPointer());
+    }
+
+    /**
+     * The backend that created this context. Its native state has to be read through that
+     * backend, which is not necessarily the one Nd4j treats as primary.
+     */
+    private NativeOps contextNativeOps() {
+        return contextPointer().backendOwner().nativeOps();
+    }
+
+    /**
+     * The native accessors return bare JavaCPP wrappers; reading one needs the owner of the
+     * context it came from.
+     */
+    private static INDArray ownedArray(NativeBufferOwner owner, OpaqueNDArray array) {
+        if (array == null || array.isNull()) {
+            return null;
+        }
+        return OpaqueNDArray.toINDArray(array.attachOwner(owner));
     }
 
     @Override
@@ -378,24 +403,26 @@ public abstract class BaseOpContext implements OpContext {
             setSArguments(sArgs);
     }
 
+    // Each transfer re-sends the current Java-side arguments through the setter that pushes
+    // them to the native context. The setters clear before copying, so pass a copy.
     @Override
     public void transferTArgs() {
-        setTArguments();
+        setTArguments(Doubles.toArray(fastpath_t));
     }
 
     @Override
     public void transferIArgs() {
-
+        setIArguments(Longs.toArray(fastpath_i));
     }
 
     @Override
     public void transferBArgs() {
-
+        setBArguments(Booleans.toArray(fastpath_b));
     }
 
     @Override
     public void transferDArgs() {
-
+        setDArguments(fastpath_d.toArray(new DataType[0]));
     }
 
     public boolean isClosed() {

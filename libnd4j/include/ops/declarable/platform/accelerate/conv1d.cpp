@@ -38,7 +38,7 @@ namespace platforms {
 // Uses vDSP_conv for efficient convolution
 //==============================================================================
 
-PLATFORM_IMPL(conv1d, ENGINE_CPU) {
+PLATFORM_IMPL(conv1d, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);    // [batch, channels, length] or [batch, length, channels]
     auto weights = INPUT_VARIABLE(1);  // [kernelSize, inChannels, outChannels] or similar
     auto output = OUTPUT_VARIABLE(0);
@@ -89,7 +89,7 @@ PLATFORM_IMPL(conv1d, ENGINE_CPU) {
     return Status::KERNEL_FAILURE;
 }
 
-PLATFORM_CHECK(conv1d, ENGINE_CPU) {
+PLATFORM_CHECK(conv1d, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto weights = INPUT_VARIABLE(1);
     auto output = OUTPUT_VARIABLE(0);
@@ -105,7 +105,8 @@ PLATFORM_CHECK(conv1d, ENGINE_CPU) {
     reqs.expectTrue(input->rankOf() == 1 && weights->rankOf() == 1,
                     "Only simple 1D convolution (rank-1 arrays) currently supported");
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 //==============================================================================
@@ -113,58 +114,11 @@ PLATFORM_CHECK(conv1d, ENGINE_CPU) {
 // Uses vDSP_conv directly (which computes correlation)
 //==============================================================================
 
-PLATFORM_IMPL(cross_correlate, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto y = INPUT_VARIABLE(1);
-    auto z = OUTPUT_VARIABLE(0);
-
-    // Simple 1D cross-correlation
-    if (x->rankOf() == 1 && y->rankOf() == 1) {
-        const vDSP_Length xLen = static_cast<vDSP_Length>(x->lengthOf());
-        const vDSP_Length yLen = static_cast<vDSP_Length>(y->lengthOf());
-        const vDSP_Length zLen = static_cast<vDSP_Length>(z->lengthOf());
-
-        if (x->dataType() == DataType::FLOAT32) {
-            // vDSP_conv computes correlation directly
-            vDSP_conv(x->bufferAsT<float>(), 1,
-                      y->bufferAsT<float>(), 1,
-                      z->bufferAsT<float>(), 1,
-                      zLen, yLen);
-        } else if (x->dataType() == DataType::DOUBLE) {
-            vDSP_convD(x->bufferAsT<double>(), 1,
-                       y->bufferAsT<double>(), 1,
-                       z->bufferAsT<double>(), 1,
-                       zLen, yLen);
-        }
-
-        return Status::OK;
-    }
-
-    return Status::KERNEL_FAILURE;
-}
-
-PLATFORM_CHECK(cross_correlate, ENGINE_CPU) {
-    auto x = INPUT_VARIABLE(0);
-    auto y = INPUT_VARIABLE(1);
-    auto z = OUTPUT_VARIABLE(0);
-
-    Requirements reqs("CROSS_CORRELATE ACCELERATE");
-    accelerateUtils::checkAccelerateRequirements(reqs, block, x, z);
-    reqs.expectTrue(accelerateUtils::isContiguous(*x), EWS_MSG_INPUT0);
-    reqs.expectTrue(accelerateUtils::isContiguous(*y), EWS_MSG_INPUT1);
-    reqs.expectTrue(accelerateUtils::isContiguous(*z), EWS_MSG_OUTPUT0);
-    reqs.expectTrue(accelerateUtils::isAccelerateSupported(x->dataType()), TYPE_MSG_INPUT0);
-    reqs.expectTrue(x->rankOf() == 1 && y->rankOf() == 1,
-                    "Only 1D cross-correlation currently supported");
-
-    return reqs.ok();
-}
-
 //==============================================================================
 // DEPTHWISE_CONV2D - Depthwise 2D Convolution via BNNS
 //==============================================================================
 
-PLATFORM_IMPL(depthwise_conv2d, ENGINE_CPU) {
+PLATFORM_IMPL(depthwise_conv2d, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto weights = INPUT_VARIABLE(1);
     auto bias = block.width() > 2 ? INPUT_VARIABLE(2) : nullptr;
@@ -255,7 +209,7 @@ PLATFORM_IMPL(depthwise_conv2d, ENGINE_CPU) {
     return Status::KERNEL_FAILURE;
 }
 
-PLATFORM_CHECK(depthwise_conv2d, ENGINE_CPU) {
+PLATFORM_CHECK(depthwise_conv2d, ENGINE_ACCELERATE) {
     auto input = INPUT_VARIABLE(0);
     auto weights = INPUT_VARIABLE(1);
     auto output = OUTPUT_VARIABLE(0);
@@ -271,7 +225,8 @@ PLATFORM_CHECK(depthwise_conv2d, ENGINE_CPU) {
     reqs.expectTrue(input->dataType() == DataType::FLOAT32, TYPE_MSG_INPUT0);
     reqs.expectTrue(dH == 1 && dW == 1, "Dilation must be 1 for BNNS");
 
-    return reqs.ok();
+    reqs.logTheSuccess();
+    return reqs;
 }
 
 }  // namespace platforms

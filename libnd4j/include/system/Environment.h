@@ -156,6 +156,8 @@ class SD_LIB_EXPORT Environment {
   void setUseONEDNN(bool v) { _core.setUseONEDNN(v); }
   bool isUseMPS() { return _core.isUseMPS(); }
   void setUseMPS(bool v) { _core.setUseMPS(v); }
+  bool isUseAccelerate() { return _core.isUseAccelerate(); }
+  void setUseAccelerate(bool v) { _core.setUseAccelerate(v); }
   sd::DataType defaultFloatDataType() { return _core.defaultFloatDataType(); }
   void setDefaultFloatDataType(sd::DataType dtype) { _core.setDefaultFloatDataType(dtype); }
   bool precisionBoostAllowed() { return _core.precisionBoostAllowed(); }

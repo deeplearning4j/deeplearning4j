@@ -30,6 +30,7 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cfloat>
+#include <string>
 
 namespace sd {
 namespace ops {
@@ -46,8 +47,33 @@ namespace helpers {
 // For prefill (seqLen > 1), use standard FlashAttention with dense KV.
 // ──────────────────────────────────────────────────────────────────────────────
 
+// Compile-time block-size contract shared by __launch_bounds__ and the reduction scratch. The
+// host picks the actual block size from the occupancy API, which honours this bound.
+static constexpr int kPagedAttentionMaxThreads = 256;
+
+// Block-wide reduction of one partial per thread, for ANY blockDim.x <= kPagedAttentionMaxThreads
+// (not only powers of two). Every thread returns the reduced value.
+template <bool IsMax>
+static SD_DEVICE float pagedBlockReduce(float* reduction, float value) {
+    const int tid = threadIdx.x;
+    reduction[tid] = value;
+    __syncthreads();
+    for (int active = blockDim.x; active > 1;) {
+        const int half = (active + 1) / 2;
+        if (tid < active - half) {
+            const float other = reduction[tid + half];
+            reduction[tid] = IsMax ? fmaxf(reduction[tid], other) : reduction[tid] + other;
+        }
+        __syncthreads();
+        active = half;
+    }
+    const float result = reduction[0];
+    __syncthreads();  // reduction[] is reused by the next call
+    return result;
+}
+
 template <typename T>
-static SD_KERNEL __launch_bounds__(256, 2) void pagedAttentionDecodeKernel(
+static SD_KERNEL __launch_bounds__(kPagedAttentionMaxThreads, 2) void pagedAttentionDecodeKernel(
     const T* __restrict__ query,          // [batch, 1, numHeads, headDim]
     const T* __restrict__ keyPool,        // [numBlocks, blockSize, numKvHeads, headDim]
     const T* __restrict__ valuePool,      // [numBlocks, blockSize, numKvHeads, headDim]
@@ -59,7 +85,8 @@ static SD_KERNEL __launch_bounds__(256, 2) void pagedAttentionDecodeKernel(
     int headDim,
     int blockSize,
     int maxBlocksPerSeq,
-    float scale) {
+    float scale,
+    float* __restrict__ scoresGlobal) {   // [batch, numHeads, maxBlocksPerSeq*blockSize] or null = shared
 
     // Block assignment: one CUDA block per (batch, queryHead)
     int batchIdx = blockIdx.x;
@@ -71,15 +98,28 @@ static SD_KERNEL __launch_bounds__(256, 2) void pagedAttentionDecodeKernel(
         ? (headIdx * numKvHeads / numHeads)
         : headIdx;
 
+    const int outOffset = ((batchIdx * 1 * numHeads) + headIdx) * headDim;
+
+    // The page table addresses at most maxBlocksPerSeq * blockSize positions; a longer context
+    // length would index past the table (and past the scores region).
+    const int maxCtxLen = maxBlocksPerSeq * blockSize;
     int ctxLen = contextLens[batchIdx];
-    if (ctxLen <= 0) return;
+    if (ctxLen > maxCtxLen) ctxLen = maxCtxLen;
+    if (ctxLen <= 0) {
+        // Empty context: the attention output is defined as zero, never left stale.
+        for (int d = tid; d < headDim; d += blockDim.x) output[outOffset + d] = static_cast<T>(0.0f);
+        return;
+    }
 
     // Load query vector into shared memory
     extern __shared__ char smem[];
     T* qVec = reinterpret_cast<T*>(smem);                        // [headDim]
-    // scores region starts at the first 4-byte-aligned byte after qVec —
-    // must match the host-side smemBytes computation in pagedAttentionForward.
-    float* scores = reinterpret_cast<float*>(smem + ((headDim * sizeof(T) + 3) & ~3));
+    // scores live in shared memory right after qVec (first 4-byte-aligned byte - must match the
+    // host-side sizing in launchPagedAttentionDecode), or in the per-(batch, head) global scratch
+    // row when the full context does not fit the device's shared memory.
+    float* scores = scoresGlobal != nullptr
+        ? scoresGlobal + (static_cast<LongType>(batchIdx) * numHeads + headIdx) * maxCtxLen
+        : reinterpret_cast<float*>(smem + ((headDim * sizeof(T) + 3) & ~3));
 
     // Cooperatively load query: query[batchIdx, 0, headIdx, :]
     int qOffset = ((batchIdx * 1 * numHeads) + headIdx) * headDim;
@@ -90,8 +130,6 @@ static SD_KERNEL __launch_bounds__(256, 2) void pagedAttentionDecodeKernel(
 
     // Phase 1: Compute attention scores for all context positions
     // Iterate through page table blocks
-    int numCtxBlocks = (ctxLen + blockSize - 1) / blockSize;
-
     for (int pos = tid; pos < ctxLen; pos += blockDim.x) {
         int logicalBlock = pos / blockSize;
         int offsetInBlock = pos % blockSize;
@@ -104,7 +142,8 @@ static SD_KERNEL __launch_bounds__(256, 2) void pagedAttentionDecodeKernel(
         }
 
         // Key address: keyPool[physicalBlock, offsetInBlock, kvHeadIdx, :]
-        int keyOffset = ((physicalBlock * blockSize + offsetInBlock) * numKvHeads + kvHeadIdx) * headDim;
+        const LongType keyOffset =
+            ((static_cast<LongType>(physicalBlock) * blockSize + offsetInBlock) * numKvHeads + kvHeadIdx) * headDim;
 
         // Dot product: q · k
         float score = 0.0f;
@@ -115,37 +154,27 @@ static SD_KERNEL __launch_bounds__(256, 2) void pagedAttentionDecodeKernel(
     }
     __syncthreads();
 
-    // Phase 2: Softmax over scores
-    // Find max (reduction)
-    __shared__ float maxScore;
-    __shared__ float sumExp;
+    // Phase 2: Softmax over scores - block-parallel max and sum (deterministic order for a
+    // given block size), each thread normalising the positions it owns.
+    __shared__ float reduction[kPagedAttentionMaxThreads];
 
-    if (tid == 0) {
-        maxScore = -FLT_MAX;
-        for (int i = 0; i < ctxLen; i++) {
-            if (scores[i] > maxScore) maxScore = scores[i];
-        }
-    }
-    __syncthreads();
+    float localMax = -FLT_MAX;
+    for (int i = tid; i < ctxLen; i += blockDim.x) localMax = fmaxf(localMax, scores[i]);
+    const float maxScore = pagedBlockReduce<true>(reduction, localMax);
 
-    // Compute exp and sum
-    if (tid == 0) {
-        sumExp = 0.0f;
-        for (int i = 0; i < ctxLen; i++) {
-            scores[i] = __expf(scores[i] - maxScore);
-            sumExp += scores[i];
-        }
-        // Normalize
-        float invSum = 1.0f / (sumExp + 1e-8f);
-        for (int i = 0; i < ctxLen; i++) {
-            scores[i] *= invSum;
-        }
+    float localSum = 0.0f;
+    for (int i = tid; i < ctxLen; i += blockDim.x) {
+        const float e = __expf(scores[i] - maxScore);
+        scores[i] = e;
+        localSum += e;
     }
+    const float sumExp = pagedBlockReduce<false>(reduction, localSum);
+    const float invSum = 1.0f / (sumExp + 1e-8f);
+    for (int i = tid; i < ctxLen; i += blockDim.x) scores[i] *= invSum;
     __syncthreads();
 
     // Phase 3: Weighted sum of values
     // output[batchIdx, 0, headIdx, d] = sum_pos( scores[pos] * V[pos, kvHeadIdx, d] )
-    int outOffset = ((batchIdx * 1 * numHeads) + headIdx) * headDim;
 
     for (int d = tid; d < headDim; d += blockDim.x) {
         float acc = 0.0f;
@@ -155,7 +184,8 @@ static SD_KERNEL __launch_bounds__(256, 2) void pagedAttentionDecodeKernel(
             int physicalBlock = pageTables[batchIdx * maxBlocksPerSeq + logicalBlock];
             if (physicalBlock < 0) continue;
 
-            int valOffset = ((physicalBlock * blockSize + offsetInBlock) * numKvHeads + kvHeadIdx) * headDim + d;
+            const LongType valOffset =
+                ((static_cast<LongType>(physicalBlock) * blockSize + offsetInBlock) * numKvHeads + kvHeadIdx) * headDim + d;
             acc += scores[pos] * static_cast<float>(valuePool[valOffset]);
         }
         output[outOffset + d] = static_cast<T>(acc);
@@ -167,7 +197,7 @@ static SD_KERNEL __launch_bounds__(256, 2) void pagedAttentionDecodeKernel(
 // ──────────────────────────────────────────────────────────────────────────────
 
 template <typename T>
-static SD_KERNEL __launch_bounds__(256, 2) void pagedKvAppendKernel(
+static SD_KERNEL __launch_bounds__(kPagedAttentionMaxThreads, 2) void pagedKvAppendKernel(
     T* __restrict__ keyPool,              // [numBlocks, blockSize, numKvHeads, headDim]
     T* __restrict__ valuePool,            // [numBlocks, blockSize, numKvHeads, headDim]
     const T* __restrict__ newKeys,        // [batch, newLen, numKvHeads, headDim]
@@ -181,42 +211,125 @@ static SD_KERNEL __launch_bounds__(256, 2) void pagedKvAppendKernel(
     int newLen,
     int batch) {
 
-    // Each thread handles one element: (batchIdx, tokenIdx, headIdx, dimIdx)
-    int totalElements = batch * newLen * numKvHeads * headDim;
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= totalElements) return;
+    // Grid-stride over every element (batchIdx, tokenIdx, headIdx, dimIdx), 64-bit indexed.
+    const LongType totalElements = static_cast<LongType>(batch) * newLen * numKvHeads * headDim;
+    const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
+    for (LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; idx < totalElements;
+         idx += stride) {
+        // Decompose flat index
+        const int dimIdx = static_cast<int>(idx % headDim);
+        LongType remainder = idx / headDim;
+        const int headIdx = static_cast<int>(remainder % numKvHeads);
+        remainder = remainder / numKvHeads;
+        const int tokenIdx = static_cast<int>(remainder % newLen);
+        const int batchIdx = static_cast<int>(remainder / newLen);
 
-    // Decompose flat index
-    int dimIdx = idx % headDim;
-    int remainder = idx / headDim;
-    int headIdx = remainder % numKvHeads;
-    remainder = remainder / numKvHeads;
-    int tokenIdx = remainder % newLen;
-    int batchIdx = remainder / newLen;
+        // Where in the sequence does this token go?
+        const int pos = contextLens[batchIdx] + tokenIdx;
+        if (pos < 0) continue;
+        const int logicalBlock = pos / blockSize;
+        const int offsetInBlock = pos % blockSize;
 
-    // Where in the sequence does this token go?
-    int pos = contextLens[batchIdx] + tokenIdx;
-    int logicalBlock = pos / blockSize;
-    int offsetInBlock = pos % blockSize;
+        if (logicalBlock >= maxBlocksPerSeq) continue;
 
-    if (logicalBlock >= maxBlocksPerSeq) return;
+        const int physicalBlock = pageTables[batchIdx * maxBlocksPerSeq + logicalBlock];
+        if (physicalBlock < 0) continue;
 
-    int physicalBlock = pageTables[batchIdx * maxBlocksPerSeq + logicalBlock];
-    if (physicalBlock < 0) return;
+        // Source index in newKeys/newValues: [batchIdx, tokenIdx, headIdx, dimIdx]
+        const LongType srcIdx = ((static_cast<LongType>(batchIdx) * newLen + tokenIdx) * numKvHeads + headIdx) * headDim + dimIdx;
 
-    // Source index in newKeys/newValues: [batchIdx, tokenIdx, headIdx, dimIdx]
-    int srcIdx = ((batchIdx * newLen + tokenIdx) * numKvHeads + headIdx) * headDim + dimIdx;
+        // Dest index in pool: [physicalBlock, offsetInBlock, headIdx, dimIdx]
+        const LongType dstIdx =
+            ((static_cast<LongType>(physicalBlock) * blockSize + offsetInBlock) * numKvHeads + headIdx) * headDim + dimIdx;
 
-    // Dest index in pool: [physicalBlock, offsetInBlock, headIdx, dimIdx]
-    int dstIdx = ((physicalBlock * blockSize + offsetInBlock) * numKvHeads + headIdx) * headDim + dimIdx;
-
-    keyPool[dstIdx] = newKeys[srcIdx];
-    valuePool[dstIdx] = newValues[srcIdx];
+        keyPool[dstIdx] = newKeys[srcIdx];
+        valuePool[dstIdx] = newValues[srcIdx];
+    }
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Host-side dispatch
 // ──────────────────────────────────────────────────────────────────────────────
+
+// Throws with the CUDA error text when a launch-configuration query fails.
+static void pagedCheckCuda(cudaError_t status, const char* what) {
+    if (status != cudaSuccess) {
+        const std::string msg = std::string(what) + ": " + cudaGetErrorString(status);
+        THROW_EXCEPTION(msg.c_str());
+    }
+}
+
+// Grid-stride launch for the append kernel: block size from the occupancy API (bounded by
+// kPagedAttentionMaxThreads through __launch_bounds__), grid capped at the device's grid.x limit.
+template <typename Kernel>
+static dim3 pagedAppendLaunchDims(Kernel kernel, LongType totalElements) {
+    int minGridSize = 0;
+    int threads = 0;
+    pagedCheckCuda(cudaOccupancyMaxPotentialBlockSize(&minGridSize, &threads, kernel, 0, 0),
+                   "pagedKvCacheAppend: occupancy query failed");
+    int device = 0;
+    pagedCheckCuda(cudaGetDevice(&device), "pagedKvCacheAppend: cudaGetDevice failed");
+    int maxGridX = 0;
+    pagedCheckCuda(cudaDeviceGetAttribute(&maxGridX, cudaDevAttrMaxGridDimX, device),
+                   "pagedKvCacheAppend: grid limit query failed");
+    const LongType wanted = (totalElements + threads - 1) / threads;
+    const LongType blocks = wanted < maxGridX ? wanted : static_cast<LongType>(maxGridX);
+    return dim3(static_cast<unsigned int>(blocks), static_cast<unsigned int>(threads), 0);
+}
+
+// Decode launch sized from the device: the fp32 scores for the whole addressable context
+// (maxBlocksPerSeq * blockSize) go in shared memory up to the device's opt-in per-block limit;
+// beyond it they go in a stream-ordered global scratch row per (batch, head). Never truncated.
+template <typename T>
+static void launchPagedAttentionDecode(NDArray* query, NDArray* keyBlockPool, NDArray* valueBlockPool,
+                                       NDArray* pageTables, NDArray* contextLens, NDArray* output,
+                                       int batch, int numHeads, int numKvHeads, int headDim, int blockSize,
+                                       int maxBlocksPerSeq, float scale, LaunchContext* context,
+                                       PointersManager& pm) {
+    auto kernel = pagedAttentionDecodeKernel<T>;
+
+    // Shared layout (must match the kernel): qVec[headDim] of T padded to 4 bytes, then scores.
+    const size_t maxCtxLen = static_cast<size_t>(maxBlocksPerSeq) * static_cast<size_t>(blockSize);
+    const size_t qVecPadded = (static_cast<size_t>(headDim) * sizeof(T) + 3) & ~static_cast<size_t>(3);
+    const size_t scoresBytes = maxCtxLen * sizeof(float);
+
+    int device = 0;
+    pagedCheckCuda(cudaGetDevice(&device), "pagedAttentionForward: cudaGetDevice failed");
+    int optInSharedPerBlock = 0;
+    pagedCheckCuda(cudaDeviceGetAttribute(&optInSharedPerBlock, cudaDevAttrMaxSharedMemoryPerBlockOptin, device),
+                   "pagedAttentionForward: shared memory limit query failed");
+    cudaFuncAttributes attributes;
+    pagedCheckCuda(cudaFuncGetAttributes(&attributes, kernel), "pagedAttentionForward: kernel attribute query failed");
+
+    size_t dynamicShared = qVecPadded + scoresBytes;
+    float* scoresGlobal = nullptr;
+    if (attributes.sharedSizeBytes + dynamicShared > static_cast<size_t>(optInSharedPerBlock)) {
+        dynamicShared = qVecPadded;
+        scoresGlobal = reinterpret_cast<float*>(
+            pm.allocateDevMem(static_cast<size_t>(batch) * static_cast<size_t>(numHeads) * scoresBytes));
+    }
+    if (dynamicShared > static_cast<size_t>(attributes.maxDynamicSharedSizeBytes)) {
+        pagedCheckCuda(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            static_cast<int>(dynamicShared)),
+                       "pagedAttentionForward: dynamic shared memory opt-in failed");
+    }
+
+    int minGridSize = 0;
+    int threads = 0;
+    pagedCheckCuda(cudaOccupancyMaxPotentialBlockSize(&minGridSize, &threads, kernel, dynamicShared,
+                                                      kPagedAttentionMaxThreads),
+                   "pagedAttentionForward: occupancy query failed");
+
+    const dim3 grid(static_cast<unsigned int>(batch), static_cast<unsigned int>(numHeads));
+    kernel<<<grid, threads, dynamicShared, *context->getCudaStream()>>>(
+        reinterpret_cast<const T*>(query->specialBuffer()),
+        reinterpret_cast<const T*>(keyBlockPool->specialBuffer()),
+        reinterpret_cast<const T*>(valueBlockPool->specialBuffer()),
+        reinterpret_cast<const int*>(pageTables->specialBuffer()),
+        reinterpret_cast<const int*>(contextLens->specialBuffer()),
+        reinterpret_cast<T*>(output->specialBuffer()),
+        numHeads, numKvHeads, headDim, blockSize, maxBlocksPerSeq, scale, scoresGlobal);
+}
 
 void pagedAttentionForward(
     NDArray* query,
@@ -228,7 +341,8 @@ void pagedAttentionForward(
     const PagedAttentionConfig& config,
     LaunchContext* context) {
 
-    auto stream = context != nullptr ? context->getCudaStream() : nullptr;
+    // The header defaults the context to nullptr: resolve it, never dereference a null stream.
+    if (context == nullptr) context = LaunchContext::defaultContext();
 
     int batch = static_cast<int>(query->sizeAt(0));
     int numHeads = config.numHeads > 0 ? config.numHeads : static_cast<int>(query->sizeAt(2));
@@ -242,55 +356,32 @@ void pagedAttentionForward(
         scale = 1.0f / sqrtf(static_cast<float>(headDim));
     }
 
-    // Find max context length for shared memory sizing
-    // (Use a fixed upper bound to avoid host sync; actual length checked in kernel)
-    int maxCtxLen = maxBlocksPerSeq * blockSize;
-
-    // Shared memory: qVec[headDim] + scores[maxCtxLen]
-    // scores are always float (softmax computed in fp32); qVec uses T's size.
-    // Alignment: qVec is T-typed, scores follow it — pad so the float* region
-    // starts at a 4-byte boundary for all T sizes.
-    int qVecBytes = headDim * static_cast<int>(query->sizeOfT());
-    int qVecPadded = (qVecBytes + 3) & ~3;
-    int smemBytes = qVecPadded + maxCtxLen * static_cast<int>(sizeof(float));
-    // Cap at device limit, fall back to smaller ctxLen if needed
-    if (smemBytes > 48 * 1024) {
-        // Limit to 48KB shared memory; reduce maxCtxLen if needed
-        smemBytes = 48 * 1024;
-    }
-
-    dim3 grid(batch, numHeads);
-    int threadsPerBlock = std::min(256, headDim);
+    if (batch <= 0 || numHeads <= 0 || headDim <= 0) return;
 
     auto dt = query->dataType();
+    // Owns the (stream-ordered) global scores scratch, if one is needed; freed on the stream.
     PointersManager pm(context, "pagedAttentionForward");
+    // Host-written inputs (page tables / context lengths come from the host scheduler) must be
+    // made device-actual before the kernel reads specialBuffer().
+    NDArray::prepareSpecialUse({output}, {query, keyBlockPool, valueBlockPool, pageTables, contextLens});
 
     if (dt == DataType::FLOAT32) {
-        pagedAttentionDecodeKernel<float><<<grid, threadsPerBlock, smemBytes, *stream>>>(
-            reinterpret_cast<const float*>(query->specialBuffer()),
-            reinterpret_cast<const float*>(keyBlockPool->specialBuffer()),
-            reinterpret_cast<const float*>(valueBlockPool->specialBuffer()),
-            reinterpret_cast<const int*>(pageTables->specialBuffer()),
-            reinterpret_cast<const int*>(contextLens->specialBuffer()),
-            reinterpret_cast<float*>(output->specialBuffer()),
-            numHeads, numKvHeads, headDim, blockSize, maxBlocksPerSeq, scale);
+        launchPagedAttentionDecode<float>(query, keyBlockPool, valueBlockPool, pageTables, contextLens, output,
+                                          batch, numHeads, numKvHeads, headDim, blockSize, maxBlocksPerSeq, scale,
+                                          context, pm);
     } else if (dt == DataType::HALF) {
-        pagedAttentionDecodeKernel<half><<<grid, threadsPerBlock, smemBytes, *stream>>>(
-            reinterpret_cast<const half*>(query->specialBuffer()),
-            reinterpret_cast<const half*>(keyBlockPool->specialBuffer()),
-            reinterpret_cast<const half*>(valueBlockPool->specialBuffer()),
-            reinterpret_cast<const int*>(pageTables->specialBuffer()),
-            reinterpret_cast<const int*>(contextLens->specialBuffer()),
-            reinterpret_cast<half*>(output->specialBuffer()),
-            numHeads, numKvHeads, headDim, blockSize, maxBlocksPerSeq, scale);
+        launchPagedAttentionDecode<half>(query, keyBlockPool, valueBlockPool, pageTables, contextLens, output,
+                                         batch, numHeads, numKvHeads, headDim, blockSize, maxBlocksPerSeq, scale,
+                                         context, pm);
     } else {
         // No dispatch = no output write = a silently wrong result. Fail loudly.
         // The op's DECLARE_TYPES restricts inputs to FLOAT32/HALF; reaching this
         // line means the descriptor contract was violated.
         THROW_EXCEPTION("pagedAttentionForward: unsupported data type (need FLOAT32 or HALF)");
     }
-
-    pm.synchronize();
+    // Launch-error check only: the result is consumed in stream order, no host sync.
+    DebugHelper::checkGlobalErrorCode("pagedAttentionForward: kernel launch failed");
+    NDArray::registerSpecialUse({output}, {query, keyBlockPool, valueBlockPool, pageTables, contextLens});
 }
 
 void pagedKvCacheAppend(
@@ -303,7 +394,9 @@ void pagedKvCacheAppend(
     int blockSize,
     LaunchContext* context) {
 
-    auto stream = context != nullptr ? context->getCudaStream() : nullptr;
+    // The header defaults the context to nullptr: resolve it, never dereference a null stream.
+    if (context == nullptr) context = LaunchContext::defaultContext();
+    cudaStream_t* stream = context->getCudaStream();
 
     int batch = static_cast<int>(newKeys->sizeAt(0));
     int newLen = static_cast<int>(newKeys->sizeAt(1));
@@ -311,15 +404,15 @@ void pagedKvCacheAppend(
     int headDim = static_cast<int>(newKeys->sizeAt(3));
     int maxBlocksPerSeq = static_cast<int>(pageTables->sizeAt(1));
 
-    int totalElements = batch * newLen * numKvHeads * headDim;
-    int threadsPerBlock = 256;
-    int numBlocks = (totalElements + threadsPerBlock - 1) / threadsPerBlock;
+    const LongType totalElements = static_cast<LongType>(batch) * newLen * numKvHeads * headDim;
+    if (totalElements <= 0) return;
 
     auto dt = newKeys->dataType();
-    PointersManager pm(context, "pagedKvCacheAppend");
+    NDArray::prepareSpecialUse({keyBlockPool, valueBlockPool}, {newKeys, newValues, pageTables, contextLens});
 
     if (dt == DataType::FLOAT32) {
-        pagedKvAppendKernel<float><<<numBlocks, threadsPerBlock, 0, *stream>>>(
+        const dim3 launch = pagedAppendLaunchDims(pagedKvAppendKernel<float>, totalElements);
+        pagedKvAppendKernel<float><<<launch.x, launch.y, 0, *stream>>>(
             reinterpret_cast<float*>(keyBlockPool->specialBuffer()),
             reinterpret_cast<float*>(valueBlockPool->specialBuffer()),
             reinterpret_cast<const float*>(newKeys->specialBuffer()),
@@ -328,7 +421,8 @@ void pagedKvCacheAppend(
             reinterpret_cast<const int*>(contextLens->specialBuffer()),
             numKvHeads, headDim, blockSize, maxBlocksPerSeq, newLen, batch);
     } else if (dt == DataType::HALF) {
-        pagedKvAppendKernel<half><<<numBlocks, threadsPerBlock, 0, *stream>>>(
+        const dim3 launch = pagedAppendLaunchDims(pagedKvAppendKernel<half>, totalElements);
+        pagedKvAppendKernel<half><<<launch.x, launch.y, 0, *stream>>>(
             reinterpret_cast<half*>(keyBlockPool->specialBuffer()),
             reinterpret_cast<half*>(valueBlockPool->specialBuffer()),
             reinterpret_cast<const half*>(newKeys->specialBuffer()),
@@ -341,8 +435,9 @@ void pagedKvCacheAppend(
         // reads of the appended positions. Fail loudly instead.
         THROW_EXCEPTION("pagedKvCacheAppend: unsupported data type (need FLOAT32 or HALF)");
     }
-
-    pm.synchronize();
+    // Launch-error check only: the pools are consumed in stream order, no host sync.
+    DebugHelper::checkGlobalErrorCode("pagedKvCacheAppend: kernel launch failed");
+    NDArray::registerSpecialUse({keyBlockPool, valueBlockPool}, {newKeys, newValues, pageTables, contextLens});
 }
 
 }  // namespace helpers

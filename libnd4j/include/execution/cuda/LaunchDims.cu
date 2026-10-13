@@ -73,6 +73,7 @@ std::unordered_map<std::string, dim3> algoDimMap = {
     {"upsampling", {dim3(GRID_SIZE_UPSAMPLING, BLOCK_SIZE_UPSAMPLING, SHARED_MEM_SIZE_UPSAMPLING)}},
     {"histogram", {dim3(GRID_SIZE_HISTOGRAM, BLOCK_SIZE_HISTOGRAM, SHARED_MEM_SIZE_HISTOGRAM)}},
     {"prelu", {dim3(GRID_SIZE_PRELU, BLOCK_SIZE_PRELU, SHARED_MEM_SIZE_PRELU)}},
+    {"thresholded_relu", {dim3(GRID_SIZE_THRESHOLDED_RELU, BLOCK_SIZE_THRESHOLDED_RELU, SHARED_MEM_SIZE_THRESHOLDED_RELU)}},
     {"adjust", {dim3(GRID_SIZE_ADJUST, BLOCK_SIZE_ADJUST, SHARED_MEM_SIZE_ADJUST)}},
     {"compare_and_bitpack", {dim3(GRID_SIZE_COMPARE_AND_BITPACK, BLOCK_SIZE_COMPARE_AND_BITPACK, SHARED_MEM_SIZE_COMPARE_AND_BITPACK)}},
     {"concat", {dim3(GRID_SIZE_CONCAT, BLOCK_SIZE_CONCAT, SHARED_MEM_SIZE_CONCAT)}},
@@ -89,6 +90,10 @@ std::unordered_map<std::string, dim3> algoDimMap = {
     {"gather", {dim3(GRID_SIZE_GATHER, BLOCK_SIZE_GATHER, SHARED_MEM_SIZE_GATHER)}},
     {"gather_linear", {dim3(GRID_SIZE_GATHER_LINEAR, BLOCK_SIZE_GATHER_LINEAR, SHARED_MEM_SIZE_GATHER_LINEAR)}},
     {"gather_nd", {dim3(GRID_SIZE_GATHERND, BLOCK_SIZE_GATHERND, SHARED_MEM_SIZE_GATHERND)}},
+    {"gather_index_cast", {dim3(GRID_SIZE_GATHER_INDEX_CAST, BLOCK_SIZE_GATHER_INDEX_CAST, SHARED_MEM_SIZE_GATHER_INDEX_CAST)}},
+    {"csr_edge_gather", {dim3(GRID_SIZE_CSR_EDGE_GATHER, BLOCK_SIZE_CSR_EDGE_GATHER, SHARED_MEM_SIZE_CSR_EDGE_GATHER)}},
+    {"relative_position_bias", {dim3(GRID_SIZE_RELATIVE_POSITION_BIAS, BLOCK_SIZE_RELATIVE_POSITION_BIAS, SHARED_MEM_SIZE_RELATIVE_POSITION_BIAS)}},
+    {"jit_elementwise", {dim3(GRID_SIZE_JIT_ELEMENTWISE, BLOCK_SIZE_JIT_ELEMENTWISE, SHARED_MEM_SIZE_JIT_ELEMENTWISE)}},
     {"hamming", {dim3(GRID_SIZE_HAMMING, BLOCK_SIZE_HAMMING, SHARED_MEM_SIZE_HAMMING)}},
     {"hashcode_split", {dim3(GRID_SIZE_HASHCODE_SPLIT, BLOCK_SIZE_HASHCODE_SPLIT, SHARED_MEM_SIZE_HASHCODE_SPLIT)}},
     {"hashcode_internal", {dim3(GRID_SIZE_HASHCODE_INTERNAL, BLOCK_SIZE_HASHCODE_INTERNAL, SHARED_MEM_SIZE_HASHCODE_INTERNAL)}},
@@ -109,6 +114,7 @@ std::unordered_map<std::string, dim3> algoDimMap = {
     {"image_helpers_triple", {dim3(GRID_SIZE_IMAGE_HELPERS_TRIPLE, BLOCK_SIZE_IMAGE_HELPERS_TRIPLE, SHARED_MEM_SIZE_IMAGE_HELPERS_TRIPLE)}},
     {"image_helpers", {dim3(GRID_SIZE_IMAGE_HELPERS, BLOCK_SIZE_IMAGE_HELPERS, SHARED_MEM_SIZE_GRID_SIZE_IMAGE_HELPERS)}},
     {"lrn", {dim3(GRID_SIZE_LRN, BLOCK_SIZE_LRN, SHARED_MEM_SIZE_LRN)}},
+    {"cudnn_ctc_pack", {dim3(GRID_SIZE_CUDNN_CTC_PACK, BLOCK_SIZE_CUDNN_CTC_PACK, SHARED_MEM_SIZE_CUDNN_CTC_PACK)}},
     {"lstsq_reg", {dim3(GRID_SIZE_LSTSQ_REG, BLOCK_SIZE_LSTSQ_REG, SHARED_MEM_SIZE_LSTSQ_REG)}},
     {"lup", {dim3(GRID_SIZE_LUP, BLOCK_SIZE_LUP, SHARED_MEM_SIZE_LUP)}},
     {"lup_low", {dim3(GRID_SIZE_LUP_LOW, BLOCK_SIZE_LUP_LOW, SHARED_MEM_SIZE_LUP_LOW)}},
@@ -121,6 +127,7 @@ std::unordered_map<std::string, dim3> algoDimMap = {
     {"percentile", {dim3(GRID_SIZE_PERCENTILE, BLOCK_SIZE_PERCENTILE, SHARED_MEM_SIZE_PERCENTILE)}},
     {"polygamma", {dim3(GRID_SIZE_POLYGAMMA, BLOCK_SIZE_POLYGAMMA, SHARED_MEM_SIZE_POLYGAMMA)}},
     {"prefix", {dim3(GRID_SIZE_PREFIX, BLOCK_SIZE_PREFIX, SHARED_MEM_SIZE_PREFIX)}},
+    {"prefix_scan", {dim3(GRID_SIZE_PREFIX_SCAN, BLOCK_SIZE_PREFIX_SCAN, SHARED_MEM_SIZE_PREFIX_SCAN)}},
     {"print", {dim3(GRID_SIZE_PRINT, BLOCK_SIZE_PRINT, SHARED_MEM_SIZE_PRINT)}},
     {"qr", {dim3(GRID_SIZE_QR, BLOCK_SIZE_QR, SHARED_MEM_SIZE_QR)}},
     {"random_gamma", {dim3(GRID_SIZE_RANDOM_GAMMA, BLOCK_SIZE_RANDOM_GAMMA, SHARED_MEM_SIZE_RANDOM_GAMMA)}},
@@ -162,6 +169,7 @@ std::unordered_map<std::string, dim3> algoDimMap = {
     {"updater", {dim3(GRID_SIZE_UPDATER, BLOCK_SIZE_UPDATER, SHARED_MEM_SIZE_UPDATER)}},
     {"zeta", {dim3(GRID_SIZE_ZETA, BLOCK_SIZE_ZETA, SHARED_MEM_SIZE_ZETA)}},
     {"token_sample", {dim3(GRID_SIZE_TOKEN_SAMPLE, BLOCK_SIZE_TOKEN_SAMPLE, SHARED_MEM_SIZE_TOKEN_SAMPLE)}},
+    {"kv_scatter_advance", {dim3(GRID_SIZE_KV_SCATTER_ADVANCE, BLOCK_SIZE_KV_SCATTER_ADVANCE, SHARED_MEM_SIZE_KV_SCATTER_ADVANCE)}},
     {"kv_scatter", {dim3(GRID_SIZE_KV_SCATTER, BLOCK_SIZE_KV_SCATTER, SHARED_MEM_SIZE_KV_SCATTER)}},
     {"batch_norm", {dim3(GRID_SIZE_BATCHNORM, BLOCK_SIZE_BATCHNORM, SHARED_MEM_SIZE_BATCHNORM)}},
     {"avg_pooling", {dim3(GRID_SIZE_AVG_POOLING, BLOCK_SIZE_AVG_POOLING, SHARED_MEM_SIZE_AVG_POOLING)}},
@@ -183,6 +191,7 @@ std::unordered_map<std::string, dim3> algoDimMap = {
     {"shared_kv_attention", {dim3(GRID_SIZE_SHARED_KV_ATTENTION, BLOCK_SIZE_SHARED_KV_ATTENTION, SHARED_MEM_SIZE_SHARED_KV_ATTENTION)}},
     {"dual_rope", {dim3(GRID_SIZE_DUAL_ROPE, BLOCK_SIZE_DUAL_ROPE, SHARED_MEM_SIZE_DUAL_ROPE)}},
     {"squared_relu", {dim3(GRID_SIZE_SQUARED_RELU, BLOCK_SIZE_SQUARED_RELU, SHARED_MEM_SIZE_SQUARED_RELU)}},
+    {"fused_gelu", {dim3(GRID_SIZE_FUSED_GELU, BLOCK_SIZE_FUSED_GELU, SHARED_MEM_SIZE_FUSED_GELU)}},
     {"fused_elementwise_chain", {dim3(GRID_SIZE_FUSED_ELEMENTWISE_CHAIN, BLOCK_SIZE_FUSED_ELEMENTWISE_CHAIN, SHARED_MEM_SIZE_FUSED_ELEMENTWISE_CHAIN)}},
     {"mamba2_ssm", {dim3(GRID_SIZE_MAMBA2_SSM, BLOCK_SIZE_MAMBA2_SSM, SHARED_MEM_SIZE_MAMBA2_SSM)}},
     {"moe_shared_experts", {dim3(GRID_SIZE_MOE_SHARED_EXPERTS, BLOCK_SIZE_MOE_SHARED_EXPERTS, SHARED_MEM_SIZE_MOE_SHARED_EXPERTS)}},
@@ -195,6 +204,18 @@ std::unordered_map<std::string, dim3> algoDimMap = {
     {"ggml_qmatmul", {dim3(GRID_SIZE_GGML_QMATMUL, BLOCK_SIZE_GGML_QMATMUL, SHARED_MEM_SIZE_GGML_QMATMUL)}},
     {"moe_weighted_sum", {dim3(GRID_SIZE_MOE_WEIGHTED_SUM, BLOCK_SIZE_MOE_WEIGHTED_SUM, SHARED_MEM_SIZE_MOE_WEIGHTED_SUM)}},
     {"kv_cache_quantize", {dim3(GRID_SIZE_KV_CACHE_QUANTIZE, BLOCK_SIZE_KV_CACHE_QUANTIZE, SHARED_MEM_SIZE_KV_CACHE_QUANTIZE)}},
+    {"convert_types", {dim3(GRID_SIZE_CONVERT_TYPES, BLOCK_SIZE_CONVERT_TYPES, SHARED_MEM_SIZE_CONVERT_TYPES)}},
+    {"threshold_encode", {dim3(GRID_SIZE_THRESHOLD_ENCODE, BLOCK_SIZE_THRESHOLD_ENCODE, SHARED_MEM_SIZE_THRESHOLD_ENCODE)}},
+    {"threshold_decode", {dim3(GRID_SIZE_THRESHOLD_DECODE, BLOCK_SIZE_THRESHOLD_DECODE, SHARED_MEM_SIZE_THRESHOLD_DECODE)}},
+    {"attention_mask_bias", {dim3(GRID_SIZE_ATTENTION_MASK_BIAS, BLOCK_SIZE_ATTENTION_MASK_BIAS, SHARED_MEM_SIZE_ATTENTION_MASK_BIAS)}},
+    {"attention_value_sum", {dim3(GRID_SIZE_ATTENTION_VALUE_SUM, BLOCK_SIZE_ATTENTION_VALUE_SUM, SHARED_MEM_SIZE_ATTENTION_VALUE_SUM)}},
+    {"fused_causal_softmax", {dim3(GRID_SIZE_FUSED_CAUSAL_SOFTMAX, BLOCK_SIZE_FUSED_CAUSAL_SOFTMAX, SHARED_MEM_SIZE_FUSED_CAUSAL_SOFTMAX)}},
+    {"fused_gqa_scores", {dim3(GRID_SIZE_FUSED_GQA_SCORES, BLOCK_SIZE_FUSED_GQA_SCORES, SHARED_MEM_SIZE_FUSED_GQA_SCORES)}},
+    {"fused_attention_3d", {dim3(GRID_SIZE_FUSED_ATTENTION_3D, BLOCK_SIZE_FUSED_ATTENTION_3D, SHARED_MEM_SIZE_FUSED_ATTENTION_3D)}},
+    {"fused_gqa_decode", {dim3(GRID_SIZE_FUSED_GQA_DECODE, BLOCK_SIZE_FUSED_GQA_DECODE, SHARED_MEM_SIZE_FUSED_GQA_DECODE)}},
+    {"distillation_kl_rows", {dim3(GRID_SIZE_DISTILLATION_KL_ROWS, BLOCK_SIZE_DISTILLATION_KL_ROWS, SHARED_MEM_SIZE_DISTILLATION_KL_ROWS)}},
+    {"distillation_kl_loss", {dim3(GRID_SIZE_DISTILLATION_KL_LOSS, BLOCK_SIZE_DISTILLATION_KL_LOSS, SHARED_MEM_SIZE_DISTILLATION_KL_LOSS)}},
+    {"distillation_kl_grad", {dim3(GRID_SIZE_DISTILLATION_KL_GRAD, BLOCK_SIZE_DISTILLATION_KL_GRAD, SHARED_MEM_SIZE_DISTILLATION_KL_GRAD)}},
 
 };
 
@@ -264,6 +285,7 @@ std::unordered_map<std::string, std::vector<std::string>> algoDimMapString = {
     {"upsampling", {"GRID_SIZE_UPSAMPLING", "BLOCK_SIZE_UPSAMPLING", "SHARED_MEM_SIZE_UPSAMPLING"}},
     {"histogram", {"GRID_SIZE_HISTOGRAM", "BLOCK_SIZE_HISTOGRAM", "SHARED_MEM_SIZE_HISTOGRAM"}},
     {"prelu", {"GRID_SIZE_PRELU", "BLOCK_SIZE_PRELU", "SHARED_MEM_SIZE_PRELU"}},
+    {"thresholded_relu", {"GRID_SIZE_THRESHOLDED_RELU", "BLOCK_SIZE_THRESHOLDED_RELU", "SHARED_MEM_SIZE_THRESHOLDED_RELU"}},
     {"adjust", {"GRID_SIZE_ADJUST", "BLOCK_SIZE_ADJUST", "SHARED_MEM_SIZE_ADJUST"}},
     {"compare_and_bitpack", {"GRID_SIZE_COMPARE_AND_BITPACK", "BLOCK_SIZE_COMPARE_AND_BITPACK", "SHARED_MEM_SIZE_COMPARE_AND_BITPACK"}},
     {"concat", {"GRID_SIZE_CONCAT", "BLOCK_SIZE_CONCAT", "SHARED_MEM_SIZE_CONCAT"}},
@@ -279,6 +301,10 @@ std::unordered_map<std::string, std::vector<std::string>> algoDimMapString = {
     {"gather_linear", {"GRID_SIZE_GATHER_LINEAR", "BLOCK_SIZE_GATHER_LINEAR", "SHARED_MEM_SIZE_GATHER_LINEAR"}},
     {"gather", {"GRID_SIZE_GATHER", "BLOCK_SIZE_GATHER", "SHARED_MEM_SIZE_GATHER"}},
     {"gather_nd", {"GRID_SIZE_GATHERND", "BLOCK_SIZE_GATHERND", "SHARED_MEM_SIZE_GATHERND"}},
+    {"gather_index_cast", {"GRID_SIZE_GATHER_INDEX_CAST", "BLOCK_SIZE_GATHER_INDEX_CAST", "SHARED_MEM_SIZE_GATHER_INDEX_CAST"}},
+    {"csr_edge_gather", {"GRID_SIZE_CSR_EDGE_GATHER", "BLOCK_SIZE_CSR_EDGE_GATHER", "SHARED_MEM_SIZE_CSR_EDGE_GATHER"}},
+    {"relative_position_bias", {"GRID_SIZE_RELATIVE_POSITION_BIAS", "BLOCK_SIZE_RELATIVE_POSITION_BIAS", "SHARED_MEM_SIZE_RELATIVE_POSITION_BIAS"}},
+    {"jit_elementwise", {"GRID_SIZE_JIT_ELEMENTWISE", "BLOCK_SIZE_JIT_ELEMENTWISE", "SHARED_MEM_SIZE_JIT_ELEMENTWISE"}},
     {"hamming", {"GRID_SIZE_HAMMING", "BLOCK_SIZE_HAMMING", "SHARED_MEM_SIZE_HAMMING"}},
     {"hashcode_split", {"GRID_SIZE_HASHCODE_SPLIT", "BLOCK_SIZE_HASHCODE_SPLIT", "SHARED_MEM_SIZE_HASHCODE_SPLIT"}},
     {"hashcode_internal", {"GRID_SIZE_HASHCODE_INTERNAL", "BLOCK_SIZE_HASHCODE_INTERNAL", "SHARED_MEM_SIZE_HASHCODE_INTERNAL"}},
@@ -299,6 +325,7 @@ std::unordered_map<std::string, std::vector<std::string>> algoDimMapString = {
     {"image_helpers_triple", {"GRID_SIZE_IMAGE_HELPERS_TRIPLE", "BLOCK_SIZE_IMAGE_HELPERS_TRIPLE", "SHARED_MEM_SIZE_IMAGE_HELPERS_TRIPLE"}},
     {"image_helpers", {"GRID_SIZE_IMAGE_HELPERS", "BLOCK_SIZE_IMAGE_HELPERS", "SHARED_MEM_SIZE_GRID_SIZE_IMAGE_HELPERS"}},
     {"lrn", {"GRID_SIZE_LRN", "BLOCK_SIZE_LRN", "SHARED_MEM_SIZE_LRN"}},
+    {"cudnn_ctc_pack", {"GRID_SIZE_CUDNN_CTC_PACK", "BLOCK_SIZE_CUDNN_CTC_PACK", "SHARED_MEM_SIZE_CUDNN_CTC_PACK"}},
     {"lstsq_reg", {"GRID_SIZE_LSTSQ_REG", "BLOCK_SIZE_LSTSQ_REG", "SHARED_MEM_SIZE_LSTSQ_REG"}},
     {"lup", {"GRID_SIZE_LUP", "BLOCK_SIZE_LUP", "SHARED_MEM_SIZE_LUP"}},
     {"lup_low", {"GRID_SIZE_LUP_LOW", "BLOCK_SIZE_LUP_LOW", "SHARED_MEM_SIZE_LUP_LOW"}},
@@ -311,6 +338,7 @@ std::unordered_map<std::string, std::vector<std::string>> algoDimMapString = {
     {"percentile", {"GRID_SIZE_PERCENTILE", "BLOCK_SIZE_PERCENTILE", "SHARED_MEM_SIZE_PERCENTILE"}},
     {"polygamma", {"GRID_SIZE_POLYGAMMA", "BLOCK_SIZE_POLYGAMMA", "SHARED_MEM_SIZE_POLYGAMMA"}},
     {"prefix", {"GRID_SIZE_PREFIX", "BLOCK_SIZE_PREFIX", "SHARED_MEM_SIZE_PREFIX"}},
+    {"prefix_scan", {"GRID_SIZE_PREFIX_SCAN", "BLOCK_SIZE_PREFIX_SCAN", "SHARED_MEM_SIZE_PREFIX_SCAN"}},
     {"print", {"GRID_SIZE_PRINT", "BLOCK_SIZE_PRINT", "SHARED_MEM_SIZE_PRINT"}},
     {"qr", {"GRID_SIZE_QR", "BLOCK_SIZE_QR", "SHARED_MEM_SIZE_QR"}},
     {"random_gamma", {"GRID_SIZE_RANDOM_GAMMA", "BLOCK_SIZE_RANDOM_GAMMA", "SHARED_MEM_SIZE_RANDOM_GAMMA"}},
@@ -354,6 +382,7 @@ std::unordered_map<std::string, std::vector<std::string>> algoDimMapString = {
     {"updater", {"GRID_SIZE_UPDATER", "BLOCK_SIZE_UPDATER", "SHARED_MEM_SIZE_UPDATER"}},
     {"zeta", {"GRID_SIZE_ZETA", "BLOCK_SIZE_ZETA", "SHARED_MEM_SIZE_ZETA"}},
     {"token_sample", {"GRID_SIZE_TOKEN_SAMPLE", "BLOCK_SIZE_TOKEN_SAMPLE", "SHARED_MEM_SIZE_TOKEN_SAMPLE"}},
+    {"kv_scatter_advance", {"GRID_SIZE_KV_SCATTER_ADVANCE", "BLOCK_SIZE_KV_SCATTER_ADVANCE", "SHARED_MEM_SIZE_KV_SCATTER_ADVANCE"}},
     {"kv_scatter", {"GRID_SIZE_KV_SCATTER", "BLOCK_SIZE_KV_SCATTER", "SHARED_MEM_SIZE_KV_SCATTER"}},
     {"mmul", {"GRID_SIZE_MMUL", "BLOCK_SIZE_MMUL", "SHARED_MEM_SIZE_MMUL"}},
     {"avg_pooling", {"GRID_SIZE_AVG_POOLING", "BLOCK_SIZE_AVG_POOLING", "SHARED_MEM_SIZE_AVG_POOLING"}},
@@ -377,6 +406,7 @@ std::unordered_map<std::string, std::vector<std::string>> algoDimMapString = {
     {"shared_kv_attention", {"GRID_SIZE_SHARED_KV_ATTENTION", "BLOCK_SIZE_SHARED_KV_ATTENTION", "SHARED_MEM_SIZE_SHARED_KV_ATTENTION"}},
     {"dual_rope", {"GRID_SIZE_DUAL_ROPE", "BLOCK_SIZE_DUAL_ROPE", "SHARED_MEM_SIZE_DUAL_ROPE"}},
     {"squared_relu", {"GRID_SIZE_SQUARED_RELU", "BLOCK_SIZE_SQUARED_RELU", "SHARED_MEM_SIZE_SQUARED_RELU"}},
+    {"fused_gelu", {"GRID_SIZE_FUSED_GELU", "BLOCK_SIZE_FUSED_GELU", "SHARED_MEM_SIZE_FUSED_GELU"}},
     {"fused_elementwise_chain", {"GRID_SIZE_FUSED_ELEMENTWISE_CHAIN", "BLOCK_SIZE_FUSED_ELEMENTWISE_CHAIN", "SHARED_MEM_SIZE_FUSED_ELEMENTWISE_CHAIN"}},
     {"mamba2_ssm", {"GRID_SIZE_MAMBA2_SSM", "BLOCK_SIZE_MAMBA2_SSM", "SHARED_MEM_SIZE_MAMBA2_SSM"}},
     {"moe_shared_experts", {"GRID_SIZE_MOE_SHARED_EXPERTS", "BLOCK_SIZE_MOE_SHARED_EXPERTS", "SHARED_MEM_SIZE_MOE_SHARED_EXPERTS"}},
@@ -391,6 +421,18 @@ std::unordered_map<std::string, std::vector<std::string>> algoDimMapString = {
     {"ggml_qmatmul", {"GRID_SIZE_GGML_QMATMUL", "BLOCK_SIZE_GGML_QMATMUL", "SHARED_MEM_SIZE_GGML_QMATMUL"}},
     {"moe_weighted_sum", {"GRID_SIZE_MOE_WEIGHTED_SUM", "BLOCK_SIZE_MOE_WEIGHTED_SUM", "SHARED_MEM_SIZE_MOE_WEIGHTED_SUM"}},
     {"kv_cache_quantize", {"GRID_SIZE_KV_CACHE_QUANTIZE", "BLOCK_SIZE_KV_CACHE_QUANTIZE", "SHARED_MEM_SIZE_KV_CACHE_QUANTIZE"}},
+    {"convert_types", {"GRID_SIZE_CONVERT_TYPES", "BLOCK_SIZE_CONVERT_TYPES", "SHARED_MEM_SIZE_CONVERT_TYPES"}},
+    {"threshold_encode", {"GRID_SIZE_THRESHOLD_ENCODE", "BLOCK_SIZE_THRESHOLD_ENCODE", "SHARED_MEM_SIZE_THRESHOLD_ENCODE"}},
+    {"threshold_decode", {"GRID_SIZE_THRESHOLD_DECODE", "BLOCK_SIZE_THRESHOLD_DECODE", "SHARED_MEM_SIZE_THRESHOLD_DECODE"}},
+    {"attention_mask_bias", {"GRID_SIZE_ATTENTION_MASK_BIAS", "BLOCK_SIZE_ATTENTION_MASK_BIAS", "SHARED_MEM_SIZE_ATTENTION_MASK_BIAS"}},
+    {"attention_value_sum", {"GRID_SIZE_ATTENTION_VALUE_SUM", "BLOCK_SIZE_ATTENTION_VALUE_SUM", "SHARED_MEM_SIZE_ATTENTION_VALUE_SUM"}},
+    {"fused_causal_softmax", {"GRID_SIZE_FUSED_CAUSAL_SOFTMAX", "BLOCK_SIZE_FUSED_CAUSAL_SOFTMAX", "SHARED_MEM_SIZE_FUSED_CAUSAL_SOFTMAX"}},
+    {"fused_gqa_scores", {"GRID_SIZE_FUSED_GQA_SCORES", "BLOCK_SIZE_FUSED_GQA_SCORES", "SHARED_MEM_SIZE_FUSED_GQA_SCORES"}},
+    {"fused_attention_3d", {"GRID_SIZE_FUSED_ATTENTION_3D", "BLOCK_SIZE_FUSED_ATTENTION_3D", "SHARED_MEM_SIZE_FUSED_ATTENTION_3D"}},
+    {"fused_gqa_decode", {"GRID_SIZE_FUSED_GQA_DECODE", "BLOCK_SIZE_FUSED_GQA_DECODE", "SHARED_MEM_SIZE_FUSED_GQA_DECODE"}},
+    {"distillation_kl_rows", {"GRID_SIZE_DISTILLATION_KL_ROWS", "BLOCK_SIZE_DISTILLATION_KL_ROWS", "SHARED_MEM_SIZE_DISTILLATION_KL_ROWS"}},
+    {"distillation_kl_loss", {"GRID_SIZE_DISTILLATION_KL_LOSS", "BLOCK_SIZE_DISTILLATION_KL_LOSS", "SHARED_MEM_SIZE_DISTILLATION_KL_LOSS"}},
+    {"distillation_kl_grad", {"GRID_SIZE_DISTILLATION_KL_GRAD", "BLOCK_SIZE_DISTILLATION_KL_GRAD", "SHARED_MEM_SIZE_DISTILLATION_KL_GRAD"}},
 
 };
 
@@ -587,7 +629,9 @@ dim3 getSortFullDims(int xLength) {
   if (xLength % numThreads > 0 || numBlocks == 0) numBlocks++;
 
   numBlocks = sd::math::sd_min<int>(512, numBlocks);
-  dim3 launchDims(numBlocks, numThreads, 32768);
+  // The bitonic step kernels (bitonicSortStep.cu / bitonicArbitraryStep.cu) use only static
+  // __shared__ scalars; reserving dynamic shared memory per block would only cut occupancy.
+  dim3 launchDims(numBlocks, numThreads, 0);
   return launchDims;
 }
 
@@ -815,27 +859,85 @@ dim3 getDilation(int outputLength,int weightRank,int outputRank) {
   return dim3(blocksPerGrid, threadsPerBlock, sharedMem);
 }
 
-dim3 getGatherLinear(int numSubArrs) {
-  int numBlocks = numSubArrs;
-  // Use smaller thread count because each thread allocates 2*SD_MAX_RANK*sizeof(LongType)
-  // = 2*32*8 = 512 bytes of local memory for coordinate arrays
-  int threadsPerBlock = 128;
-  int sharedMem = 1024;
-  threadsPerBlock = getEnvVariable("GRID_SIZE_GATHER", threadsPerBlock);
-  numBlocks = getEnvVariable("BLOCK_SIZE_GATHER", numBlocks);
-  sharedMem = getEnvVariable("SHARED_MEM_SIZE_GATHER", sharedMem);
-  return dim3(threadsPerBlock,numBlocks,sharedMem);
+// Gather-family launch validation. Environment overrides are parsed with atoi and can be zero,
+// negative or beyond the CUDA per-launch limits; every value is checked as a signed integer and
+// rejected before the launch with the entry and the offending value. Every CUDA device caps a
+// block at 1024 threads, grid.x at 2^31 - 1 and dynamic shared memory at 48 KiB without a
+// cudaFuncAttributeMaxDynamicSharedMemorySize opt-in (which these kernels never request).
+static constexpr sd::LongType kGatherMaxThreadsPerBlock = 1024;
+static constexpr sd::LongType kGatherMaxGridX = 2147483647LL;
+static constexpr sd::LongType kGatherMaxDynamicShared = 48 * 1024;
+
+static void gatherLaunchCheck(bool valid, const char* key, const char* what, sd::LongType value, sd::LongType lo,
+                              sd::LongType hi) {
+  if (valid) return;
+  std::string message = std::string(key) + ": " + what + " " + std::to_string(value) + " is outside [" +
+                        std::to_string(lo) + ", " + std::to_string(hi) + "]";
+  THROW_EXCEPTION(message.c_str());
 }
 
-dim3 getGatherNd(int outputLength,int maxRank) {
-  int threadsPerBlock = 256;
-  int blocksPerGrid = (outputLength + threadsPerBlock - 1) / threadsPerBlock;
-  int sharedMem = 8 * threadsPerBlock * maxRank + 128;
+dim3 getGridStrideLaunchDims(const char* key, sd::LongType work) {
+  const dim3 named = getLaunchDims(key);
+  const sd::LongType gridCap = static_cast<int>(named.x);
+  const sd::LongType block = static_cast<int>(named.y);
+  const sd::LongType shared = static_cast<int>(named.z);
+  gatherLaunchCheck(gridCap >= 1, key, "grid cap", gridCap, 1, kGatherMaxGridX);
+  gatherLaunchCheck(block >= 1 && block <= kGatherMaxThreadsPerBlock, key, "block size", block, 1,
+                    kGatherMaxThreadsPerBlock);
+  gatherLaunchCheck(shared >= 0 && shared <= kGatherMaxDynamicShared, key, "dynamic shared memory", shared, 0,
+                    kGatherMaxDynamicShared);
+  const sd::LongType wanted = work <= 0 ? 1 : (work + block - 1) / block;
+  const sd::LongType blocks = wanted < gridCap ? wanted : gridCap;
+  return dim3(static_cast<unsigned int>(blocks), static_cast<unsigned int>(block), static_cast<unsigned int>(shared));
+}
 
-  threadsPerBlock = getEnvVariable("GRID_SIZE_GATHER", threadsPerBlock);
-  blocksPerGrid = getEnvVariable("BLOCK_SIZE_GATHER", blocksPerGrid);
-  sharedMem = getEnvVariable("SHARED_MEM_SIZE_GATHER", sharedMem);
-  return dim3(blocksPerGrid, threadsPerBlock, sharedMem);
+dim3 getGatherLinear(sd::LongType numSubArrs) {
+  // One block per output sub-array (the kernel grid-strides when the grid is capped). Smaller
+  // thread count because each thread holds 2 * SD_MAX_RANK LongType coordinate slots locally.
+  sd::LongType numBlocks = numSubArrs < 1 ? 1 : (numSubArrs > kGatherMaxGridX ? kGatherMaxGridX : numSubArrs);
+  sd::LongType threadsPerBlock = 128;
+  sd::LongType sharedMem = 1024;
+  // GRID -> block count (a cap), BLOCK -> threads per block, SHARED -> dynamic shared memory.
+  const sd::LongType gridOverride = getEnvVariable("GRID_SIZE_GATHER", static_cast<int>(numBlocks));
+  if (gridOverride < numBlocks) numBlocks = gridOverride;
+  threadsPerBlock = getEnvVariable("BLOCK_SIZE_GATHER", static_cast<int>(threadsPerBlock));
+  sharedMem = getEnvVariable("SHARED_MEM_SIZE_GATHER", static_cast<int>(sharedMem));
+  gatherLaunchCheck(numBlocks >= 1, "gather", "GRID_SIZE_GATHER block count", numBlocks, 1, kGatherMaxGridX);
+  gatherLaunchCheck(threadsPerBlock >= 1 && threadsPerBlock <= kGatherMaxThreadsPerBlock, "gather",
+                    "BLOCK_SIZE_GATHER threads per block", threadsPerBlock, 1, kGatherMaxThreadsPerBlock);
+  gatherLaunchCheck(sharedMem >= 0 && sharedMem <= kGatherMaxDynamicShared, "gather",
+                    "SHARED_MEM_SIZE_GATHER dynamic shared memory", sharedMem, 0, kGatherMaxDynamicShared);
+  return dim3(static_cast<unsigned int>(numBlocks), static_cast<unsigned int>(threadsPerBlock),
+              static_cast<unsigned int>(sharedMem));
+}
+
+dim3 getGatherNd(sd::LongType outputLength, int maxRank) {
+  // The kernel keeps threadsPerBlock * maxRank LongType coordinate slots in dynamic shared memory,
+  // so the default block shrinks (whole warps) until that fits the 48 KiB limit.
+  const sd::LongType slotBytes = static_cast<sd::LongType>(sizeof(sd::LongType)) * (maxRank < 1 ? 1 : maxRank);
+  sd::LongType threadsPerBlock = 256;
+  const sd::LongType fitThreads = ((kGatherMaxDynamicShared - 128) / slotBytes / 32) * 32;
+  if (fitThreads >= 32 && fitThreads < threadsPerBlock) threadsPerBlock = fitThreads;
+  threadsPerBlock = getEnvVariable("BLOCK_SIZE_GATHERND", static_cast<int>(threadsPerBlock));
+  gatherLaunchCheck(threadsPerBlock >= 1 && threadsPerBlock <= kGatherMaxThreadsPerBlock, "gather_nd",
+                    "BLOCK_SIZE_GATHERND threads per block", threadsPerBlock, 1, kGatherMaxThreadsPerBlock);
+
+  // The kernel grid-strides, so the block count is capped at the grid.x limit (GRID overrides it).
+  sd::LongType blocksPerGrid = outputLength <= 0 ? 1 : (outputLength + threadsPerBlock - 1) / threadsPerBlock;
+  if (blocksPerGrid > kGatherMaxGridX) blocksPerGrid = kGatherMaxGridX;
+  blocksPerGrid = getEnvVariable("GRID_SIZE_GATHERND", static_cast<int>(blocksPerGrid));
+  gatherLaunchCheck(blocksPerGrid >= 1, "gather_nd", "GRID_SIZE_GATHERND block count", blocksPerGrid, 1,
+                    kGatherMaxGridX);
+
+  // Shared memory must hold every thread's coordinate slots; an override may only grow it.
+  const sd::LongType required = slotBytes * threadsPerBlock + 128;
+  sd::LongType sharedMem = getEnvVariable("SHARED_MEM_SIZE_GATHERND", static_cast<int>(required));
+  if (sharedMem < required) sharedMem = required;
+  gatherLaunchCheck(sharedMem <= kGatherMaxDynamicShared, "gather_nd",
+                    "dynamic shared memory (BLOCK_SIZE_GATHERND * rank slots or SHARED_MEM_SIZE_GATHERND)",
+                    sharedMem, 0, kGatherMaxDynamicShared);
+  return dim3(static_cast<unsigned int>(blocksPerGrid), static_cast<unsigned int>(threadsPerBlock),
+              static_cast<unsigned int>(sharedMem));
 }
 
 dim3 getHashCodeSplit(int length,int blockSize) {
@@ -884,15 +986,37 @@ dim3 imageHelper(int numTads) {
   return dim3(blocksPerGrid, threadsPerBlock, sharedMemory);
 }
 
+// x = threads per block, y = blocks, z = shared bytes. The lrn kernels keep one row (tadLength elements of
+// xDTypeSize plus zDTypeSize bytes) in shared memory and stride their threads over it, so any thread count in
+// [1, 1024] is correct; overrides that would launch nothing or overflow the row's shared footprint are rejected.
 dim3 lrnDims(int tadLength,int numTads, int xDTypeSize,int zDTypeSize) {
+  if (tadLength < 1 || numTads < 1) THROW_EXCEPTION("lrnDims: tadLength and numTads must be >= 1");
+  const int requiredShared = tadLength * xDTypeSize + tadLength * zDTypeSize;
   int numBlocks = sd::math::sd_min<sd::LongType>(1024, numTads);
-  int numThreads = tadLength;
-  int sharedMem = numThreads * xDTypeSize + numThreads * zDTypeSize + 1024;
+  int numThreads = sd::math::sd_min<int>(tadLength, 1024);
+  int sharedMem = requiredShared + 1024;
   numThreads = getEnvVariable("GRID_SIZE_LRN", numThreads);
   numBlocks = getEnvVariable("BLOCK_SIZE_LRN", numBlocks);
   sharedMem = getEnvVariable("SHARED_MEM_SIZE_LRN", sharedMem);
+  if (numThreads < 1 || numThreads > 1024 || numBlocks < 1 || sharedMem < requiredShared) {
+    THROW_EXCEPTION("lrnDims: GRID_SIZE_LRN must be 1..1024 threads, BLOCK_SIZE_LRN >= 1 block and "
+                    "SHARED_MEM_SIZE_LRN at least one row of the kernel's shared footprint");
+  }
   return dim3(numThreads,numBlocks,sharedMem);
+}
 
+dim3 cudnnCtcPackDims(sd::LongType batch, sd::LongType maxLabelLen) {
+  if (batch < 1) THROW_EXCEPTION("cudnnCtcPackDims: batch must be >= 1");
+  // the configured values are caps: never more blocks than rows, never more threads than a row has labels
+  const dim3 caps = getLaunchDims("cudnn_ctc_pack");
+  if (caps.x < 1 || caps.y < 1 || caps.y > 1024 || caps.z < sizeof(sd::LongType)) {
+    THROW_EXCEPTION("cudnnCtcPackDims: GRID/BLOCK/SHARED_MEM_SIZE_CUDNN_CTC_PACK need >= 1 block, 1..1024 threads and "
+                    ">= 8 shared bytes");
+  }
+  const sd::LongType warpRounded = ((sd::math::sd_max<sd::LongType>(maxLabelLen, 1) + 31) / 32) * 32;
+  const unsigned int blocks = static_cast<unsigned int>(sd::math::sd_min<sd::LongType>(batch, caps.x));
+  const unsigned int threads = static_cast<unsigned int>(sd::math::sd_min<sd::LongType>(warpRounded, caps.y));
+  return dim3(blocks, threads, caps.z);
 }
 
 dim3 lupDims(int n) {
@@ -1061,17 +1185,6 @@ dim3 scatterDimsCheckIndices(int length,int rank) {
 
 }
 
-dim3 scatterNdDims(int length,int rank) {
-  int threadsPerBlock = SD_MAX_NUM_THREADS / 4;
-  int blocksPerGrid = ((length) + threadsPerBlock - 1) / threadsPerBlock;
-  int sharedMem = threadsPerBlock * sizeof(sd::LongType) * rank + 512;
-  threadsPerBlock = getEnvVariable("GRID_SIZE_SCATTER_ND", threadsPerBlock);
-  blocksPerGrid = getEnvVariable("BLOCK_SIZE_SCATTER_ND", blocksPerGrid);
-  sharedMem = getEnvVariable("SHARED_MEM_SIZE_SCATTER_ND", sharedMem);
-  return dim3(blocksPerGrid, threadsPerBlock, sharedMem);
-
-}
-
 
 dim3 segmentValidateIndices(int length) {
   int threadsPerBlock = 1;
@@ -1167,6 +1280,10 @@ dim3 topkDims(int numTads) {
 }
 
 dim3 topKIndices(int scanWidth,int xDTypeSize,int yDTypeSize) {
+  // top_k (helpers/cuda/top_k.cu, topKRowsCuda): x = threads per block, y = cap on the grid-strided
+  // row blocks, z = dynamic shared bytes for one (value, index) bitonic sort tile of
+  // numThreads * scanWidth pairs. The kernel sizes its tile as the largest power of two of pairs
+  // that fits z, so an env override of z changes the tile (validated on the host).
   int numTreads = 256;
   int shMemSize = (numTreads * xDTypeSize * scanWidth) + (numTreads * yDTypeSize * scanWidth) + 512;
   int blockSize = 256;
@@ -1297,40 +1414,6 @@ dim3 digammaDims(int length) {
 }
 
 
-dim3 getFusedGQADecodeDims(int numQHeads, int batch, int seqKV, int headDim, int dtypeSize) {
-  // Grid: one block per (qHead, batch) pair — grid.x = numQHeads, grid.y = batch
-  int blocksPerGrid = numQHeads * batch;
-
-  // Block size: capped at 256 to avoid register pressure.
-  // The stride-aware kernel uses 25+ LongType parameters (50+ registers just for strides),
-  // plus local variables for tiling/reduction. At 1024 threads the per-SM register file
-  // overflows (cudaErrorLaunchOutOfResources). 256 threads is sufficient: the kernel tiles
-  // over 256 KV positions, so each thread handles one score and headDim/256
-  // output dimensions per tile — full score-stage occupancy without register pressure.
-  int threadsPerBlock = 256;
-  if (headDim > 128) threadsPerBlock = 256;  // Keep at 256 even for large headDim
-  if (seqKV < 64 && headDim < 128) threadsPerBlock = 128;
-
-  // Shared memory: scores tile (256 elements) + output accumulator (headDim elements)
-  // in accumulator precision. Double stays double; other floating types use float.
-  int tileSizeKV = 256;
-  int accSize = dtypeSize == static_cast<int>(sizeof(double))
-      ? static_cast<int>(sizeof(double))
-      : static_cast<int>(sizeof(float));
-  int sharedMem = (tileSizeKV + headDim) * accSize;
-
-  // Allow safe tuning overrides. The kernel's warp reductions require a warp multiple and
-  // its launch bound caps blocks at 512 threads. Shared memory may grow, never below the
-  // score/output layout required by the compiled kernel.
-  int requestedThreads = getEnvVariable("BLOCK_SIZE_FUSED_GQA_DECODE", threadsPerBlock);
-  requestedThreads = std::max(32, std::min(512, requestedThreads));
-  threadsPerBlock = (requestedThreads / 32) * 32;
-  int requestedShared = getEnvVariable("SHARED_MEM_SIZE_FUSED_GQA_DECODE", sharedMem);
-  sharedMem = std::max(sharedMem, requestedShared);
-
-  return dim3(blocksPerGrid, threadsPerBlock, sharedMem);
-}
-
 dim3 getKvCacheQuantizeDims(sd::LongType numRows, sd::LongType rowLen) {
   // Threads stride over one row: 256, or 512/1024 for longer rows, shrunk to the row length in
   // whole warps. The block max reductions need full warps, so any BLOCK override is clamped to
@@ -1351,6 +1434,240 @@ dim3 getKvCacheQuantizeDims(sd::LongType numRows, sd::LongType rowLen) {
 
   const int sharedMem = std::max(0, static_cast<int>(SHARED_MEM_SIZE_KV_CACHE_QUANTIZE));
   return dim3(blocksPerGrid, threadsPerBlock, sharedMem);
+}
+
+// Attention launch validation. getLaunchDims re-reads the environment with atoi into unsigned
+// dim3 fields, so every value is read back as a signed int: a negative override becomes "no
+// override" / the floor instead of a 4-billion-thread block. A grid x extent above 2^31 - 1, a
+// y/z extent above 65535 or more than 48 KiB of dynamic shared memory per block (the limit
+// without a cudaFuncAttributeMaxDynamicSharedMemorySize opt-in, which these kernels never request)
+// fails on every CUDA device, so it is rejected before the launch with the offending value.
+static constexpr sd::LongType kAttentionMaxGridX = 2147483647LL;
+static constexpr sd::LongType kAttentionMaxGridYZ = 65535;
+static constexpr sd::LongType kAttentionMaxDynamicShared = 48 * 1024;
+
+static void attentionLaunchCheck(bool withinLimit, const char* key, const char* what, sd::LongType value,
+                                 sd::LongType limit) {
+  if (withinLimit) return;
+  std::string message = std::string(key) + ": " + what + " " + std::to_string(value)
+      + " exceeds the CUDA launch limit " + std::to_string(limit);
+  THROW_EXCEPTION(message.c_str());
+}
+
+// A block for warp-shuffle block reductions: whole warps in [32, maxThreads] (maxThreads is a
+// warp multiple, the kernel's launch bound).
+static int attentionWarpBlock(int requested, int maxThreads) {
+  const int threads = std::max(32, std::min(maxThreads, requested));
+  return (threads / 32) * 32;
+}
+
+static sd::LongType attentionSharedFloor(unsigned int named) {
+  return std::max<sd::LongType>(0, static_cast<int>(named));
+}
+
+dim3 getFusedCausalSoftmaxDims(sd::LongType numRows, sd::LongType seqKV, int accSize) {
+  const dim3 named = getLaunchDims("fused_causal_softmax");
+  const int gridCap = std::max(1, static_cast<int>(named.x));
+  const int blockCap = attentionWarpBlock(static_cast<int>(named.y), 1024);
+
+  // Threads stride over one row: 256, or 512/1024 for longer rows, shrunk to the row length in
+  // whole warps (the max/sum block reductions need full warps), then capped by BLOCK.
+  int threadsPerBlock = seqKV > 512 ? 1024 : seqKV > 256 ? 512 : 256;
+  if (seqKV < threadsPerBlock) {
+    threadsPerBlock = static_cast<int>(((seqKV + 31) / 32) * 32);
+    if (threadsPerBlock < 32) threadsPerBlock = 32;
+  }
+  threadsPerBlock = std::min(threadsPerBlock, blockCap);
+
+  // One AccT reduction slot per warp, never below the SHARED floor.
+  const sd::LongType sharedMem = std::max<sd::LongType>(
+      static_cast<sd::LongType>(threadsPerBlock / 32) * accSize, attentionSharedFloor(named.z));
+  attentionLaunchCheck(sharedMem <= kAttentionMaxDynamicShared, "fused_causal_softmax", "dynamic shared memory",
+                       sharedMem, kAttentionMaxDynamicShared);
+
+  // One block per row up to GRID; the kernel's grid-stride loop covers the remaining rows.
+  const sd::LongType blocksPerGrid = std::min<sd::LongType>(std::max<sd::LongType>(numRows, 1), gridCap);
+  return dim3(static_cast<unsigned int>(blocksPerGrid), static_cast<unsigned int>(threadsPerBlock),
+              static_cast<unsigned int>(sharedMem));
+}
+
+dim3 getFusedGQAScoresDims(sd::LongType seqQ, sd::LongType numQHeads, sd::LongType batch) {
+  const dim3 named = getLaunchDims("fused_gqa_scores");
+  // Structural grid (seqQ, qHeads, batch); the block reductions need whole warps and the kernel's
+  // launch bound (and its 256-entry probability tile loop) caps the block at 256.
+  const int threadsPerBlock = attentionWarpBlock(static_cast<int>(named.y), 256);
+  const sd::LongType sharedMem = attentionSharedFloor(named.z);
+  attentionLaunchCheck(seqQ <= kAttentionMaxGridX, "fused_gqa_scores", "grid.x (seqQ)", seqQ, kAttentionMaxGridX);
+  attentionLaunchCheck(numQHeads <= kAttentionMaxGridYZ, "fused_gqa_scores", "grid.y (query heads)", numQHeads,
+                       kAttentionMaxGridYZ);
+  attentionLaunchCheck(batch <= kAttentionMaxGridYZ, "fused_gqa_scores", "grid.z (batch)", batch,
+                       kAttentionMaxGridYZ);
+  attentionLaunchCheck(sharedMem <= kAttentionMaxDynamicShared, "fused_gqa_scores", "dynamic shared memory",
+                       sharedMem, kAttentionMaxDynamicShared);
+  return dim3(static_cast<unsigned int>(seqQ), static_cast<unsigned int>(threadsPerBlock),
+              static_cast<unsigned int>(sharedMem));
+}
+
+dim3 getFusedAttention3DDims(sd::LongType seqQ, sd::LongType batch, sd::LongType seqKV, sd::LongType qkDim,
+                             sd::LongType valueDim, int tileSizeKV, int accSize) {
+  const dim3 named = getLaunchDims("fused_attention_3d");
+  // Structural grid (seqQ, batch). 512 threads, 256 for tiny inputs, capped by BLOCK; the block
+  // reductions need whole warps and the kernel's launch bound is 512.
+  const int blockCap = attentionWarpBlock(static_cast<int>(named.y), 512);
+  int threadsPerBlock = (seqKV < 64 && qkDim < 128) ? 256 : 512;
+  threadsPerBlock = std::min(threadsPerBlock, blockCap);
+
+  // Dynamic shared memory holds the AccT kv-tile scores and the AccT valueDim output accumulator.
+  const sd::LongType layout = (static_cast<sd::LongType>(tileSizeKV) + valueDim) * accSize;
+  const sd::LongType sharedMem = std::max<sd::LongType>(layout, attentionSharedFloor(named.z));
+  attentionLaunchCheck(seqQ <= kAttentionMaxGridX, "fused_attention_3d", "grid.x (seqQ)", seqQ, kAttentionMaxGridX);
+  attentionLaunchCheck(batch <= kAttentionMaxGridYZ, "fused_attention_3d", "grid.y (batch)", batch,
+                       kAttentionMaxGridYZ);
+  attentionLaunchCheck(sharedMem <= kAttentionMaxDynamicShared, "fused_attention_3d", "dynamic shared memory",
+                       sharedMem, kAttentionMaxDynamicShared);
+  return dim3(static_cast<unsigned int>(seqQ), static_cast<unsigned int>(threadsPerBlock),
+              static_cast<unsigned int>(sharedMem));
+}
+
+dim3 getAttentionMaskBiasDims(sd::LongType length) {
+  const dim3 named = getLaunchDims("attention_mask_bias");
+  // Per-element map with no reductions: any block in [1, 1024]; the grid is a grid-stride cap,
+  // shrunk to ceil(length / block) so a tiny mask launches one block.
+  const int threadsPerBlock = std::max(1, std::min(1024, static_cast<int>(named.y)));
+  const sd::LongType gridCap = std::max(1, static_cast<int>(named.x));
+  const sd::LongType wanted = std::max<sd::LongType>(1, (length + threadsPerBlock - 1) / threadsPerBlock);
+  const sd::LongType sharedMem = attentionSharedFloor(named.z);
+  attentionLaunchCheck(sharedMem <= kAttentionMaxDynamicShared, "attention_mask_bias", "dynamic shared memory",
+                       sharedMem, kAttentionMaxDynamicShared);
+  return dim3(static_cast<unsigned int>(std::min(wanted, gridCap)), static_cast<unsigned int>(threadsPerBlock),
+              static_cast<unsigned int>(sharedMem));
+}
+
+dim3 getAttentionValueSumDims(sd::LongType seqQ, sd::LongType numQHeads, sd::LongType batch, sd::LongType headDim) {
+  const dim3 named = getLaunchDims("attention_value_sum");
+  // Structural grid (seqQ, qHeads, batch). Threads stride over headDim with no reductions: headDim
+  // rounded up to whole warps, capped by BLOCK (a warp multiple in [32, 1024]).
+  const int blockCap = attentionWarpBlock(static_cast<int>(named.y), 1024);
+  const sd::LongType rounded = std::max<sd::LongType>(32, ((headDim + 31) / 32) * 32);
+  const int threadsPerBlock = static_cast<int>(std::min<sd::LongType>(rounded, blockCap));
+  const sd::LongType sharedMem = attentionSharedFloor(named.z);
+  attentionLaunchCheck(seqQ <= kAttentionMaxGridX, "attention_value_sum", "grid.x (seqQ)", seqQ, kAttentionMaxGridX);
+  attentionLaunchCheck(numQHeads <= kAttentionMaxGridYZ, "attention_value_sum", "grid.y (query heads)", numQHeads,
+                       kAttentionMaxGridYZ);
+  attentionLaunchCheck(batch <= kAttentionMaxGridYZ, "attention_value_sum", "grid.z (batch)", batch,
+                       kAttentionMaxGridYZ);
+  attentionLaunchCheck(sharedMem <= kAttentionMaxDynamicShared, "attention_value_sum", "dynamic shared memory",
+                       sharedMem, kAttentionMaxDynamicShared);
+  return dim3(static_cast<unsigned int>(seqQ), static_cast<unsigned int>(threadsPerBlock),
+              static_cast<unsigned int>(sharedMem));
+}
+
+dim3 getFusedGQADecodeDims(int numQHeads, int batch, int seqKV, int headDim, int dtypeSize) {
+  // Grid: one block per (qHead, batch) pair, grid.x = numQHeads * batch for the single-row decode.
+  // The fp launcher decomposes a multi-row call into (qHead, batch, query row) itself and checks
+  // that grid with validateFusedGQADecodeGrid.
+  const sd::LongType blocksPerGrid = static_cast<sd::LongType>(numQHeads) * batch;
+  attentionLaunchCheck(blocksPerGrid <= kAttentionMaxGridX, "fused_gqa_decode", "grid.x (query heads * batch)",
+                       blocksPerGrid, kAttentionMaxGridX);
+
+  // Block size: capped at 256 to avoid register pressure.
+  // The stride-aware kernel uses 25+ LongType parameters (50+ registers just for strides),
+  // plus local variables for tiling/reduction. At 1024 threads the per-SM register file
+  // overflows (cudaErrorLaunchOutOfResources). 256 threads is sufficient: the kernel tiles
+  // over 256 KV positions, so each thread handles one score and headDim/256
+  // output dimensions per tile — full score-stage occupancy without register pressure.
+  int threadsPerBlock = 256;
+  if (seqKV < 64 && headDim < 128) threadsPerBlock = 128;
+
+  // Shared memory: scores tile (256 elements) + output accumulator (headDim elements)
+  // in accumulator precision. Double stays double; other floating types use float.
+  const int tileSizeKV = 256;
+  const int accSize = dtypeSize == static_cast<int>(sizeof(double))
+      ? static_cast<int>(sizeof(double))
+      : static_cast<int>(sizeof(float));
+  sd::LongType sharedMem = (static_cast<sd::LongType>(tileSizeKV) + headDim) * accSize;
+
+  // Named overrides ("fused_gqa_decode"): a positive BLOCK replaces the heuristic, as a warp
+  // multiple in [32, 512] (the kernels' warp reductions and launch bound); SHARED may grow the
+  // memory, never below the score/output layout the compiled kernels require. 0 (the default)
+  // or a negative value keeps the heuristic and the layout minimum.
+  const dim3 named = getLaunchDims("fused_gqa_decode");
+  const int requestedThreads = static_cast<int>(named.y);
+  if (requestedThreads > 0) threadsPerBlock = attentionWarpBlock(requestedThreads, 512);
+  sharedMem = std::max<sd::LongType>(sharedMem, attentionSharedFloor(named.z));
+  attentionLaunchCheck(sharedMem <= kAttentionMaxDynamicShared, "fused_gqa_decode", "dynamic shared memory",
+                       sharedMem, kAttentionMaxDynamicShared);
+
+  return dim3(static_cast<unsigned int>(blocksPerGrid), static_cast<unsigned int>(threadsPerBlock),
+              static_cast<unsigned int>(sharedMem));
+}
+
+void validateFusedGQADecodeGrid(sd::LongType numQHeads, sd::LongType batch, sd::LongType seqQ) {
+  if (seqQ <= 1) {
+    attentionLaunchCheck(numQHeads * batch <= kAttentionMaxGridX, "fused_gqa_decode",
+                         "grid.x (query heads * batch)", numQHeads * batch, kAttentionMaxGridX);
+    return;
+  }
+  attentionLaunchCheck(numQHeads <= kAttentionMaxGridX, "fused_gqa_decode", "grid.x (query heads)", numQHeads,
+                       kAttentionMaxGridX);
+  attentionLaunchCheck(batch <= kAttentionMaxGridYZ, "fused_gqa_decode", "grid.y (batch)", batch,
+                       kAttentionMaxGridYZ);
+  attentionLaunchCheck(seqQ <= kAttentionMaxGridYZ, "fused_gqa_decode", "grid.z (seqQ)", seqQ,
+                       kAttentionMaxGridYZ);
+}
+
+dim3 getDistillationKlRowsDims(sd::LongType numRows, sd::LongType classes, int accSize) {
+  const dim3 named = getLaunchDims("distillation_kl_rows");
+  const int gridCap = std::max(1, static_cast<int>(named.x));
+  const int blockCap = attentionWarpBlock(static_cast<int>(named.y), 1024);
+
+  // Threads stride over one row of classes: 256, or 512/1024 for longer rows, shrunk to the row
+  // length in whole warps (the max/sum block reductions need full warps), then capped by BLOCK.
+  int threadsPerBlock = classes > 512 ? 1024 : classes > 256 ? 512 : 256;
+  if (classes < threadsPerBlock) {
+    threadsPerBlock = static_cast<int>(((classes + 31) / 32) * 32);
+    if (threadsPerBlock < 32) threadsPerBlock = 32;
+  }
+  threadsPerBlock = std::min(threadsPerBlock, blockCap);
+
+  // One AccT reduction slot per warp, never below the SHARED floor.
+  const sd::LongType sharedMem = std::max<sd::LongType>(
+      static_cast<sd::LongType>(threadsPerBlock / 32) * accSize, attentionSharedFloor(named.z));
+  attentionLaunchCheck(sharedMem <= kAttentionMaxDynamicShared, "distillation_kl_rows", "dynamic shared memory",
+                       sharedMem, kAttentionMaxDynamicShared);
+
+  // One block per row up to GRID; the kernel's grid-stride loop covers the remaining rows.
+  const sd::LongType blocksPerGrid = std::min<sd::LongType>(std::max<sd::LongType>(numRows, 1), gridCap);
+  return dim3(static_cast<unsigned int>(blocksPerGrid), static_cast<unsigned int>(threadsPerBlock),
+              static_cast<unsigned int>(sharedMem));
+}
+
+dim3 getDistillationKlLossDims(sd::LongType numRows, int accSize) {
+  const dim3 named = getLaunchDims("distillation_kl_loss");
+  // Structural single block. Threads stride over the rows: the row count rounded up to whole warps
+  // (the block sum reductions need full warps), capped by BLOCK (a warp multiple in [32, 1024]).
+  const int blockCap = attentionWarpBlock(static_cast<int>(named.y), 1024);
+  const sd::LongType rounded = std::max<sd::LongType>(32, ((numRows + 31) / 32) * 32);
+  const int threadsPerBlock = static_cast<int>(std::min<sd::LongType>(rounded, blockCap));
+  const sd::LongType sharedMem = std::max<sd::LongType>(
+      static_cast<sd::LongType>(threadsPerBlock / 32) * accSize, attentionSharedFloor(named.z));
+  attentionLaunchCheck(sharedMem <= kAttentionMaxDynamicShared, "distillation_kl_loss", "dynamic shared memory",
+                       sharedMem, kAttentionMaxDynamicShared);
+  return dim3(1, static_cast<unsigned int>(threadsPerBlock), static_cast<unsigned int>(sharedMem));
+}
+
+dim3 getDistillationKlGradDims(sd::LongType length) {
+  const dim3 named = getLaunchDims("distillation_kl_grad");
+  // Per-element map with no reductions: any block in [1, 1024]; the grid is a grid-stride cap,
+  // shrunk to ceil(length / block).
+  const int threadsPerBlock = std::max(1, std::min(1024, static_cast<int>(named.y)));
+  const sd::LongType gridCap = std::max(1, static_cast<int>(named.x));
+  const sd::LongType wanted = std::max<sd::LongType>(1, (length + threadsPerBlock - 1) / threadsPerBlock);
+  const sd::LongType sharedMem = attentionSharedFloor(named.z);
+  attentionLaunchCheck(sharedMem <= kAttentionMaxDynamicShared, "distillation_kl_grad", "dynamic shared memory",
+                       sharedMem, kAttentionMaxDynamicShared);
+  return dim3(static_cast<unsigned int>(std::min(wanted, gridCap)), static_cast<unsigned int>(threadsPerBlock),
+              static_cast<unsigned int>(sharedMem));
 }
 
 //DeclarableOpsTests3.invertPermutation_test1

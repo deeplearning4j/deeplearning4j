@@ -30,7 +30,7 @@ namespace platforms {
 
 //////////////////////////////////////////////////////////////////////////
 // Mirror Pad - pad with mirrored values
-PLATFORM_IMPL(mirror_pad, ENGINE_CPU) {
+PLATFORM_IMPL(mirror_pad, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto paddings = INPUT_VARIABLE(1);  // [rank, 2] - before and after padding for each dim
   auto output = OUTPUT_VARIABLE(0);
@@ -102,7 +102,7 @@ PLATFORM_IMPL(mirror_pad, ENGINE_CPU) {
 }
 
 //////////////////////////////////////////////////////////////////////////
-PLATFORM_CHECK(mirror_pad, ENGINE_CPU) {
+PLATFORM_CHECK(mirror_pad, ENGINE_ARM) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 

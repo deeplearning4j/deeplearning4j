@@ -34,7 +34,7 @@ namespace helpers {
 // ─── SiLU and Mul (SwiGLU) CUDA kernel ──────────────────────────────────────
 
 
-#if NOT_EXCLUDED(OP_swish_mul) || NOT_EXCLUDED(OP_silu_and_mul)
+#if NOT_EXCLUDED(OP_swish_mul) || NOT_EXCLUDED(OP_silu_and_mul) || NOT_EXCLUDED(OP_fused_rms_norm_swiglu)
 template <typename X, typename Y, typename Z>
 static SD_KERNEL void siluAndMulKernel(const X* gate, const Y* up, Z* output,
                                        const LongType* gateShape, const LongType* upShape,

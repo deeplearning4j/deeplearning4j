@@ -61,8 +61,14 @@ static void pagedAttentionForward_(
     PRAGMA_OMP_PARALLEL_FOR_COLLAPSE(2)
     for (int b = 0; b < batch; b++) {
         for (int h = 0; h < numHeads; h++) {
+            // Same contract as the CUDA reference: a context longer than the page table can
+            // address is clamped to it, and an empty context yields a zero output (never stale).
             int ctxLen = contextLens->e<int>(b);
-            if (ctxLen <= 0) continue;
+            if (ctxLen > maxBlocksPerSeq * blockSize) ctxLen = maxBlocksPerSeq * blockSize;
+            if (ctxLen <= 0) {
+                for (int d = 0; d < headDim; d++) output->p<T>(b, 0, h, d, static_cast<T>(0));
+                continue;
+            }
 
             int kvHead = (numKvHeads > 0 && numKvHeads < numHeads)
                 ? (h * numKvHeads / numHeads) : h;
@@ -162,6 +168,9 @@ static void pagedKvCacheAppend_(
 
         for (int t = 0; t < newLen; t++) {
             int pos = startPos + t;
+            // Same contract as the CUDA reference: a negative position addresses no slot
+            // (pos / blockSize truncates toward zero, so it would hit block 0 at a negative offset).
+            if (pos < 0) continue;
             int logicalBlock = pos / blockSize;
             int offsetInBlock = pos % blockSize;
 

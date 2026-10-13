@@ -18,15 +18,13 @@
  *  *****************************************************************************
  */
 
-//
-// OneDNN implementation of ReLU6: clamp(x, cutoff, 6)
-// Uses eltwise_clip with runtime alpha (lower bound) and fixed beta=6.0
-//
-
 #include <helpers/MKLDNNStream.h>
 #include <ops/declarable/OpRegistrator.h>
 #include <ops/declarable/PlatformHelper.h>
+#include <ops/declarable/platform/legacy_transform_edges.h>
 #include <system/platform_boilerplate.h>
+
+#include <limits>
 
 #include "mkldnnEltwise.h"
 
@@ -37,116 +35,86 @@ namespace ops {
 namespace platforms {
 
 //////////////////////////////////////////////////////////////////////
-static void relu6MKLDNN(NDArray* x, NDArray* z, float cutoff) {
-  dnnl::memory::dims shape = *x->getShapeAsFlatVector();
-
-  auto dataType = onednnUtils::toDnnlDataType(x->dataType());
-
-  dnnl::memory::desc x_mkl_md, x_user_md, z_mkl_md, z_user_md;
-
-  x_user_md = x_mkl_md = dnnl::memory::desc(shape, dataType, onednnUtils::getFormat(*x));
-  onednnUtils::setBlockStrides(*x, x_user_md);
-
-  z_user_md = z_mkl_md = dnnl::memory::desc(shape, dataType, onednnUtils::getFormat(*z));
-  onednnUtils::setBlockStrides(*z, z_user_md);
-
-  auto engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
-
-  // relu6: clamp(x, cutoff, 6.0)
-  dnnl::eltwise_forward::primitive_desc op_prim_desc(engine, dnnl::prop_kind::forward_inference,
-                                                      algorithm::eltwise_clip, x_mkl_md, z_mkl_md, cutoff, 6.0f);
-
-  std::unordered_map<int, dnnl::memory> args;
-  dnnl::stream stream(engine);
-
-  onednnUtils::loadDataToMklStream(*x, engine, stream, x_user_md, op_prim_desc.src_desc(), args[DNNL_ARG_SRC]);
-
-  auto z_user_mem =
-      onednnUtils::loadDataToMklStream(*z, engine, stream, z_user_md, op_prim_desc.dst_desc(), args[DNNL_ARG_DST]);
-
-  dnnl::eltwise_forward(op_prim_desc).execute(stream, args);
-
-  if (op_prim_desc.dst_desc() != z_user_mem.get_desc())
-    dnnl::reorder(args[DNNL_ARG_DST], z_user_mem).execute(stream, args[DNNL_ARG_DST], z_user_mem);
-
-  stream.wait();
+// relu6 (generic nn/activations/relu6.cpp): z = scalar::RELU6(x, cutoff): r = x < cutoff ? cutoff : x,
+// then r < 6 ? r : 6, with the required cutoff T_ARG(0) held in the input type. NaN gives 6.
+// Vendor: eltwise_clip(alpha = cutoff, beta = 6) = min(max(x, cutoff), 6) in f32, the same two
+// selections for any x that is neither NaN, zero nor subnormal (+-inf included): the JIT max returns
+// the cutoff for NaN (native 6) and the cutoff's sign for two zeros (native keeps -0), and subnormals
+// may be flushed, so those are recomputed natively. The CHECK admits only a cutoff exactly
+// representable in the storage type that the vendor compares exactly.
+template <typename T>
+static void relu6Fixup(NDArray& x, NDArray& z, T cutoff) {
+  legacyedges::fixupEdges<T>(
+      x, z,
+      [](T v) {
+        const float f = static_cast<float>(v);
+        return (f < 0.f ? -f : f) >= std::numeric_limits<float>::min();
+      },
+      [cutoff](T v) { return simdOps::RELU6<T, T, T>::op(v, cutoff, nullptr); });
 }
 
 PLATFORM_IMPL(relu6, ENGINE_ONEDNN) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 
-  const sd::LongType rank = input->rankOf();
-  REQUIRE_TRUE(rank <= 6, 0, "RELU6_MKLDNN OP: the rank of input must be less or equal 6, but got rank = %i instead !",
-               rank);
+  REQUIRE_TRUE(input->rankOf() <= 6, 0, "RELU6_MKLDNN OP: the rank of input must be <= 6, but got %i",
+               input->rankOf());
 
-  float cutoff = block.numT() > 0 ? static_cast<float>(T_ARG(0)) : 0.0f;
-
-  relu6MKLDNN(input, output, cutoff);
-
+  const double cutoff = T_ARG(0);
+  sd::onednnUtils::eltwiseFwdMKLDNN(input, output, dnnl::algorithm::eltwise_clip, static_cast<float>(cutoff), 6.f);
+  legacyedges::dispatchFloatStorage(input->dataType(), [&](auto tag) {
+    using T = decltype(tag);
+    relu6Fixup<T>(*input, *output, static_cast<T>(cutoff));
+  });
   return sd::Status::OK;
 }
 
+// The fix-up re-reads x after the primitive wrote z, so the CHECK proves fixupOperandsUsable;
+// in-place / aliased calls run native.
 PLATFORM_CHECK(relu6, ENGINE_ONEDNN) {
   auto x = INPUT_VARIABLE(0);
   auto z = OUTPUT_VARIABLE(0);
+  // The native op requires the cutoff; without it native reports the missing argument.
+  if (block.numT() < 1) return false;
+  const double cutoff = T_ARG(0);
 
   Requirements req("ONEDNN RELU6 OP");
   req.expectFalse(makeInfoVariable(x->isEmpty(), IS_EMPTY_MSG_INPUT), EXPECTED_FALSE) &&
       req.expectLess(makeInfoVariable(x->rankOf(), RANK_MSG_INPUT), 7) &&
       req.expectGreater(makeInfoVariable(x->rankOf(), RANK_MSG_INPUT), 0) &&
-      req.expectTrue(makeInfoVariable(onednnUtils::isSupportedEltwiseType(x->dataType()), TYPE_MSG_INPUT),
-                     "Must be FLOAT32, BFLOAT16, or HALF") &&
-      req.expectTrue(makeInfoVariable(onednnUtils::isSupportedEltwiseType(z->dataType()), TYPE_MSG_OUTPUT),
-                     "Must be FLOAT32, BFLOAT16, or HALF") &&
-      req.expectEq(makeInfoVariable(x->dataType(), TYPE_MSG_INPUT),
-                   makeInfoVariable(z->dataType(), TYPE_MSG_OUTPUT));
+      req.expectTrue(makeInfoVariable(sd::onednnUtils::isSupportedEltwiseType(x->dataType()), TYPE_MSG_INPUT),
+                     EXPECTED_TRUE) &&
+      req.expectTrue(makeInfoVariable(legacyedges::floatStorageFixupCompiled(x->dataType()), TYPE_MSG_INPUT),
+                     EXPECTED_TRUE) &&
+      req.expectEq(makeInfoVariable(z->dataType(), TYPE_MSG_OUTPUT), x->dataType()) &&
+      req.expectTrue(makeInfoVariable(legacyedges::exactInStorage(x->dataType(), cutoff), "cutoffExactInStorage"),
+                     EXPECTED_TRUE) &&
+      req.expectTrue(makeInfoVariable(legacyedges::vendorScalarUsable(static_cast<float>(cutoff)),
+                                      "cutoffNotNanNorSubnormal"),
+                     EXPECTED_TRUE) &&
+      req.expectTrue(makeInfoVariable(legacyedges::fixupOperandsUsable(x, z), "packedSameShapeNoOverlap"),
+                     EXPECTED_TRUE);
   req.logTheSuccess();
   return req;
 }
 
 //////////////////////////////////////////////////////////////////////
-static void relu6BpMKLDNN(NDArray* x, NDArray* dLdz, NDArray* dLdx, float cutoff) {
-  dnnl::memory::dims shape = *x->getShapeAsFlatVector();
-
-  auto dataType = onednnUtils::toDnnlDataType(x->dataType());
-
-  dnnl::memory::desc x_mkl_md, x_user_md, dLdx_mkl_md, dLdx_user_md, dLdz_mkl_md, dLdz_user_md;
-
-  x_user_md = x_mkl_md = dnnl::memory::desc(shape, dataType, onednnUtils::getFormat(*x));
-  onednnUtils::setBlockStrides(*x, x_user_md);
-
-  dLdz_user_md = dLdz_mkl_md = dnnl::memory::desc(shape, dataType, onednnUtils::getFormat(*dLdz));
-  onednnUtils::setBlockStrides(*dLdz, dLdz_user_md);
-
-  dLdx_user_md = dLdx_mkl_md = dnnl::memory::desc(shape, dataType, onednnUtils::getFormat(*dLdx));
-  onednnUtils::setBlockStrides(*dLdx, dLdx_user_md);
-
-  auto engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
-
-  std::unordered_map<int, dnnl::memory> args;
-  dnnl::stream stream(engine);
-
-  dnnl::eltwise_forward::primitive_desc op_ff_prim_desc(engine, dnnl::prop_kind::forward_training,
-                                                         algorithm::eltwise_clip, x_mkl_md, x_mkl_md, cutoff, 6.0f);
-
-  dnnl::eltwise_backward::primitive_desc op_prim_desc(engine, algorithm::eltwise_clip,
-                                                       dLdx_mkl_md, dLdz_mkl_md, x_mkl_md, cutoff, 6.0f, op_ff_prim_desc);
-
-  onednnUtils::loadDataToMklStream(*x, engine, stream, x_user_md, op_prim_desc.src_desc(), args[DNNL_ARG_SRC]);
-
-  onednnUtils::loadDataToMklStream(*dLdz, engine, stream, dLdz_user_md, op_prim_desc.diff_dst_desc(),
-                                   args[DNNL_ARG_DIFF_DST]);
-
-  auto dLdx_user_mem = onednnUtils::loadDataToMklStream(*dLdx, engine, stream, dLdx_user_md,
-                                                        op_prim_desc.diff_src_desc(), args[DNNL_ARG_DIFF_SRC]);
-
-  dnnl::eltwise_backward(op_prim_desc).execute(stream, args);
-
-  if (op_prim_desc.diff_src_desc() != dLdx_user_mem.get_desc())
-    dnnl::reorder(args[DNNL_ARG_DIFF_SRC], dLdx_user_mem).execute(stream, args[DNNL_ARG_DIFF_SRC], dLdx_user_mem);
-
-  stream.wait();
+// relu6_bp (helpers::relu6Derivative): dLdx = x > 0 && x < 6 ? dLdz : 0. The native gradient ignores
+// the forward cutoff, so the vendor runs at alpha 0 whatever T_ARG(0) holds.
+// Vendor: eltwise_clip backward from src: dLdz where 0 < x <= 6, else dLdz * 0. Trusted where
+// FLT_MIN <= x < 6 (the vendor selects dLdz; x == 6 passes the vendor mask but not native's) and dLdz
+// is neither NaN nor subnormal. Everything else -- where the vendor's dLdz * 0 is -0 or NaN instead
+// of the native +0, x == 6, subnormal or NaN x -- is recomputed natively.
+template <typename T>
+static void relu6BpFixup(NDArray& x, NDArray& dLdz, NDArray& dLdx) {
+  legacyedges::fixupEdgesBinary<T>(
+      x, dLdz, dLdx,
+      [](T xv, T yv) {
+        const float xf = static_cast<float>(xv);
+        return xf >= std::numeric_limits<float>::min() && xf < 6.f &&
+               legacyedges::vendorScalarUsable(static_cast<float>(yv));
+      },
+      [](T xv, T yv) { return xv > static_cast<T>(0.f) && xv < static_cast<T>(6.f) ? yv : static_cast<T>(0.f); });
 }
 
 PLATFORM_IMPL(relu6_bp, ENGINE_ONEDNN) {
@@ -154,16 +122,14 @@ PLATFORM_IMPL(relu6_bp, ENGINE_ONEDNN) {
   auto dLdz = INPUT_VARIABLE(1);
   auto dLdx = OUTPUT_VARIABLE(0);
 
-  const sd::LongType rank = input->rankOf();
-  const sd::LongType dLdzRank = dLdz->rankOf();
+  REQUIRE_TRUE(input->rankOf() <= 6, 0, "RELU6_BP_MKLDNN OP: the rank of input must be <= 6, but got %i",
+               input->rankOf());
 
-  REQUIRE_TRUE(rank <= 6 && dLdzRank <= 6, 0,
-               "RELU6_BP_MKLDNN OP: the rank of input and dLdz must be less or equal 6");
-
-  float cutoff = block.numT() > 0 ? static_cast<float>(T_ARG(0)) : 0.0f;
-
-  relu6BpMKLDNN(input, dLdz, dLdx, cutoff);
-
+  sd::onednnUtils::eltwiseBpMKLDNN(input, dLdz, dLdx, dnnl::algorithm::eltwise_clip, 0.f, 6.f);
+  legacyedges::dispatchFloatStorage(input->dataType(), [&](auto tag) {
+    using T = decltype(tag);
+    relu6BpFixup<T>(*input, *dLdz, *dLdx);
+  });
   return sd::Status::OK;
 }
 
@@ -174,19 +140,16 @@ PLATFORM_CHECK(relu6_bp, ENGINE_ONEDNN) {
 
   Requirements req("ONEDNN RELU6 BP OP");
   req.expectFalse(makeInfoVariable(x->isEmpty(), IS_EMPTY_MSG_INPUT0), EXPECTED_FALSE) &&
-      req.expectFalse(makeInfoVariable(dLdz->isEmpty(), IS_EMPTY_MSG_INPUT1), EXPECTED_FALSE) &&
       req.expectLess(makeInfoVariable(x->rankOf(), RANK_MSG_INPUT0), 7) &&
       req.expectGreater(makeInfoVariable(x->rankOf(), RANK_MSG_INPUT0), 0) &&
-      req.expectTrue(makeInfoVariable(onednnUtils::isSupportedEltwiseType(x->dataType()), TYPE_MSG_INPUT0),
-                     "Must be FLOAT32, BFLOAT16, or HALF") &&
-      req.expectTrue(makeInfoVariable(onednnUtils::isSupportedEltwiseType(dLdz->dataType()), TYPE_MSG_INPUT1),
-                     "Must be FLOAT32, BFLOAT16, or HALF") &&
-      req.expectTrue(makeInfoVariable(onednnUtils::isSupportedEltwiseType(dLdx->dataType()), TYPE_MSG_OUTPUT),
-                     "Must be FLOAT32, BFLOAT16, or HALF") &&
-      req.expectEq(makeInfoVariable(x->dataType(), TYPE_MSG_INPUT0),
-                   makeInfoVariable(dLdz->dataType(), TYPE_MSG_INPUT1)) &&
-      req.expectEq(makeInfoVariable(x->dataType(), TYPE_MSG_INPUT0),
-                   makeInfoVariable(dLdx->dataType(), TYPE_MSG_OUTPUT));
+      req.expectTrue(makeInfoVariable(sd::onednnUtils::isSupportedEltwiseType(x->dataType()), TYPE_MSG_INPUT0),
+                     EXPECTED_TRUE) &&
+      req.expectTrue(makeInfoVariable(legacyedges::floatStorageFixupCompiled(x->dataType()), TYPE_MSG_INPUT0),
+                     EXPECTED_TRUE) &&
+      req.expectTrue(makeInfoVariable(legacyedges::fixupOperandsUsable(x, dLdx), "inputPackedSameShapeNoOverlap"),
+                     EXPECTED_TRUE) &&
+      req.expectTrue(makeInfoVariable(legacyedges::fixupOperandsUsable(dLdz, dLdx), "gradPackedSameShapeNoOverlap"),
+                     EXPECTED_TRUE);
   req.logTheSuccess();
   return req;
 }

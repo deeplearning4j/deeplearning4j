@@ -37,6 +37,7 @@ public final class ChatGenerationResult {
     private final List<ChatTemplate.OutputBlock> outputBlocks;
     private final List<ChatTemplate.ToolCall> toolCalls;
     private final List<String> parseErrors;
+    private final GenerationResult generation;
 
     public ChatGenerationResult(String rawText, List<ChatTemplate.Tool> tools) {
         ToolCallParser.ParseResult parsed = ToolCallParser.parse(rawText, tools);
@@ -46,6 +47,7 @@ public final class ChatGenerationResult {
         this.outputBlocks = List.of();
         this.toolCalls = parsed.getToolCalls();
         this.parseErrors = parsed.getErrors();
+        this.generation = null;
     }
 
     public ChatGenerationResult(String rawText, List<ChatTemplate.Tool> tools,
@@ -59,6 +61,7 @@ public final class ChatGenerationResult {
         this.outputBlocks = List.of();
         this.toolCalls = parsed.getToolCalls();
         this.parseErrors = parsed.getErrors();
+        this.generation = null;
     }
 
     public ChatGenerationResult(String rawText, String content,
@@ -87,12 +90,28 @@ public final class ChatGenerationResult {
         this.outputBlocks = outputBlocks == null ? List.of() : List.copyOf(outputBlocks);
         this.toolCalls = toolCalls == null ? List.of() : List.copyOf(toolCalls);
         this.parseErrors = parseErrors == null ? List.of() : List.copyOf(parseErrors);
+        this.generation = null;
     }
 
     public ChatGenerationResult(String rawText, ChatTemplate.AssistantOutput normalized,
                                 List<ChatTemplate.Tool> tools,
                                 ChatTemplate.ToolCallFormat format,
                                 ChatTemplate.ToolChoice toolChoice) {
+        this(rawText, normalized, tools, format, toolChoice, null);
+    }
+
+    /**
+     * Overload carrying the underlying {@link GenerationResult} alongside the parsed chat
+     * output, so chat callers (e.g. {@link GenerationPipeline#generateChat}) do not lose
+     * token count, tok/s, first-token latency, and token ids that the pipeline already
+     * computed. {@code generation} is {@code null} when no live generation backs this result,
+     * e.g. {@link GenerationPipeline#parseChatOutput} replays an already-generated string.
+     */
+    public ChatGenerationResult(String rawText, ChatTemplate.AssistantOutput normalized,
+                                List<ChatTemplate.Tool> tools,
+                                ChatTemplate.ToolCallFormat format,
+                                ChatTemplate.ToolChoice toolChoice,
+                                GenerationResult generation) {
         List<String> protocolErrors = normalized == null
                 ? List.of("model output normalization failed") : normalized.getErrors();
         ToolCallParser.ParseResult parsed;
@@ -112,6 +131,7 @@ public final class ChatGenerationResult {
         this.outputBlocks = normalized == null ? List.of() : normalized.getOutputBlocks();
         this.toolCalls = parsed.getToolCalls();
         this.parseErrors = List.copyOf(errors);
+        this.generation = generation;
     }
 
     public String getRawText() {
@@ -128,6 +148,16 @@ public final class ChatGenerationResult {
 
     public String getReasoningContent() {
         return reasoningContent;
+    }
+
+    /**
+     * The underlying {@link GenerationResult} this chat turn was parsed from, carrying
+     * token count, tok/s, first-token latency, finish reason, and generated token ids.
+     * {@code null} when this result was built from an already-generated string with no
+     * live generation backing it (e.g. {@link GenerationPipeline#parseChatOutput}).
+     */
+    public GenerationResult getGeneration() {
+        return generation;
     }
 
     /** Every template-declared model output block in emitted closing order. */

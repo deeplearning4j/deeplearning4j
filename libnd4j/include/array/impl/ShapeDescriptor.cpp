@@ -21,6 +21,7 @@
 //  @author AbdelRauf
 
 #include <array/ShapeDescriptor.h>
+#include <system/common.h>
 #include <helpers/ShapeBuilders.h>
 #include <helpers/shape.h>
 #include <helpers/ModularHasher.h>
@@ -110,6 +111,7 @@ ShapeDescriptor::ShapeDescriptor(const DataType type, const char order, const Lo
   try {
     this->st.load_here();
   } catch (...) {
+    safeSetErrorContext(1, "ShapeDescriptor: capturing an allocation stack trace failed with an unknown exception");
     // Stack trace capture failed - st will remain empty (size() == 0)
   }
 #else
@@ -169,6 +171,7 @@ ShapeDescriptor::ShapeDescriptor(const DataType type, const char order, const Lo
   try {
     this->st.load_here();
   } catch (...) {
+    safeSetErrorContext(1, "ShapeDescriptor: capturing an allocation stack trace failed with an unknown exception");
     // Stack trace capture failed - st will remain empty (size() == 0)
   }
 #else
@@ -221,6 +224,7 @@ ShapeDescriptor::ShapeDescriptor(const DataType type, const char order, const st
   try {
     this->st.load_here();
   } catch (...) {
+    safeSetErrorContext(1, "ShapeDescriptor: capturing an allocation stack trace failed with an unknown exception");
     // Stack trace capture failed - st will remain empty (size() == 0)
   }
 #else
@@ -244,6 +248,7 @@ ShapeDescriptor::ShapeDescriptor(const DataType type, const char order, const st
   try {
     this->st.load_here();
   } catch (...) {
+    safeSetErrorContext(1, "ShapeDescriptor: capturing an allocation stack trace failed with an unknown exception");
     // Stack trace capture failed - st will remain empty (size() == 0)
   }
 #else
@@ -267,6 +272,7 @@ ShapeDescriptor::ShapeDescriptor(const DataType type, const LongType length)
   try {
     this->st.load_here();
   } catch (...) {
+    safeSetErrorContext(1, "ShapeDescriptor: capturing an allocation stack trace failed with an unknown exception");
     // Stack trace capture failed - st will remain empty (size() == 0)
   }
 #else
@@ -421,6 +427,7 @@ ShapeDescriptor::ShapeDescriptor(const LongType *shapeInfo, bool validateDataTyp
   try {
     this->st.load_here();
   } catch (...) {
+    safeSetErrorContext(1, "ShapeDescriptor: capturing an allocation stack trace failed with an unknown exception");
     // Stack trace capture failed - st will remain empty (size() == 0)
   }
 #else
@@ -454,6 +461,7 @@ ShapeDescriptor::ShapeDescriptor(const LongType *shapeInfo, const DataType dtype
   try {
     this->st.load_here();
   } catch (...) {
+    safeSetErrorContext(1, "ShapeDescriptor: capturing an allocation stack trace failed with an unknown exception");
     // Stack trace capture failed - st will remain empty (size() == 0)
   }
 #else
@@ -474,6 +482,7 @@ ShapeDescriptor::ShapeDescriptor(const LongType *shapeInfo, const LongType *dtyp
   try {
     this->st.load_here();
   } catch (...) {
+    safeSetErrorContext(1, "ShapeDescriptor: capturing an allocation stack trace failed with an unknown exception");
     // Stack trace capture failed - st will remain empty (size() == 0)
   }
 #else
@@ -497,6 +506,7 @@ ShapeDescriptor::ShapeDescriptor(const LongType *shapeInfo, const LongType *dtyp
   try {
     this->st.load_here();
   } catch (...) {
+    safeSetErrorContext(1, "ShapeDescriptor: capturing an allocation stack trace failed with an unknown exception");
     // Stack trace capture failed - st will remain empty (size() == 0)
   }
 #else
@@ -559,6 +569,7 @@ void ShapeDescriptor::collectStoreStackTrace() {
   try {
     this->storeStackTrace.load_here(32);
   } catch (...) {
+    safeSetErrorContext(1, "ShapeDescriptor: capturing a stored allocation stack trace failed with an unknown exception");
     // Stack trace capture failed - storeStackTrace will remain empty (size() == 0)
   }
 #else
@@ -674,6 +685,7 @@ ShapeDescriptor::ShapeDescriptor(const ShapeDescriptor &other) {
   try {
     this->st.load_here();
   } catch (...) {
+    safeSetErrorContext(1, "ShapeDescriptor: capturing an allocation stack trace failed with an unknown exception");
     // Stack trace capture failed - st will remain empty (size() == 0)
   }
 #else
@@ -697,6 +709,7 @@ ShapeDescriptor::ShapeDescriptor(const DataType type, const char order, const st
   try {
     this->st.load_here();
   } catch (...) {
+    safeSetErrorContext(1, "ShapeDescriptor: capturing an allocation stack trace failed with an unknown exception");
     // Stack trace capture failed - st will remain empty (size() == 0)
   }
 #else

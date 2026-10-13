@@ -18,6 +18,7 @@
 
 #include <cuda_runtime.h>
 #include <helpers/DebugHelper.h>
+#include <helpers/PointersManager.h>
 #include <array/NDArray.h>
 #include <math/templatemath.h>
 #include <memory/cuda/CudaMemoryPool.h>
@@ -666,29 +667,23 @@ static void launchGatedDeltaRuleChunked(
     LongType bS0, LongType bS1, LongType bS2,
     LongType gS0, LongType gS1, LongType gS2,
     LongType oS0, LongType oS1, LongType oS2, LongType oS3,
-    cudaStream_t stream)
+    cudaStream_t stream,
+    PointersManager& manager)
 {
     using AccT = typename simdOps::AggregateType<T>::type;
     const LongType nC = (L + GDN_CHUNK - 1) / GDN_CHUNK;
 
-    // Allocate intermediate device buffers via cudaMallocAsync on stream
-    // (no CudaMemoryPool API that takes a stream — use cudaMallocAsync which is capture-safe
-    //  in eager mode; prefill runs pre-freeze so capture safety is not required here)
-    int deviceId = sd::AffinityManager::currentDeviceId();
+    // Intermediate scratch: stream-ordered allocations on the launch stream (capture workspace
+    // under capture), released when the caller's manager leaves scope.
     const LongType scratch_elems_k = B * H * nC * GDN_CHUNK * Dk;
     const LongType scratch_elems_v = B * H * nC * GDN_CHUNK * Dv;
     const LongType scratch_elems_c = B * H * nC * GDN_CHUNK;  // lcg
 
-    AccT* d_Kt   = reinterpret_cast<AccT*>(
-        sd::memory::CudaMemoryPool::getInstance().allocate(scratch_elems_k * sizeof(AccT), deviceId, stream));
-    AccT* d_U0   = reinterpret_cast<AccT*>(
-        sd::memory::CudaMemoryPool::getInstance().allocate(scratch_elems_v * sizeof(AccT), deviceId, stream));
-    AccT* d_MU0  = reinterpret_cast<AccT*>(
-        sd::memory::CudaMemoryPool::getInstance().allocate(scratch_elems_v * sizeof(AccT), deviceId, stream));
-    AccT* d_Qeff = reinterpret_cast<AccT*>(
-        sd::memory::CudaMemoryPool::getInstance().allocate(scratch_elems_k * sizeof(AccT), deviceId, stream));
-    AccT* d_lcg  = reinterpret_cast<AccT*>(
-        sd::memory::CudaMemoryPool::getInstance().allocate(scratch_elems_c * sizeof(AccT), deviceId, stream));
+    AccT* d_Kt   = reinterpret_cast<AccT*>(manager.allocateDevMem(scratch_elems_k * sizeof(AccT)));
+    AccT* d_U0   = reinterpret_cast<AccT*>(manager.allocateDevMem(scratch_elems_v * sizeof(AccT)));
+    AccT* d_MU0  = reinterpret_cast<AccT*>(manager.allocateDevMem(scratch_elems_v * sizeof(AccT)));
+    AccT* d_Qeff = reinterpret_cast<AccT*>(manager.allocateDevMem(scratch_elems_k * sizeof(AccT)));
+    AccT* d_lcg  = reinterpret_cast<AccT*>(manager.allocateDevMem(scratch_elems_c * sizeof(AccT)));
 
     // Kernel A: (nC, B*H, 1) blocks, 256 threads each
     // Shared memory: 4*C + C*(C+1) + 2*C*36  (lcg,bet,eg,bg = 4C; As = C*(C+1); kst,qst = 2*C*36)
@@ -734,12 +729,6 @@ static void launchGatedDeltaRuleChunked(
         kS0, kS1, kS2, kS3,
         oS0, oS1, oS2, oS3);
     DebugHelper::checkGlobalErrorCode("gdnChunkScanKernel failed");
-
-    sd::memory::CudaMemoryPool::getInstance().free(d_Kt,   deviceId, stream);
-    sd::memory::CudaMemoryPool::getInstance().free(d_U0,   deviceId, stream);
-    sd::memory::CudaMemoryPool::getInstance().free(d_MU0,  deviceId, stream);
-    sd::memory::CudaMemoryPool::getInstance().free(d_Qeff, deviceId, stream);
-    sd::memory::CudaMemoryPool::getInstance().free(d_lcg,  deviceId, stream);
 }
 
 template <typename T>
@@ -779,11 +768,12 @@ static void gatedDeltaRuleFromArrays(
         // execution on their existing promoted scratch contracts.
         directState = actualLen != nullptr && denseStateOut && compatibleStateIn;
     }
+    // Promoted state scratch and chunked-path scratch: stream-ordered on the launch stream,
+    // released when the manager leaves scope.
+    PointersManager manager(context, "gatedDeltaRule");
     AccT* workingState = directState
         ? reinterpret_cast<AccT*>(stateOut->specialBuffer())
-        : reinterpret_cast<AccT*>(
-            sd::memory::CudaMemoryPool::getInstance().allocate(
-                stateBytes, deviceId, *stream));
+        : reinterpret_cast<AccT*>(manager.allocateDevMem(stateBytes));
     if (workingState == nullptr) {
         THROW_EXCEPTION("gatedDeltaRule: recurrent state allocation failed");
     }
@@ -802,13 +792,11 @@ static void gatedDeltaRuleFromArrays(
     if (gdrPreCheck && L <= 16) {
         // NEVER sync a stream that is capturing a CUDA graph — the sync invalidates
         // the capture and fails the whole plan execution (status 50 KERNEL_FAILURE).
-        cudaStreamCaptureStatus captureStatus = cudaStreamCaptureStatusNone;
-        cudaStreamIsCapturing(*stream, &captureStatus);
-        if (captureStatus != cudaStreamCaptureStatusNone) {
+        if (DebugHelper::inGraphCapture(stream)) {
             fprintf(stderr, "[GDR-PRECHECK] call=%llu L=%lld SKIP: stream capturing\n",
                     gdrCallId, (long long)L);
         } else {
-        cudaStreamSynchronize(*stream);
+        DebugHelper::syncForHostRead(stream, "gatedDeltaRule: GDR_PRECHECK input scan");
         auto scanArr = [](const char* name, NDArray* a) -> std::string {
             if (a == nullptr) return name + std::string("=null");
             const LongType n = a->lengthOf();
@@ -844,7 +832,12 @@ static void gatedDeltaRuleFromArrays(
             DebugHelper::checkGlobalErrorCode("gatedDeltaRule state initialization failed");
         }
     } else {
-        cudaMemsetAsync(workingState, 0, stateElems * sizeof(AccT), *stream);
+        auto zeroStatus = sd::memory::CudaMemoryPool::memsetAsync(workingState, 0, stateElems * sizeof(AccT), *stream);
+        if (zeroStatus != cudaSuccess) {
+            std::string msg = std::string("gatedDeltaRule: zeroing the recurrent state failed: ") +
+                              cudaGetErrorString(zeroStatus);
+            THROW_EXCEPTION(msg.c_str());
+        }
     }
 
     const size_t chunkIntraSharedMemory =
@@ -904,9 +897,7 @@ static void gatedDeltaRuleFromArrays(
     }
 
     if (useChunked) {
-        AccT* workingStateOut = reinterpret_cast<AccT*>(
-            sd::memory::CudaMemoryPool::getInstance().allocate(
-                stateElems * sizeof(AccT), deviceId, *stream));
+        AccT* workingStateOut = reinterpret_cast<AccT*>(manager.allocateDevMem(stateElems * sizeof(AccT)));
 
         launchGatedDeltaRuleChunked<T>(
             reinterpret_cast<const T*>(Q->specialBuffer()),
@@ -923,13 +914,11 @@ static void gatedDeltaRuleFromArrays(
             beta->strideAt(0), beta->strideAt(1), beta->strideAt(2),
             gate->strideAt(0), gate->strideAt(1), gate->strideAt(2),
             output->strideAt(0), output->strideAt(1), output->strideAt(2), output->strideAt(3),
-            *stream);
+            *stream, manager);
 
         int copyBlocks = (stateElems + 255) / 256;
         convertStateKernel<AccT, T><<<copyBlocks, 256, 0, *stream>>>(
             workingStateOut, reinterpret_cast<T*>(stateOut->specialBuffer()), stateElems);
-
-        sd::memory::CudaMemoryPool::getInstance().free(workingStateOut, deviceId, *stream);
     } else {
         launchGatedDeltaRule<T>(
             reinterpret_cast<const T*>(Q->specialBuffer()),
@@ -958,13 +947,10 @@ static void gatedDeltaRuleFromArrays(
         }
     }
 
-    if (!directState) {
-        sd::memory::CudaMemoryPool::getInstance().free(workingState, deviceId, *stream);
-    }
     DebugHelper::checkGlobalErrorCode("gatedDeltaRule state write-back failed");
 
     // GDR_POSTCHECK: env-gated (ND4J_GDR_POSTCHECK=1) immediate post-call verification.
-    // ONE cudaStreamSynchronize then a finite scan of output + stateOut. This pins down
+    // ONE stream-scoped host wait (syncForHostRead) then a finite scan of output + stateOut. This pins down
     // WHEN slot 460 becomes garbage: if the scan right here reports non-finite values,
     // the GDR execution itself produced them (kernel/harness bug despite good inputs);
     // if it reports finite, something AFTER the call overwrote the buffers (post-call
@@ -974,15 +960,13 @@ static void gatedDeltaRuleFromArrays(
         return e != nullptr && e[0] == '1';
     }();
     if (gdrPostCheck && L > 1) {
-        cudaStreamCaptureStatus captureStatus = cudaStreamCaptureStatusNone;
-        cudaStreamIsCapturing(*stream, &captureStatus);
-        if (captureStatus != cudaStreamCaptureStatusNone) {
+        if (DebugHelper::inGraphCapture(stream)) {
             fprintf(stderr, "[GDR-POSTCHECK] call=%llu L=%lld SKIP: stream capturing\n",
                     gdrCallId, (long long)L);
         } else {
-        cudaError_t syncErr = cudaStreamSynchronize(*stream);
+        // Throws with the stream error as its cause if the GDR execution failed.
+        DebugHelper::syncForHostRead(stream, "gatedDeltaRule: GDR_POSTCHECK output scan");
         const auto L_ = static_cast<LongType>(L);
-        (void)syncErr;
         const auto outElems = output->lengthOf();
         unsigned long long outNan = 0, outInf = 0, stNan = 0, stInf = 0;
         double outMin = 0.0, outMax = 0.0;
@@ -1002,10 +986,10 @@ static void gatedDeltaRuleFromArrays(
         }
         fprintf(stderr,
                 "[GDR-POSTCHECK] call=%llu L=%lld out=%p(%lld elems) outNan=%llu outInf=%llu "
-                "min=%.6g max=%.6g | sOut=%p stNan=%llu stInf=%llu syncErr=%d\n",
+                "min=%.6g max=%.6g | sOut=%p stNan=%llu stInf=%llu\n",
                 gdrCallId, (long long)L_, (void*)output->specialBuffer(), (long long)outElems,
                 outNan, outInf, outMin, outMax,
-                (void*)stateOut->specialBuffer(), stNan, stInf, (int)syncErr);
+                (void*)stateOut->specialBuffer(), stNan, stInf);
         if (outNan || outInf || stNan || stInf) {
             fprintf(stderr,
                     "[GDR-POSTCHECK] *** NON-FINITE DETECTED AT GDR OUTPUT — GDR produced the garbage itself ***\n");

@@ -56,9 +56,6 @@ public class CpuWorkspaceManager extends BasicWorkspaceManager {
 
         backingMap.get().put(workspace.getId(), workspace);
 
-        if (Nd4j.getWorkspaceManager().getDebugMode() != DebugMode.BYPASS_EVERYTHING)
-            pickReference(workspace);
-
         return workspace;
     }
 
@@ -69,9 +66,6 @@ public class CpuWorkspaceManager extends BasicWorkspaceManager {
         MemoryWorkspace workspace = newWorkspace(defaultConfiguration);
 
         backingMap.get().put(workspace.getId(), workspace);
-
-        if (Nd4j.getWorkspaceManager().getDebugMode() != DebugMode.BYPASS_EVERYTHING)
-            pickReference(workspace);
 
         return workspace;
     }
@@ -84,9 +78,6 @@ public class CpuWorkspaceManager extends BasicWorkspaceManager {
 
         backingMap.get().put(id, workspace);
 
-        if (Nd4j.getWorkspaceManager().getDebugMode() != DebugMode.BYPASS_EVERYTHING)
-            pickReference(workspace);
-
         return workspace;
     }
 
@@ -97,9 +88,6 @@ public class CpuWorkspaceManager extends BasicWorkspaceManager {
         MemoryWorkspace workspace = newWorkspace(configuration, id, deviceId);
 
         backingMap.get().put(id, workspace);
-
-        if (Nd4j.getWorkspaceManager().getDebugMode() != DebugMode.BYPASS_EVERYTHING)
-            pickReference(workspace);
 
         return workspace;
     }
@@ -112,16 +100,18 @@ public class CpuWorkspaceManager extends BasicWorkspaceManager {
         if (workspace == null) {
             workspace = newWorkspace(configuration, id);
             backingMap.get().put(id, workspace);
-
-            if (Nd4j.getWorkspaceManager().getDebugMode() != DebugMode.BYPASS_EVERYTHING)
-                pickReference(workspace);
         }
 
         return workspace;
     }
 
+    /**
+     * No-op: {@link CpuWorkspace} registers itself with the deallocator service in
+     * its constructor. Registering it here as well gave every manager-created
+     * workspace two deallocators for the same memory, which could run concurrently
+     * and free it twice.
+     */
     @Override
     protected void pickReference(MemoryWorkspace w) {
-        Nd4j.getDeallocatorService().pickObject(w);
     }
 }

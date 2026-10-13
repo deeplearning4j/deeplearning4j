@@ -85,7 +85,26 @@ enum class ExprOp : uint8_t {
   SELECT,
   // Round to the op's declared storage dtype, then return to compute dtype.
   // This is a semantic conversion barrier, not round-to-integer arithmetic.
-  STORAGE_ROUND
+  STORAGE_ROUND,
+  // unary, appended after STORAGE_ROUND so existing ordinals stay stable.
+  // True e^x - 1 / log(1 + x) (no cancellation near 0); interpreters must
+  // lower them to an accurate primitive, never exp(x) - 1 / log(1 + x).
+  EXPM1,
+  LOG1P,
+  // ADR-0123 I2 primitives. Append only: the published 0..34 ordinals are stable.
+  ERFC,
+  ATAN2,
+  FMOD,  // Dividend-sign floating remainder, not floor modulus.
+  RINT,  // Round to nearest, ties to even; distinct from ROUND.
+  ASIN,
+  ACOS,
+  ATAN,
+  SINH,
+  COSH,
+  ASINH,
+  ACOSH,
+  ATANH,
+  TRUNC  // Truncate toward zero; distinct from STORAGE_ROUND.
 };
 
 int exprOpArity(ExprOp op);
@@ -186,6 +205,8 @@ Expr operator>=(Expr a, double b);
 // ── named math helpers ──────────────────────────────────────────────────────
 Expr exp(Expr x);
 Expr log(Expr x);
+Expr expm1(Expr x);               // raw e^x - 1 primitive (see sdExpm1)
+Expr log1p(Expr x);               // raw log(1 + x) primitive (see sdLog1p)
 Expr sqrt(Expr x);
 Expr tanh(Expr x);
 Expr sin(Expr x);
@@ -210,14 +231,40 @@ Expr logicalNot(Expr a);
 Expr select(Expr cond, Expr onTrue, Expr onFalse);
 
 // ── composite helpers (expand into primitive nodes) ─────────────────────────
-Expr sigmoid(Expr x);              // 1 / (1 + exp(-x))
+// Native sd::math contracts (math/templatemath.h):
+//   sdExp   = exp(clamp(x, -88, 88))                       (sd_exp)
+//   sdExpm1 = expm1(clamp(x, -88, 88))                     (sd_expm1)
+//   sdLog1p = x == -1 ? log(SD_EPSILON) : log1p(x)         (sd_log1p; the pole
+//             is sd_log(0), which substitutes SD_EPSILON for the zero)
+//   sdMax   = a > b ? a : b                                (sd_max)
+//   sdMin   = a < b ? a : b                                (sd_min)
+// MIN / MAX nodes propagate NaN and order -0 < +0; sd_max / sd_min return b
+// for a NaN in either compare and keep the operand order on +-0 ties. Native
+// pairwise, scalar-threshold and clip ops are these selects, not MIN / MAX.
+Expr sdExp(Expr x);
+Expr sdExpm1(Expr x);
+Expr sdLog1p(Expr x);
+Expr sdMax(Expr a, Expr b);
+Expr sdMin(Expr a, Expr b);
+Expr sigmoid(Expr x);              // 1 / (1 + sdExp(-x))
 Expr silu(Expr x);                 // x * sigmoid(x)
-Expr relu(Expr x);                 // max(x, 0)
-Expr softplus(Expr x);             // log(1 + exp(x))
-Expr mish(Expr x);                 // x * tanh(softplus(x))
+Expr relu(Expr x);                 // x < 0 ? 0 : x (scalar::RELU, threshold 0)
+// sd_softplus<T, T>: max(x, 0) + sdLog1p(sdExp(-|x|)), with the native
+// storage-type rounding of each T-typed intermediate (identity for F32/F64).
+Expr softplus(Expr x);
+// sd_tanh<T, T> with its own pow formula, T-rounded like native. The FLOAT32
+// specialization (copysign form, -0 -> -0) and the generic HALF / BFLOAT16 /
+// DOUBLE form (-0 -> +0) are told apart through STORAGE_ROUND. This is not the
+// TANH node, which interpreters lower to their own tanh.
+Expr sdTanh(Expr x);
+// Mish: x * sd_tanh(softplus(x)) using sd_tanh's own pow formula (exact on
+// softplus's non-negative range), T-rounded like native Mish. Not the TANH node.
+Expr mish(Expr x);
 Expr clamp(Expr x, Expr lo, Expr hi);
 Expr clamp(Expr x, double lo, double hi);
-Expr hardSigmoid(Expr x);          // clamp(0.2 * x + 0.5, 0, 1)
+// HardSigmoid (ops.h): sd_min(1, sd_max(0, 0.2 * x + 0.5)), each T-typed
+// product/sum rounded to storage (identity for F32/F64).
+Expr hardSigmoid(Expr x);
 
 }  // namespace kernelspec
 }  // namespace sd
