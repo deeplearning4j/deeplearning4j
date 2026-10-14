@@ -271,7 +271,7 @@ A target is a `TargetInfo`, a `LegalizationTable`, an IR family, and a toolchain
 
 For expression and reduction ops the table is **generated** from the spec plus `TargetInfo`. Hand entries exist only for `CUSTOM` recipes.
 
-**Generation is build-time from I13 onward** (ADR-0125 §1.5). The generator consumes immutable authored-contract snapshots and this build's admitted backend facts, then emits constructor-free immutable rows through canonical build dependencies. Existing `HAVE_*`/`SD_*` facts supply backend admission metadata. There is no process-init stand-in, even in observe-only mode. I14 compares the actual generated artifact with test-only regeneration; Phase 2 activates admission consumers rather than moving generation out of startup.
+**Generation is build-time from I13 onward** (ADR-0137 §1.5). The generator consumes immutable authored-contract snapshots and this build's admitted backend facts, then emits constructor-free immutable rows through canonical build dependencies. Existing `HAVE_*`/`SD_*` facts supply backend admission metadata. There is no process-init stand-in, even in observe-only mode. I14 compares the actual generated artifact with test-only regeneration; Phase 2 activates admission consumers rather than moving generation out of startup.
 
 **Admission and compile read the same table, so "admitted means it compiles" holds by construction.** That closes Phase 0 #2 structurally, not by patching NVRTC/PTX.
 
@@ -335,12 +335,12 @@ Each compiled unit declares a **guard set**: the binding facts it baked.
 #### 0.6 Linking and relocation
 
 - **Linking is DSP's job.** Compiled units and gaps are stitched into the replay schedule: islands, gaps, merged captures (`buildCompositeReplaySchedule`).
-- **Partitioning has two stages, and only the first is shared** (ADR-0127 §4).
+- **Partitioning has two stages, and only the first is shared** (ADR-0139 §4).
   - *Stage 1, island boundaries.* `IslandCapturePolicy::partition()` (`IslandCapturePolicy.h:197`, `impl/IslandCapturePolicy.cpp:72-137`) is backend-neutral. It has CUDA, ROCm and Metal profiles (`forMetal()` is undocumented). It becomes the one stage-1 boundary pass every replay engine uses.
   - *Stage 2, merging.* Merging captures across capture-safe gaps is CUDA-only and stays backend-owned. That is `gpubackend.cu:5352-~5910`, gated by `isGapRangeCaptureSafe` at `:1693`, with `mergedGroupId` assigned at `:5665`, `:5783-5790` and `:5850`.
   - *Current state.* `partition()` has no production callers. The HIP scaffold that once called it was removed under Phase 0 #11. CUDA's boundaries come from `TritonGraphBackend::getGapSlots` via `buildCompositeReplaySchedule` (`gpubackend.cu:1801-1908`). `tests_cpu/layers_tests/IslandCapturePolicyTests.cpp` copies the implementation inline (`:132-188`) instead of linking it, so it does not test production code; fixing that is the first step.
   - *Wiring order.* Vulkan/Metal come first and CUDA last. CUDA moves only after its stage-1 boundaries match today's Triton island/gap split exactly and the 250-token benchmark gate passes. Triton's split is the reference behaviour.
-- **Replay classes are relocation models.** ADR-0125's `ReplayClass` plus ADR-0127 §4's `DriftRecovery` is the one definition, and both live in `graph/lowering/TargetInfo.h`. The shorthand below names their combinations:
+- **Replay classes are relocation models.** ADR-0137's `ReplayClass` plus ADR-0139 §4's `DriftRecovery` is the one definition, and both live in `graph/lowering/TargetInfo.h`. The shorthand below names their combinations:
 
 | Shorthand | `ReplayClass` | `DriftRecovery` | Relocation model |
 |---|---|---|---|
@@ -360,25 +360,25 @@ The class is a property of the target plus the schedule, declared at codegen, ne
 | Op math | `KernelSpec` / `ExprGraph` | Nothing for expression ops; structural recipes |
 | Admission | Generated legalization table | `TargetInfo` facts, `CUSTOM` entries |
 | Fusion and grouping | Grouping algorithm, alias legality | Cost model and limits (Triton sections, Vulkan one dispatch per op) |
-| Emission | The `ExprGraph` DSL itself, one definition per op, and the translation contract (total-or-reject, ADR-0125 §1.6) | Its own translator from the DSL into its emitter dialect, plus precision primitives |
+| Emission | The `ExprGraph` DSL itself, one definition per op, and the translation contract (total-or-reject, ADR-0137 §1.6) | Its own translator from the DSL into its emitter dialect, plus precision primitives |
 | Codegen | — | Toolchain |
 | Cache | `ArtifactStore` tiers and locks | Artifact format |
 | ABI and coherence | `BindingTable`, prepare/register | Memory-space mapping |
 | Replay | Address hash, staging, write-back, generations | Relocation class |
 
-There is no shared interpreter class. Emission is **N independent, backend-owned translators from one shared `ExprGraph` DSL** (ADR-0125 §1.6). Duplication is removed by sharing the definition, not the translation code. `StableHloKernelExprEmitter` is the reference shape: its own class, its own target syntax, and an explicit rejection of any node it cannot map.
+There is no shared interpreter class. Emission is **N independent, backend-owned translators from one shared `ExprGraph` DSL** (ADR-0137 §1.6). Duplication is removed by sharing the definition, not the translation code. `StableHloKernelExprEmitter` is the reference shape: its own class, its own target syntax, and an explicit rejection of any node it cannot map.
 
 Per backend, today's code moves as follows:
 
-- **Triton** (reference lane; its shape is preserved, ADR-0124):
+- **Triton** (reference lane; its shape is preserved, ADR-0136):
   - `buildOpTable` / `OpCategoryTable` → its legalization table;
   - `identifySections` → its cost model;
   - category emitters → Triton's own `ExprGraph`→TTIR translator, one op at a time, with byte-identical TTIR (Phase 3);
   - `TritonTargetDispatch` → codegen;
-  - arg tables → the shared `ARG_REFRESH` implementation, extracted from Triton without rewriting it (ADR-0126 P5.2).
+  - arg tables → the shared `ARG_REFRESH` implementation, extracted from Triton without rewriting it (ADR-0138 P5.2).
 - **Vulkan:**
   - the catalog → its table plus `CUSTOM` recipes;
-  - the per-op lambda bodies in `unaryCallbackFor` / `binaryCallbackFor` / `reductionCallbacksFor` → one Vulkan-owned `ExprGraph`→linalg+arith walk, with the hand-written arms deleted after parity (ADR-0126 P3.1);
+  - the per-op lambda bodies in `unaryCallbackFor` / `binaryCallbackFor` / `reductionCallbacksFor` → one Vulkan-owned `ExprGraph`→linalg+arith walk, with the hand-written arms deleted after parity (ADR-0138 P3.1);
   - `VulkanPipelineCache` → codegen plus Tier 1/2;
   - the recorder → linker plus `BYTE_COPY`.
 - **NVRTC/PTX:**
@@ -386,7 +386,7 @@ Per backend, today's code moves as follows:
   - the `NvrtcEagerMath.h` strings → the NVRTC/PTX-owned `ExprGraph`→CUDA C source translator.
 - **CPU-MLIR:** its name sets → the table; `CpuIRBuilder` → its own `ExprGraph`→arith/math/scf/memref translator. It shares dialects with Vulkan but is independently owned.
 - **MLX, TPU, NNAPI, OpenVINO, Hexagon:** their name sets and `canLowerSlot` → tables; each IR builder → that backend's own translator (Phase 7). TPU's `StableHloKernelExprEmitter` already is one.
-- **Metal:** emits no kernel math. It is a `Schedule`/`ReplayClass` participant only (ADR-0125 §1.7, I15).
+- **Metal:** emits no kernel math. It is a `Schedule`/`ReplayClass` participant only (ADR-0137 §1.7, I15).
 
 #### 0.8 Testing it like a compiler
 
@@ -535,13 +535,13 @@ FLOAT32.
 Decision 3 (2026-10-11): one `ExprGraph` definition per op, translated by each
 backend's own translator into that backend's emitter dialect. No translator is a
 hook on a shared class. This supersedes ADR-0116 Layer 2's shared
-`emitKernelExpr()` + `MlirEmitPolicy` as the general model (ADR-0125 §1.6). The
+`emitKernelExpr()` + `MlirEmitPolicy` as the general model (ADR-0137 §1.6). The
 family column only groups lanes that happen to share a dialect or skeleton
 shape; it does not imply shared code.
 
 | Family | Lane: its own translator | Target DSL | What the lane supplies |
 |---|---|---|---|
-| MLIR values | Triton (NVIDIA, AMD, Intel) | TTIR (`tt.*`) | Precision primitives (libdevice or ocml, chosen by Triton target). Reference lane; not reshaped (ADR-0124). |
+| MLIR values | Triton (NVIDIA, AMD, Intel) | TTIR (`tt.*`) | Precision primitives (libdevice or ocml, chosen by Triton target). Reference lane; not reshaped (ADR-0136). |
 | MLIR values | Vulkan | linalg + arith | f64/bf16 emulation; SPIR-V primitives |
 | MLIR values | CPU-MLIR and eager `MLIREngine` (one lane) | arith/math/scf/memref | libm with `1/sqrt` |
 | MLIR values | Hexagon | its own MLIR path | Phase 7 |
@@ -593,13 +593,13 @@ This is the largest behavioural change for Vulkan; it is Phase 5.
   never depends on it, because keys are content-addressed and include the
   toolchain fingerprint. Today plan teardown never calls it; only one JNI path
   does (`legacy/cuda/NativeOps_dsp.cu:1886`).
-- **Arrays.** This table covers lowering objects only. ADR-0127 owns the arrays
+- **Arrays.** This table covers lowering objects only. ADR-0139 owns the arrays
   those objects bind to:
   - The ownership authority is the existing `BufferOwnership` / `SlotBufferInfo`
-    (ADR-0127 §11). No new ownership type is introduced.
-  - ADR-0127 §5 owns the plan/segment lifecycle mapping and the unified
+    (ADR-0139 §11). No new ownership type is introduced.
+  - ADR-0139 §5 owns the plan/segment lifecycle mapping and the unified
     `BindingTable` shape.
-  - ADR-0127 §6 owns the capture-admission invariant.
+  - ADR-0139 §6 owns the capture-admission invariant.
 
 ### 8. The `ArtifactStore`
 
@@ -612,7 +612,7 @@ This is the largest behavioural change for Vulkan; it is Phase 5.
   3. content-addressed disk (`~/.kompile/cache/lowering/<backend>/`);
   4. bundles: SDZ `META-INF/sdx-cache/`, the APK pre-seed, and an import of
      Triton's existing `ttir_<hash>.ptx`/`.meta` disk cache (there is no
-     `.tkcache` format; ADR-0124 §A.6).
+     `.tkcache` format; ADR-0136 §A.6).
 - **Existing caches move in; they are not rewritten.** That covers Triton
   `ttir_*`, Vulkan Tier 1 `spv_*`, the NNAPI driver cache, the Hexagon AOT
   directory and the OpenVINO cache. Vulkan Tier 2 `vkpc_*` stays a driver cache.
@@ -648,19 +648,19 @@ This is the largest behavioural change for Vulkan; it is Phase 5.
 ### 10. R2: replay classes
 
 The class names below are §0.6's shorthand for `ReplayClass` + `DriftRecovery`
-pairs. ADR-0127 §1.2 maps every backend's current replay behaviour from the
+pairs. ADR-0139 §1.2 maps every backend's current replay behaviour from the
 code, and its §3 matrix records where the six staleness detectors live today.
 That empirical mapping refines this table in two ways:
 
 - **CUDA composite replay is two classes in one plan.** Islands are
   `GRAPH_REPLAY`+`ARG_REFRESH` and merged groups are `GRAPH_REPLAY`+`REBUILD`.
   The `Unit` carries the resolved pair.
-- **Vulkan's declared default is `GRAPH_REPLAY`+`BYTE_COPY`** (ADR-0126 P5.4).
+- **Vulkan's declared default is `GRAPH_REPLAY`+`BYTE_COPY`** (ADR-0138 P5.4).
 
 | Class | Backends | On address drift | On shape or layout drift |
 |---|---|---|---|
 | `DIRECT` | CPU-MLIR, MLX, NNAPI, OpenVINO, oneDNN, ACL | Rebind on the next call | Recompile (drift path) |
-| `ARG_REFRESH` | Triton | Rewrite the pinned arg-table rows (`refreshArgTablesForReplay`). Skip the rewrite and the external-input sync when the generation counter shows no change (`argTableGeneration == capturedArgGeneration`, `NativeDynamicShapePlan.h:1356-1376`). That counter replaced the `argTableStable` boolean (`NativeDynamicShapePlan.h:1521-1522`). In Phase 5 each backend declares its own invalidation points; Triton's reset topology is not assumed to apply elsewhere (ADR-0124 §C.1). | Recapture |
+| `ARG_REFRESH` | Triton | Rewrite the pinned arg-table rows (`refreshArgTablesForReplay`). Skip the rewrite and the external-input sync when the generation counter shows no change (`argTableGeneration == capturedArgGeneration`, `NativeDynamicShapePlan.h:1356-1376`). That counter replaced the `argTableStable` boolean (`NativeDynamicShapePlan.h:1521-1522`). In Phase 5 each backend declares its own invalidation points; Triton's reset topology is not assumed to apply elsewhere (ADR-0136 §C.1). | Recapture |
 | `BYTE_COPY` | Vulkan; CUDA staging buffers | Copy drifted inputs into the captured buffers. Recapture if the segment writes that binding or its size changed. | Recapture |
 | `REBUILD` | CUDA graphs containing NVRTC/PTX/cuBLAS nodes | `Status::MAYBE`, then rebuild (`replayMonolithicGraph`) | Rebuild |
 | `BACKEND_HANDLE` | TPU, Hexagon | Rebind on every call | New executable |
@@ -782,8 +782,8 @@ match native, never the other way round.
 | 7 | Fixed | `CpuIRBuilder` and `MLIREngine` both use `1 / sqrt(x)`. Needs `MlirCpuElementwiseExactnessTest` rsqrt cases on CPU. |
 | 8 | Fixed (gelu, round, conv kernel-size-from-weights); #22 narrowed, not closed | OpenVINO `gelu`/`fused_gelu` use the native sigmoid form; `round` uses `HALF_AWAY_FROM_ZERO`. **F1 (2026-10-11):** conv2d/conv3d/depthwise_conv2d/deconv2d/deconv3d derive kH/kW/kD from the weight tensor when the corresponding iArg is <=0, matching native's `ConvolutionUtils::sizeOfKh`/`sizeOfKw` fallback (conv2d, wFormat-aware) and the raw `weights->sizeAt(...)` fallback (conv3d/depthwise_conv2d/deconv2d/deconv3d, wFormat-oblivious in native, so not wFormat-aware here either) -- previously the island was silently dropped instead of declined. **F2:** `DspOpenVinoAccuracyTest` now asserts actual OpenVINO compilation (`segmentCompiledBackend(0).contains("OpenVINO")`) on 38 previously-vacuous tests, adds 2 `assertFalse` checks for the lone native-deferred `dot_product_attention_v2` case, and adds 3 new kH/kW/kD<=0 regression tests (conv2d, conv3d, depthwise_conv2d). deconv2d/deconv3d zero-kernel tests were deliberately not added: the existing weight-tensor layout convention doesn't resolve cleanly against native's documented wFormat=0 shape, and a guessed test was rejected rather than risk a false pass/crash -- tracked as a follow-up under #22. **F3:** `isOvSingleOpWorthCompiling` is now wired into `canFuseSegment`'s single-op path (previously dead) and its whitelist was extended to the full reduce family and the 4 remaining conv-family ops; without the extension, wiring it in would have silently defeated F1/F2's own single-op test coverage and broken `testReduceVarianceBArgsPrecedenceOverStaleTArgs`/`testReduceStdevBiasCorrectedViaTArgsFallback`. None of F1/F2/F3 is build-verified yet -- the OpenVINO CPU build was lock-blocked for the whole Phase 0 session; still needs `DspOpenVinoAccuracyTest` run on CPU. |
 | 9 | Fixed; awaiting remote Hexagon CI | Kernel buffers resolve by wiring index (`resolveKernelBuffers`), so a null input no longer shifts positions. The runtime IR carries no tArgs, so admission (`hasRuntimeIrContract`) accepts relu and relu6 only at native's zero cutoff, with no input-1 operand. The runtime IR is FLOAT32 only. |
-| 10 | Open | Confirmed present in the current tree, not just theoretical. `TritonIRBuilder_emitters.cpp` emits `__nv_*` names unconditionally (lines 77-1263, ADR-0124 §F.2 lists them), with no target-conditional branch. `TritonTargetDispatch.cpp:1351-1405` links libdevice only for `TritonGpuTarget::NVIDIA`, and there is no ocml/ockl or SPIR-V builtin link step. An AMD/Intel kernel that reaches a transcendental will fail at link. ZLUDA-AMD / Intel CI is needed to reproduce the failure and verify the fix. |
-| 11 | Done | The six `graph/hip` sources and every `SD_HIP` branch were removed. `GraphExecutionMode.HIP_GRAPHS`, the C ABI's `SDX_BACKEND_HIP_GRAPHS = 9` and `ReplayBackend::HIP` stay as reserved values that fail closed. Triton's AMD target (`TritonHipDispatch`, under `ZLUDA_TARGET_AMD`/`HAVE_MIOPEN`) stays. The empty `graph/hip/` directory is left for manual removal. The removal was checked against ADR-0117's addendum, which describes these files gated on `ZLUDA_TARGET_AMD`/`HAVE_MIOPEN`. That gate was real from `2824552d95` (2026-07-18) until `09350f3175` (2026-08-04) narrowed it back to `SD_HIP`. At HEAD the files and the catalog registration are `SD_HIP`-only, so nothing live was removed (ADR-0124 §F.1). |
+| 10 | Open | Confirmed present in the current tree, not just theoretical. `TritonIRBuilder_emitters.cpp` emits `__nv_*` names unconditionally (lines 77-1263, ADR-0136 §F.2 lists them), with no target-conditional branch. `TritonTargetDispatch.cpp:1351-1405` links libdevice only for `TritonGpuTarget::NVIDIA`, and there is no ocml/ockl or SPIR-V builtin link step. An AMD/Intel kernel that reaches a transcendental will fail at link. ZLUDA-AMD / Intel CI is needed to reproduce the failure and verify the fix. |
+| 11 | Done | The six `graph/hip` sources and every `SD_HIP` branch were removed. `GraphExecutionMode.HIP_GRAPHS`, the C ABI's `SDX_BACKEND_HIP_GRAPHS = 9` and `ReplayBackend::HIP` stay as reserved values that fail closed. Triton's AMD target (`TritonHipDispatch`, under `ZLUDA_TARGET_AMD`/`HAVE_MIOPEN`) stays. The empty `graph/hip/` directory is left for manual removal. The removal was checked against ADR-0117's addendum, which describes these files gated on `ZLUDA_TARGET_AMD`/`HAVE_MIOPEN`. That gate was real from `2824552d95` (2026-07-18) until `09350f3175` (2026-08-04) narrowed it back to `SD_HIP`. At HEAD the files and the catalog registration are `SD_HIP`-only, so nothing live was removed (ADR-0136 §F.1). |
 | 12 | Partly fixed | Finding: `computeSegmentShapeKey` ignored wiring. Two segments with the same shapes but different input wiring collided in the content-free, process-wide caches (NVRTC, PTX, CPU-MLIR, ARM hybrid, Hexagon). The key now includes the wiring indices. **Consequence:** Hexagon AOT bundles (`hexagon_<start>_<end>_<shapeKey>.bin`) must be regenerated. Both baking checks are done, and neither lane needs a key change. **CPU-MLIR:** offsets are not baked. The kernel takes a `memref<?xf32>` (`CpuIRBuilder.cpp:2065`), and execute binds each array's addressed span, view offset included (`MlirCpuGraphBackend.cpp:307-313`). Strides *are* baked, but every cache hit and every execute compares the full live shapeInfo with the variant's `argLayouts` (`:60-73`, `:163-166`). **Vulkan:** the recorder bakes `VkDeviceAddress` tables at record time (`VulkanSegmentRecorder.cpp:20795-20818`). Every replay first validates each binding's `DataBuffer::special()` against its captured token (`prepareReplayInputs`/`bindingStillValid`). It then rebinds, or invalidates and re-records (`vulkan/NativeDynamicShapePlan.cpp:1048-1086`). Variable inputs are copied into plan-owned staging first (`:658-740`). Both lanes guard what they bake by checking live identity or layout at execute, the per-target guard set of §0.5, so the shared shape key needs no offset or address term. |
 | 12b | Done | `isAvailable()` compiles, loads and resolves a probe kernel once per device and caches the answer. It declines inside graph capture and never unloads the probe module, because `cuModuleUnload` synchronizes. `compileSegment` no longer falls back to PTX: a failed compile, an empty CUBIN or a driver rejection declines the segment. |
 | 13 | Done | `MLIREngine::buildVulkanPipeline` has live callers and stays. `compileToSPIRV` is already gone: there are zero occurrences anywhere in `libnd4j` (checked 2026-10-11). |
@@ -800,11 +800,11 @@ for the next header change that cannot be avoided:
 
 (`MLIREngine::compileToSPIRV` was listed here too. It has already been removed, so it is not part of this batch.)
 
-**Citation corrections (from ADR-0125's review, 2026-10-11).** `buildSegments()` is defined at
+**Citation corrections (from ADR-0137's review, 2026-10-11).** `buildSegments()` is defined at
 `NativeDynamicShapePlan.cpp:9980` and `detectFrozenConstants()` at
 `NativeDynamicShapePlan_slotexec.cpp:1606`. There is no `platform/pjrt/` directory: PJRT lives in
 `graph/tpu/PjrtClientManager.{h,cpp}` and `external/pjrt/pjrt_c_api.h`. NNAPI is
-`graph/cpu/NnapiGraphBackend.{h,cpp}`. ADR-0125 §8 item 12 lists the drifted line numbers for
+`graph/cpu/NnapiGraphBackend.{h,cpp}`. ADR-0137 §8 item 12 lists the drifted line numbers for
 MLIREngine rsqrt, the NVRTC admission/dtype check, the OpenVINO topology hash and gelu/round,
 Hexagon `resolveKernelBuffers`, Vulkan `ROUND` and Vulkan `VkDeviceAddress` baking. Use those over
 the numbers in this document. The replay classes in §0.6 rename and formalize the existing
@@ -1080,9 +1080,9 @@ and on Vulkan where marked. Tests run from `platform-tests/`.
 | I11 | The remaining entry-point hooks: CPU_PRECOMPILE, CUDA_PRECOMPILE, both MID_EXEC sites, VULKAN_RECORD and CUDA_GRAPH_CAPTURE. | Per-chip entry coverage. A placeholder shape-change graph shows a MID_EXEC entry. The DSP regression gate is unchanged. |
 | I12 | `SpecOpParityTest`: spec op × mode × dtype × layout (C, F, offset view, stepped view) × in-place, special inputs, raw-bit comparison against native eager. It can start after I3. | Every spec has a SameDiff builder or a listed reason it has none. A backend that does not admit an op counts as coverage, not as a pass. Mismatches are bugs to fix. MLIR CPU parity needs an explicit execution mode; that is a separate feature decision. |
 
-| I13 | Build-time `LegalizationTable` artifact: pure snapshot-based generation over authored contracts and per-build admitted backend facts (`TargetInfo`, `LegalizeAction`, POD `LegalizationEntry`, `ReplayClass`, `DriftRecovery`; ADR-0125 §1.5, ADR-0127 §4). Wire generation into canonical Maven/CMake dependencies and compile immutable rows. No process-init stand-in; runtime admission consumers remain disabled until Phase 2. Build-generation wiring is the explicit exception to Phase 1's otherwise unchanged CMake admission. | `platform-tests` verifies deterministic regeneration, admitted-target coverage, actual artifact freshness and no runtime generation. CPU/CUDA and relevant backend CI builds validate the generation dependency. |
+| I13 | Build-time `LegalizationTable` artifact: pure snapshot-based generation over authored contracts and per-build admitted backend facts (`TargetInfo`, `LegalizeAction`, POD `LegalizationEntry`, `ReplayClass`, `DriftRecovery`; ADR-0137 §1.5, ADR-0139 §4). Wire generation into canonical Maven/CMake dependencies and compile immutable rows. No process-init stand-in; runtime admission consumers remain disabled until Phase 2. Build-generation wiring is the explicit exception to Phase 1's otherwise unchanged CMake admission. | `platform-tests` verifies deterministic regeneration, admitted-target coverage, actual artifact freshness and no runtime generation. CPU/CUDA and relevant backend CI builds validate the generation dependency. |
 | I14 | Compare the actual I13 build-generated artifact with test-only regeneration from live contract snapshots and admitted-build facts in `KernelSpecCatalogConsistencyTest`. Check `TargetInfo`/`GraphBackendPlanningPolicy` agreement on `defaultReplayClass`/`defaultDriftRecovery` (§0.6). | Missing/stale rows, lost aliases, backend-fact and replay-policy disagreements fail from Phase 1. Two calls to the same generator prove determinism only, never artifact freshness. No production startup regeneration. |
-| I15 | Metal: `Schedule`'s construction path gains a `forMetal()`-profile case (ADR-0125 §1.7). `metal.recorderAvailable` stays `false`, so admission does not change. | Compiles everywhere (a no-op off Apple). An `#ifdef SD_METAL`-gated gtest construction test passes on macOS CI (`test-metal` profile). It follows `IslandCapturePolicyTests.cpp`'s synthetic-slot pattern but links the real `impl/IslandCapturePolicy.cpp` rather than an inline copy. Zero behaviour change on Linux/CUDA. |
+| I15 | Metal: `Schedule`'s construction path gains a `forMetal()`-profile case (ADR-0137 §1.7). `metal.recorderAvailable` stays `false`, so admission does not change. | Compiles everywhere (a no-op off Apple). An `#ifdef SD_METAL`-gated gtest construction test passes on macOS CI (`test-metal` profile). It follows `IslandCapturePolicyTests.cpp`'s synthetic-slot pattern but links the real `impl/IslandCapturePolicy.cpp` rather than an inline copy. Zero behaviour change on Linux/CUDA. |
 
 Goldens and milestones for Vulkan are keyed by chip/classifier only, never by
 device or vendor.
@@ -1170,7 +1170,7 @@ This paragraph is a proposal, not an implementation or an approved I3 exit recei
 **Triton is the reference lane.** It works in production. This cleanup was
 triggered by Vulkan's per-op rewriting, not by Triton. So the order is:
 
-0. **StableHLO builds and interprets a 1-op `LirModule`** (ADR-0125 §6). This
+0. **StableHLO builds and interprets a 1-op `LirModule`** (ADR-0137 §6). This
    is LIR's first real consumer. Phase 1 is observe-only, so it was moved
    here from Phase 1. TPU is the one backend that already lowers from a
    single op definition, so it proves the LIR → emitter handoff with the least
@@ -1202,7 +1202,7 @@ After that they are deleted (decision 1).
 
 ### Phase 5: R1/R2 consolidation
 
-ADR-0126 P5.1–P5.10 is the increment plan. ADR-0127 owns the array and plan
+ADR-0138 P5.1–P5.10 is the increment plan. ADR-0139 owns the array and plan
 lifecycle side of this phase:
 
 - the single `BindingTable` shape and its consult points (§5);
@@ -1224,16 +1224,16 @@ The bullets below are the outline; where they differ, those two ADRs govern.
 - **Named invariant, enforced before merge: nothing is captured inside a
   replay range unless it has a registered per-replay refresh mechanism.**
   This has been broken three times, by three different code paths, and was
-  reverted each time (ADR-0124 §B.3, §B.5c, §B.6c; two of those were
+  reverted each time (ADR-0136 §B.3, §B.5c, §B.6c; two of those were
   -57% to -74% throughput losses). It is enforced at capture admission
   (`isGapRangeCaptureSafe`, `NativeDynamicShapePlan_gpubackend.cu:1693`, and
   each backend's equivalent) and fails closed. A standing, named regression
   test covers it. It does not belong in `BufferPointerSnapshot`, which checks
   pointer drift after the fact.
-- Before merge, each ADR-0124 §C preservation item (C.1–C.6) has its own
+- Before merge, each ADR-0136 §C preservation item (C.1–C.6) has its own
   named regression test. The arg-table fast-path hit rate and `gapExec`'s
   share of step time are reported as GRAPH_REPLAY counters, so that
-  consolidation cannot quietly drop a fast path (ADR-0124 §D.1).
+  consolidation cannot quietly drop a fast path (ADR-0136 §D.1).
 - This is the riskiest phase, because it touches capture and replay. It comes
   after the math is unified and covered by parity tests.
 
@@ -1246,7 +1246,7 @@ The bullets below are the outline; where they differ, those two ADRs govern.
 
 - Vulkan push constants and Triton kernel args, with the ADR-0115 ABI bump.
 - Backend-owned `KernelExpr` translators for MLX, OpenVINO, NNAPI and Hexagon
-  (ADR-0126 P7.2–P7.5), each into its own target API, with total-or-reject
+  (ADR-0138 P7.2–P7.5), each into its own target API, with total-or-reject
   legality.
 
 ## Decisions
@@ -1267,7 +1267,7 @@ Recorded 2026-10-10:
 Validation venues: MLX fixes are validated on macOS CI, and Hexagon on the
 remote CI builds.
 
-Recorded 2026-10-11 (lowering design questions, ADR-0125 §7):
+Recorded 2026-10-11 (lowering design questions, ADR-0137 §7):
 
 | # | Outcome |
 |---|---|
@@ -1275,8 +1275,8 @@ Recorded 2026-10-11 (lowering design questions, ADR-0125 §7):
 | D2 | **(B) Build-time `LegalizationTable` generation.** Process-init generation (A) was rejected because its cost scales with startup. Backend admission uses build metadata (the existing `HAVE_*`/`SD_*` macros). The generated table is immutable with lock-free reads. There is no process-init stand-in, including in observe-only Phase 1 (§0.4, I13); registry mutation retains its existing synchronization discipline. |
 | D3 | **One emitter DSL, one definition, N backend-owned translators** into each backend's emitter dialect (TTIR, linalg+arith, CUDA C, StableHLO text, vendor graph APIs). There is no shared interpreter class (§0.7, §5). |
 | D4 | **Metal is in Phase 1** as a `Schedule`/`ReplayClass` participant (I15). It emits no kernel math. |
-| D5 | **Unify plan lifecycle and array management across lowering backends:** ADR-0127. `ReplayClass` + `DriftRecovery` is the single replay definition (§0.6). |
-| — | **`CUDA_GRAPHS` baseline and ADR-0124 §B.17** are Phase 0 items, fixed before Phase 1 (ADR-0126 open questions 1-2). |
+| D5 | **Unify plan lifecycle and array management across lowering backends:** ADR-0139. `ReplayClass` + `DriftRecovery` is the single replay definition (§0.6). |
+| — | **`CUDA_GRAPHS` baseline and ADR-0136 §B.17** are Phase 0 items, fixed before Phase 1 (ADR-0138 open questions 1-2). |
 
 ### AMD lanes (verified 2026-10-10)
 
@@ -1287,7 +1287,7 @@ these facts:
 
 | Fact | ZLUDA-AMD | Evidence |
 |---|---|---|
-| CUDA graph recorder | **Not available.** The replay handle exists; the recorder is compiled out. The HIP-native graph path that ADR-0117's addendum describes was `SD_HIP`-only from 2026-08-04 and was removed under Phase 0 #11. Consequence: Triton on ZLUDA-AMD can compile and direct-launch (subject to #10), but the capture half of `ARG_REFRESH` has never run there (ADR-0124 §A.5). | `GraphReplayFactory.cpp:159-165`; ADR-0102 |
+| CUDA graph recorder | **Not available.** The replay handle exists; the recorder is compiled out. The HIP-native graph path that ADR-0117's addendum describes was `SD_HIP`-only from 2026-08-04 and was removed under Phase 0 #11. Consequence: Triton on ZLUDA-AMD can compile and direct-launch (subject to #10), but the capture half of `ARG_REFRESH` has never run there (ADR-0136 §A.5). | `GraphReplayFactory.cpp:159-165`; ADR-0102 |
 | DNN eager helpers | MIOpen, 15 ops under `ENGINE_ZLUDA_AMD` | `platform/miopen/*.cpp` |
 | BLAS | ZLUDA's cuBLAS shim. rocBLAS is a transitive dependency that is staged, never called directly. | `StageSharedRuntime.cmake:1055-1140` |
 | Solver | **None.** `supportsCusolver()` returns false, with no ROCm substitute. | `ZludaRuntime.h:53-59` |
@@ -1379,14 +1379,14 @@ The original options follow.
   `vkpc_*` driver cache). The `ArtifactStore` key generalizes the Tier 1
   key. Phase 7 bumps its ABI literal only if formalizing Vulkan's existing
   push-constant and runtime-params scalars changes the binding layout (§12).
-- **ADR-0124 (Triton Lane Preservation and Performance Contract):** the
+- **ADR-0136 (Triton Lane Preservation and Performance Contract):** the
   evidence ledger, regression history and preservation/performance
   invariants that Phase 3 ("Triton is the reference lane") and Phase 5
   ("extracted, not rewritten") must satisfy. Read Phase 5's exit criteria
   together with its §C and §D. Its §D.4 sets the benchmark thresholds: the
   OPTIMAL/TRITON band is 64.14-65.39 tok/s and the SLOT_BY_SLOT reference
   about 39.25, both with clocks pinned.
-- **ADR-0125 (Lowering Plan Compiler and Emitter Interfaces):** the concrete
+- **ADR-0137 (Lowering Plan Compiler and Emitter Interfaces):** the concrete
   types and Phase 1 increments (I1–I12) behind §0–§12. It reuses existing
   types (ExprGraph, ReductionTripleSpec, ViewRecipe, SegmentExecOutcome,
   IslandCapturePolicy) wherever they already exist.

@@ -1370,7 +1370,7 @@ public class DspOpenVinoAccuracyTest {
 
     // ── Test 15b: zero-length reduced axis — sum/mean/max/min/prod, both keepDims ──
     //
-    // ADR-0123 #22 gap: none of the reduce lowerings in OpenVinoGraphBackend special-case
+    // ADR-0135 #22 gap: none of the reduce lowerings in OpenVinoGraphBackend special-case
     // a statically zero-sized reduced axis (confirmed by reading reduce_sum.cpp, reduceMean.cpp,
     // reduce_max.cpp, reduce_min.cpp, reduce_prod.cpp, and OpenVinoGraphBackend.cpp directly --
     // no empty/zero-length-axis branch exists in the reduce lowering block or in

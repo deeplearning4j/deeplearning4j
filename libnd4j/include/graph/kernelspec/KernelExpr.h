@@ -91,7 +91,7 @@ enum class ExprOp : uint8_t {
   // lower them to an accurate primitive, never exp(x) - 1 / log(1 + x).
   EXPM1,
   LOG1P,
-  // ADR-0123 I2 primitives. Append only: the published 0..34 ordinals are stable.
+  // ADR-0135 I2 primitives. Append only: the published 0..34 ordinals are stable.
   ERFC,
   ATAN2,
   FMOD,  // Dividend-sign floating remainder, not floor modulus.

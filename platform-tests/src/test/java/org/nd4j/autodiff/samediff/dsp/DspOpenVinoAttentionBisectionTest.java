@@ -317,7 +317,7 @@ public class DspOpenVinoAttentionBisectionTest {
     private Map<String, INDArray> runDspSlotBySlot(SameDiff sd, Map<String, INDArray> inputs, String output) {
         InferenceSession.setDynamicShapePlanEnabled(true);
         sd.setGraphExecutionMode(GraphExecutionMode.SLOT_BY_SLOT);
-        // TEMPORARY (ADR-0123 Phase 0 root-cause isolation): dump every op's
+        // TEMPORARY (ADR-0135 Phase 0 root-cause isolation): dump every op's
         // shape + sample values for this single call only, via the built-in
         // zero-rebuild debug/verbose mode (AGENTS.md Debugging section), to
         // see the real "scores" matmul and mul_scalar scalar operand without
@@ -449,7 +449,7 @@ public class DspOpenVinoAttentionBisectionTest {
                     "%s/%s: DSP SLOT_BY_SLOT (plan enabled, mode=SLOT_BY_SLOT — the exact configuration "
                             + "DspSlotLifecycleAuditTest's disableDsp() used to treat as its eager "
                             + "reference) diverges from the fp64 oracle beyond true eager's own fp32 "
-                            + "rounding — this names the ADR-0123 Phase 0 DSP SLOT_BY_SLOT regression. "
+                            + "rounding — this names the ADR-0135 Phase 0 DSP SLOT_BY_SLOT regression. "
                             + "dspSlotBySlot-vs-oracle absDiff=%.8f relDiff=%.8f (true eager's own "
                             + "absDiff=%.8f relDiff=%.8f, AUTO/OpenVINO's absDiff=%.8f relDiff=%.8f), "
                             + "atol=%g rtol=%g",

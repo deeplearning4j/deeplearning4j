@@ -24,7 +24,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 
 /**
- * D6 (ADR-0123 Phase 0, LFM2 CUDA decode regression): deterministic op-level
+ * D6 (ADR-0135 Phase 0, LFM2 CUDA decode regression): deterministic op-level
  * CUDA-vs-independent-host-reference parity for the exact {@code Mmul.Arithmetic.SERIAL_FMA}
  * HALF-input/FLOAT-output contract that every dense GGUF linear layer in LFM2-350M-Extract
  * goes through ({@link org.nd4j.ggml.architecture.QuantizedLinear#fp32Mmul}, invoked from

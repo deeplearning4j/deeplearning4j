@@ -26,7 +26,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * native OpCategoryTable with the spec's category. The check runs natively
  * (KernelSpecConsistency.cpp) on whichever backend is loaded; every backend links the same
  * kernelspec sources and the header-only OpCategoryTable, so a failure on any backend means the
- * catalog drifted. ADR-0123 I1 also checks the report's real registry indexes, preserved descriptor
+ * catalog drifted. ADR-0135 I1 also checks the report's real registry indexes, preserved descriptor
  * aliases and default metadata without adding a Java mutation or lookup export.
  */
 @Tag(TagNames.FULL_CI)

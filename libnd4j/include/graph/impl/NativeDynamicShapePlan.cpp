@@ -10027,7 +10027,7 @@ void NativeDynamicShapePlan::buildSegments(bool captureMemoryBudgetReady) {
     return;
   }
 
-  // Segmentation-level shape-variance classification (ADR-0123 S1/S2 data
+  // Segmentation-level shape-variance classification (ADR-0135 S1/S2 data
   // point): a slot transitively downstream of a dynamic-output-size producer
   // (NonMaxSuppression, single-arg Where, Unique, NonZero) has a
   // runtime-varying shape even when the slot's own op carries no such trait

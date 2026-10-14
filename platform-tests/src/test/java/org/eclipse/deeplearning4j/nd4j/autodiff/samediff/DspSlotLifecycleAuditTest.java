@@ -1558,7 +1558,7 @@ public class DspSlotLifecycleAuditTest {
         //       through its own lifecycle and the only sanctioned call site
         //       for setGraphExecutionMode is BenchmarkConfigApplier
         //       resetting to AUTO.
-        // A DspOpenVinoAttentionBisectionTest bisection (ADR-0123 Phase 0)
+        // A DspOpenVinoAttentionBisectionTest bisection (ADR-0135 Phase 0)
         // proved true eager (plan fully disabled, GraphExecutionMode left
         // untouched) agrees with the OpenVINO AUTO path and an independent
         // fp64 oracle on the attnSingleLayer/bgeEncoder fixtures, while the

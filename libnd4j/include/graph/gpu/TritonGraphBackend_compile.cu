@@ -739,7 +739,7 @@ bool TritonGraphBackend::compileSegment(GraphSegment& seg, NativeSlot* slots,
   // reduction, widening and int->float emitters use the signed forms, so an
   // unsigned operand would be computed as its two's-complement reinterpretation.
   // Only emitDtypeCast reads the source dtype, and copies and views never
-  // interpret a value. Until the lowering IR carries signedness (ADR-0123),
+  // interpret a value. Until the lowering IR carries signedness (ADR-0135),
   // any other slot that reads or writes unsigned data is not admitted.
   auto slotNeedsUnsignedArithmetic = [&](const NativeSlot& slot) -> bool {
     const TritonOpCategory category = getOpCategoryFromName(slot.ident.opName);

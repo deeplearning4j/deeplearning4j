@@ -115,7 +115,7 @@ StableHloExprResult StableHloKernelExprEmitter::emit(
       case kernelspec::ExprOp::ATANH:
       case kernelspec::ExprOp::TRUNC:
         result.error = std::string("StableHLO KernelExpr emitter does not implement ") +
-                       kernelspec::exprOpName(node.op) + " in ADR-0123 I2";
+                       kernelspec::exprOpName(node.op) + " in ADR-0135 I2";
         return result;
       default:
         break;

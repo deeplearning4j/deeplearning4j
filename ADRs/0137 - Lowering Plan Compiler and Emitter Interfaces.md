@@ -1,4 +1,4 @@
-# 0125 - Lowering Plan Compiler and Emitter Interfaces
+# 0137 - Lowering Plan Compiler and Emitter Interfaces
 
 **Status:** Proposed — plan for review, no implementation (2026-10-11)
 
@@ -8,15 +8,15 @@
 
 At the time of writing, `git status --short` reports roughly 1,606 modified files, essentially
 the entire `libnd4j/include/graph/` tree, under concurrent edit by two other agents fixing the
-Phase 0 defect catalog in ADR-0123. Every citation in this document was read directly from the
+Phase 0 defect catalog in ADR-0135. Every citation in this document was read directly from the
 live tree on 2026-10-11 by this agent or by parallel read-only research agents dispatched by it,
-and cross-checked where possible. Several file:line citations in ADR-0123 itself have already
+and cross-checked where possible. Several file:line citations in ADR-0135 itself have already
 drifted relative to the current tree; Section 8 lists every drift found. Treat every citation
 below the same way: a snapshot, not a promise — re-grep the function name before acting on a line
 number. No code was changed to produce this document. No builds or tests were run (none were
 needed or permitted for a design-only pass).
 
-ADR-0124 ("Triton Lane Preservation and Performance Contract") does not exist in the tree as of
+ADR-0136 ("Triton Lane Preservation and Performance Contract") does not exist in the tree as of
 this writing. Where this document makes claims about Triton, they are grounded in direct reads
 of the current Triton source (cited inline) and are descriptive, not prescriptive — per the
 explicit instruction behind this work, Triton's existing binding/view/replay mechanism is
@@ -25,12 +25,12 @@ something this ADR proposes rewriting.
 
 ## Context
 
-ADR-0123 proposed a staged lowering pipeline (S0 frontend snapshot → S1 middle-end semantics →
+ADR-0135 proposed a staged lowering pipeline (S0 frontend snapshot → S1 middle-end semantics →
 S2 target scheduling → S3 per-IR-family emission → S4 codegen → link/load → R1 bind → R2
 capture/replay) to stop five to seven backends from independently re-deriving the same op
 semantics. It is correct in direction but mostly prose: no concrete C++ types, no verified
 integration points, no per-backend keep/delete list, no test plan, no incremental path. This ADR
-supplies all of that, grounded in direct reads of the current code rather than in ADR-0123's own
+supplies all of that, grounded in direct reads of the current code rather than in ADR-0135's own
 (partially drifted) citations.
 
 The motivating complaint is concrete and verified: Vulkan's op lowering is **301 catalog entries**
@@ -47,7 +47,7 @@ does what this ADR proposes generalizing**: `StableHloGraphLowering.cpp:197-234`
 implementation for the EXPR/REDUCE half of the shared IR this ADR formalizes, in the same way
 Triton's arg-table refresh is the reference implementation for R1/R2 binding.
 
-This ADR's organizing discovery is that **most of the "new" vocabulary ADR-0123 proposes already
+This ADR's organizing discovery is that **most of the "new" vocabulary ADR-0135 proposes already
 exists in the tree**, just scattered and backend-local:
 
 - `kernelspec::ExprGraph`/`ExprNode`/`ExprOp` (`KernelExpr.h`) is already exactly the scalar-expression
@@ -60,11 +60,11 @@ exists in the tree**, just scattered and backend-local:
   not Triton specifically.
 - `SegmentExecOutcome` (`PENDING`/`DIRECT_COMPILED`/`GRAPH_REPLAY`/`COMPILE_FAILED`/`OOM_DEFERRED`/
   `ZERO_KERNEL_SBS`/`NOT_FUSIBLE`) together with `SegmentPhase`'s sealed sub-kinds
-  (`DspSegmentLifecycle.h`) is already almost exactly the `ReplayClass` taxonomy ADR-0123 proposes
+  (`DspSegmentLifecycle.h`) is already almost exactly the `ReplayClass` taxonomy ADR-0135 proposes
   naming `DIRECT`/`ARG_REFRESH`/`BYTE_COPY`/`REBUILD`/`BACKEND_HANDLE`.
 - `IslandCapturePolicy::partition()` (`IslandCapturePolicy.h:226-228`) is already a fully-general,
   backend-neutral gap/island partitioner with three calibrated profiles (CUDA/ROCm/Metal) — and has
-  **zero production callers for any backend**, not just HIP as ADR-0123 claims.
+  **zero production callers for any backend**, not just HIP as ADR-0135 claims.
 - `GraphBackendResolver::lowerSegment`/`aggregatePlanningPolicy` (`GraphBackendResolver.h`) is
   already the single generic admission/lowering cascade every backend goes through.
 
@@ -74,7 +74,7 @@ the compiler pieces that already exist but have never been assembled into one pi
 ## Decision
 
 Adopt the eight-part design below. Sections 1-6 are the design; Section 7 is a short list of
-decisions left to the user; Section 8 is a set of proposed edits to ADR-0123 itself, kept here
+decisions left to the user; Section 8 is a set of proposed edits to ADR-0135 itself, kept here
 rather than applied to that document directly.
 
 ---
@@ -343,7 +343,7 @@ futex-based guard GCC/Clang emit for every function-local `static` with a dynami
 therefore already thread-safe here, independent of any `call_once` wrapper. The comments claiming
 otherwise (`OpCategoryTable.h:75-76`, `TritonIRBuilder.cpp:327-328`, and — per a parallel
 research pass — `TritonIRBuilder_internal.h:100`, not independently re-verified by this agent in
-this pass) are stale; this matches ADR-0123's own Phase 1 integration facts, which already flags
+this pass) are stale; this matches ADR-0135's own Phase 1 integration facts, which already flags
 the same staleness.
 
 **Registry/catalog synchronization inventory (every lowering-related one found, with a verdict):**
@@ -461,7 +461,7 @@ this validation traversal.
 #### 1.6 Emitter declaration: one DSL, N independent backend translators
 
 `KernelSpec` + `RecipeSpec`/`RecipeImpl` + `TargetInfo` is still the abstraction for emitter
-*declarations* (unchanged from ADR-0123 §0.4.1; §1.3 makes `RecipeSpec` concrete, §1.5 ties
+*declarations* (unchanged from ADR-0135 §0.4.1; §1.3 makes `RecipeSpec` concrete, §1.5 ties
 `TargetInfo` to `ModeContract`/`GraphBackendPlanningPolicy`). **Decision 3 (§7) changes what
 consumes a declaration to produce a kernel.** The single, shared op *definition* is the ADR-0116
 kernel-expression DSL — `kernelspec::ExprGraph`/`ExprOp` (`KernelExpr.h`) for `EXPR`, plus
@@ -554,7 +554,7 @@ struct Unit {
   int startSlot, endSlot;         // matches GraphSegment::def.startSlot/endSlot
   bool isCapturable;               // from IslandCapturePolicy::IslandRange::capture
   ReplayClass replayClass;
-  DriftRecovery driftRecovery;     // ADR-0127 §4; NONE unless replayClass == GRAPH_REPLAY
+  DriftRecovery driftRecovery;     // ADR-0139 §4; NONE unless replayClass == GRAPH_REPLAY
   std::string compiledByBackend;   // matches GraphSegmentExec::compiledByBackend
 };
 
@@ -623,7 +623,7 @@ it).** Grounded in a dedicated read of `MetalReplayHandle.{h,mm}`, `IslandCaptur
   `IslandCapturePolicyTests.cpp`) proving `Schedule::build(..., forMetal())` partitions correctly.
   Flipping `metal.recorderAvailable` to `true` and wiring the auto-select path is explicitly **not**
   Phase 1 scope — that is a real-execution-path (admission) change, which belongs with the rest of
-  admission in ADR-0123 Phase 2, the same boundary every other backend observes in this document.
+  admission in ADR-0135 Phase 2, the same boundary every other backend observes in this document.
 - **Build/validation constraints, verified directly:** `SD_METAL`/`HAVE_MPS` and `HAVE_MLX` are
   unconditionally gated behind `APPLE` (`Dependencies.cmake` `setup_mps()`:1596-1599,
   `setup_mlx()`:3323-3327; MLX additionally requires `arm64|aarch64`) — neither builds on a Linux
@@ -647,7 +647,7 @@ it).** Grounded in a dedicated read of `MetalReplayHandle.{h,mm}`, `IslandCaptur
   so wiring Metal's `Schedule` entry does not change or depend on MLX's.
 
 **Drift-recovery sub-protocol, within `GRAPH_REPLAY` only** — three flavors, cheapest first. They
-are the non-`NONE` values of the `DriftRecovery` enum that ADR-0127 §4 declares next to `ReplayClass`
+are the non-`NONE` values of the `DriftRecovery` enum that ADR-0139 §4 declares next to `ReplayClass`
 in `TargetInfo.h`. There is one definition of each enum; the backend declares a default, and each
 `Unit` carries the resolved value.
 
@@ -692,7 +692,7 @@ design must not weaken that.
 #### 1.9 Lifecycle integration, using the verified current state machine
 
 The authoritative state machine is **not** the flat `PlanPhase`
-(`SLOT_BY_SLOT`/`SHAPES_FROZEN`/`REPLAYING`) ADR-0123 and this task's own brief describe as
+(`SLOT_BY_SLOT`/`SHAPES_FROZEN`/`REPLAYING`) ADR-0135 and this task's own brief describe as
 primary — that enum (`NativeDynamicShapePlan.h:237-241`) is a derived legacy-compatibility
 projection (`getPlanPhase()`, `.h:2985-2987`) used only by the `DSP_REQUIRE_PLAN_PHASE_*` macros
 (`DspPhaseUtils.h:82-148`). The real state machine is `PlanLifecycle`
@@ -760,7 +760,7 @@ File:line + function name, organized by subsystem. All read directly on 2026-10-
   `impl/NativePlanCompiler.cpp:149`. In-place aliasing pass inline at `:882-985` (disable
   post-pass `:967-984`).
 - `buildSegments(bool captureMemoryBudgetReady)` — **defined in `NativeDynamicShapePlan.cpp:9980`**,
-  not in `NativeDynamicShapePlan_segments.cpp` as ADR-0123 assumed (see §8 edit 3). Calls
+  not in `NativeDynamicShapePlan_segments.cpp` as ADR-0135 assumed (see §8 edit 3). Calls
   `dsp::computeDynamicOutputSizeTaintedSlots` (`DspAnalysisUtils.h:354-390`) at `:10008`.
 - `resegmentForFreeze(bool)` — `NativeDynamicShapePlan.cpp:9936-9961`.
 - `phaseFreeze()` — `:5504`. Runs `FusionPass::detectFusions`/`applyFusions` (`:5512-5544`),
@@ -878,7 +878,7 @@ File:line + function name, organized by subsystem. All read directly on 2026-10-
   captured separately via `computeViewStridesFromOp` (`TritonIRBuilder_module.cpp:1087-1099+`, only
   permute/transpose need it — `reshape_no_copy` is explicitly excluded); `identifySections`
   (`TritonIRBuilder_sections.cpp:83-87`, heuristic `:78-81`, walk `:341-903` — already the shared
-  "cost model" ADR-0123 proposes elevating); `buildOpTable` (`TritonIRBuilder.cpp:73-333`,
+  "cost model" ADR-0135 proposes elevating); `buildOpTable` (`TritonIRBuilder.cpp:73-333`,
   `std::call_once`); `TritonTargetDispatch::compile`'s toolchain-global mutex
   (`TritonTargetDispatch.cpp:742-743`, plus 3 more scoped mutexes for dialect
   registry/translation/module-load); `nd4j.triton.sectionFusion` wiring
@@ -908,7 +908,7 @@ File:line + function name, organized by subsystem. All read directly on 2026-10-
 - **MLIR-CPU** — `CpuIRBuilder.cpp:2065` (flat `memref<?xf32>`); `MlirCpuGraphBackend.cpp:307-313`
   (bind the addressed span including offset/F-order/negative-stride); cache-hit compare
   `:60-73/:163-166`. Eager `MLIREngine.cpp` `rsqrt` is at `:1709-1713` today (`1/sqrt(x)`, explicit
-  "not `math.rsqrt`" comment — ADR-0123's `:1776` citation is stale, see §8 edit 12).
+  "not `math.rsqrt`" comment — ADR-0135's `:1776` citation is stale, see §8 edit 12).
   `compileToSPIRV` is already fully removed (zero occurrences). `buildVulkanPipeline` (`:1147`, 3
   callers `:751/811/858`) is the shared MLIR→SPIR-V exit used by both CPU-eager and Vulkan.
 - **NVRTC/PTX** — `jitCanFuseSegment` (`JitGraphBackendCommon.h:196`/`.cu:183`);
@@ -928,7 +928,7 @@ File:line + function name, organized by subsystem. All read directly on 2026-10-
   edit 13.)
 - **OpenVINO/oneDNN Graph** — name-set admission + `isOvSingleOpWorthCompiling` gate
   (`canFuseSegment`, `.cpp:~1090-1122`); `computeIslandTopologyHash` (`.h:186`, def `.cpp:1131`,
-  call site `.cpp:3820` — both line numbers drifted from ADR-0123, see §8 edit 12); batchnorm
+  call site `.cpp:3820` — both line numbers drifted from ADR-0135, see §8 edit 12); batchnorm
   (`:1997-2076`)/reduction (`:2079-2093`)/gelu (`:1661-1662`)/round (`:1679-1683`,
   `HALF_AWAY_FROM_ZERO`)/conv-kernel-size-from-weights (`:348-361,:3096-3098`).
 - **MLX** — `MlxGraphBackend.cpp`: per-segment artifact storage (`seg.setCompiledGraphBackendArtifact`,
@@ -1028,7 +1028,7 @@ below confirmed present on disk at the cited line, one exception flagged explici
   `IslandCapturePolicyTests.cpp`'s pattern of exercising static methods against a synthetic
   `NativeSlot` array with no live plan. Copy only that pattern. `IslandCapturePolicyTests.cpp`
   itself pastes the implementation inline (:132-188) instead of linking
-  `impl/IslandCapturePolicy.cpp`, so it does not test production code (ADR-0127 §4). New tests
+  `impl/IslandCapturePolicy.cpp`, so it does not test production code (ADR-0139 §4). New tests
   link the real implementation.
 - **Pass unit tests** — one gtest per `LirPass` (`CanonicalizePassTest`, `ViewFoldPassTest`,
   `EscapeAnalysisPassTest`, `AliasLegalityPassTest`), same synthetic-slot-array pattern.
@@ -1093,18 +1093,18 @@ below confirmed present on disk at the cited line, one exception flagged explici
 
 ---
 
-### 6. Phase 1 increments: mapping onto ADR-0123's I1–I12
+### 6. Phase 1 increments: mapping onto ADR-0135's I1–I12
 
-**Numbering authority (reconciled 2026-10-11).** ADR-0123's "Phase 1
+**Numbering authority (reconciled 2026-10-11).** ADR-0135's "Phase 1
 increments" table is the single source of increment numbers and exit
 criteria. Phase 1 agents and milestones use those numbers. The first draft
 of this section had its own I1–I12 with different contents, which would have
 collided. That draft is kept below only as the type-level detail behind
-each ADR-0123 increment. Same two tracks: **KernelSpec track = ADR-0123
-I1–I7 + I12**, **LIR track = ADR-0123 I8–I11**. Every increment keeps the
+each ADR-0135 increment. Same two tracks: **KernelSpec track = ADR-0135
+I1–I7 + I12**, **LIR track = ADR-0135 I8–I11**. Every increment keeps the
 tree compiling and is observe-only.
 
-| ADR-0123 increment | Type-level content from this ADR | Draft row(s) below |
+| ADR-0135 increment | Type-level content from this ADR | Draft row(s) below |
 |---|---|---|
 | I1 contract fields | `ScalarParamSpec::required`, `KernelAccType`, legacy alias (§1.1). The one sanctioned header touch is `KernelSpec.h`. | draft I1 |
 | I2 new `ExprOp`s | No new types. | — |
@@ -1114,21 +1114,21 @@ tree compiling and is observe-only.
 | I6 Vulkan leg + `VulkanRecipeScalarDefaults.h` | Catalog `all()` enumeration accessor. | draft I5 |
 | I7 `RecipeSpecRegistry` + recipe leg | `RecipeSpec`/`RecipeImpl`/registry mirroring `KernelSpecRegistry`'s existing plain-magic-static + mutex-guarded-`Impl` pattern exactly — no `call_once` (§1.3, §1.5 corrects the earlier draft here), the matmul pilot on the LT-epilogue fields, and the recipe leg. | draft I2, I3, I7 |
 | I8 LIR core + observe/SEAL hooks | `LirModule`/`LirOp`/`LirValue`/`LirOpKind`, with EXPR/REDUCE delegating to `ExprGraph`/`ReductionTripleSpec` and STRUCTURAL/VIEW/OPAQUE payloads (§1.2). Move `ViewRecipe.h` to `graph/lowering/` here, because the VIEW payload needs it. | draft I8, I9, I12 |
-| I9 middle-end passes | `LirPassManager` (§1.2). Draft I10 covered only canonicalize; ADR-0123 I9 needs all five passes. | draft I10 |
-| I10 guard-set keys + disagreement counters | Guard keys are a strict superset of Triton's FNV1a disk-key inputs and never include plan-lifetime terms (ADR-0124 §D.1). | — |
+| I9 middle-end passes | `LirPassManager` (§1.2). Draft I10 covered only canonicalize; ADR-0135 I9 needs all five passes. | draft I10 |
+| I10 guard-set keys + disagreement counters | Guard keys are a strict superset of Triton's FNV1a disk-key inputs and never include plan-lifetime terms (ADR-0136 §D.1). | — |
 | I11 entry-point hooks | No new types. | — |
 | I12 `SpecOpParityTest` | No new types. | — |
 | **I13 (new — build-time `LegalizationTable` artifact)** | Pure snapshot-based generator + `TargetInfo`/`LegalizeAction`/POD `LegalizationEntry` (§1.5), driven by authored op contracts and existing admitted-build `HAVE_*`/`SD_*` facts. Wire generation into the canonical build and emit immutable rows. Runtime observation reads that artifact; there is no process-init generation. | draft I13 |
 | **I14 (new — `LegalizationTable` consistency leg)** | Extend `KernelSpecCatalogConsistencyTest` with the generated-vs-live diff leg (§1.5). | draft I14 |
 | **I15 (new — Metal `Schedule` construction path)** | `Schedule`'s builder gains a `forMetal()`-profile case (§1.7); `#ifdef SD_METAL`-gated gtest construction test. | draft I15 |
 
-**Proposed for ADR-0123 (§8 edit 18):** rows I13-I15 are new relative to ADR-0123's own I1-I12
+**Proposed for ADR-0135 (§8 edit 18):** rows I13-I15 are new relative to ADR-0135's own I1-I12
 table, which is the numbering authority. They did not exist when that table was drafted, because
 decisions 2 and 4 (§7) postdate it.
 
 **Moved out of Phase 1:** draft I11 (StableHLO builds and interprets a 1-op
 `LirModule`). It is the first real *consumer* of LIR, and Phase 1 is
-observe-only, so it becomes the first step of ADR-0123 Phase 3. Its exit
+observe-only, so it becomes the first step of ADR-0135 Phase 3. Its exit
 criterion carries over unchanged: byte-identical HLO and an unchanged
 TPU/PJRT suite.
 
@@ -1171,11 +1171,11 @@ User decisions, which supersede the recommendations this document originally mad
    `MTLIndirectCommandBuffer`/`MetalReplayHandle`, done for this revision. Designed in §1.7's new
    Metal subsection; validation venue is macOS CI.
 5. **Unify plan lifecycle and array/buffer ownership across all lowering backends, not just op
-   definitions.** Designed in ADR-0127; this document's types (§1.2, §1.7, §1.8, §1.9) are written
+   definitions.** Designed in ADR-0139; this document's types (§1.2, §1.7, §1.8, §1.9) are written
    as consumers of that model, not a competing one.
 
 Items 2-4 replace §1.5, §1.6, §1.7, and §6 wherever the original recommendation below conflicts.
-Item 5 is owned by ADR-0127; this document only adds hand-off points (§1.8, §1.9, and the
+Item 5 is owned by ADR-0139; this document only adds hand-off points (§1.8, §1.9, and the
 "Relationship to other ADRs" section below). Item 1 required no change.
 
 **What was originally recommended, and why the decision differs — kept short, for the record:**
@@ -1198,9 +1198,9 @@ Item 5 is owned by ADR-0127; this document only adds hand-off points (§1.8, §1
 
 ---
 
-### 8. Proposed edits to ADR-0123
+### 8. Proposed edits to ADR-0135
 
-**Applied to ADR-0123 on 2026-10-11** (Phase 0 status, §0.6, §11, §12 and the
+**Applied to ADR-0135 on 2026-10-11** (Phase 0 status, §0.6, §11, §12 and the
 citation-corrections paragraph after the Phase 0 table). Item 15's AGENTS.md
 correction is still pending: the matrix-restoration agent is recreating the
 class, and AGENTS.md is edited only with the user's approval.
@@ -1254,11 +1254,11 @@ class, and AGENTS.md is edited only with the user's approval.
 14. **`*NNAPI*GraphBackend*` naming:** the real file is `graph/cpu/NnapiGraphBackend.{h,cpp}`.
 15. **`TestDspConfigurationMatrix` — resolved.** This class was missing when this ADR was drafted.
     Phase 0 restored it, so `run-dsp-matrix.sh`'s `TestDspConfigurationMatrix#testConfiguration`
-    target and AGENTS.md's "Key Regression Test Classes" row are both accurate again. ADR-0123's
+    target and AGENTS.md's "Key Regression Test Classes" row are both accurate again. ADR-0135's
     Phase 0 text has been updated to match. No further edit is needed.
 16. **§0.4.1/§0.7 "one `ExprGraph` interpreter per IR family" framing (decision 3):** replace with
     "N independent backend-owned translators from one shared `ExprGraph` DSL" — there is no shared
-    interpreter class; see the rewritten ADR-0125 §1.6 for the per-lane DSL table and translation
+    interpreter class; see the rewritten ADR-0137 §1.6 for the per-lane DSL table and translation
     contract.
 17. **Per-backend "moves as follows" bullets' interpreter language (decision 3):** correct the
     Triton/Vulkan bullets' "the MLIR-family interpreter... byte-identical" and "deleted after
@@ -1267,20 +1267,20 @@ class, and AGENTS.md is edited only with the user's approval.
 18. **Phase 1 increments table — add I13/I14/I15 (decisions 2 and 4):** this document's §6 now
     includes three new increments (build-time `LegalizationTable` generator-function groundwork;
     its `KernelSpecCatalogConsistencyTest` diff leg; `Schedule`'s `forMetal()` construction path).
-    ADR-0123's own increment table is the numbering authority and needs matching rows added, with
-    the exit-criteria wording used in ADR-0125 §6's draft increment list.
+    ADR-0135's own increment table is the numbering authority and needs matching rows added, with
+    the exit-criteria wording used in ADR-0137 §6's draft increment list.
 19. **`LegalizationTable` generation timing (§0.4, read earlier in this ADR's drafting, not
     re-verified against the current tree in this revision):** if that section's prose leaves the
     generation timing unspecified or implies process-init, make it explicit that generation is
-    build-time (ADR-0125 §1.5), with process-init retained only as Phase 1's observe-only
+    build-time (ADR-0137 §1.5), with process-init retained only as Phase 1's observe-only
     stand-in for the not-yet-built generator binary.
-20. **`-fno-threadsafe-statics` downstream implications — no ADR-0123 change needed, recorded for
-    traceability.** ADR-0123's own Phase 1 integration facts section already correctly states the
+20. **`-fno-threadsafe-statics` downstream implications — no ADR-0135 change needed, recorded for
+    traceability.** ADR-0135's own Phase 1 integration facts section already correctly states the
     flag is unset and that `OpCategoryTable.h`/`TritonIRBuilder.cpp`'s comments claiming otherwise
     are stale. This was independently re-confirmed this session via direct read of
-    `CompilerFlags.cmake:27-33,301-308`. This item records that an earlier draft of ADR-0125 §1.3
-    had briefly disagreed with ADR-0123 on this exact point (claiming `KernelSpecRegistry` needed
-    a `call_once` fix) and has since been corrected (§1.3, §1.5) — ADR-0123 was right the first
+    `CompilerFlags.cmake:27-33,301-308`. This item records that an earlier draft of ADR-0137 §1.3
+    had briefly disagreed with ADR-0135 on this exact point (claiming `KernelSpecRegistry` needed
+    a `call_once` fix) and has since been corrected (§1.3, §1.5) — ADR-0135 was right the first
     time.
 
 ---
@@ -1296,7 +1296,7 @@ class, and AGENTS.md is edited only with the user's approval.
   conventions per backend.
 - Promoting `ViewRecipe` out of `graph/gpu/` and formalizing `IslandCapturePolicy` as the
   `Schedule` builder's stage-1 boundary pass gives two currently-unwired primitives a real caller
-  for the first time. (Caveat, ADR-0127 §4: `IslandCapturePolicyTests.cpp` tests an inline copy
+  for the first time. (Caveat, ADR-0139 §4: `IslandCapturePolicyTests.cpp` tests an inline copy
   rather than the production implementation, so `IslandCapturePolicy`'s test coverage must be
   re-pointed before this claim holds for it.) — this is the highest-leverage, lowest-risk part of the whole
   plan, since both types already pass their existing unit tests under the shapes this ADR assigns
@@ -1320,9 +1320,9 @@ class, and AGENTS.md is edited only with the user's approval.
 
 ## Relationship to other ADRs
 
-- **Formalizes ADR-0123** ("Staged Lowering Pipeline and DSP Plan Integration") into concrete
+- **Formalizes ADR-0135** ("Staged Lowering Pipeline and DSP Plan Integration") into concrete
   types, verified integration points, and a concretized increment plan. Proposed corrections to
-  ADR-0123 are listed in §8 rather than applied to that document.
+  ADR-0135 are listed in §8 rather than applied to that document.
 - **Builds on ADR-0116** ("Kernel Expression DSL for the Emitter Lane") — `KernelExpr`'s
   `ExprGraph` becomes LIR's `EXPR`/`REDUCE` payload type unchanged; this ADR does not modify
   `KernelExpr.h`.
@@ -1338,17 +1338,17 @@ class, and AGENTS.md is edited only with the user's approval.
 - **Supersedes ADR-0061's `ExecutionPhase` prose where it conflicts with the current
   `PlanLifecycle`/`SegmentPhase` state machine** (`DspGraphTypes.h`, `DspSegmentLifecycle.h`) — this
   ADR treats the latter as authoritative per §1.9.
-- **Assumes, without asserting, a future ADR-0124** ("Triton Lane Preservation and Performance
+- **Assumes, without asserting, a future ADR-0136** ("Triton Lane Preservation and Performance
   Contract") covering Triton-specific performance regressions; this document's Triton claims are
   limited to its existing, verified binding/view/replay mechanism (§1.7, §2), which it treats as a
   reference implementation to extract, not to rewrite.
-- **Assumes ADR-0126 carries ADR-0123's Phase 2-7 increment plan in full depth** — this document's
+- **Assumes ADR-0138 carries ADR-0135's Phase 2-7 increment plan in full depth** — this document's
   §6 covers Phase 1 only; referenced by name, not duplicated here.
-- **Hands off plan-lifecycle and array/buffer ownership modeling to ADR-0127** — every owning type
+- **Hands off plan-lifecycle and array/buffer ownership modeling to ADR-0139** — every owning type
   this document defines (`LirModule`, `RecipeSpec`/`RecipeSpecRegistry`, `ViewRecipe`, `Schedule`/
-  `Unit`, the ownership table in §1.8) is written as a consumer of ADR-0127's single ownership/
+  `Unit`, the ownership table in §1.8) is written as a consumer of ADR-0139's single ownership/
   lifecycle model, not a second one. The concrete hand-off points are the anchors §1.8/§1.9
   already cite directly: `GraphSegment` (`NativeDynamicShapePlan.h`), the `ArtifactStore` three
   tiers (§1.10, depends on ADR-0115), and `PlanLifecycle`/`SegmentPhase` (`DspGraphTypes.h`,
-  `DspSegmentLifecycle.h`) — ADR-0127 is the single place these get a unified ownership-enum and
+  `DspSegmentLifecycle.h`) — ADR-0139 is the single place these get a unified ownership-enum and
   lifetime/coherence rule set; this document does not define a competing one.

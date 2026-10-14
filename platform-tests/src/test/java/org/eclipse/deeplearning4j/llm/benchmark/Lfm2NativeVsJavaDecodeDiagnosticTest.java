@@ -48,7 +48,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * ADR-0123 Phase 0 / LFM2 CUDA decode regression (P0) discriminator D1.
+ * ADR-0135 Phase 0 / LFM2 CUDA decode regression (P0) discriminator D1.
  *
  * <p>{@code TestLLMBenchmarkSuite#testReferencePromptAccuracy} (proc-573) showed LFM2-350M-Extract
  * producing config-invariant gibberish partway through an otherwise syntactically valid JSON
@@ -105,7 +105,7 @@ public class Lfm2NativeVsJavaDecodeDiagnosticTest {
         }
     }
 
-    // D8a/D8b bisection knobs (ADR-0123 Phase 0 / LFM2 CUDA fp16 decode regression).
+    // D8a/D8b bisection knobs (ADR-0135 Phase 0 / LFM2 CUDA fp16 decode regression).
     //
     // BenchmarkConfigApplier.apply(config) unconditionally resets env.setTritonSkipKernels(false)
     // and env.setTritonExcludeOps("") (BenchmarkConfigApplier.java:122,130) and then, only if

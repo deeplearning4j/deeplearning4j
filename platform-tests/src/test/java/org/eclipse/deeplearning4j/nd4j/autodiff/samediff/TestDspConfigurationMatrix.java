@@ -56,7 +56,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  * "Key Regression Test Classes" sections of {@code AGENTS.md}.
  *
  * <p>This class did not exist anywhere in git history; the script and docs referenced
- * it without a backing test (see ADR-0125 "Lowering Plan Compiler and Emitter
+ * it without a backing test (see ADR-0137 "Lowering Plan Compiler and Emitter
  * Interfaces", which documents this exact gap). None of the existing candidate classes
  * ({@code TestDspCaptureConfigMatrix} — a 320-combo capture-config matrix with a
  * different naming/purpose; {@code TestDspConfigEnumeration} — raw env-flag

@@ -1,34 +1,34 @@
-# ADR-0127: Unified Plan Lifecycle and Array Management Across Lowering Backends
+# ADR-0139: Unified Plan Lifecycle and Array Management Across Lowering Backends
 
 ## Status
 
 Proposed. Design-only — no source, test, or build changes accompany this ADR. Raw
 material was gathered read-only from the current tree (including ~100 uncommitted
-files under active edit by parallel work on ADR-0125/0126) via direct file reads and
+files under active edit by parallel work on ADR-0137/0138) via direct file reads and
 five parallel read-only research agents; every citation below was independently
 verified against the file it names. No file other than this one was created or
 modified while producing this document.
 
 Written in parallel with:
-- ADR-0125 revision (lowering/emitter interfaces that *consume* the model in this
+- ADR-0137 revision (lowering/emitter interfaces that *consume* the model in this
   document — the DSL translation, build-time legalization table, Metal/MLX Phase-1
   wiring).
-- ADR-0126 (Phase 2-7 migration increment plan that *sequences* the hooks proposed
+- ADR-0138 (Phase 2-7 migration increment plan that *sequences* the hooks proposed
   in §10 of this document).
 
 This document owns **the model**: types, states, ownership rules, and invariants. It
-does not sequence migration work (ADR-0126's job) and does not design lowering
-interfaces (ADR-0125's job). Where this document's conclusions bear on either, §11
+does not sequence migration work (ADR-0138's job) and does not design lowering
+interfaces (ADR-0137's job). Where this document's conclusions bear on either, §11
 proposes specific edits rather than restating their content.
 
 ## Context
 
-ADR-0123 introduced the staged lowering pipeline (S0-S4, R1-R2) and, in its §7 "who
+ADR-0135 introduced the staged lowering pipeline (S0-S4, R1-R2) and, in its §7 "who
 owns each object" table, first wrote down a conceptual answer to "who owns this
-buffer and when can it be freed." ADR-0124 documented, empirically, that the Triton
+buffer and when can it be freed." ADR-0136 documented, empirically, that the Triton
 lane's arg-table-refresh mechanism and its gap-never-captured-without-refresh
 invariant (§C.5) are the load-bearing correctness properties that seven months of
-regressions kept rediscovering. ADR-0125 formalized the compiler-side types
+regressions kept rediscovering. ADR-0137 formalized the compiler-side types
 (`SegmentSnapshot`, LIR, `RecipeSpec`, `TargetInfo`/`LegalizationTable`) and, in its
 §1.9, correctly declared the native `PlanLifecycle`/`SegmentPhase` structs
 authoritative over the older flat `PlanPhase` enum — but explicitly left "unify plan
@@ -71,8 +71,8 @@ deleted, what's out of scope); invariants and their tests; migration-hook
 placement (phase/increment proposals only).
 
 Out of scope (explicitly deferred to the named ADR): the LIR/emitter DSL and
-build-time legalization table (ADR-0125); the actual Phase 2-7 increment sequencing
-(ADR-0126); `GraphOptimizer` fusion passes (ADR-0116); the HIP backend (pruned —
+build-time legalization table (ADR-0137); the actual Phase 2-7 increment sequencing
+(ADR-0138); `GraphOptimizer` fusion passes (ADR-0116); the HIP backend (pruned —
 `GEM_HIP_GRAPHS` already fails closed per `ModeContract`, §1 below, because no
 backend registers for it; ZLUDA is the working AMD path and needs no new design
 here); `GEM_TVM` (deprecated, falls into `ModeContract`'s generic default case).
@@ -398,7 +398,7 @@ must preserve this exact failover shape rather than re-deriving it.
 - **`CaptureBufferRegistry`** (`graph/gpu/CaptureBufferRegistry.h:40-77`): thin
   per-segment scratch tracker; all actual allocation routes through
   `CudaMemoryPool` — this registry owns bookkeeping only, not memory.
-- **Workspace leases** (D8, ADR-0123 §21; impl `memory/cuda/BackingLeases.h/.cu`):
+- **Workspace leases** (D8, ADR-0135 §21; impl `memory/cuda/BackingLeases.h/.cu`):
   generation-counted leases (`BackingKind{DEVICE, PINNED_HOST}`), ordered purely via
   CUDA events per generation — *"No host sync; reuse is ordered purely via CUDA
   events."*
@@ -477,19 +477,19 @@ Concretely, extend the existing backend-declaration surface
 (`GraphBackendPlanningPolicy`, `GraphBackend.h:107-145`) with declared defaults
 for three axes.
 
-**One `ReplayClass` definition (reconciled with ADR-0125, 2026-10-11).**
-ADR-0125 §1.5/§1.7 already defines `ReplayClass` in
+**One `ReplayClass` definition (reconciled with ADR-0137, 2026-10-11).**
+ADR-0137 §1.5/§1.7 already defines `ReplayClass` in
 `graph/lowering/TargetInfo.h` as `{DIRECT_COMPILED, GRAPH_REPLAY,
 BACKEND_REPLAY_HANDLE, NATIVE_GAP}`, carried per `Unit`. It also names
 `ARG_REFRESH` → `BYTE_COPY` → `REBUILD` as a drift-recovery sub-protocol
 *within* `GRAPH_REPLAY`. An earlier draft of this section defined a second,
 five-value `ReplayClass` that merged the two axes. That would have put two
-enums with the same name in the tree, so this ADR now uses ADR-0125's
+enums with the same name in the tree, so this ADR now uses ADR-0137's
 `ReplayClass` as-is and gives the sub-protocol its own enum, declared in the
 same header:
 
 ```cpp
-// graph/lowering/TargetInfo.h — next to ADR-0125's ReplayClass
+// graph/lowering/TargetInfo.h — next to ADR-0137's ReplayClass
 enum class DriftRecovery : uint8_t {
   NONE = 0,         // ReplayClass != GRAPH_REPLAY: the next call already sees current state
   ARG_REFRESH = 1,  // persistent artifact; refresh via indirect pointer table
@@ -527,12 +527,12 @@ Two rules keep this to one definition:
 - **The policy fields are defaults; the `Unit` carries the resolved value.**
   CUDA composite already mixes rungs inside one plan: islands are
   `ARG_REFRESH`, merged groups are `REBUILD` (§1.2). A single per-backend field
-  could not express that. ADR-0125's `Unit` therefore gains a `DriftRecovery`
+  could not express that. ADR-0137's `Unit` therefore gains a `DriftRecovery`
   field next to its `ReplayClass`, initialized from the backend default and
   overridden per unit by the partitioner.
-- **One declaration site per backend.** ADR-0125's build-time `TargetInfo`
+- **One declaration site per backend.** ADR-0137's build-time `TargetInfo`
   and the runtime `GraphBackendPlanningPolicy` both read the same per-backend
-  constant. ADR-0125 I14's generated-vs-live diff leg asserts they agree.
+  constant. ADR-0137 I14's generated-vs-live diff leg asserts they agree.
   `BufferResidencyClass` is runtime-only, because no legalization decision
   depends on it.
 
@@ -665,10 +665,10 @@ remaining backends either declare `DriftRecovery::NONE` or keep their cheaper
 structural check (`matchesLiveLayouts()`, `computeIslandTopologyHash()`) as a
 `BindingTable`-registered fingerprint function rather than a bespoke call site.
 
-**`BindingTable` shape (fixed here so ADR-0126 P5.1 can schedule).** It is one
+**`BindingTable` shape (fixed here so ADR-0138 P5.1 can schedule).** It is one
 type, not per-backend specializations. Backends differ only in the fingerprint
 function they register, plus the `DriftRecovery` they declare. Exact method
-signatures belong to the implementing increment (ADR-0126 P5.1, Hook A), within
+signatures belong to the implementing increment (ADR-0138 P5.1, Hook A), within
 these rules:
 
 - **Two consult points.** The `BindingTable` is consulted at the
@@ -724,7 +724,7 @@ the resulting artifact is either (a) declared immutable for the plan's lifetime
 will run before every future replay. A `WORKSPACE` slot whose D8 backing lease
 is outstanding satisfies neither condition and is rejected at admission.**
 
-This generalizes ADR-0124 §C.5 ("gap-never-captured-without-refresh") from "gap ops
+This generalizes ADR-0136 §C.5 ("gap-never-captured-without-refresh") from "gap ops
 specifically" to "any baked address, in any backend's captured artifact." It is
 already enforced, correctly but separately, by: Triton's `SINGLE_RESOLUTION_VIOLATION`
 throw when more than one cache entry shares a segment+shapeKey
@@ -790,7 +790,7 @@ lands as part of this discipline, not as a separate mechanism.
 - `GraphBackend`, `GraphBackendPlanningPolicy`, `GraphBackendExecutionPolicy`,
   `GraphBackendCompilationReadiness`, `ModeContract` (`GraphBackend.h`,
   `ModeContract.h`) — the backend-declaration surface, extended per §4 with
-  default `ReplayClass` (ADR-0125's enum), `DriftRecovery`, and
+  default `ReplayClass` (ADR-0137's enum), `DriftRecovery`, and
   `BufferResidencyClass`.
 - `BufferOwnership`, `SlotBufferInfo`, `BufferPointerSnapshot`,
   `validateLifecycleForPhase()` (`SlotBufferOwnership.h`) — the ownership and
@@ -827,8 +827,8 @@ lands as part of this discipline, not as a separate mechanism.
 **Out of scope, unchanged by this ADR:**
 
 - `GraphOptimizer` fusion/section-fusion passes (ADR-0116).
-- The LIR/emitter DSL, `RecipeSpec`, `TargetInfo`/`LegalizationTable` (ADR-0125).
-- Phase 2-7 increment sequencing (ADR-0126).
+- The LIR/emitter DSL, `RecipeSpec`, `TargetInfo`/`LegalizationTable` (ADR-0137).
+- Phase 2-7 increment sequencing (ADR-0138).
 - `GEM_HIP_GRAPHS` — already fails closed via `ModeContract` (no backend
   registers); nothing to design.
 - `GEM_TVM` — deprecated, falls into `ModeContract`'s generic default case.
@@ -851,7 +851,7 @@ direct file-path verification (not assumed):
 | `DspConcurrentPlanSharingTest` | Thread-safety (§7); `#testOutputBufferIsolation` is the mandatory AGENTS.md gate method |
 | `DspCompositeReplayTest` | Composite schedule — islands, gaps, merged groups (§1.2) |
 | `TestDspShapePrePass` | `requiresShapePrePass`/`requiresSuccessfulShapePrePass` (Vulkan, OneDNN) |
-| `TestDspConfigurationMatrix` | 8-config sweep against SLOT_BY_SLOT baseline (added specifically to close a gap ADR-0125 flagged) |
+| `TestDspConfigurationMatrix` | 8-config sweep against SLOT_BY_SLOT baseline (added specifically to close a gap ADR-0137 flagged) |
 | `DspPlanAssertions` | Shared assertion helper library (POINTERS_STABLE, REPLAYING, ~25+ methods) |
 
 **New tests proposed only where the research found a genuine, currently-unverified
@@ -911,12 +911,12 @@ changing-input compiled/native/compiled checks in `DspNativeOnlyCaptureTest`. Th
 CUDA packet passed 294 cases on the 2026-10-13 dirty tree (milestone `108b71ec`); that is not
 qualification of other backends, subsequent changes, or the remaining model/performance gate.
 
-## 10. Migration hooks (placement only — sequencing is ADR-0126's job)
+## 10. Migration hooks (placement only — sequencing is ADR-0138's job)
 
 - **Hook A**: Add the `BindingTable` abstraction (§5) and the shared
   fingerprint-and-compare primitive, replacing the six independently-invented
-  staleness detectors. This is raw material for whichever ADR-0126 increment
-  performs R1 binding/coherence consolidation (ADR-0125 §1.7/§1.9 already names
+  staleness detectors. This is raw material for whichever ADR-0138 increment
+  performs R1 binding/coherence consolidation (ADR-0137 §1.7/§1.9 already names
   that stage) — it is not a new stage.
 - **Hook B**: Wire `IslandCapturePolicy::partition()` as the shared stage-1
   island-boundary pass (§4). The steps, in order:
@@ -928,9 +928,9 @@ qualification of other backends, subsequent changes, or the remaining model/perf
 
   Steps 1-2 are low-risk. Step 3 changes which slots get captured on the decode
   hot path and needs the 250-token benchmark gate.
-- **Hook C**: Add `defaultReplayClass` (ADR-0125's enum) and
+- **Hook C**: Add `defaultReplayClass` (ADR-0137's enum) and
   `defaultDriftRecovery` to `GraphBackendPlanningPolicy`, and a `DriftRecovery`
-  field to ADR-0125's `Unit` (§4). Should land with Hook A (same struct, same
+  field to ADR-0137's `Unit` (§4). Should land with Hook A (same struct, same
   admission point).
 - **Hook D**: Add the `BufferResidencyClass` field (§4) and gate
   `BufferPointerSnapshot::validate()` on `POINTER_STABLE`. Lands with Hooks A/C —
@@ -952,23 +952,23 @@ qualification of other backends, subsequent changes, or the remaining model/perf
 - **Hook I**: Decide the `setCloseable`/`setConstant` symmetry question (§2.6,
   §12 Open Question 1) before any Java-side ownership refactor touches it.
 
-## 11. Proposed edits to ADR-0123 / ADR-0125
+## 11. Proposed edits to ADR-0135 / ADR-0137
 
-- **ADR-0123 §7** ("who owns each object"): update to point at
+- **ADR-0135 §7** ("who owns each object"): update to point at
   `BufferOwnership`/`SlotBufferInfo` as the actual implementation, rather than
   maintaining a parallel conceptual table — two sources of truth for the same
   question is itself a duplication this ADR's model is meant to remove.
-- **ADR-0123 §10** ("R2 replay-classes table"): replace or annotate with the
+- **ADR-0135 §10** ("R2 replay-classes table"): replace or annotate with the
   empirical per-backend mapping in this ADR's §1.2/§3 — several backends (TPU,
   Hexagon's real path, OpenVINO, CPU-MLIR) do not cleanly fit the original 5-way
   taxonomy without the hybrid notes captured here.
-- **ADR-0125 §1.9**: this ADR confirms the decision to declare
+- **ADR-0137 §1.9**: this ADR confirms the decision to declare
   `PlanLifecycle`/`SegmentPhase` authoritative over the flat `PlanPhase` enum was
   correct, and extends it: `SlotPhase` and `SegmentExecOutcome` should be declared
-  authoritative at their respective levels too, closing the gap ADR-0125 left open
+  authoritative at their respective levels too, closing the gap ADR-0137 left open
   at the slot level.
-- **ADR-0125 §7, decision 5**: mark resolved, pointing to this document.
-- **ADR-0125** generally: recommend its emitter-interface work plug into the
+- **ADR-0137 §7, decision 5**: mark resolved, pointing to this document.
+- **ADR-0137** generally: recommend its emitter-interface work plug into the
   existing `GraphBackendPlanningPolicy`/`ModeContract`/`IslandCapturePolicy`
   capability-declaration surface (extended per §4 above) rather than inventing a
   second capability-declaration mechanism alongside it.
@@ -1009,7 +1009,7 @@ qualification of other backends, subsequent changes, or the remaining model/perf
 Adopting this model does not require any immediate source change — §4's two new
 enum fields are additive to existing structs, and every other section names
 existing types as canonical rather than proposing replacements. The cost is
-entirely in the migration hooks (§10), which ADR-0126 will sequence. The benefit,
+entirely in the migration hooks (§10), which ADR-0138 will sequence. The benefit,
 quantified by this research: six independently-invented staleness detectors
 collapse toward one shared primitive (§1.2, §3), a designed-but-unwired island
 boundary pass becomes shared stage 1 for every capturing backend (new capability
@@ -1021,13 +1021,13 @@ somewhere."
 
 ## Relationship to other ADRs
 
-- **ADR-0123** (Staged Lowering Pipeline): this ADR's §1/§2 inventories are the
-  empirical correction to ADR-0123 §7/§10's conceptual tables (§11).
-- **ADR-0124** (Triton Lane Preservation): §6's named invariant is the direct
-  generalization of ADR-0124 §C.5.
-- **ADR-0125** (Lowering Plan Compiler and Emitter Interfaces): this ADR resolves
-  ADR-0125 §7 decision 5; §11 proposes the specific follow-on edits.
-- **ADR-0126** (migration increments, written in parallel): consumes §10's hooks
+- **ADR-0135** (Staged Lowering Pipeline): this ADR's §1/§2 inventories are the
+  empirical correction to ADR-0135 §7/§10's conceptual tables (§11).
+- **ADR-0136** (Triton Lane Preservation): §6's named invariant is the direct
+  generalization of ADR-0136 §C.5.
+- **ADR-0137** (Lowering Plan Compiler and Emitter Interfaces): this ADR resolves
+  ADR-0137 §7 decision 5; §11 proposes the specific follow-on edits.
+- **ADR-0138** (migration increments, written in parallel): consumes §10's hooks
   as raw material for its phase sequencing; this ADR does not sequence them.
 - **ADR-0051** (DataBuffer lifecycle), **ADR-0065/0060** (device failover),
   **ADR-0094** (liveness coloring), **ADR-0111** (Vulkan device management),

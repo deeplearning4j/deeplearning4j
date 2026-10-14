@@ -60,7 +60,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * <ul>
  *   <li>{@code libnd4j/include/ops/declarable/platform/mkldnn/matmul.cpp} (rank &gt; 3 batched
  *       matmul, non-contiguous x/y dup-before-reshape branch; this is the exact root cause of the
- *       ADR-0123 Phase 0 {@code DspOpenVinoAttentionBisectionTest} piece-a all-zero regression)</li>
+ *       ADR-0135 Phase 0 {@code DspOpenVinoAttentionBisectionTest} piece-a all-zero regression)</li>
  *   <li>{@code libnd4j/include/ops/declarable/platform/mkldnn/layer_norm.cpp} (non-contiguous
  *       input/output dup branch)</li>
  *   <li>{@code libnd4j/include/ops/declarable/platform/mkldnn/split.cpp} (non-contiguous input

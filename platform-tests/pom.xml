@@ -118,7 +118,7 @@
         <nd4j.environment.tritonCacheDir></nd4j.environment.tritonCacheDir>
         <nd4j.triton.compileAll></nd4j.triton.compileAll>
         <nd4j.triton.skipKernels></nd4j.triton.skipKernels>
-        <!-- LFM2 CUDA/fp16 decode regression (ADR-0123 Phase 0) bisection knobs. BenchmarkConfigApplier.apply()
+        <!-- LFM2 CUDA/fp16 decode regression (ADR-0135 Phase 0) bisection knobs. BenchmarkConfigApplier.apply()
              unconditionally resets env.setTritonSkipKernels/ExcludeOps(...) and then re-derives both from the
              BenchmarkConfig passed to it, so the nd4j.triton.* env-var properties above are clobbered for any
              test that calls apply(BenchmarkConfig.optimal()...). These reach the BenchmarkConfig itself instead
@@ -2012,7 +2012,7 @@
                         <!-- Test result recording -->
                         <dl4j.test.results.disabled>${dl4j.test.results.disabled}</dl4j.test.results.disabled>
                         <dl4j.test.results.dir>${dl4j.test.results.dir}</dl4j.test.results.dir>
-                        <!-- LFM2 CUDA/fp16 decode regression (ADR-0123 Phase 0) bisection knobs, read directly
+                        <!-- LFM2 CUDA/fp16 decode regression (ADR-0135 Phase 0) bisection knobs, read directly
                              by Lfm2NativeVsJavaDecodeDiagnosticTest and chained onto its BenchmarkConfig so they
                              survive BenchmarkConfigApplier.apply()'s unconditional env.setTriton*(...) reset. -->
                         <lfm2.diag.tritonSkipKernels>${lfm2.diag.tritonSkipKernels}</lfm2.diag.tritonSkipKernels>

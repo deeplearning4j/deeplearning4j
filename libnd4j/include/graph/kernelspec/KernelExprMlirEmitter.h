@@ -77,7 +77,7 @@ struct MlirEmitPolicy {
   // A missing hook is an error, never an identity conversion.
   UnaryFn storageRoundFn;
   // I2 compatibility additions; retain the existing field order. This dormant
-  // interpreter is not the backend-translator architecture from ADR-0125 §1.6.
+  // interpreter is not the backend-translator architecture from ADR-0137 §1.6.
   UnaryFn erfcFn, rintFn, asinFn, acosFn, atanFn, sinhFn, coshFn;
   UnaryFn asinhFn, acoshFn, atanhFn, truncFn;
   BinaryFn atan2Fn, fmodFn;

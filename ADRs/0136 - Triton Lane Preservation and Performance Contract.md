@@ -1,17 +1,17 @@
-# ADR 0124: Triton Lane Preservation and Performance Contract
+# ADR 0136: Triton Lane Preservation and Performance Contract
 
 ## Status
 
 **Proposed — design document, no implementation (2026-10-11).** This ADR is a
-companion to ADR-0123. It does not change code. It collects the evidence for
-ADR-0123's own claim that "Triton is the reference lane... It works in
+companion to ADR-0135. It does not change code. It collects the evidence for
+ADR-0135's own claim that "Triton is the reference lane... It works in
 production" (Phase 3) and that Triton's arg-table refresh/prepare-register
 path is "the reference implementation" R1/R2 extracts, not rewrites (Phase 5).
 It then turns that evidence into a preservation contract, a performance
 contract, a phase-by-phase migration plan, an open-risk list, and a set of
-proposed edits to ADR-0123. The Section G edits were applied to ADR-0123 on
+proposed edits to ADR-0135. The Section G edits were applied to ADR-0135 on
 2026-10-11, with the corrections noted in Section G. Nothing in
-this document should be read as a correction of ADR-0123's architecture —
+this document should be read as a correction of ADR-0135's architecture —
 Triton mostly works today; the record below is dominated by performance
 regressions and near-misses in the capture/replay and gap-dispatch layers
 around a working core, not by the core itself being wrong.
@@ -25,7 +25,7 @@ around a working core, not by the core itself being wrong.
 Standing direction from the user: Triton has mainly produced performance
 regressions, not correctness regressions — buffer sharing and views are
 "mostly working." The job is to design the preservation of what works while
-ADR-0123's Phases 1-7 proceed, and to stop re-litigating already-closed
+ADR-0135's Phases 1-7 proceed, and to stop re-litigating already-closed
 questions. Triton is multi-backend (NVIDIA via CUDA driver/PTX, AMD via
 ZLUDA+HIP bypass, Intel via Level Zero), not CUDA-only; `isTritonAvailable()`
 is the only gate; ZLUDA is the working AMD vehicle with ROCm libraries filling
@@ -34,7 +34,7 @@ Natively compiled ops are the numerical reference for every lowering.
 `GraphExecutionMode` is never forced as a workaround; DSP is never disabled to
 dodge a bug; a fallback is never substituted for a fix.
 
-Sources for this document: ADR-0123 (read in full, current tree, 2026-10-11),
+Sources for this document: ADR-0135 (read in full, current tree, 2026-10-11),
 ADR-0116, ADR-0117, ADR-0061; the `libnd4j-math-kernels` skill's
 backend-coverage reference; 24 dated project-memory files covering Triton/DSP
 performance history back 176 days; a direct, line-cited read of the current
@@ -166,12 +166,12 @@ only when the detected target itself is CUDA/ZLUDA). The AMD compile gate is
 `ZLUDA_TARGET_AMD || HAVE_MIOPEN` (`TritonHipDispatch.h:14-15`) — this is live,
 reachable code for Triton's own kernel compilation and launch path, and is a
 **different file and a different mechanism** from the `graph/hip/
-HipGraphBackend` CUDA-graph-*replay* scaffold that ADR-0123 Phase 0 #11
+HipGraphBackend` CUDA-graph-*replay* scaffold that ADR-0135 Phase 0 #11
 removed (see Section F.1 — the two are easy to conflate and the ADR text
 currently does conflate them).
 
 **Caveat (new finding, not previously documented anywhere in the evidence
-reviewed):** the AMD lanes table in ADR-0123 states "CUDA graph recorder: Not
+reviewed):** the AMD lanes table in ADR-0135 states "CUDA graph recorder: Not
 available" under ZLUDA (`GraphReplayFactory.cpp:159-165`). Triton's
 ARG_REFRESH mechanism (A.1/A.2) exists specifically to patch a *previously
 captured* graph's pinned arg-table bytes before replay. If there is no
@@ -187,18 +187,18 @@ face value.
 
 A single global `std::mutex compileMtx` serializes LLVM-based compilation
 (`TritonTargetDispatch.cpp:742-743` — this exact line number matches
-ADR-0123's own citation, independently confirmed). The disk cache
+ADR-0135's own citation, independently confirmed). The disk cache
 (`TritonGraphBackend_cache.cpp`) hashes FNV1a-64 over an ABI tag, the native
 `buildInfo()` string, `numWarps`/`numStages`/`numCTAs`/`maxNreg`/`fpFusion`/
 `disableLineInfo`, the full TTIR text, and the target-arch string
 (`computeDiskCacheHash`, lines 112-159) — **and deliberately excludes
 `startSlot`/`endSlot`/`segmentShapeKey`** (comment at 122-129: including them
 previously caused "100% disk cache misses across plan lifetimes," e.g.
-between VLM pages). **Correction to ADR-0123 §11 and to the prior
+between VLM pages). **Correction to ADR-0135 §11 and to the prior
 ADR-0061-derived description used earlier in this investigation:** the cache
 file literals are `ttir_<hash>.ptx` and `ttir_<hash>.meta`
 (`TritonGraphBackend_cache.cpp:161-173, 249-264`). There is no `.tkcache`
-file anywhere in the current tree — see the Section G edit for ADR-0123 §11.
+file anywhere in the current tree — see the Section G edit for ADR-0135 §11.
 Live evidence that the cache works cleanly today: all four current `/tmp`
 benchmark logs show `[TRITON_PRELOAD] device=0 kernels=662 alreadyLoaded=662
 reloadedOk=0 reloadedFail=0` repeated across runs — zero reload failures
@@ -220,9 +220,9 @@ scale, and a BHSD/BSHD layout confusion between the planner and the emitter.
 
 ### A.8 Ordered-reduction correctness — PROVEN
 
-ADR-0123 Phase 0 defect #4 (precision parity with native-as-compiled) is
+ADR-0135 Phase 0 defect #4 (precision parity with native-as-compiled) is
 fixed: `TritonOrderedReductionCorrectnessTest` + `TritonCompactReductionTest`,
-17 tests, 0 failures on CUDA (ADR-0123 line 736). A second, independently
+17 tests, 0 failures on CUDA (ADR-0135 line 736). A second, independently
 discovered wrong-math class (`reduce_logsumexp` computing `log(sum(x))`
 instead of `log(sum(exp(x)))`; `reduce_variance`/`stdev` computing a plain sum
 with no mean-of-squares) was found and fixed the same day via
@@ -301,8 +301,8 @@ is a gap in the code.
 ## B. Performance regression timeline
 
 All entries are dated from project memory files (file age stated relative to
-2026-10-11) and cross-checked against ADR-0123/0061/0117 where those
-documents also describe the event. "Stage" uses ADR-0123's own vocabulary
+2026-10-11) and cross-checked against ADR-0135/0061/0117 where those
+documents also describe the event. "Stage" uses ADR-0135's own vocabulary
 (S0 snapshot, S1 semantics, S2 schedule, S3 emission, S4 target compile,
 codegen-compile-cache, link, R1 bind, R2 capture/replay, host-per-replay-work,
 sync/stream-ordering, memory-allocation).
@@ -395,7 +395,7 @@ Five patterns recur across eras, independent of any single fix:
 
 ### C. Preservation contract
 
-ADR-0123 already states the direction: Phase 3 calls Triton "the reference
+ADR-0135 already states the direction: Phase 3 calls Triton "the reference
 lane... It works in production," and Phase 5 states Triton's arg-table
 refresh and prepare/register path "is the reference implementation of
 ARG_REFRESH and device coherence. It is extracted into the shared component,
@@ -405,17 +405,17 @@ exactly which other backends inherit which piece.
 
 | # | Mechanism to adopt as reference | Invariant it depends on | Backends that should inherit it |
 |---|---|---|---|
-| C.1 | Generation-counter stability tracking (`argTableGeneration`/`capturedArgGeneration`/`needsArgRefresh()`, A.2) | Every address source that feeds a bound argument — external input **and** slot output — must call `markArgsStale()` on change. The historical bug this replaced (B.2/B.3's era) existed because only one of the two was checked. When Phase 5 generalizes this into the shared `BindingTable`, each backend must independently enumerate its own invalidation points — Triton's 8 `replayHandle.reset()` sites do not transfer by assumption to `BYTE_COPY` or `DIRECT` backends, which have different reset topologies. | All R1/R2 backends. This is the single biggest win available to `DIRECT` backends (CPU-MLIR, MLX, NNAPI, OpenVINO, oneDNN, ACL), which ADR-0123 §9 itself says currently lack any equivalent coherence mechanism. |
+| C.1 | Generation-counter stability tracking (`argTableGeneration`/`capturedArgGeneration`/`needsArgRefresh()`, A.2) | Every address source that feeds a bound argument — external input **and** slot output — must call `markArgsStale()` on change. The historical bug this replaced (B.2/B.3's era) existed because only one of the two was checked. When Phase 5 generalizes this into the shared `BindingTable`, each backend must independently enumerate its own invalidation points — Triton's 8 `replayHandle.reset()` sites do not transfer by assumption to `BYTE_COPY` or `DIRECT` backends, which have different reset topologies. | All R1/R2 backends. This is the single biggest win available to `DIRECT` backends (CPU-MLIR, MLX, NNAPI, OpenVINO, oneDNN, ACL), which ADR-0135 §9 itself says currently lack any equivalent coherence mechanism. |
 | C.2 | Consolidated per-segment arg-table copy (`copyConsolidatedArgTableToDevice`, A.1) | Consolidation must preserve per-sub-kernel argument **order** and **aliasing** — the same `DataBuffer` bound to two argument rows must resolve to the same device address after consolidation. This is what turned ~79,000 per-kernel H2D memcpys into ~50 (B.11's predecessor fix). | Vulkan's `BYTE_COPY` class is the closest architectural match ("copy drifted inputs into the captured buffers") and the most likely to benefit from the same batching. |
 | C.3 | Persistent pinned host arg-table mailbox (`cachedArgTableHostPinned`, `TritonGraphBackend.h:383-385`) | The buffer must outlive the call-stack frame that populated it — this is what fixed a SIGSEGV-on-replay-reading-freed-stack-memory bug. Ownership moves to the replay handle once a graph captures it as an H2D source (`TritonGraphBackend.h:388-391`). | Any backend whose R1 `BindingTable` construction currently uses a stack-local staging buffer. §9's own wording ("A `BindingTable` is built on every call from the descriptors") does not yet specify persistence — this is a concrete gap to close in Phase 5, see Section G.4. |
 | C.4 | Dtype-aware cache/TTIR keying, corrected per A.6 | B.15's root cause was **not** a missing cache-key dimension — the TTIR text is generated from the op's *declared* dtype, and the KV placeholder was declared FLOAT while holding INT8 bytes, so the cache key (which includes TTIR text) was never wrong given that upstream error. The actual invariant is upstream, in S1: a placeholder's declared dtype must match the dtype of every buffer ever bound to it, checked before any TTIR is generated, not papered over by widening the cache key. | NVRTC/PTX (`JitGraphBackendCommon.cu:340-384`) have the *admission*-side version of this same hole already tracked as Phase 0 defect #2 (admission ignores binding dtypes); the S1 fix generalizes to both. |
-| C.5 | Gap-never-captured-without-refresh | This is ADR-0123's own `REBUILD`/`ARG_REFRESH` contract, but B.3, B.5c and B.6c show it has been violated three times by three different code paths. It needs to be an enforced, named, standing invariant — not documentation — before Phase 5 lands. See Section G.4 and E's Phase 5 exit criterion. | Every backend whose replay class is `REBUILD` or `ARG_REFRESH` (Triton, NVRTC, PTX, CUDA graphs generally). |
+| C.5 | Gap-never-captured-without-refresh | This is ADR-0135's own `REBUILD`/`ARG_REFRESH` contract, but B.3, B.5c and B.6c show it has been violated three times by three different code paths. It needs to be an enforced, named, standing invariant — not documentation — before Phase 5 lands. See Section G.4 and E's Phase 5 exit criterion. | Every backend whose replay class is `REBUILD` or `ARG_REFRESH` (Triton, NVRTC, PTX, CUDA graphs generally). |
 | C.6 | `AttentionContract`'s single-struct-for-planner-and-emitter pattern (A.7) | B.16's root cause in every one of its three bugs was the planner and the emitter each independently re-deriving an assumption (causality, scale, layout) instead of reading one shared contract. | Generalizes beyond attention: any op family where the admission/planning decision and the emission decision can disagree about runtime-shape-dependent layout should be required, by Phase 2's own capability-record generation, to read the same struct the emitter consumes — not two independently-drifting ones. |
-| C.7 | Conservative default compile scope (`ELEMENTWISE+IDENTITY` only, widened only by explicit `tritonCompileAll`/`tritonIncludeTypes`) | B.6b (N108) is direct, measured proof that widening this scope to include decode-time matmul costs 9.5%. This is an optimization decision proven correct by experiment, not a capability gap to be "fixed" by a more permissive admission model. | Phase 2's admission-record generalization (ADR-0123 line ~1023) must keep "can compile" and "should compile" as separate bits for every backend it touches, not just Triton. |
+| C.7 | Conservative default compile scope (`ELEMENTWISE+IDENTITY` only, widened only by explicit `tritonCompileAll`/`tritonIncludeTypes`) | B.6b (N108) is direct, measured proof that widening this scope to include decode-time matmul costs 9.5%. This is an optimization decision proven correct by experiment, not a capability gap to be "fixed" by a more permissive admission model. | Phase 2's admission-record generalization (ADR-0135 line ~1023) must keep "can compile" and "should compile" as separate bits for every backend it touches, not just Triton. |
 
 **Caveat carried over from A.5:** items C.1-C.5 above are proven against
 Triton-on-NVIDIA (or ZLUDA-with-a-working-recorder). Where Triton itself runs
-without a CUDA-graph recorder (AMD lanes, per ADR-0123's own table), the
+without a CUDA-graph recorder (AMD lanes, per ADR-0135's own table), the
 capture-dependent half of C.1/C.3/C.5 has never been exercised, so "extract
 Triton's reference implementation" in Phase 5 should extract the
 NVIDIA-proven, capture-based version, and treat AMD/Intel's uncaptured
@@ -437,10 +437,10 @@ variant of the same one.
 
 #### D.2 Diagnostics and counters to add
 
-None of the above requires a new DSP_DIAG category (ADR-0123's own Non-goals
+None of the above requires a new DSP_DIAG category (ADR-0135's own Non-goals
 already forbid that) — all five fit inside existing COMPILE, JIT, GRAPH_REPLAY
 and BACKEND categories as new counters or a stage tag, consistent with how
-Phase 1's guard-key disagreement counters are already planned (ADR-0123 I10).
+Phase 1's guard-key disagreement counters are already planned (ADR-0135 I10).
 
 #### D.3 Preventing a repeat of B.13's false-positive gate
 
@@ -479,13 +479,13 @@ pinned). Thresholds, anchored to root-caused numbers only:
 
 Each phase in Section E that touches execution runs this sweep plus the
 existing AGENTS.md DSP regression gate (CUDA milestone 2026-10-12: 1358 tests, 0 failures, plus the five staging-fault runs) plus
-`VulkanKernelEmitterStrictReplayTest`, exactly as ADR-0123's own "Phases and
+`VulkanKernelEmitterStrictReplayTest`, exactly as ADR-0135's own "Phases and
 gates" section already requires — this document adds the clock-pinning
 requirement and the threshold corrections, it does not replace the gate.
 
 #### D.5 Byte-identical TTIR/PTX check for migration
 
-ADR-0123's Phase 3 already states the bar: "A Triton hand case is replaced
+ADR-0135's Phase 3 already states the bar: "A Triton hand case is replaced
 only when the generated TTIR is byte-identical, or when exact parity plus the
 250-token sweep shows no change." Operationalized: the disk-cache pipeline
 already produces the diffable artifact (the TTIR text hashed into the cache
@@ -553,20 +553,20 @@ search, to contain the exact relevant content.
 see F.7. The thresholds stated earlier in this section (64.14-65.39 as the
 last root-caused *and* correctness-verified band) stand unchanged.
 
-### E. Triton migration plan across ADR-0123 Phases 1-7
+### E. Triton migration plan across ADR-0135 Phases 1-7
 
-| Phase | What changes for Triton | What stays frozen | Exit criteria (adds to ADR-0123's own gates) |
+| Phase | What changes for Triton | What stays frozen | Exit criteria (adds to ADR-0135's own gates) |
 |---|---|---|---|
-| 1 (Contracts, observe-only) | A new guard-set key computed *alongside* the existing key (I10), with a disagreement counter. Pure instrumentation. | `TritonIRBuilder` emission, `TritonTargetDispatch` dispatch, the disk cache, the generation-counter stability tracking, `AttentionContract`. No behavior change, matching ADR-0123's own Phase 1 rule. | The new guard-set key's disagreement counter must be exactly 0 across the qwen/gemma/lfm2-extract corpus before Phase 2 starts — any disagreement here means the generalized key already diverges from the proven one, and that risk compounds once the key becomes load-bearing. |
-| 2 (Admission) | `canResolveSegment` for Triton expression ops starts consuming generated capability records. | Default compile-scope op-set membership (D.1/C.7) — unification of the capability-record *format* must not, as a side effect, widen which ops Triton is willing to compile for decode. | ADR-0123's own segmentation-dump-identity gate, plus the 250-token sweep (D.4) on TRITON/OPTIMAL — the ADR's current Phase 2 gate checks structure, not throughput. |
-| 3 (Elementwise skeletons) | Triton goes last, one op at a time, per ADR-0123's own stated order (Vulkan → CPU-MLIR/MLIREngine → NVRTC/PTX → Triton). | Hand-written cases keep shadowing the generated ones until parity is proven (ADR-0123's own rule). | D.5's byte-identical-or-parity-plus-sweep bar, with the fixed-not-original-TTIR correction from D.5 applied to every op known to have had a wrong-math hand case. |
+| 1 (Contracts, observe-only) | A new guard-set key computed *alongside* the existing key (I10), with a disagreement counter. Pure instrumentation. | `TritonIRBuilder` emission, `TritonTargetDispatch` dispatch, the disk cache, the generation-counter stability tracking, `AttentionContract`. No behavior change, matching ADR-0135's own Phase 1 rule. | The new guard-set key's disagreement counter must be exactly 0 across the qwen/gemma/lfm2-extract corpus before Phase 2 starts — any disagreement here means the generalized key already diverges from the proven one, and that risk compounds once the key becomes load-bearing. |
+| 2 (Admission) | `canResolveSegment` for Triton expression ops starts consuming generated capability records. | Default compile-scope op-set membership (D.1/C.7) — unification of the capability-record *format* must not, as a side effect, widen which ops Triton is willing to compile for decode. | ADR-0135's own segmentation-dump-identity gate, plus the 250-token sweep (D.4) on TRITON/OPTIMAL — the ADR's current Phase 2 gate checks structure, not throughput. |
+| 3 (Elementwise skeletons) | Triton goes last, one op at a time, per ADR-0135's own stated order (Vulkan → CPU-MLIR/MLIREngine → NVRTC/PTX → Triton). | Hand-written cases keep shadowing the generated ones until parity is proven (ADR-0135's own rule). | D.5's byte-identical-or-parity-plus-sweep bar, with the fixed-not-original-TTIR correction from D.5 applied to every op known to have had a wrong-math hand case. |
 | 4 (Reductions) | Triton gets an ordered-tree schedule with explicit `AccT`. | The two already-fixed reduction test suites (`TritonOrderedReductionCorrectnessTest` + `TritonCompactReductionTest`, 17 tests; the newer ordered-reduction extension, 14/14) must be subsumed, not duplicated, by the generalized spec-triple migration. | Both suites stay green with the **same pass count** through the migration — "a reduction test suite passes" is not sufficient; it must be these specific suites at their current counts. |
-| 5 (R1/R2 consolidation) | A shared `BindingTable` and shared replay-class code, extracted *from* Triton's implementation and adopted by other backends, per ADR-0123's own text. | **No Triton-side behavior change.** ADR-0123 says "extracted into the shared component, not rewritten" — this phase changes other backends, not Triton. | All six Section C preservation-contract invariants (C.1-C.6) must have a named, standing regression test before merge — not the ad hoc `test47`-style repro that originally caught B.3. Concretely: extend `BufferPointerSnapshot`'s 12 invariants (A.3) with a 13th — "no op is captured inside a replay range without a registered per-replay refresh mechanism" — checked on every capture, closing the exact gap that let B.3, B.5c and B.6c each happen independently. This is ADR-0123's own designated "riskiest phase"; this document adds the specific missing test, not a new risk. |
+| 5 (R1/R2 consolidation) | A shared `BindingTable` and shared replay-class code, extracted *from* Triton's implementation and adopted by other backends, per ADR-0135's own text. | **No Triton-side behavior change.** ADR-0135 says "extracted into the shared component, not rewritten" — this phase changes other backends, not Triton. | All six Section C preservation-contract invariants (C.1-C.6) must have a named, standing regression test before merge — not the ad hoc `test47`-style repro that originally caught B.3. Concretely: extend `BufferPointerSnapshot`'s 12 invariants (A.3) with a 13th — "no op is captured inside a replay range without a registered per-replay refresh mechanism" — checked on every capture, closing the exact gap that let B.3, B.5c and B.6c each happen independently. This is ADR-0135's own designated "riskiest phase"; this document adds the specific missing test, not a new risk. |
 | 6 (`ArtifactStore` and AOT) | Triton's disk cache becomes one of the unified tiers; its key format generalizes into the SDZ `sdx-cache` manifest. | Cache *content*/correctness semantics — the generalized key must be a strict superset of A.6's current dimensions (D.1's last row). | Must not regress the measured ~2 tok/s cold-cache cost documented in the Triton perf-benchmarks memory file ("fresh Triton cache gives ~2 tok/s boost," implying a cold cache costs that much) — track this explicitly as a before/after number in the Phase 6 gate, not just correctness. |
 | 7 (Runtime scalars / library-graph interpreters) | Triton kernel args move partially from baked to runtime-scalar, with the ADR-0115 ABI bump — the one phase where Triton's *own* behavior legitimately changes. | n/a — this phase is explicitly where freezing stops applying to Triton. | D.5's byte-identical-TTIR half of the migration bar **does not apply** here by construction (the TTIR legitimately changes shape to carry runtime args) — fall back entirely to "exact parity plus the 250-token sweep," and re-run the INT8-V2 (B.15) and `AttentionContract` (B.16) regression suites in full, since both are dtype/layout-sensitive in ways a runtime-scalar ABI change could disturb that a generic parity sweep might not catch. |
 
 **Rollback rule, every phase:** a `git revert` of the phase's merge commit,
-never a fallback path. This is not a new rule — it is ADR-0123's own
+never a fallback path. This is not a new rule — it is ADR-0135's own
 Non-goals ("No new fallback paths") and Decision 2 (retiring the word
 "fallback" from ADR-0061/0085/0088/0103/0117's text in favor of "declared
 native gap, audited as `isNativeHandled`"), restated here specifically for
@@ -582,7 +582,7 @@ flag that defaults to the old behavior "for now."
 Evidence-backed only; no speculation dressed as fact. Each item states what
 is confirmed versus what remains unverified, and a concrete proposed test.
 
-### F.1 ADR-0117 vs. ADR-0123 Phase 0 #11: HIP graph replay under ZLUDA+AMD — RESOLVED from git history
+### F.1 ADR-0117 vs. ADR-0135 Phase 0 #11: HIP graph replay under ZLUDA+AMD — RESOLVED from git history
 
 **Resolution (2026-10-11, `git log -S ZLUDA_TARGET_AMD`):** both ADRs were
 right at different times. The widened gate ADR-0117's addendum describes was
@@ -603,7 +603,7 @@ record.
 ZLUDA_TARGET_AMD || HAVE_MIOPEN`, and that `HipGraphBackend`'s per-island
 `hipGraph_t` capture via `IslandCapturePolicy::forRocm()` was wired into
 `getGpuGraphBackend()` under a new `GEM_HIP_GRAPHS` branch, exploiting the
-fact that ZLUDA streams are `hipStream_t` underneath. ADR-0123 Phase 0 #11
+fact that ZLUDA streams are `hipStream_t` underneath. ADR-0135 Phase 0 #11
 (lines 719, 743) states the opposite outcome for the same subsystem: "The six
 `graph/hip` sources and every `SD_HIP` branch were removed... Dead today,
 since `SD_HIP` is never defined," citing only `hip/HipGraphBackend.cpp:
@@ -627,7 +627,7 @@ inside `ModeContract.h` case 9 and the six `graph/hip/*` files. If either
 symbol guarded live code at any point, the "dead since `SD_HIP` is never
 defined" justification was incomplete, and the item should be re-opened and
 re-evaluated under a real or emulated ZLUDA+AMD build rather than left closed
-on a partial justification. See Section G.2 for the exact proposed ADR-0123
+on a partial justification. See Section G.2 for the exact proposed ADR-0135
 edit.
 
 ### F.2 Libdevice (`__nv_*`) linking gap for AMD/Intel — confirmed present, not merely reported
@@ -707,7 +707,7 @@ mechanism itself, cross-TU/cross-library symbol identity, stays fragile
 under any build, link or dependency-version change.
 
 Whether a compile failure is still swallowed silently is **unverified for
-the current tree.** ADR-0110 and ADR-0123 forbid silent fallback, but no
+the current tree.** ADR-0110 and ADR-0135 forbid silent fallback, but no
 test has injected a Triton compile failure since those rules landed.
 
 **Proposed test:** the cache-cold compile smoke test in D.1, run after every
@@ -767,7 +767,7 @@ resolution change (`NativeDynamicShapePlan.cpp:2323-2403`,
 `NativePlanCompiler.cpp:539-556`, `LegacyOpTypeCodes.h:94-99`) is a Phase 0
 fix made during the current session — confirmed by file mtime, all three
 files at 2026-10-11 20:21, four days after the B.17 batch53 runs
-(2026-10-07 20:45-21:47) and after ADR-0123 existed. It cannot have produced
+(2026-10-07 20:45-21:47) and after ADR-0135 existed. It cannot have produced
 the matmul 90.8→111.1 / `onnx_multi_head_attention` 82.7→30.6 op-timing
 delta measured on 2026-10-07. It is kept below only as an **unmeasured,
 verify-on-the-pinned-run item**: it may introduce a *new*, separate
@@ -947,9 +947,9 @@ as a veto of the target itself.
 
 ---
 
-## G. Proposed edits to ADR-0123
+## G. Proposed edits to ADR-0135
 
-**Applied to ADR-0123 on 2026-10-11.** Three edits were changed from the
+**Applied to ADR-0135 on 2026-10-11.** Three edits were changed from the
 proposals below:
 
 - **G.2** applied as a resolution, not a "Done but unverified" caveat. Git
@@ -959,7 +959,7 @@ proposals below:
   (`isGapRangeCaptureSafe`), not as a 13th `BufferPointerSnapshot` check.
   The snapshot validates pointer drift after capture, so it cannot stop an
   unsafe capture from being admitted.
-- **G.3** also fixes the second `.tkcache` mention, in ADR-0123's
+- **G.3** also fixes the second `.tkcache` mention, in ADR-0135's
   `ArtifactStore` tier list.
 
 The proposals are kept below as the record of what was reviewed.
@@ -1011,7 +1011,7 @@ this note would reasonably look for a boolean that no longer exists.
 > reading. Triton's own AMD codegen admission (`TritonHipDispatch.h:14-15`,
 > gated identically on `ZLUDA_TARGET_AMD || HAVE_MIOPEN`) is a separate,
 > live, unaffected mechanism — do not conflate the two when resolving this
-> row. See ADR-0124 §F.1.
+> row. See ADR-0136 §F.1.
 
 **Current (AMD lanes table, line 1105, "CUDA graph recorder" row, "ZLUDA-AMD"
 cell):**
@@ -1026,9 +1026,9 @@ cell):**
 > exploiting the fact that ZLUDA streams are `hipStream_t` underneath. Phase
 > 0 #11 above prunes that same scaffold as dead. These two claims about the
 > same code must be reconciled before either is treated as authoritative —
-> see ADR-0124 §F.1.
+> see ADR-0136 §F.1.
 
-**Why:** as written, a reader of ADR-0123 alone has no way to know ADR-0117
+**Why:** as written, a reader of ADR-0135 alone has no way to know ADR-0117
 made a contradictory claim about the exact same files; both ADRs currently
 read as settled on opposite outcomes.
 
@@ -1060,7 +1060,7 @@ incorrect as written, independent of any design question.
 > Before this phase merges, the invariant "no op is ever captured inside a
 > replay range without a registered per-replay refresh mechanism" — violated
 > independently at least three times in production history (two catastrophic
-> throughput regressions and one correctness regression; see ADR-0124 §B.3,
+> throughput regressions and one correctness regression; see ADR-0136 §B.3,
 > §B.5c, §B.6c) — must have a standing, named regression test, not an ad hoc
 > repro written after the fact. Extend `BufferPointerSnapshot`'s invariant
 > set (currently 12, `SlotBufferOwnership.h:310-324`) with this as a 13th,
@@ -1096,12 +1096,12 @@ line numbers; "unverified" should be reserved for the fix, not the defect.
 ### G.6 — "Relationship to other ADRs" section
 
 **Proposed addition (new bullet):**
-> **ADR-0124:** collects the evidence ledger, performance-regression history,
+> **ADR-0136:** collects the evidence ledger, performance-regression history,
 > and preservation/performance invariants that Phase 3 ("Triton is the
 > reference lane") and Phase 5 ("extracted into the shared component, not
 > rewritten") must satisfy. Phase 5's exit criteria should be read jointly
-> with ADR-0124 §C (preservation contract) and §D (performance contract);
-> ADR-0124 §F documents open risks, including a contradiction with
+> with ADR-0136 §C (preservation contract) and §D (performance contract);
+> ADR-0136 §F documents open risks, including a contradiction with
 > ADR-0117 that this ADR's Phase 0 #11 does not currently address.
 
 ---
@@ -1109,7 +1109,7 @@ line numbers; "unverified" should be reserved for the fix, not the defect.
 ## Consequences
 
 - Nothing in this document changes code, tests, or benchmark targets by
-  itself. Its value is in making ADR-0123's Phases 3 and 5 executable against
+  itself. Its value is in making ADR-0135's Phases 3 and 5 executable against
   concrete, dated, file:line-cited evidence instead of the general claim
   that Triton "works in production."
 - The highest-priority action implied by this document is **not** a Phase
@@ -1121,18 +1121,18 @@ line numbers; "unverified" should be reserved for the fix, not the defect.
 - The second-highest-priority action is the cache-cold Triton compile smoke
   test (D.1/F.5). Today the only evidence that fresh Triton compilation
   works is indirect: new PTX files appearing in the disk cache.
-- The ADR-0117/ADR-0123 HIP contradiction (F.1) is resolved from git history
+- The ADR-0117/ADR-0135 HIP contradiction (F.1) is resolved from git history
   and needs no further action beyond the ADR-0117 status note.
-- Applying Section G's edits keeps ADR-0123 internally consistent with
-  ADR-0117 and with the current tree; none of them change ADR-0123's
+- Applying Section G's edits keeps ADR-0135 internally consistent with
+  ADR-0117 and with the current tree; none of them change ADR-0135's
   decisions, only its evidence and two factual citations (the `.tkcache`
   literal, G.3; the "unverified" framing of a now-confirmed defect, G.5).
 
 ## Relationship to other ADRs
 
-- **ADR-0123:** this document is a companion evidence-and-contract layer for
-  ADR-0123's Phases 3 and 5 specifically. It proposes edits (Section G) but
-  does not alter ADR-0123's decisions.
+- **ADR-0135:** this document is a companion evidence-and-contract layer for
+  ADR-0135's Phases 3 and 5 specifically. It proposes edits (Section G) but
+  does not alter ADR-0135's decisions.
 - **ADR-0116:** the KernelSpec/KernelExpr DSL's Triton wiring (its own P1) is
   explicitly future work per ADR-0116 itself; this document's Section C/E
   treat Triton's current hand-written emission as the frozen reference that
@@ -1149,4 +1149,4 @@ line numbers; "unverified" should be reserved for the fix, not the defect.
   disk-cache key's current exclusion of plan-lifetime terms, A.6).
 - **ADR-0110:** "no hidden fallback" is the standing rule this document's
   rollback protocol (Section E) and Decision-2 cross-reference (carried over
-  from ADR-0123) both depend on.
+  from ADR-0135) both depend on.

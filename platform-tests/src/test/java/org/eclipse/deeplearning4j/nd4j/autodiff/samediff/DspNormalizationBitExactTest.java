@@ -61,7 +61,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
  *       log_softmax on rows spanning more than {@code sd_exp}'s ±88 clamp, and
  *       {@code skip_rms_norm} with a bias that joins the residual before normalization.</li>
  *   <li><b>Triton raw bits.</b> A Triton-compiled NORMALIZATION island must reproduce the
- *       native CUDA kernel bit for bit (ADR-0124 §A.11: native ops are the reference;
+ *       native CUDA kernel bit for bit (ADR-0136 §A.11: native ops are the reference;
  *       an emitter is bit-exact or the op stays native). Widths cover power-of-two and
  *       padded rows, single-thread and multi-element-per-thread geometries, a single
  *       {@code [1, N]} row and a rank-1 vector. A slot the emitters cannot reproduce

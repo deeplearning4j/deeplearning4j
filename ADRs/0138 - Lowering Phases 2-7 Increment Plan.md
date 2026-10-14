@@ -1,31 +1,31 @@
-# 0126 - Lowering Phases 2-7 Increment Plan
+# 0138 - Lowering Phases 2-7 Increment Plan
 
 ## Status
 
 Proposed. This ADR is design only. It extends the Phase 2-7 outlines in
-[ADR-0123](0123%20-%20Staged%20Lowering%20Pipeline%20and%20DSP%20Plan%20Integration.md)
+[ADR-0135](0135%20-%20Staged%20Lowering%20Pipeline%20and%20DSP%20Plan%20Integration.md)
 §"Phase 2" through §"Phase 7" into numbered increments at the depth of
-ADR-0123's Phase 1 (`I1`-`I12`) table, using the concrete types from
-[ADR-0125](0125%20-%20Lowering%20Plan%20Compiler%20and%20Emitter%20Interfaces.md)
+ADR-0135's Phase 1 (`I1`-`I12`) table, using the concrete types from
+[ADR-0137](0137%20-%20Lowering%20Plan%20Compiler%20and%20Emitter%20Interfaces.md)
 and the Triton evidence/preservation contract from
-[ADR-0124](0124%20-%20Triton%20Lane%20Preservation%20and%20Performance%20Contract.md).
+[ADR-0136](0136%20-%20Triton%20Lane%20Preservation%20and%20Performance%20Contract.md).
 No source file other than this one was created or edited to produce this plan.
 
 ## How to read this document
 
 - Increment IDs are `P2.n` … `P7.n`; they never renumber `I1`-`I12`, which stay
-  the Phase 1 identifiers owned by ADR-0123/ADR-0125.
+  the Phase 1 identifiers owned by ADR-0135/ADR-0137.
 - Every file:line anchor is one of: **(a) verified here** — read directly
   during this session via the kompile grep/glob tools, with the exact line
   shown; **(b) per ADR-012x §y** — taken from a same-day (2026-10-11)
-  verification pass in ADR-0123/0124/0125 that I did not re-grep myself,
+  verification pass in ADR-0135/0136/0137 that I did not re-grep myself,
   because two other agents are concurrently editing large parts of
   `libnd4j/include/graph/` and re-deriving every one of ~80 anchors this
   session would mostly re-confirm work already done hours earlier at the
   same commit depth; or **(c) UNVERIFIED** — a claim I could not ground in
   code this session. Anchors tagged UNVERIFIED must be checked before the
   increment they appear in starts.
-- "DSP nodes touched" uses the ADR-0123/§DSP-Architecture vocabulary: Gaps
+- "DSP nodes touched" uses the ADR-0135/§DSP-Architecture vocabulary: Gaps
   (`IslandRange{capture=false}`), Islands (`IslandRange{capture=true}`), and
   Joined/merged segments (`resegmentForFreeze(true)`'s capture-budget
   consolidation).
@@ -37,30 +37,30 @@ No source file other than this one was created or edited to produce this plan.
   as of this writing. `run-dsp-matrix.sh` is usable again. Every increment
   below that references the 8-config matrix cites this class as existing,
   not aspirational — superseding any contrary text a reader may still have
-  open from ADR-0123/0125's earlier drafts.
+  open from ADR-0135/0137's earlier drafts.
 - **Sibling ADR split (2026-10-11).** A separate, concurrently-written
-  [ADR-0127 "Unified Plan Lifecycle and Array Management Across Lowering
-  Backends"](0127%20-%20Unified%20Plan%20Lifecycle%20and%20Array%20Management%20Across%20Lowering%20Backends.md)
+  [ADR-0139 "Unified Plan Lifecycle and Array Management Across Lowering
+  Backends"](0139%20-%20Unified%20Plan%20Lifecycle%20and%20Array%20Management%20Across%20Lowering%20Backends.md)
   owns the *model* that Phase 5 below migrates onto: lifecycle states, the
   ownership enum (including the Phase 0 D8 `WORKSPACE_BORROWED` lease), the
   coherence rules, and `BindingTable` as the single binding surface. Phase 5
-  in this ADR owns only the *migration* increments — it references ADR-0127
+  in this ADR owns only the *migration* increments — it references ADR-0139
   by name wherever a model definition is needed and never redefines a
   lifecycle state or ownership type itself. Every Phase 5 increment that
-  would change shape depending on an ADR-0127 choice still unmade is flagged
-  with an explicit "Depends on ADR-0127" line, so the two documents can be
-  reconciled once ADR-0127 lands.
+  would change shape depending on an ADR-0139 choice still unmade is flagged
+  with an explicit "Depends on ADR-0139" line, so the two documents can be
+  reconciled once ADR-0139 lands.
 - Every increment's benchmark gate follows AGENTS.md's DSP Performance
   Benchmarking section: 250-token `run-benchmark.sh` sweeps across
   `SLOT_BY_SLOT`/`OPTIMAL`/`TRITON`/`CUDA_GRAPHS`, clocks pinned, compared
-  against the dated bands in ADR-0124 §D.4 (`SLOT_BY_SLOT` ≈39.25 tok/s,
+  against the dated bands in ADR-0136 §D.4 (`SLOT_BY_SLOT` ≈39.25 tok/s,
   commit `6c182b3c22`, 2026-07-05; `OPTIMAL`/`TRITON` clean band
   64.14-65.39 tok/s; `CUDA_GRAPHS` has **no** clean dated baseline — treat
   establishing one as part of Phase 5, not as an assumed-equal-to-`OPTIMAL`
   number). Fewer tokens are debugging-only evidence, never a throughput claim.
 - Rollback for every increment in every phase is `git revert` of that
   increment's merge commit. No flag-gated dual-path "temporary" fallback is
-  ever an acceptable rollback mechanism (ADR-0124's rollback rule, repeated
+  ever an acceptable rollback mechanism (ADR-0136's rollback rule, repeated
   because Phase 5 is exactly the place an AI-generated "keep the old path
   behind a flag just in case" regression has recurred three times historically
   — see P5.9).
@@ -71,7 +71,7 @@ No source file other than this one was created or edited to produce this plan.
 
 ### P2.1 — Build the capability record generator over `KernelSpec` × `RecipeSpec` × `LoweringPolicy`
 
-**Decided (2026-10-11), per ADR-0125 §7.** The `LegalizationTable` is
+**Decided (2026-10-11), per ADR-0137 §7.** The `LegalizationTable` is
 generated at **build time** by `codegen/op-codegen`, combined with per-build
 backend metadata (the exact backends and targets CMake admitted for that
 build), not computed at process init. The generated table is immutable
@@ -82,7 +82,7 @@ consume this table**, not something this increment computes itself at
 runtime.
 
 **What changes.** A new `codegen/op-codegen` generator target walks the
-`KernelSpecRegistry` and the new `RecipeSpecRegistry` (ADR-0125 §1.3) and, for
+`KernelSpecRegistry` and the new `RecipeSpecRegistry` (ADR-0137 §1.3) and, for
 every `(spec, LoweringPolicy)` pair, encodes which backends the *current
 build's* CMake configuration admits and, for each admitted backend, whether
 that backend's existing admission primitive accepts that spec's shape at
@@ -97,7 +97,7 @@ existing admission entry points — it does not replace any of them:
   `canResolveSegment` delegation to it — **verified here**,
   `libnd4j/include/graph/GraphBackend.h:282-303`.
 - Triton: `TritonIRBuilder::isTritonMappable`, gated on `buildOpTable()` /
-  `OpCategoryTable.h` (per ADR-0125 §2 / skill `backend-coverage.md`
+  `OpCategoryTable.h` (per ADR-0137 §2 / skill `backend-coverage.md`
   "Triton kernel emitters").
 - Vulkan: `opIsRecordable` plus the descriptor-hash catalog lookup —
   **verified here**, the symbol exists in
@@ -105,10 +105,10 @@ existing admission entry points — it does not replace any of them:
   `VulkanSegmentRecorder.cpp`, `VulkanEagerExecutor.cpp`,
   `VulkanKernelEmitterCatalog.cpp`.
 - NVRTC/PTX: the admission/dtype check, corrected citation
-  `:285`/`:417` (per ADR-0125 §8 item 12, replacing ADR-0123's original
+  `:285`/`:417` (per ADR-0137 §8 item 12, replacing ADR-0135's original
   `:189`/`:320`).
 - CPU-MLIR / `MLIREngine`: corrected `rsqrt` citation `:1709-1713` (per
-  ADR-0125 §8 item 12, replacing ADR-0123's original `:1776`).
+  ADR-0137 §8 item 12, replacing ADR-0135's original `:1776`).
 - MLX, OpenVINO, NNAPI, Hexagon, TPU: each backend's own
   `canResolveSegment`/`canFuseSegment` override — **verified here** that the
   symbol exists in `cpu/AclGraphBackend.{h,cpp}`, `cpu/ArmHybridGraphBackend.{h,cpp}`,
@@ -125,7 +125,7 @@ existing admission entry points — it does not replace any of them:
   the working ZLUDA/ROCm-assisted AMD CUDA-compatible execution lane.
 
 The generator's output is a `TargetInfo`/`LegalizationTable` record per
-ADR-0125 §1.5, which **composes with, does not replace**,
+ADR-0137 §1.5, which **composes with, does not replace**,
 `ModeContract` (`ModeContract.h:35-55`) and `GraphBackendPlanningPolicy`
 (`GraphBackend.h:107-145`).
 
@@ -151,7 +151,7 @@ catalogs describe executable combinations; they do not replace traits"
 
 **Tests.** New `CapabilityRecordGenerationTest`, run as part of
 `./generate.sh all`'s own verification step (parallel to the existing
-`KernelSpecCatalogConsistencyTest.java:27` pattern per ADR-0125 §5): asserts
+`KernelSpecCatalogConsistencyTest.java:27` pattern per ADR-0137 §5): asserts
 record count, no duplicate keys, and the trait-contradiction check above.
 Reuses `kernelSpecsMatchOpCategoryTable` from I1 as a precondition — I1 must
 be green before this test can mean anything, because I1 is what guarantees
@@ -178,14 +178,14 @@ this increment's goal.
   above I10's guard-set key ("is this specific instantiation's guard set
   identical to another's"). They do not merge in Phase 2.
 - This increment's design question (process-init vs. build-time generation,
-  previously ADR-0125 §7 open decision 2) is **decided**: build-time via
+  previously ADR-0137 §7 open decision 2) is **decided**: build-time via
   `codegen/op-codegen`, per-build backend metadata, immutable constant data,
   lock-free lookup. No further branch to design here.
 
 ### P2.2 — Wire the resolver cascade to consult capability records before each backend's ad hoc check
 
 **What changes.** `GraphBackendResolver::lowerSegment` and
-`aggregatePlanningPolicy` (ADR-0123's "single generic admission/lowering
+`aggregatePlanningPolicy` (ADR-0135's "single generic admission/lowering
 cascade every backend goes through") gain one extra read: before calling a
 backend's `canResolveSegment`, the resolver looks up P2.1's record. This is
 strictly additive — a capability-record "false" short-circuits to the next
@@ -260,7 +260,7 @@ which only runs for segments admitted as Islands (capture-eligible) or
 **Exit criterion.** Zero `(spec, backend)` pairs where capability is `true`
 but `compileSegment` silently returns a result equivalent to uncompiled
 native execution. Any discovered gap (expected: at minimum the already-logged
-`conv2d_bp`/`deconv2d(+bp)` case from ADR-0124 §F.4, "table-listed with no
+`conv2d_bp`/`deconv2d(+bp)` case from ADR-0136 §F.4, "table-listed with no
 emitter, silently falling back to native") is fixed at the admission source
 (capability must become `false` there) — not patched by adding a runtime
 fallback, which AGENTS.md's no-workarounds rule forbids outright.
@@ -272,7 +272,7 @@ fallback, which AGENTS.md's no-workarounds rule forbids outright.
 test, not a throughput test.
 
 **Dependencies.** Depends on P2.1, P2.2. Directly closes part of
-**ADR-0124 §F.4** (the un-audited rest of the ~105-op emitter table).
+**ADR-0136 §F.4** (the un-audited rest of the ~105-op emitter table).
 
 ### P2.4 — Design and build the segmentation-dump facility
 
@@ -297,14 +297,14 @@ artifact. **New minimal facility**, built entirely on existing infrastructure
 
 1. A new method on the plan object, `dumpSegmentationFingerprint()`, called
    once after `buildSegments()` (`NativeDynamicShapePlan.cpp:9980`, per
-   ADR-0123's 2026-10-11 citation correction) completes. It walks the final
+   ADR-0135's 2026-10-11 citation correction) completes. It walks the final
    `schedule.units` list and emits one `DSP_DIAG(SEGMENT, ...)` line per unit
    containing: unit kind (Gap/Island/Joined), `startSlot`/`endSlot`, the
    ordered op-name sequence, and which backend's capability record (P2.1)
    admitted it.
 2. A content hash over that ordered tuple sequence, reusing the same
    FNV-1a-64 approach Triton's own disk cache already uses for its key
-   (`TritonGraphBackend_cache.cpp:112-159`, per ADR-0124 §A.6 — reusing the
+   (`TritonGraphBackend_cache.cpp:112-159`, per ADR-0136 §A.6 — reusing the
    *algorithm*, not the cache key itself, since this hash answers a different
    question: "is the segmentation identical," not "is the compiled artifact
    reusable").
@@ -347,13 +347,13 @@ P2.3 legitimately moves `conv2d_bp` from "admitted" to "rejected" for one
 backend; that is an *expected* segmentation diff, not a regression).
 
 **DSP nodes touched.** All — this is the plan-level fingerprint comparison
-ADR-0123's Phase 2 outline names explicitly: "model segmentation dumps
+ADR-0135's Phase 2 outline names explicitly: "model segmentation dumps
 (qwen, gemma, lfm2-extract) are identical before and after, or every
 difference is explained."
 
 **Backends.** All backends reachable by these three models' decode graphs.
 
-**Exit criterion.** Exactly ADR-0123's stated Phase 2 gate text, operationalized:
+**Exit criterion.** Exactly ADR-0135's stated Phase 2 gate text, operationalized:
 fingerprint diff is empty, or every non-empty diff line has a matching entry
 in a short changelog this phase's increments append to as they land.
 
@@ -371,11 +371,11 @@ once Phase 2 as a whole is believed complete, to confirm admission-cascade
 changes introduced no throughput regression.
 
 **Dependencies.** Depends on P2.1-P2.4. This is Phase 2's overall exit gate,
-matching ADR-0123's own text verbatim.
+matching ADR-0135's own text verbatim.
 
-### P2.6 — Phase 2 dependency reconciliation and ADR-0125 §7 interaction summary
+### P2.6 — Phase 2 dependency reconciliation and ADR-0137 §7 interaction summary
 
-All four ADR-0125 §7 decisions were resolved by the user on 2026-10-11 and
+All four ADR-0137 §7 decisions were resolved by the user on 2026-10-11 and
 are incorporated directly into the increments above rather than left as
 branches:
 
@@ -402,12 +402,12 @@ above already reflect #1 and #2 directly.
 
 ## Phase 3 — Elementwise skeletons (steps 0-4)
 
-Phase 3 implements ADR-0123's exact five-step order: StableHLO (moved here
+Phase 3 implements ADR-0135's exact five-step order: StableHLO (moved here
 from Phase 1), Vulkan, CPU-MLIR, NVRTC/PTX, Triton last. Each step keeps the
 existing hand-written case alive and shadows it with the generated case until
 parity is proven; only then is the hand case deleted (Decision #1, accepted).
 
-**Emitter model (decided, ADR-0125 §7 #3).** There is one `KernelExpr` DSL
+**Emitter model (decided, ADR-0137 §7 #3).** There is one `KernelExpr` DSL
 definition (ADR-0116) per op. Each backend owns its **own translator** from
 that single DSL into its own representation — Triton's TTIR builder, Vulkan's
 SPIR-V/MLIR emission, StableHLO, CPU-MLIR, NVRTC/PTX C-source, and (Phase 7)
@@ -427,13 +427,13 @@ but mutually divergent implementations.
 **What changes.** StableHLO is one of the six per-backend translators named
 in the emitter-model decision above. A new, minimal StableHLO translator that
 takes a single-op
-`LirModule` (ADR-0125 §1.2, `EXPR`/`REDUCE` kind, `kernelspec::ExprGraph`
+`LirModule` (ADR-0137 §1.2, `EXPR`/`REDUCE` kind, `kernelspec::ExprGraph`
 payload) and emits HLO text, then interprets it host-side and compares against
 today's `HloIRBuilder` output for the same op. This step was moved from Phase 1
-in ADR-0123's own outline specifically because it needs nothing beyond
+in ADR-0135's own outline specifically because it needs nothing beyond
 host-side text/byte comparison — **no TPU hardware is required**, since
 `TpuGraphBackend`/PJRT execution remains stubbed per skill
-`backend-coverage.md` "TPU/PJRT and HLO" and ADR-0124 is explicit that no TPU
+`backend-coverage.md` "TPU/PJRT and HLO" and ADR-0136 is explicit that no TPU
 claim should be made while that stub exists.
 
 **DSP nodes touched.** None at runtime — this is a standalone host-side
@@ -460,7 +460,7 @@ them.
 
 ### P3.1 — Vulkan generic pattern retires the hand-written unary/binary/reduction switch arms
 
-**What changes.** Per ADR-0125 §2's verified Vulkan inventory, the catalog
+**What changes.** Per ADR-0137 §2's verified Vulkan inventory, the catalog
 holds **301 total entries** (247 descriptor-hash + 54 legacy
 family/opNum, `VulkanKernelEmitterCatalog.cpp`), feeding roughly **90 unary +
 45 binary + 10-15 reduction** hand-written MLIR-emission switch arms in
@@ -469,7 +469,7 @@ family/opNum, `VulkanKernelEmitterCatalog.cpp`), feeding roughly **90 unary +
 lines"). This is the exact per-op rewriting pattern that, per the task's own
 framing, triggered the whole cleanup. P3.1 replaces each arm with one call
 into Vulkan's own translator for the single `KernelExpr` DSL (decided
-emitter model, ADR-0125 §7 #3 — a Vulkan-specific translator, not a shared
+emitter model, ADR-0137 §7 #3 — a Vulkan-specific translator, not a shared
 interpreter class) driven by the op's `kernelspec::ExprGraph`, selecting an
 explicit MLIR accumulator type per skill `accumulation-and-reductions.md`
 ("Vulkan: `VulkanSegmentRecorder` selects an explicit MLIR accumulator type
@@ -500,7 +500,7 @@ tolerances for the ones with floating accumulation), plus a 250-token
 benchmark sweep within noise of the pre-change baseline.
 
 **Tests.** Existing `VulkanKernelEmitterStrictReplayTest.java:91`,
-`VulkanReplayEquivalenceTest` (per ADR-0125 §5), extended with the dual-path
+`VulkanReplayEquivalenceTest` (per ADR-0137 §5), extended with the dual-path
 diff described above. New `VulkanGenericLoweringParityTest` sweeping all 90+45
 unary/binary ops explicitly.
 
@@ -514,7 +514,7 @@ model matrix; the applicable gate is Vulkan's own replay test suite plus
 extraction — I6 is explicitly flagged as "the only Phase 1 edit on an
 execution path," meaning P3.1 is the first increment that gets to build on a
 *tested* Vulkan execution-path change rather than a registry-only one). The
-emitter model itself (ADR-0125 §7 #3) is already decided — one `KernelExpr`
+emitter model itself (ADR-0137 §7 #3) is already decided — one `KernelExpr`
 DSL, six independent per-backend translators — so P3.1 has no open-decision
 dependency here; P3.6 below tracks that decided model's standing
 cross-translator-drift risk, not a reject-path branch.
@@ -524,7 +524,7 @@ cross-translator-drift risk, not a reject-path branch.
 **What changes.** One `LoweringPolicy` implementation serves both the
 compiled CPU-MLIR graph backend and the eager `MLIREngine` path, replacing
 whatever per-call-site duplication exists today (corrected anchor: `rsqrt` at
-`MLIREngine.cpp:1709-1713`, per ADR-0125 §8 item 12 — not ADR-0123's original
+`MLIREngine.cpp:1709-1713`, per ADR-0137 §8 item 12 — not ADR-0135's original
 `:1776`).
 
 **DSP nodes touched.** Islands admitted to the CPU-MLIR/`ArmHybridGraphBackend`
@@ -546,7 +546,7 @@ invocations of the same op (previously two independent code paths, now one).
 
 **What changes.** A shared C-source emission policy for NVRTC and PTX,
 replacing per-op hand C generation, using the corrected admission/dtype-check
-anchor `:285`/`:417` (ADR-0125 §8 item 12, replacing ADR-0123's `:189`/`:320`).
+anchor `:285`/`:417` (ADR-0137 §8 item 12, replacing ADR-0135's `:189`/`:320`).
 
 **DSP nodes touched.** Islands admitted to NVRTC/PTX.
 
@@ -567,24 +567,24 @@ legs).
 
 ### P3.4 — Triton last, one op at a time
 
-**What changes.** Per ADR-0123's explicit ordering ("Triton last, one op at a
+**What changes.** Per ADR-0135's explicit ordering ("Triton last, one op at a
 time"), each op migrates from `TritonIRBuilder_emitters.cpp`'s hand-written
 emission to Triton's own translator for the single `KernelExpr` DSL
 (decided emitter model — Triton's translator still emits via
 `TritonIRBuilder`'s own builder calls; it is not a shared interpreter class
-reused by other backends), gated by **ADR-0124 §D.5**'s
+reused by other backends), gated by **ADR-0136 §D.5**'s
 byte-identical-or-parity-plus-sweep bar: TTIR text must be byte-identical to
-the pre-migration TTIR (not some notional "original" TTIR — ADR-0124's own
+the pre-migration TTIR (not some notional "original" TTIR — ADR-0136's own
 correction), or, where legitimate target-specific differences exist, numeric
 parity plus a clean 250-token sweep. Target-neutral math is mandatory per
 skill `backend-coverage.md` "Triton kernel emitters": no unconditional
 `__nv_*` extern calls for ops advertised on AMD/Intel, closing exactly the gap
-ADR-0124 §A.10/§F.2 documents as confirmed-absent libdevice linking.
+ADR-0136 §A.10/§F.2 documents as confirmed-absent libdevice linking.
 
 **Shadowing mechanism.** Same per-op allow-list flag pattern as P3.1, but the
-comparison artifact is TTIR text (not MLIR), diffed via ADR-0124 §D.5's
+comparison artifact is TTIR text (not MLIR), diffed via ADR-0136 §D.5's
 protocol; `TritonGraphBackend_cache.cpp`'s FNV-1a-64 cache key (which
-deliberately excludes `startSlot`/`endSlot`/`segmentShapeKey`, ADR-0124 §A.6)
+deliberately excludes `startSlot`/`endSlot`/`segmentShapeKey`, ADR-0136 §A.6)
 must not change shape as a side effect of this migration — the cache key
 inputs are a frozen contract for this phase, not something P3.4 is free to
 redesign.
@@ -602,7 +602,7 @@ op, before that op's hand case is deleted.
 
 **Tests.** Existing `TritonOrderedReductionCorrectnessTest`,
 `TritonCompactReductionTest` must stay green at the **same pass count**
-(ADR-0124 §E Phase 3 exit criterion, verbatim: "both existing reduction test
+(ADR-0136 §E Phase 3 exit criterion, verbatim: "both existing reduction test
 suites must stay green at the SAME pass count" — this belongs to P4, not P3,
 for reduction ops specifically; P3.4 covers the elementwise/EXPR subset).
 New `TritonGenericEmitterParityTest`, one parameterized case per migrated op.
@@ -625,7 +625,7 @@ hand-written case requires (a) N (recommend N=3, matching the "repeated
 execution to expose stale state" testing convention) consecutive green runs
 of that backend's full strict/parity suite with the generated path default,
 and (b) an unchanged or explained P2.4 segmentation fingerprint for all three
-benchmark models. This is the literal operationalization of ADR-0123
+benchmark models. This is the literal operationalization of ADR-0135
 Decision #1 ("Expression-shaped hand cases are deleted once parity is
 proven") and of ADR-0116's "No emitter or kernel is removed, ever" **being
 overridden specifically for this category** — the override is scoped to
@@ -641,7 +641,7 @@ mechanism first.
 
 ### P3.6 — Cross-translator conformance, the decided-model's standing risk
 
-**Decided (ADR-0125 §7 #3):** one `KernelExpr` DSL, six independent
+**Decided (ADR-0137 §7 #3):** one `KernelExpr` DSL, six independent
 per-backend translators (Triton, Vulkan, StableHLO, CPU-MLIR, NVRTC/PTX,
 Metal). This is not an open branch any more, but it carries a risk the task
 brief itself raised in the context of Vulkan's old per-op rewriting: six
@@ -681,9 +681,9 @@ accumulator representation for every lane:
 | Lane | AccT source | Anchor |
 |---|---|---|
 | Native CPU/CUDA | `OpType::InterType` via `DECLARE_REDUCE_OP`/`DECLARE_REDUCE_FLOAT_OP` | `ops/op_macros_reduce.h`, `loops/cpu/reduce/reduce_same.hpp`, `loops/cuda/reduce/reduce_same.cu` (skill `accumulation-and-reductions.md`) |
-| Triton | explicit TTIR/MLIR reduction element type, ordered-tree schedule | `TritonIRBuilder_emitters.cpp` 3-stage tree (ADR-0124 A.11) |
-| Vulkan | explicit MLIR accumulator type recorded by `VulkanSegmentRecorder` | `reductionCallbacksFor` (`VulkanOpLowerings.cpp:6096-6103`, ADR-0125 §2) |
-| CPU-MLIR | CPU-MLIR's own translator (decided emitter model, ADR-0125 §7 #3), explicit convert where native widens | new, this phase |
+| Triton | explicit TTIR/MLIR reduction element type, ordered-tree schedule | `TritonIRBuilder_emitters.cpp` 3-stage tree (ADR-0136 A.11) |
+| Vulkan | explicit MLIR accumulator type recorded by `VulkanSegmentRecorder` | `reductionCallbacksFor` (`VulkanOpLowerings.cpp:6096-6103`, ADR-0137 §2) |
+| CPU-MLIR | CPU-MLIR's own translator (decided emitter model, ADR-0137 §7 #3), explicit convert where native widens | new, this phase |
 | StableHLO/TPU | explicit converts to a wider reduction computation when native semantics require it, one final convert to output storage | skill `accumulation-and-reductions.md` "TPU/PJRT" |
 
 This directly operationalizes `KernelAccType` on `ReductionTripleSpec`, which
@@ -711,7 +711,7 @@ than expression-shaped).
 ### P4.2 — Preserve the bit-exact `rms_norm` tree as a standing fixture through unification
 
 **What changes.** No production code changes `rms_norm`'s Triton emission
-itself in this increment — the point is to make ADR-0124 §A.11's fix
+itself in this increment — the point is to make ADR-0136 §A.11's fix
 (commit `1199fded8e`, confirmed **2026-09-23** via `git log`, "fix(dsp):
 replicate native rmsnorm reduction bit-exactly in Triton emitter") a
 permanent regression fixture that every later Phase 4 increment must not
@@ -746,7 +746,7 @@ code — every subsequent P4.x increment depends on it staying green.
 
 ### P4.3 — Ordered-reduction correctness carried into every lane
 
-**What changes.** ADR-0124 §A.8's `classifyOrderedReduction`/
+**What changes.** ADR-0136 §A.8's `classifyOrderedReduction`/
 `emitOrderedReductionValue` logic (fixing `reduce_logsumexp`/
 `reduce_variance`/`stdev` wrong-math, where a plain sum had been substituted
 for a genuinely multi-pass algorithm) is generalized from "a Triton-only fix"
@@ -765,7 +765,7 @@ remain unmappable; never substitute a plain sum."
 
 **Exit criterion.** `TritonOrderedReductionCorrectnessTest` +
 `TritonCompactReductionTest` stay at the **same pass count**, 17/0 on CUDA
-(ADR-0124 §E Phase 3/4 exit criterion, verbatim), extended with equivalent
+(ADR-0136 §E Phase 3/4 exit criterion, verbatim), extended with equivalent
 Vulkan/CPU-MLIR cases proving the same ordered formula, not merely the same
 final answer by coincidence on today's test inputs.
 
@@ -782,7 +782,7 @@ generalizing the ordered-reduction rule to other lanes).
 
 ### P4.4 — Empty-input identities and NaN rules, per lane
 
-**What changes.** The recently fixed empty-input contract (ADR-0123 Phase 0
+**What changes.** The recently fixed empty-input contract (ADR-0135 Phase 0
 #24/#26, status "Fixed"/"Done" as of 2026-10-11) is encoded as part of every
 lane's reduction `LoweringPolicy`, not left as a CPU/CUDA-only fix:
 
@@ -828,7 +828,7 @@ enabled broadly, has a documented pipeline-compile-time cost on some drivers;
 measure it against the existing Vulkan disk-cache (ADR-0115 Tier 1/2) warm
 and cold paths, not just raw decode throughput.
 
-**Dependencies.** Depends on P4.1. Depends on ADR-0123 Phase 0 #24/#26 staying
+**Dependencies.** Depends on P4.1. Depends on ADR-0135 Phase 0 #24/#26 staying
 "Fixed"/"Done" — if either regresses, P4.4 cannot proceed until it is
 re-fixed, since this increment's job is to generalize an existing fix, not to
 re-derive it.
@@ -860,7 +860,7 @@ exit gate.
 ## Phase 5 — R1/R2 consolidation (riskiest)
 
 Phase 5 touches bind (R1) and capture/replay (R2) — the stage where three
-independent historical reverts (ADR-0124 §B.3, §B.5c, §B.6c) happened for the
+independent historical reverts (ADR-0136 §B.3, §B.5c, §B.6c) happened for the
 exact same underlying mistake: baking a live gap op into a captured CUDA graph
 with no refresh mechanism. Every increment below either cites one of those
 reverts directly or exists because of the pattern they established.
@@ -869,25 +869,25 @@ reverts directly or exists because of the pattern they established.
 **migration increments only**. The model it migrates onto — lifecycle states,
 the ownership enum (including the Phase 0 D8 `WORKSPACE_BORROWED` lease),
 coherence rules, and `BindingTable` as the single binding surface — is owned
-by the sibling [ADR-0127 "Unified Plan Lifecycle and Array Management Across
-Lowering Backends"](0127%20-%20Unified%20Plan%20Lifecycle%20and%20Array%20Management%20Across%20Lowering%20Backends.md),
+by the sibling [ADR-0139 "Unified Plan Lifecycle and Array Management Across
+Lowering Backends"](0139%20-%20Unified%20Plan%20Lifecycle%20and%20Array%20Management%20Across%20Lowering%20Backends.md),
 written concurrently with this one. Every increment below references
-ADR-0127 by name for model definitions; none of them redefines a lifecycle
+ADR-0139 by name for model definitions; none of them redefines a lifecycle
 state, an ownership type, or the shape of `BindingTable` itself. Where an
-increment's own shape would change depending on a specific choice ADR-0127
+increment's own shape would change depending on a specific choice ADR-0139
 has not yet made, that is called out under an explicit **"Depends on
-ADR-0127"** line so the two documents can be reconciled once ADR-0127 lands.
+ADR-0139"** line so the two documents can be reconciled once ADR-0139 lands.
 
-### P5.1 — Wire the existing R1 bind cascade onto ADR-0127's `BindingTable`
+### P5.1 — Wire the existing R1 bind cascade onto ADR-0139's `BindingTable`
 
-**What changes.** ADR-0127 defines `BindingTable` — the single place that
+**What changes.** ADR-0139 defines `BindingTable` — the single place that
 answers "is this segment's binding still coherent with the current buffer
 addresses" — and how it composes with `ModeContract` (`ModeContract.h:35-55`)
 and `GraphBackendPlanningPolicy` (`GraphBackend.h:107-145`). P5.1's job is
 narrower than defining that type: it is the increment that replaces the
 informal, per-backend version of the coherence question that Triton,
 Vulkan, and CUDA-graph replay each currently answer independently with calls
-into ADR-0127's `BindingTable`, at the R1 bind stage, without changing any
+into ADR-0139's `BindingTable`, at the R1 bind stage, without changing any
 backend's observable behavior.
 
 **DSP nodes touched.** Islands and Joined/merged segments at bind time
@@ -911,19 +911,19 @@ until P5.2 wires Triton's mechanism through it.
 specifically `escapeAnalysis`/`aliasLegality`), I10 (guard-set keys — Phase 1
 keeps them informational; Phase 5 is where the coherence check starts using
 the guard-set key as a load-bearing input), I11 (entry-point hooks becoming
-real call sites rather than placeholders). **Depends on ADR-0127** for: the
+real call sites rather than placeholders). **Depends on ADR-0139** for: the
 exact `BindingTable` interface shape (method signatures this increment calls
 into); whether `BindingTable` is one type or has per-backend specializations;
-and how the coherence stage is sequenced relative to ADR-0127's lifecycle
+and how the coherence stage is sequenced relative to ADR-0139's lifecycle
 states. P5.1 cannot be scheduled until those are fixed.
 
-*Reconciled 2026-10-11 against ADR-0127 §5 ("`BindingTable` shape"):*
+*Reconciled 2026-10-11 against ADR-0139 §5 ("`BindingTable` shape"):*
 - **One type or specializations:** one type. Backends differ only by a
   registered fingerprint function and a declared `DriftRecovery`.
 - **Sequencing:** it is consulted at the `CAPTURING → SEALED` transition and
   before every replay step, never during capture.
-- **Method signatures:** ADR-0127 deliberately leaves these to this increment
-  (its Hook A). P5.1 therefore defines them within ADR-0127 §5's rules and is
+- **Method signatures:** ADR-0139 deliberately leaves these to this increment
+  (its Hook A). P5.1 therefore defines them within ADR-0139 §5's rules and is
   now schedulable.
 
 ### P5.2 — Extract Triton's `ARG_REFRESH` as the shared reference, without rewriting
@@ -933,7 +933,7 @@ arg-table refresh and prepare/register path as the shared ARG_REFRESH
 reference, without rewriting"): `refreshArgTablesForReplay`
 (`gpu/TritonGraphBackend_kernel.cu:1520-1850`), `prepareAliasBindings`, and
 `publishArgumentPointers` (`:1223-1248`) are **not modified**. A new thin
-interface — defined by ADR-0127, not by this increment — calls into them
+interface — defined by ADR-0139, not by this increment — calls into them
 exactly as today's callers do. The generation-counter pair this all rests on
 is **verified here**,
 `NativeDynamicShapePlan.h:1353-1376`:
@@ -951,13 +951,13 @@ Per-segment introspection accessors already exist at
 returning `segments_[segIdx].exec.argTableGeneration`/`capturedArgGeneration`/
 `needsArgRefresh()` — **verified here**) — these are the exact hooks P5.7's
 `GRAPH_REPLAY` counters read from, so this increment's only new work is
-wiring the ADR-0127 coherence check to call `needsArgRefresh()` instead of
+wiring the ADR-0139 coherence check to call `needsArgRefresh()` instead of
 each backend re-deriving staleness independently.
 
 **DSP nodes touched.** Islands under the `GRAPH_REPLAY` replay class (the
-replay-class taxonomy itself — whether this is exactly ADR-0125 §1.7's
+replay-class taxonomy itself — whether this is exactly ADR-0137 §1.7's
 renaming of `SegmentExecOutcome`/`SegmentPhase` or a revised taxonomy — is
-owned by ADR-0127; this increment's extraction is correct under either
+owned by ADR-0139; this increment's extraction is correct under either
 naming, since it only calls the existing Triton functions by name).
 
 **Backends.** Triton (reference implementation), then Vulkan (P5.4) and CUDA
@@ -968,7 +968,7 @@ a target of rewriting); `BindingTable`'s coherence check and Triton's own
 `needsArgRefresh()` agree on every replay step across a 250-token decode.
 
 **Tests.** `DspArgTableGenerationStabilityTest` (new), asserting agreement
-across a full decode run. Must not regress any of ADR-0124 §C.1-C.6 (see
+across a full decode run. Must not regress any of ADR-0136 §C.1-C.6 (see
 P5.6).
 
 **Benchmark gate.** Full 250-token sweep — this sits directly on the decode
@@ -976,21 +976,21 @@ hot path.
 
 **Dependencies.** Depends on P5.1. This is the central increment of Phase 5;
 most later Phase 5 increments build on this extraction. **Depends on
-ADR-0127** for the exact call signature the coherence check exposes for
+ADR-0139** for the exact call signature the coherence check exposes for
 "ask whether this segment needs an arg refresh" — P5.2 assumes that
-signature can wrap `needsArgRefresh()` directly; if ADR-0127's coherence
+signature can wrap `needsArgRefresh()` directly; if ADR-0139's coherence
 rule is richer (e.g., it also folds in a lease-liveness check, see P5.9),
 this extraction's thin wrapper gains that extra check too, without touching
 `refreshArgTablesForReplay` itself.
 
-*Reconciled 2026-10-11 against ADR-0127 §4-§5:*
+*Reconciled 2026-10-11 against ADR-0139 §4-§5:*
 - **Signature:** the per-replay query returns "refresh, rebuild or nothing" in
   one call. `needsArgRefresh()` becomes the `DriftRecovery::ARG_REFRESH`
   instance of that answer.
 - **Lease liveness:** the richer case applies. D8 lease liveness is folded into
   the same fingerprint compare, so the wrapper picks it up without a second
   query.
-- **Replay class naming:** "the `GRAPH_REPLAY` replay class" above is ADR-0125's
+- **Replay class naming:** "the `GRAPH_REPLAY` replay class" above is ADR-0137's
   `ReplayClass::GRAPH_REPLAY` with `DriftRecovery::ARG_REFRESH`; there is one
   enum of each.
 
@@ -1000,14 +1000,14 @@ this extraction's thin wrapper gains that extra check too, without touching
 `phaseWarmup` strictly before `compileAndSealSegments`) and Triton's own
 intra-kernel alias/scratch arena (`reserveAliasArena`/`prepareAliasBindings`,
 `TritonGraphBackend_kernel.cu:1150-1221`) are **two independent fail-closed
-layers today** (ADR-0124 §A.4). Scratch allocation reached through
-ADR-0127's binding surface must *route through* the plan-level
+layers today** (ADR-0136 §A.4). Scratch allocation reached through
+ADR-0139's binding surface must *route through* the plan-level
 `DspBufferColorMap` for plan-level buffers and leave Triton's intra-kernel
 arena exactly as is — a "unify into one scratch model" temptation here is
 explicitly rejected, because collapsing two independent fail-closed checks
 into one removes a defense-in-depth property that exists on purpose. This
 constraint binds regardless of which specific `BindingTable`/coherence
-design ADR-0127 lands on; it is a boundary condition this ADR imposes on
+design ADR-0139 lands on; it is a boundary condition this ADR imposes on
 that design, not a consumer of one of its choices.
 
 **DSP nodes touched.** Islands, at compile time (`phaseWarmup` /
@@ -1016,7 +1016,7 @@ that design, not a consumer of one of its choices.
 **Backends.** Triton (reference), Vulkan, CUDA Graphs.
 
 **Exit criterion.** Both layers remain independently exercisable in tests;
-the ADR-0127 binding surface has zero code path that could satisfy a
+the ADR-0139 binding surface has zero code path that could satisfy a
 `DspBufferColorMap` check by relying on Triton's arena state or vice versa.
 
 **Tests.** Existing coverage for both layers stays green with no shared
@@ -1031,15 +1031,15 @@ constraint, not a performance change.
 
 ### P5.4 — Vulkan pipelines compile at seal, using `BYTE_COPY` as the drift-recovery reference
 
-**What changes.** ADR-0127 owns the drift-recovery ladder's taxonomy
+**What changes.** ADR-0139 owns the drift-recovery ladder's taxonomy
 (`ARG_REFRESH` → `BYTE_COPY` → `REBUILD`, never crossing backends — as
-drafted in ADR-0125 §1.7, now folded into ADR-0127's lifecycle/coherence
+drafted in ADR-0137 §1.7, now folded into ADR-0139's lifecycle/coherence
 model). Vulkan's `BYTE_COPY` reference implementation is the concrete,
 already-existing code this increment migrates onto that ladder:
 `VulkanSegmentRecorder::bindingStaleReason`/`tryRebindDriftedInput`
 (`VulkanSegmentRecorder.cpp:21675-21718`/`:21759+`). Vulkan pipeline
 compilation moves to the seal boundary (not during recording), matching
-ADR-0123's Decision #5 ("Vulkan stays a recorder") and giving the ADR-0127
+ADR-0135's Decision #5 ("Vulkan stays a recorder") and giving the ADR-0139
 binding surface one clean point to ask "is this pipeline compiled yet"
 instead of a recording-time race.
 
@@ -1060,13 +1060,13 @@ test (`VulkanDiskCacheTest`'s three methods) before/after the seal-time move.
 
 **Dependencies.** Depends on P5.1, P5.2. Depends on ADR-0115's Tier 1/Tier 2
 disk cache being in place (already is, per ADR-0115's own phasing).
-**Depends on ADR-0127** for the final `ReplayClass` ladder naming/shape —
+**Depends on ADR-0139** for the final `ReplayClass` ladder naming/shape —
 P5.4 assumes `BYTE_COPY` remains a distinct rung between `ARG_REFRESH` and
-`REBUILD`; if ADR-0127 collapses or renames the ladder, this increment's
+`REBUILD`; if ADR-0139 collapses or renames the ladder, this increment's
 mapping of Vulkan's existing functions onto it is re-labeled, not re-written.
 
-*Reconciled 2026-10-11 against ADR-0127 §4:* the ladder is kept as
-`DriftRecovery{NONE, ARG_REFRESH, BYTE_COPY, REBUILD}`, a sub-axis of ADR-0125's
+*Reconciled 2026-10-11 against ADR-0139 §4:* the ladder is kept as
+`DriftRecovery{NONE, ARG_REFRESH, BYTE_COPY, REBUILD}`, a sub-axis of ADR-0137's
 `ReplayClass::GRAPH_REPLAY`. `BYTE_COPY` remains a distinct rung, so P5.4's
 assumption holds unchanged. Vulkan declares `defaultDriftRecovery = BYTE_COPY`.
 
@@ -1076,15 +1076,15 @@ assumption holds unchanged. Vulkan declares `defaultDriftRecovery = BYTE_COPY`.
 without a registered per-replay refresh" is enforced **at capture admission**
 — `isGapRangeCaptureSafe`, **verified here** at
 `libnd4j/include/graph/impl/NativeDynamicShapePlan_gpubackend.cu:1693`
-(exact match to ADR-0123/0124's citation; this anchor has not drifted despite
+(exact match to ADR-0135/0136's citation; this anchor has not drifted despite
 the concurrent editing elsewhere in the tree) — and at each backend's
 equivalent gate (Vulkan's `canFuseSegment` override, NVRTC/PTX's admission
 check). This is **not** a 13th `BufferPointerSnapshot` check
 (`SlotBufferOwnership.h:228-340`, 12 invariants, validated via
 `validateLifecycleForPhase` at `impl/NativeDynamicShapePlan.cpp:3600-3697`) —
-ADR-0124 §G.4's correction is deliberate: the snapshot validates drift *after*
+ADR-0136 §G.4's correction is deliberate: the snapshot validates drift *after*
 the fact and cannot stop an unsafe capture from being admitted in the first
-place. ADR-0127's binding surface calls `isGapRangeCaptureSafe` (or its
+place. ADR-0139's binding surface calls `isGapRangeCaptureSafe` (or its
 per-backend equivalent) as a hard precondition before ever handing a range to
 `compileAndSealSegments`'s capture path.
 
@@ -1094,10 +1094,10 @@ requiring live host execution (`DYNAMIC_OUTPUT_SIZE`/`HOST_READBACK`/
 `NATIVE_HOST_LOOP`); `isCapturable(mergeViews)`; `OP_TRAIT_ATTENTION` (treated
 as `effective=live_gap`); `OP_TRAIT_EXTERNAL_WORKSPACE` under
 `blockExtWorkspace`; `isFullyWriting() == false`; and external-workspace
-isolation. Whatever ADR-0127 names its binding surface, it must not weaken
+isolation. Whatever ADR-0139 names its binding surface, it must not weaken
 any of these — this increment's constraint is that the surface is a
 *consumer* of this function's answer, never a second opinion that could
-override it, and that constraint does not depend on any open ADR-0127
+override it, and that constraint does not depend on any open ADR-0139
 choice.
 
 **DSP nodes touched.** Gaps, specifically at the Gap/Island capture-admission
@@ -1105,13 +1105,13 @@ boundary — this is exactly where the three historical reverts happened.
 
 **Backends.** All capture-capable backends.
 
-**Exit criterion.** A synthetic reproduction of each of ADR-0124 §B.3, §B.5c,
+**Exit criterion.** A synthetic reproduction of each of ADR-0136 §B.3, §B.5c,
 §B.6c's historical failure patterns (a live gap op baked into a captured
 graph with no refresh) is rejected at admission time, not merely detected
 after corrupting a replay.
 
 **Tests.** New `DspGapCaptureExclusionContractTest` extensions — the class
-already exists per ADR-0125 §5 citation
+already exists per ADR-0137 §5 citation
 (`DspGapCaptureExclusionContractTest.java:224-225`, using
 `assertNoCaptureFailures`); add one parameterized case per historical B.3/
 B.5c/B.6c pattern, reproducing the exact conditions those reverts fixed so a
@@ -1125,7 +1125,7 @@ staying in the 64.14-65.39 tok/s band, not just "no crash."
 **Dependencies.** Depends on P5.1, P5.2, P5.4. This is Phase 5's single most
 important increment.
 
-### P5.6 — ADR-0124 §C.1-C.6, each as a named standing regression test
+### P5.6 — ADR-0136 §C.1-C.6, each as a named standing regression test
 
 | Contract item | Guarantee | Test |
 |---|---|---|
@@ -1137,7 +1137,7 @@ important increment.
 | C.6 | `AttentionContract` pattern generalizes to any op family | New `AttentionContractGeneralizationTest`, proving a second op family (e.g. normalization epilogues) can reuse the same one-struct-for-planner-and-emitters pattern |
 
 **Exit criterion.** All six have a named, independently runnable test, each
-passing before Phase 5 is considered complete — ADR-0124 §E's Phase 5 exit
+passing before Phase 5 is considered complete — ADR-0136 §E's Phase 5 exit
 criterion stated this requirement without naming the tests; this table is
 that naming.
 
@@ -1150,7 +1150,7 @@ that naming.
 fast-path hit rate, computed directly from the per-segment accessors
 **verified here** at `NativeDynamicShapePlan.h:3230-3243`
 (`needsArgRefresh()==false` on a replay step is a fast-path hit); and
-`gapExec` share of total composite-replay time, following up on ADR-0124
+`gapExec` share of total composite-replay time, following up on ADR-0136
 §B.9's finding that `gapExec` was 95-99% of composite-replay time at the time
 of that measurement — Phase 5 needs a live number, not a historical one, to
 know whether `BindingTable`'s consolidation moved that share.
@@ -1176,10 +1176,10 @@ counter reads).
 **What changes.** No production code. Migration order: Triton (reference,
 extracted not rewritten, P5.2) → Vulkan (`BYTE_COPY`, P5.4) → CUDA Graphs
 (`REBUILD`, via `replayMonolithicGraph`,
-`NativeDynamicShapePlan_cudagraph.cu:4012/757/764/780` per ADR-0125 §1.7) →
+`NativeDynamicShapePlan_cudagraph.cu:4012/757/764/780` per ADR-0137 §1.7) →
 NVRTC/PTX. Each lane's migration is its own revertable commit; rollback is
 `git revert` of that commit, never a flag that leaves both the old and new
-path live "for now" — this is the AGENTS.md/ADR-0124 rollback rule applied
+path live "for now" — this is the AGENTS.md/ADR-0136 rollback rule applied
 concretely to the one phase where it has been violated three times
 historically (B.3, B.5c, B.6c were all, in effect, a half-migrated state left
 live).
@@ -1196,9 +1196,9 @@ analogous) CUDA Graphs and NVRTC/PTX increments.
 **What changes.** Phase 0's D8 decision (accepted: "physical-owner leases for
 borrowed workspace memory") requires a lease concept — `scopeOut` must honor
 live leases before a borrowed workspace buffer is reclaimed. The *ownership
-enum* that expresses this lease (whatever ADR-0127 calls its
+enum* that expresses this lease (whatever ADR-0139 calls its
 `WORKSPACE_BORROWED`-equivalent state, and whatever generation/versioning
-field it carries) is owned by ADR-0127, not by this increment. P5.9's job is
+field it carries) is owned by ADR-0139, not by this increment. P5.9's job is
 the migration/enforcement half only: the coherence check (P5.1) must treat a
 live lease exactly like a live arg-table generation — a borrowed-workspace
 buffer cannot be admitted into capture (P5.5's invariant) while its lease is
@@ -1232,20 +1232,20 @@ must fail closed (reject the capture/retirement race), not corrupt a replay.
 concurrency increment.
 
 **Dependencies.** Depends on Phase 0 D8 (accepted). Depends on P5.5.
-**Depends on ADR-0127** for: the exact ownership-enum value and generation/
+**Depends on ADR-0139** for: the exact ownership-enum value and generation/
 versioning field a lease uses (P5.9 assumes *some* generation-like field
 exists to compare against the coherence check's own generation, per P5.2);
 and for whether lease liveness is folded into the same coherence check P5.2
 wraps or exposed as a separate query `BindingTable`-equivalent callers must
 remember to make — the latter is a weaker design this increment would flag
-back to ADR-0127 as a risk, since a separate query is exactly the kind of
+back to ADR-0139 as a risk, since a separate query is exactly the kind of
 "two independent mechanisms that can drift" pattern P5.3 refuses to accept
 for the scratch-arena case.
 
-*Reconciled 2026-10-11 against ADR-0127 §5-§6:*
+*Reconciled 2026-10-11 against ADR-0139 §5-§6:*
 - **No new enum value.** D8 shipped as `BufferOwnership::WORKSPACE` plus a
   generation-counted backing lease (`memory/cuda/BackingLeases.h:61`), and
-  ADR-0127 adds no `WORKSPACE_BORROWED` value. The "Model ownership" paragraph's
+  ADR-0139 adds no `WORKSPACE_BORROWED` value. The "Model ownership" paragraph's
   `WORKSPACE_BORROWED` name above refers to this pairing, not to a separate
   enum value.
 - **Generation field:** the lease generation P5.9 compares against is the
@@ -1259,15 +1259,15 @@ for the scratch-arena case.
 ### P5.10 — git-log-grounded gate for the historical regression commits
 
 **What changes.** No production code. A documented list, grounded by direct
-`git log` lookup this session (not merely cited from ADR-0124's prose), of
+`git log` lookup this session (not merely cited from ADR-0136's prose), of
 the exact commits Phase 5's gates must be able to catch a repeat of:
 
 | Commit | Date | Subject |
 |---|---|---|
-| `1199fded8ec84032e37028328790521012e2d9eb` | 2026-09-23 | fix(dsp): replicate native rmsnorm reduction bit-exactly in Triton emitter (ADR-0124 A.11/B.15a) |
-| `c414f353103d90e4741ac58c66c4fb5db72142a2` | 2026-07-05 | fix(dsp): skip view-alias slots in post-replay fixup re-execution (ADR-0124 B.10/B.11, restored 65.39 tok/s) |
-| `6c182b3c22c4593d08bcb8322a66cd07641b4ccf` | 2026-07-05 | perf(dsp): WS-N4 steady-state trims + explicit cuBLAS TF32 opt-in (SLOT_BY_SLOT ≈39.25 tok/s baseline, ADR-0124 D.4) |
-| `374a69cd8d952f1ce206ea96e3ad4122a00858b5` | 2026-07-04 | fix(dsp): audit-driven merged-replay actuality + JIT-mode PEDANTIC cuBLAS (#53 both roots; ADR-0124 B.15, INT8-V2 KV placeholder dtype) |
+| `1199fded8ec84032e37028328790521012e2d9eb` | 2026-09-23 | fix(dsp): replicate native rmsnorm reduction bit-exactly in Triton emitter (ADR-0136 A.11/B.15a) |
+| `c414f353103d90e4741ac58c66c4fb5db72142a2` | 2026-07-05 | fix(dsp): skip view-alias slots in post-replay fixup re-execution (ADR-0136 B.10/B.11, restored 65.39 tok/s) |
+| `6c182b3c22c4593d08bcb8322a66cd07641b4ccf` | 2026-07-05 | perf(dsp): WS-N4 steady-state trims + explicit cuBLAS TF32 opt-in (SLOT_BY_SLOT ≈39.25 tok/s baseline, ADR-0136 D.4) |
+| `374a69cd8d952f1ce206ea96e3ad4122a00858b5` | 2026-07-04 | fix(dsp): audit-driven merged-replay actuality + JIT-mode PEDANTIC cuBLAS (#53 both roots; ADR-0136 B.15, INT8-V2 KV placeholder dtype) |
 
 P5.5's `DspGapCaptureExclusionContractTest` extensions (the B.3/B.5c/B.6c
 synthetic reproductions) and P5.2's `DspArgTableGenerationStabilityTest`
@@ -1302,7 +1302,7 @@ carefully chosen exclusions, see P6.3):
   over ABI tag, `buildInfo`, `numWarps`/`numStages`/`numCTAs`/`maxNreg`/
   `fpFusion`/`disableLineInfo`, full TTIR text, target arch — **deliberately
   excludes** `startSlot`/`endSlot`/`segmentShapeKey`. Files
-  `ttir_<hash>.ptx`/`.meta` (not `.tkcache` — ADR-0124 §G.3's correction).
+  `ttir_<hash>.ptx`/`.meta` (not `.tkcache` — ADR-0136 §G.3's correction).
 - **Vulkan** (ADR-0115): Tier 0 = DSP plan bytes (inherited,
   `DspPlanDiskCache`), Tier 1 = `VulkanSpirvDiskCache`
   (`spv_<16hex>.spv`/`.meta`), Tier 2 = driver `VkPipelineCache` blob
@@ -1325,7 +1325,7 @@ green unchanged; new `ArtifactStoreFacadeTest` proving each tier adapter
 round-trips through the common interface without altering its underlying key.
 
 **Benchmark gate.** Cold-cache cost for each tier, before/after the facade,
-must be within noise — ADR-0124 §E Phase 6 exit criterion: "must not regress
+must be within noise — ADR-0136 §E Phase 6 exit criterion: "must not regress
 the measured ~2 tok/s cold-cache cost."
 
 **Dependencies.** Depends on I10 (guard-set keys — Phase 6 is where a
@@ -1421,7 +1421,7 @@ share).
 
 ## Phase 7 — Runtime scalars + per-backend `KernelExpr` translators
 
-Per the user's 2026-10-11 decision (ADR-0125 §7, now DECIDED), the emitter
+Per the user's 2026-10-11 decision (ADR-0137 §7, now DECIDED), the emitter
 model is one `KernelExpr` DSL definition translated by each backend into its
 own target representation — never a shared interpreter class. P7.2-P7.5
 below are each a **translator**, following the exact pattern Phase 3
@@ -1484,16 +1484,16 @@ scripts; MLX throughput validation is out of scope for `run-benchmark.sh`.
 
 **Dependencies.** Depends on I4 (MLX leg). Metal/MLX Schedule wiring is
 **not** a dependency of this increment — per the user's 2026-10-11 decision
-(ADR-0125 §7, now DECIDED), Schedule integration moved into Phase 1, where
+(ADR-0137 §7, now DECIDED), Schedule integration moved into Phase 1, where
 macOS CI already validates it. P7.2 only requires that Phase 1 wiring to have
 landed; it does not re-decide or wait on Schedule-integration timing itself.
 
 ### P7.3 — OpenVINO translator for the `KernelExpr` DSL
 
 **What changes.** A `KernelExpr` → OpenVINO translator, using the corrected
-`computeIslandTopologyHash` citation (`:1131`/`:3820`, ADR-0125 §8 item 12,
-replacing ADR-0123's `:1093-1160`/`:3764`) and corrected gelu/round citations
-(`:1661-1662`/`:1679-1683`, replacing ADR-0123's `:1412`/`:1430-1433`).
+`computeIslandTopologyHash` citation (`:1131`/`:3820`, ADR-0137 §8 item 12,
+replacing ADR-0135's `:1093-1160`/`:3764`) and corrected gelu/round citations
+(`:1661-1662`/`:1679-1683`, replacing ADR-0135's `:1412`/`:1430-1433`).
 
 **DSP nodes touched.** Islands admitted to OpenVINO.
 
@@ -1504,7 +1504,7 @@ the translator claims, per skill `testing-and-review.md`'s "oneDNN, ACL,
 Accelerate, cuDNN, MIOpen, MLX, NNAPI, and other in-scope backends match
 native dtype, accumulation, empty, NaN/Inf, alias, and shape behavior."
 
-**Tests.** `DspOpenVinoAccuracyTest.java:76` (existing, per ADR-0125 §5),
+**Tests.** `DspOpenVinoAccuracyTest.java:76` (existing, per ADR-0137 §5),
 extended to cover translator-driven ops.
 
 **Dependencies.** Depends on I4, I9.
@@ -1513,7 +1513,7 @@ extended to cover translator-driven ops.
 
 **What changes.** A `KernelExpr` → NNAPI translator, at the confirmed real
 path `graph/cpu/NnapiGraphBackend.{h,cpp}` — **verified here** via direct
-file search this session (not merely cited from ADR-0125 §8 item 14,
+file search this session (not merely cited from ADR-0137 §8 item 14,
 independently confirmed present in this session's `canResolveSegment` grep
 results above).
 
@@ -1534,7 +1534,7 @@ gates") stays intact.
 
 **What changes.** A `KernelExpr` → Hexagon translator, validated on remote CI
 per the task's explicit constraint. Uses the corrected `resolveKernelBuffers`
-citation (`:97-142`, ADR-0125 §8 item 12, replacing ADR-0123's `:381-421`).
+citation (`:97-142`, ADR-0137 §8 item 12, replacing ADR-0135's `:381-421`).
 
 **DSP nodes touched.** Islands admitted to Hexagon.
 
@@ -1548,15 +1548,15 @@ unverified pending that CI run, not assumed correct.
 
 **Dependencies.** Depends on I4.
 
-### P7.6 — ADR-0124 §D.5 exception: Triton TTIR legitimately changes shape in Phase 7
+### P7.6 — ADR-0136 §D.5 exception: Triton TTIR legitimately changes shape in Phase 7
 
 **What changes.** No production code of its own. A documented exception:
-ADR-0124 §E's Phase 7 exit criterion states D.5's byte-identical rule does
+ADR-0136 §E's Phase 7 exit criterion states D.5's byte-identical rule does
 **not** apply here, because Phase 7's ABI-bump work (P7.1) legitimately
 changes Triton's kernel-argument TTIR shape. The fallback bar is parity +
 sweep, and — because this phase touches argument plumbing that both the
-INT8-V2 KV-cache fix (ADR-0124 B.15, commit `374a69cd8d`) and the
-`AttentionContract` fixes (ADR-0124 B.16/A.7) depend on — both full test
+INT8-V2 KV-cache fix (ADR-0136 B.15, commit `374a69cd8d`) and the
+`AttentionContract` fixes (ADR-0136 B.16/A.7) depend on — both full test
 suites must be re-run in full, not sampled:
 `DspSectionedAttentionTileCoverageTest` (6/6) and whatever INT8-V2 regression
 suite covers B.15's fix.
@@ -1569,13 +1569,13 @@ code change.
 
 ---
 
-## Proposed edits to ADR-0123
+## Proposed edits to ADR-0135
 
-Following the style of ADR-0124 §G and ADR-0125 §8:
+Following the style of ADR-0136 §G and ADR-0137 §8:
 
-1. **Point the Phase 2-7 outline bullets at this ADR.** ADR-0123's existing
+1. **Point the Phase 2-7 outline bullets at this ADR.** ADR-0135's existing
    one-paragraph-per-phase outline (the text this ADR expands) should gain a
-   single line under each phase: "See ADR-0126 for the numbered increment
+   single line under each phase: "See ADR-0138 for the numbered increment
    plan." No other text in those paragraphs needs to change — they remain
    correct as a summary.
 2. **No further citation drift found in this pass.** The anchors re-verified
@@ -1585,18 +1585,18 @@ Following the style of ADR-0124 §G and ADR-0125 §8:
    `:3230-3243`), `canResolveSegment`/`canFuseSegment`
    (`GraphBackend.h:282-303`), `ThreadCudaHandleRetirement.{h,cu}`
    (`helpers/cuda/`), and `graph/cpu/NnapiGraphBackend.{h,cpp}` — all matched
-   ADR-0123/0124/0125's already-corrected citations exactly. Given the
+   ADR-0135/0136/0137's already-corrected citations exactly. Given the
    concurrent editing elsewhere in `libnd4j/include/graph/`, this is worth
    recording explicitly: the DSP core (`NativeDynamicShapePlan*`,
    `GraphBackend.h`, `DspDiagnostics.h`) held stable through this session's
    verification pass even while other files in the same directory tree were
    under active edit by other agents.
-3. **New finding: no segmentation-dump facility exists.** ADR-0123's Phase 2
+3. **New finding: no segmentation-dump facility exists.** ADR-0135's Phase 2
    outline already states the qwen/gemma/lfm2-extract identical-segmentation
    gate as a requirement; it does not say whether the dump mechanism that
    gate needs already exists. This session confirmed it does not
    (`dumpToFile`/`segmentationHash`/`dumpSegmentation`/`dumpSegments`: zero
-   matches in `libnd4j/include/graph`). ADR-0123 should note this as a
+   matches in `libnd4j/include/graph`). ADR-0135 should note this as a
    prerequisite build item, which this ADR's P2.4 now designs.
 4. **`DspDiagnostics.h` has grown past AGENTS.md's documented 16 categories.**
    The live header defines 20 bits (`DSP_DIAG_SEGMENT_BUCKETS`,
@@ -1612,29 +1612,29 @@ Following the style of ADR-0124 §G and ADR-0125 §8:
 5. **Confirm the `TestDspConfigurationMatrix` correction stands.** This ADR's
    "How to read this document" section restates the coordinator's correction
    (CPU: 8 run/4 pass/4 GPU-only skipped by design; CUDA 8/8 pending as a
-   Phase 0 gate) so every reader of ADR-0126 alone, without the ADR-0123/0125
-   edit history, gets the current state. No further ADR-0123 edit is needed
+   Phase 0 gate) so every reader of ADR-0138 alone, without the ADR-0135/0137
+   edit history, gets the current state. No further ADR-0135 edit is needed
    beyond what the coordinator already applied around line 779.
-6. **Note the ADR-0127 split in ADR-0123's Phase 5 outline paragraph.**
-   ADR-0123's existing Phase 5 (R1/R2 consolidation) prose should gain a
-   pointer to the sibling [ADR-0127 "Unified Plan Lifecycle and Array
+6. **Note the ADR-0139 split in ADR-0135's Phase 5 outline paragraph.**
+   ADR-0135's existing Phase 5 (R1/R2 consolidation) prose should gain a
+   pointer to the sibling [ADR-0139 "Unified Plan Lifecycle and Array
    Management Across Lowering
-   Backends"](0127%20-%20Unified%20Plan%20Lifecycle%20and%20Array%20Management%20Across%20Lowering%20Backends.md)
+   Backends"](0139%20-%20Unified%20Plan%20Lifecycle%20and%20Array%20Management%20Across%20Lowering%20Backends.md)
    as the owner of the lifecycle/ownership/`BindingTable` model, with this
    ADR's Phase 5 (P5.1-P5.10) as the owner of the migration increments onto
    that model — mirroring the split this ADR's own Phase 5 preamble
-   describes, so a reader starting from ADR-0123 is routed to both documents
+   describes, so a reader starting from ADR-0135 is routed to both documents
    rather than finding the model only in whichever one they happen to open
    first.
 
 ## Open questions for the user
 
-ADR-0125 §7 decisions 2, 3, and 4 (LegalizationTable generation timing,
+ADR-0137 §7 decisions 2, 3, and 4 (LegalizationTable generation timing,
 emitter model, Metal/MLX Schedule timing) were resolved by the user on
 2026-10-11 and are no longer open; this ADR has been revised throughout to
 match (build-time `LegalizationTable` generation in P2.1; per-backend
 `KernelExpr` translators in Phase 3/4/7; Metal/MLX Schedule wiring moved into
-Phase 1). ADR-0125 §7 decision 1 (RecipeSpec epilogue cross-reference by
+Phase 1). ADR-0137 §7 decision 1 (RecipeSpec epilogue cross-reference by
 `descriptorHash`) was also resolved as recommended and is reflected in P2.1's
 closing summary. The first two items the draft raised were resolved by the coordinator on
 2026-10-11, from standing user directives ("finish the bug fixes so we have a
@@ -1647,23 +1647,23 @@ either one.
    minimum CUDA sweep (`SLOT_BY_SLOT`/`OPTIMAL`/`TRITON`/`CUDA_GRAPHS`, 250
    tokens, clocks pinned, `--op-timing`). P5.5/P5.7/P5.10 then gate against
    that dated number.
-2. **ADR-0124 §B.17 — RESOLVED: treat it as a Phase 0 item.** B.17 is the
+2. **ADR-0136 §B.17 — RESOLVED: treat it as a Phase 0 item.** B.17 is the
    SmolDocling `OPTIMAL` result of 42-44 tok/s against the 64-65 band. The
-   first step is the ADR-0124 §D.6 step-0 re-measure, with clocks pinned.
+   first step is the ADR-0136 §D.6 step-0 re-measure, with clocks pinned.
    - If the re-measure confirms the regression, it is root-caused and fixed
      before Phase 1 lands. Otherwise every later benchmark gate inherits an
      unexplained baseline, and Phase 3/4 changes could be blamed for it.
    - If the re-measure lands inside the band, B.17 is closed as a measurement
-     artifact, and the dated result is recorded in ADR-0124 §B.
-3. **ADR-0127 reconciliation (coordinator action, not a user question).** Phase 5 above is written against "the
-   ADR-0127 model" by name, with every point of specific dependency flagged
-   under an explicit "Depends on ADR-0127" line (P5.1, P5.2, P5.4, P5.9, and
-   the structural constraint in P5.3 that binds regardless of ADR-0127's
-   choices). Once ADR-0127 lands, those flagged lines need a reconciliation
+     artifact, and the dated result is recorded in ADR-0136 §B.
+3. **ADR-0139 reconciliation (coordinator action, not a user question).** Phase 5 above is written against "the
+   ADR-0139 model" by name, with every point of specific dependency flagged
+   under an explicit "Depends on ADR-0139" line (P5.1, P5.2, P5.4, P5.9, and
+   the structural constraint in P5.3 that binds regardless of ADR-0139's
+   choices). Once ADR-0139 lands, those flagged lines need a reconciliation
    pass against its actual lifecycle-state names, ownership-enum values, and
    `BindingTable` interface shape — this ADR does not attempt to predict
-   ADR-0127's answers.
+   ADR-0139's answers.
 
 ---
 
-File written: `/home/agibsonccc/Documents/GitHub/deeplearning4j/ADRs/0126 - Lowering Phases 2-7 Increment Plan.md`
+File written: `/home/agibsonccc/Documents/GitHub/deeplearning4j/ADRs/0138 - Lowering Phases 2-7 Increment Plan.md`
