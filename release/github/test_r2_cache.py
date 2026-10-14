@@ -26,14 +26,14 @@ def load(name, path):
 worker = load("r2_prepare_worker", "release/github/prepare-worker.py")
 builder = load("r2_build_platform", "release/aws/build-platform.py")
 transport = load("r2_cloud_io", "release/aws/cloud-io.py")
-dependency = load("r2_dependency_cache", "release/azure/dependency-cache.py")
+dependency = load("r2_dependency_cache", "release/github/dependency-cache.py")
 
 
 def cache_config():
     return {
         "backend": "s3", "provider": "r2", "bucket": worker.R2_BUCKET,
         "endpoint": worker.R2_ENDPOINT, "region": "auto",
-        "keyPrefix": worker.AZURE_CACHE_PREFIX, "serverSideEncryption": False,
+        "keyPrefix": worker.COMPILER_CACHE_PREFIX, "serverSideEncryption": False,
         "accessKeyIdEnv": "R2_ACCESS_KEY_ID", "secretAccessKeyEnv": "R2_SECRET_ACCESS_KEY",
         "snapshotIdentityBackend": "azure",
         "toolchainCache": {"schemaVersion": 1, "keyPrefix": "deeplearning4j/releases/toolchain-cache/v1"},
@@ -44,7 +44,7 @@ def cache_env():
     return {
         "R2_ACCESS_KEY_ID": " key\n", "R2_SECRET_ACCESS_KEY": " secret\r\n",
         "DL4J_CLOUD_IO": str(ROOT / "release/aws/cloud-io.py"),
-        "DL4J_DEPENDENCY_CACHE_HELPER": str(ROOT / "release/azure/dependency-cache.py"),
+        "DL4J_DEPENDENCY_CACHE_HELPER": str(ROOT / "release/github/dependency-cache.py"),
     }
 
 
@@ -85,7 +85,7 @@ class R2CacheTests(unittest.TestCase):
         self.assertEqual("disk,s3", env["SCCACHE_MULTILEVEL_CHAIN"])
         self.assertEqual("all", env["SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY"])
         self.assertEqual("false", env["SCCACHE_S3_SERVER_SIDE_ENCRYPTION"])
-        self.assertEqual(worker.AZURE_CACHE_PREFIX, env["SCCACHE_S3_KEY_PREFIX"])
+        self.assertEqual(worker.COMPILER_CACHE_PREFIX, env["SCCACHE_S3_KEY_PREFIX"])
         self.assertEqual("auto", env["SCCACHE_REGION"])
 
     def test_toolchain_transport_uses_same_keys_and_requires_adapter(self):
@@ -107,8 +107,22 @@ class R2CacheTests(unittest.TestCase):
                          builder.compiler_cache_snapshot_identity(r2))
 
     def test_private_manifest_strips_old_azure_base_url_preserving_keys(self):
-        manifest = copy.deepcopy(worker.PUBLIC_DEPENDENCY_CACHE)
-        manifest["schemaVersion"] = 1
+        # Manifests copied from the decommissioned Azure account still carry
+        # its publicBaseUrl; only the content-addressed keys may survive.
+        def entry(identity, archive, **extra):
+            return {"identity": identity * 64,
+                    "indexObject": f"deeplearning4j/releases/dependency-cache/v2/index/{identity * 64}.json",
+                    "archiveObject": f"deeplearning4j/releases/dependency-cache/v2/objects/{archive * 64}.tar.gz",
+                    **extra}
+        manifest = {
+            "schemaVersion": 1,
+            "publicBaseUrl": "https://dl4jrel26302370c1eeb25.blob.core.windows.net/releases",
+            "host": entry("a", "b"),
+            "targets": [
+                entry("c", "d", compatibility={"javacppPlatform": "android-arm64", "nativeBackend": "cpu"}),
+                entry("e", "f", compatibility={"javacppPlatform": "android-x86_64", "nativeBackend": "cpu"}),
+            ],
+        }
         def download(command, **kwargs):
             self.assertEqual("r2", kwargs["env"]["DL4J_CACHE_BACKEND"])
             self.assertIn("dl4j-cache", command)
@@ -157,14 +171,6 @@ class R2CacheTests(unittest.TestCase):
         self.assertNotIn("ExtraArgs", args.kwargs)
         self.assertEqual(64 * 1024 * 1024, args.kwargs["Config"].multipart_chunksize)
 
-    def test_migration_dispatch_is_exclusive_with_build_and_publication(self):
-        workflow = (ROOT / ".github/workflows/build-deploy-cross-platform.yml").read_text()
-        for name in ("java-only", "release", "publish-staged"):
-            block = workflow.split(f"  {name}:\n", 1)[1].split("    uses:", 1)[0]
-            self.assertIn("(inputs.cacheMigration == '' || inputs.cacheMigration == 'none')", block)
-        migration = workflow.split("  cache-migration:\n", 1)[1].split("    uses:", 1)[0]
-        self.assertIn("inputs.cacheMigration != '' && inputs.cacheMigration != 'none'", migration)
-
     def test_current_actions_select_r2_without_starting_gha(self):
         action = (ROOT / ".github/actions/run-release-worker/action.yml").read_text()
         self.assertIn("args+=(--r2-cache)", action)
@@ -173,67 +179,19 @@ class R2CacheTests(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/_release-worker.yml").read_text()
         self.assertEqual(2, workflow.count("r2-access-key-id: ${{ secrets.R2_ACCESS_KEY_ID }}"))
         self.assertNotIn("azure-cache-connection-string:", workflow)
+        self.assertIn("release/github/dependency-cache.py", action)
 
-    def test_kompile_native_cache_migrates_only_when_selected(self):
-        migration = load("r2_migrate_cache", "release/github/migrate-cache-to-r2.py")
-        prefix = "deeplearning4j/releases/kompile-native-cache/v1"
-        self.assertNotIn(prefix, migration.PREFIXES)
-        for argv, expected in ((["--mode", "copy"], migration.PREFIXES),
-                               (["--mode", "copy", "--prefix", prefix], (prefix,))):
-            with self.subTest(argv=argv), \
-                 patch.object(sys, "argv", ["migrate-cache-to-r2.py", *argv]), \
-                 patch.object(migration, "environment", return_value={}), \
-                 patch.object(migration.subprocess, "check_output", return_value='{"count": 1, "bytes": 1}'), \
-                 patch.object(migration.subprocess, "run") as run, \
-                 contextlib.redirect_stdout(io.StringIO()):
-                migration.main()
-                copies = [call.args[0][2:4] for call in run.call_args_list if call.args[0][1] == "copy"]
-                self.assertEqual([[f"azure:releases/{name}", f"r2:dl4j-cache/{name}"] for name in expected], copies)
-        for name in ("migrate-cache-to-r2.yml", "build-deploy-cross-platform.yml"):
-            self.assertIn("[all, compiler, auxiliary, kompile, maven]", (ROOT / ".github/workflows" / name).read_text())
-        self.assertIn(f"kompile) prefixes+=(--prefix {prefix}) ;;",
-                      (ROOT / ".github/workflows/migrate-cache-to-r2.yml").read_text())
-
-    def test_maven_migration_is_explicit_and_non_destructive(self):
-        migration = load("r2_migrate_maven", "release/github/migrate-cache-to-r2.py")
-        prefix = "deeplearning4j/releases/maven-repository"
-        self.assertNotIn(prefix, migration.PREFIXES)
-        self.assertIn(prefix, migration.OPTIONAL_PREFIXES)
-        for mode in ("preview", "copy", "verify"):
-            with self.subTest(mode=mode), \
-                 patch.object(sys, "argv", ["migrate-cache-to-r2.py", "--mode", mode, "--prefix", prefix]), \
-                 patch.object(migration, "environment", return_value={}), \
-                 patch.object(migration.subprocess, "check_output", return_value='{"count": 2, "bytes": 42}'), \
-                 patch.object(migration.subprocess, "run") as run, \
-                 contextlib.redirect_stdout(io.StringIO()):
-                migration.main()
-                commands = [call.args[0] for call in run.call_args_list]
-                self.assertEqual(["copy"] if mode == "preview" else
-                                 ["copy", "check"] if mode == "copy" else ["check"],
-                                 [command[1] for command in commands])
-                for command in commands:
-                    self.assertEqual([f"azure:releases/{prefix}", f"r2:dl4j-cache/{prefix}"], command[2:4])
-                    self.assertFalse(set(command) & {"--exclude", "--include", "--delete-excluded"})
-                    if command[1] == "copy":
-                        self.assertEqual(mode == "preview", "--dry-run" in command)
-                    else:
-                        self.assertIn("--download", command)
-                        self.assertIn("--one-way", command)
-        workflow = (ROOT / ".github/workflows/migrate-cache-to-r2.yml").read_text()
-        self.assertIn(f"maven) prefixes+=(--prefix {prefix}) ;;", workflow)
-        self.assertIn("if: runner.environment != 'github-hosted'", workflow)
-
-    def test_maven_migration_rejects_empty_inventory(self):
-        migration = load("r2_migrate_empty_maven", "release/github/migrate-cache-to-r2.py")
-        with patch.object(sys, "argv", ["migrate-cache-to-r2.py", "--mode", "copy", "--prefix",
-                                       "deeplearning4j/releases/maven-repository"]), \
-             patch.object(migration, "environment", return_value={}), \
-             patch.object(migration.subprocess, "check_output", return_value='{"count": 0, "bytes": 0}'), \
-             patch.object(migration.subprocess, "run") as run, \
-             contextlib.redirect_stdout(io.StringIO()):
-            with self.assertRaisesRegex(ValueError, "empty source namespace"):
-                migration.main()
-            run.assert_not_called()
+    def test_decommissioned_azure_release_path_is_gone(self):
+        for name in ("release.py", "release-plan.json", "worker.sh", "worker.ps1",
+                     "cloud-io.py", "dependency-cache.py"):
+            self.assertFalse((ROOT / "release/azure" / name).exists(), name)
+        self.assertFalse((ROOT / ".github/workflows/migrate-cache-to-r2.yml").exists())
+        workflow = (ROOT / ".github/workflows/build-deploy-cross-platform.yml").read_text()
+        self.assertNotIn("cacheMigration", workflow)
+        self.assertNotIn("migrate-cache-to-r2", workflow)
+        with tempfile.TemporaryDirectory() as temporary, \
+             self.assertRaisesRegex(ValueError, "unsupported compilerCache.backend 'azure'"):
+            builder.configure_compiler_cache({"compilerCache": {"backend": "azure"}}, Path(temporary), {})
 
 
 @unittest.skipUnless(os.environ.get("DL4J_R2_LIVE_VALIDATION") == "1", "remote authenticated validation only")
@@ -278,7 +236,7 @@ class R2LiveCacheTests(unittest.TestCase):
             source.mkdir()
             (source / "payload.txt").write_text("R2 worker archive contract v1\n")
             identity = dependency.canonical_identity({"contract": "r2-worker-transport-v1"})
-            common = [sys.executable, str(ROOT / "release/azure/dependency-cache.py")]
+            common = [sys.executable, str(ROOT / "release/github/dependency-cache.py")]
             options = ["--cloud-io", str(ROOT / "release/aws/cloud-io.py"),
                        "--bucket", worker.R2_BUCKET,
                        "--prefix", "deeplearning4j/releases/toolchain-cache/v1",

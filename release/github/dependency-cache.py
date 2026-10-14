@@ -63,7 +63,6 @@ def cloud_command(
     bucket: str,
     object_name: str,
     file: Path,
-    client_id: str | None,
     missing_exit_code: int | None = None,
 ) -> list[str]:
     command = [
@@ -77,8 +76,6 @@ def cloud_command(
         "--file",
         str(file),
     ]
-    if client_id:
-        command.extend(["--client-id", client_id])
     if missing_exit_code is not None:
         command.extend(["--missing-exit-code", str(missing_exit_code)])
     return command
@@ -90,7 +87,6 @@ def cloud_download(
     bucket: str,
     object_name: str,
     file: Path,
-    client_id: str | None,
     optional: bool,
 ) -> bool:
     file.parent.mkdir(parents=True, exist_ok=True)
@@ -101,7 +97,6 @@ def cloud_download(
             bucket=bucket,
             object_name=object_name,
             file=file,
-            client_id=client_id,
             missing_exit_code=MISS_EXIT_CODE if optional else None,
         ),
         check=False,
@@ -121,7 +116,6 @@ def cloud_upload(
     bucket: str,
     object_name: str,
     file: Path,
-    client_id: str | None,
 ) -> None:
     subprocess.run(
         cloud_command(
@@ -130,7 +124,6 @@ def cloud_upload(
             bucket=bucket,
             object_name=object_name,
             file=file,
-            client_id=client_id,
         ),
         check=True,
     )
@@ -290,7 +283,6 @@ def restore(args: argparse.Namespace) -> int:
             bucket=args.bucket,
             object_name=index_object(args.prefix, name, identity),
             file=index_path,
-            client_id=args.client_id,
             optional=True,
         ):
             print(f"[dl4j-toolchain-cache] miss name={name} identity={identity}", flush=True)
@@ -302,7 +294,6 @@ def restore(args: argparse.Namespace) -> int:
             bucket=args.bucket,
             object_name=str(index["archiveObject"]),
             file=archive,
-            client_id=args.client_id,
             optional=False,
         ):
             raise RuntimeError(f"dependency cache archive is missing for {name}/{identity}")
@@ -362,7 +353,6 @@ def publish(args: argparse.Namespace) -> int:
             bucket=args.bucket,
             object_name=object_name,
             file=archive,
-            client_id=args.client_id,
         )
         index = {
             "schemaVersion": SCHEMA_VERSION,
@@ -384,7 +374,6 @@ def publish(args: argparse.Namespace) -> int:
             bucket=args.bucket,
             object_name=index_object(args.prefix, name, identity),
             file=index_path,
-            client_id=args.client_id,
         )
     print(
         f"[dl4j-toolchain-cache] published name={name} identity={identity} "
@@ -404,7 +393,6 @@ def parser() -> argparse.ArgumentParser:
         command.add_argument("--prefix", required=True)
         command.add_argument("--name", required=True)
         command.add_argument("--identity", required=True)
-        command.add_argument("--client-id")
     restore_command = commands.choices["restore"]
     restore_command.add_argument("--destination", type=Path, required=True)
     restore_command.set_defaults(func=restore)

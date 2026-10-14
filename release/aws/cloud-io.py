@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """S3-compatible worker archive transport, including private Cloudflare R2.
 
-Shares the download/upload CLI contract with Azure and GCP transports. Boto3's
-managed transfers stream archives, retry requests and use multipart uploads;
-no Azure implementation or stored object is changed by this adapter.
+Shares the download/upload CLI contract with the GCP transport. Boto3's
+managed transfers stream archives, retry requests and use multipart uploads.
 """
 
 import argparse
@@ -85,7 +84,6 @@ def main():
     parser.add_argument("--bucket", required=True)
     parser.add_argument("--object", required=True)
     parser.add_argument("--file", type=Path, required=True)
-    parser.add_argument("--client-id", default="")  # shared transport CLI
     parser.add_argument("--missing-exit-code", type=int)
     args = parser.parse_args()
     return transfer(args.action, args.bucket, args.object, args.file, args.missing_exit_code)

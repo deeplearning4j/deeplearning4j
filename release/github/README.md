@@ -8,60 +8,9 @@ Linux jobs run in the container image declared for their canonical shard. Window
 
 The shared GitHub worker uses Cloudflare R2 for compiler, toolchain, and dependency caches. It requires `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`; credentials are passed through environment variables, not written into generated worker configurations. The private bucket is `dl4j-cache` at `https://318204901782458555a243ad96f80e3f.r2.cloudflarestorage.com`, using the S3 API with region `auto`. Compiler objects retain prefix `deeplearning4j/releases/compiler-cache/v1`.
 
-`run-release-worker` selects `--r2-cache` and installs S3-enabled sccache binaries. Cache object paths and snapshot identities are preserved during the transport cutover. The generated `snapshotIdentityBackend: azure` value preserves the historical snapshot naming scheme; it does not select Azure transport. The normal worker does not require `AZURE_SCCACHE_CONNECTION_STRING` or silently fall back when R2 secrets are absent.
+`run-release-worker` selects `--r2-cache` and installs S3-enabled sccache binaries. Cache object paths and snapshot identities were preserved when the caches moved from Azure to R2. The generated `snapshotIdentityBackend: azure` value preserves the historical snapshot naming scheme; it does not select a transport. The worker fails rather than falling back when R2 secrets are absent. Without `--r2-cache`, `prepare-worker.py config` emits no remote cache configuration.
 
-## Existing Azure cache and Maven repository migration to R2
-
-`migrate-cache-to-r2.yml` is a manual, GitHub-hosted transfer, not a native build.
-It requires `AZURE_SCCACHE_CONNECTION_STRING`, `R2_ACCESS_KEY_ID`, and
-`R2_SECRET_ACCESS_KEY`. The private destination is bucket `dl4j-cache` at
-`https://318204901782458555a243ad96f80e3f.r2.cloudflarestorage.com`.
-
-Run `preview` first to check credentials and inventory the compiler, toolchain,
-and dependency cache namespaces. Then run `copy`; it preserves object paths,
-copies missing/changed objects, and verifies source/destination bytes with
-`rclone check --download --one-way`. `verify` repeats just the byte check.
-Empty source namespaces fail rather than being reported as successful migrations.
-No mode deletes Azure objects or extra R2 objects. Failed/interrupted copies can
-be rerun; no cache clearing or recompilation is needed.
-
-Copying and byte verification both read Azure data and can incur Azure egress
-charges. Source writers must be quiesced for the final delta and verification;
-a live copy is not an atomic snapshot. Inspect the Actions inventory and final
-verification result, not just the transfer progress. Use the already-registered dispatcher on the working branch:
-
-```bash
-gh workflow run build-deploy-cross-platform.yml --ref ag_new_release_updates_2 \
-  -f cacheMigration=preview
-```
-
-After reviewing the preview, use `cacheMigration=copy`. The migration option
-skips all build and publication jobs; ordinary dispatches remain unchanged.
-Kompile's native AOT image cache (`deeplearning4j/releases/kompile-native-cache/v1`)
-is not part of `all`; add `-f cacheNamespace=kompile` to copy it.
-
-For the existing Maven repository, add `-f cacheNamespace=maven`, first with
-`cacheMigration=preview`, then `copy` and `verify`. This explicitly copies
-`releases/deeplearning4j/releases/maven-repository` from the existing
-`dl4jrel26302370c1eeb25` Azure account to
-`dl4j-cache/deeplearning4j/releases/maven-repository` in R2. It retains every
-relative path, including snapshot metadata, classifiers, checksums and hidden
-completion markers; no include/exclude filter is applied. `all` remains limited
-to the three worker caches. Sonatype snapshot and Central publishing remain
-unchanged; an R2 data copy does not repair missing Sonatype snapshot metadata.
-
-`DL4JResources` uses the separate `dl4jdata` Azure account, with datasets,
-models and resources containers. The release/cache account credential is not
-access to that account. Resource migration requires verified source listing
-access and a verified destination/public URL mapping before changing resource
-read URLs. Do not substitute the private R2 S3 API endpoint for a public URL.
-
-The migration command is the **data-copy stage only**: it does not itself
-change worker configuration or remove legacy Azure support. The shared GitHub
-worker already selects R2 transport as described above. A verified copy alone
-does not establish compiler-cache hits, qualify all classifier builds, or
-migrate public Maven/resource URLs. Inspect worker cache-hit and transport
-evidence separately; public repository cutover is a distinct operation.
+The Azure release controller (`release/azure`) and the one-time Azure-to-R2 migration workflow have been removed; all release caches live in R2. `DL4JResources` still reads datasets, models and resources from the separate public `dl4jdata` Azure account; moving those read URLs needs a verified public R2 URL mapping. Do not substitute the private R2 S3 API endpoint for a public URL.
 
 ## Sonatype publication
 

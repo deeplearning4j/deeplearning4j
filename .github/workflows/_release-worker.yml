@@ -207,8 +207,8 @@ jobs:
           python3 -m unittest \
             test_full_release_repository test_release_publication_safety \
             release.github.test_worker release.central.test_repository \
-            release.aws.test_release release.azure.test_release \
-            release.azure.test_dependency_cache release.gcp.test_release \
+            release.aws.test_release release.github.test_dependency_cache \
+            release.gcp.test_release \
             2>&1 | tee "${RUNNER_TEMP}/release-contracts.log"
       - name: Retain release contract evidence
         if: ${{ always() && inputs.workflow == 'all' }}

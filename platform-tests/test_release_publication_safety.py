@@ -398,8 +398,7 @@ class PublicationWorkflowSafetyTests(unittest.TestCase):
                         self.assertEqual(expected, result.stdout.splitlines())
 
     def test_release_workers_do_not_substitute_distro_mlir_packages(self):
-        for filename in ("github/bootstrap-worker.sh", "aws/worker.sh",
-                         "azure/worker.sh", "gcp/worker.sh"):
+        for filename in ("github/bootstrap-worker.sh", "aws/worker.sh", "gcp/worker.sh"):
             with self.subTest(worker=filename):
                 source = (ROOT / "release" / filename).read_text()
                 self.assertNotIn("llvm-18-dev", source)

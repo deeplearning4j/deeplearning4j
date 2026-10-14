@@ -280,7 +280,6 @@ class ReleaseValidationTest(unittest.TestCase):
         root = Path(__file__).parents[2]
         pinned_files = [
             root / "release/aws/worker.ps1",
-            root / "release/azure/worker.ps1",
             root / "release/gcp/worker.ps1",
             root / ".github/actions/setup-sccache-linux/action.yml",
             root / ".github/actions/setup-sccache-macos/action.yml",
@@ -293,7 +292,7 @@ class ReleaseValidationTest(unittest.TestCase):
 
     def test_cloud_plans_do_not_model_onednn_as_an_isa_extension(self):
         root = Path(__file__).parents[2]
-        for provider in ("aws", "azure", "gcp"):
+        for provider in ("aws", "gcp"):
             plan = json.loads(
                 (root / f"release/{provider}/release-plan.json").read_text(encoding="utf-8")
             )
@@ -305,7 +304,7 @@ class ReleaseValidationTest(unittest.TestCase):
 
     def test_desktop_vulkan_release_contract_is_portable_and_complete(self):
         root = Path(__file__).parents[2]
-        for provider in ("aws", "azure", "gcp"):
+        for provider in ("aws", "gcp"):
             plan = json.loads(
                 (root / f"release/{provider}/release-plan.json").read_text(
                     encoding="utf-8"
@@ -360,7 +359,6 @@ class ReleaseValidationTest(unittest.TestCase):
 
         for worker in (
             root / "release/aws/worker.ps1",
-            root / "release/azure/worker.ps1",
             root / "release/gcp/worker.ps1",
         ):
             source = worker.read_text(encoding="utf-8")
@@ -440,7 +438,6 @@ class ReleaseValidationTest(unittest.TestCase):
         workers = (
             root / "release/github/bootstrap-worker.ps1",
             root / "release/aws/worker.ps1",
-            root / "release/azure/worker.ps1",
             root / "release/gcp/worker.ps1",
         )
         for worker in workers:
@@ -472,7 +469,7 @@ class ReleaseValidationTest(unittest.TestCase):
 
     def test_cuda_13_1_x86_lanes_are_complete_across_release_providers(self):
         root = Path(__file__).parents[2]
-        for provider in ("aws", "azure", "gcp"):
+        for provider in ("aws", "gcp"):
             plan = json.loads(
                 (root / f"release/{provider}/release-plan.json").read_text(
                     encoding="utf-8"
@@ -605,7 +602,7 @@ class ReleaseValidationTest(unittest.TestCase):
 
     def test_tpu_release_includes_cpu_backend_dependency(self):
         root = Path(__file__).parents[2]
-        for provider in ("aws", "azure", "gcp"):
+        for provider in ("aws", "gcp"):
             plan = json.loads(
                 (root / f"release/{provider}/release-plan.json").read_text(
                     encoding="utf-8"
@@ -798,10 +795,6 @@ class ReleaseValidationTest(unittest.TestCase):
             "gcs": {
                 "backend": "gcs", "bucket": "gcs-bucket", "keyPrefix": "cache/v1",
             },
-            "azure": {
-                "backend": "azure", "container": "releases", "keyPrefix": "cache/v1",
-                "connectionString": "BlobEndpoint=https://account/;SharedAccessSignature=token",
-            },
         }
         for backend, remote in settings.items():
             with self.subTest(backend=backend), tempfile.TemporaryDirectory() as temp:
@@ -836,31 +829,14 @@ class ReleaseValidationTest(unittest.TestCase):
                 )
         self.assertEqual("s3-bucket", settings["s3"]["bucket"])
 
-    def test_shared_driver_reads_azure_sccache_secret_from_environment(self):
+    def test_shared_driver_rejects_decommissioned_azure_backend(self):
         with tempfile.TemporaryDirectory() as temp:
-            source = Path(temp) / "source"
-            source.mkdir()
-            environment = {
-                "PATH": "/existing/bin",
-                "GITHUB_AZURE_CACHE_SECRET": "BlobEndpoint=https://account/;token",
-            }
-            remote = {
-                "backend": "azure",
-                "container": "releases",
-                "keyPrefix": "cache/v1",
-                "connectionStringEnv": "GITHUB_AZURE_CACHE_SECRET",
-            }
-            with patch.object(
-                build_platform, "ensure_cached_sccache", return_value="/tools/sccache"
-            ), patch.object(build_platform, "run"):
+            with self.assertRaisesRegex(ValueError, "unsupported compilerCache.backend 'azure'"):
                 build_platform.configure_compiler_cache(
-                    {"compilerCache": remote}, source, environment
+                    {"compilerCache": {"backend": "azure", "keyPrefix": "cache/v1"}},
+                    Path(temp),
+                    {},
                 )
-            self.assertEqual(
-                "BlobEndpoint=https://account;token",
-                environment["SCCACHE_AZURE_CONNECTION_STRING"],
-            )
-            self.assertNotIn("connectionString", remote)
 
     def test_shared_driver_restores_prebuilt_libnd4j_archive(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -909,19 +885,17 @@ class ReleaseValidationTest(unittest.TestCase):
             }
             config = {
                 "commit": "commit-a",
-                "managedIdentityClientId": "identity",
                 "shard": {"id": "linux-zluda", "contractDigest": "contract-a"},
                 "compilerCache": {
-                    "backend": "azure",
-                    "account": "account",
-                    "container": "releases",
+                    "backend": "s3",
+                    "bucket": "bucket",
+                    "region": "us-east-2",
                     "keyPrefix": "compiler/v1",
-                    "connectionString": "BlobEndpoint=https://account/;SharedAccessSignature=sas",
                     "toolchainCache": {"schemaVersion": 1, "keyPrefix": "tools/v1"},
                     "localSnapshot": {"schemaVersion": 1, "name": "sccache-l0"},
                 },
             }
-            transport = (Path("/dependency-cache.py"), "account/releases", "tools/v1", "identity")
+            transport = (Path("/dependency-cache.py"), "bucket", "tools/v1")
             with patch.object(
                 build_platform, "toolchain_cache_transport", return_value=transport
             ), patch.object(
@@ -944,7 +918,7 @@ class ReleaseValidationTest(unittest.TestCase):
             )
             self.assertEqual("false", environment["DL4J_SCCACHE_SNAPSHOT_RESTORED"])
             self.assertEqual("true", environment["DL4J_SCCACHE_SNAPSHOT_SEEDING"])
-            self.assertEqual("disk,azure", environment["SCCACHE_MULTILEVEL_CHAIN"])
+            self.assertEqual("disk,s3", environment["SCCACHE_MULTILEVEL_CHAIN"])
             bounded_launcher = Path(environment["DL4J_COMPILER_CACHE"])
             self.assertEqual("sccache", bounded_launcher.name)
             self.assertEqual(cache_dir / "bounded-launcher", bounded_launcher.parent)
@@ -1011,16 +985,15 @@ class ReleaseValidationTest(unittest.TestCase):
             config = {
                 "shard": {"id": "linux-arm64-cuda-13-1", "contractDigest": "contract-a"},
                 "compilerCache": {
-                    "backend": "azure",
-                    "account": "account",
-                    "container": "releases",
+                    "backend": "s3",
+                    "bucket": "bucket",
+                    "region": "us-east-2",
                     "keyPrefix": "compiler/v1",
-                    "connectionString": "BlobEndpoint=https://account/;SharedAccessSignature=sas",
                     "toolchainCache": {"schemaVersion": 1, "keyPrefix": "tools/v1"},
                     "localSnapshot": {"schemaVersion": 1, "name": "ccache-l0", "refresh": True},
                 },
             }
-            transport = (Path("/dependency-cache.py"), "account/releases", "tools/v1", "identity")
+            transport = (Path("/dependency-cache.py"), "bucket", "tools/v1")
             with patch.object(
                 build_platform, "toolchain_cache_transport", return_value=transport
             ), patch.object(
@@ -1562,7 +1535,7 @@ class ReleaseValidationTest(unittest.TestCase):
 
     def test_every_zluda_shard_publishes_cuda_versioned_maven_coordinates(self):
         repository_root = Path(__file__).resolve().parents[2]
-        for provider in ("aws", "azure", "gcp"):
+        for provider in ("aws", "gcp"):
             plan = json.loads(
                 (repository_root / f"release/{provider}/release-plan.json").read_text(encoding="utf-8")
             )
@@ -1662,7 +1635,7 @@ class ReleaseValidationTest(unittest.TestCase):
                 ],
             },
         }
-        for provider in ("aws", "gcp", "azure"):
+        for provider in ("aws", "gcp"):
             plan = json.loads((root / f"release/{provider}/release-plan.json").read_text(encoding="utf-8"))
             for shard_id, expectation in expected.items():
                 with self.subTest(provider=provider, shard=shard_id):
@@ -1735,7 +1708,7 @@ class ReleaseValidationTest(unittest.TestCase):
             "linux-x86_64-zluda-rocm-6.2.4": ("linux", "linux-x86_64"),
             "windows-x86_64-zluda-rocm-6.2.4": ("windows", "windows-x86_64"),
         }
-        for provider in ("aws", "gcp", "azure"):
+        for provider in ("aws", "gcp"):
             plan = json.loads(
                 (root / f"release/{provider}/release-plan.json").read_text(encoding="utf-8")
             )
@@ -1779,7 +1752,7 @@ class ReleaseValidationTest(unittest.TestCase):
             "linux-x86_64-zluda-rocm-10.0.0": ("linux", "linux-x86_64"),
             "windows-x86_64-zluda-rocm-10.0.0": ("windows", "windows-x86_64"),
         }
-        for provider in ("aws", "gcp", "azure"):
+        for provider in ("aws", "gcp"):
             plan = json.loads(
                 (root / f"release/{provider}/release-plan.json").read_text(
                     encoding="utf-8"
@@ -1952,7 +1925,7 @@ class ReleaseValidationTest(unittest.TestCase):
 
     def test_windows_workers_import_visual_studio_environment_before_build(self):
         root = Path(__file__).parents[2]
-        for provider in ("aws", "gcp", "azure"):
+        for provider in ("aws", "gcp"):
             with self.subTest(provider=provider):
                 worker = (root / f"release/{provider}/worker.ps1").read_text(
                     encoding="utf-8"
@@ -2266,17 +2239,17 @@ class ReleaseValidationTest(unittest.TestCase):
                 "libnd4j/include/ops/declarable/platform/miopen/softmax.cpp",
             )
         )
-        direct_hip_sources = "\n".join(
-            (root / path).read_text(encoding="utf-8")
-            for path in (
-                "libnd4j/include/graph/hip/HipGraphBackend.cpp",
-                "libnd4j/include/graph/hip/HipGraphBackend.h",
-                "libnd4j/include/graph/hip/HipRuntimeManager.cpp",
-                "libnd4j/include/graph/hip/HipRuntimeManager.h",
-                "libnd4j/include/graph/hip/HipGraphReplayHandle.cpp",
-                "libnd4j/include/graph/hip/HipGraphReplayHandle.h",
-            )
-        )
+        # ADR-0135 Phase 0 #11 removed the SD_HIP-only graph-replay scaffold; AMD GPUs run
+        # through the ZLUDA CUDA build and Triton's AMD target.
+        for removed_hip_source in (
+            "libnd4j/include/graph/hip/HipGraphBackend.cpp",
+            "libnd4j/include/graph/hip/HipGraphBackend.h",
+            "libnd4j/include/graph/hip/HipRuntimeManager.cpp",
+            "libnd4j/include/graph/hip/HipRuntimeManager.h",
+            "libnd4j/include/graph/hip/HipGraphReplayHandle.cpp",
+            "libnd4j/include/graph/hip/HipGraphReplayHandle.h",
+        ):
+            self.assertFalse((root / removed_hip_source).exists(), removed_hip_source)
 
         for token in (
             "ROCM_HIP_RUNTIME_LIBRARY",
@@ -2334,10 +2307,11 @@ class ReleaseValidationTest(unittest.TestCase):
         self.assertNotIn(old_hip_gate, replay_factory)
         self.assertNotIn(old_hip_gate, gpu_backend)
         self.assertNotIn(old_hip_gate, backend_catalog)
-        self.assertNotIn(old_hip_gate, direct_hip_sources)
-        self.assertIn("#if defined(SD_HIP)", replay_factory)
-        self.assertIn("#if defined(SD_HIP)", backend_catalog)
-        self.assertEqual(6, direct_hip_sources.count("#if defined(SD_HIP)"))
+        for source in (replay_factory, gpu_backend, backend_catalog):
+            self.assertNotIn("SD_HIP", source)
+            self.assertNotIn("HipGraphBackend", source)
+        # The HIP enumerator stays reserved and fails closed: it never yields a handle.
+        self.assertRegex(replay_factory, r"case ReplayBackend::HIP:\s*break;")
 
         setup_call = configuration.index("setup_zluda_amd()")
         propagation = configuration.index(
@@ -4309,7 +4283,7 @@ class ReleaseValidationTest(unittest.TestCase):
     def test_compile_release_commands_and_classifier_ownership(self):
         root = Path(__file__).resolve().parents[2]
         script = root / "build-scripts/release/native-platform.sh"
-        for provider in ("aws", "azure", "gcp"):
+        for provider in ("aws", "gcp"):
             plan = json.loads((root / f"release/{provider}/release-plan.json").read_text())
             for shard in plan["shards"]:
                 build = shard["build"]

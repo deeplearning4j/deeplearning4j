@@ -7,17 +7,6 @@ on:
         description: 'JSON: action (none/profiles/open), stagingProfileId, stagingRepositoryId. Release uploads require both exact IDs. Bootstrap never builds or closes.'
         type: string
         default: '{"action":"none"}'
-      cacheMigration:
-        description: Azure-to-R2 cache or Maven data copy only; skips all builds and publication.
-        type: choice
-        options: [none, preview, copy, verify]
-        default: none
-        required: false
-      cacheNamespace:
-        description: Migration namespace; all is cache-only. kompile and maven require explicit selection. Stop overlapping transfers first.
-        type: choice
-        options: [all, compiler, auxiliary, kompile, maven]
-        default: all
       workflow:
         description: Canonical release workflow matrix to execute. Use all for full repository, or tokenizers-only for four hosted tokenizer classifiers without backend/SDX.
         required: false
@@ -167,16 +156,8 @@ jobs:
           if-no-files-found: warn
           retention-days: 90
 
-  cache-migration:
-    if: ${{ inputs.workflow != 'tokenizers-only' && (fromJSON(inputs.staging || '{}').action == '' || fromJSON(inputs.staging || '{}').action == 'none') && inputs.cacheMigration != '' && inputs.cacheMigration != 'none' }}
-    uses: ./.github/workflows/migrate-cache-to-r2.yml
-    with:
-      mode: ${{ inputs.cacheMigration }}
-      namespace: ${{ inputs.cacheNamespace || 'all' }}
-    secrets: inherit
-
   java-only:
-    if: inputs.javaOnly == '1' && inputs.workflow != 'tokenizers-only' && (inputs.cacheMigration == '' || inputs.cacheMigration == 'none') && (fromJSON(inputs.staging || '{}').action == '' || fromJSON(inputs.staging || '{}').action == 'none')
+    if: inputs.javaOnly == '1' && inputs.workflow != 'tokenizers-only' && (fromJSON(inputs.staging || '{}').action == '' || fromJSON(inputs.staging || '{}').action == 'none')
     uses: ./.github/workflows/java-hotfix-release.yml
     with:
       releaseVersion: ${{ inputs.releaseVersion }}
@@ -194,7 +175,7 @@ jobs:
       CENTRAL_SONATYPE_TOKEN_PASSWORD: ${{ secrets.CENTRAL_SONATYPE_TOKEN_PASSWORD }}
 
   release:
-    if: inputs.publishSourceRunId == '' && inputs.workflow != 'tokenizers-only' && inputs.javaOnly != '1' && (inputs.cacheMigration == '' || inputs.cacheMigration == 'none') && (fromJSON(inputs.staging || '{}').action == '' || fromJSON(inputs.staging || '{}').action == 'none')
+    if: inputs.publishSourceRunId == '' && inputs.workflow != 'tokenizers-only' && inputs.javaOnly != '1' && (fromJSON(inputs.staging || '{}').action == '' || fromJSON(inputs.staging || '{}').action == 'none')
     uses: ./.github/workflows/_release-worker.yml
     with:
       workflow: ${{ inputs.workflow }}
@@ -216,7 +197,7 @@ jobs:
     secrets: inherit
 
   publish-staged:
-    if: inputs.publishSourceRunId != '' && inputs.workflow != 'tokenizers-only' && inputs.javaOnly != '1' && (inputs.cacheMigration == '' || inputs.cacheMigration == 'none') && (fromJSON(inputs.staging || '{}').action == '' || fromJSON(inputs.staging || '{}').action == 'none')
+    if: inputs.publishSourceRunId != '' && inputs.workflow != 'tokenizers-only' && inputs.javaOnly != '1' && (fromJSON(inputs.staging || '{}').action == '' || fromJSON(inputs.staging || '{}').action == 'none')
     uses: ./.github/workflows/publish-release-worker-artifacts.yml
     with:
       sourceRunId: ${{ inputs.publishSourceRunId }}

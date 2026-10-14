@@ -3193,7 +3193,7 @@ pwd
 # Android provider builds are incremental and may outlive changes to PATH.
 # Keep the compiler-cache executable pinned to the existing CMake build tree
 # unless the caller explicitly selects a different DL4J_COMPILER_CACHE. Both
-# ccache and sccache are valid launchers; CI uses sccache for the shared Azure
+# ccache and sccache are valid launchers; CI uses sccache for the shared R2
 # object cache while local Android builds may continue using ccache.
 if [[ "$OS" == android-* ]]; then
     ANDROID_COMPILER_CACHE_SOURCE="environment"

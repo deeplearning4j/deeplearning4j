@@ -24,7 +24,7 @@ def load_module(name: str, path: Path):
     return module
 
 
-cache = load_module("dl4j_azure_dependency_cache", HERE / "dependency-cache.py")
+cache = load_module("dl4j_dependency_cache", HERE / "dependency-cache.py")
 
 
 FAKE_CLOUD_IO = """#!/usr/bin/env python3
@@ -39,7 +39,6 @@ for name in ("upload", "download"):
     command.add_argument("--bucket", required=True)
     command.add_argument("--object", required=True)
     command.add_argument("--file", required=True)
-    command.add_argument("--client-id")
     command.add_argument("--missing-exit-code", type=int, default=1)
 args = root.parse_args()
 bucket = Path(args.bucket)
@@ -60,27 +59,6 @@ else:
 
 
 class DependencyCacheIntegrationContractTests(unittest.TestCase):
-    def test_worker_caches_each_immutable_bootstrap_dependency(self):
-        worker = (HERE / "worker.sh").read_text(encoding="utf-8")
-        for name in (
-            "protobuf",
-            "protoc",
-            "cmake",
-            "rust-cbindgen",
-            "android-ndk",
-            "container-image",
-        ):
-            self.assertIn(name, worker)
-        self.assertIn("__DL4J_DEPENDENCY_CACHE_B64__", worker)
-        self.assertIn("DL4J_DEPENDENCY_CACHE_HELPER=/dl4j-dependency-cache.py", worker)
-        self.assertIn("ensure_container_image", worker)
-        self.assertIn("--default-toolchain 1.97.1", worker)
-        self.assertIn("--version 0.29.4 cbindgen", worker)
-
-        windows_worker = (HERE / "worker.ps1").read_text(encoding="utf-8")
-        self.assertIn("__DL4J_DEPENDENCY_CACHE_B64__", windows_worker)
-        self.assertIn("DL4J_DEPENDENCY_CACHE_HELPER", windows_worker)
-
     def test_rocm_sdk_uses_the_same_content_addressed_cache_contract(self):
         driver = (HERE.parent / "aws" / "build-platform.py").read_text(encoding="utf-8")
         self.assertIn('toolchain_cache_identity(\n        "rocm-sdk"', driver)
@@ -100,13 +78,6 @@ class DependencyCacheIntegrationContractTests(unittest.TestCase):
         self.assertIn("restore_compiler_cache_snapshot(config, env, cache_dir)", driver)
         self.assertIn("publish_compiler_cache_snapshot(", driver)
         self.assertIn('name="openblas"', driver)
-
-    def test_controller_embeds_helper_and_advertises_versioned_prefix(self):
-        source = (HERE / "release.py").read_text(encoding="utf-8")
-        self.assertIn("__DL4J_DEPENDENCY_CACHE_B64__", source)
-        self.assertIn('"toolchainCache": {', source)
-        self.assertIn('"localSnapshot": {', source)
-        self.assertIn('"/toolchain-cache/v1"', source)
 
 
 class DependencyCacheTests(unittest.TestCase):
@@ -132,7 +103,6 @@ class DependencyCacheTests(unittest.TestCase):
             "prefix": "release-cache/v1",
             "name": "protobuf",
             "identity": self.identity,
-            "client_id": "client",
         }
         common.update(values)
         return type("Arguments", (), common)()

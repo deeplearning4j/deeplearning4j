@@ -3,6 +3,7 @@
 import importlib.util
 import hashlib
 import os
+import re
 import subprocess
 import shutil
 import shlex
@@ -508,7 +509,7 @@ class WorkflowMatrixTests(unittest.TestCase):
             for version in ("12.6", "12.9", "13.1")
         }
         expected["linux-arm64-cuda-13-1"] = "13.1"
-        for provider in ("aws", "azure", "gcp"):
+        for provider in ("aws", "gcp"):
             plan = prepare_worker.load_json(ROOT / f"release/{provider}/release-plan.json")
             shards = prepare_worker.plan_shards(plan)
             cuda = {key: shard for key, shard in shards.items()
@@ -951,7 +952,7 @@ class WorkflowMatrixTests(unittest.TestCase):
         )
         self.assertEqual(4, workflow.count("dl4j-dependency-v4-${{ runner.os }}-"))
         self.assertNotIn("if: matrix.dependencyCacheKey != ''", workflow)
-        self.assertIn("DL4J_DEPENDENCY_CACHE_HELPER: ${{ github.workspace }}/release/azure/dependency-cache.py", action)
+        self.assertIn("DL4J_DEPENDENCY_CACHE_HELPER: ${{ github.workspace }}/release/github/dependency-cache.py", action)
         self.assertIn("DL4J_CLOUD_IO: ${{ github.workspace }}/release/aws/cloud-io.py", action)
         self.assertIn("toolchainCache", preparer)
         self.assertIn("deeplearning4j/releases/toolchain-cache/v1", preparer)
@@ -1359,7 +1360,7 @@ class WorkflowMatrixTests(unittest.TestCase):
         )
 
     def test_zluda_release_plans_leave_ptx_architecture_to_cmake(self):
-        for provider in ("aws", "azure", "gcp"):
+        for provider in ("aws", "gcp"):
             plan = prepare_worker.load_json(ROOT / f"release/{provider}/release-plan.json")
             for shard in plan["shards"]:
                 build = shard["build"]
@@ -1449,55 +1450,43 @@ class WorkflowMatrixTests(unittest.TestCase):
             sdx_linking,
         )
 
-        activations = (
-            ROOT
-            / "libnd4j/include/ops/declarable/platform/mps/mps_activations.mm"
-        ).read_text()
-        self.assertNotIn("MPSCNNNeuronGeLU", activations)
-        self.assertIn("newLibraryWithSource", activations)
-        self.assertIn("dispatchThreads", activations)
+        mps_dir = ROOT / "libnd4j/include/ops/declarable/platform/mps"
+        mps_header = (mps_dir / "mpsUtils.h").read_text()
+        op_sources = {path.name: path.read_text() for path in mps_dir.glob("mps_*.mm")}
+        all_op_sources = "\n".join(op_sources.values())
 
-        blas = (
-            ROOT / "libnd4j/include/ops/declarable/platform/mps/mps_blas.mm"
-        ).read_text()
+        # Every helper stages operands through shared Metal buffers, so only compute-bound ops
+        # are registered (mpsUtils.h); declarations, implementations and checks must agree.
+        declared = set(re.findall(r"DECLARE_PLATFORM\((\w+), ENGINE_MPS\)", mps_header))
+        implemented = set(re.findall(r"PLATFORM_IMPL\((\w+), ENGINE_MPS\)", all_op_sources))
+        checked = set(re.findall(r"PLATFORM_CHECK\((\w+), ENGINE_MPS\)", all_op_sources))
+        self.assertEqual(
+            {"matmul", "batched_gemm", "conv2d", "dot_product_attention",
+             "multi_head_dot_product_attention"},
+            declared,
+        )
+        self.assertEqual(declared, implemented)
+        self.assertEqual(declared, checked)
+
+        blas = op_sources["mps_blas.mm"]
         self.assertNotIn(".subarray(", blas)
         self.assertNotIn("reshape(a->ordering(), {", blas)
-        self.assertIn("(*aReshape)(i, {0})", blas)
+        self.assertIn("kMpsMinGemmWork", blas)
+        self.assertIn("kernel.batchSize = batchCount;", blas)
+        self.assertIn("const NSUInteger rowBytes = cols * sizeof(float);", blas)
 
-        conv = (
-            ROOT / "libnd4j/include/ops/declarable/platform/mps/mps_conv.mm"
-        ).read_text()
+        conv = op_sources["mps_conv.mm"]
         self.assertNotIn("MPSOffsetMake", conv)
-        self.assertEqual(2, conv.count("MPSOffset poolingOffset ="))
-
-        image = (
-            ROOT / "libnd4j/include/ops/declarable/platform/mps/mps_image.mm"
-        ).read_text()
+        self.assertIn("kMpsMinConvWork", conv)
         self.assertNotIn("PLATFORM_IMPL(depthwise_conv2d, ENGINE_MPS)", conv)
         self.assertNotIn("PLATFORM_CHECK(depthwise_conv2d, ENGINE_MPS)", conv)
-        self.assertEqual(
-            2,
-            image.count("PLATFORM_IMPL(depthwise_conv2d, ENGINE_MPS)"),
-        )
-        self.assertEqual(
-            2,
-            image.count("PLATFORM_CHECK(depthwise_conv2d, ENGINE_MPS)"),
-        )
 
-        mps_dir = ROOT / "libnd4j/include/ops/declarable/platform/mps"
-        registration_sources = [mps_dir / "mpsUtils.h", *mps_dir.glob("mps_*.mm")]
-        for source in registration_sources:
-            contents = source.read_text()
-            self.assertNotIn("ENGINE_CPU", contents, source)
-            self.assertIn("ENGINE_MPS", contents, source)
+        for name, contents in [("mpsUtils.h", mps_header), *op_sources.items()]:
+            self.assertNotIn("ENGINE_CPU", contents, name)
+            self.assertIn("ENGINE_MPS", contents, name)
 
-        elementwise = (
-            ROOT / "libnd4j/include/ops/declarable/platform/mps/mps_elementwise.mm"
-        ).read_text()
-        self.assertNotIn("start:0", elementwise)
-        self.assertNotIn("scale:nil", elementwise)
-        self.assertIn("scaleVector:nil", elementwise)
-        self.assertIn("startIndex:0", elementwise)
+        self.assertNotIn("start:0", all_op_sources)
+        self.assertNotIn("scale:nil", all_op_sources)
 
     def test_native_build_logs_are_compact_unless_verbose_is_explicit(self):
         setup = (ROOT / "libnd4j/cmake/Setup.cmake").read_text()
@@ -1573,7 +1562,7 @@ class WorkerConfigTests(unittest.TestCase):
             "libnd4j_url": "",
             "build_aot": False,
             "aot_all_spins": False,
-            "azure_cache": True,
+            "r2_cache": False,
             "release_version": "1.0.0-SNAPSHOT",
             "snapshot_version": "1.0.0-SNAPSHOT",
             "run_id": "gha-test",
@@ -1582,8 +1571,10 @@ class WorkerConfigTests(unittest.TestCase):
         values.update(overrides)
         return type("Args", (), values)()
 
-    def test_config_selects_one_variant_and_references_secret_by_name(self):
-        config = prepare_worker.worker_config(self.args())
+    def test_config_selects_one_variant_without_remote_caches_by_default(self):
+        with patch.object(prepare_worker, "load_r2_dependency_cache") as r2:
+            config = prepare_worker.worker_config(self.args())
+        r2.assert_not_called()
         self.assertEqual(
             ["compile-avx2"],
             [variant["name"] for variant in config["shard"]["build"]["variants"]],
@@ -1591,33 +1582,16 @@ class WorkerConfigTests(unittest.TestCase):
         self.assertEqual(8, config["shard"]["build"]["buildThreads"])
         self.assertEqual("-Dexample=true", config["shard"]["build"]["workflowMvnFlags"])
         self.assertEqual("1.0.0-SNAPSHOT", config["snapshotVersion"])
-        self.assertEqual(
-            "SCCACHE_AZURE_CONNECTION_STRING",
-            config["compilerCache"]["connectionStringEnv"],
-        )
-        self.assertNotIn("connectionString", config["compilerCache"])
+        self.assertNotIn("compilerCache", config)
+        self.assertNotIn("dependencyCache", config)
         self.assertRegex(config["shard"]["contractDigest"], r"^[0-9a-f]{64}$")
-        dependency_cache = config["dependencyCache"]
-        self.assertEqual(
-            "https://dl4jrel26302370c1eeb25.blob.core.windows.net/releases",
-            dependency_cache["publicBaseUrl"],
-        )
-        self.assertEqual(
-            {"android-arm64", "android-x86_64"},
-            {
-                target["compatibility"]["javacppPlatform"]
-                for target in dependency_cache["targets"]
-            },
-        )
 
     def test_r2_config_selects_all_remote_caches_and_preserves_snapshot_keys(self):
         manifest = {"schemaVersion": 1, "backend": "s3", "bucket": "dl4j-cache"}
-        with patch.object(prepare_worker, "load_r2_dependency_cache", return_value=manifest), \
-             patch.object(prepare_worker, "load_public_dependency_cache") as azure:
+        with patch.object(prepare_worker, "load_r2_dependency_cache", return_value=manifest):
             config = prepare_worker.worker_config(self.args(
-                azure_cache=False, r2_cache=True, shard="linux-arm64-cuda-13-1", variant="base"
+                r2_cache=True, shard="linux-arm64-cuda-13-1", variant="base"
             ))
-        azure.assert_not_called()
         remote = config["compilerCache"]
         self.assertEqual("s3", remote["backend"])
         self.assertEqual("r2", remote["provider"])
@@ -1626,6 +1600,7 @@ class WorkerConfigTests(unittest.TestCase):
         self.assertFalse(remote["serverSideEncryption"])
         self.assertEqual("R2_ACCESS_KEY_ID", remote["accessKeyIdEnv"])
         self.assertEqual("R2_SECRET_ACCESS_KEY", remote["secretAccessKeyEnv"])
+        self.assertNotIn("secretAccessKey", remote)
         self.assertEqual("azure", remote["snapshotIdentityBackend"])
         self.assertEqual("ccache-l0", remote["localSnapshot"]["name"])
         self.assertEqual("deeplearning4j/releases/compiler-cache/v1", remote["keyPrefix"])
@@ -1645,14 +1620,16 @@ class WorkerConfigTests(unittest.TestCase):
         self.assertEqual("1.0.0-SNAPSHOT", config["snapshotVersion"])
 
     def test_dgx_cross_config_uses_refreshable_local_compiler_snapshot(self):
-        config = prepare_worker.worker_config(
-            self.args(
-                shard="linux-arm64-cuda-13-1",
-                variant="base",
-                build_threads="",
-                maven_flags="",
+        with patch.object(prepare_worker, "load_r2_dependency_cache", return_value={}):
+            config = prepare_worker.worker_config(
+                self.args(
+                    shard="linux-arm64-cuda-13-1",
+                    variant="base",
+                    build_threads="",
+                    maven_flags="",
+                    r2_cache=True,
+                )
             )
-        )
         self.assertEqual(
             {"schemaVersion": 1, "name": "ccache-l0", "refresh": True},
             config["compilerCache"]["localSnapshot"],

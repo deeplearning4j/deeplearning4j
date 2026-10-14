@@ -385,8 +385,6 @@ def restore_remote_dependency_cache(
         remote = {}
     snapshots = config.get("dependencyCache")
     if not isinstance(snapshots, dict):
-        snapshots = remote.get("dependencyCache")
-    if not isinstance(snapshots, dict):
         print("[dl4j-dep-cache] no managed dependency snapshots were advertised", flush=True)
         return
     build = (config.get("shard") or {}).get("build") or {}
@@ -467,35 +465,17 @@ def restore_remote_dependency_cache(
             )
             return
 
+    if remote.get("backend") != "s3":
+        raise ValueError("managed dependency snapshots require an s3 compilerCache transport")
     configure_s3_cache_environment(remote, env)
-    public_base_url = (
-        "" if remote.get("provider") == "r2" else
-        str(snapshots.get("publicBaseUrl", "")).strip().rstrip("/")
-    )
     cloud_io = Path(
         env.get("DL4J_CLOUD_IO", "/opt/dl4j-release/bootstrap/cloud-io.py")
     )
-    bucket = ""
-    if not public_base_url:
-        if not cloud_io.is_file():
-            raise RuntimeError(f"managed dependency cache transport is missing: {cloud_io}")
-        if remote.get("backend") == "s3":
-            bucket = _required_cache_value(remote, "bucket")
-        else:
-            account = _required_cache_value(remote, "account")
-            container = _required_cache_value(remote, "container")
-            bucket = f"{account}/{container}"
+    if not cloud_io.is_file():
+        raise RuntimeError(f"managed dependency cache transport is missing: {cloud_io}")
+    bucket = _required_cache_value(remote, "bucket")
 
     def download_object(object_name: str, destination: Path, description: str) -> None:
-        if public_base_url:
-            download_with_retry(
-                append_azure_sas(
-                    f"{public_base_url}/{object_name.lstrip('/')}", env
-                ),
-                destination,
-                description,
-            )
-            return
         run(
             [
                 sys.executable,
@@ -507,8 +487,6 @@ def restore_remote_dependency_cache(
                 object_name,
                 "--file",
                 str(destination),
-                "--client-id",
-                env.get("AZURE_CLIENT_ID", ""),
             ],
             source,
             env,
@@ -706,19 +684,6 @@ def _required_cache_value(settings: dict, name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"compilerCache.{name} must be a non-empty string")
     return value.strip()
-
-
-def _normalize_azure_connection_string(connection_string: str) -> str:
-    """Remove endpoint trailing slashes that OpenDAL otherwise duplicates."""
-    normalized = []
-    for segment in connection_string.split(";"):
-        if not segment:
-            continue
-        name, separator, value = segment.partition("=")
-        if separator and name.strip().lower().endswith("endpoint"):
-            value = value.rstrip("/")
-        normalized.append(f"{name}{separator}{value}")
-    return ";".join(normalized)
 
 
 def _configure_compiler_launchers(env: dict[str, str], compiler_cache: str) -> None:
@@ -933,7 +898,7 @@ def configure_compiler_cache(
         raise ValueError("compilerCache must be an object")
     if remote is not None:
         backend = _required_cache_value(remote, "backend")
-        if backend not in {"s3", "gcs", "azure"}:
+        if backend not in {"s3", "gcs"}:
             raise ValueError(f"unsupported compilerCache.backend {backend!r}")
         configure_s3_cache_environment(remote, env)
         configured_cache_dir = env.get("DL4J_SCCACHE_DIR", "").strip()
@@ -997,31 +962,11 @@ def configure_compiler_cache(
                     remote.get("serverSideEncryption", True)
                 ).lower(),
             })
-        elif backend == "gcs":
+        else:
             env.update({
                 "SCCACHE_GCS_BUCKET": _required_cache_value(remote, "bucket"),
                 "SCCACHE_GCS_KEY_PREFIX": prefix,
                 "SCCACHE_GCS_RW_MODE": "READ_WRITE",
-            })
-        else:
-            connection_string = str(remote.get("connectionString", "")).strip()
-            connection_string_env = str(remote.get("connectionStringEnv", "")).strip()
-            if connection_string_env:
-                connection_string = env.get(connection_string_env, "").strip()
-                if not connection_string:
-                    raise ValueError(
-                        f"compilerCache environment variable {connection_string_env!r} is empty"
-                    )
-            if not connection_string:
-                raise ValueError(
-                    "compilerCache.connectionString or compilerCache.connectionStringEnv is required"
-                )
-            env.update({
-                "SCCACHE_AZURE_CONNECTION_STRING": _normalize_azure_connection_string(
-                    connection_string
-                ),
-                "SCCACHE_AZURE_BLOB_CONTAINER": _required_cache_value(remote, "container"),
-                "SCCACHE_AZURE_KEY_PREFIX": prefix,
             })
         print(
             f"[dl4j-cache] backend={backend} "
@@ -1941,26 +1886,6 @@ def download_with_retry(url: str, destination: Path, description: str) -> None:
         raise
 
 
-def append_azure_sas(url: str, env: dict[str, str]) -> str:
-    """Authenticate public dependency snapshots from GitHub with the shared SAS."""
-    connection = (
-        env.get("DL4J_AZURE_CONNECTION_STRING")
-        or env.get("SCCACHE_AZURE_CONNECTION_STRING")
-        or ""
-    )
-    sas = next(
-        (
-            part.split("=", 1)[1].lstrip("?")
-            for part in connection.split(";")
-            if part.startswith("SharedAccessSignature=")
-        ),
-        "",
-    )
-    if not sas:
-        return url
-    return url + ("&" if "?" in url else "?") + sas
-
-
 def toolchain_cache_identity(name: str, contract: dict) -> str:
     payload = json.dumps(
         {"schemaVersion": 1, "name": name, "contract": contract},
@@ -1972,7 +1897,7 @@ def toolchain_cache_identity(name: str, contract: dict) -> str:
 
 def toolchain_cache_transport(
     config: dict, env: dict[str, str]
-) -> tuple[Path, str, str, str | None] | None:
+) -> tuple[Path, str, str] | None:
     remote = config.get("compilerCache")
     if not isinstance(remote, dict):
         return None
@@ -1982,11 +1907,7 @@ def toolchain_cache_transport(
     helper = Path(env.get("DL4J_DEPENDENCY_CACHE_HELPER", ""))
     cloud_io = Path(env.get("DL4J_CLOUD_IO", ""))
     configure_s3_cache_environment(remote, env)
-    account = str(remote.get("account", ""))
-    container = str(remote.get("container", ""))
-    bucket = str(remote.get("bucket", "")) if remote.get("backend") == "s3" else (
-        f"{account}/{container}" if account and container else ""
-    )
+    bucket = str(remote.get("bucket", "")).strip()
     prefix = str(cache.get("keyPrefix", "")).strip("/")
     if (
         not helper.is_file()
@@ -1997,8 +1918,7 @@ def toolchain_cache_transport(
         if remote.get("provider") == "r2":
             raise ValueError("R2 toolchain cache requires helper, transport, bucket and prefix")
         return None
-    client_id = str(config.get("managedIdentityClientId", "")) or None
-    return helper, bucket, prefix, client_id
+    return helper, bucket, prefix
 
 
 def restore_toolchain_dependency(
@@ -2012,7 +1932,7 @@ def restore_toolchain_dependency(
     transport = toolchain_cache_transport(config, env)
     if transport is None:
         return False
-    helper, bucket, prefix, client_id = transport
+    helper, bucket, prefix = transport
     command = [
         sys.executable,
         str(helper),
@@ -2030,8 +1950,6 @@ def restore_toolchain_dependency(
         "--destination",
         str(destination),
     ]
-    if client_id:
-        command.extend(["--client-id", client_id])
     result = subprocess.run(command, env=env, check=False)
     if result.returncode == 0:
         return True
@@ -2054,7 +1972,7 @@ def publish_toolchain_dependency(
     transport = toolchain_cache_transport(config, env)
     if transport is None:
         return
-    helper, bucket, prefix, client_id = transport
+    helper, bucket, prefix = transport
     command = [
         sys.executable,
         str(helper),
@@ -2072,8 +1990,6 @@ def publish_toolchain_dependency(
         "--source",
         str(source),
     ]
-    if client_id:
-        command.extend(["--client-id", client_id])
     subprocess.run(command, env=env, check=True)
 
 

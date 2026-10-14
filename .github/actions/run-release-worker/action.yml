@@ -179,8 +179,8 @@ runs:
         INPUT_AOT_ALL_SPINS: ${{ inputs.aot-all-spins }}
         R2_ACCESS_KEY_ID: ${{ inputs.r2-access-key-id }}
         R2_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-access-key }}
-        # Archive format is provider-neutral; only its transport changes.
-        DL4J_DEPENDENCY_CACHE_HELPER: ${{ github.workspace }}/release/azure/dependency-cache.py
+        # Archive format is provider-neutral; R2 is reached through cloud-io.
+        DL4J_DEPENDENCY_CACHE_HELPER: ${{ github.workspace }}/release/github/dependency-cache.py
         DL4J_CLOUD_IO: ${{ github.workspace }}/release/aws/cloud-io.py
       run: |
         set -Eeuo pipefail

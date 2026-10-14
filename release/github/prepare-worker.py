@@ -12,8 +12,6 @@ import re
 import subprocess
 import sys
 import tempfile
-import urllib.error
-import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -21,67 +19,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_PLAN = ROOT / "release/aws/release-plan.json"
 DEFAULT_MATRIX = ROOT / "release/github/workflow-matrix.json"
-AZURE_CACHE_PREFIX = "deeplearning4j/releases/compiler-cache/v1"
-PUBLIC_DEPENDENCY_CACHE_MANIFEST_URL = (
-    "https://dl4jrel26302370c1eeb25.blob.core.windows.net/releases/"
-    "deeplearning4j/releases/dependency-cache/v2/public-manifest.json"
-)
-PUBLIC_DEPENDENCY_CACHE = {
-    "publicBaseUrl": (
-        "https://dl4jrel26302370c1eeb25.blob.core.windows.net/releases"
-    ),
-    "host": {
-        "identity": "abe03741e11341b4eb4587fc2be01c91c4aaf39f6378691da79fc43b6bffd59e",
-        "indexObject": (
-            "deeplearning4j/releases/dependency-cache/v2/host-index/"
-            "abe03741e11341b4eb4587fc2be01c91c4aaf39f6378691da79fc43b6bffd59e.json"
-        ),
-        "archiveObject": (
-            "deeplearning4j/releases/dependency-cache/v2/objects/"
-            "47b6220b71103a0f63de444e305de9d961ae54ba0dac1fa4360534830b2c8992.tar.gz"
-        ),
-    },
-    "targets": [
-        {
-            "identity": "28f4929d991a53575e9ed3f6f1ce07abbd2c874479312e3f0181ed5bf1d0f50c",
-            "indexObject": (
-                "deeplearning4j/releases/dependency-cache/v2/index/"
-                "28f4929d991a53575e9ed3f6f1ce07abbd2c874479312e3f0181ed5bf1d0f50c.json"
-            ),
-            "archiveObject": (
-                "deeplearning4j/releases/dependency-cache/v2/objects/"
-                "0ee34de538482ae624929dce0be4f5aa5b913e5a8eb2a39237dbb813d10622dd.tar.gz"
-            ),
-            "compatibility": {
-                "javacppPlatform": "android-arm64",
-                "nativeBackend": "cpu",
-            },
-        },
-        {
-            "identity": "b57a0f6d3f7a5b9f9ece17052ac39f90419c757d13769db20d6c5aff1d295405",
-            "indexObject": (
-                "deeplearning4j/releases/dependency-cache/v2/index/"
-                "b57a0f6d3f7a5b9f9ece17052ac39f90419c757d13769db20d6c5aff1d295405.json"
-            ),
-            "archiveObject": (
-                "deeplearning4j/releases/dependency-cache/v2/objects/"
-                "a7b9f4f2ebd969813f1b21e3867796ef12bdb86db463c13917d0dfd5e3495505.tar.gz"
-            ),
-            "compatibility": {
-                "javacppPlatform": "android-x86_64",
-                "nativeBackend": "cpu",
-            },
-        },
-    ],
-}
-
-
+COMPILER_CACHE_PREFIX = "deeplearning4j/releases/compiler-cache/v1"
 R2_ENDPOINT = "https://318204901782458555a243ad96f80e3f.r2.cloudflarestorage.com"
 R2_BUCKET = "dl4j-cache"
 
 
 def load_r2_dependency_cache() -> dict:
-    """Read the migrated private manifest; its historical public URL is not a transport."""
+    """Read the private dependency manifest through the authenticated R2 transport."""
     env = os.environ.copy()
     env.update({"DL4J_CACHE_BACKEND": "r2", "DL4J_S3_ENDPOINT": R2_ENDPOINT,
                 "DL4J_S3_REGION": "auto"})
@@ -104,62 +48,12 @@ def load_r2_dependency_cache() -> dict:
             for key in ("identity", "indexObject", "archiveObject")
         ):
             raise ValueError("R2 dependency manifest has invalid object metadata")
-    # Keep all content-addressed keys/identities unchanged. Copied Azure manifests
-    # still advertise Azure URLs; never use them for authenticated R2 restores.
+    # Keep all content-addressed keys/identities unchanged. Manifests copied from
+    # the decommissioned Azure account still carry a stale publicBaseUrl; restores
+    # must always go through the authenticated R2 transport instead.
     candidate.pop("publicBaseUrl", None)
     candidate["backend"] = "s3"
     candidate["bucket"] = R2_BUCKET
-    return candidate
-
-
-def load_public_dependency_cache() -> dict:
-    """Load the controller-maintained cache index, with a safe static fallback.
-
-    GitHub workers must not enumerate the release container or receive storage
-    credentials.  Azure publishes this small manifest after each controller
-    refresh; the immutable archives it references are still verified by the
-    build driver.  A stale-but-known-good index keeps older branches usable when
-    the manifest is temporarily unavailable.
-    """
-    manifest_url = os.environ.get(
-        "DL4J_DEPENDENCY_CACHE_MANIFEST_URL", PUBLIC_DEPENDENCY_CACHE_MANIFEST_URL
-    )
-    connection = os.environ.get("DL4J_AZURE_CONNECTION_STRING") or os.environ.get(
-        "SCCACHE_AZURE_CONNECTION_STRING", ""
-    )
-    sas = next(
-        (
-            part.split("=", 1)[1].lstrip("?")
-            for part in connection.split(";")
-            if part.startswith("SharedAccessSignature=")
-        ),
-        "",
-    )
-    if sas and "?" not in manifest_url:
-        manifest_url = f"{manifest_url}?{sas}"
-    try:
-        request = urllib.request.Request(
-            manifest_url, headers={"User-Agent": "dl4j-github-release-worker"}
-        )
-        with urllib.request.urlopen(request, timeout=8) as response:
-            candidate = json.loads(response.read().decode("utf-8"))
-    except (OSError, ValueError, urllib.error.URLError, urllib.error.HTTPError):
-        return copy.deepcopy(PUBLIC_DEPENDENCY_CACHE)
-
-    if not isinstance(candidate, dict) or candidate.get("schemaVersion") != 1:
-        return copy.deepcopy(PUBLIC_DEPENDENCY_CACHE)
-    if not isinstance(candidate.get("publicBaseUrl"), str):
-        return copy.deepcopy(PUBLIC_DEPENDENCY_CACHE)
-    host = candidate.get("host")
-    targets = candidate.get("targets")
-    if not isinstance(host, dict) or not isinstance(targets, list):
-        return copy.deepcopy(PUBLIC_DEPENDENCY_CACHE)
-    if not all(
-        isinstance(item, dict)
-        and all(isinstance(item.get(key), str) and item[key] for key in ("identity", "indexObject", "archiveObject"))
-        for item in [host, *targets]
-    ):
-        return copy.deepcopy(PUBLIC_DEPENDENCY_CACHE)
     return candidate
 
 
@@ -527,40 +421,30 @@ def worker_config(args: argparse.Namespace) -> dict:
             "architecture": os.environ.get("RUNNER_ARCH"),
             "os": os.environ.get("RUNNER_OS"),
         },
-        # Both providers reuse immutable archive identities. R2 resolves the
-        # private manifest through its authenticated transport, never Azure URLs.
-        "dependencyCache": (
-            load_r2_dependency_cache() if getattr(args, "r2_cache", False)
-            else load_public_dependency_cache()
-        ),
     }
-    if getattr(args, "r2_cache", False) and args.azure_cache:
-        raise ValueError("Select only one remote cache provider")
-    if args.azure_cache or getattr(args, "r2_cache", False):
+    if args.r2_cache:
+        # Dependency archives are content-addressed; the private manifest is
+        # resolved through the authenticated R2 transport.
+        config["dependencyCache"] = load_r2_dependency_cache()
         config["compilerCache"] = {
-            "backend": "azure",
-            "account": "dl4jrel26302370c1eeb25",
-            "connectionStringEnv": "SCCACHE_AZURE_CONNECTION_STRING",
-            "container": "releases",
-            "keyPrefix": AZURE_CACHE_PREFIX,
+            "backend": "s3",
+            "provider": "r2",
+            "bucket": R2_BUCKET,
+            "region": "auto",
+            "endpoint": R2_ENDPOINT,
+            "serverSideEncryption": False,
+            "accessKeyIdEnv": "R2_ACCESS_KEY_ID",
+            "secretAccessKeyEnv": "R2_SECRET_ACCESS_KEY",
+            "keyPrefix": COMPILER_CACHE_PREFIX,
+            # This field is identity metadata only, NOT transport selection.
+            # Existing ccache-L0 archive indexes hashed the Azure backend name
+            # before the move to R2; changing it would orphan every snapshot.
+            "snapshotIdentityBackend": "azure",
             "toolchainCache": {
                 "schemaVersion": 1,
                 "keyPrefix": "deeplearning4j/releases/toolchain-cache/v1",
             },
         }
-        if getattr(args, "r2_cache", False):
-            config["compilerCache"].update({
-                "backend": "s3", "provider": "r2", "bucket": R2_BUCKET,
-                "region": "auto", "endpoint": R2_ENDPOINT,
-                "serverSideEncryption": False,
-                "accessKeyIdEnv": "R2_ACCESS_KEY_ID",
-                "secretAccessKeyEnv": "R2_SECRET_ACCESS_KEY",
-                # This field is identity metadata only, NOT transport selection.
-                # Existing ccache-L0 archive indexes hashed the Azure backend.
-                "snapshotIdentityBackend": "azure",
-            })
-            for field in ("account", "container", "connectionStringEnv"):
-                config["compilerCache"].pop(field)
         if shard["build"].get("crossCompileSbsa"):
             config["compilerCache"]["localSnapshot"] = {
                 "schemaVersion": 1,
@@ -602,9 +486,7 @@ def parse_args() -> argparse.Namespace:
     config_parser.add_argument("--libnd4j-url", default="")
     config_parser.add_argument("--build-aot", action="store_true")
     config_parser.add_argument("--aot-all-spins", action="store_true")
-    cache_provider = config_parser.add_mutually_exclusive_group()
-    cache_provider.add_argument("--azure-cache", action="store_true")
-    cache_provider.add_argument("--r2-cache", action="store_true")
+    config_parser.add_argument("--r2-cache", action="store_true")
     config_parser.add_argument("--release-version", default="")
     config_parser.add_argument("--snapshot-version", default="")
     config_parser.add_argument("--run-id", required=True)

@@ -70,7 +70,7 @@ struct MpsConv2dGeometry {
     int wFormat = 0;
 };
 
-static bool mpsConvPackedFloat(const NDArray* a) {
+static bool mpsConvPackedFloat(NDArray* a) {
     return a != nullptr && !a->isEmpty() && a->dataType() == DataType::FLOAT32 && a->ordering() == 'c' &&
            isPackedLegacyShape(a->shapeInfo());
 }
