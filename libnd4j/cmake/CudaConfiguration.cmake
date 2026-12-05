@@ -589,6 +589,21 @@ function(configure_cuda_linking main_target_name)
             "HAVE_TRITON=${HAVE_TRITON}, but the required triton_interface target is missing")
     endif()
 
+    # MLIR/LLVM JIT linking (for CUDA/ZLUDA builds with HELPERS_mlir=ON).
+    # MLIR::MLIR carries the package-scoped SD_MLIR_HAS_* header capability definitions
+    # (needed by SpirvModuleCompiler.cpp / MLIREngine.cpp) and MLIRExecutionEngineShared.
+    if(HAVE_MLIR AND DEFINED MLIR)
+        set(_mlir_object_target "${main_target_name}_object")
+        if(TARGET ${_mlir_object_target})
+            target_include_directories(${_mlir_object_target} BEFORE PRIVATE ${MLIR_INCLUDE_DIRS})
+            target_link_libraries(${_mlir_object_target} PUBLIC ${MLIR})
+            target_compile_definitions(${_mlir_object_target} PUBLIC HAVE_MLIR=1)
+        endif()
+        target_link_libraries(${main_target_name} PUBLIC ${MLIR})
+        target_compile_definitions(${main_target_name} PUBLIC HAVE_MLIR=1)
+        message(STATUS "🔗 Linking MLIR helper to ${main_target_name}")
+    endif()
+
     # MLIR-only consumers need the same managed package without enabling Triton,
     # including the execution-engine DSO linked by MLIR::MLIR.
     set(_cuda_compiler_runtime_targets "")
