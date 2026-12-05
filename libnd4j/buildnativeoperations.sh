@@ -1951,12 +1951,21 @@ if [[ "${SD_CHIP_LC}" == "cuda" ]]; then
     [[ "${SD_ARCH_COUNT}" -lt 1 ]] && SD_ARCH_COUNT=1
 fi
 # nvcc threads per TU: --cuda-threads when given, else one per architecture up
-# to 4. Threads beyond the architecture count stay idle.
+# to 4, capped by host RAM so low-memory CI runners (e.g. 15-16 GB GitHub-hosted
+# Linux/Windows VMs) do not multiply MAKEJ x nvcc --threads into 8+ concurrent
+# cicc/cl.exe front-ends and OOM (MSVC C1060 / Linux exit 143).
 if [[ "${CUDA_THREADS:-0}" =~ ^[1-9][0-9]*$ ]]; then
     SD_USED_THREADS="${CUDA_THREADS}"
 else
     SD_USED_THREADS="${SD_ARCH_COUNT}"
     [[ "${SD_USED_THREADS}" -gt 4 ]] && SD_USED_THREADS=4
+    if [[ "${SD_TOTAL_RAM_GB:-0}" =~ ^[1-9][0-9]*$ ]]; then
+        if [[ "${SD_TOTAL_RAM_GB}" -lt 24 ]]; then
+            [[ "${SD_USED_THREADS}" -gt 1 ]] && SD_USED_THREADS=1
+        elif [[ "${SD_TOTAL_RAM_GB}" -lt 48 ]]; then
+            [[ "${SD_USED_THREADS}" -gt 2 ]] && SD_USED_THREADS=2
+        fi
+    fi
 fi
 [[ "${SD_USED_THREADS}" -gt "${SD_ARCH_COUNT}" ]] && SD_USED_THREADS="${SD_ARCH_COUNT}"
 
