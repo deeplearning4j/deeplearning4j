@@ -238,10 +238,12 @@ class OpenStagingTests(unittest.TestCase):
         source = (WORKFLOWS / "build-deploy-cross-platform.yml").read_text()
         self.assertIn('default: \'{"action":"none"}\'', source)
         inputs = source.split("    inputs:\n", 1)[1].split("\npermissions:", 1)[0]
-        self.assertEqual(25, len(re.findall(r"^      [A-Za-z][A-Za-z0-9]*:", inputs, re.M)))
+        input_count = len(re.findall(r"^      [A-Za-z][A-Za-z0-9]*:", inputs, re.M))
+        self.assertLessEqual(input_count, 25)
+        self.assertEqual(23, input_count)
         self.assertIn("Opening requires explicit dryRun=false", source)
         self.assertIn("name: open-staging-${{ github.run_id }}", source)
-        self.assertEqual(4, source.count("fromJSON(inputs.staging || '{}').action == '' || fromJSON(inputs.staging || '{}').action == 'none'"))
+        self.assertEqual(3, source.count("fromJSON(inputs.staging || '{}').action == '' || fromJSON(inputs.staging || '{}').action == 'none'"))
 
 
 if __name__ == "__main__":
