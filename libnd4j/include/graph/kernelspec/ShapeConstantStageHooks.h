@@ -290,7 +290,6 @@ void emitOneHot(Lane& lane, const KernelLane<Lane>& tables, const RowDispatch& d
   const LongType suffixSize = oneHotSuffixSizeOf(c.axis, outputShape);
   const DataType addrType = shapeAddressIndexType(outputShape);
   const DataType cmpType = oneHotCompareTypeOf(addrType, c.indicesType);
-  constexpr bool whole = LaneWholeSpace<Lane>::value;
   const kernel_templates::Emitter<Lane> e{lane, tables};
 
   bindInputStreams(lane, io, d);
@@ -308,7 +307,7 @@ void emitOneHot(Lane& lane, const KernelLane<Lane>& tables, const RowDispatch& d
   bindTypesOrThrow(lane, dispatchLaneTypes(d, stage));
 
   const auto store = [&]() {
-    if constexpr (whole) io.write(0, {}, result);
+    if constexpr (LaneWholeSpace<Lane>::value) io.write(0, {}, result);
     else io.write(0, row_dispatch::coordinatesOf(outputShape, io.row(), 'c', io), result);
   };
   row_dispatch::storeMemberRegion(stage, io, store, epilogue);
@@ -402,7 +401,6 @@ void emitSequenceMask(Lane& lane, const KernelLane<Lane>& tables, const RowDispa
   const DataType outputType = d.slot.outputs.at(0).type;
   const DataType addrType = shapeAddressIndexType(outputShape);
   const DataType cmpType = sequenceMaskCompareTypeOf(c);
-  constexpr bool whole = LaneWholeSpace<Lane>::value;
   const kernel_templates::Emitter<Lane> e{lane, tables};
 
   bindInputStreams(lane, io, d);
@@ -420,7 +418,7 @@ void emitSequenceMask(Lane& lane, const KernelLane<Lane>& tables, const RowDispa
   bindTypesOrThrow(lane, dispatchLaneTypes(d, stage));
 
   const auto store = [&]() {
-    if constexpr (whole) io.write(0, {}, result);
+    if constexpr (LaneWholeSpace<Lane>::value) io.write(0, {}, result);
     else io.write(0, row_dispatch::coordinatesOf(outputShape, io.row(), 'c', io), result);
   };
   row_dispatch::storeMemberRegion(stage, io, store, epilogue);
@@ -504,7 +502,6 @@ void emitBroadcastShape(Lane& lane, const KernelLane<Lane>& tables, const RowDis
   const BroadcastShapeContract& c = d.broadcastShape;
   const std::vector<LongType>& outputShape = d.slot.outputs.at(0).shape;
   const DataType compute = shapeTableComputeTypeOf(c.needsWideCarrier, c.valuesFitInt32, c.shapeType);
-  constexpr bool whole = LaneWholeSpace<Lane>::value;
   const kernel_templates::Emitter<Lane> e{lane, tables};
 
   bindTypesOrThrow(lane, rebind(d, stage, compute));
@@ -514,7 +511,7 @@ void emitBroadcastShape(Lane& lane, const KernelLane<Lane>& tables, const RowDis
   bindTypesOrThrow(lane, dispatchLaneTypes(d, stage));
 
   const auto store = [&]() {
-    if constexpr (whole) io.write(0, {}, result);
+    if constexpr (LaneWholeSpace<Lane>::value) io.write(0, {}, result);
     else io.write(0, row_dispatch::coordinatesOf(outputShape, io.row(), 'c', io), result);
   };
   row_dispatch::storeMemberRegion(stage, io, store, epilogue);
@@ -568,7 +565,6 @@ void emitReductionShape(Lane& lane, const KernelLane<Lane>& tables, const RowDis
   const ReductionShapeContract& c = d.reductionShape;
   const std::vector<LongType>& outputShape = d.slot.outputs.at(0).shape;
   const DataType compute = shapeTableComputeTypeOf(c.needsWideCarrier, c.valuesFitInt32, c.shapeType);
-  constexpr bool whole = LaneWholeSpace<Lane>::value;
   const kernel_templates::Emitter<Lane> e{lane, tables};
 
   bindTypesOrThrow(lane, rebind(d, stage, compute));
@@ -578,7 +574,7 @@ void emitReductionShape(Lane& lane, const KernelLane<Lane>& tables, const RowDis
   bindTypesOrThrow(lane, dispatchLaneTypes(d, stage));
 
   const auto store = [&]() {
-    if constexpr (whole) io.write(0, {}, result);
+    if constexpr (LaneWholeSpace<Lane>::value) io.write(0, {}, result);
     else io.write(0, row_dispatch::coordinatesOf(outputShape, io.row(), 'c', io), result);
   };
   row_dispatch::storeMemberRegion(stage, io, store, epilogue);
@@ -811,7 +807,6 @@ void emitRotation(Lane& lane, const KernelLane<Lane>& tables, const RowDispatch&
   const std::vector<LongType>& outputShape = d.slot.outputs.at(0).shape;
   const DataType dataType = dataOperand.type;
   const DataType addrType = rotationAddressIndexType(d);
-  constexpr bool whole = LaneWholeSpace<Lane>::value;
   const kernel_templates::Emitter<Lane> e{lane, tables};
 
   bindInputStreams(lane, io, d);
@@ -906,7 +901,7 @@ void emitRotation(Lane& lane, const KernelLane<Lane>& tables, const RowDispatch&
   bindTypesOrThrow(lane, dispatchLaneTypes(d, stage));
 
   const auto store = [&]() {
-    if constexpr (whole) io.write(0, {}, result);
+    if constexpr (LaneWholeSpace<Lane>::value) io.write(0, {}, result);
     else io.write(0, row_dispatch::coordinatesOf(outputShape, io.row(), 'c', io), result);
   };
   row_dispatch::storeMemberRegion(stage, io, store, epilogue);
@@ -1000,7 +995,6 @@ void emitPositionBias(Lane& lane, const KernelLane<Lane>& tables, const RowDispa
   const std::vector<LongType>& outputShape = d.slot.outputs.at(0).shape;
   const DataType outputType = d.slot.outputs.at(0).type;
   const DataType addrType = shapeAddressIndexType(outputShape);
-  constexpr bool whole = LaneWholeSpace<Lane>::value;
   const kernel_templates::Emitter<Lane> e{lane, tables};
 
   bindInputStreams(lane, io, d);
@@ -1024,7 +1018,7 @@ void emitPositionBias(Lane& lane, const KernelLane<Lane>& tables, const RowDispa
   bindTypesOrThrow(lane, dispatchLaneTypes(d, stage));
 
   const auto store = [&]() {
-    if constexpr (whole) io.write(0, {}, result);
+    if constexpr (LaneWholeSpace<Lane>::value) io.write(0, {}, result);
     else io.write(0, row_dispatch::coordinatesOf(outputShape, io.row(), 'c', io), result);
   };
   row_dispatch::storeMemberRegion(stage, io, store, epilogue);

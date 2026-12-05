@@ -40,6 +40,7 @@
 #include <array/NDArray.h>
 #include <array/NDArrayFactory.h>
 #include <helpers/logger.h>
+#include <helpers/cpu/x86_cpu_features.h>
 #include <system/env_functions.h>
 
 #include <algorithm>
@@ -519,7 +520,7 @@ static void verificationScanRowScalar_(const void* rowPtr, LongType vocab,
 static bool decodeCpuHasAvx2F16c_() {
     static const bool supported = []() {
         __builtin_cpu_init();
-        return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c");
+        return __builtin_cpu_supports("avx2") && cpuSupportsF16c();
     }();
     return supported;
 }

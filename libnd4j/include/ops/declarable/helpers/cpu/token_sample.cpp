@@ -36,6 +36,7 @@
 #include <functional>
 #include <vector>
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+#include <helpers/cpu/x86_cpu_features.h>
 #include <immintrin.h>
 #endif
 
@@ -47,7 +48,7 @@ namespace helpers {
 static bool tokenSampleHasAvx2F16c_() {
   static const bool supported = []() {
     __builtin_cpu_init();
-    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c");
+    return __builtin_cpu_supports("avx2") && cpuSupportsF16c();
   }();
   return supported;
 }

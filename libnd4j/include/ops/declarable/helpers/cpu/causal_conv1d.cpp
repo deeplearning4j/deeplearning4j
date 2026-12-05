@@ -31,6 +31,7 @@
 #include <cstring>
 #include <type_traits>
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+#include <helpers/cpu/x86_cpu_features.h>
 #include <immintrin.h>
 #endif
 
@@ -1054,7 +1055,7 @@ static void causalConv1dAvx2_(LongType B, LongType L, LongType D, LongType K, Lo
     const LongType totalBlocks = B * numBlocksPerBatch;
     const LongType totalElems = B * L * D;
 
-    static const bool hasF16c = __builtin_cpu_supports("f16c");
+    static const bool hasF16c = cpuSupportsF16c();
     constexpr bool anyF16 = std::is_same<X, float16>::value || std::is_same<W, float16>::value ||
                             std::is_same<S, float16>::value;
     const bool useF16c = anyF16 && hasF16c;

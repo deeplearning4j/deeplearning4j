@@ -35,6 +35,7 @@
 #include <ops/declarable/helpers/rms_norm.h>
 #include <type_traits>
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+#include <helpers/cpu/x86_cpu_features.h>
 #include <immintrin.h>
 #endif
 
@@ -220,7 +221,7 @@ static void rmsNorm_(NDArray* input, NDArray* gamma, NDArray* output, double eps
     const LongType rowStrideZ = simpleContigRows ? rowLen : 0;
 
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
-    static const bool hasAvx2F16c = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c");
+    static const bool hasAvx2F16c = __builtin_cpu_supports("avx2") && cpuSupportsF16c();
     const bool useAvx2 = std::is_same<AccT, float>::value && hasAvx2F16c &&
                          xs == 1 && zs == 1 && (g == nullptr || gs == 1) && rowLen <= 8192;
 #else
@@ -465,7 +466,7 @@ static void skipRmsNorm_(NDArray* input, NDArray* skip, NDArray* gamma, NDArray*
     const bool simpleContigRows =
         (numRows == 1) || (isPackedC(inShape) && isPackedC(skipShape) && isPackedC(outShape) && isPackedC(hidShape));
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
-    static const bool hasAvx2F16c = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c");
+    static const bool hasAvx2F16c = __builtin_cpu_supports("avx2") && cpuSupportsF16c();
     const bool useAvx2 = std::is_same<AccT, float>::value && hasAvx2F16c &&
                          xs == 1 && ss == 1 && zs == 1 && gs == 1 &&
                          (b == nullptr || bs == 1) && (h == nullptr || hs == 1) && rowLen <= 8192;

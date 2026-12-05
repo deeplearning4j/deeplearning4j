@@ -41,6 +41,7 @@
 #include <graph/dispatch/ArtifactCacheWitness.h>
 #include <graph/dispatch/RowDispatchSlot.h>
 #include <graph/cpu/OpenVinoKernelExprLane.h>
+#include <helpers/cpu/x86_cpu_features.h>
 #include <graph/KernelArtifactLayouts.h>
 #include <graph/KernelArtifactStore.h>
 #include <graph/ReplayCacheManager.h>
@@ -3862,7 +3863,7 @@ Status OpenVinoGraphBackend::executeSegment(
               for (; e < to; e++) dst[e] = static_cast<float>(src[e]);
 #elif (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
               static const bool hasAvx2F16c =
-                  __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c");
+                  __builtin_cpu_supports("avx2") && cpuSupportsF16c();
               if (hasAvx2F16c) {
                 ovConvertF16ToF32Avx2(src, dst, from, to);
               } else {
